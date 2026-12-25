@@ -11,13 +11,14 @@ use obsr_model::yocto::LayerPath;
 use serde::{Deserialize, Serialize};
 
 use crate::importer::journal::{read_prefix, read_small, write};
+use crate::importer::recovery::job_attempt;
 use crate::state::RepostoreState;
 
 pub(in crate::importer) const DIRECTORY_PREFIX: &str = "yocto-";
 const PREPARED: &str = "prepared.json";
 const VIEWS: &str = "views";
 const LOGS: &str = "logs";
-const LOG: &str = "logfile";
+pub(super) const LOG: &str = "logfile";
 const JOB: &str = ".job";
 // The intent contains only the adopted names and actions from the sealed report.
 const MAX_PREPARED_BYTES: u64 = 6 * 1024 * 1024;
@@ -180,11 +181,14 @@ impl Journal {
                     .await?;
                 }
                 Action::Retain => {
-                    let destination = format!(
-                        "build/{id}/{arch}/:yocto-retained/{}.{}/{name}",
-                        self.job.id, self.job.attempt
-                    )
-                    .parse()?;
+                    state.track_retained(target);
+                    let destination = RepoLayout::yocto_retained_unit(
+                        id,
+                        arch,
+                        self.job.id,
+                        self.job.attempt,
+                        name,
+                    )?;
                     self.install_view(volume, name, &destination, &marker)
                         .await?;
                     publish_log(
@@ -246,7 +250,39 @@ impl Journal {
     }
 }
 
-async fn publish_log(volume: &Volume, source: &VolumePath, destination: &VolumePath) -> Result<()> {
+/// Reads the identity written by typed publication, ignoring missing or malformed markers.
+pub(super) async fn read_marker(volume: &Volume, view: &VolumePath) -> Result<Option<JobAttempt>> {
+    let reader = match volume.open_object(&view.join(JOB)?).await {
+        Ok(reader) => reader,
+        Err(StoreError::NotFound | StoreError::UnexpectedEntry) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let len = reader.len();
+    // Three decimal identifiers and two separators fit in 64 bytes.
+    if len > 64 {
+        return Ok(None);
+    }
+    let bytes = read_prefix(reader, len).await?;
+    let Ok(marker) = std::str::from_utf8(&bytes) else {
+        return Ok(None);
+    };
+    let mut fields = marker.split('/');
+    let (Some(job), Some(attempt), Some(lease), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Ok(None);
+    };
+    if !lease.parse::<i64>().is_ok_and(|id| id > 0) {
+        return Ok(None);
+    }
+    Ok(job_attempt(job, attempt).ok())
+}
+
+pub(super) async fn publish_log(
+    volume: &Volume,
+    source: &VolumePath,
+    destination: &VolumePath,
+) -> Result<()> {
     match volume.link_replace(source, destination).await {
         Ok(()) => Ok(()),
         Err(StoreError::NotFound) => {

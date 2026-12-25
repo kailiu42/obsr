@@ -59,6 +59,7 @@ use crate::state::{RepostoreHandle, RepostoreState};
 const IMPORT_CONCURRENCY: usize = 4;
 const RESCAN_INTERVAL: Duration = Duration::from_secs(5);
 const GC_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const RETAINED_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Repository volume settings used for upload and import.
 #[derive(Debug)]
@@ -159,6 +160,7 @@ impl Repostore {
             imports: Default::default(),
             views: Default::default(),
             unsettled: Default::default(),
+            retained: Default::default(),
             import_claim: Default::default(),
         }));
         state
@@ -229,6 +231,9 @@ impl Repostore {
         rescan.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut gc = time::interval_at(time::Instant::now() + GC_INTERVAL, GC_INTERVAL);
         gc.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut retained =
+            time::interval_at(time::Instant::now() + RETAINED_INTERVAL, RETAINED_INTERVAL);
+        retained.set_missed_tick_behavior(MissedTickBehavior::Delay);
         metrics::describe_histogram!(
             "obsr_repostore_import_seconds",
             "Repository result import time"
@@ -254,6 +259,10 @@ impl Repostore {
                     if let Err(error) = importer::gc(state).await {
                         tracing::error!(?error, "repository volume maintenance failed");
                     }
+                    continue;
+                }
+                _ = retained.tick() => {
+                    importer::yocto::retained::reconcile_pending(state).await;
                     continue;
                 }
                 _ = rescan.tick() => {}

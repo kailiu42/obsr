@@ -290,6 +290,34 @@ impl RepoLayout {
         build_path(repository_id, arch, format_args!(":genbuildreqs/{package}"))
     }
 
+    /// Returns the private root for Yocto results awaiting plan confirmation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidPath`] if the path is invalid.
+    pub fn yocto_retained(repository_id: i64, arch: &Arch) -> Result<VolumePath, StoreError> {
+        build_path(repository_id, arch, ":yocto-retained")
+    }
+
+    /// Returns a retained unit's private artifact tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidPath`] if the path is invalid.
+    pub fn yocto_retained_unit(
+        repository_id: i64,
+        arch: &Arch,
+        job: JobId,
+        attempt: Attempt,
+        unit: &MultibuildName,
+    ) -> Result<VolumePath, StoreError> {
+        build_path(
+            repository_id,
+            arch,
+            format_args!(":yocto-retained/{job}.{attempt}/{unit}"),
+        )
+    }
+
     /// Returns the import preparation directory for a repository and architecture.
     ///
     /// # Errors
