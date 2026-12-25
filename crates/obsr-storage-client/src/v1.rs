@@ -623,6 +623,106 @@ pub struct ExpandResponse {
     pub error: Option<String>,
 }
 
+/// Immutable root and target identities for replaying an expansion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpansionPin {
+    /// Digest of the unexpanded root tree.
+    pub srcmd5: SrcMd5,
+    /// Stable identity of the root package.
+    pub package_id: i64,
+    /// Digest expected from the expanded tree.
+    pub xsrcmd5: SrcMd5,
+    /// Visibility observations made during expansion. This is a consistency
+    /// check, not a grant of access; callers must still reauthorize the subject.
+    pub authorization: Sha256,
+    /// Target identities in link traversal order.
+    pub hops: Vec<HopPin>,
+}
+
+/// The actual target tree and resource identity selected for one link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HopPin {
+    /// Target project.
+    pub project: ProjectName,
+    /// Target package.
+    pub package: PackageName,
+    /// Stable target package identity, absent for a missingok target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<i64>,
+    /// Digest of the target tree used in expansion.
+    pub tree: SrcMd5,
+}
+
+/// Requests source link expansion without persisting its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PureExpandRequest {
+    /// Digest of the unexpanded root tree.
+    pub srcmd5: SrcMd5,
+    /// Optional revision override for the first link when no pin is supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linkrev: Option<String>,
+    /// Replay the pinned target selection instead of resolving current revisions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<ExpansionPin>,
+}
+
+/// A read-only expansion and the entries it produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PureExpandResponse {
+    /// Link chain, service state, and expansion metadata.
+    pub expansion: ExpandResponse,
+    /// Files and bookkeeping entries in the expanded manifest.
+    pub entries: Vec<ExpansionEntry>,
+    /// Observed identities and misses, including project-link lookup precedence.
+    pub read: Vec<collaboration::ReadObservation>,
+    /// Selection to replay when opening a file from a successful expansion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<ExpansionPin>,
+}
+
+/// One entry in the expanded source manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExpansionEntry {
+    /// A real file that can be opened from the pinned expansion.
+    File {
+        /// Name in the expanded manifest.
+        name: FileName,
+        /// OBS file checksum.
+        md5: Md5,
+        /// Content integrity checksum.
+        sha256: Sha256,
+        /// File length in bytes.
+        size: u64,
+    },
+    /// The `/LINK` bookkeeping entry.
+    Link {
+        /// Target tree digest.
+        md5: SrcMd5,
+    },
+    /// The `/LOCAL` bookkeeping entry.
+    Local {
+        /// Local tree digest.
+        md5: SrcMd5,
+    },
+}
+
+/// Selects one file from a pinned expansion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpandedBlobRequest {
+    /// The expansion to replay.
+    pub pin: ExpansionPin,
+    /// Name in the expanded manifest.
+    pub name: FileName,
+    /// Expected OBS file checksum.
+    pub md5: Md5,
+}
+
 /// Source service state for the root package or a linked package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpandService {
@@ -904,7 +1004,20 @@ pub fn decode_repr_digest(value: &str) -> Result<[u8; 32], ReprDigestError> {
     Ok(digest)
 }
 
-pub(crate) fn repr_digest_header(sha256: &Sha256) -> String {
+/// Parses a `Repr-Digest` SHA-256 value as a content identifier.
+///
+/// # Errors
+///
+/// Returns [`ReprDigestError`] if the header does not contain a valid SHA-256 digest.
+pub fn repr_digest_sha256(value: &str) -> Result<Sha256, ReprDigestError> {
+    let bytes = decode_repr_digest(value)?;
+    Ok(lower_hex(&bytes)
+        .parse()
+        .expect("32 digest bytes form SHA-256"))
+}
+
+/// Formats a SHA-256 digest of the entire selected representation.
+pub fn repr_digest_header(sha256: &Sha256) -> String {
     let mut digest = [0; 32];
     let (pairs, _) = sha256.as_str().as_bytes().as_chunks::<2>();
     for (output, pair) in digest.iter_mut().zip(pairs) {

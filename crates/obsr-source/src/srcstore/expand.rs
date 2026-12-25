@@ -1,17 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use obsr_db::source::revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry};
-use obsr_model::types::{Md5, PackageName, ProjectName, SrcMd5};
+use obsr_model::types::{FileName, Md5, PackageName, ProjectName, SrcMd5};
 use obsr_model::xml::Link;
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::collaboration::MutationPreview;
-use obsr_storage_client::v1::{CommitLink, ExpandRequest, ExpandResponse, LinkHop};
+use obsr_storage_client::v1::{
+    CommitLink, ExpandRequest, ExpandResponse, ExpansionEntry, ExpansionPin, LinkHop,
+    PureExpandRequest, PureExpandResponse,
+};
 
 use super::SrcstoreState;
 use super::routes::invalid_path;
@@ -19,8 +23,35 @@ use super::snapshot::Guards;
 use crate::manifest::{link_digest, verify_digest};
 
 pub(super) mod blob;
+mod ephemeral;
 mod files;
 pub(super) mod resolve;
+
+pub(super) use ephemeral::EphemeralCache;
+
+#[derive(Clone)]
+pub(super) enum Origin {
+    Stored {
+        project: ProjectName,
+        package: PackageName,
+        shard: i64,
+    },
+    Generated(Bytes),
+}
+
+impl Origin {
+    fn stored(node: &resolve::Node) -> Self {
+        Self::Stored {
+            project: node.project.clone(),
+            package: node.package.clone(),
+            shard: node.shard,
+        }
+    }
+}
+
+pub(super) type Origins = BTreeMap<FileName, Origin>;
+type PureTree = (Vec<TreeEntry>, Origins);
+type PureExpanded = Result<PureTree, String>;
 
 type ExpandPath = Result<Path<(ProjectName, PackageName)>, PathRejection>;
 type Expanded = Result<Vec<TreeEntry>, String>;
@@ -77,6 +108,147 @@ pub(super) async fn expand_tree(
     finish(state, request.srcmd5, resolved)
         .await
         .map(|(response, _)| response)
+}
+
+pub(super) async fn expand_pure_tree(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    request: &PureExpandRequest,
+) -> Result<(PureExpandResponse, Origins), ApiError> {
+    resolve::validate_linkrev(request.linkrev.as_deref())?;
+    let mut guards = Guards::default();
+    let requested_pin = request.pin.as_ref();
+    let node = resolve::root_pure(
+        state,
+        project,
+        package,
+        &request.srcmd5,
+        requested_pin,
+        &mut guards,
+    )
+    .await?;
+    let package_id = node
+        .id
+        .ok_or_else(|| corrupt_tree("published tree has no package"))?;
+    let resolve::Resolution {
+        outcome,
+        hops,
+        service,
+        source,
+        pins,
+    } = resolve::snapshot_chain_pure(
+        state,
+        node,
+        request.linkrev.as_deref(),
+        requested_pin.map(|pin| pin.hops.as_slice()),
+        &mut guards,
+    )
+    .await?;
+    let authorization = guards.expansion_authorization();
+    if requested_pin.is_some_and(|pin| pin.authorization != authorization) {
+        return Err(expansion_changed());
+    }
+    let mut expansion = ExpandResponse {
+        xsrcmd5: request.srcmd5.clone(),
+        vrev: None,
+        verifymd5: None,
+        hops,
+        service,
+        error: None,
+    };
+    let (entries, origins, pin) = match outcome {
+        resolve::Outcome::Ready(chain) => {
+            expansion.vrev = chain.vrev.clone();
+            let (xsrcmd5, _, expanded) = materialize_pure(state, chain).await?;
+            if requested_pin.is_some_and(|pin| pin.xsrcmd5 != xsrcmd5) {
+                return Err(expansion_changed());
+            }
+            expansion.xsrcmd5 = xsrcmd5.clone();
+            match expanded {
+                Ok((entries, origins)) => {
+                    expansion.verifymd5 = Some(verify_digest(&entries));
+                    let (_, srcmd5) =
+                        source.ok_or_else(|| corrupt_tree("resolved tree has no source"))?;
+                    if requested_pin.is_some_and(|pin| pin.srcmd5 != srcmd5) {
+                        return Err(expansion_changed());
+                    }
+                    let pin = ExpansionPin {
+                        srcmd5,
+                        package_id,
+                        xsrcmd5,
+                        authorization,
+                        hops: pins,
+                    };
+                    let entries = entries.into_iter().filter_map(expansion_entry).collect();
+                    (entries, origins, Some(pin))
+                }
+                Err(error) => {
+                    if requested_pin.is_some() {
+                        return Err(expansion_changed());
+                    }
+                    expansion.error = Some(error);
+                    (Vec::new(), Origins::new(), None)
+                }
+            }
+        }
+        resolve::Outcome::LinkError(error) => {
+            expansion.error = Some(error);
+            (Vec::new(), Origins::new(), None)
+        }
+        resolve::Outcome::ServiceBlocked(service) => {
+            expansion.service = Some(service);
+            (Vec::new(), Origins::new(), None)
+        }
+    };
+    let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
+    if !guards.is_current(&mut conn).await? {
+        return Err(expansion_changed());
+    }
+    let mut read = Vec::new();
+    guards.read_observations(&mut read);
+    Ok((
+        PureExpandResponse {
+            expansion,
+            entries,
+            read,
+            pin,
+        },
+        origins,
+    ))
+}
+
+fn expansion_entry(entry: TreeEntry) -> Option<ExpansionEntry> {
+    match entry {
+        TreeEntry::File {
+            name,
+            md5,
+            sha256,
+            size,
+        } => Some(ExpansionEntry::File {
+            name,
+            md5,
+            sha256,
+            size,
+        }),
+        TreeEntry::Pseudo {
+            kind: PseudoEntry::Link,
+            md5,
+        } => Some(ExpansionEntry::Link { md5: md5.into() }),
+        TreeEntry::Pseudo {
+            kind: PseudoEntry::Local,
+            md5,
+        } => Some(ExpansionEntry::Local { md5: md5.into() }),
+        _ => None,
+    }
+}
+
+pub(super) fn expansion_changed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "expansion_changed",
+        "source expansion no longer matches the requested snapshot",
+    )
 }
 
 pub(super) async fn expand_observed(
@@ -285,28 +457,7 @@ pub(super) async fn materialize(
     state: &SrcstoreState,
     chain: resolve::Chain,
 ) -> Result<(SrcMd5, resolve::Node, Expanded), ApiError> {
-    let resolve::Chain {
-        links, mut leaf, ..
-    } = chain;
-    let mut digest = leaf.srcmd5.clone();
-    let mut steps = Vec::with_capacity(links.len());
-    for resolve::ResolvedLink {
-        local,
-        spec,
-        branch_base,
-    } in links.into_iter().rev()
-    {
-        let xsrcmd5 = link_digest(&digest, &local.srcmd5);
-        steps.push(Step {
-            local,
-            spec,
-            branch_base,
-            inner: digest,
-            xsrcmd5: xsrcmd5.clone(),
-        });
-        digest = xsrcmd5;
-    }
-
+    let (digest, mut leaf, mut steps) = steps(chain);
     let cached = match steps.last() {
         Some(root) => cached_result(state, root).await?,
         None => None,
@@ -326,12 +477,128 @@ pub(super) async fn materialize(
     Ok((digest, target, expanded))
 }
 
+pub(super) async fn materialize_pure(
+    state: &SrcstoreState,
+    chain: resolve::Chain,
+) -> Result<(SrcMd5, resolve::Node, PureExpanded), ApiError> {
+    let (digest, mut target, mut steps) = steps(chain);
+    let cache = state.ephemeral_expansions();
+    let sources: Arc<[_]> = if steps.is_empty() {
+        Arc::from([])
+    } else {
+        std::iter::once(&target)
+            .chain(steps.iter().map(|step| &step.local))
+            .map(ephemeral::PhysicalSource::from)
+            .collect()
+    };
+    let key = |step: &Step| {
+        step.local.id.map(|package_id| ephemeral::Key {
+            package_id,
+            digest: step.xsrcmd5.clone(),
+            sources: sources.clone(),
+        })
+    };
+    // A cached outer step makes the inner materialization unnecessary. All
+    // targets were already resolved and checked before entering this function.
+    let mut hit = None;
+    for (index, step) in steps.iter().enumerate().rev() {
+        if let Some(cached) = cached_result(state, step).await? {
+            hit = Some((
+                index,
+                Arc::new(cached.map(|entries| with_origins(entries, &step.local))),
+            ));
+            break;
+        }
+        if let Some(key) = key(step)
+            && let Some(cached) = cache.get(&key).await
+        {
+            hit = Some((index, cached));
+            break;
+        }
+    }
+    let mut expanded = if let Some((index, result)) = hit {
+        steps.drain(..index);
+        target = steps.remove(0).local;
+        result
+    } else {
+        Arc::new(Ok(with_origins(
+            std::mem::take(&mut target.entries),
+            &target,
+        )))
+    };
+    for step in steps {
+        let compute = async {
+            let result = match expanded.as_ref() {
+                Ok(tree) => files::apply_pure(state, &step, &target, tree).await?,
+                Err(error) => Err(format!("{}/{}: {error}", target.project, target.package)),
+            };
+            Ok(result
+                .map(|(mut entries, origins)| {
+                    add_markers(&step, &mut entries);
+                    (entries, origins)
+                })
+                .map_err(|error| {
+                    if step.local.id.is_some() {
+                        last_error_line(&error)
+                    } else {
+                        error
+                    }
+                }))
+        };
+        expanded = match key(&step) {
+            Some(key) => cache.get_or_compute(key, compute).await?,
+            None => Arc::new(compute.await?),
+        };
+        target = step.local;
+    }
+    Ok((digest, target, Arc::unwrap_or_clone(expanded)))
+}
+
+fn with_origins(entries: Vec<TreeEntry>, node: &resolve::Node) -> PureTree {
+    let origins = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TreeEntry::File { name, .. } => Some((name.clone(), Origin::stored(node))),
+            _ => None,
+        })
+        .collect();
+    (entries, origins)
+}
+
+fn steps(chain: resolve::Chain) -> (SrcMd5, resolve::Node, Vec<Step>) {
+    let resolve::Chain { links, leaf, .. } = chain;
+    let mut digest = leaf.srcmd5.clone();
+    let mut steps = Vec::with_capacity(links.len());
+    for resolve::ResolvedLink {
+        local,
+        spec,
+        branch_base,
+    } in links.into_iter().rev()
+    {
+        let xsrcmd5 = link_digest(&digest, &local.srcmd5);
+        steps.push(Step {
+            local,
+            spec,
+            branch_base,
+            inner: digest,
+            xsrcmd5: xsrcmd5.clone(),
+        });
+        digest = xsrcmd5;
+    }
+    (digest, leaf, steps)
+}
+
 struct Step {
     local: resolve::Node,
     spec: Link,
     branch_base: Option<Vec<TreeEntry>>,
     inner: SrcMd5,
     xsrcmd5: SrcMd5,
+}
+
+fn add_markers(step: &Step, entries: &mut Vec<TreeEntry>) {
+    entries.push(pseudo(PseudoEntry::Link, &step.inner));
+    entries.push(pseudo(PseudoEntry::Local, &step.local.srcmd5));
 }
 
 async fn expand_step(
@@ -346,8 +613,7 @@ async fn expand_step(
                 Ok(files::apply(state, step, target, entries)
                     .await?
                     .map(|mut entries| {
-                        entries.push(pseudo(PseudoEntry::Link, &step.inner));
-                        entries.push(pseudo(PseudoEntry::Local, &step.local.srcmd5));
+                        add_markers(step, &mut entries);
                         entries
                     }))
             }
@@ -367,8 +633,7 @@ async fn expand_step(
 
     let (entries, error) = match result {
         Ok(mut entries) => {
-            entries.push(pseudo(PseudoEntry::Link, &step.inner));
-            entries.push(pseudo(PseudoEntry::Local, &step.local.srcmd5));
+            add_markers(step, &mut entries);
             (entries, None)
         }
         Err(error) => {

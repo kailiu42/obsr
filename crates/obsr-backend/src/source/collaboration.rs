@@ -483,11 +483,32 @@ pub(super) async fn mutate(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DiffMode {
+    Persist,
+    Pure,
+}
+
+impl DiffMode {
+    async fn run(
+        self,
+        storage: &StorageClient,
+        shard: ShardId,
+        request: &DiffRequest,
+    ) -> Result<DiffResponse, ClientError> {
+        match self {
+            Self::Persist => storage.diff_sources(shard, request).await,
+            Self::Pure => storage.diff_sources_pure(shard, request).await,
+        }
+    }
+}
+
 pub(super) async fn diff(
     db: &Db,
     storage: &StorageClient,
     options: DiffOptions,
     access: &dyn ServiceAccess,
+    mode: DiffMode,
 ) -> Result<SourceDiff, SourceServiceError> {
     access.check(&options.new.project, None).await?;
     check_local_package(db, &options.new.project, &options.new.package, access).await?;
@@ -520,22 +541,14 @@ pub(super) async fn diff(
         options: options.into(),
         approved: None,
     };
-    let DiffResponse::Preview(preview) = storage
-        .diff_sources(new_shard, &request)
-        .await
-        .map_err(SourceServiceError::from)?
-    else {
+    let DiffResponse::Preview(preview) = mode.run(storage, new_shard, &request).await? else {
         return Err(SourceServiceError::internal(
             "source diff returned bytes before authorization",
         ));
     };
     authorize(&preview.read, access, None).await?;
     request.approved = Some(preview.fingerprint);
-    let DiffResponse::Rendered { body } = storage
-        .diff_sources(new_shard, &request)
-        .await
-        .map_err(SourceServiceError::from)?
-    else {
+    let DiffResponse::Rendered { body } = mode.run(storage, new_shard, &request).await? else {
         return Err(SourceServiceError::internal(
             "source diff did not return its authorized result",
         ));

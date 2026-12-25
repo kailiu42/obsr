@@ -2,13 +2,13 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::rejection::PathRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use futures_util::StreamExt as _;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use obsr_db::source::revisions::TreeEntry;
 use obsr_filestore::{StoreError, Volume, VolumePath, WriteOutcome};
 use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Sha256, SrcMd5};
@@ -16,13 +16,16 @@ use obsr_proto::capability::StorageAccess;
 use obsr_proto::dataplane::REPR_DIGEST;
 use obsr_storage_client::BlobInfo;
 use obsr_storage_client::routes::{
-    SHARD_PATH, SOURCE_COMMIT_PATH, SOURCE_COMMIT_PREVIEW_PATH, SOURCE_EXPAND_PATH,
-    SOURCE_PUT_PATH, SOURCE_READ_PATH, SOURCE_TREE_MTIMES_PATH, WORKER_SOURCE_READ_PATH,
+    SHARD_PATH, SOURCE_COMMIT_PATH, SOURCE_COMMIT_PREVIEW_PATH, SOURCE_DIFF_PURE_PATH,
+    SOURCE_EXPAND_PATH, SOURCE_EXPAND_PURE_PATH, SOURCE_EXPANDED_BLOB_PATH, SOURCE_PUT_PATH,
+    SOURCE_READ_PATH, SOURCE_TREE_MTIMES_PATH, WORKER_SOURCE_READ_PATH,
 };
 use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
 use obsr_storage_client::v1::{
-    MAX_PACKAGE_JSON_BYTES, SOURCE_MTIME, SourceTreeMtimes, decode_repr_digest,
+    ByteRange, ContentRange, ExpandedBlobRequest, ExpansionEntry, MAX_PACKAGE_JSON_BYTES,
+    PureExpandRequest, PureExpandResponse, SOURCE_MTIME, SourceTreeMtimes, decode_repr_digest,
+    repr_digest_header,
 };
 
 use super::{BytesWritten, SrcstoreState, commit, expand};
@@ -51,6 +54,11 @@ pub fn router(state: SrcstoreState) -> Router {
         .route(
             obsr_storage_client::routes::SOURCE_DIFF_PATH,
             post(super::diff_command::command).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
+        )
+        .route(
+            SOURCE_DIFF_PURE_PATH,
+            post(super::diff_command::command_pure)
+                .layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
         )
         .route(
             obsr_storage_client::routes::SOURCE_COLLABORATION_PATH,
@@ -84,6 +92,14 @@ pub fn router(state: SrcstoreState) -> Router {
         .route(
             SOURCE_EXPAND_PATH,
             post(expand::expand).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
+        )
+        .route(
+            SOURCE_EXPAND_PURE_PATH,
+            post(expand_pure).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
+        )
+        .route(
+            SOURCE_EXPANDED_BLOB_PATH,
+            post(expanded_blob).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
         )
         .route(WORKER_SOURCE_READ_PATH, worker_reads.clone());
     if !state.external_prefix().is_empty() {
@@ -193,6 +209,177 @@ async fn service_read(
     let path = blob_path(&package, &md5, &name)?;
     state.check_project(&project).await?;
     serve_blob(state.volume(), &path, &md5, None, method, &headers).await
+}
+
+async fn expand_pure(
+    _caller: ServiceCaller,
+    State(state): State<SrcstoreState>,
+    path: PackagePath,
+    request: Result<Json<PureExpandRequest>, JsonRejection>,
+) -> Result<Json<PureExpandResponse>, ApiError> {
+    let Path((project, package)) = path.map_err(invalid_path)?;
+    let Json(request) = request.map_err(invalid_expansion_request)?;
+    let (response, _) = expand::expand_pure_tree(&state, &project, &package, &request).await?;
+    Ok(Json(response))
+}
+
+async fn expanded_blob(
+    _caller: ServiceCaller,
+    State(state): State<SrcstoreState>,
+    path: PackagePath,
+    headers: HeaderMap,
+    request: Result<Json<ExpandedBlobRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path((project, package)) = path.map_err(invalid_path)?;
+    let Json(ExpandedBlobRequest { pin, name, md5 }) =
+        request.map_err(invalid_expansion_request)?;
+    let selection = PureExpandRequest {
+        srcmd5: pin.srcmd5.clone(),
+        linkrev: None,
+        pin: Some(pin),
+    };
+    let (response, mut origins) =
+        expand::expand_pure_tree(&state, &project, &package, &selection).await?;
+    let (sha256, size) = response
+        .entries
+        .into_iter()
+        .find_map(|entry| match entry {
+            ExpansionEntry::File {
+                name: file,
+                md5: digest,
+                sha256,
+                size,
+            } if file == name && digest == md5 => Some((sha256, size)),
+            _ => None,
+        })
+        .ok_or_else(|| store_error(StoreError::NotFound))?;
+    let origin = origins
+        .remove(&name)
+        .ok_or_else(|| expand::corrupt_tree("expanded source file has no origin"))?;
+    let mut response = match origin {
+        expand::Origin::Stored { package, shard, .. } if shard == state.shard().id.0 => {
+            let path = blob_path(&package, &md5, &name)?;
+            serve_blob(
+                state.volume(),
+                &path,
+                &md5,
+                Some((&sha256, size)),
+                Method::GET,
+                &headers,
+            )
+            .await
+        }
+        origin => {
+            let read = BlobRead::new(ReadMethod::Get, &headers, size, &md5, Some(&sha256))?;
+            let ReadSelection::Body { offset, length } = read.selection() else {
+                return Ok(read.into_response(Body::empty()));
+            };
+            let body = match origin {
+                expand::Origin::Generated(bytes) => {
+                    if bytes.len() as u64 != size {
+                        return Err(expand::corrupt_tree(
+                            "generated source file has a different length",
+                        ));
+                    }
+                    // The interval is within `bytes`, so both indices fit in usize.
+                    Body::from(bytes.slice(offset as usize..(offset + length) as usize))
+                }
+                expand::Origin::Stored {
+                    project, package, ..
+                } => {
+                    read_peer_interval(
+                        &state, &project, &package, &md5, &name, size, offset, length,
+                    )
+                    .await?
+                }
+            };
+            Ok(read.into_response(body))
+        }
+    }?;
+    // With the replayed manifest validated on the server, every response
+    // identifies the entire file, including when only a byte interval is sent.
+    if response.status() == StatusCode::PARTIAL_CONTENT {
+        response.headers_mut().insert(
+            REPR_DIGEST,
+            HeaderValue::try_from(repr_digest_header(&sha256))
+                .expect("formatted SHA-256 header is valid ASCII"),
+        );
+    }
+    Ok(response)
+}
+
+fn invalid_expansion_request(_: JsonRejection) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_expansion",
+        "invalid source expansion request",
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forward the exact resolved blob interval"
+)]
+async fn read_peer_interval(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    md5: &Md5,
+    name: &FileName,
+    size: u64,
+    offset: u64,
+    length: u64,
+) -> Result<Body, ApiError> {
+    let range = (length != size || offset != 0).then(|| ByteRange::Inclusive {
+        start: offset,
+        end: offset + length - 1,
+    });
+    let response = state
+        .peer_storage()
+        .ok_or_else(peer_read_failed)?
+        .get_source_blob(project, package, md5, name, range)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "expanded source peer read failed");
+            peer_read_failed()
+        })?;
+    let etag = format!("\"{md5}\"");
+    let valid_range = match range {
+        Some(ByteRange::Inclusive { start, end }) => {
+            response.status() == StatusCode::PARTIAL_CONTENT
+                && response
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<ContentRange>().ok())
+                    == Some(ContentRange::Satisfied {
+                        start,
+                        end,
+                        complete_length: size,
+                    })
+        }
+        _ => response.status() == StatusCode::OK,
+    };
+    if !valid_range
+        || response.content_length() != Some(length)
+        || !response
+            .headers()
+            .get(header::ETAG)
+            .is_some_and(|value| value.as_bytes() == etag.as_bytes())
+    {
+        return Err(peer_read_failed());
+    }
+    Ok(Body::from_stream(
+        response.bytes_stream().map_err(|error| error.without_url()),
+    ))
+}
+
+fn peer_read_failed() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "source_transfer_failed",
+        "could not read the selected source file from its shard",
+    )
 }
 
 async fn tree_mtimes(

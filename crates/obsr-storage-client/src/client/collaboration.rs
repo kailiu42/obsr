@@ -62,6 +62,19 @@ impl StorageClient {
             .await
     }
 
+    /// Discovers or renders a diff without persisting any link expansion it needs.
+    ///
+    /// # Errors
+    /// Returns source selection, authorization fence, or storage errors.
+    pub async fn diff_sources_pure(
+        &self,
+        new_shard: ShardId,
+        request: &DiffRequest,
+    ) -> Result<DiffResponse, ClientError> {
+        self.collaboration(new_shard, "diff-pure", request, MAX_DIFF_JSON_BYTES)
+            .await
+    }
+
     async fn collaboration<T: DeserializeOwned>(
         &self,
         shard: ShardId,

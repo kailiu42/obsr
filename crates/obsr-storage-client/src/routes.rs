@@ -36,10 +36,16 @@ pub const SOURCE_COMMIT_PREVIEW_PATH: &str = "/v1/package/{project}/{package}/co
 pub const SOURCE_SERVICES_PATH: &str = "/v1/package/{project}/{package}/services";
 /// Service-side source link expansion.
 pub const SOURCE_EXPAND_PATH: &str = "/v1/package/{project}/{package}/expand";
+/// Service-side source link expansion without persisting the expanded tree.
+pub const SOURCE_EXPAND_PURE_PATH: &str = "/v1/package/{project}/{package}/expand-pure";
+/// Service-side streaming read of a pinned expanded file.
+pub const SOURCE_EXPANDED_BLOB_PATH: &str = "/v1/package/{project}/{package}/expanded-blob";
 /// Service-side source collaboration previews, preparation and settlement.
 pub const SOURCE_COLLABORATION_PATH: &str = "/v1/source-collaboration/{action}";
 /// Service-side diff discovery and rendering.
 pub const SOURCE_DIFF_PATH: &str = "/v1/source-collaboration/diff";
+/// Service-side diff discovery and rendering without persisting expansions.
+pub const SOURCE_DIFF_PURE_PATH: &str = "/v1/source-collaboration/diff-pure";
 /// Coordinator endpoint on a transfer's first destination repository shard.
 pub const TRANSFER_EXECUTE_PATH: &str = "/v1/transfers/{transfer_id}/execute";
 /// Instructs a destination repository shard to prepare its own receipts.
@@ -420,6 +426,40 @@ pub fn source_expand_url(
             project.as_str(),
             package.as_str(),
             "expand",
+        ],
+    )
+}
+
+pub(crate) fn source_expand_pure_url(
+    base: &Url,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "package",
+            project.as_str(),
+            package.as_str(),
+            "expand-pure",
+        ],
+    )
+}
+
+pub(crate) fn source_expanded_blob_url(
+    base: &Url,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "package",
+            project.as_str(),
+            package.as_str(),
+            "expanded-blob",
         ],
     )
 }

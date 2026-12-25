@@ -13,12 +13,15 @@ use obsr_model::types::{FlagKind, FlagState, PackageName, ProjectName, Rev, SrcM
 use obsr_model::xml::{Link, link::LinkPatch};
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::collaboration::MutationPreview;
-use obsr_storage_client::v1::{ExpandRequest, ExpandService, ExpandServiceState, LinkHop};
+use obsr_storage_client::v1::{
+    ExpandRequest, ExpandService, ExpandServiceState, ExpansionPin, HopPin, LinkHop,
+};
 use sqlx::PgConnection;
 
 use super::super::snapshot::{self, Guards, PackageRows, Selection};
 use super::{
-    SrcstoreState, blob, corrupt_tree, database_error, digest_marker, expanded_error_markers, files,
+    SrcstoreState, blob, corrupt_tree, database_error, digest_marker, expanded_error_markers,
+    expansion_changed, files,
 };
 use crate::link::spec::{self, TargetRef};
 use crate::manifest::{link_digest, tree_digest};
@@ -252,24 +255,36 @@ pub(in crate::srcstore) struct Resolution {
     pub(in crate::srcstore) hops: Vec<LinkHop>,
     pub(in crate::srcstore) source: Option<(Option<Rev>, SrcMd5)>,
     pub(in crate::srcstore) service: Option<ExpandService>,
+    pub(super) pins: Vec<HopPin>,
 }
 
 #[derive(Default)]
-struct Trace {
+struct Trace<'a> {
     hops: Vec<LinkHop>,
     service: Option<ExpandService>,
     source: Option<(Option<Rev>, SrcMd5)>,
+    pins: Pins<'a>,
+    discovered: Vec<HopPin>,
 }
 
-impl Trace {
+impl Trace<'_> {
     fn finish(self, outcome: Outcome) -> Resolution {
         Resolution {
             outcome,
             hops: self.hops,
             service: self.service,
             source: self.source,
+            pins: self.discovered,
         }
     }
+}
+
+#[derive(Default)]
+enum Pins<'a> {
+    #[default]
+    Untracked,
+    Discover,
+    Replay(&'a [HopPin]),
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +342,26 @@ pub(in crate::srcstore) async fn snapshot_chain(
     Ok(trace.finish(outcome))
 }
 
+pub(in crate::srcstore) async fn snapshot_chain_pure(
+    state: &SrcstoreState,
+    node: Node,
+    linkrev: Option<&str>,
+    pins: Option<&[HopPin]>,
+    guards: &mut Guards,
+) -> Result<Resolution, ApiError> {
+    let mut trace = Trace {
+        pins: pins.map_or(Pins::Discover, Pins::Replay),
+        ..Trace::default()
+    };
+    let outcome = walk(state, node, linkrev, Purpose::Published, &mut trace, guards).await?;
+    if let Some(pins) = pins
+        && (!matches!(outcome, Outcome::Ready(_)) || trace.discovered.len() != pins.len())
+    {
+        return Err(expansion_changed());
+    }
+    Ok(trace.finish(outcome))
+}
+
 pub(super) async fn draft_chain(
     state: &SrcstoreState,
     project: &ProjectName,
@@ -375,7 +410,7 @@ async fn walk(
     mut node: Node,
     linkrev: Option<&str>,
     purpose: Purpose<'_>,
-    trace: &mut Trace,
+    trace: &mut Trace<'_>,
     guards: &mut Guards,
 ) -> Result<Outcome, ApiError> {
     let mut pinned = if matches!(purpose, Purpose::Published) {
@@ -455,8 +490,12 @@ async fn walk(
         );
         let missingok = link.missingok.is_some();
         let check_access = missingok || (link.package.is_none() && project != node.project);
+        let expected = match trace.pins {
+            Pins::Replay(pins) => Some(pins.get(links.len()).ok_or_else(expansion_changed)?),
+            _ => None,
+        };
         let override_revision = linkrev.filter(|_| links.is_empty());
-        let revision = match pinned.as_ref() {
+        let revision = match expected.map(|hop| &hop.tree).or(pinned.as_ref()) {
             Some(checksum) => TargetRef::Tree(checksum.clone()),
             None => {
                 let declared = link.rev.as_ref().map(|rev| rev.as_str());
@@ -481,7 +520,7 @@ async fn walk(
             revision,
             check_access,
             missingok,
-            pinned: pinned.is_some(),
+            pinned: expected.is_some() || pinned.is_some(),
         };
         let mut target_node = match target.resolve(state, purpose, guards).await? {
             Ok(node) => node,
@@ -498,7 +537,14 @@ async fn walk(
                 target.package
             )));
         }
-        if let Some(checksum) = &pinned
+        if let Some(hop) = expected {
+            if hop.project != target_node.project
+                || hop.package != target_node.package
+                || hop.package_id != target_node.id
+            {
+                return Err(expansion_changed());
+            }
+        } else if let Some(checksum) = &pinned
             && checksum != &target_node.srcmd5
         {
             return Ok(Outcome::LinkError(format!(
@@ -508,7 +554,8 @@ async fn walk(
         }
         // OBS getrev_local returns no vrev for a checksum (including a
         // baserev selected by linkrev=base). Replaying /LINK is not a selector.
-        let by_checksum = pinned.is_none() && matches!(target.revision, TargetRef::Tree(_));
+        let by_checksum = expected.is_some()
+            || (pinned.is_none() && matches!(target.revision, TargetRef::Tree(_)));
         pinned = target_node.unpin(state, guards).await?;
         let baserev = link
             .baserev
@@ -521,6 +568,17 @@ async fn walk(
         // Draft inputs may still use the exact original if its service is
         // unavailable, matching OBS's ignoreserviceerrors behavior.
         let service = target_node.resolve_service(state, guards).await?;
+        if !matches!(trace.pins, Pins::Untracked) {
+            if expected.is_some_and(|hop| hop.tree != target_node.srcmd5) {
+                return Err(expansion_changed());
+            }
+            trace.discovered.push(HopPin {
+                project: target_node.project.clone(),
+                package: target_node.package.clone(),
+                package_id: target_node.id,
+                tree: target_node.srcmd5.clone(),
+            });
+        }
         trace.hops.push(LinkHop {
             project: target_node.project.clone(),
             package: target_node.package.clone(),
@@ -652,6 +710,72 @@ pub(super) async fn root(
         srcmd5.clone(),
         entries,
         revision,
+    ))
+}
+
+pub(super) async fn root_pure(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    srcmd5: &SrcMd5,
+    pin: Option<&ExpansionPin>,
+    guards: &mut Guards,
+) -> Result<Node, ApiError> {
+    let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
+    let id = snapshot::lookup_package_exact(&mut conn, project, package, guards).await?;
+    if pin.is_some_and(|pin| Some(pin.package_id) != id || &pin.srcmd5 != srcmd5) {
+        return Err(expansion_changed());
+    }
+    let project_row = state.require_owner(guards.project_identity(project).cloned())?;
+    let id = id.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "package_not_found",
+            "source package not found",
+        )
+    })?;
+    let mut entries = PgSources
+        .get_tree(&mut conn, id, srcmd5)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| {
+            if pin.is_some() {
+                expansion_changed()
+            } else {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "tree_not_found",
+                    "source tree not found",
+                )
+            }
+        })?;
+    let mut digest = srcmd5.clone();
+    if let Some(pin) = pin
+        && pin.xsrcmd5 != digest
+        && digest_marker(&entries, PseudoEntry::Service).is_some()
+        && let Some(expanded) = PgSources
+            .get_tree(&mut conn, id, &pin.xsrcmd5)
+            .await
+            .map_err(database_error)?
+        && digest_marker(&expanded, PseudoEntry::Link).is_some()
+        && digest_marker(&expanded, PseudoEntry::Local).as_ref() == Some(srcmd5)
+    {
+        // A published pre-service expansion is an immutable snapshot of the
+        // marked input, not a request to use the service's eventual output.
+        entries = expanded;
+        digest = pin.xsrcmd5.clone();
+    }
+    let selector = Selection::Tree(digest.clone());
+    let input = snapshot::read_revision(&mut conn, id, &selector).await?;
+    guards.revision(id, &selector, &input);
+    Ok(Node::new(
+        project.clone(),
+        package.clone(),
+        Some(id),
+        project_row.src_shard_id,
+        digest,
+        entries,
+        input.revision,
     ))
 }
 

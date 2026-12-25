@@ -9,7 +9,7 @@ use obsr_db::source::project_services::{NewProjectService, ProjectServiceRevisio
 use obsr_db::source::projects::{Project, ProjectMetaSpec};
 use obsr_db::source::services::RunState;
 use obsr_model::service::ServiceMark;
-use obsr_model::types::{FileName, Login, PackageName, ProjectName, Rev};
+use obsr_model::types::{FileName, Login, Md5, PackageName, ProjectName, Rev};
 use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem};
 use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{Directory, RevisionList, services as service_xml};
@@ -22,10 +22,10 @@ use obsr_storage_client::{ClientError, StorageClient};
 
 use super::{
     BlobInfo, BlobRead, ByteRange, CommitAccess, CommitCandidate, CommitOptions, CommitTarget,
-    DeleteOptions, FileDownload, FileListCommit, FileUpload, MetaRenderer, MetaUpdate, ReadOptions,
-    ServiceAccess, SourceErrorKind, SourceFuture, SourceService, SourceServiceError, SourceStream,
-    UploadFile, UploadTarget, build_error, collaboration, deletion, listing, metadata, release,
-    services,
+    DeleteOptions, ExpansionPin, FileDownload, FileListCommit, FileUpload, MetaRenderer,
+    MetaUpdate, PureDirectory, PureRead, ReadOptions, ServiceAccess, SourceErrorKind, SourceFuture,
+    SourceService, SourceServiceError, SourceStream, UploadFile, UploadTarget, build_error,
+    collaboration, deletion, listing, metadata, release, services,
 };
 use crate::backend::service_storage_client;
 
@@ -473,6 +473,21 @@ impl SourceService for BackendSourceService {
             &self.storage,
             request,
             access,
+            collaboration::DiffMode::Persist,
+        ))
+    }
+
+    fn diff_sources_pure<'a>(
+        &'a self,
+        request: collaboration::DiffOptions,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, collaboration::SourceDiff> {
+        Box::pin(collaboration::diff(
+            &self.db,
+            &self.storage,
+            request,
+            access,
+            collaboration::DiffMode::Pure,
         ))
     }
 
@@ -642,6 +657,23 @@ impl SourceService for BackendSourceService {
         ))
     }
 
+    fn list_files_pure<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: &'a PureRead,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, PureDirectory> {
+        Box::pin(listing::list_files_pure(
+            &self.db,
+            &self.storage,
+            project,
+            package,
+            options,
+            access,
+        ))
+    }
+
     fn get_project_services<'a>(
         &'a self,
         project: &'a ProjectName,
@@ -795,6 +827,22 @@ impl SourceService for BackendSourceService {
             &self.storage,
             project,
             package,
+            None,
+        ))
+    }
+
+    fn build_source_error_pure<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, Option<String>> {
+        Box::pin(build_error::build_source_error(
+            &self.db,
+            &self.storage,
+            project,
+            package,
+            Some(access),
         ))
     }
 
@@ -821,6 +869,26 @@ impl SourceService for BackendSourceService {
             package,
             name,
             options,
+            range,
+        ))
+    }
+
+    fn open_file_pure<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        name: &'a FileName,
+        pin: &'a ExpansionPin,
+        md5: &'a Md5,
+        range: Option<ByteRange>,
+    ) -> SourceFuture<'a, FileDownload> {
+        Box::pin(listing::open_file_pure(
+            &self.storage,
+            project,
+            package,
+            name,
+            pin,
+            md5,
             range,
         ))
     }

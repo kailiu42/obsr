@@ -11,7 +11,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::super::routes::{lower_hex, package_dir, store_error};
 use super::blob::{self, Blob, hex_bytes};
-use super::{Expanded, SrcstoreState, Step, corrupt_tree};
+use super::{Expanded, Origin, Origins, PureTree, SrcstoreState, Step, corrupt_tree};
 use crate::link::{self, patch, patchspec, spec};
 
 pub(super) const MAX_TEXT_BYTES: u64 = patch::MAX_BYTES as u64;
@@ -96,10 +96,11 @@ async fn write_file(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum Location {
     Local,
     Target,
+    Origin(Origin),
 }
 
 struct File {
@@ -125,6 +126,18 @@ impl File {
             md5: &self.md5,
             sha256: &self.sha256,
             size: self.size,
+        }
+    }
+
+    fn generated(data: Vec<u8>) -> Self {
+        let size = data.len() as u64;
+        let md5 = lower_hex(&md5::Md5::digest(&data));
+        let sha256 = lower_hex(&Sha256Hasher::digest(&data));
+        Self {
+            location: Location::Origin(Origin::Generated(data.into())),
+            md5: md5.parse().expect("16 digest bytes form an MD5"),
+            sha256: sha256.parse().expect("32 digest bytes form a SHA-256"),
+            size,
         }
     }
 }
@@ -153,7 +166,7 @@ fn real_files(entries: impl IntoIterator<Item = TreeEntry>, location: Location) 
             } => Some((
                 name,
                 File {
-                    location,
+                    location: location.clone(),
                     md5,
                     sha256,
                     size,
@@ -176,26 +189,39 @@ pub(super) async fn apply(
         workspace,
         local: &step.local,
         target,
+        mode: Mode::Persist,
     };
-    // Service markers describe the individual inputs, not the merged tree.
-    let mut local = real_files(step.local.entries.iter().cloned(), Location::Local);
-    let mut target = real_files(target_entries, Location::Target);
-    let local_services = local
-        .keys()
-        .any(|name| name.as_str().starts_with("_service"));
-    if local_services {
-        hide_service_files(&mut target);
-    }
-    let result = if let Some(base) = &step.branch_base {
-        cx.branch(base, local, target, local_services).await?
-    } else {
-        local.remove("_link");
-        cx.overlay(&step.spec, local, target).await?
-    };
-    match result {
+    let target = real_files(target_entries, Location::Target);
+    match cx.apply(step, target).await? {
         Ok(files) => cx.materialize(files).await.map(Ok),
         Err(error) => Ok(Err(error)),
     }
+}
+
+pub(super) async fn apply_pure(
+    state: &SrcstoreState,
+    step: &Step,
+    target: &super::resolve::Node,
+    (entries, origins): &PureTree,
+) -> Result<Result<PureTree, String>, ApiError> {
+    let cx = Worktree {
+        state,
+        workspace: Workspace::acquire().await,
+        local: &step.local,
+        target,
+        mode: Mode::Pure,
+    };
+    let mut target = real_files(entries.iter().cloned(), Location::Target);
+    for (name, file) in &mut target {
+        let origin = origins
+            .get(name)
+            .ok_or_else(|| corrupt_tree("pure expansion file lacks an origin"))?;
+        file.location = Location::Origin(origin.clone());
+    }
+    Ok(cx
+        .apply(step, target)
+        .await?
+        .map(|files| cx.pure_tree(files)))
 }
 
 fn hide_service_files(files: &mut Files) {
@@ -207,21 +233,76 @@ fn hide_service_files(files: &mut Files) {
     });
 }
 
+enum Mode {
+    Persist,
+    Pure,
+}
+
 struct Worktree<'a> {
     state: &'a SrcstoreState,
     workspace: Workspace,
     local: &'a super::resolve::Node,
     target: &'a super::resolve::Node,
+    mode: Mode,
 }
 
 impl Worktree<'_> {
+    async fn apply(
+        &self,
+        step: &Step,
+        mut target: Files,
+    ) -> Result<Result<Files, String>, ApiError> {
+        // Service markers describe the individual inputs, not the merged tree.
+        let mut local = real_files(step.local.entries.iter().cloned(), Location::Local);
+        let local_services = local
+            .keys()
+            .any(|name| name.as_str().starts_with("_service"));
+        if local_services {
+            hide_service_files(&mut target);
+        }
+        if let Some(base) = &step.branch_base {
+            self.branch(base, local, target, local_services).await
+        } else {
+            local.remove("_link");
+            self.overlay(&step.spec, local, target).await
+        }
+    }
+
+    fn pure_tree(&self, files: Files) -> PureTree {
+        let mut entries = Vec::with_capacity(files.len() + 2);
+        let mut origins = Origins::new();
+        for (name, file) in files {
+            let File {
+                location,
+                md5,
+                sha256,
+                size,
+            } = file;
+            let origin = match location {
+                Location::Origin(origin) => origin,
+                Location::Local => Origin::stored(self.local),
+                Location::Target => Origin::stored(self.target),
+            };
+            origins.insert(name.clone(), origin);
+            entries.push(TreeEntry::File {
+                name,
+                md5,
+                sha256,
+                size,
+            });
+        }
+        (entries, origins)
+    }
+
     async fn materialize(self, files: Files) -> Result<Vec<TreeEntry>, ApiError> {
         let mut entries = Vec::with_capacity(files.len() + 2);
         let local_shard = self.state.shard().id.0;
         let dirs = (self.local.shard == local_shard
             && self.target.shard == local_shard
             && self.local.package != self.target.package
-            && files.values().any(|file| file.location == Location::Target))
+            && files
+                .values()
+                .any(|file| matches!(file.location, Location::Target)))
         .then(|| {
             Ok::<_, ApiError>((
                 package_dir(&self.target.package)?,
@@ -230,15 +311,11 @@ impl Worktree<'_> {
         })
         .transpose()?;
         for (name, file) in files {
-            let needs_stage = match file.location {
-                Location::Local => false,
-                Location::Target => {
-                    self.local.shard != self.target.shard
-                        || self.local.package != self.target.package
-                }
-            };
+            let needs_stage = matches!(file.location, Location::Target)
+                && (self.local.shard != self.target.shard
+                    || self.local.package != self.target.package);
             if let Some((source, destination)) = &dirs
-                && file.location == Location::Target
+                && matches!(file.location, Location::Target)
             {
                 self.state
                     .volume()
@@ -253,7 +330,7 @@ impl Worktree<'_> {
             } else if needs_stage {
                 blob::stage(
                     self.state,
-                    self.location(file.location),
+                    self.target.location(),
                     self.local.location(),
                     file.blob(&name),
                 )
@@ -265,24 +342,26 @@ impl Worktree<'_> {
     }
 
     async fn load(&self, name: &FileName, file: &File) -> Result<Option<Vec<u8>>, ApiError> {
-        blob::read(
-            self.state,
-            self.location(file.location),
-            file.blob(name),
-            MAX_TEXT_BYTES,
-        )
-        .await
-    }
-
-    fn location(&self, location: Location) -> blob::Location<'_> {
-        match location {
+        let location = match &file.location {
             Location::Local => self.local.location(),
             Location::Target => self.target.location(),
-        }
+            Location::Origin(Origin::Stored {
+                project,
+                package,
+                shard,
+            }) => blob::Location::project(project, package, *shard),
+            Location::Origin(Origin::Generated(data)) => {
+                return Ok((file.size <= MAX_TEXT_BYTES).then(|| data.to_vec()));
+            }
+        };
+        blob::read(self.state, location, file.blob(name), MAX_TEXT_BYTES).await
     }
 
     async fn write(&self, name: &FileName, data: Vec<u8>) -> Result<File, ApiError> {
-        write_file(self.state, self.local, name, data).await
+        match self.mode {
+            Mode::Persist => write_file(self.state, self.local, name, data).await,
+            Mode::Pure => self.workspace.compute(move || File::generated(data)).await,
+        }
     }
 
     async fn overlay(

@@ -15,7 +15,7 @@ use obsr_storage_client::v1::collaboration::{
 use super::SrcstoreState;
 use super::collaboration::{bad, command_failure, conflict, hash, is_link, selector};
 use super::diff::{self, DiffEntry, DiffSide, DiffTree};
-use super::snapshot::{self, Guards, Selection, View};
+use super::snapshot::{self, DiffMode, Guards, Selection, View};
 use super::state::{database_error, not_found};
 
 pub(super) async fn command(
@@ -23,13 +23,34 @@ pub(super) async fn command(
     State(state): State<SrcstoreState>,
     request: Result<Json<DiffRequest>, JsonRejection>,
 ) -> Result<Json<DiffResponse>, ApiError> {
-    let Json(request) =
-        request.map_err(|_| bad("invalid_command", "invalid source diff request"))?;
-    run(&state, request).await.map(Json)
+    command_with_mode(&state, request, DiffMode::Persist).await
 }
 
-async fn run(state: &SrcstoreState, request: DiffRequest) -> Result<DiffResponse, ApiError> {
+pub(super) async fn command_pure(
+    _caller: ServiceCaller,
+    State(state): State<SrcstoreState>,
+    request: Result<Json<DiffRequest>, JsonRejection>,
+) -> Result<Json<DiffResponse>, ApiError> {
+    command_with_mode(&state, request, DiffMode::Pure).await
+}
+
+async fn command_with_mode(
+    state: &SrcstoreState,
+    request: Result<Json<DiffRequest>, JsonRejection>,
+    mode: DiffMode,
+) -> Result<Json<DiffResponse>, ApiError> {
+    let Json(request) =
+        request.map_err(|_| bad("invalid_command", "invalid source diff request"))?;
+    run(state, request, mode).await.map(Json)
+}
+
+async fn run(
+    state: &SrcstoreState,
+    request: DiffRequest,
+    mode: DiffMode,
+) -> Result<DiffResponse, ApiError> {
     let mut trace = Trace {
+        mode,
         capture_reads: request.approved.is_none(),
         ..Trace::default()
     };
@@ -95,6 +116,7 @@ async fn run(state: &SrcstoreState, request: DiffRequest) -> Result<DiffResponse
 
 #[derive(Default)]
 struct Trace {
+    mode: DiffMode,
     capture_reads: bool,
     source: Vec<Guards>,
     metadata: Vec<MetaSelection>,
@@ -195,7 +217,7 @@ struct MetaFiles {
 
 struct Side {
     name: SourcePackage,
-    snapshot: Option<snapshot::Snapshot>,
+    snapshot: Option<snapshot::ReadSnapshot>,
     meta: Option<MetaFiles>,
     rev: String,
     digest: SrcMd5,
@@ -263,7 +285,7 @@ impl Side {
 
     fn loaded(
         name: &SourcePackage,
-        snapshot: Option<snapshot::Snapshot>,
+        snapshot: Option<snapshot::ReadSnapshot>,
         missing_ok: bool,
         link_target: bool,
     ) -> Result<Self, ApiError> {
@@ -582,7 +604,7 @@ async fn side(
 ) -> Result<Side, ApiError> {
     let mut guards = Guards::default();
     let zero = is_zero(selection);
-    let snapshot = snapshot::read_guarded(
+    let snapshot = snapshot::read_snapshot(
         state,
         &name.project,
         &name.package,
@@ -590,6 +612,7 @@ async fn side(
         if zero { View::Raw } else { view },
         if zero { None } else { linkrev },
         &mut guards,
+        trace.mode,
     )
     .await;
     if trace.capture_reads {
