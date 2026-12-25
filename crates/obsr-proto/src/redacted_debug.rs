@@ -2,10 +2,12 @@ use std::fmt;
 
 use crate::builder::v1::{BuildSpec, Capabilities, File, Hello, Log, Start};
 use crate::worker::v1::{
-    AssignJob, CommitResultRequest, JobProgress, LeaseRenewed, ResourceTelemetry, YoctoBlocked,
-    YoctoBuildArtifact, YoctoBuildOutput, YoctoFailed, YoctoInputRef, YoctoLayerSnapshot,
-    YoctoSucceeded, YoctoTask, YoctoUnitResult, yocto_unit_result,
+    AssignJob, CommitResultRequest, JobProgress, LeaseRenewed, ResourceTelemetry,
+    YoctoBitbakeSnapshot, YoctoBlocked, YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution,
+    YoctoFailed, YoctoInputRef, YoctoLayerSnapshot, YoctoSucceeded, YoctoTask, YoctoUnitResult,
+    yocto_unit_result,
 };
+use crate::yocto::is_context_digest;
 
 impl fmt::Debug for AssignJob {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,6 +59,7 @@ impl fmt::Debug for YoctoTask {
             .field("unit_count", &self.units.len())
             .field("layer_count", &self.layers.len())
             .field("input_count", &self.inputs.len())
+            .field("execution", &self.execution)
             .finish_non_exhaustive()
     }
 }
@@ -64,6 +67,30 @@ impl fmt::Debug for YoctoTask {
 impl fmt::Debug for YoctoLayerSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("YoctoLayerSnapshot")
+            .field("snapshot_id", &self.snapshot_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoExecution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("YoctoExecution");
+        debug.field("release", &self.release());
+        if is_context_digest(&self.context_digest) {
+            debug.field("context_digest", &self.context_digest);
+        }
+        debug
+            .field("target_count", &self.targets.len())
+            .field("revision_count", &self.revisions.len())
+            .field("domain_chain", &self.domain_chain)
+            .field("local_conf_bytes", &self.local_conf.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoBitbakeSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoBitbakeSnapshot")
             .field("snapshot_id", &self.snapshot_id)
             .finish_non_exhaustive()
     }

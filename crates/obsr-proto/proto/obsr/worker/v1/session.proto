@@ -223,6 +223,8 @@ message YoctoTask {
   // Pinned snapshots in layer order.
   repeated YoctoLayerSnapshot layers = 5;
   repeated YoctoInputRef inputs = 6;
+  // Required for schema version 1. An assignment without it is incomplete.
+  YoctoExecution execution = 7;
 }
 
 enum YoctoMode {
@@ -239,6 +241,46 @@ message YoctoLayerSnapshot {
   string commit = 2;
   // The immutable snapshot identity scoped by project.
   int64 snapshot_id = 3;
+  // Fixed name under /obsr/layers, shared by planner and worker.
+  string mount = 4;
+  // Layer root relative to the snapshot tree. Empty means the tree root.
+  string subdir = 5;
+}
+
+message YoctoExecution {
+  YoctoRelease release = 1;
+  // OCI manifest digest: sha256:<64 lowercase hex digits>.
+  string executor_image = 2;
+  // Frozen context digest: 64 lowercase hex digits, for audit only.
+  string context_digest = 3;
+  YoctoBitbakeSnapshot bitbake = 4;
+  string machine = 5;
+  string distro = 6;
+  // UTF-8, at most 65536 bytes. Do not log.
+  string local_conf = 7;
+  // Ordered list of 1–256 BitBake targets.
+  repeated string targets = 8;
+  // BitBake PN to fixed Git commit, including resolved AUTOREV revisions.
+  map<string, string> revisions = 9;
+  // Name of the image's bundled oe-core project; defaults to obsr:oe-core.
+  optional string core_project = 10;
+  // Trust domain IDs in lookup order, starting with the job's write domain
+  // and following ancestors toward the root.
+  repeated int64 domain_chain = 11;
+}
+
+message YoctoBitbakeSnapshot {
+  string project = 1;
+  // Resolved Git object ID.
+  string commit = 2;
+  // The immutable snapshot identity scoped by project.
+  int64 snapshot_id = 3;
+}
+
+enum YoctoRelease {
+  YOCTO_RELEASE_UNSPECIFIED = 0;
+  YOCTO_RELEASE_KIRKSTONE = 1;
+  YOCTO_RELEASE_SCARTHGAP = 2;
 }
 
 message YoctoInputRef {

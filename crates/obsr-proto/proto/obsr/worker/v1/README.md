@@ -164,11 +164,12 @@ to a peer that does not meet both requirements, including on resume.
 - `AssignJob.yocto_task` replaces, and must not accompany, ordinary `buildinfo`.
   It identifies the schema version, positive plan ID, execution mode, OBS
   build units (including flavors), ordered immutable layer snapshots, and
-  immutable cache inputs. A layer snapshot is identified by its project and
-  snapshot ID, not its Git commit alone. Cache inputs identify a trust
-  domain, object kind, relative path, and SHA-256; they are not arbitrary
-  URLs or grants. Verify retrieved bytes before use. The ordinary resource
-  grant and lease rules still apply.
+  immutable cache inputs. Its `execution` field carries the frozen build
+  context selected by the dispatcher, not values inferred from a plan report.
+  A layer snapshot is identified by its project and snapshot ID, not its Git
+  commit alone. Cache inputs identify a trust domain, object kind, relative
+  path, and SHA-256; they are not arbitrary URLs or grants. Verify retrieved
+  bytes before use. The ordinary resource grant and lease rules still apply.
 - `SessionRequest.job_progress` is optional and may be coalesced or dropped.
   Report progress only for a Yocto task the session actually received, with
   its current job, attempt, lease, and an assigned unit. Advance the sequence
@@ -193,6 +194,73 @@ to a peer that does not meet both requirements, including on resume.
 Never fall back to an ordinary single-package commit for a Yocto job or
 silently ignore a Yocto result on a non-Yocto job. Until Yocto import is
 available, reject the commit rather than publish ordinary results.
+
+### Yocto execution context
+
+Dispatcher and worker use `obsr_proto::yocto::validate_task` to check the
+payload. Old revision 3 messages still decode, but a Yocto task without
+`execution` is incomplete. For any invalid task, the worker sends
+`RejectJob(REJECT_REASON_INVALID_GRANT)` before `JobStarted`; do not run the
+runner or call `CommitResult`.
+
+- `schema_version` must be `1`, `plan_id` positive, and `mode` either `BATCH`
+  or `PRECISE`. The `units` list must be nonempty, with nonempty, distinct
+  entries. Units are OBS identifiers, not BitBake targets.
+- `release` must be `KIRKSTONE` or `SCARTHGAP`. `executor_image` is an OCI
+  **manifest** digest (`sha256:` followed by 64 lowercase hex digits).
+  `context_digest` is the frozen `yocto_contexts.digest` (64 lowercase hex
+  digits, no prefix); it is for audit, not recomputation or authorization.
+- All snapshot IDs are positive; snapshot commits and `revisions` values
+  are 40 lowercase hex digits. Projects, including `bitbake.project` and the
+  optional `core_project`, match `[A-Za-z0-9_+][A-Za-z0-9_.+:-]*`.
+- `machine`, `distro`, `mount`, revision keys (BitBake PN), and each `subdir`
+  segment match `[A-Za-z0-9_+][A-Za-z0-9_.+-]*`. There are at most 256 layers
+  with distinct projects and distinct mounts. No layer project may equal
+  `core_project` (default `obsr:oe-core`). An empty `subdir` names the tree
+  root; otherwise it is a `/`-separated path with no leading or trailing `/`,
+  empty segments, `.` or `..`.
+- `targets` contains 1–256 distinct entries matching
+  `[A-Za-z0-9_+][A-Za-z0-9_./+:-]*`, with no `..` segment or trailing `/`.
+  The identifier patterns above are limited to 255 bytes per identifier;
+  `subdir` as a whole is limited to 1024 bytes. `revisions` has at most 4096
+  entries; `local_conf` is UTF-8 and limited to 65,536 bytes. Never log its
+  contents. The runner separately enforces OBSR-managed BitBake variables.
+- `domain_chain` contains 1–16 distinct positive IDs in order from the job's
+  domain to the root. Each input must name a domain on that chain, a known
+  kind (`SSTATE`, `DOWNLOAD`, `PLAN`, or `ATTRIBUTION`), a relative object
+  path, and a 64-digit lowercase hex SHA-256 of the object.
+
+Use the same frozen inputs and sandbox paths as the planner (RFC-0005 §8.1).
+The worker uses `release` to select its executor configuration and must match
+the local image's manifest digest to `executor_image`. Neither field is sent
+in the runner JSON. Construct the runner's `build` request as follows:
+
+| Runner field | Source |
+| --- | --- |
+| `schema_version` | `YoctoTask.schema_version` (`1`) |
+| `bitbake_commit` | `execution.bitbake.commit` |
+| `core_project` | `execution.core_project` when present; otherwise omit |
+| `machine`, `distro`, `targets`, `local_conf`, `revisions` | Corresponding `execution` fields, unchanged |
+| `layers` | `{project, mount, subdir, commit}` for each `YoctoTask.layers` entry in order; convert an empty `subdir` to `"."` |
+| `units` | `YoctoTask.units` |
+| `jobs` | `AssignJob.grant.jobs`, or the worker's local static configuration if the grant is absent |
+| `cache` | Worker-owned relays (`sstate`, `hashserv`, `prserv`), as `{"unix":"<filename>"}` under `/obsr/sockets` or `{"vsock":<port>}` on host CID 2; omit `parse` |
+| `proxy`, `proxy_ca` | Omit for `build` |
+
+The bundled oe-core is not in `layers`. Mount each layer's snapshot tree
+read-only at `/obsr/layers/<mount>`. Stage the BitBake snapshot tree at
+`/obsr/bitbake/source` with its verified commit in `/obsr/bitbake/commit`,
+and mount the parent `/obsr/bitbake` read-only. Do not expose credentials to
+the runner.
+
+The capability must grant each layer and BitBake snapshot via the exact
+`LayerGrant{project, snapshot_id}`. Every domain in `domain_chain` requires
+`CacheGrant` read access; the first also requires write access. Check pinned
+sstate objects in `inputs` before looking for sstate in chain order. Use only
+the first domain for sstate writes and bbserv. Payload validation does not
+confer grants or prove ancestry. The dispatcher must use the authoritative
+chain and refuse to dispatch if the required grants exceed the capability
+limits (256 grants combined or 8 KiB per token).
 
 ## Job RPCs
 
