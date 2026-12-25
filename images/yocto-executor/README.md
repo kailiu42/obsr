@@ -1,0 +1,108 @@
+# Yocto executor image and runner
+
+The kirkstone and scarthgap releases pair a pinned oe-core tree with a pinned
+BitBake. Use the OCI manifest digest from `build.sh`'s output for a container
+execution, or the kernel, initramfs and read-only rootfs from the same manifest
+for a KVM execution. The runner is a standalone GPL-2.0-only subprocess; neither
+BitBake nor the runner is linked into the OBSR binaries.
+
+## Job interface
+
+Invoke the image with `resolve`, `plan`, `fetch`, or `build`. Pass one UTF-8 JSON
+object on stdin. The image determines the release; a request cannot change it.
+
+```json
+{
+  "schema_version": 1,
+  "core_project": "Yocto:oe-core",
+  "machine": "qemux86-64",
+  "distro": "nodistro",
+  "layers": [
+    {"project": "Test:meta-demo", "mount": "demo", "subdir": "."}
+  ],
+  "targets": ["core-image-minimal"],
+  "local_conf": "",
+  "jobs": 8,
+  "revisions": {}
+}
+```
+
+The bundled oe-core `meta` comes first and uses the `core_project` name (default
+`obsr:oe-core`) in the report. Extra layers follow in the supplied order. Mount
+each source tree read-only at `/obsr/layers/<mount>`; `subdir` is relative to the
+source tree root (default `.`). Mount `/obsr/downloads` read-only, even when empty.
+Mount a fresh writable xfs/ext4 workspace on `/obsr/work` per job. `TOPDIR`,
+`TMPDIR`, `DL_DIR`, the layer and tool paths are identical between jobs.
+
+For KVM, attach the read-only rootfs as the first virtio disk and a fresh ext4
+job disk as the second. Start without a NIC, using the matching kernel and
+initramfs. Boot with `root=/dev/vda rootfstype=ext4 ro init=/opt/obsr/guest/init
+console=ttyS0 obsr.mode=build`. For each input share, set `obsr.share=NAME`
+and attach `obsr-NAME` as its virtiofs tag. Guest init reads `request.json`
+from the job disk and places the runner's stdout in `result.json`. It reports
+the runner's numeric exit status on the serial console before shutting down.
+
+- `resolve` produces a map of BitBake `PN` to resolved commit; pass the map as
+  `revisions` when planning and executing. The runner validates the effective
+  BitBake configuration, including generated revision overrides.
+- `plan` produces the `YoctoPlanOutput` JSON. The controller validates the
+  untrusted report before storing it as `plan.json.zst`. For change attribution,
+  optionally pass `previous` with the previous plan's `units`, `layers` and
+  `revisions`, a `sigdata` map (`unit` → `do_task` → input file under
+  `/obsr/previous`), and `layer_paths` (`project` → changed relative paths).
+  Include the current and previous layer `commit` fields to identify source
+  revision changes. Per-task signature inputs and differences are stored under
+  `/obsr/work/tmp/obsr-sigdata`. The report's dependency graph orders build
+  units, not individual tasks. When several units form a loop solely because
+  later packaging or SPDX tasks depend on each other, the plan retains the
+  declared build-provider prerequisites inside the loop and all edges outside
+  it. BitBake still uses the complete task graph for signatures and execution.
+- `fetch` accepts `downloads`, a map from BitBake `PN` to the requested
+  `downloads` records from the plan. An empty-string key selects the global
+  uninative archive. Only the regular files listed in the result can be
+  collected from `/obsr/work/downloads`. The runner rejects `gitsm://`: its
+  implicit submodules are not declared in `SRC_URI` and cannot be enumerated
+  from metadata in the offline planner.
+- `build` builds the passed targets together, keeping independent targets
+  running if one fails. Optional `units` restricts which OBSR units the job
+  may report. Artifact paths are relative to `/obsr/work/artifacts`.
+
+Exit zero means a complete report is available, not that every build unit
+succeeded. All four modes emit a single v1 JSON report on stdout; diagnostic
+output uses stderr. Do not trust the runner, a recipe, or a produced path when
+importing reports or uploading files. Scope cache and source permissions outside
+the sandbox, and never expose a host socket or credentials to the job.
+
+## Isolation and caches
+
+`plan` and `build` must run without external routes and must not receive an
+egress proxy. `resolve` and `fetch` require `proxy`, a job-specific HTTP(S) proxy
+URL without credentials. If `proxy_ca` is true, mount `/obsr/proxy/ca.pem`
+read-only with the system roots and the task CA. The proxy and network boundary
+enforce the source allowlist; a BitBake configuration variable is not a network
+boundary.
+
+`cache` optionally specifies `sstate`, `hashserv` or `prserv`. Each entry is
+either `{"unix":"example.sock"}` (beneath `/obsr/sockets`) or
+`{"vsock":1234}` (port on host CID 2). The runner listens only on loopback.
+`sstate` speaks HTTP with mirror paths relative to the configured endpoint;
+hashserv and PR service use the regular BitBake protocols. The caller must
+provide a read-only planning endpoint and enforce trust-domain ACLs. Without
+`hashserv`, BitBake starts a private job-local server.
+
+Enable `cache.parse: true` only for serialized plans within a single trust
+domain and mount the domain's writable parse cache at `/obsr/parse-cache`.
+Replacing the read-only layer tree at the same mount path without changing
+unmodified file inodes, timestamps and sizes preserves cache hits.
+
+## Verification
+
+From this directory, run `python3 -m unittest discover -s tests` for
+input/config checks. For each release, `./build.sh RELEASE` produces the
+manifest and OCI/VM files under `out/`. Before
+testing offline, populate the repository's Cargo cache (`cargo fetch --locked`
+from the repository root) and seed the archive with
+`sh tests/seed-uninative.sh RELEASE DOWNLOAD_MIRROR`. Then run
+`YOCTO_TEST_MIRROR=DOWNLOAD_MIRROR ./test-contract.sh RELEASE --network=none`.
+The harness passes runner output through the corresponding `obsr-model` Rust
+deserializer and does not permit an external network in the executor.

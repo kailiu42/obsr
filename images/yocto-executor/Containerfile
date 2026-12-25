@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS host-tools
+ARG APT_SNAPSHOT
+ARG KERNEL_ABI
+ARG KERNEL_PACKAGE_VERSION
+
+# APT still verifies the Ubuntu archive signatures. The build host's CA bundle
+# only bootstraps HTTPS for the minimal base, and is not installed in the image.
+RUN --mount=type=secret,id=bootstrap-ca \
+    set -eu; \
+    rm -f /etc/apt/sources.list.d/*; \
+    for suite in jammy jammy-updates jammy-security; do \
+        printf 'deb [check-valid-until=no signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s %s main universe\n' \
+            "$APT_SNAPSHOT" "$suite"; \
+    done >/etc/apt/sources.list; \
+    install -m 0644 /run/secrets/bootstrap-ca /tmp/obsr-bootstrap-ca.pem; \
+    printf 'Acquire::https::CaInfo "/tmp/obsr-bootstrap-ca.pem";\n' >/etc/apt/apt.conf.d/99-bootstrap-ca; \
+    mkdir -p /etc/initramfs-tools/conf.d; \
+    printf 'RESUME=none\n' >/etc/initramfs-tools/conf.d/resume; \
+    apt-get -o APT::Update::Error-Mode=any update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        acl attr build-essential ca-certificates chrpath cpio curl debianutils diffstat \
+        file gawk git iproute2 iputils-ping libacl1 libcap2-bin locales lz4 openssl \
+        python3 python3-git python3-jinja2 python3-pexpect python3-pip python3-subunit \
+        rsync socat texinfo time unzip wget xz-utils zstd \
+        busybox initramfs-tools kmod udev util-linux \
+        "linux-image-${KERNEL_ABI}=${KERNEL_PACKAGE_VERSION}" \
+        "linux-modules-${KERNEL_ABI}=${KERNEL_PACKAGE_VERSION}"; \
+    locale-gen en_US.UTF-8; \
+    printf 'MODULES=list\n' >/etc/initramfs-tools/conf.d/obsr; \
+    printf 'virtio_pci\nvirtio_blk\next4\n' >/etc/initramfs-tools/modules; \
+    update-initramfs -u -k "$KERNEL_ABI"; \
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/99-bootstrap-ca /tmp/obsr-bootstrap-ca.pem
+
+FROM host-tools AS upstream
+ARG OE_CORE_REPOSITORY
+ARG OE_CORE_COMMIT
+ARG BITBAKE_REPOSITORY
+ARG BITBAKE_COMMIT
+RUN --mount=type=secret,id=bootstrap-ca \
+    set -eu; \
+    export GIT_SSL_CAINFO=/run/secrets/bootstrap-ca; \
+    checkout() { \
+        git init -q /tmp/upstream; \
+        git -C /tmp/upstream fetch --quiet --depth=1 "$1" "$2"; \
+        test "$(git -C /tmp/upstream rev-parse FETCH_HEAD)" = "$2"; \
+        git -C /tmp/upstream checkout -q --detach FETCH_HEAD; \
+        rm -rf /tmp/upstream/.git; \
+        mv /tmp/upstream "$3"; \
+    }; \
+    mkdir -p /opt/obsr; \
+    checkout "$OE_CORE_REPOSITORY" "$OE_CORE_COMMIT" /opt/obsr/oe-core; \
+    checkout "$BITBAKE_REPOSITORY" "$BITBAKE_COMMIT" /opt/obsr/bitbake
+
+FROM host-tools AS executor
+ARG RELEASE
+ARG OE_CORE_COMMIT
+ARG BITBAKE_COMMIT
+LABEL org.opencontainers.image.title="OBSR Yocto executor" \
+      org.opencontainers.image.version="${RELEASE}" \
+      org.obsr.yocto.oe-core="${OE_CORE_COMMIT}" \
+      org.obsr.yocto.bitbake="${BITBAKE_COMMIT}"
+COPY --from=upstream /opt/obsr/ /opt/obsr/
+COPY runner/ /opt/obsr/runner/
+COPY guest/init /opt/obsr/guest/init
+RUN set -eu; \
+    test -f /opt/obsr/runner/main.py; \
+    chmod 0755 /opt/obsr/guest/init; \
+    groupadd --gid 1000 obsr; \
+    useradd --uid 1000 --gid 1000 --home-dir /obsr/work --no-create-home obsr; \
+    mkdir -p /obsr/layers /obsr/downloads /obsr/artifacts /obsr/previous \
+        /obsr/parse-cache /obsr/proxy /obsr/sockets /obsr/work; \
+    chown 1000:1000 /obsr/work; \
+    printf '%s\n' "$RELEASE" >/opt/obsr/release
+
+ENV HOME=/obsr/work LANG=en_US.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /obsr/work
+USER 1000:1000
+ENTRYPOINT ["/usr/bin/python3", "/opt/obsr/runner/main.py"]
