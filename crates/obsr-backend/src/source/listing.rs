@@ -214,17 +214,19 @@ async fn list_view(
     mut purpose: Purpose<'_>,
 ) -> Result<PureDirectory, SourceServiceError> {
     options.deferred.check()?;
-    let (directory, pin, read) = if options.meta {
+    let (directory, pin, read, effective_multibuild) = if options.meta {
         (
             meta_listing(db, project, package, options.rev.as_ref()).await?,
             None,
             Vec::new(),
+            None,
         )
     } else if package.as_str() == PROJECT_PACKAGE {
         (
             config_listing(db, project, package, options).await?,
             None,
             Vec::new(),
+            None,
         )
     } else {
         let tree = select(
@@ -237,7 +239,7 @@ async fn list_view(
         let digest = tree.digest.clone();
         let (tree, info) =
             resolve(db, storage, project, package, tree, options, &mut purpose).await?;
-        let (times, pin, read) = match purpose {
+        let (times, pin, read, effective_multibuild) = match purpose {
             Purpose::Pure { selection, .. } => {
                 let times = if tree.digest == digest {
                     ListingMtimes::Stored
@@ -263,18 +265,30 @@ async fn list_view(
                         "expanded source listing has no matching replay identity",
                     ));
                 }
-                (times, pin, std::mem::take(&mut selection.read))
+                let effective_multibuild = if is_effective_view(&tree, options.expand) {
+                    multibuild_file(&tree).map(|(_, name)| name.clone())
+                } else {
+                    None
+                };
+                (
+                    times,
+                    pin,
+                    std::mem::take(&mut selection.read),
+                    effective_multibuild,
+                )
             }
-            _ => (ListingMtimes::Stored, None, Vec::new()),
+            _ => (ListingMtimes::Stored, None, Vec::new(), None),
         };
         (
             tree.listing(storage, project, package, info, times).await?,
             pin,
             read,
+            effective_multibuild,
         )
     };
     Ok(PureDirectory {
         directory,
+        effective_multibuild,
         pin,
         read,
     })
@@ -494,10 +508,8 @@ pub(super) async fn open_file(
         &mut Purpose::Download,
     )
     .await?;
-    let index = if name.as_str() == MULTIBUILD
-        && (options.expand || matches!(tree.view, TreeView::Expanded { .. }))
-    {
-        multibuild_file(&tree)
+    let index = if name.as_str() == MULTIBUILD && is_effective_view(&tree, options.expand) {
+        multibuild_file(&tree).map(|(index, _)| index)
     } else {
         tree.files
             .iter()
@@ -649,21 +661,26 @@ fn blob_download(
     })
 }
 
-fn multibuild_file(tree: &Tree) -> Option<usize> {
+fn is_effective_view(tree: &Tree, expand: bool) -> bool {
+    expand || matches!(tree.view, TreeView::Expanded { .. })
+}
+
+fn multibuild_file(tree: &Tree) -> Option<(usize, &FileName)> {
     let mut serviced = matches!(tree.view, TreeView::Expanded { serviced: true });
     let mut plain = None;
-    let mut generated: Option<(usize, &str)> = None;
+    let mut generated: Option<(usize, &FileName)> = None;
     for (index, entry) in tree.files.iter().enumerate() {
         let TreeEntry::File { name, .. } = entry else {
             continue;
         };
         match name.as_str() {
-            MULTIBUILD => plain = Some(index),
+            MULTIBUILD => plain = Some((index, name)),
             "_service" => serviced = true,
-            name if name
-                .strip_prefix("_service:")
-                .is_some_and(|suffix| suffix.ends_with(":_multibuild"))
-                && generated.is_none_or(|(_, previous)| previous < name) =>
+            candidate
+                if candidate
+                    .strip_prefix("_service:")
+                    .is_some_and(|suffix| suffix.ends_with(":_multibuild"))
+                    && generated.is_none_or(|(_, previous)| previous.as_str() < candidate) =>
             {
                 generated = Some((index, name));
             }
@@ -671,11 +688,7 @@ fn multibuild_file(tree: &Tree) -> Option<usize> {
         }
     }
     // Match scheduler discovery in the already-selected effective tree.
-    if serviced {
-        generated.map(|(index, _)| index).or(plain)
-    } else {
-        plain
-    }
+    if serviced { generated.or(plain) } else { plain }
 }
 
 pub(super) async fn select(

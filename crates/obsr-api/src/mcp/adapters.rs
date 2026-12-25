@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+use super::ops::BackendAdapter;
 use crate::{
     app::AppState,
     auth::Principal,
@@ -47,14 +48,14 @@ type Params = BTreeMap<String, String>;
 
 pub(super) async fn execute(
     state: &AppState,
-    name: &str,
+    adapter: BackendAdapter,
     principal: Principal,
     subject: Subject,
     params: &BTreeMap<String, String>,
 ) -> Result<Response, StatusCode> {
     let subject = subject.uncached();
-    match name {
-        "project_services" => {
+    match adapter {
+        BackendAdapter::ProjectServices => {
             let definition = services::project_services(
                 state,
                 &subject,
@@ -69,13 +70,21 @@ pub(super) async fn execute(
             )
                 .into_response())
         }
-        "wait" | "source_service_events" => {
-            poll_services(state, &principal, &subject, params, name == "wait").await
+        BackendAdapter::Wait | BackendAdapter::SourceServiceEvents => {
+            poll_services(
+                state,
+                &principal,
+                &subject,
+                params,
+                adapter == BackendAdapter::Wait,
+            )
+            .await
         }
-        "project_result_events" => poll_results(state, &principal, &subject, params).await,
-        "stream_build_log" => poll_log(state, &principal, &subject, params).await,
-        "buildinfo_get" => saved_buildinfo(state, &subject, params).await,
-        _ => Err(StatusCode::NOT_FOUND),
+        BackendAdapter::ProjectResultEvents => {
+            poll_results(state, &principal, &subject, params).await
+        }
+        BackendAdapter::StreamBuildLog => poll_log(state, &principal, &subject, params).await,
+        BackendAdapter::BuildInfoGet => saved_buildinfo(state, &subject, params).await,
     }
 }
 

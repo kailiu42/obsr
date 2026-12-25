@@ -14,7 +14,7 @@ use obsr_backend::source::{
     collaboration::{DiffOptions, ReadObservation, SourcePackage},
 };
 use obsr_model::{
-    types::{FileName, LinkRev, Md5, PackageName, ProjectName, SrcMd5},
+    types::{FileName, LinkRev, Md5, PackageName, ProjectName, RevSpec, SrcMd5},
     xml::{
         Directory,
         directory::{DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo},
@@ -22,7 +22,10 @@ use obsr_model::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::pages::{Fetch, MAX_PIN, PIN_HEADER};
+use super::{
+    ops::SourceAdapter,
+    pages::{Fetch, MAX_PIN, PIN_HEADER},
+};
 use crate::{
     app::AppState,
     authz::{Denial, Subject},
@@ -45,7 +48,7 @@ const MISSING: StatusCode = StatusCode::NOT_FOUND;
 
 pub(super) async fn execute(
     state: &AppState,
-    name: &str,
+    adapter: SourceAdapter,
     subject: &Subject,
     params: &Params,
     fetch: Fetch,
@@ -55,31 +58,36 @@ pub(super) async fn execute(
         package: required(params, "package")?,
     };
     let subject = subject.uncached();
-    if matches!(name, "diff" | "linkdiff") {
-        let options = diff_options(params, target, name == "linkdiff")?;
-        return pure_diff(state, &subject, options)
-            .await
-            .map_err(api_status);
-    }
     let context = Source {
         state,
         subject: &subject,
         target: &target,
     };
     let rev = param(params, "rev");
-    let options = PureRead {
-        expand: flag(params, "expand")?,
-        linkrev: optional(params, "linkrev")?,
-        meta: flag(params, "meta")?,
-        ..PureRead::default()
+    let options = || -> Result<PureRead, StatusCode> {
+        Ok(PureRead {
+            expand: flag(params, "expand")?,
+            linkrev: optional(params, "linkrev")?,
+            meta: flag(params, "meta")?,
+            ..PureRead::default()
+        })
     };
-    match name {
-        "directory" | "list_files" => context.directory(rev, options, name == "list_files").await,
-        "get_file" | "get_source_file" => {
-            let file = param(params, "file").ok_or(BAD_INPUT)?;
-            context.file(file, rev, options, fetch).await
+    match adapter {
+        SourceAdapter::Diff | SourceAdapter::LinkDiff => {
+            let options = diff_options(params, target, adapter == SourceAdapter::LinkDiff)?;
+            pure_diff(state, &subject, options)
+                .await
+                .map_err(api_status)
         }
-        _ => Err(MISSING),
+        SourceAdapter::Directory | SourceAdapter::ListFiles => {
+            context
+                .directory(rev, options()?, adapter == SourceAdapter::ListFiles)
+                .await
+        }
+        SourceAdapter::GetFile | SourceAdapter::GetSourceFile => {
+            let file = param(params, "file").ok_or(BAD_INPUT)?;
+            context.file(file, rev, options()?, fetch).await
+        }
     }
 }
 
@@ -156,7 +164,7 @@ impl Source<'_> {
     }
 
     async fn require_root(&self, root: Root) -> Result<(), StatusCode> {
-        if self.root().await.map_err(stale_if_missing)? != root {
+        if self.root().await? != root {
             return Err(STALE);
         }
         Ok(())
@@ -260,10 +268,7 @@ impl Source<'_> {
             if fetch.if_match.as_deref().map(str::as_bytes) != Some(tag.as_bytes()) {
                 return Err(STALE);
             }
-            let download = self
-                .open(name, &pin, range)
-                .await
-                .map_err(stale_if_missing)?;
+            let download = self.open(&pin, range).await.map_err(stale_if_missing)?;
             return self.respond(&pin, download, encoded).await;
         }
         if fetch.if_match.is_some() || range.is_some() {
@@ -281,14 +286,34 @@ impl Source<'_> {
                 root,
                 md5: download.md5.clone(),
                 size: download.size,
-                target: FileTarget::Layer(snapshot),
+                target: FileTarget::Layer {
+                    snapshot,
+                    name: name.to_owned(),
+                },
             };
             let encoded = pin.encode()?;
             return self.respond(&pin, download, encoded).await;
         }
         let name: FileName = name.parse().map_err(|_| BAD_INPUT)?;
         let meta = options.meta;
+        if root.package.is_none() && name.as_str() == "_service" && !meta {
+            let rev = rev.map(str::parse).transpose().map_err(|_| BAD_INPUT)?;
+            let download = self.open_project_service(&name, &rev, range).await?;
+            let pin = FilePin {
+                root,
+                md5: download.md5.clone(),
+                size: download.size,
+                target: FileTarget::ProjectService { name, rev },
+            };
+            let encoded = pin.encode()?;
+            return self.respond(&pin, download, encoded).await;
+        }
         let listing = self.list(rev, options).await?;
+        let name = if name.as_str() == "_multibuild" {
+            listing.effective_multibuild.unwrap_or(name)
+        } else {
+            name
+        };
         let (md5, size) = listing
             .directory
             .items
@@ -305,6 +330,7 @@ impl Source<'_> {
                 return Err(STALE);
             }
             FileTarget::Source {
+                name,
                 pin,
                 read: listing.read.into_iter().map(Dependency::from).collect(),
             }
@@ -312,7 +338,7 @@ impl Source<'_> {
             let Some(DirectorySource::Digest(rev)) = listing.directory.srcmd5 else {
                 return Err(INTERNAL);
             };
-            FileTarget::Database { rev, meta }
+            FileTarget::Database { name, rev, meta }
         } else {
             return Err(MISSING);
         };
@@ -324,32 +350,45 @@ impl Source<'_> {
         };
         let encoded = pin.encode()?;
         self.require_root(root).await?;
-        let download = self
-            .open(name.as_str(), &pin, range)
-            .await
-            .map_err(stale_if_missing)?;
+        let download = self.open(&pin, range).await.map_err(stale_if_missing)?;
         self.respond(&pin, download, encoded).await
+    }
+
+    async fn open_project_service(
+        &self,
+        name: &FileName,
+        rev: &Option<RevSpec>,
+        range: Option<ByteRange>,
+    ) -> Result<FileDownload, StatusCode> {
+        let SourcePackage { project, package } = self.target;
+        let options = PureRead {
+            rev: rev.clone(),
+            ..PureRead::default()
+        };
+        self.state
+            .sources
+            .open_file(project, package, name, &options, range)
+            .await
+            .map_err(source_status)
     }
 
     async fn open(
         &self,
-        name: &str,
         file: &FilePin,
         range: Option<ByteRange>,
     ) -> Result<FileDownload, StatusCode> {
         let SourcePackage { project, package } = self.target;
         match &file.target {
-            FileTarget::Source { pin, read } => {
+            FileTarget::Source { name, pin, read } => {
                 for input in read {
                     input.authorize(self.state, self.subject).await?;
                 }
-                let name = name.parse::<FileName>().map_err(|_| BAD_INPUT)?;
                 self.state
                     .sources
                     .open_file_pure(
                         project,
                         package,
-                        &name,
+                        name,
                         pin,
                         &file.md5,
                         range,
@@ -358,8 +397,7 @@ impl Source<'_> {
                     .await
                     .map_err(source_status)
             }
-            FileTarget::Database { rev, meta } => {
-                let name = name.parse::<FileName>().map_err(|_| BAD_INPUT)?;
+            FileTarget::Database { name, rev, meta } => {
                 // Both database-only branches bypass source-tree resolution.
                 let options = PureRead {
                     rev: Some(rev.as_str().parse().map_err(|_| INTERNAL)?),
@@ -368,11 +406,23 @@ impl Source<'_> {
                 };
                 self.state
                     .sources
-                    .open_file(project, package, &name, &options, range)
+                    .open_file(project, package, name, &options, range)
                     .await
                     .map_err(source_status)
             }
-            FileTarget::Layer(snapshot) => {
+            FileTarget::ProjectService { name, rev } => self
+                .open_project_service(name, rev, range)
+                .await
+                .map_err(|status| {
+                    // The range was valid for the pinned size. If a current
+                    // definition has shrunk, the pin is stale, not the range.
+                    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                        STALE
+                    } else {
+                        status
+                    }
+                }),
+            FileTarget::Layer { snapshot, name } => {
                 let flat = FlatPackage::select_snapshot(
                     self.state,
                     self.subject,
@@ -426,14 +476,23 @@ struct FilePin {
 #[derive(Serialize, Deserialize)]
 enum FileTarget {
     Source {
+        name: FileName,
         pin: SourcePin,
         read: Vec<Dependency>,
     },
     Database {
+        name: FileName,
         rev: SrcMd5,
         meta: bool,
     },
-    Layer(i64),
+    ProjectService {
+        name: FileName,
+        rev: Option<RevSpec>,
+    },
+    Layer {
+        snapshot: i64,
+        name: String,
+    },
 }
 
 fn pin_scope(pin: &SourcePin) -> (i64, &SrcMd5) {
