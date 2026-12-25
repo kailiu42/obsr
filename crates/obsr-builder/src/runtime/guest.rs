@@ -463,8 +463,8 @@ fn run_authenticated(profile: &TrustedProfile, disks: BootDisks) -> Result<()> {
             cgroup: Some(BUILD_CGROUP),
             procfs: "/proc",
             local,
-            preflight: |budget, progress: &mut dyn FnMut() -> Result<()>| {
-                prepare(&scratch, budget, local, progress)
+            preflight: |budget, arch_install, progress: &mut dyn FnMut() -> Result<()>| {
+                prepare(&scratch, budget, local, arch_install, progress)
             },
         },
     )
@@ -478,7 +478,7 @@ fn run_local_terminal(
 ) -> Result<()> {
     let deadline = terminal_deadline(local)?;
     let result = (|| {
-        let launcher = prepare(scratch, local.budget, Some(local), &mut || {
+        let launcher = prepare(scratch, local.budget, Some(local), false, &mut || {
             ensure!(
                 Instant::now() < deadline,
                 "guest terminal deadline exceeded"
@@ -528,6 +528,7 @@ fn prepare(
     scratch: &Scratch,
     budget: Budget,
     local: Option<LocalStart>,
+    arch_install: bool,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ToolLauncher> {
     let procs = setup_cgroup(budget)?;
@@ -605,7 +606,7 @@ fn prepare(
         c"",
     )
     .context("make guest tooling mount read-only")?;
-    restrict_privileges(local.is_some())?;
+    restrict_privileges(local.is_some(), arch_install)?;
     Ok(ToolLauncher::Guest(procs))
 }
 
@@ -767,8 +768,8 @@ fn mount_devices(path: &str, build_root: bool) -> Result<()> {
     Ok(())
 }
 
-fn restrict_privileges(local: bool) -> Result<()> {
-    let tools = [
+fn restrict_privileges(local: bool, arch_install: bool) -> Result<()> {
+    let mut tools: CapSet = [
         Cap::CHOWN,
         Cap::DAC_OVERRIDE,
         Cap::FOWNER,
@@ -779,6 +780,9 @@ fn restrict_privileges(local: bool) -> Result<()> {
     ]
     .into_iter()
     .collect();
+    if arch_install {
+        tools.add(Cap::SETFCAP);
+    }
     restrict_bounding(tools)?;
     let mut supervisor = tools;
     // Poweroff stays available to this process but not to exec'd tools.

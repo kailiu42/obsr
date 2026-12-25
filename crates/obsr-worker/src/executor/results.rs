@@ -259,9 +259,7 @@ impl Layout {
         match self {
             Self::Rpm => name.ends_with(".rpm"),
             Self::NativeDeb | Self::Debbuild => name.ends_with(".deb"),
-            Self::Arch => [".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"]
-                .iter()
-                .any(|&suffix| name.ends_with(suffix)),
+            Self::Arch => obsr_builder::core::is_arch_binary(name),
             Self::Apk => name.ends_with(".apk"),
         }
     }

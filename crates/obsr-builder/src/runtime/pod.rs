@@ -128,7 +128,7 @@ pub fn run_pod(runtime: PodRuntime, grant: u64, profile: &TrustedProfile) -> Res
             cgroup: cgroup.as_deref(),
             procfs: PROC,
             local: None,
-            preflight: |budget: Budget, _: &mut dyn FnMut() -> Result<()>| {
+            preflight: |budget: Budget, arch_install, _: &mut dyn FnMut() -> Result<()>| {
                 ensure!(
                     budget.disk_bytes == grant,
                     "Start disk ceiling differs from grant"
@@ -136,6 +136,7 @@ pub fn run_pod(runtime: PodRuntime, grant: u64, profile: &TrustedProfile) -> Res
                 if let Some(cgroup) = cgroup.as_deref() {
                     check_cgroup(cgroup, budget)?;
                 }
+                drop_setup_capabilities(arch_install)?;
                 Ok(guest::ToolLauncher::Direct)
             },
         },
@@ -241,7 +242,9 @@ fn prepare(runtime: PodRuntime, grant: u64, launch: Launch) -> Result<Option<Str
     mount_root()?;
     guest::restrict_vsock()?;
     check_file_capability()?;
-    drop_setup_capabilities()?;
+    if launch == Launch::Preflight {
+        drop_setup_capabilities(false)?;
+    }
     Ok(cgroup)
 }
 
@@ -539,8 +542,8 @@ pub(super) fn exec_capability_probe(
         .context("execute trusted Pod status probe")
 }
 
-fn drop_setup_capabilities() -> Result<()> {
-    let tools: CapSet = [
+fn drop_setup_capabilities(arch_install: bool) -> Result<()> {
+    let mut tools: CapSet = [
         Cap::CHOWN,
         Cap::DAC_OVERRIDE,
         Cap::FOWNER,
@@ -551,10 +554,13 @@ fn drop_setup_capabilities() -> Result<()> {
     ]
     .into_iter()
     .collect();
+    if arch_install {
+        tools.add(Cap::SETFCAP);
+    }
     let initial = CapState::get_current()?;
     ensure!(
         initial.effective & tools == tools,
-        "required RPM tool capabilities are missing"
+        "required build tool capabilities are missing"
     );
     ambient::clear()?;
     CapState {
@@ -568,8 +574,8 @@ fn drop_setup_capabilities() -> Result<()> {
     let status = child_status(&mut Command::new(STATUS_TOOL))?;
     for name in ["CapPrm", "CapEff"] {
         ensure!(
-            status_caps(&status, name)? == TOOL_CAPS,
-            "RPM tool exec has wrong {name}"
+            status_caps(&status, name)? == TOOL_CAPS | if arch_install { 1 << 31 } else { 0 },
+            "build tool exec has wrong {name}"
         );
     }
     Ok(())

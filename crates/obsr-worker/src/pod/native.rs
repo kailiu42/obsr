@@ -241,10 +241,7 @@ pub(super) async fn preflight() -> Result<()> {
         .args([RUNNER, "--pod-preflight", runtime, &disk.to_string()])
         .status()
         .await?;
-    ensure!(
-        status.success(),
-        "native RPM runner preflight failed: {status}"
-    );
+    ensure!(status.success(), "native runner preflight failed: {status}");
     Ok(())
 }
 
@@ -321,7 +318,7 @@ fn build() -> Result<()> {
     );
     if runner_refused.get() {
         return Err(PreflightFailure(anyhow::anyhow!(
-            "native RPM runner refused isolation, scratch or file-capability checks"
+            "native runner refused isolation, scratch or file-capability checks"
         ))
         .into());
     }
@@ -334,7 +331,7 @@ fn build() -> Result<()> {
         }
         wire::Outcome::InfrastructureFailure | wire::Outcome::Capacity => JobOutcome::Badhost,
         wire::Outcome::Unchanged | wire::Outcome::Unspecified => {
-            anyhow::bail!("unverified native RPM outcome");
+            anyhow::bail!("unverified native outcome");
         }
     };
     let mut result = BuildResult::empty(outcome);
@@ -398,7 +395,7 @@ fn launch(
         .stdout(Stdio::from(child_write))
         .stderr(Stdio::from(child_diagnostics))
         .spawn()
-        .context("starting native RPM runner in its process sandbox")?;
+        .context("starting native runner in its process sandbox")?;
     Ok(ContainerConnection::new(write, read, move |success| {
         runner_refused.set(reap(child, success)?);
         drain
@@ -417,7 +414,7 @@ fn reap(mut child: Child, success: bool) -> Result<bool> {
         if let Some(status) = child.try_wait()? {
             ensure!(
                 !success || status.success(),
-                "native RPM runner cleanup failed: {status}"
+                "native runner cleanup failed: {status}"
             );
             break status;
         }
@@ -428,7 +425,7 @@ fn reap(mut child: Child, success: bool) -> Result<bool> {
             let status = child.wait()?;
             ensure!(
                 !success,
-                "native RPM runner did not exit after verified results"
+                "native runner did not exit after verified results"
             );
             break status;
         }

@@ -150,10 +150,14 @@ impl ValidatedSpec {
 
 /// Infer the native recipe format from a safe OBS source basename.
 ///
-/// OBS service prefixes are stripped before interpreting the extension.
+/// OBS service prefixes are stripped before interpreting the basename.
 #[must_use]
 pub fn recipe_format(recipe: &str) -> Option<v1::RecipeFormat> {
-    let (name, extension) = source_basename(recipe).ok()?.rsplit_once('.')?;
+    let basename = source_basename(recipe).ok()?;
+    if basename == "PKGBUILD" {
+        return Some(v1::RecipeFormat::Arch);
+    }
+    let (name, extension) = basename.rsplit_once('.')?;
     if name.is_empty() {
         return None;
     }
@@ -162,6 +166,13 @@ pub fn recipe_format(recipe: &str) -> Option<v1::RecipeFormat> {
         "dsc" => Some(v1::RecipeFormat::Debian),
         _ => None,
     }
+}
+
+/// Identify compressed Arch binary packages accepted by OBS.
+#[must_use]
+pub fn is_arch_binary(name: &str) -> bool {
+    name.rsplit_once(".pkg.tar.")
+        .is_some_and(|(stem, suffix)| !stem.is_empty() && matches!(suffix, "gz" | "xz" | "zst"))
 }
 
 /// Translate an OBS architecture alias to its Debian package architecture.
@@ -227,7 +238,9 @@ fn validate_start(
     let spec = start.decode_spec(run_id, SUPPORTED_FEATURES)?;
     let local = validate_identity(&spec)?;
     let format = match v1::RecipeFormat::try_from(spec.format) {
-        Ok(format @ (v1::RecipeFormat::Rpm | v1::RecipeFormat::Debian)) => format,
+        Ok(
+            format @ (v1::RecipeFormat::Rpm | v1::RecipeFormat::Debian | v1::RecipeFormat::Arch),
+        ) => format,
         _ => return Err(ValidationError::Unsupported("recipe format")),
     };
     if !install_only && recipe_format(&spec.recipe) != Some(format) {
@@ -340,7 +353,7 @@ fn validate_profile(
     architecture(&spec.build_arch, "build architecture")?;
     if spec.build_arch != spec.target_arch
         || spec.build_arch != trusted.architecture
-        || matches!(spec.build_arch.as_str(), "noarch" | "src" | "nosrc")
+        || matches!(spec.build_arch.as_str(), "noarch" | "src" | "nosrc" | "any")
         || (format == v1::RecipeFormat::Debian && debian_arch(&spec.build_arch) == "all")
     {
         return Err(ValidationError::Unsupported("non-native architecture"));
@@ -511,7 +524,7 @@ fn validate_sources(
             .map_err(|_| ValidationError::Invalid("source file MD5"))?;
         if is_project_certificate(source) {
             if format != v1::RecipeFormat::Rpm {
-                return Err(ValidationError::Unsupported("Debian project certificate"));
+                return Err(ValidationError::Unsupported("non-RPM project certificate"));
             }
             if md5.is_none()
                 || !(1..=MAX_PROJECT_CERTIFICATE_PEM_BYTES as u64).contains(&blob.size_bytes)
@@ -608,20 +621,24 @@ fn validate_dependency<'a>(
         {
             return Err(ValidationError::Unsupported("non-native Debian dependency"));
         }
+        if format == v1::RecipeFormat::Arch && arch != "any" && arch != target_arch {
+            return Err(ValidationError::Unsupported("non-native Arch dependency"));
+        }
     }
     if let Some(binary) = &dep.binary {
         identifier(binary, "dependency filename")?;
-        let suffix = if format == v1::RecipeFormat::Debian {
-            ".deb"
-        } else {
-            ".rpm"
+        let valid = match format {
+            v1::RecipeFormat::Rpm => {
+                binary.ends_with(".rpm")
+                    && ![".src.rpm", ".nosrc.rpm", ".patch.rpm"]
+                        .into_iter()
+                        .any(|suffix| binary.ends_with(suffix))
+            }
+            v1::RecipeFormat::Debian => binary.ends_with(".deb"),
+            v1::RecipeFormat::Arch => is_arch_binary(binary),
+            _ => unreachable!("validated recipe format"),
         };
-        if !binary.ends_with(suffix)
-            || (format == v1::RecipeFormat::Rpm
-                && [".src.rpm", ".nosrc.rpm", ".patch.rpm"]
-                    .into_iter()
-                    .any(|suffix| binary.ends_with(suffix)))
-        {
+        if !valid {
             return Err(ValidationError::Invalid("dependency filename extension"));
         }
     }
@@ -693,9 +710,9 @@ fn validate_options(
         validate_build_options(options, format)?;
     }
     if let Some(checks) = checks {
-        if format == v1::RecipeFormat::Debian && !checks.post_checks.is_empty() {
+        if format != v1::RecipeFormat::Rpm && !checks.post_checks.is_empty() {
             return Err(ValidationError::Unsupported(
-                "Debian post-build check policy",
+                "non-RPM post-build check policy",
             ));
         }
         let mut kinds = HashSet::new();
@@ -731,7 +748,7 @@ fn validate_build_options(
         }
         validate_debian_tools(debian)?;
     }
-    if format == v1::RecipeFormat::Debian
+    if format != v1::RecipeFormat::Rpm
         && (!options.macros.is_empty()
             || options.disturl.is_some()
             || options.vcs.is_some()
@@ -739,7 +756,9 @@ fn validate_build_options(
             || options.changelog.is_some()
             || options.baselibs.is_some())
     {
-        return Err(ValidationError::Unsupported("RPM build options for Debian"));
+        return Err(ValidationError::Unsupported(
+            "RPM options for a non-RPM build",
+        ));
     }
     for text in [
         &options.release,

@@ -22,6 +22,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
+use capctl::{Cap, CapState};
 use md5::Md5;
 use obsr_proto::builder::{
     MAX_CHUNK_BYTES, PROTOCOL_MINOR, encode_frame,
@@ -44,6 +45,7 @@ use crate::{
     local::{LocalMode, LocalStart, RootStamp},
 };
 
+mod arch;
 #[doc(hidden)]
 pub mod archive;
 mod debian;
@@ -70,6 +72,20 @@ pub fn fuzz_debian_archive(
     limits: archive::ArchiveLimits,
 ) -> Result<()> {
     debian::verify_archive(input, root, limits)
+}
+
+/// Exercise an Arch package's bounded bootstrap extractor on a disposable root.
+///
+/// # Errors
+/// Rejects invalid compression or malformed and over-budget tar members.
+#[doc(hidden)]
+pub fn fuzz_arch_archive(
+    input: &[u8],
+    root: &File,
+    mut limits: archive::ArchiveLimits,
+) -> Result<()> {
+    archive::extract_arch_tar(arch::package::open_archive(input)?, root, &mut limits, &[])?;
+    Ok(())
 }
 
 const BUILD_UID: u32 = 399;
@@ -115,8 +131,8 @@ pub fn run_once(
             cgroup: Some(isolation::CGROUP),
             procfs: "/proc",
             local: None,
-            preflight: |budget, _: &mut dyn FnMut() -> Result<()>| {
-                isolation::preflight(root, Some(objects), budget, None)?;
+            preflight: |budget, arch_install, _: &mut dyn FnMut() -> Result<()>| {
+                isolation::preflight(root, Some(objects), budget, None, arch_install)?;
                 Ok(guest::ToolLauncher::Direct)
             },
         },
@@ -145,7 +161,7 @@ pub fn run_local_container(mode: &str, profile: &TrustedProfile) -> Result<()> {
     };
     let root = Path::new("/buildroot");
     if mode == LocalMode::Enter {
-        isolation::preflight(root, None, local.budget, Some(local))?;
+        isolation::preflight(root, None, local.budget, Some(local), false)?;
         let input = File::from(fcntl_dupfd_cloexec(io::stdin(), 3)?);
         let output = File::from(fcntl_dupfd_cloexec(io::stdout(), 3)?);
         let result = terminal(
@@ -192,8 +208,8 @@ pub fn run_local_container(mode: &str, profile: &TrustedProfile) -> Result<()> {
             cgroup: Some(isolation::CGROUP),
             procfs: "/proc",
             local: Some(local),
-            preflight: |budget, _: &mut dyn FnMut() -> Result<()>| {
-                isolation::preflight(root, Some(&objects), budget, Some(local))?;
+            preflight: |budget, arch_install, _: &mut dyn FnMut() -> Result<()>| {
+                isolation::preflight(root, Some(&objects), budget, Some(local), arch_install)?;
                 Ok(guest::ToolLauncher::Direct)
             },
         },
@@ -307,7 +323,7 @@ fn run_session(
     outputs: Outputs<'_>,
     startup: StartContext<
         '_,
-        impl FnOnce(Budget, &mut dyn FnMut() -> Result<()>) -> Result<guest::ToolLauncher>,
+        impl FnOnce(Budget, bool, &mut dyn FnMut() -> Result<()>) -> Result<guest::ToolLauncher>,
     >,
 ) -> Result<()> {
     let StartContext {
@@ -375,12 +391,17 @@ fn run_session(
     thread::Builder::new()
         .name("builder-control".into())
         .spawn(move || {
-            // This reader starts before preflight drops the KVM supervisor's
-            // bootstrap privileges. Capabilities and seccomp are per-thread.
-            let ready = !guest
-                || guest::restrict_control_reader()
-                    .inspect_err(|error| eprintln!("restrict guest control reader: {error:#}"))
-                    .is_ok();
+            // This reader starts before preflight. Capabilities are per-thread.
+            let restrict = if guest {
+                guest::restrict_control_reader()
+            } else {
+                CapState::empty()
+                    .set_current()
+                    .context("drop control reader capabilities")
+            };
+            let ready = restrict
+                .inspect_err(|error| eprintln!("restrict control reader: {error:#}"))
+                .is_ok();
             let mut seq = input_seq;
             loop {
                 let frame = ready.then(|| read_frame(&mut input)).transpose();
@@ -443,32 +464,35 @@ fn run_session(
             heartbeat_interval,
         )
     };
-    let launcher = match preflight(spec.budget(), &mut progress).and_then(|launcher| {
-        progress()?;
-        Ok(launcher)
-    }) {
-        Ok(launcher) => launcher,
-        Err(error) => {
-            eprintln!("refusing isolation or capacity: {error:#}");
-            let mut report = BuildReport::default();
-            if guest {
-                isolation::reap_children()?;
-                let mut sample = isolation::sample(cgroup, root, started, None, SampleKind::Final);
-                sample.root_used_peak_bytes = None;
-                writer.send(Body::Sample(sample))?;
-                report.observations.push(sample);
+    let arch_install = spec.spec().format() == RecipeFormat::Arch && mode != Some(LocalMode::Build);
+    let launcher =
+        match preflight(spec.budget(), arch_install, &mut progress).and_then(|launcher| {
+            progress()?;
+            Ok(launcher)
+        }) {
+            Ok(launcher) => launcher,
+            Err(error) => {
+                eprintln!("refusing isolation or capacity: {error:#}");
+                let mut report = BuildReport::default();
+                if guest {
+                    isolation::reap_children()?;
+                    let mut sample =
+                        isolation::sample(cgroup, root, started, None, SampleKind::Final);
+                    sample.root_used_peak_bytes = None;
+                    writer.send(Body::Sample(sample))?;
+                    report.observations.push(sample);
+                }
+                if guest && local.is_some() {
+                    guest::teardown()?;
+                }
+                let end = writer.seal_run(&credits, &cancellation, deadline)?;
+                report.outcome = writer.finish_run(&mut state, end, Outcome::Capacity)? as i32;
+                writer.send(Body::Finished(Finished {
+                    report: Some(report),
+                }))?;
+                return Ok(());
             }
-            if guest && local.is_some() {
-                guest::teardown()?;
-            }
-            let end = writer.seal_run(&credits, &cancellation, deadline)?;
-            report.outcome = writer.finish_run(&mut state, end, Outcome::Capacity)? as i32;
-            writer.send(Body::Finished(Finished {
-                report: Some(report),
-            }))?;
-            return Ok(());
-        }
-    };
+        };
     let work = root.join(".obsr");
     let mut context = Context {
         spec: &spec,
@@ -511,11 +535,22 @@ fn run_session(
             }
             Err(error) => return Err(error).context("create runtime lock directory"),
         }
+        if spec.spec().format() == RecipeFormat::Arch {
+            isolation::link_process_descriptors(root)?;
+        }
         context.materialize(mode)?;
         if mode != Some(LocalMode::Build) {
             match spec.spec().format() {
                 RecipeFormat::Rpm => rpm::install(&mut context)?,
                 RecipeFormat::Debian => debian::install(&mut context)?,
+                RecipeFormat::Arch => {
+                    let installed = arch::install(&mut context);
+                    let mut caps = CapState::get_current()?;
+                    caps.effective.drop(Cap::SETFCAP);
+                    caps.permitted.drop(Cap::SETFCAP);
+                    caps.set_current().context("drop Arch install capability")?;
+                    installed?;
+                }
                 _ => unreachable!("validated recipe format"),
             }
         }
@@ -530,6 +565,10 @@ fn run_session(
                 // the verified recipe or its attachments.
                 context.materialize_sources(&["SOURCES", "DEBS"])?;
                 debian::build(&mut context)?;
+            }
+            RecipeFormat::Arch => {
+                context.materialize_sources(&["SOURCES", "ARCHPKGS"])?;
+                arch::build(&mut context)?;
             }
             _ => unreachable!("validated recipe format"),
         }
@@ -977,22 +1016,38 @@ impl Context<'_> {
         &mut self,
         work: impl FnOnce(&WorkerControl<'_>) -> Result<T> + Send,
     ) -> Result<T> {
+        self.with_worker(None, work)
+    }
+
+    fn with_worker<T: Send>(
+        &mut self,
+        progress_label: Option<&str>,
+        work: impl FnOnce(&WorkerControl<'_>) -> Result<T> + Send,
+    ) -> Result<T> {
         self.check_running()?;
-        let control = WorkerControl {
-            cancellation: self.cancellation,
-            output_failed: AtomicBool::new(false),
-        };
+        let control = WorkerControl::new(self.cancellation);
         thread::scope(|scope| {
             let (sender, receiver) = mpsc::sync_channel(1);
             let control = &control;
             let _worker = thread::Builder::new()
                 .name("builder-bootstrap".into())
                 .spawn_scoped(scope, move || drop(sender.send(work(control))))?;
+            let mut reported = 0;
             loop {
                 self.check_running()?;
                 if let Err(error) = self.heartbeat() {
                     control.output_failed.store(true, Ordering::Release);
                     return Err(error);
+                }
+                if let Some(label) = progress_label {
+                    let completed = control.progress.load(Ordering::Relaxed);
+                    if completed != reported {
+                        if let Err(error) = self.log(format!("{label}: {completed}\n").as_bytes()) {
+                            control.output_failed.store(true, Ordering::Release);
+                            return Err(error);
+                        }
+                        reported = completed;
+                    }
                 }
                 let wait = self
                     .heartbeat_interval
@@ -1082,9 +1137,17 @@ impl Context<'_> {
 
     fn capture_stderr(&mut self, command: &mut Command) -> Result<(ExitStatus, Vec<u8>)> {
         let mut diagnostic = Diagnostics::default();
-        let status = self.run_command(command, Some(Capture::Stderr(&mut diagnostic)))?;
+        let status = self.observe_stderr(command, &mut |data| diagnostic.push(data))?;
         diagnostic.end_line()?;
         Ok((status, diagnostic.output))
+    }
+
+    fn observe_stderr(
+        &mut self,
+        command: &mut Command,
+        observer: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<ExitStatus> {
+        self.run_command(command, Some(Capture::Stderr(observer)))
     }
 
     fn run_command(
@@ -1162,9 +1225,9 @@ impl Context<'_> {
                                 );
                                 output.extend_from_slice(&buffer[..n]);
                             }
-                            (Some(Capture::Stderr(diagnostic)), false) => {
-                                diagnostic.push(&buffer[..n])?;
+                            (Some(Capture::Stderr(observer)), false) => {
                                 self.log(&buffer[..n])?;
+                                observer(&buffer[..n])?;
                             }
                             _ => self.log(&buffer[..n])?,
                         }
@@ -1204,6 +1267,7 @@ impl Context<'_> {
         let extension = match spec.spec().format() {
             RecipeFormat::Rpm => "rpm",
             RecipeFormat::Debian => "deb",
+            RecipeFormat::Arch => "pkg.tar",
             _ => unreachable!("validated recipe format"),
         };
         if mode != Some(LocalMode::Build) {
@@ -1385,9 +1449,22 @@ impl Context<'_> {
 struct WorkerControl<'a> {
     cancellation: &'a Cancellation,
     output_failed: AtomicBool,
+    progress: AtomicU64,
 }
 
-impl WorkerControl<'_> {
+impl<'a> WorkerControl<'a> {
+    fn new(cancellation: &'a Cancellation) -> Self {
+        Self {
+            cancellation,
+            output_failed: AtomicBool::new(false),
+            progress: AtomicU64::new(0),
+        }
+    }
+
+    fn step_completed(&self) {
+        self.progress.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn check_running(&self) -> Result<()> {
         ensure!(
             !self.output_failed.load(Ordering::Acquire),
@@ -1408,9 +1485,11 @@ fn expire(deadline: Instant, cancellation: &Cancellation) {
     }
 }
 
+type StderrObserver<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
+
 enum Capture<'a> {
     Stdout(&'a mut Vec<u8>),
-    Stderr(&'a mut Diagnostics),
+    Stderr(&'a mut StderrObserver<'a>),
 }
 
 #[derive(Default)]
@@ -1529,7 +1608,7 @@ mod tests {
                         cgroup: Some(super::isolation::CGROUP),
                         procfs: "/proc",
                         local: None,
-                        preflight: |_budget, progress: &mut dyn FnMut() -> Result<()>| loop {
+                        preflight: |_budget, _arch_install, progress: &mut dyn FnMut() -> Result<()>| loop {
                             progress()?;
                             match released.recv_timeout(Duration::from_millis(2)) {
                                 Err(mpsc::RecvTimeoutError::Timeout) => {}
