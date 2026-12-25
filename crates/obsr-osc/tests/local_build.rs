@@ -175,15 +175,33 @@ async fn native_chroot_rejects_work_registered_for_a_different_credential() -> R
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[path = "fixtures/kvm/support.rs"]
+mod kvm_fixture;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[tokio::test]
-async fn kvm_chroot_rejects_old_boot_materials_and_changed_profiles_before_entry() -> Result<()> {
+async fn kvm_chroot_rejects_invalid_options_before_entry() -> Result<()> {
     let server = ScriptedServer::start([]).await;
     let dir = setup(&server)?;
     let arch = std::env::consts::ARCH;
     let profile = format!("kvm:{}", "aa".repeat(32));
     let root = register_native_root(&dir, "kvm", &profile, arch)?;
-    let registration = root.join("_obsr_native_root_v1");
-    let original = fs::read(&registration)?;
+    let check_unchanged = check_native_registry_unchanged(&dir, &root)?;
+    let chroot = || {
+        let mut cmd = command(&dir, &["chroot", "--backend", "kvm"]);
+        cmd.env("OSC_ACCESS_TOKEN", "account-a");
+        cmd
+    };
+
+    let output = chroot().arg("--clean").output().await?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("--clean"), "{error}");
+    assert!(error.contains("existing"), "{error}");
+    check_unchanged()?;
 
     // Legacy env vars report migration error without echoing values.
     for (env_name, secret_val) in [
@@ -193,19 +211,18 @@ async fn kvm_chroot_rejects_old_boot_materials_and_changed_profiles_before_entry
         ),
         ("OBSR_NATIVE_KVM_PUBLIC_KEY", "RECOGNIZABLE_KEY_VALUE"),
     ] {
-        let output = command(&dir, &["chroot", "--backend", "kvm"])
-            .env("OSC_ACCESS_TOKEN", "account-a")
-            .env(env_name, secret_val)
-            .output()
-            .await?;
+        let output = chroot().env(env_name, secret_val).output().await?;
         assert!(!output.status.success());
         let error = String::from_utf8(output.stderr)?;
-        assert!(
-            error.contains("OBSR_NATIVE_KVM_BUNDLE and OBSR_NATIVE_KVM_PUBLIC_KEY were removed"),
-            "{error}"
-        );
+        for hint in [
+            "OBSR_NATIVE_KVM_BUNDLE",
+            "OBSR_NATIVE_KVM_PUBLIC_KEY",
+            "removed",
+        ] {
+            assert!(error.contains(hint), "{error}");
+        }
         assert!(!error.contains("RECOGNIZABLE"), "{error}");
-        assert_eq!(fs::read(&registration)?, original);
+        check_unchanged()?;
     }
 
     // Half-pair env vars are rejected without echoing values.
@@ -219,11 +236,7 @@ async fn kvm_chroot_rejects_old_boot_materials_and_changed_profiles_before_entry
             "/boot/RECOGNIZABLE_INITRD",
         ),
     ] {
-        let output = command(&dir, &["chroot", "--backend", "kvm"])
-            .env("OSC_ACCESS_TOKEN", "account-a")
-            .env(env_name, val)
-            .output()
-            .await?;
+        let output = chroot().env(env_name, val).output().await?;
         assert!(!output.status.success());
         let error = String::from_utf8(output.stderr)?;
         assert!(
@@ -231,11 +244,157 @@ async fn kvm_chroot_rejects_old_boot_materials_and_changed_profiles_before_entry
             "{error}"
         );
         assert!(!error.contains("RECOGNIZABLE"), "{error}");
-        assert_eq!(fs::read(&registration)?, original);
+        check_unchanged()?;
+    }
+
+    for explicit_fallback in [false, true] {
+        let mut cmd = chroot();
+        cmd.env("OBSR_NATIVE_KVM_RUNNER", dir.path().join("missing-runner"));
+        if explicit_fallback {
+            cmd.env(
+                "OBSR_NATIVE_KVM_FALLBACK_KERNEL",
+                dir.path().join("missing-kernel"),
+            )
+            .env(
+                "OBSR_NATIVE_KVM_FALLBACK_INITRD",
+                dir.path().join("missing-initrd"),
+            );
+        }
+        let output = cmd.output().await?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        for hint in [
+            "explicit OBSR_NATIVE_KVM_RUNNER",
+            "missing-runner",
+            "never fall back",
+        ] {
+            assert!(error.contains(hint), "{error}");
+        }
+        if explicit_fallback {
+            assert!(
+                error.contains("explicit OBSR_NATIVE_KVM_FALLBACK_KERNEL"),
+                "{error}"
+            );
+            assert!(error.contains("OBSR_NATIVE_KVM_FALLBACK_INITRD"), "{error}");
+            assert!(!error.contains("dedicated /boot/"), "{error}");
+        } else {
+            assert!(
+                error.contains("dedicated /boot/kernel.obs.guest"),
+                "{error}"
+            );
+            assert!(
+                error.contains("generic host kernels are not auto-discovered"),
+                "{error}"
+            );
+        }
+        check_unchanged()?;
     }
 
     server.verify().expect("chroot must not send a request");
     Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn kvm_chroot_rejects_missing_fallback_and_changed_profile_before_entry() -> Result<()> {
+    // Production requires root-owned, non-writable boot ancestors. The fixture does not boot.
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server)?;
+    let arch = std::env::consts::ARCH;
+    let profile = format!("kvm:{}", "aa".repeat(32));
+    let root = register_native_root(&dir, "kvm", &profile, arch)?;
+    let check_unchanged = check_native_registry_unchanged(&dir, &root)?;
+    let boot = tempfile::tempdir_in("/")?;
+    let (runner, kernel, initrd) = kvm_fixture::install(boot.path(), arch, "fixture", 1, None)?;
+    let chroot = || {
+        let mut cmd = command(&dir, &["chroot", "--backend", "kvm"]);
+        cmd.env("OSC_ACCESS_TOKEN", "account-a")
+            .env("OBSR_NATIVE_KVM_RUNNER", &runner);
+        cmd
+    };
+
+    // Do not touch the host /boot; exercise omission when the dedicated pair is absent.
+    if [
+        obsr_builder::kvm::DEFAULT_FALLBACK_KERNEL_PATH,
+        obsr_builder::kvm::DEFAULT_FALLBACK_INITRD_PATH,
+    ]
+    .iter()
+    .any(|path| {
+        fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        let output = chroot().output().await?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        for hint in [
+            "explicit OBSR_NATIVE_KVM_FALLBACK_KERNEL",
+            "OBSR_NATIVE_KVM_FALLBACK_INITRD",
+            "/boot/",
+        ] {
+            assert!(error.contains(hint), "{error}");
+        }
+        check_unchanged()?;
+    }
+
+    let enter_with = |kernel: &Path| {
+        let mut cmd = chroot();
+        cmd.env("OBSR_NATIVE_KVM_FALLBACK_KERNEL", kernel)
+            .env("OBSR_NATIVE_KVM_FALLBACK_INITRD", &initrd);
+        cmd
+    };
+    let output = enter_with(&boot.path().join("missing-kernel"))
+        .output()
+        .await?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(
+        error.contains("explicit OBSR_NATIVE_KVM_FALLBACK_KERNEL"),
+        "{error}"
+    );
+    assert!(error.contains("OBSR_NATIVE_KVM_FALLBACK_INITRD"), "{error}");
+    assert!(!error.contains("/boot/"), "{error}");
+    check_unchanged()?;
+
+    let output = enter_with(&kernel).output().await?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("profile changed"), "{error}");
+    assert!(
+        error.contains("osc build --backend kvm --clean online"),
+        "{error}"
+    );
+    check_unchanged()?;
+
+    server.verify().expect("chroot must not send a request");
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn check_native_registry_unchanged(dir: &TempDir, root: &Path) -> Result<impl Fn() -> Result<()>> {
+    let root_entry = root.join("_obsr_native_root_v1");
+    let checkout_entry = dir.path().join(".osc/_obsr_native_root_v1");
+    let registry = root.join(".obsr-local-v1");
+    let format = registry.join("format");
+    let files = [root_entry, checkout_entry, format];
+    let original = files
+        .iter()
+        .map(fs::read)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(move || {
+        for (path, bytes) in files.iter().zip(&original) {
+            assert_eq!(&fs::read(path)?, bytes, "changed {}", path.display());
+        }
+        assert_eq!(fs::read_dir(&registry)?.count(), 1);
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "linux")]

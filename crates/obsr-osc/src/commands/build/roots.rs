@@ -650,6 +650,11 @@ mod tests {
             "the new context must not see the previous working root"
         );
 
+        publish(&changed, &changed.baseline(install_key))?;
+        publish(&changed, &changed.working())?;
+        let (changed_working, _) = changed.working_entry(true)?;
+        assert_ne!(changed_working, working);
+
         let same = Store::open(root.path(), &context_key(composition)?, false)?;
         assert_eq!(
             read_entry(&same.baseline(install_key), true)?,

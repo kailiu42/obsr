@@ -24,7 +24,7 @@ fn newc(data: &mut Vec<u8>, name: &str, mode: u32, content: &[u8]) -> io::Result
     Ok(())
 }
 
-fn runner_archive(arch: &str, profile_id: &str) -> io::Result<Vec<u8>> {
+pub(super) fn runner_archive(arch: &str, profile_id: &str) -> io::Result<Vec<u8>> {
     let profile = format!(
         r#"{{"id":"{profile_id}","bootstrap_id":"rpm","bootstrap_sha256":"{}","architecture":"{arch}"}}"#,
         "05".repeat(32)
@@ -59,7 +59,7 @@ fn runner_archive(arch: &str, profile_id: &str) -> io::Result<Vec<u8>> {
     Ok(cpio)
 }
 
-fn kernel_image(arch: &str, tag: u8) -> Vec<u8> {
+pub(super) fn kernel_image(arch: &str, tag: u8) -> Vec<u8> {
     let mut kernel = vec![0u8; 4096];
     if arch == "x86_64" {
         kernel[0x1fe..0x200].copy_from_slice(&[0x55, 0xaa]);
