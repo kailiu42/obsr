@@ -377,6 +377,13 @@ fn canonical_name(name: &str, header: &str) -> bool {
 /// Deserialize once without the last-key-wins semantics of a JSON map, at any depth.
 struct Unique(Value);
 
+pub(crate) fn strict_json<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, serde_json::Error> {
+    let Unique(value) = serde_json::from_slice(bytes)?;
+    serde_json::from_value(value)
+}
+
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         d.deserialize_any(UniqueVisitor).map(Unique)

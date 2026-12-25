@@ -33,6 +33,14 @@ obsr_build_read	results_binaries	page	/build/{project}/_result?view=binarylist	r
 obsr_build_read	results_get	page	/build/{project}/_result	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
 obsr_build_read	results_summary	page	/build/{project}/_result?view=summary	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
 obsr_build_read	results_versions	page	/build/{project}/_result?view=versrel	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
+obsr_diag_read	daemons	native	@diag_daemons	role
+obsr_diag_read	dispatcher_queue	native	@diag_dispatcher_queue	arch,pool,job_id
+obsr_diag_read	failures	native	@diag_failures	job_id,attempt,offset,q
+obsr_diag_read	metrics	native	@diag_metrics	component,window
+obsr_diag_read	scheduler_explain	native	@diag_scheduler_explain	project,package,repository,arch,rev
+obsr_diag_read	scheduler_queues	native	@diag_scheduler_queues	arch
+obsr_diag_read	storage	native	@diag_storage	kind,shard
+obsr_diag_read	workers	native	@diag_workers	arch,pool,job_id
 obsr_identity_read	group_for_person	page	/person/{login}/group	
 obsr_identity_read	group_list	page	/group	
 obsr_identity_read	group_show	page	/group/{title}	

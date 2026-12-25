@@ -149,6 +149,14 @@ there are no configured targets (including an explicit `[]` override),
 the endpoint still serves API and Worker status and reports
 `control_plane_unconfigured`. No new public ingress is needed.
 
+With MCP enabled, both MCP endpoints offer `obsr_diag_read` to OBSR
+administrators. Daemon and storage diagnostics use the configured
+component status targets. For historical metrics, optionally set
+`OBSR_DIAGNOSTICS_METRICS_URL` in `api.extraEnv` to the base URL of the
+Prometheus service reachable from the API Pods. If unset or unreachable,
+the metrics action reports that its source is unavailable. Do not expose
+Prometheus or the component status ports on public routes.
+
 For the initial rollout of Worker component status, run the database
 migration first, then replace all dispatcher replicas and let Workers
 reconnect before enabling API aggregation. A registration that changes

@@ -2,8 +2,12 @@ use std::{fmt, time::Duration};
 
 use anyhow::{anyhow, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use obsr_backend::diagnostics::v1::{
+    DaemonRole, ProbeState, RoleProbe, SchedulerQueueAge, StorageVolume,
+};
 use reqwest::{Client, redirect, retry};
-use serde::{Deserialize, Deserializer, de};
+use serde::{Deserialize, Deserializer, de, de::DeserializeOwned};
+use time::OffsetDateTime;
 use tokio::{
     sync::Semaphore,
     time::{Instant, timeout_at},
@@ -12,8 +16,11 @@ use url::Url;
 
 const STATUS_PATH: &str = "/internal/status";
 const PROBE_SLOTS: usize = 16;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_BODY: usize = 64 * 1024;
+const MAX_HEADER: usize = 1024;
+const SCHEDULER_QUEUE_AGE: &str = "obsr-scheduler-queue-age";
+const STORAGE_VOLUME: &str = "obsr-storage-volume";
 
 /// A fixed set of management targets and the resources shared by their probes.
 pub(crate) struct Probes {
@@ -76,14 +83,24 @@ impl Probes {
         &self,
         deadline: Instant,
     ) -> Vec<(&Target, Result<Report, ProbeFailure>)> {
+        self.collect_matching(deadline, |_| true).await
+    }
+
+    /// The predicate selects among configured targets, never caller-supplied origins.
+    pub(crate) async fn collect_matching(
+        &self,
+        deadline: Instant,
+        matches: impl Fn(&Target) -> bool,
+    ) -> Vec<(&Target, Result<Report, ProbeFailure>)> {
         let mut results: Vec<_> = self
             .targets
             .iter()
+            .filter(|target| matches(target))
             .map(|target| (target, Err(ProbeFailure::Timeout)))
             .collect();
-        let mut pending: FuturesUnordered<_> = self
-            .targets
+        let mut pending: FuturesUnordered<_> = results
             .iter()
+            .map(|&(target, _)| target)
             .enumerate()
             .map(|(index, target)| async move { (index, self.probe_by(target, deadline).await) })
             .collect();
@@ -130,6 +147,17 @@ impl Probes {
         if length > MAX_BODY as u64 {
             return Err(ProbeFailure::InvalidResponse);
         }
+        let headers = response.headers();
+        let role = target.daemon_role();
+        let queue_age = (role == Some(DaemonRole::Scheduler))
+            .then(|| diagnostic_header(headers, SCHEDULER_QUEUE_AGE))
+            .flatten();
+        let volume = if matches!(role, Some(DaemonRole::Srcstore | DaemonRole::Repostore)) {
+            diagnostic_header::<StorageVolume>(headers, STORAGE_VOLUME)
+                .filter(|volume| Some(volume.role) == role)
+        } else {
+            None
+        };
         let mut body = Vec::with_capacity(length as usize);
         while let Some(chunk) = response.chunk().await.map_err(ProbeFailure::transport)? {
             if chunk.len() > MAX_BODY - body.len() {
@@ -137,8 +165,28 @@ impl Probes {
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).map_err(|_| ProbeFailure::InvalidResponse)
+        let mut report: Report =
+            serde_json::from_slice(&body).map_err(|_| ProbeFailure::InvalidResponse)?;
+        if report.attributed_to(target) {
+            report.diagnostic_observed_at = Some(OffsetDateTime::now_utc());
+            report.scheduler_queue_age = queue_age;
+            report.storage_volume = volume;
+        }
+        Ok(report)
     }
+}
+
+fn diagnostic_header<T: DeserializeOwned>(
+    headers: &reqwest::header::HeaderMap,
+    name: &str,
+) -> Option<T> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let value = values.next()?.as_bytes();
+    if value.len() > MAX_HEADER || values.next().is_some() {
+        return None;
+    }
+    serde_json::from_slice(value).ok()
 }
 
 // A literal authority check prevents URL normalization from hiding credentials or paths.
@@ -207,8 +255,8 @@ enum Role {
 }
 
 impl Role {
-    fn matches_id(self, id: &str) -> bool {
-        let role = match self {
+    fn slug(self) -> &'static str {
+        match self {
             Self::Srcstore => "srcstore",
             Self::Repostore => "repostore",
             Self::Publisher => "publisher",
@@ -217,9 +265,12 @@ impl Role {
             Self::Signer => "signer",
             Self::ServiceRunner => "service-runner",
             Self::ServiceRunnerProxy => "service-runner-proxy",
-        };
+        }
+    }
+
+    fn matches_id(self, id: &str) -> bool {
         id.rsplit_once('-').is_some_and(|(prefix, number)| {
-            prefix == role
+            prefix == self.slug()
                 && matches!(number.as_bytes().first(), Some(b'1'..=b'9'))
                 && number.bytes().all(|digit| digit.is_ascii_digit())
         })
@@ -250,16 +301,58 @@ impl Target {
     pub(crate) fn name(&self) -> &'static str {
         self.role.name()
     }
+
+    pub(crate) fn daemon_role(&self) -> Option<DaemonRole> {
+        match self.role {
+            Role::Srcstore => Some(DaemonRole::Srcstore),
+            Role::Repostore => Some(DaemonRole::Repostore),
+            Role::Publisher => Some(DaemonRole::Publisher),
+            Role::Scheduler => Some(DaemonRole::Scheduler),
+            Role::Dispatcher => Some(DaemonRole::Dispatcher),
+            Role::Signer => Some(DaemonRole::Signer),
+            Role::ServiceRunner | Role::ServiceRunnerProxy => None,
+        }
+    }
 }
 
 /// The status fields consumed from the private telemetry endpoint.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Report {
+    // Legacy UI status does not depend on the reported name.
+    name: Option<serde_json::Value>,
     pub(crate) status: ProbeStatus,
     pub(crate) version: Option<String>,
     pub(crate) git_commit: Option<String>,
     #[serde(default)]
     pub(crate) crates: Vec<ReportedCrate>,
+    #[serde(skip)]
+    diagnostic_observed_at: Option<OffsetDateTime>,
+    #[serde(skip)]
+    pub(crate) scheduler_queue_age: Option<SchedulerQueueAge>,
+    #[serde(skip)]
+    pub(crate) storage_volume: Option<StorageVolume>,
+}
+
+impl Report {
+    fn attributed_to(&self, target: &Target) -> bool {
+        target.daemon_role().is_some()
+            && self.name.as_ref().and_then(serde_json::Value::as_str) == Some(target.role.slug())
+    }
+
+    pub(crate) fn role_probe(role: DaemonRole, report: Option<&Self>) -> RoleProbe<'_> {
+        let attributed =
+            report.and_then(|report| report.diagnostic_observed_at.map(|when| (report, when)));
+        RoleProbe {
+            role,
+            state: match attributed.map(|(report, _)| report.status) {
+                Some(ProbeStatus::Healthy) => ProbeState::Healthy,
+                Some(ProbeStatus::Degraded) => ProbeState::Degraded,
+                None => ProbeState::Unavailable,
+            },
+            observed_at: attributed.map(|(_, time)| time),
+            version: attributed.and_then(|(report, _)| report.version.as_deref()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -366,5 +459,47 @@ mod tests {
             .map(|target| target.id.as_str())
             .collect();
         assert_eq!(ids, ["srcstore-10", "srcstore-2"]);
+    }
+
+    #[test]
+    fn diagnostic_probe_requires_the_exact_configured_daemon_name() {
+        let probes =
+            Probes::new(r#"[{"id":"scheduler-1","role":"scheduler","origin":"http://component"}]"#)
+                .unwrap();
+        for (name, expected) in [
+            (serde_json::Value::Null, false),
+            ("dispatcher".into(), false),
+            ("Scheduler".into(), false),
+            ("scheduler".into(), true),
+        ] {
+            let report: Report =
+                serde_json::from_value(serde_json::json!({"name":name,"status":"healthy"}))
+                    .unwrap();
+            assert_eq!(report.attributed_to(&probes.targets[0]), expected);
+        }
+    }
+
+    #[test]
+    fn diagnostic_header_rejects_invalid_oversized_and_repeated_values() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+
+        let mut headers = HeaderMap::new();
+        let sample = r#"{"arch":"x86_64","epoch":1,"observed_at_unix_seconds":2,"oldest_queued_age_seconds":3}"#;
+        headers.insert(SCHEDULER_QUEUE_AGE, HeaderValue::from_static(sample));
+        assert_eq!(
+            diagnostic_header::<SchedulerQueueAge>(&headers, SCHEDULER_QUEUE_AGE)
+                .unwrap()
+                .oldest_queued_age_seconds,
+            Some(3)
+        );
+        headers.append(SCHEDULER_QUEUE_AGE, HeaderValue::from_static(sample));
+        assert!(diagnostic_header::<SchedulerQueueAge>(&headers, SCHEDULER_QUEUE_AGE).is_none());
+        headers.insert(
+            SCHEDULER_QUEUE_AGE,
+            HeaderValue::from_str(&format!("{sample}{:>MAX_HEADER$}", "")).unwrap(),
+        );
+        assert!(diagnostic_header::<SchedulerQueueAge>(&headers, SCHEDULER_QUEUE_AGE).is_none());
+        headers.insert(SCHEDULER_QUEUE_AGE, HeaderValue::from_static("{broken"));
+        assert!(diagnostic_header::<SchedulerQueueAge>(&headers, SCHEDULER_QUEUE_AGE).is_none());
     }
 }

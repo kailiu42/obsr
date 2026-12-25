@@ -2,6 +2,8 @@
 mod backend;
 #[path = "mcp/bridge.rs"]
 mod bridge;
+#[path = "mcp/diagnostics.rs"]
+mod diagnostics;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
@@ -18,12 +20,14 @@ use axum::{
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use obsr_api::Api;
 use obsr_backend::{
+    Backend,
     source::BackendSourceService,
     testing::{TestLayerCommit, TestLayerFile, TestSourceStore},
 };
 use obsr_config::{EnvSource, FileSource, LoadOptions, components::ApiConfig};
 use obsr_db::{
     auth::users::{OidcIdentity, PgUsers, Suspension, UserProfile, UserRepository},
+    redis::Redis,
     source::{
         revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry},
         services::{self, Outcome, Receipt, RunSelector, RunState},
@@ -77,10 +81,26 @@ impl Fixture {
     }
 
     async fn start_with_source_store(real: bool) -> Self {
+        Self::start_on(TestDb::start().await, real, None, |api, _| api).await
+    }
+
+    async fn start_with_diagnostics() -> Self {
+        Self::start_on(TestDb::start().await, false, None, |api, db| {
+            let backend = Backend::connect(db.db().clone(), "unused").expect("diagnostics backend");
+            api.with_diagnostics_backend(Arc::new(backend), db.db())
+        })
+        .await
+    }
+
+    async fn start_on(
+        db: TestDb,
+        real_source: bool,
+        redis: Option<Redis>,
+        configure: impl FnOnce(Api, &TestDb) -> Api,
+    ) -> Self {
         let key = signing_key();
         let (idp, issuer) = idp(&key).await;
         let tls = TlsFiles::new();
-        let db = TestDb::start().await;
         let pool = db.db().pool();
         let mut tx = pool.begin().await.expect("begin identity fixture");
         let alice = PgUsers
@@ -109,7 +129,7 @@ impl Fixture {
             .expect("seed machine identity");
         tx.commit().await.expect("commit identity fixture");
 
-        let store = if real {
+        let store = if real_source {
             Some(TestSourceStore::start(db.db()).await)
         } else {
             None
@@ -123,9 +143,12 @@ impl Fixture {
                 )
             },
         );
-        let api = Api::new(&tls.config(&issuer), pool.clone(), None, sources.clone())
-            .expect("assemble API")
-            .with_layers(sources);
+        let api = configure(
+            Api::new(&tls.config(&issuer), pool.clone(), redis, sources.clone())
+                .expect("assemble API")
+                .with_layers(sources),
+            &db,
+        );
         let listener = api
             .bind_mcp_listener()
             .await

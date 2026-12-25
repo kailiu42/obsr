@@ -9,10 +9,15 @@ use axum::{
     routing::get,
 };
 use ipnet::IpNet;
-use obsr_backend::source::{BackendSourceService, SourceService};
+use obsr_backend::{
+    BuildInfoService,
+    diagnostics::v1::PrometheusMetrics,
+    source::{BackendSourceService, SourceService},
+};
 use obsr_config::components::{ApiConfig, OwnerSearchLimits};
 use obsr_db::{
     auth::trigger_tokens::{PgTriggerTokens, TriggerTokenRepository},
+    build::jobs::PgBuildJobQueue,
     pool::Db,
     redis::Redis,
 };
@@ -79,8 +84,16 @@ pub(crate) struct AppState {
     pub(crate) signing_keys: Option<Arc<dyn ProjectKeys>>,
     pub(crate) layers: Option<Arc<BackendSourceService>>,
     pub(crate) buildinfo: Option<Arc<dyn BuildInfoReads>>,
+    pub(crate) diagnostics_buildinfo: Option<Arc<BuildInfoService>>,
+    pub(crate) diagnostics_backend: Option<Arc<DiagnosticsBackend>>,
+    pub(crate) diag_metrics: Option<Arc<PrometheusMetrics>>,
     pub(crate) sse: Sse,
     pub(crate) source_service_wakeups: Option<Arc<ServiceWakeups>>,
+}
+
+pub(crate) struct DiagnosticsBackend {
+    pub(crate) builds: Arc<obsr_backend::Backend>,
+    pub(crate) jobs: PgBuildJobQueue,
 }
 
 pub(crate) struct StateInner {
@@ -170,6 +183,9 @@ impl Api {
             signing_keys: None,
             layers: None,
             buildinfo: None,
+            diagnostics_buildinfo: None,
+            diagnostics_backend: None,
+            diag_metrics: None,
             sse: Sse::new(SseOptions::default(), build_shutdown.clone()),
             source_service_wakeups: None,
             inner: Arc::new(StateInner {
@@ -242,7 +258,39 @@ impl Api {
     #[must_use]
     pub fn with_buildinfo(mut self, reads: Arc<dyn BuildInfoReads>) -> Self {
         self.0.buildinfo = Some(reads);
+        self.0.diagnostics_buildinfo = None;
         self
+    }
+
+    /// Configures scheduler-backed buildinfo for both public reads and diagnostics.
+    #[must_use]
+    pub fn with_buildinfo_service(mut self, service: Arc<BuildInfoService>) -> Self {
+        self.0.buildinfo = Some(service.clone());
+        self.0.diagnostics_buildinfo = Some(service);
+        self
+    }
+
+    /// Enables internal diagnostics backed by the same database as the build backend.
+    #[must_use]
+    pub fn with_diagnostics_backend(mut self, builds: Arc<obsr_backend::Backend>, db: &Db) -> Self {
+        self.0.diagnostics_backend = Some(Arc::new(DiagnosticsBackend {
+            builds,
+            jobs: PgBuildJobQueue::new(db),
+        }));
+        self
+    }
+
+    /// Configures a trusted Prometheus base URL for historical diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the URL or metrics client cannot be configured.
+    pub fn with_diagnostics_metrics(mut self, base_url: Option<&str>) -> anyhow::Result<Self> {
+        self.0.diag_metrics = base_url
+            .map(PrometheusMetrics::new)
+            .transpose()?
+            .map(Arc::new);
+        Ok(self)
     }
 
     /// Configures build and log reads before constructing the router.

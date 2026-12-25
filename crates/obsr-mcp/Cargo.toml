@@ -17,6 +17,7 @@ reqwest.workspace = true
 rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true
+time = { workspace = true, features = ["formatting", "parsing"] }
 tokio = { workspace = true, features = ["signal", "sync"] }
 tower.workspace = true
 tracing.workspace = true

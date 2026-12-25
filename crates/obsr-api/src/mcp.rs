@@ -1,4 +1,5 @@
 mod adapters;
+mod diag;
 mod downloads;
 mod ops;
 mod pages;
@@ -10,7 +11,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use anyhow::Context;
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
+    body::{Body, HttpBody as _, to_bytes},
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -197,15 +198,29 @@ async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
     let mut subject_id = None;
     let result = async {
         let request = result?;
-        let query = request.uri().query();
+        let diagnostic = matches!(
+            operation,
+            Read::Business(op) if matches!(op.adapter, Some(Adapter::Diagnostic(_)))
+        );
+        let diagnostic_uri = diagnostic.then(|| request.uri().clone());
         let params = match operation {
-            Read::Business(op) => Some(op.params(query)?),
-            _ if query.is_none() => None,
+            Read::Business(_) if diagnostic => None,
+            Read::Business(op) => Some(op.params(request.uri().query())?),
+            _ if request.uri().query().is_none() => None,
             _ => return Err(StatusCode::BAD_REQUEST),
         };
         let identity = read(&state.auth, mode, request).await?;
         subject_id = Some(identity.body.subject_id);
-        if let (Read::Business(op), Some(params)) = (operation, params) {
+        if let Read::Business(op) = operation {
+            let params = if let Some(uri) = diagnostic_uri {
+                identity
+                    .subject
+                    .require_admin()
+                    .map_err(|_| StatusCode::FORBIDDEN)?;
+                op.params(uri.query())?
+            } else {
+                params.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?
+            };
             if let Err(error) = state.app.limits.check(Some(&identity.principal), None) {
                 let response = error.into_response();
                 let mut limited = response.status().into_response();
@@ -224,6 +239,27 @@ async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
                 params: &params,
                 trace: trace_id,
             };
+            if let Some(Adapter::Diagnostic(adapter)) = op.adapter {
+                let params = &params;
+                let app = &state.app;
+                return pages::execute_native(
+                    read,
+                    &state.auth.keys,
+                    |limit, boundary| async move {
+                        diag::fetch(
+                            app,
+                            &identity.subject,
+                            adapter,
+                            params,
+                            limit,
+                            boundary.as_deref(),
+                            &trace_id.to_string(),
+                        )
+                        .await
+                    },
+                )
+                .await;
+            }
             return pages::execute(read, &state.auth.keys, op.profile, |fetch| {
                 fetch_business(&state, op, &identity, &params, trace_id, fetch)
             })
@@ -248,6 +284,7 @@ async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
     tracing::info!(
         %trace_id, ?mode, tool, action, subject_id,
         status = response.status().as_u16(),
+        bytes = response.body().size_hint().exact(),
         elapsed_ms = start.elapsed().as_millis(),
         "MCP internal read"
     );
@@ -269,6 +306,7 @@ async fn fetch_business(
         return match adapter {
             Adapter::About => Ok(about()),
             Adapter::CurrentPrincipal => Ok(Json(&identity.body).into_response()),
+            Adapter::Diagnostic(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
             Adapter::Source(adapter) => {
                 source::execute(&state.app, adapter, &identity.subject, params, fetch).await
             }
