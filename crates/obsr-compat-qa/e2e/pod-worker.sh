@@ -32,18 +32,27 @@ login_fixture() (
     esac
 )
 
+scenario=pod-worker
+scope=with_isolation_review
 case ${1:-} in
     admin-login|writer-login|reader-login)
         [[ $# == 3 ]] || die 'internal fixture login arguments'
         login_fixture "$@"
         exit
         ;;
-    userns) [[ $# == 1 ]] || die 'usage: pod-worker.sh userns' ;;
+    userns)
+        if [[ $# == 2 && $2 == --lifecycle-only ]]; then
+            scenario=pod-worker-lifecycle
+            scope=lifecycle_only
+        elif [[ $# != 1 ]]; then
+            die 'usage: pod-worker.sh userns [--lifecycle-only]'
+        fi
+        ;;
     kata)
         [[ $# == 2 ]] || die 'usage: pod-worker.sh kata PRIVATE_VM_WORK'
         [[ -n ${OBSR_QA_KATA_RUNTIME_CLASS:-} ]] || die 'Kata is human-optional; configure its RuntimeClass first'
         ;;
-    *) die 'usage: pod-worker.sh userns | kata PRIVATE_VM_WORK' ;;
+    *) die 'usage: pod-worker.sh userns [--lifecycle-only] | kata PRIVATE_VM_WORK' ;;
 esac
 
 mode=$1
@@ -54,7 +63,10 @@ report=$(realpath -- "$report")
 export OBSR_E2E_WORK=$tools PATH="$tools/bin:$PATH"
 [[ -z $(find "$report" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
     die 'report directory is not empty'
-printf '{"mode":"%s","status":"not_completed"}\n' "$mode" >"$report/run.json"
+write_status() {
+    printf '{"mode":"%s","scope":"%s","status":"%s"}\n' "$mode" "$scope" "$1" >"$report/run.json"
+}
+write_status not_completed
 for service in api id build download; do
     getent ahostsv4 "$service.qa-pod-worker.localhost" |
         awk '$1 !~ /^127\./ {bad=1} END{exit (NR == 0 || bad)}' ||
@@ -104,7 +116,7 @@ cleanup() {
     fi
     local result=failed
     if (( status == 0 )); then result=passed; fi
-    printf '{"mode":"%s","status":"%s"}\n' "$mode" "$result" >"$report/run.json"
+    write_status "$result"
     exit "$status"
 }
 trap 'cleanup "$?"' EXIT
@@ -137,7 +149,7 @@ curl --disable -fsS --max-time 5 --retry 30 --retry-all-errors --retry-max-time 
     jq -e --arg issuer "$issuer" '.issuer == $issuer' >/dev/null
 
 OBSR_QA_POD_WORK=$work target/debug/obsr-compat-qa --root "$here/.." --report-dir "$work/raw" \
-    e2e run --scenario pod-worker --api "$API_URL" \
+    e2e run --scenario "$scenario" --api "$API_URL" \
     --download-url "$DOWNLOAD_URL" --token-url "$issuer/protocol/openid-connect/token" \
     --secret-file "$work/private/client-secret" --ca "$CA_FILE" \
     --cache "$tools/cache" --osc "$repo/target/debug/osc" --python-osc "$tools/venv/bin/osc"

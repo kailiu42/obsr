@@ -91,12 +91,9 @@ impl Run {
             }
             Scenario::Sizing => sizing::STEPS,
             Scenario::P2Source => p2_source::STEPS,
-            Scenario::PodWorker => pod_worker::STEPS,
+            Scenario::PodWorker | Scenario::PodWorkerLifecycle => pod_worker::STEPS,
         };
-        let (extra, isolation) = match scenario {
-            Scenario::PodWorker => (pod_worker::PACKAGE_STEPS, pod_worker::ISOLATION_STEPS),
-            _ => (&[][..], &[][..]),
-        };
+        let (extra, isolation) = pod_steps(scenario, &mut report);
         for &(id, deps) in steps.iter().chain(extra).chain(isolation) {
             self.step = id;
             if let Some(dep) = deps.iter().find(|dep| !report.passed(dep)) {
@@ -133,7 +130,7 @@ impl Run {
                     self.diagnose(alpine::PROJECT, &["obsr-lib", "obsr-app"])
                         .await?
                 }
-                Scenario::P2Source | Scenario::PodWorker => {}
+                Scenario::P2Source | Scenario::PodWorker | Scenario::PodWorkerLifecycle => {}
                 Scenario::Sizing => self.diagnose(sizing::PROJECT, sizing::PACKAGES).await?,
             }
             return Ok(ExitCode::FAILURE);
@@ -237,6 +234,37 @@ impl Run {
             _ => unreachable!("unknown step {}", self.step),
         }
     }
+}
+
+type Steps = &'static [(&'static str, &'static [&'static str])];
+
+fn pod_steps(scenario: Scenario, report: &mut Report) -> (Steps, Steps) {
+    match scenario {
+        Scenario::PodWorker => (pod_worker::PACKAGE_STEPS, pod_worker::ISOLATION_STEPS),
+        Scenario::PodWorkerLifecycle => {
+            report.not_run("pod.isolation", "Independent isolation review: OBSR-518");
+            (pod_worker::PACKAGE_STEPS, &[])
+        }
+        _ => (&[], &[]),
+    }
+}
+
+#[test]
+fn pod_worker_lifecycle_never_reports_isolation_as_passed() -> Result<()> {
+    let mut report = Report::default();
+    let (packages, isolation) = pod_steps(Scenario::PodWorkerLifecycle, &mut report);
+    assert!(isolation.is_empty());
+    assert!(!report.passed("pod.isolation") && !report.failed());
+    let directory = tempfile::tempdir()?;
+    report.write(directory.path(), Scenario::PodWorkerLifecycle)?;
+    let outcome: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path().join("report.json"))?)?;
+    assert_eq!(outcome["steps"][0]["id"], "pod.isolation");
+    assert_eq!(outcome["steps"][0]["status"], "not_run");
+    let (strict_packages, strict_gate) = pod_steps(Scenario::PodWorker, &mut Report::default());
+    assert_eq!(packages, strict_packages);
+    assert_eq!(strict_gate, &[("pod.isolation", &["pod.preflight"][..])]);
+    Ok(())
 }
 
 #[test]
