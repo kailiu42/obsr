@@ -3,21 +3,24 @@ use std::iter::Once;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use obsr_proto::MAX_MESSAGE_BYTES;
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use obsr_proto::worker::v1::worker_gateway_server::{WorkerGateway, WorkerGatewayServer};
 use obsr_proto::worker::v1::{
     BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
-    ExecutionClass, Hello, ResolveInputsRequest, ResolveInputsResponse, ResourceVector,
-    SessionRequest, SessionResponse, SourceInput, StreamLogRequest, StreamLogResponse, Welcome,
-    session_request, session_response,
+    CommitResultStatus, ExecutionClass, Hello, JobOutcome, ResolveInputsRequest,
+    ResolveInputsResponse, ResourceVector, SessionRequest, SessionResponse, SourceInput,
+    StreamLogRequest, StreamLogResponse, Welcome, YoctoBuildOutput, YoctoFailed, YoctoUnitResult,
+    session_request, session_response, yocto_unit_result,
 };
+use prost::Message;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_stream::Iter;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::{Endpoint, Server};
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 const AUTHORIZATION: &str = "Bearer oidc-fixture";
 const CAPABILITY: &str = "capability-fixture";
@@ -106,17 +109,66 @@ impl WorkerGateway for SmokeGateway {
 
     async fn commit_result(
         &self,
-        _: Request<CommitResultRequest>,
+        request: Request<CommitResultRequest>,
     ) -> Result<Response<CommitResultResponse>, Status> {
-        Err(Status::unimplemented("outside the smoke scenario"))
+        let request = request.into_inner();
+        if (request.job_id, request.attempt) != (JOB_ID, ATTEMPT) || request.yocto_output.is_none()
+        {
+            return Err(Status::invalid_argument("expected the Yocto fixture"));
+        }
+        Ok(Response::new(CommitResultResponse {
+            status: CommitResultStatus::Accepted.into(),
+            mismatched: Vec::new(),
+        }))
     }
 }
 
+fn sized_yocto_commit(size: usize) -> CommitResultRequest {
+    let mut request = CommitResultRequest {
+        job_id: JOB_ID,
+        attempt: ATTEMPT,
+        lease_id: 10,
+        outcome: JobOutcome::Failed.into(),
+        yocto_output: Some(YoctoBuildOutput {
+            schema_version: 1,
+            units: vec![YoctoUnitResult {
+                unit: "pkg".into(),
+                status: Some(yocto_unit_result::Status::Failed(YoctoFailed {
+                    actual_signature: None,
+                    details: Some("x".repeat(size)),
+                })),
+            }],
+            artifacts: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    // The nested length prefixes keep the same width after trimming the
+    // envelope overhead, since the payload is far from a varint boundary.
+    let overhead = request.encoded_len() - size;
+    let Some(yocto_unit_result::Status::Failed(failed)) = request
+        .yocto_output
+        .as_mut()
+        .and_then(|output| output.units.first_mut())
+        .and_then(|unit| unit.status.as_mut())
+    else {
+        panic!("expected one failed Yocto unit");
+    };
+    failed
+        .details
+        .as_mut()
+        .expect("failure diagnostic supplies the payload")
+        .truncate(size - overhead);
+    assert_eq!(request.encoded_len(), size);
+    request
+}
+
 async fn exercise_gateway(address: SocketAddr) -> Result<(), Box<dyn Error>> {
+    const LIMIT: usize = 16 * 1024 * 1024;
     let channel = Endpoint::from_shared(format!("http://{address}"))?
         .connect()
         .await?;
-    let mut client = WorkerGatewayClient::new(channel);
+    // Permit the slight oversize on the client so the gateway enforces its limit.
+    let mut client = WorkerGatewayClient::new(channel).max_encoding_message_size(LIMIT + 1);
     let (send, receive) = mpsc::channel(1);
     send.send(SessionRequest {
         message: Some(session_request::Message::Hello(Hello {
@@ -166,6 +218,17 @@ async fn exercise_gateway(address: SocketAddr) -> Result<(), Box<dyn Error>> {
     };
     assert_eq!(source.name, "package.spec");
     assert_eq!(source.url, SOURCE_URL);
+
+    let accepted = client
+        .commit_result(sized_yocto_commit(LIMIT))
+        .await?
+        .into_inner();
+    assert_eq!(accepted.status(), CommitResultStatus::Accepted);
+    let oversized = client
+        .commit_result(sized_yocto_commit(LIMIT + 1))
+        .await
+        .expect_err("a commit just over 16 MiB is rejected before handling");
+    assert_eq!(oversized.code(), Code::OutOfRange);
     Ok(())
 }
 
@@ -174,7 +237,7 @@ async fn gateway_exchanges_session_and_unary_messages_on_loopback() -> Result<()
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
     let server = Server::builder().serve_with_incoming(
-        WorkerGatewayServer::new(SmokeGateway),
+        WorkerGatewayServer::new(SmokeGateway).max_decoding_message_size(MAX_MESSAGE_BYTES),
         TcpListenerStream::new(listener),
     );
     timeout(Duration::from_secs(5), async {

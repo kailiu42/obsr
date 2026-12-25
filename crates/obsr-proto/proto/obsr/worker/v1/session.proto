@@ -10,6 +10,7 @@ message SessionRequest {
     JobStarted job_started = 4;
     JobFinished job_finished = 5;
     RejectJob reject_job = 6;
+    JobProgress job_progress = 7;
   }
 }
 
@@ -48,6 +49,7 @@ message Hello {
   // Maximum grant after subtracting reserves and one build's executor overhead.
   ResourceVector capacity = 15;
   ExecutionClass execution_class = 16;
+  // "yocto" advertises support for the Yocto messages at revision 3 or later.
   repeated string capabilities = 17;
 }
 
@@ -141,6 +143,21 @@ message JobFinished {
   bool committed = 4;
 }
 
+// Optional, lossy telemetry for a current Yocto assignment at revision 3 or
+// later. Progress does not renew the lease or affect the result.
+message JobProgress {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  uint64 lease_id = 3;
+  // An OBS build unit from the assignment, including its flavor if applicable.
+  string unit = 4;
+  // Strictly increasing across units for this session's active lease. Gaps
+  // are permitted; a new lease starts a new sequence.
+  uint64 sequence = 5;
+  uint64 completed = 6;
+  uint64 total = 7;
+}
+
 // Requires negotiated revision 2 or later. Send before JobStarted, instead
 // of JobFinished, and do not call CommitResult for this assignment.
 message RejectJob {
@@ -191,6 +208,55 @@ message AssignJob {
   string capability_token = 7;
   // Revision 2: absent means use the worker's local static sizing.
   ResourceGrant grant = 8;
+  // Requires revision 3 or later and the "yocto" worker capability. A Yocto
+  // assignment uses this field instead of buildinfo, never both.
+  YoctoTask yocto_task = 9;
+}
+
+message YoctoTask {
+  // Independent of the session revision.
+  uint32 schema_version = 1;
+  int64 plan_id = 2;
+  YoctoMode mode = 3;
+  // OBS build units, including their flavors if applicable.
+  repeated string units = 4;
+  // Pinned snapshots in layer order.
+  repeated YoctoLayerSnapshot layers = 5;
+  repeated YoctoInputRef inputs = 6;
+}
+
+enum YoctoMode {
+  YOCTO_MODE_UNSPECIFIED = 0;
+  // Run the configured targets together.
+  YOCTO_MODE_BATCH = 1;
+  // Run a single root or follow-up unit in a precise wave.
+  YOCTO_MODE_PRECISE = 2;
+}
+
+message YoctoLayerSnapshot {
+  string project = 1;
+  // Resolved Git object ID.
+  string commit = 2;
+  // The immutable snapshot identity scoped by project.
+  int64 snapshot_id = 3;
+}
+
+message YoctoInputRef {
+  // Positive ID of the cache trust domain.
+  int64 domain = 1;
+  YoctoInputKind kind = 2;
+  // Object path relative to the trust domain and object kind. Not a URL.
+  string path = 3;
+  // Lowercase hexadecimal SHA-256 of the referenced bytes.
+  string sha256 = 4;
+}
+
+enum YoctoInputKind {
+  YOCTO_INPUT_KIND_UNSPECIFIED = 0;
+  YOCTO_INPUT_KIND_SSTATE = 1;
+  YOCTO_INPUT_KIND_DOWNLOAD = 2;
+  YOCTO_INPUT_KIND_PLAN = 3;
+  YOCTO_INPUT_KIND_ATTRIBUTION = 4;
 }
 
 // A grant is invalid if charged is absent or any numeric value is zero.

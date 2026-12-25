@@ -22,6 +22,13 @@ pub const RESOURCE_PROTOCOL_REVISION: u32 = 2;
 /// Minimum negotiated revision for reporting ProjectBoot failures.
 pub const PROJECT_BOOT_PROTOCOL_REVISION: u32 = 3;
 
+/// Minimum negotiated revision for Yocto assignments, progress and results.
+/// Also require [`YOCTO_CAPABILITY`]; revision 3 alone does not imply support.
+pub const YOCTO_PROTOCOL_REVISION: u32 = 3;
+
+/// Exact `Hello.capabilities` entry for Yocto protocol support.
+pub const YOCTO_CAPABILITY: &str = "yocto";
+
 /// Maximum length of resource telemetry evidence in UTF-8 bytes.
 pub const MAX_EVIDENCE_BYTES: usize = 4 * 1024;
 

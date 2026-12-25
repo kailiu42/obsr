@@ -40,6 +40,7 @@ pub trait RunnerTokenVerifier: Send + Sync {
 pub struct CallerAuthenticator {
     inner: Arc<Inner>,
     runner: Option<Arc<dyn RunnerTokenVerifier>>,
+    fetch: Option<Arc<dyn ServiceTokenVerifier>>,
 }
 
 struct Inner {
@@ -63,6 +64,7 @@ impl CallerAuthenticator {
                 service: Box::new(service),
             }),
             runner: None,
+            fetch: None,
         }
     }
 
@@ -72,6 +74,16 @@ impl CallerAuthenticator {
     #[must_use]
     pub fn with_runner(mut self, runner: impl RunnerTokenVerifier + 'static) -> Self {
         self.runner = Some(Arc::new(runner));
+        self
+    }
+
+    /// Enables download ingestion by the trusted fetch supervisor.
+    ///
+    /// Configure an audience and principal allowlist dedicated to this supervisor,
+    /// distinct from the normal storage service and sandbox/runner credentials.
+    #[must_use]
+    pub fn with_fetch_service(mut self, verifier: impl ServiceTokenVerifier + 'static) -> Self {
+        self.fetch = Some(Arc::new(verifier));
         self
     }
 
@@ -165,6 +177,25 @@ where
         let bearer = auth.service_bearer(&parts.headers)?;
         auth.inner.service.verify(bearer).await?;
         Ok(Self)
+    }
+}
+
+/// Extractor restricted to the trusted fetch supervisor's service identity.
+#[derive(Debug)]
+pub struct FetchServiceCaller(());
+
+impl<S: Send + Sync> FromRequestParts<S> for FetchServiceCaller
+where
+    CallerAuthenticator: FromRef<S>,
+{
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let auth = CallerAuthenticator::from_ref(state);
+        let bearer = auth.service_bearer(&parts.headers)?;
+        let fetch = auth.fetch.as_ref().ok_or(AuthError::Forbidden)?;
+        fetch.verify(bearer).await?;
+        Ok(Self(()))
     }
 }
 

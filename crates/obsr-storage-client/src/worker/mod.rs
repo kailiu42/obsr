@@ -23,6 +23,7 @@
 //! }
 //! ```
 
+mod cache;
 mod capability;
 mod download;
 mod error;
@@ -34,6 +35,7 @@ use reqwest::{Certificate, Client, Identity, redirect};
 use retry::{Retry, decimal};
 use std::time::Duration;
 
+pub use cache::{CacheClient, CacheClientBuilder, CacheError};
 pub use capability::CapabilitySource;
 pub use download::{DownloadOutcome, InputFile};
 pub use error::{ConflictKind, DataPlaneError};

@@ -18,6 +18,8 @@ message CapabilityClaims {
   repeated BinaryGrant binaries = 8;
   // Grants reporting a ProjectBoot failure for this lease. Absent means false.
   bool project_boot_capable = 9;
+  repeated LayerGrant layers = 10;
+  repeated CacheGrant caches = 11;
 }
 
 // Grants reads for exactly one source snapshot.
@@ -32,4 +34,17 @@ message BinaryGrant {
   string project = 1;
   string repository = 2;
   string arch = 3;
+}
+
+// Grants reads of one immutable Layer snapshot owned by this project.
+message LayerGrant {
+  string project = 1;
+  int64 snapshot_id = 2;
+}
+
+// Exact trust domain and independent permissions; no implicit ancestor access.
+message CacheGrant {
+  int64 domain = 1;
+  bool read = 2;
+  bool write = 3;
 }

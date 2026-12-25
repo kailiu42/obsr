@@ -6,6 +6,7 @@
 
 #[cfg(feature = "buildinfo")]
 pub mod buildinfo;
+pub mod cache;
 mod client;
 mod credentials;
 #[cfg(all(feature = "layer-tree", unix))]

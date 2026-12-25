@@ -9,3 +9,4 @@ mod verification;
 
 pub(crate) use policy::{admit, execution_class, has_retry_capacity, retry_floor, wait_reason};
 pub use profile::profile;
+pub(crate) use profile::supports_yocto;

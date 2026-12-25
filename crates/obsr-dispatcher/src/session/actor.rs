@@ -17,11 +17,13 @@ use obsr_model::types::{ExecutionClass, JobId, ResourceVector, SizingMode};
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Response;
 use obsr_proto::worker::v1::{
-    self as wire, AssignJob, CancelJob, Drain, Heartbeat, JobFinished, JobStarted, LeaseRenewed,
-    Ready, RejectJob, RejectReason, SessionRequest, SessionResponse, SlotState, Sysrq,
-    UpgradeRequired, Welcome,
+    self as wire, AssignJob, CancelJob, Drain, Heartbeat, JobFinished, JobProgress, JobStarted,
+    LeaseRenewed, Ready, RejectJob, RejectReason, SessionRequest, SessionResponse, SlotState,
+    Sysrq, UpgradeRequired, Welcome, YoctoTask,
 };
-use obsr_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
+use obsr_proto::{
+    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION,
+};
 use time::OffsetDateTime;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{self as timer, Instant};
@@ -153,7 +155,7 @@ impl Connection {
             )
             .await;
         }
-        hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION.min(hello.protocol_revision);
+        hello.protocol_revision = YOCTO_PROTOCOL_REVISION.min(hello.protocol_revision);
         let profile = Arc::new(
             matching::profile(&hello)
                 .ok_or_else(|| Status::invalid_argument("invalid worker Hello"))?,
@@ -228,6 +230,7 @@ impl Connection {
             outbox,
             profile,
             session_id,
+            stop,
             claims,
             claim_until: self.claim_until,
             auth_until: self.identity.expires_at,
@@ -252,6 +255,7 @@ struct Actor<'session> {
     outbox: &'session Outbox,
     profile: Arc<WorkerHello>,
     session_id: String,
+    stop: &'session CancellationToken,
     claims: SessionClaims,
     claim_until: Instant,
     auth_until: OffsetDateTime,
@@ -273,6 +277,7 @@ struct Assignment {
     sent_assign: bool,
     cancel: Option<CancelMode>,
     last_seen: Option<i64>,
+    progress: Option<Box<YoctoProgress>>,
 }
 
 impl Assignment {
@@ -283,6 +288,35 @@ impl Assignment {
         }
         self.cancel = Some(strongest);
         Some(strongest)
+    }
+}
+
+struct YoctoProgress {
+    units: HashSet<String>,
+    latest: Option<JobProgress>,
+}
+
+impl YoctoProgress {
+    fn new(task: &YoctoTask) -> Self {
+        Self {
+            units: task.units.iter().cloned().collect(),
+            latest: None,
+        }
+    }
+
+    fn record(&mut self, expected: JobLease, report: JobProgress) -> bool {
+        if lease::from_wire(report.job_id, report.attempt, report.lease_id) != Some(expected)
+            || report.completed > report.total
+            || self
+                .latest
+                .as_ref()
+                .is_some_and(|latest| report.sequence <= latest.sequence)
+            || !self.units.contains(&report.unit)
+        {
+            return false;
+        }
+        self.latest = Some(report);
+        true
     }
 }
 
@@ -409,6 +443,9 @@ impl Actor<'_> {
                         Some(Request::Ready(ready)) => self.ready(ready),
                         Some(Request::JobStarted(started)) => self.started(started).await?,
                         Some(Request::JobFinished(finished)) => self.finished(finished).await?,
+                        Some(Request::JobProgress(progress)) if self.supports_yocto() => {
+                            self.progress(progress);
+                        }
                         Some(Request::RejectJob(rejected))
                             if self.profile.protocol_revision >= RESOURCE_PROTOCOL_REVISION =>
                         {
@@ -578,6 +615,8 @@ impl Actor<'_> {
         if resumes.len() == 0 {
             return Ok(());
         }
+        // This repository read only returns package leases. A Yocto lease,
+        // even on the same worker, must not reach the XML handover path.
         let owned: HashSet<_> = {
             let mut conn = self
                 .gateway
@@ -740,12 +779,17 @@ impl Actor<'_> {
             sent_assign: false,
             cancel: None,
             last_seen: None,
+            progress: None,
         }))
     }
 
     fn supports_project_boot(&self) -> bool {
         self.profile.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION
             && self.profile.execution_class == Some(ExecutionClass::Kvm)
+    }
+
+    fn supports_yocto(&self) -> bool {
+        matching::supports_yocto(&self.profile)
     }
 
     fn grants(
@@ -776,6 +820,8 @@ impl Actor<'_> {
         claim: Claim<BuildAssignment>,
         admission: Admission,
     ) -> Result<(), Status> {
+        // Package claim queries only return this XML payload. A typed claim
+        // must use its own input assembly and grants before reaching offer.
         let BuildAssignment {
             lease,
             job_name,
@@ -821,9 +867,10 @@ impl Actor<'_> {
                     disk_bytes: grant.charged.disk_bytes,
                 }),
             }),
+            yocto_task: None,
         };
-        self.assignments.insert(
-            lease.job.id,
+        self.offer(
+            message,
             Assignment {
                 lease,
                 deadline,
@@ -832,11 +879,34 @@ impl Actor<'_> {
                 sent_assign: true,
                 cancel: None,
                 last_seen: None,
+                progress: None,
             },
-        );
-        self.free = resource_grant.map_or_else(ResourceVector::default, |grant| {
-            lease::resource_credit(self.free, grant.charged)
-        });
+            admission,
+        )
+        .await
+    }
+
+    async fn offer(
+        &mut self,
+        message: AssignJob,
+        mut assignment: Assignment,
+        admission: Admission,
+    ) -> Result<(), Status> {
+        let lease = assignment.lease;
+        if let Some(task) = &message.yocto_task {
+            if !self.supports_yocto() || !message.buildinfo.is_empty() {
+                self.release(lease, Some(RejectReason::InvalidGrant))
+                    .await?;
+                return Ok(());
+            }
+            assignment.progress = Some(Box::new(YoctoProgress::new(task)));
+        }
+        self.assignments.insert(lease.job.id, assignment);
+        self.free = admission
+            .grant()
+            .map_or_else(ResourceVector::default, |grant| {
+                lease::resource_credit(self.free, grant.charged)
+            });
         if admission.required().is_some() {
             self.awaiting_resolution = Some(lease.job.id);
             self.credits = 0;
@@ -845,6 +915,28 @@ impl Actor<'_> {
             self.credits = credit_after_assignment(self.credits);
         }
         send(self.outbox, Response::AssignJob(message)).await
+    }
+
+    fn progress(&mut self, report: JobProgress) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        let Some(id) = report_id(report.job_id) else {
+            return;
+        };
+        let Some(assignment) = self.assignments.get_mut(&id) else {
+            return;
+        };
+        // Session-local, best-effort telemetry only. It never touches lease
+        // deadlines, heartbeat freshness, the database or the control outbox.
+        if let Some(progress) = &mut assignment.progress
+            && assignment.phase == Phase::Running
+            && assignment.cancel.is_none()
+            && self.gateway.0.clock.now() < assignment.deadline
+            && progress.record(assignment.lease, report)
+        {
+            metrics::counter!("obsr_dispatcher_yocto_progress_total").increment(1);
+        }
     }
 
     fn resolved(&mut self, id: JobId) {
@@ -1200,6 +1292,64 @@ async fn send_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yocto_protocol_progress_only_keeps_new_samples_for_assigned_units_and_lease() {
+        let lease = lease::from_wire(1, 2, 3).unwrap();
+        let mut progress = YoctoProgress::new(&YoctoTask {
+            units: vec!["root".into(), "dependency".into()],
+            ..YoctoTask::default()
+        });
+        let first = JobProgress {
+            job_id: 1,
+            attempt: 2,
+            lease_id: 3,
+            unit: "root".into(),
+            sequence: 4,
+            completed: 1,
+            total: 2,
+        };
+        assert!(progress.record(lease, first.clone()));
+        let newer = JobProgress {
+            sequence: 7,
+            ..first.clone()
+        };
+        for invalid in [
+            JobProgress {
+                job_id: 2,
+                ..newer.clone()
+            },
+            JobProgress {
+                attempt: 3,
+                ..newer.clone()
+            },
+            JobProgress {
+                lease_id: 4,
+                ..newer.clone()
+            },
+            JobProgress {
+                unit: "ROOT".into(),
+                ..newer.clone()
+            },
+            JobProgress {
+                completed: 3,
+                ..newer.clone()
+            },
+            JobProgress {
+                unit: "dependency".into(),
+                ..first.clone()
+            },
+        ] {
+            assert!(!progress.record(lease, invalid));
+        }
+        assert_eq!(progress.latest, Some(first));
+        let second = JobProgress {
+            unit: "dependency".into(),
+            ..newer
+        };
+        assert!(progress.record(lease, second.clone()));
+        assert_eq!(progress.latest, Some(second));
+    }
 
     #[test]
     fn late_assignment_cannot_underflow_revoked_credit() {
