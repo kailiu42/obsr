@@ -476,6 +476,34 @@ async fn pure_service_source_is_stored_but_service_output_requires_an_expansion_
     Ok(())
 }
 
+#[tokio::test]
+async fn pure_effective_multibuild_falls_back_to_the_authored_manifest() -> anyhow::Result<()> {
+    const MANIFEST: &str = "_multibuild";
+    const CONTENT: &[u8] = br#"<multibuild><flavor>base</flavor></multibuild>"#;
+    let f = Fixture::start().await?;
+    let pkg = address("Stored", "unserviced");
+    f.project(&pkg.project, &ProjectMetaSpec::default()).await?;
+    f.package(&pkg, &PackageMetaSpec::default()).await?;
+    f.put(&pkg, MANIFEST, CONTENT, UploadTarget::Commit).await?;
+
+    let listing = pure_listing(&f, &pkg, "latest", true).await?;
+    let name = listing
+        .effective_multibuild
+        .as_ref()
+        .expect("the effective view selects the authored manifest");
+    assert_eq!(name.as_str(), MANIFEST);
+    let pin = stored_pin(&listing, f.package_id(&pkg).await?);
+    let md5 = entry(&listing.directory, name.as_str())
+        .md5
+        .as_ref()
+        .unwrap();
+    let file = open_pinned(&f, &pkg, name.as_str(), pin, md5, None, &Gate::Allow).await?;
+    assert_eq!(collect(file.body).await, CONTENT);
+
+    f.close().await;
+    Ok(())
+}
+
 async fn settle_service(
     f: &Fixture,
     package: &SourcePackage,

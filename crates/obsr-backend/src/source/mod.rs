@@ -227,6 +227,8 @@ pub type PureRead = ReadOptions;
 pub struct PureDirectory {
     /// Selected directory. Ephemeral files need not have a storage modification time.
     pub directory: Directory,
+    /// Actual file selected by the `_multibuild` alias in an effective source view.
+    pub effective_multibuild: Option<FileName>,
     /// Replay identity for the files in `directory`. `None` means this view
     /// cannot be replayed as a pure read; do not fall back to `open_file`.
     pub pin: Option<SourcePin>,

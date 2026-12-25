@@ -12,21 +12,89 @@ const MAX_QUERY: usize = 16 * 1024;
 const TRANSFER: &[&str] = &["handle", "offset", "length", "encoding"];
 const PAGE: &[&str] = &["cursor", "page_limit"];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Adapter {
+    About,
+    CurrentPrincipal,
+    Source(SourceAdapter),
+    Backend(BackendAdapter),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SourceAdapter {
+    Diff,
+    Directory,
+    GetFile,
+    GetSourceFile,
+    LinkDiff,
+    ListFiles,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BackendAdapter {
+    BuildInfoGet,
+    ProjectResultEvents,
+    ProjectServices,
+    SourceServiceEvents,
+    StreamBuildLog,
+    Wait,
+}
+
+const ADAPTERS: &[(&str, Adapter)] = &[
+    ("about", Adapter::About),
+    ("current_principal", Adapter::CurrentPrincipal),
+    ("diff", Adapter::Source(SourceAdapter::Diff)),
+    ("directory", Adapter::Source(SourceAdapter::Directory)),
+    ("get_file", Adapter::Source(SourceAdapter::GetFile)),
+    (
+        "get_source_file",
+        Adapter::Source(SourceAdapter::GetSourceFile),
+    ),
+    ("linkdiff", Adapter::Source(SourceAdapter::LinkDiff)),
+    ("list_files", Adapter::Source(SourceAdapter::ListFiles)),
+    (
+        "buildinfo_get",
+        Adapter::Backend(BackendAdapter::BuildInfoGet),
+    ),
+    (
+        "project_result_events",
+        Adapter::Backend(BackendAdapter::ProjectResultEvents),
+    ),
+    (
+        "project_services",
+        Adapter::Backend(BackendAdapter::ProjectServices),
+    ),
+    (
+        "source_service_events",
+        Adapter::Backend(BackendAdapter::SourceServiceEvents),
+    ),
+    (
+        "stream_build_log",
+        Adapter::Backend(BackendAdapter::StreamBuildLog),
+    ),
+    ("wait", Adapter::Backend(BackendAdapter::Wait)),
+];
+
 pub(super) struct Catalog(Vec<ReadOp>);
 
 pub(super) struct ReadOp {
     pub(super) tool: &'static str,
     pub(super) action: &'static str,
     pub(super) profile: &'static str,
-    pub(super) target: &'static str,
+    pub(super) adapter: Option<Adapter>,
+    target: &'static str,
     query: Vec<&'static str>,
 }
 
 impl Catalog {
     pub(super) fn load() -> anyhow::Result<Self> {
+        Self::parse(include_str!("../../../obsr-mcp/contracts/v1/reads.tsv"))
+    }
+
+    fn parse(manifest: &'static str) -> anyhow::Result<Self> {
         let mut seen = HashSet::new();
         let mut actions = Vec::new();
-        for line in include_str!("../../../obsr-mcp/contracts/v1/reads.tsv").lines() {
+        for line in manifest.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -42,10 +110,25 @@ impl Catalog {
                     .is_some_and(identifier)
                     && identifier(action)
                     && matches!(profile, "page" | "download" | "dynamic")
-                    && valid_target(target)
                     && seen.insert((tool, action)),
                 "invalid or duplicate MCP read operation {tool}/{action}"
             );
+            let adapter = if let Some(name) = target.strip_prefix('@') {
+                Some(
+                    ADAPTERS
+                        .iter()
+                        .find_map(|&(registered, adapter)| (registered == name).then_some(adapter))
+                        .with_context(|| {
+                            format!("unknown MCP read adapter {target} for {tool}/{action}")
+                        })?,
+                )
+            } else {
+                ensure!(
+                    valid_route(target),
+                    "invalid route for MCP read {tool}/{action}"
+                );
+                None
+            };
             let query: Vec<_> = query.split(',').filter(|key| !key.is_empty()).collect();
             let mut keys = HashSet::new();
             ensure!(
@@ -59,6 +142,7 @@ impl Catalog {
                 tool,
                 action,
                 profile,
+                adapter,
                 target,
                 query,
             });
@@ -80,10 +164,7 @@ fn identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn valid_target(target: &str) -> bool {
-    if let Some(adapter) = target.strip_prefix('@') {
-        return identifier(adapter);
-    }
+fn valid_route(target: &str) -> bool {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     path.starts_with('/')
         && !path.starts_with("//")
@@ -127,10 +208,17 @@ impl ReadOp {
                 return Err(invalid);
             }
             for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
+                let literal_file = key == "file"
+                    && matches!(
+                        self.adapter,
+                        Some(Adapter::Source(
+                            SourceAdapter::GetFile | SourceAdapter::GetSourceFile
+                        ))
+                    );
                 if !self.allowed(&key)
                     || value.contains('\u{fffd}')
                     || value.chars().any(char::is_control)
-                    || value.as_bytes().windows(3).any(escape)
+                    || !literal_file && value.as_bytes().windows(3).any(escape)
                     || params
                         .insert(key.into_owned(), value.into_owned())
                         .is_some()
@@ -268,11 +356,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalog_rejects_unknown_adapter_at_load() {
+        let error = Catalog::parse("obsr_source_read\tunknown\tpage\t@unknown\t")
+            .err()
+            .expect("unknown adapter must fail catalog loading");
+        assert_eq!(
+            error.to_string(),
+            "unknown MCP read adapter @unknown for obsr_source_read/unknown"
+        );
+    }
+
+    #[test]
+    fn only_source_download_file_parameters_allow_literal_percent_escapes() {
+        let catalog = Catalog::load().unwrap();
+        for action in ["get_file", "get_source_file"] {
+            let op = catalog.get("obsr_source_read", action).unwrap();
+            let params = op
+                .params(Some("project=p&package=q&file=literal%252F.txt"))
+                .unwrap();
+            assert_eq!(params["file"], "literal%2F.txt");
+            for raw in [
+                "project=p&package=q&file=literal%2",
+                "project=p&package=q&file=literal%00",
+                "project=p&package=q&file=literal%FF",
+                "project=p&package=q&file=literal%252F.txt&rev=%2531",
+            ] {
+                assert_eq!(op.params(Some(raw)), Err(StatusCode::BAD_REQUEST));
+            }
+        }
+
+        let artifact = catalog
+            .get("obsr_artifact_read", "binaries_download")
+            .unwrap();
+        assert_eq!(
+            artifact.params(Some(
+                "project=p&repository=r&arch=a&package=q&file=literal%252F.txt"
+            )),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        for action in ["diff", "linkdiff"] {
+            let op = catalog.get("obsr_source_read", action).unwrap();
+            // Reject an escape in the decoded list even if it only appears after JSON parsing.
+            for file in ["literal%252F.txt", "literal%5Cu00252F.txt"] {
+                let raw = format!("project=p&package=q&file=%5B%22{file}%22%5D");
+                assert_eq!(op.params(Some(&raw)), Err(StatusCode::BAD_REQUEST));
+            }
+        }
+    }
+
+    #[test]
     fn read_parameters_do_not_select_methods_or_other_routes() {
         let op = ReadOp {
             tool: "obsr_artifact_read",
             action: "repo",
             profile: "download",
+            adapter: None,
             target: "/published/{project}/{repository}/{*path}",
             query: vec![],
         };

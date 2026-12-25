@@ -33,7 +33,7 @@ use crate::{
     routes::instance::about_data,
 };
 
-use self::transport::ListenerSettings;
+use self::{ops::Adapter, transport::ListenerSettings};
 pub(crate) use pages::PIN_HEADER;
 pub use transport::McpListener;
 
@@ -265,14 +265,14 @@ async fn fetch_business(
     trace_id: Uuid,
     fetch: pages::Fetch,
 ) -> Result<Response, StatusCode> {
-    if let Some(adapter) = op.target.strip_prefix('@') {
+    if let Some(adapter) = op.adapter {
         return match adapter {
-            "about" => Ok(about()),
-            "current_principal" => Ok(Json(&identity.body).into_response()),
-            "diff" | "linkdiff" | "directory" | "list_files" | "get_file" | "get_source_file" => {
+            Adapter::About => Ok(about()),
+            Adapter::CurrentPrincipal => Ok(Json(&identity.body).into_response()),
+            Adapter::Source(adapter) => {
                 source::execute(&state.app, adapter, &identity.subject, params, fetch).await
             }
-            _ => {
+            Adapter::Backend(adapter) => {
                 adapters::execute(
                     &state.app,
                     adapter,

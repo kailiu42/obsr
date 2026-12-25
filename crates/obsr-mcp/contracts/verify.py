@@ -456,6 +456,25 @@ def verify_classification(row, key, method):
         raise ValueError(f"{key}: a non-GET read requires a pure GET adapter")
 
 
+def adapter_inventory():
+    text = rust(API / "mcp/ops.rs")
+    registry = re.search(r"\bconst\s+ADAPTERS\s*:[^=]+=\s*&\[(.*?)\]\s*;", text, re.S)
+    if registry is None:
+        raise ValueError("missing MCP ADAPTERS registry")
+    entry = re.compile(
+        r'\(\s*"([a-z][a-z0-9_]*)"\s*,\s*Adapter::\w+'
+        r'(?:\s*\(\s*\w+::\w+\s*,?\s*\))?\s*,?\s*\)\s*(?:,|$)'
+    )
+    result = set()
+    for match in entry.finditer(registry[1]):
+        if match[1] in result:
+            raise ValueError(f"duplicate MCP adapter: {match[1]}")
+        result.add(match[1])
+    if not result or entry.sub("", registry[1]).strip():
+        raise ValueError("invalid MCP ADAPTERS registry")
+    return result
+
+
 def verify_dispatch(contract):
     exposed = {}
     for section in ("api", "openapi", "mcp_native", "variants", "diagnostics"):
@@ -473,8 +492,9 @@ def verify_dispatch(contract):
                 exposed.setdefault(key, set()).add(route)
 
     published = {}
+    adapters = set()
     manifest = HERE / "v1" / "reads.tsv"
-    for line in manifest.read_text().splitlines():
+    for line in read(manifest).splitlines():
         if not line or line.startswith("#"):
             continue
         tool, action, profile, target, keys = line.split("\t")
@@ -491,13 +511,16 @@ def verify_dispatch(contract):
         if target.startswith("@"):
             if target[1:] != action:
                 raise ValueError(f"{key}: adapter does not match action")
+            adapters.add(target[1:])
         else:
             route = f"GET {target.replace('?', ' ', 1)}"
             aliases = {route, route.removesuffix("history") + "*"} if route.endswith(" view=history") else {route}
             if exposed.get(key, set()).isdisjoint(aliases):
                 raise ValueError(f"{key}: target does not match a classified GET")
         published[key] = target
-    return difference("MCP exposed reads", published, exposed)
+    good = difference("MCP exposed reads", published, exposed)
+    good &= difference("MCP adapters", adapter_inventory(), adapters)
+    return good
 
 
 def verify():

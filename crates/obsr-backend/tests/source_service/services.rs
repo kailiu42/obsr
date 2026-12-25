@@ -152,6 +152,7 @@ async fn wait_service_and_expanded_reads_do_not_fall_back_to_older_success() -> 
 #[tokio::test]
 async fn multibuild_download_prefers_the_last_generated_manifest_in_effective_trees()
 -> anyhow::Result<()> {
+    const GENERATED: &str = "_service:z:_multibuild";
     const PLAIN: &[u8] =
         br#"<multibuild buildemptyflavor="true"><package>base</package></multibuild>"#;
     const LAST: &[u8] = br#"<multibuild buildemptyflavor="false"><flavor>z</flavor><flavor>a</flavor><flavor>z</flavor></multibuild>"#;
@@ -177,7 +178,7 @@ async fn multibuild_download_prefers_the_last_generated_manifest_in_effective_tr
         )
         .await?;
     let run = fixture.head_run(1).await?;
-    let last = fixture.put_output("_service:z:_multibuild", LAST).await?;
+    let last = fixture.put_output(GENERATED, LAST).await?;
     let first = fixture
         .put_output(
             "_service:a:_multibuild",
@@ -194,11 +195,32 @@ async fn multibuild_download_prefers_the_last_generated_manifest_in_effective_tr
         rev: Some(run.mark.0.as_str().parse()?),
         ..ReadOptions::default()
     };
-    for (options, expected) in [(&raw, PLAIN), (&expanded, LAST), (&pinned_service, LAST)] {
+    for (options, expected, effective) in [
+        (&raw, PLAIN, None),
+        (&expanded, LAST, Some(GENERATED)),
+        (&pinned_service, LAST, Some(GENERATED)),
+    ] {
         let download = service
             .open_file(&fixture.project, &fixture.package, &manifest, options, None)
             .await?;
         assert_eq!(collect(download.body).await, expected, "{options:?}");
+        let listing = service
+            .list_files_pure(&fixture.project, &fixture.package, options, &Allow)
+            .await?;
+        assert_eq!(
+            listing
+                .effective_multibuild
+                .as_ref()
+                .map(|name| name.as_str()),
+            effective,
+            "{options:?}"
+        );
+        if let Some(name) = effective {
+            assert_ne!(
+                entry(&listing.directory, "_multibuild").md5,
+                entry(&listing.directory, name).md5
+            );
+        }
     }
 
     let linked = "linked".parse()?;

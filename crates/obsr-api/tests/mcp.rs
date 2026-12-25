@@ -9,16 +9,31 @@ use aws_lc_rs::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _},
 };
-use axum::{Router, body::Body, http::Request};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request},
+    response::Response as PublicResponse,
+};
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use obsr_api::Api;
-use obsr_backend::{source::BackendSourceService, testing::TestSourceStore};
+use obsr_backend::{
+    source::BackendSourceService,
+    testing::{TestLayerCommit, TestLayerFile, TestSourceStore},
+};
 use obsr_config::{EnvSource, FileSource, LoadOptions, components::ApiConfig};
 use obsr_db::{
     auth::users::{OidcIdentity, PgUsers, Suspension, UserProfile, UserRepository},
+    source::{
+        revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry},
+        services::{self, Outcome, Receipt, RunSelector, RunState},
+    },
+    storage::{PgStorageShards, StorageShardRepository},
+    tasks::PgTaskQueue,
     testing::TestDb,
 };
-use obsr_model::types::GlobalRole;
+use obsr_model::types::{GlobalRole, Md5, Sha256};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
@@ -53,7 +68,7 @@ struct Fixture {
     key: EcdsaKeyPair,
     _idp: MockServer,
     listener: JoinHandle<anyhow::Result<()>>,
-    _store: Option<TestSourceStore>,
+    store: Option<TestSourceStore>,
 }
 
 impl Fixture {
@@ -127,7 +142,7 @@ impl Fixture {
             key,
             _idp: idp,
             listener: tokio::spawn(listener.serve(tokio_util::sync::CancellationToken::new())),
-            _store: store,
+            store,
         }
     }
 
@@ -182,6 +197,457 @@ impl Fixture {
             .await
             .expect("suspend Alice");
         tx.commit().await.expect("commit suspension");
+    }
+
+    async fn public_source(&self, method: Method, uri: &str, body: &'static str) -> PublicResponse {
+        self.public_source_as(method, uri, body, &self.token(json!(PUBLIC_AUDIENCE)))
+            .await
+    }
+
+    async fn public_source_as(
+        &self,
+        method: Method,
+        uri: &str,
+        body: &'static str,
+        token: &str,
+    ) -> PublicResponse {
+        self.public
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .expect("public source request"),
+            )
+            .await
+            .expect("public source response")
+    }
+
+    async fn put_source(&self, uri: &str, body: &'static str) {
+        let response = self.public_source(Method::PUT, uri, body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
+
+    async fn put_project_as_admin(&self, uri: &str, body: &'static str) {
+        // Public authentication synchronizes roles from the OIDC token.
+        let mut claims = self.claims(json!(PUBLIC_AUDIENCE));
+        claims["sub"] = json!("admin-subject");
+        claims["preferred_username"] = json!("admin");
+        claims["groups"] = json!(["site-admins"]);
+        let response = self
+            .public_source_as(Method::PUT, uri, body, &sign(&self.key, &claims))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
+
+    async fn get_source(&self, uri: &str) -> bytes::Bytes {
+        let response = self.public_source(Method::GET, uri, "").await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        to_bytes(response.into_body(), 1024)
+            .await
+            .expect("public file bytes")
+    }
+}
+
+struct McpFiles<'a> {
+    fixture: &'a Fixture,
+    client: Client,
+    token: String,
+}
+
+impl<'a> McpFiles<'a> {
+    fn new(fixture: &'a Fixture) -> Self {
+        Self {
+            fixture,
+            client: fixture.tls.client(Some(fixture.tls.identity())),
+            token: fixture.token(json!(RO_AUDIENCE)),
+        }
+    }
+
+    async fn handle(&self, params: &[(&str, &str)]) -> String {
+        let response = self.get(params, &[]).await;
+        assert_eq!(response.status(), StatusCode::OK, "{params:?}");
+        let envelope: Value = response.json().await.expect("source metadata envelope");
+        envelope["data"]["id"]
+            .as_str()
+            .expect("source download handle")
+            .to_owned()
+    }
+
+    async fn chunk(&self, params: &[(&str, &str)], handle: &str, offset: usize) -> Response {
+        self.get(
+            params,
+            &[
+                ("handle", handle),
+                ("offset", &offset.to_string()),
+                ("length", "1024"),
+                ("encoding", "base64"),
+            ],
+        )
+        .await
+    }
+
+    async fn assert_chunk(
+        &self,
+        params: &[(&str, &str)],
+        handle: &str,
+        offset: usize,
+        bytes: &[u8],
+    ) {
+        let response = self.chunk(params, handle, offset).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{params:?}");
+        let envelope: Value = response.json().await.expect("source chunk envelope");
+        assert_eq!(envelope["data"]["base64"], BASE64_STANDARD.encode(bytes));
+        assert_eq!(envelope["data"]["byte_offset"], offset);
+    }
+
+    async fn get(&self, params: &[(&str, &str)], chunk: &[(&str, &str)]) -> Response {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(params.iter().copied())
+            .extend_pairs(chunk.iter().copied())
+            .finish();
+        self.fixture
+            .read(
+                &self.client,
+                &format!("/internal/mcp/v1/ro/read/obsr_source_read/get_file?{query}"),
+                &self.token,
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn source_handle_requires_a_visible_root_and_rejects_a_recreated_package() {
+    const NOTE: &str = "same file in both package incarnations\n";
+    let fixture = Fixture::start_with_source_store(true).await;
+    fixture
+        .put_project_as_admin(
+            "/source/VisibleToAll/_meta",
+            r#"<project><person userid="alice" role="maintainer"/></project>"#,
+        )
+        .await;
+    fixture
+        .put_source("/source/home:alice:mcp/_meta", "<project/>")
+        .await;
+    for project in ["VisibleToAll", "home:alice:mcp"] {
+        fixture
+            .put_source(&format!("/source/{project}/demo/_meta"), "<package/>")
+            .await;
+        fixture
+            .put_source(&format!("/source/{project}/demo/note"), NOTE)
+            .await;
+    }
+    let files = McpFiles::new(&fixture);
+    let hidden = [
+        ("project", "VisibleToAll"),
+        ("package", "demo"),
+        ("file", "note"),
+    ];
+    let removed = [
+        ("project", "home:alice:mcp"),
+        ("package", "demo"),
+        ("file", "note"),
+    ];
+    let hidden_handle = files.handle(&hidden).await;
+    let removed_handle = files.handle(&removed).await;
+
+    fixture
+        .put_project_as_admin(
+            "/source/VisibleToAll/_meta",
+            r#"<project><person userid="builder" role="maintainer"/><access><disable/></access></project>"#,
+        )
+        .await;
+    assert_eq!(
+        files.chunk(&hidden, &hidden_handle, 0).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let package = "/source/home:alice:mcp/demo";
+    let response = fixture.public_source(Method::DELETE, package, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        files.chunk(&removed, &removed_handle, 0).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    fixture
+        .put_source("/source/home:alice:mcp/demo/_meta", "<package/>")
+        .await;
+    fixture
+        .put_source("/source/home:alice:mcp/demo/note", NOTE)
+        .await;
+    let replacement = files.handle(&removed).await;
+    files
+        .assert_chunk(&removed, &replacement, 0, NOTE.as_bytes())
+        .await;
+    assert_eq!(
+        files.chunk(&removed, &removed_handle, 0).await.status(),
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn expanded_multibuild_handle_reads_the_last_generated_file() {
+    const PLAN: &str = r#"<services><service name="set_version"><param name="version">1</param></service></services>"#;
+    const AUTHORED: &str = "<multibuild><flavor>authored</flavor></multibuild>";
+    const FIRST: &str = "<multibuild><flavor>a</flavor></multibuild>";
+    const LAST: &str = "<multibuild><flavor>z</flavor></multibuild>";
+    const WORKER: &str = "mcp-multibuild-worker";
+
+    #[derive(serde::Deserialize)]
+    struct WorkerBlob {
+        md5: Md5,
+        sha256: Sha256,
+        size: u64,
+    }
+
+    let fixture = Fixture::start_with_source_store(true).await;
+    for (uri, body) in [
+        ("/source/home:alice:mcp/_meta", "<project/>"),
+        ("/source/home:alice:mcp/generated/_meta", "<package/>"),
+        ("/source/home:alice:mcp/generated/_multibuild", AUTHORED),
+        ("/source/home:alice:mcp/generated/_service", PLAN),
+        ("/source/home:alice:mcp/plain/_meta", "<package/>"),
+        ("/source/home:alice:mcp/plain/_multibuild", AUTHORED),
+    ] {
+        fixture.put_source(uri, body).await;
+    }
+
+    // Public source PUT cannot write reserved `_service:*` files. Stage the
+    // worker's blobs under the exact names that will appear in its receipt.
+    let store = fixture.store.as_ref().expect("real source store");
+    let pool = fixture.db.db().pool();
+    let shard = {
+        let mut conn = pool.acquire().await.expect("connect to shard catalog");
+        PgStorageShards
+            .list(&mut conn)
+            .await
+            .expect("list shards")
+            .into_iter()
+            .find(|shard| shard.id == store.shard_id())
+            .expect("test source shard")
+    };
+    let token = fs::read_to_string(store.token_path()).expect("read source store fixture token");
+    let storage = Client::builder()
+        .no_proxy()
+        .build()
+        .expect("source store HTTP client");
+    let mut outputs = Vec::new();
+    for (name, body) in [
+        ("_service:z:_multibuild", LAST),
+        ("_service:a:_multibuild", FIRST),
+    ] {
+        let uploaded = storage
+            .put(format!(
+                "{}/v1/src/home:alice:mcp/generated/{name}",
+                shard.internal_url
+            ))
+            .bearer_auth(token.trim())
+            .body(body)
+            .send()
+            .await
+            .expect("stage generated manifest");
+        assert_eq!(uploaded.status(), StatusCode::CREATED);
+        let WorkerBlob { md5, sha256, size } = uploaded.json().await.expect("blob metadata");
+        outputs.push(TreeEntry::File {
+            name: name.parse().expect("generated source filename"),
+            md5,
+            sha256,
+            size,
+        });
+    }
+
+    let mut claims = PgTaskQueue::new(fixture.db.db())
+        .claim(services::QUEUE, 1, Duration::from_secs(60), WORKER)
+        .await
+        .expect("claim queued package service");
+    let claim = claims.pop().expect("one runnable package service");
+    let id = serde_json::from_value(claim.item.payload["run_id"].clone()).expect("service run ID");
+    let mut tx = pool.begin().await.expect("begin settlement");
+    let run = services::get(&mut tx, RunSelector::Id(id))
+        .await
+        .expect("load claimed service run")
+        .expect("claimed run exists");
+    let mut tree = PgSources
+        .get_tree(&mut tx, run.package_id, &run.srcmd5)
+        .await
+        .expect("read committed package tree")
+        .expect("committed package tree exists");
+    tree.retain(|entry| entry.name() != "/SERVICE");
+    tree.push(TreeEntry::Pseudo {
+        kind: PseudoEntry::LService,
+        md5: run.srcmd5.as_str().parse().expect("base tree digest"),
+    });
+    tree.extend(outputs);
+    tree.sort_by(|left, right| left.name().cmp(right.name()));
+    let state = services::finish(
+        &mut tx,
+        Receipt {
+            run_id: run.id,
+            mark: &run.mark,
+            plan_digest: &run.plan_digest,
+            task_id: claim.id,
+            attempt: claim.attempt,
+            owner: WORKER,
+        },
+        Outcome::Success(&tree),
+    )
+    .await
+    .expect("settle the claimed run");
+    assert_eq!(state, RunState::Succeeded);
+    tx.commit().await.expect("publish generated manifests");
+
+    let files = McpFiles::new(&fixture);
+    for (package, expected) in [("generated", LAST), ("plain", AUTHORED)] {
+        let uri = format!("/source/home:alice:mcp/{package}/_multibuild?expand=1");
+        let public = fixture.get_source(&uri).await;
+        assert_eq!(public.as_ref(), expected.as_bytes());
+        let params = [
+            ("project", "home:alice:mcp"),
+            ("package", package),
+            ("file", "_multibuild"),
+            ("expand", "true"),
+        ];
+        let handle = files.handle(&params).await;
+        files.assert_chunk(&params, &handle, 0, &public).await;
+        files
+            .assert_chunk(&params, &handle, 11, &public[11..])
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn project_service_handles_distinguish_current_and_historical_definitions() {
+    const URI: &str = "/source/home:alice:mcp/_project/_service";
+    const FIRST: &str = r#"<services><service name="set_version"><param name="version">first-version</param></service></services>"#;
+    const SECOND: &str = r#"<services><service name="set_version"><param name="version">2</param></service></services>"#;
+    let fixture = Fixture::start_with_source_store(true).await;
+    fixture
+        .put_source("/source/home:alice:mcp/_meta", "<project/>")
+        .await;
+    fixture.put_source(URI, FIRST).await;
+    let files = McpFiles::new(&fixture);
+    let current = [
+        ("project", "home:alice:mcp"),
+        ("package", "_project"),
+        ("file", "_service"),
+    ];
+    let historical = [current[0], current[1], current[2], ("rev", "1")];
+    let current_handle = files.handle(&current).await;
+    let historical_handle = files.handle(&historical).await;
+    files
+        .assert_chunk(&current, &current_handle, 0, FIRST.as_bytes())
+        .await;
+
+    fixture.put_source(URI, SECOND).await;
+    for (params, uri, expected) in [
+        (current.as_slice(), URI, SECOND),
+        (
+            historical.as_slice(),
+            "/source/home:alice:mcp/_project/_service?rev=1",
+            FIRST,
+        ),
+    ] {
+        let public = fixture.get_source(uri).await;
+        assert_eq!(public.as_ref(), expected.as_bytes());
+        let handle = files.handle(params).await;
+        files.assert_chunk(params, &handle, 0, &public).await;
+    }
+    let tail = FIRST.len() - 1;
+    files
+        .assert_chunk(
+            &historical,
+            &historical_handle,
+            tail,
+            &FIRST.as_bytes()[tail..],
+        )
+        .await;
+    for offset in [0, tail] {
+        assert_eq!(
+            files
+                .chunk(&current, &current_handle, offset)
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+            "stale current definition at offset {offset}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn yocto_duplicate_names_preserve_literal_percent_escapes_in_source_handles() {
+    let fixture = Fixture::start_with_source_store(true).await;
+    fixture
+        .put_project_as_admin(
+            "/source/Layer/_meta",
+            r#"<project><person userid="alice" role="maintainer"/></project>"#,
+        )
+        .await;
+    let response = fixture
+        .public_source(
+            Method::POST,
+            "/source/Layer/_yocto?cmd=setrole&role=layer",
+            "",
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    fixture
+        .put_source(
+            "/source/Layer/_meta",
+            r#"<project><person userid="alice" role="maintainer"/><repository name="layer"/><scmsync>https://git.example.invalid/recipes.git?subdir=meta#main</scmsync></project>"#,
+        )
+        .await;
+    let file = |path, content| TestLayerFile {
+        path,
+        content,
+        executable: false,
+    };
+    fixture
+        .store
+        .as_ref()
+        .expect("real source store")
+        .publish_layer(
+            &"Layer".parse().expect("layer project"),
+            &[
+                file("meta/conf/layer.conf", b"# fixture layout\n"),
+                file("meta/recipes-a/busybox_1.bb", b"recipe\n"),
+                file(
+                    "meta/recipes-a/busybox_%2F.bbappend",
+                    b"first literal escape\n",
+                ),
+                file(
+                    "meta/recipes-b/busybox_%2F.bbappend",
+                    b"second literal escape\n",
+                ),
+            ],
+            TestLayerCommit {
+                author: "Integration Fixture <fixture@example.invalid>",
+                authored_at: time::OffsetDateTime::UNIX_EPOCH,
+                message: "duplicate append filenames",
+            },
+        )
+        .await;
+
+    let files = McpFiles::new(&fixture);
+    for (name, expected) in [
+        (
+            "recipes-a%2Fbusybox_%252F.bbappend",
+            "first literal escape\n",
+        ),
+        (
+            "recipes-b%2Fbusybox_%252F.bbappend",
+            "second literal escape\n",
+        ),
+    ] {
+        let encoded = utf8_percent_encode(name, NON_ALPHANUMERIC);
+        let public = fixture
+            .get_source(&format!("/source/Layer/busybox/{encoded}"))
+            .await;
+        assert_eq!(public.as_ref(), expected.as_bytes());
+        let params = [("project", "Layer"), ("package", "busybox"), ("file", name)];
+        let handle = files.handle(&params).await;
+        files.assert_chunk(&params, &handle, 0, &public).await;
     }
 }
 
@@ -444,6 +910,8 @@ oidc:
   clock_skew: '0s'
   jwks_cache_ttl: '10m'
   client_logins: {{obsr-builder: builder}}
+  global_roles:
+    admin: [site-admins]
 mcp:
   listen: '127.0.0.1:0'
   resource: '{RW_AUDIENCE}'
