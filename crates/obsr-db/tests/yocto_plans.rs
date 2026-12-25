@@ -17,10 +17,13 @@ use obsr_model::yocto::{
     YoctoCause, YoctoDirectCause, YoctoJobMode, YoctoJobSpec, YoctoPackageKind, YoctoPlanUnit,
     YoctoRole, YoctoSchemaVersion,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{PgPool, PgTransaction};
 
 const LEASE: Duration = Duration::from_secs(30);
+
+#[path = "common/yocto_planning_cursor.rs"]
+mod planning_cursor;
 
 #[tokio::test]
 async fn contexts_are_immutable_and_scoped_and_queue_claims_skip_locked_rows() {
@@ -226,9 +229,27 @@ async fn lease_fences_expiration_retries_and_replacement_with_the_same_attempt_n
         .expect("look up the completed replacement task")
         .expect("replacement failure is ready to install");
     assert_eq!((ready.task_id, ready.blob_sha256), (replacement, None));
+    assert!(matches!(
+        plans::reject_invalid(
+            &mut tx,
+            &epoch,
+            &target,
+            replacement,
+            &digest("a"),
+            &json!({"error": "invalid graph"}),
+        )
+        .await,
+        Err(PlanError::ArtifactMismatch),
+    ));
     let broken = plans::ingest(&mut tx, &epoch, &target, replacement, None)
         .await
         .expect("install the failed plan");
+    assert_eq!(
+        plans::ingest(&mut tx, &epoch, &target, replacement, None)
+            .await
+            .expect("replay a terminal task failure"),
+        broken,
+    );
     assert_eq!(
         plans::state(&mut tx, &target)
             .await
@@ -429,6 +450,239 @@ async fn invalid_unit_index_rolls_back_and_a_correct_artifact_can_be_installed()
     .await
     .expect("install the corrected unit index");
     tx.commit().await.expect("commit the corrected plan");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn invalid_artifact_rejection_rolls_back_and_projects_only_a_failed_plan() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context_id = context(pool, &target).await;
+    let previous = install(pool, &epoch, &target, context_id, "a").await;
+    let generation = request(pool, &target).await;
+    let task = start(pool, &epoch, &target, generation, context_id, 1).await;
+    let mut tx = pool.begin().await.expect("begin rejection transaction");
+    let job = reference_job(&mut tx, &epoch, &target, previous, 1).await;
+    let blob = digest("b");
+    sqlx::query(
+        "INSERT INTO yocto_unit_results
+             (repository_id, arch, unit, plan_id, job_id, job_attempt, expected_signature,
+              actual_signature, status, last_success_signature)
+         VALUES ($1, $2, 'demo', $3, $4, 0, $5, $6, 'finished', $5)",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(previous)
+    .bind(job)
+    .bind(digest("a").as_str())
+    .bind(blob.as_str())
+    .execute(&mut *tx)
+    .await
+    .expect("record a unit result awaiting signature confirmation");
+    let lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(lease.task_id, task);
+    finish(&mut tx, lease, &blob).await;
+
+    // Fail the final target update, after the plan row has been inserted.
+    sqlx::query(
+        "ALTER TABLE yocto_targets ADD CONSTRAINT keep_previous_plan
+         CHECK (current_plan_id IS NULL) NOT VALID",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("prevent changing the current plan");
+    let failure = json!({"error": "invalid graph"});
+    assert!(matches!(
+        plans::reject_invalid(&mut tx, &epoch, &target, task, &blob, &failure).await,
+        Err(PlanError::Database(sqlx::Error::Database(error)))
+            if error.constraint() == Some("keep_previous_plan"),
+    ));
+    assert_eq!(remaining(&mut tx).await, [previous]);
+    let ready = plans::ready_plan(&mut tx, &target)
+        .await
+        .expect("inspect the task after the savepoint rollback")
+        .expect("rolled-back task is still ready");
+    assert_eq!(
+        (ready.task_id, ready.blob_sha256),
+        (task, Some(blob.clone()))
+    );
+    sqlx::query("ALTER TABLE yocto_targets DROP CONSTRAINT keep_previous_plan")
+        .execute(&mut *tx)
+        .await
+        .expect("allow updating the current plan");
+
+    let plan = plans::reject_invalid(&mut tx, &epoch, &target, task, &blob, &failure)
+        .await
+        .expect("install a failed plan for the invalid artifact");
+    tx.commit().await.expect("commit the failed projection");
+
+    let mut conn = pool.acquire().await.expect("read the committed rejection");
+    let state = plans::state(&mut conn, &target)
+        .await
+        .expect("read target state")
+        .expect("composition target");
+    assert_eq!(state.current_plan_id, Some(plan));
+    assert!(
+        plans::ready_plan(&mut conn, &target)
+            .await
+            .expect("look for later planning tasks")
+            .is_none(),
+    );
+    let projection: (i64, i64, i64, i64, Option<String>, Value, Value) = sqlx::query_as(
+        "SELECT context_id, epoch, generation, settled_at, blob_sha256, stats, failure
+         FROM yocto_plans WHERE id = $1 AND task_id = $2",
+    )
+    .bind(plan)
+    .bind(task)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("read the rejected plan projection");
+    assert_eq!(
+        projection,
+        (
+            context_id,
+            epoch.epoch,
+            generation,
+            0,
+            None,
+            json!({}),
+            failure
+        ),
+    );
+    let receipt: (String, Value) =
+        sqlx::query_as("SELECT state, output FROM yocto_tasks WHERE id = $1")
+            .bind(task)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("read the original planner receipt");
+    assert_eq!(
+        receipt,
+        (
+            "succeeded".to_owned(),
+            json!({"blob_sha256": blob.as_str(), "stats": {"units": 2}}),
+        ),
+    );
+    let units: Vec<i64> = sqlx::query_scalar("SELECT plan_id FROM yocto_plan_units")
+        .fetch_all(&mut *conn)
+        .await
+        .expect("inspect old and new plan units");
+    assert_eq!(units, [previous, previous]);
+    let signature: (String, String, String) = sqlx::query_as(
+        "SELECT status, actual_signature, last_success_signature FROM yocto_unit_results
+         WHERE repository_id = $1 AND arch = $2 AND unit = 'demo'",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_one(&mut *conn)
+    .await
+    .expect("read the untouched unit result");
+    assert_eq!(
+        signature,
+        (
+            "finished".to_owned(),
+            blob.to_string(),
+            digest("a").to_string()
+        ),
+    );
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn invalid_artifact_rejection_replays_but_conflicts_and_stale_writes_do_not() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context_id = context(pool, &target).await;
+    let generation = request(pool, &target).await;
+    let task = start(pool, &epoch, &target, generation, context_id, 1).await;
+    let blob = digest("a");
+    let failure = json!({"error": "invalid graph"});
+    let units = [unit("demo", "a")];
+    let index = PlanIndex {
+        blob_sha256: &blob,
+        units: &units,
+    };
+    let mut tx = pool.begin().await.expect("begin first artifact rejection");
+    let lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(lease.task_id, task);
+    finish(&mut tx, lease, &blob).await;
+    assert!(matches!(
+        plans::reject_invalid(&mut tx, &epoch, &target, task, &digest("b"), &failure).await,
+        Err(PlanError::ArtifactMismatch),
+    ));
+    let rejected = plans::reject_invalid(&mut tx, &epoch, &target, task, &blob, &failure)
+        .await
+        .expect("install a rejection for the matching artifact");
+    tx.commit().await.expect("commit the first rejection");
+
+    let mut tx = pool.begin().await.expect("begin successor scheduler term");
+    let successor = set_epoch(&mut tx, &target, 2).await;
+    assert!(matches!(
+        plans::reject_invalid(&mut tx, &epoch, &target, task, &blob, &failure).await,
+        Err(PlanError::Scheduler(BuildError::Fenced)),
+    ));
+    assert_eq!(
+        plans::reject_invalid(&mut tx, &successor, &target, task, &blob, &failure)
+            .await
+            .expect("replay the persisted rejection under the current epoch"),
+        rejected,
+    );
+    assert!(matches!(
+        plans::reject_invalid(
+            &mut tx,
+            &successor,
+            &target,
+            task,
+            &blob,
+            &json!({"error": "invalid schema"}),
+        )
+        .await,
+        Err(PlanError::ArtifactMismatch),
+    ));
+    assert!(matches!(
+        plans::ingest(&mut tx, &successor, &target, task, Some(index)).await,
+        Err(PlanError::ArtifactMismatch),
+    ));
+    assert!(matches!(
+        plans::ingest(&mut tx, &successor, &target, task, None).await,
+        Err(PlanError::ArtifactMismatch),
+    ));
+
+    let generation = plans::request(&mut tx, &target)
+        .await
+        .expect("request the next generation");
+    let next = plans::start_plan(
+        &mut tx,
+        &successor,
+        &target,
+        generation,
+        context_id,
+        attempts(1),
+    )
+    .await
+    .expect("start the next generation")
+    .expect("new generation needs planning");
+    let lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(lease.task_id, next);
+    finish(&mut tx, lease, &blob).await;
+    let accepted = plans::ingest(&mut tx, &successor, &target, next, Some(index))
+        .await
+        .expect("install the next generation");
+    assert!(matches!(
+        plans::reject_invalid(&mut tx, &successor, &target, next, &blob, &failure).await,
+        Err(PlanError::ArtifactMismatch),
+    ));
+    assert!(matches!(
+        plans::reject_invalid(&mut tx, &successor, &target, task, &blob, &failure).await,
+        Err(PlanError::Superseded),
+    ));
+    let state = plans::state(&mut tx, &target)
+        .await
+        .expect("read target after conflicting requests")
+        .expect("composition target");
+    assert_eq!(state.current_plan_id, Some(accepted));
+    assert_eq!(remaining(&mut tx).await, [rejected, accepted]);
+    tx.commit().await.expect("commit successor plan");
     fixture.close().await;
 }
 
