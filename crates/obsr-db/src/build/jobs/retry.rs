@@ -52,7 +52,8 @@ impl PgBuildJobs {
                           WHERE value::timestamptz > statement_timestamp()
                       ) AS "badhosts!"
                FROM build_jobs
-               WHERE id = $1 AND attempt = $2 AND state IN ('dispatched', 'building')
+               WHERE id = $1 AND attempt = $2 AND kind = 'package'
+                   AND state IN ('dispatched', 'building')
                    AND resource_grant -> 'attempt' = to_jsonb(attempt)"#,
             id,
             attempt,

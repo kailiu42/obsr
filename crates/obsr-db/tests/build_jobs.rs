@@ -34,8 +34,9 @@ use std::time::Duration;
 use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode,
     CancelOutcome, CommitStatus, FailureStage, JobAttempt, JobLease, MatchCursor, NewBuildJob,
-    PgBuildJobQueue, PgBuildJobs, ResultFile, notify_sysrq,
+    NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile, notify_sysrq,
 };
+use obsr_db::build::scheduling::{list_scheduled_for_scoring, list_target_jobs};
 use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
@@ -47,6 +48,7 @@ use obsr_db::sign::{
 use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use obsr_model::types::{Attempt, BuildOutcome, JobId, Md5, MultibuildName, SrcMd5};
+use obsr_model::yocto::{YoctoJobMode, YoctoJobSpec, YoctoSchemaVersion};
 use serde_json::{Value, json};
 use sqlx::postgres::PgTransaction;
 use tokio::sync::Barrier;
@@ -61,6 +63,204 @@ const SRCMD5: &str = "0123456789abcdef0123456789abcdef";
 const JOB_META: &str = "abc\n";
 const JOB_META_MD5: &str = "900150983cd24fb0d6963f7d28e17f72";
 const SIGNING_FINGERPRINT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[tokio::test]
+async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.test.db().pool();
+    let spec = YoctoJobSpec {
+        version: YoctoSchemaVersion::V1,
+        plan_id: 1,
+        mode: YoctoJobMode::Batch,
+    };
+    let plan_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        .parse()
+        .expect("valid plan digest");
+    let mut tx = fixture.begin().await;
+    sqlx::query(
+        "INSERT INTO repository_architectures (repository_id, arch, position) VALUES ($1, $2, 0)",
+    )
+    .bind(fixture.target.repository_id)
+    .bind(fixture.target.arch.as_str())
+    .execute(&mut *tx)
+    .await
+    .expect("configure Yocto target architecture");
+    let yocto = PgBuildJobs
+        .create_yocto(
+            &mut tx,
+            &fixture.epoch,
+            NewYoctoBuildJob {
+                target: &fixture.target,
+                slot: 0,
+                job_name: "batch",
+                plan_digest: &plan_digest,
+                task_spec: &spec,
+                dispatch_score: 100.0,
+            },
+        )
+        .await
+        .expect("insert Yocto job");
+    tx.commit().await.expect("publish Yocto job");
+    assert!(
+        !fixture
+            .queue
+            .has_claimable(&fixture.target.arch)
+            .await
+            .expect("check package queue")
+    );
+
+    let package = fixture.schedule("rpm", false).await;
+    let mut tx = fixture.begin().await;
+    let [job]: [_; 1] = list_target_jobs(&mut tx, &fixture.target)
+        .await
+        .expect("read mixed target through package scheduler")
+        .try_into()
+        .expect("exactly one package job");
+    assert_eq!(job.job.id, package);
+    let [scoring]: [_; 1] = list_scheduled_for_scoring(&mut tx, &fixture.target.arch)
+        .await
+        .expect("read package scoring candidates")
+        .try_into()
+        .expect("exactly one package scoring candidate");
+    assert_eq!(scoring.id, package);
+    let stored = PgBuildJobs
+        .yocto_job(&mut tx, yocto)
+        .await
+        .expect("read typed Yocto job")
+        .expect("Yocto job exists");
+    assert_eq!(stored.task_spec, spec);
+    assert_eq!(stored.target, fixture.target);
+    assert_eq!(stored.repo_shard_id, fixture.shard);
+    assert_eq!(stored.package_name, "_yocto_build:0");
+    assert!(
+        PgBuildJobs
+            .yocto_job(&mut tx, package)
+            .await
+            .expect("read package job through Yocto API")
+            .is_none()
+    );
+    assert!(
+        PgBuildJobs
+            .dispatch_inputs(&mut tx, yocto)
+            .await
+            .expect("read package authorization inputs for Yocto job")
+            .is_none()
+    );
+    tx.commit().await.expect("end read transaction");
+
+    let lease = fixture.claim_one().await.item.lease;
+    assert_eq!(lease.job.id, package);
+    assert!(
+        fixture
+            .queue
+            .claim_matching(
+                &selector("session"),
+                1,
+                LEASE,
+                "worker",
+                &mut MatchCursor::default(),
+                |_| panic!("Yocto job reached the package matcher"),
+            )
+            .await
+            .expect("scan package candidates")
+            .is_empty()
+    );
+
+    // Assign through the shared row lifecycle, independently of the package dispatcher.
+    sqlx::query(
+        "UPDATE build_jobs SET state = 'dispatched', attempt = 1,
+             lease_id = nextval('build_job_lease_seq'),
+             lease_expires_at = clock_timestamp() + interval '30 seconds',
+             worker_id = 'yocto', session_id = 'yocto-session', host_arch = arch,
+             dispatched_at = clock_timestamp()
+         WHERE id = $1",
+    )
+    .bind(yocto.get())
+    .execute(pool)
+    .await
+    .expect("assign Yocto job");
+    let mut tx = fixture.begin().await;
+    let assigned = PgBuildJobs
+        .yocto_job(&mut tx, yocto)
+        .await
+        .expect("read assigned Yocto job")
+        .expect("Yocto job exists");
+    tx.commit().await.expect("end read transaction");
+    fixture
+        .commit(
+            JobLease {
+                job: assigned.job,
+                lease_id: assigned.lease_id.expect("assigned Yocto job has a lease"),
+            },
+            &BuildOutcome::Failed,
+            &[],
+        )
+        .await
+        .expect("commit Yocto result through the shared lifecycle");
+    fixture
+        .commit(lease, &BuildOutcome::Failed, &[])
+        .await
+        .expect("commit package result");
+    let mut tx = fixture.begin().await;
+    let [import]: [_; 1] = PgBuildJobs
+        .claim_imports(&mut tx, fixture.shard, 10)
+        .await
+        .expect("claim package results")
+        .try_into()
+        .expect("exactly one package result");
+    assert_eq!(import.job, lease.job);
+    assert!(matches!(
+        PgBuildJobs.mark_imported(&mut tx, assigned.job).await,
+        Err(BuildError::InvalidTransition)
+    ));
+    PgBuildJobs
+        .mark_imported(&mut tx, lease.job)
+        .await
+        .expect("settle the package result");
+    tx.commit().await.expect("commit package import");
+
+    let mut tx = fixture.begin().await;
+    assert_eq!(
+        PgBuildJobs
+            .yocto_job(&mut tx, yocto)
+            .await
+            .expect("read Yocto import state")
+            .expect("Yocto job exists")
+            .state,
+        BuildJobState::Finished,
+    );
+    sqlx::query("UPDATE build_jobs SET state = 'failed', result = NULL WHERE id = $1")
+        .bind(yocto.get())
+        .execute(&mut *tx)
+        .await
+        .expect("simulate terminal Yocto failure awaiting settlement");
+    let cutoff = sqlx::query_scalar("SELECT clock_timestamp() + interval '1 day'")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read terminal cutoff");
+    assert_eq!(
+        PgBuildJobs
+            .purge_terminal(&mut tx, cutoff)
+            .await
+            .expect("purge old terminal jobs"),
+        1,
+        "only the imported package job is safe to purge",
+    );
+    sqlx::query("INSERT INTO yocto_job_settlements (job_id, attempt) VALUES ($1, 1)")
+        .bind(yocto.get())
+        .execute(&mut *tx)
+        .await
+        .expect("settle lost Yocto job");
+    assert_eq!(
+        PgBuildJobs
+            .purge_terminal(&mut tx, cutoff)
+            .await
+            .expect("purge settled Yocto job"),
+        1,
+    );
+    tx.commit().await.expect("commit terminal cleanup");
+    fixture.close().await;
+}
 
 #[tokio::test]
 async fn import_claims_return_scheduled_source_checksums_and_meta() {

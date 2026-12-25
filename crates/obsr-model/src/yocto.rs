@@ -1,4 +1,7 @@
-//! Validated project roles, layer paths, and Yocto composition configuration.
+//! Yocto composition configuration and versioned planning and build contracts.
+
+mod job;
+mod plan;
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Display};
@@ -13,12 +16,49 @@ use thiserror::Error;
 use crate::scm::CommitSha;
 use crate::types::{ProjectName, RepoName};
 
+pub use self::job::{
+    YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoUnitResult,
+    YoctoUnitStatus,
+};
+pub use self::plan::{
+    YoctoAppend, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoDownloadRequirement,
+    YoctoFetchOutput, YoctoFetchedDownload, YoctoPlanOutput, YoctoPlanUnit, YoctoResolveOutput,
+    YoctoSkipReason,
+};
+
 const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 const MAX_CONF_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 8;
 const MAX_TARGETS: usize = 256;
 const MAX_REPOSITORIES: usize = 64;
 const MAX_PINS: usize = 256;
+
+/// Numeric schema version for Yocto planning and build documents.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub enum YoctoSchemaVersion {
+    /// The initial JSON contract.
+    V1,
+}
+
+impl TryFrom<u32> for YoctoSchemaVersion {
+    type Error = &'static str;
+
+    fn try_from(version: u32) -> Result<Self, Self::Error> {
+        match version {
+            1 => Ok(Self::V1),
+            _ => Err("unsupported Yocto schema version"),
+        }
+    }
+}
+
+impl From<YoctoSchemaVersion> for u32 {
+    fn from(version: YoctoSchemaVersion) -> Self {
+        match version {
+            YoctoSchemaVersion::V1 => 1,
+        }
+    }
+}
 
 /// Invalid Yocto role or package kind.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]

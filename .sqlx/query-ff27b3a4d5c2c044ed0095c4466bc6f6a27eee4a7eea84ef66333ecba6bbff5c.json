@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO build_jobs\n                 (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,\n                  versrel, bcnt, epoch, dispatch_score, kind, task_spec)\n             SELECT r.id, $2, $3, p.repo_shard_id, $4, $5, '', 0, $6, $7, 'yocto_build', $8\n             FROM repositories r JOIN projects p ON p.id = r.project_id\n             JOIN repository_architectures ra ON ra.repository_id = r.id AND ra.arch = $2\n             WHERE r.id = $1 AND p.deleted_at IS NULL\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Float8",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ff27b3a4d5c2c044ed0095c4466bc6f6a27eee4a7eea84ef66333ecba6bbff5c"
+}

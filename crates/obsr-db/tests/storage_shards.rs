@@ -2,12 +2,94 @@
 
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use obsr_db::storage::{
-    NewStorageShard, PgStorageShards, ShardDefault, ShardError, ShardKind, ShardMatcher, ShardRule,
-    StorageShard, StorageShardRepository,
+    NewCacheShard, NewStorageShard, PgStorageShards, ShardDefault, ShardError, ShardKind,
+    ShardMatcher, ShardRule, StorageShard, StorageShardRepository,
 };
 use obsr_db::testing::TestDb;
 use obsr_model::types::ProjectName;
 use sqlx::PgTransaction;
+
+#[tokio::test]
+async fn cache_registration_and_default_do_not_change_project_routing() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut tx = pool.begin().await.expect("begin registrations");
+    let src = register(&mut tx, ShardKind::Src, "main", ShardDefault::Promote).await;
+    let repo = register(&mut tx, ShardKind::Repo, "main", ShardDefault::Promote).await;
+    let cache = NewCacheShard {
+        name: "main",
+        internal_url: "http://cache-main",
+        external_url: "https://cache-main.example.test",
+        default: ShardDefault::Promote,
+    };
+    let original = PgStorageShards
+        .register_cache_shard(&mut tx, cache)
+        .await
+        .expect("register cache main");
+    let alternate = PgStorageShards
+        .register_cache_shard(
+            &mut tx,
+            NewCacheShard {
+                name: "alternate",
+                ..cache
+            },
+        )
+        .await
+        .expect("promote another cache shard");
+    let refreshed = PgStorageShards
+        .register_cache_shard(
+            &mut tx,
+            NewCacheShard {
+                internal_url: "http://cache-main-new",
+                default: ShardDefault::Keep,
+                ..cache
+            },
+        )
+        .await
+        .expect("update the first cache shard in place");
+    assert_eq!(refreshed.id, original.id);
+    assert!(!refreshed.is_default);
+
+    let project = PgProjects
+        .create(&mut tx, &project_name("project"))
+        .await
+        .expect("route a project while a default cache shard exists");
+    let assignments = PgStorageShards
+        .shards_of(&mut tx, project.id)
+        .await
+        .expect("read project assignments")
+        .expect("project exists");
+    assert_eq!(
+        (assignments.src_shard_id, assignments.repo_shard_id),
+        (src.id, repo.id)
+    );
+    tx.commit().await.expect("commit registrations");
+
+    let mut conn = pool.acquire().await.expect("read registrations");
+    assert_eq!(
+        PgStorageShards
+            .list(&mut conn)
+            .await
+            .expect("list project shards"),
+        [repo, src],
+    );
+    assert_eq!(
+        PgStorageShards
+            .list_cache_shards(&mut conn)
+            .await
+            .expect("list cache shards"),
+        [alternate.clone(), refreshed],
+    );
+    assert_eq!(
+        PgStorageShards
+            .default_cache_shard(&mut conn)
+            .await
+            .expect("read cache default"),
+        Some(alternate),
+    );
+    drop(conn);
+    fixture.close().await;
+}
 
 #[tokio::test]
 async fn registration_updates_urls_in_place_and_promotes_one_default_per_kind() {

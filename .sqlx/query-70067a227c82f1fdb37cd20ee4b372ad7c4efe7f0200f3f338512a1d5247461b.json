@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"scheduled_jobs!\", max(tail_seconds) AS \"max_tail_seconds?\"\n           FROM build_jobs\n           WHERE kind = 'package' AND state = 'scheduled' AND attempt < max_attempts",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scheduled_jobs!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "max_tail_seconds?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "70067a227c82f1fdb37cd20ee4b372ad7c4efe7f0200f3f338512a1d5247461b"
+}

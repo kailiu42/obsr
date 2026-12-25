@@ -65,7 +65,7 @@ async fn refresh_in_tx(
         r#"SELECT id, attempt, arch, repository_id, package_name,
                 resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap
          FROM build_jobs
-         WHERE id > $1 AND state = 'scheduled' AND attempt < max_attempts
+         WHERE id > $1 AND kind = 'package' AND state = 'scheduled' AND attempt < max_attempts
          ORDER BY id LIMIT $2"#,
         after.map_or(0, JobId::get),
         i64::from(limit),

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET state = 'failed', failure_reason = $4, result = NULL,\n             finished_at = coalesce(finished_at, clock_timestamp()), updated_at = clock_timestamp()\n         WHERE id = $1 AND attempt = $2 AND state = $3\n             AND (state <> 'finished' OR kind = 'package')\n             AND ($5::text IS NULL OR arch = $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3f6fa9080dbce9f3419758450652e231a2f72c1d50fe2ac8ea51a61d24a5c1d8"
+}
