@@ -20,8 +20,8 @@ use obsr_db::yocto::planning::{
 use obsr_db::yocto::plans::{self, PlanIndex};
 use obsr_db::yocto::projects;
 use obsr_db::yocto::results::{
-    YoctoImport, YoctoResultState, YoctoWaveJob, enqueue_wave, import_result, job_units,
-    reject_import, settle_lost, unit_results,
+    YoctoAppliedUnit, YoctoImport, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import,
+    enqueue_wave, import_committed, job_units, reject_import, settle_lost, unit_results,
 };
 use obsr_db::yocto::tasks::{self, Completion, TaskKind};
 use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName, RepoStateCode, Sha256};
@@ -154,6 +154,13 @@ async fn a_wave_is_atomic_and_waits_for_a_plan_started_after_settlement() {
         YoctoImport::Replay
     );
     tx.commit().await.expect("commit lost job settlement");
+    let mut tx = f.pool().begin().await.expect("begin lost receipt check");
+    assert!(
+        !import_committed(&mut tx, f.repo_shard, &f.target, attempt, LEASE)
+            .await
+            .expect("lost settlement is not an import receipt")
+    );
+    tx.rollback().await.expect("close lost receipt check");
     assert_eq!(
         f.watermarks().await,
         (3, 1),
@@ -659,7 +666,19 @@ async fn import_fences_attempt_and_lease_and_replays_a_partial_batch_once() {
         (attempt, LeaseId::new(8)),
     ] {
         assert!(matches!(
-            import_result(&mut tx, &f.target, wrong_job, wrong_lease, &output).await,
+            begin_import(
+                &mut tx,
+                f.repo_shard,
+                &f.target,
+                wrong_job,
+                wrong_lease,
+                &output
+            )
+            .await,
+            Err(BuildError::Fenced)
+        ));
+        assert!(matches!(
+            import_committed(&mut tx, f.repo_shard, &f.target, wrong_job, wrong_lease).await,
             Err(BuildError::Fenced)
         ));
     }
@@ -668,46 +687,60 @@ async fn import_fences_attempt_and_lease_and_replays_a_partial_batch_once() {
     let mut duplicate = output.clone();
     let mut foreign_artifact = output.clone();
     let mut duplicate_artifact = output.clone();
+    let mut failed_artifact = output.clone();
     missing.units.pop();
     foreign.units[0].unit = unit("other");
     duplicate.units[0].unit = unit("b");
-    let artifact = YoctoBuildArtifact {
-        unit: unit("other"),
-        path: "deploy/image.bin"
-            .parse()
-            .expect("valid artifact upload path"),
-        sha256: signature(A),
-        size: 4,
-    };
-    foreign_artifact.artifacts.push(artifact.clone());
+    foreign_artifact
+        .artifacts
+        .push(build_artifact("other", "deploy/image.bin"));
     duplicate_artifact.artifacts.extend([
-        YoctoBuildArtifact {
-            unit: unit("a"),
-            ..artifact.clone()
-        },
-        YoctoBuildArtifact {
-            unit: unit("b"),
-            ..artifact
-        },
+        build_artifact("a", "deploy/image.bin"),
+        build_artifact("a", "deploy/image.bin"),
     ]);
+    failed_artifact
+        .artifacts
+        .push(build_artifact("b", "deploy/image.bin"));
     for invalid in [
         missing,
         foreign,
         duplicate,
         foreign_artifact,
         duplicate_artifact,
+        failed_artifact,
     ] {
         assert!(matches!(
-            import_result(&mut tx, &f.target, attempt, LEASE, &invalid).await,
+            begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &invalid).await,
             Err(BuildError::InvalidInput)
         ));
     }
-    assert!(matches!(
-        import_result(&mut tx, &f.target, attempt, LEASE, &output)
+    let decisions = [
+        applied("a", YoctoResultState::Finished, Some(B), None),
+        applied(
+            "b",
+            YoctoResultState::Failed,
+            Some(B),
+            Some("compile failed"),
+        ),
+        applied("c", YoctoResultState::Blocked, None, Some("b")),
+        applied(
+            "d",
+            YoctoResultState::Failed,
+            None,
+            Some("blocking dependency a is not failed"),
+        ),
+    ];
+    let YoctoImportStart::Pending(handle) =
+        begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &output)
             .await
-            .expect("import the valid report before rolling back"),
-        YoctoImport::Applied(_)
-    ));
+            .expect("begin the valid report before rolling back")
+    else {
+        panic!("first import must be pending");
+    };
+    handle
+        .apply(&decisions, &[])
+        .await
+        .expect("apply the valid report before rolling back");
     tx.rollback().await.expect("roll back the first import");
     assert_eq!(f.watermarks().await, (1, 0));
     assert_eq!(
@@ -719,28 +752,26 @@ async fn import_fences_attempt_and_lease_and_replays_a_partial_batch_once() {
     );
 
     let mut tx = f.pool().begin().await.expect("begin import retry");
-    let YoctoImport::Applied(applied) = import_result(&mut tx, &f.target, attempt, LEASE, &output)
-        .await
-        .expect("retry the rolled-back import")
+    let YoctoImportStart::Pending(handle) =
+        begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &output)
+            .await
+            .expect("retry the rolled-back import")
     else {
         panic!("rolled-back import must apply on retry");
     };
-    assert_eq!(
-        applied
-            .into_iter()
-            .map(|unit| unit.state)
-            .collect::<Vec<_>>(),
-        [
-            YoctoResultState::Finished,
-            YoctoResultState::Failed,
-            YoctoResultState::Blocked,
-            YoctoResultState::Failed,
-        ]
-    );
+    assert!(handle.view().unit_results.is_empty());
+    handle
+        .apply(&decisions, &[])
+        .await
+        .expect("apply the rolled-back import on retry");
     tx.commit().await.expect("commit the partial batch import");
     assert_eq!(
         f.result("a").await,
         ("finished".into(), A.into(), Some(B.into()), None)
+    );
+    assert_eq!(
+        f.result("b").await,
+        ("failed".into(), B.into(), Some(B.into()), None)
     );
     assert_eq!(
         f.result("c").await,
@@ -751,15 +782,15 @@ async fn import_fences_attempt_and_lease_and_replays_a_partial_batch_once() {
     let mut tx = f.pool().begin().await.expect("begin import replay");
     let mut reordered = output;
     reordered.units.reverse();
-    assert_eq!(
-        import_result(&mut tx, &f.target, attempt, LEASE, &reordered)
+    assert!(matches!(
+        begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &reordered)
             .await
             .expect("replay the same report with reordered units"),
-        YoctoImport::Replay
-    );
+        YoctoImportStart::Replay
+    ));
     reordered.units[0] = success("d", B);
     assert!(matches!(
-        import_result(&mut tx, &f.target, attempt, LEASE, &reordered).await,
+        begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &reordered).await,
         Err(BuildError::Conflict)
     ));
     tx.commit().await.expect("commit replay transaction");
@@ -794,25 +825,57 @@ async fn a_superseded_plan_only_updates_matching_units_without_newer_results() {
     .await
     .expect("seed the more recent unit result");
     let mut tx = f.pool().begin().await.expect("begin older-plan import");
-    let imported = import_result(
-        &mut tx,
-        &f.target,
-        attempt,
-        LEASE,
-        &report(vec![success("a", B), success("b", A), success("c", A)]),
-    )
-    .await
-    .expect("import the superseded plan's committed report");
-    let YoctoImport::Applied(applied) = imported else {
+    let mut output = report(vec![success("a", B), success("b", A), success("c", A)]);
+    let accepted = build_artifact("a", "deploy/accepted.bin");
+    output.artifacts = vec![accepted.clone(), build_artifact("b", "deploy/obsolete.bin")];
+    let YoctoImportStart::Pending(handle) =
+        begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &output)
+            .await
+            .expect("begin the superseded plan's committed report")
+    else {
         panic!("expected new import")
     };
+    let view = handle.view();
+    assert_eq!(view.pinned_plan.id, first);
+    assert_eq!(view.pinned_plan.context_id, f.context);
+    assert_eq!(view.pinned_plan.context_digest, signature(A));
+    assert_eq!(view.pinned_plan.blob_sha256, Some(signature(B)));
+    assert_eq!(view.pinned_plan.failure, None);
     assert_eq!(
-        applied
-            .into_iter()
-            .map(|unit| unit.unit)
-            .collect::<Vec<_>>(),
-        [unit("a")]
+        view.current_plan.as_ref().expect("current plan").id,
+        current
     );
+    assert_eq!(view.members.len(), 3);
+    assert_eq!(view.members[0].unit, unit("a"));
+    assert_eq!(view.members[0].expected_signature, signature(A));
+    let [prior] = view.unit_results.as_slice() else {
+        panic!("expected one existing unit result");
+    };
+    assert_eq!(prior.result.unit, unit("c"));
+    assert_eq!(prior.job.id, JobId::new(id.get() + 1));
+    assert!(matches!(
+        handle
+            .apply(
+                &[applied("c", YoctoResultState::Succeeded, Some(A), None)],
+                &[]
+            )
+            .await,
+        Err(BuildError::Conflict)
+    ));
+    let YoctoImportStart::Pending(handle) =
+        begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &output)
+            .await
+            .expect("retry after the newer-result fence")
+    else {
+        panic!("fenced import must not settle");
+    };
+    handle
+        .apply(
+            &[applied("a", YoctoResultState::Succeeded, Some(B), None)],
+            &[accepted],
+        )
+        .await
+        .expect("only adopt the matching result without newer provenance");
     tx.commit().await.expect("commit older-plan import");
     assert_eq!(
         f.result("a").await,
@@ -825,6 +888,13 @@ async fn a_superseded_plan_only_updates_matching_units_without_newer_results() {
             .expect("read retained provenance for the newer result"),
         id.get() + 1
     );
+    assert_eq!(
+        sqlx::query_as::<_, (String, String)>("SELECT unit, path FROM yocto_import_artifacts")
+            .fetch_all(f.pool())
+            .await
+            .expect("read the output index for partial adoption"),
+        [("a".into(), "deploy/accepted.bin".into())]
+    );
     let fresh = f.install_plan(3, 1, &[("a", A)]).await;
     let id = f
         .enqueue(fresh, &[job("later", &[unit("a")])])
@@ -832,21 +902,24 @@ async fn a_superseded_plan_only_updates_matching_units_without_newer_results() {
         .expect("enqueue the later job")[0];
     let attempt = f.committed(id, false).await;
     let mut tx = f.pool().begin().await.expect("begin later failed import");
-    import_result(
-        &mut tx,
-        &f.target,
-        attempt,
-        LEASE,
-        &report(vec![YoctoUnitResult {
-            unit: unit("a"),
-            status: YoctoUnitStatus::Failed {
-                actual_signature: None,
-                details: None,
-            },
-        }]),
-    )
-    .await
-    .expect("import a failure after a confirmed success");
+    let output = report(vec![YoctoUnitResult {
+        unit: unit("a"),
+        status: YoctoUnitStatus::Failed {
+            actual_signature: None,
+            details: None,
+        },
+    }]);
+    let YoctoImportStart::Pending(handle) =
+        begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &output)
+            .await
+            .expect("begin a failure after a confirmed success")
+    else {
+        panic!("expected new import")
+    };
+    handle
+        .apply(&[applied("a", YoctoResultState::Failed, None, None)], &[])
+        .await
+        .expect("import a failure after a confirmed success");
     tx.commit().await.expect("commit later failed import");
     {
         let mut conn = f.pool().acquire().await.expect("acquire result reader");
@@ -868,6 +941,7 @@ async fn a_superseded_plan_only_updates_matching_units_without_newer_results() {
 struct Fixture {
     db: TestDb,
     target: Target,
+    repo_shard: i64,
     epoch: SchedulerEpoch,
     context: i64,
 }
@@ -899,6 +973,10 @@ impl Fixture {
         .fetch_one(pool)
         .await
         .expect("seed a Yocto composition repository");
+        let repo_shard = sqlx::query_scalar("SELECT id FROM storage_shards WHERE kind = 'repo'")
+            .fetch_one(pool)
+            .await
+            .expect("read the composition's repository shard");
         let target = Target {
             repository_id,
             arch: "x86_64".parse().expect("valid target architecture"),
@@ -929,6 +1007,7 @@ impl Fixture {
         Self {
             db,
             target,
+            repo_shard,
             epoch,
             context,
         }
@@ -1184,5 +1263,28 @@ fn blocked(name: &str, dependency: &str) -> YoctoUnitResult {
         status: YoctoUnitStatus::Blocked {
             dependency: unit(dependency),
         },
+    }
+}
+
+fn build_artifact(name: &str, path: &str) -> YoctoBuildArtifact {
+    YoctoBuildArtifact {
+        unit: unit(name),
+        path: path.parse().expect("valid artifact upload path"),
+        sha256: signature(A),
+        size: 4,
+    }
+}
+
+fn applied(
+    name: &str,
+    state: YoctoResultState,
+    actual: Option<&str>,
+    details: Option<&str>,
+) -> YoctoAppliedUnit {
+    YoctoAppliedUnit {
+        unit: unit(name),
+        state,
+        actual_signature: actual.map(signature),
+        details: details.map(str::to_owned),
     }
 }

@@ -1,5 +1,6 @@
 //! The versioned job payload and trusted routing for Yocto builds.
 
+use futures_util::TryStreamExt as _;
 use obsr_model::types::{JobId, LeaseId, Sha256};
 use obsr_model::yocto::{YoctoJobMode, YoctoJobSpec};
 use sqlx::types::Json;
@@ -51,6 +52,20 @@ pub struct YoctoBuildJob {
     pub job_name: String,
     /// Immutable worker payload.
     pub task_spec: YoctoJobSpec,
+}
+
+/// A committed Yocto build attempt discovered for import without locking the job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FinishedYoctoImport {
+    /// Job identity and committed attempt.
+    pub job: JobAttempt,
+    /// Repository and architecture used to route the result.
+    pub target: Target,
+    /// Lease that committed the attempt.
+    pub committed_lease_id: LeaseId,
+    /// Name of the job's staging area.
+    pub job_name: String,
 }
 
 impl PgBuildJobs {
@@ -150,5 +165,58 @@ impl PgBuildJobs {
             })
         })
         .transpose()
+    }
+
+    /// Discovers up to `limit` committed, finished Yocto jobs for a repository shard.
+    ///
+    /// Start each sweep with `None`, then page in ascending job ID order using the last
+    /// returned ID as the exclusive `after` cursor. Restart from `None` for the next
+    /// sweep: older jobs can finish after the cursor has passed them.
+    ///
+    /// Discovery takes no row locks. Use the returned attempt and committed lease to
+    /// fence the import, since the job can change after discovery.
+    ///
+    /// # Errors
+    ///
+    /// Rejects limits outside `1..=256` and returns database or decoding errors.
+    pub async fn finished_yocto_imports(
+        &self,
+        conn: &mut PgConnection,
+        repo_shard_id: i64,
+        after: Option<JobId>,
+        limit: u32,
+    ) -> Result<Vec<FinishedYoctoImport>, BuildError> {
+        const MAX_PAGE: u32 = 256;
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(BuildError::InvalidInput);
+        }
+
+        let mut rows = sqlx::query_as::<_, (i64, i32, i64, String, i64, String)>(
+            "SELECT id, attempt, repository_id, arch, committed_lease_id, job_name
+             FROM build_jobs
+             WHERE repo_shard_id = $1 AND id > $2
+               AND kind = 'yocto_build' AND state = 'finished' AND committed_lease_id IS NOT NULL
+             ORDER BY id
+             LIMIT $3",
+        )
+        .bind(repo_shard_id)
+        .bind(after.map_or(0, JobId::get))
+        .bind(i64::from(limit))
+        .fetch(conn);
+        let mut imports = Vec::new();
+        while let Some((id, attempt, repository_id, arch, lease_id, job_name)) =
+            rows.try_next().await?
+        {
+            imports.push(FinishedYoctoImport {
+                job: from_db_attempt(id, attempt)?,
+                target: Target {
+                    repository_id,
+                    arch: arch.try_into()?,
+                },
+                committed_lease_id: from_db_lease(lease_id)?,
+                job_name,
+            });
+        }
+        Ok(imports)
     }
 }

@@ -1,13 +1,12 @@
 //! Atomic Yocto wave creation and result settlement for a composition target.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod import;
+
+use std::collections::BTreeSet;
 
 use futures_util::TryStreamExt as _;
 use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName, Sha256};
-use obsr_model::yocto::{
-    YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoSchemaVersion,
-    YoctoUnitResult, YoctoUnitStatus,
-};
+use obsr_model::yocto::{YoctoJobMode, YoctoJobSpec};
 use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{Acquire as _, PgConnection, PgTransaction};
@@ -15,6 +14,11 @@ use sqlx::{Acquire as _, PgConnection, PgTransaction};
 use super::plans::lock_target;
 use crate::build::jobs::{JobAttempt, NewYoctoBuildJob, PgBuildJobs};
 use crate::build::{BuildError, SchedulerEpoch, Target};
+
+pub use import::{
+    YoctoImportHandle, YoctoImportPlan, YoctoImportStart, YoctoImportView, begin_import,
+    import_committed,
+};
 
 /// One batch job or one singleton in an independent precise wave.
 #[derive(Debug, Clone, Copy)]
@@ -137,7 +141,7 @@ pub enum YoctoResultState {
     Finished,
     /// Failed, including blocked reports whose dependency is no longer failed.
     Failed,
-    /// The reported dependency has a failure at its current signature.
+    /// A current direct dependency has a failure at its current signature.
     Blocked,
 }
 
@@ -294,177 +298,13 @@ pub async fn job_units(
     .await
 }
 
-/// Whether a submission produced any new transactional work for the importer.
+/// Whether a lost attempt produced new settlement work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YoctoImport {
-    /// First settlement; only these units may update current result indexes.
+    /// First settlement, with the units whose results were updated.
     Applied(Vec<YoctoAppliedUnit>),
-    /// The exact same submission already settled this job attempt and lease.
+    /// The lost attempt was already accounted for.
     Replay,
-}
-
-#[derive(serde::Serialize)]
-struct Submission<'a> {
-    schema_version: YoctoSchemaVersion,
-    units: &'a BTreeMap<&'a str, &'a YoctoUnitResult>,
-    artifacts: &'a BTreeMap<&'a str, &'a YoctoBuildArtifact>,
-}
-
-/// Reconciles the exact unit set of a committed Yocto attempt.
-///
-/// Invoke before taking any job row locks in the caller's transaction. On
-/// [`YoctoImport::Applied`], write history, output indexes, and events in that
-/// same transaction; on replay, do not write them again. Roll the transaction
-/// back if any downstream write fails. The caller validates the output's graph
-/// relationships and artifact references against the trusted plan graph.
-///
-/// # Errors
-///
-/// Rejects the wrong target, attempt, or committed lease, invalid unit coverage,
-/// conflicting replay, a job not ready for import, or a database failure.
-pub async fn import_result(
-    tx: &mut PgTransaction<'_>,
-    target: &Target,
-    job: JobAttempt,
-    lease: LeaseId,
-    output: &YoctoBuildOutput,
-) -> Result<YoctoImport, BuildError> {
-    let lease = i64::try_from(lease.get()).map_err(|_| BuildError::Fenced)?;
-    let mut units = BTreeMap::new();
-    for result in &output.units {
-        if units.insert(result.unit.as_str(), result).is_some() {
-            return Err(BuildError::InvalidInput);
-        }
-    }
-    let mut artifacts = BTreeMap::new();
-    for artifact in &output.artifacts {
-        if !units.contains_key(artifact.unit.as_str())
-            || artifacts.insert(artifact.path.as_str(), artifact).is_some()
-        {
-            return Err(BuildError::InvalidInput);
-        }
-    }
-    let submission = serde_json::to_value(Submission {
-        schema_version: output.schema_version,
-        units: &units,
-        artifacts: &artifacts,
-    })?;
-
-    let mut import = tx.begin().await?;
-    lock_target(&mut import, target).await?;
-    let row = lock_job(&mut import, target, job).await?;
-    if row.committed_lease_id != Some(lease) {
-        return Err(BuildError::Fenced);
-    }
-    if let Some(settled) = settlement(&mut import, job.id).await? {
-        if settled.attempt == row.attempt
-            && settled.lease_id == Some(lease)
-            && settled
-                .submission
-                .as_ref()
-                .is_some_and(|saved| saved.0 == submission)
-        {
-            import.commit().await?;
-            return Ok(YoctoImport::Replay);
-        }
-        return Err(BuildError::Conflict);
-    }
-    if row.state != "finished" {
-        return Err(BuildError::InvalidTransition);
-    }
-
-    let planned = load_units(&mut import, target, job.id).await?;
-    if planned.is_empty()
-        || planned.len() != units.len()
-        || planned
-            .iter()
-            .any(|unit| !units.contains_key(unit.unit.as_str()))
-    {
-        return Err(BuildError::InvalidInput);
-    }
-    let admissible: BTreeMap<_, _> = planned
-        .iter()
-        .filter(|unit| unit.accepts(job.id, actual_signature(&units[unit.unit.as_str()].status)))
-        .map(|unit| (unit.unit.as_str(), unit))
-        .collect();
-    let blockers: BTreeSet<_> = admissible
-        .keys()
-        .filter_map(|unit| match &units[unit].status {
-            YoctoUnitStatus::Blocked { dependency }
-                if !admissible.contains_key(dependency.as_str()) =>
-            {
-                Some(dependency.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-    let failed_blockers = failed_dependencies(&mut import, target, blockers).await?;
-    let mut applied = Vec::with_capacity(admissible.len());
-    for (name, planned) in &admissible {
-        let result = units[name];
-        let (state, details) = match &result.status {
-            YoctoUnitStatus::Succeeded { actual_signature } => {
-                let state =
-                    if Some(actual_signature.as_str()) == planned.current_signature.as_deref() {
-                        YoctoResultState::Succeeded
-                    } else {
-                        YoctoResultState::Finished
-                    };
-                (state, None)
-            }
-            YoctoUnitStatus::Failed { details, .. } => (YoctoResultState::Failed, details.clone()),
-            YoctoUnitStatus::Blocked { dependency } => {
-                let dependency = dependency.as_str();
-                let still_failed = admissible.get(dependency).map_or_else(
-                    || failed_blockers.contains(dependency),
-                    |planned| {
-                        if let YoctoUnitStatus::Failed {
-                            actual_signature, ..
-                        } = &units[dependency].status
-                        {
-                            let signature = actual_signature
-                                .as_ref()
-                                .map_or(planned.expected_signature.as_str(), Sha256::as_str);
-                            Some(signature) == planned.current_signature.as_deref()
-                        } else {
-                            false
-                        }
-                    },
-                );
-                if still_failed {
-                    (YoctoResultState::Blocked, Some(dependency.to_owned()))
-                } else {
-                    (
-                        YoctoResultState::Failed,
-                        Some(format!("blocking dependency {dependency} is not failed")),
-                    )
-                }
-            }
-        };
-        applied.push(YoctoAppliedUnit {
-            unit: result.unit.clone(),
-            state,
-            actual_signature: actual_signature(&result.status).cloned(),
-            details,
-        });
-    }
-    write_results(&mut import, target, job, row.attempt, &applied).await?;
-    sqlx::query(
-        "UPDATE build_jobs SET state = 'done', updated_at = clock_timestamp() WHERE id = $1",
-    )
-    .bind(job.id.get())
-    .execute(&mut *import)
-    .await?;
-    record_settlement(
-        &mut import,
-        target,
-        job.id,
-        row.attempt,
-        Some((lease, submission)),
-    )
-    .await?;
-    import.commit().await?;
-    Ok(YoctoImport::Applied(applied))
 }
 
 /// Marks a finished Yocto attempt whose committed output failed import validation.
@@ -593,6 +433,8 @@ struct LockedJob {
     max_attempts: i32,
     state: String,
     committed_lease_id: Option<i64>,
+    repo_shard_id: i64,
+    task_spec: Json<YoctoJobSpec>,
 }
 
 async fn lock_job(
@@ -602,7 +444,8 @@ async fn lock_job(
 ) -> Result<LockedJob, BuildError> {
     let attempt = i32::try_from(job.attempt.get()).map_err(|_| BuildError::Fenced)?;
     sqlx::query_as(
-        "SELECT attempt, max_attempts, state, committed_lease_id FROM build_jobs
+        "SELECT attempt, max_attempts, state, committed_lease_id, repo_shard_id, task_spec
+         FROM build_jobs
          WHERE id = $1 AND attempt = $2 AND repository_id = $3 AND arch = $4
            AND kind = 'yocto_build' FOR UPDATE",
     )
@@ -676,10 +519,6 @@ struct PlannedUnit {
 }
 
 impl PlannedUnit {
-    fn accepts(&self, job: JobId, actual: Option<&Sha256>) -> bool {
-        self.accepts_signature(job, actual.map(Sha256::as_str))
-    }
-
     fn accepts_signature(&self, job: JobId, signature: Option<&str>) -> bool {
         self.prior_job.is_none_or(|id| id <= job.get())
             && (self.current_plan
@@ -709,42 +548,6 @@ async fn load_units(
     .bind(job.get())
     .fetch_all(&mut **tx)
     .await?)
-}
-
-fn actual_signature(status: &YoctoUnitStatus) -> Option<&Sha256> {
-    match status {
-        YoctoUnitStatus::Succeeded { actual_signature } => Some(actual_signature),
-        YoctoUnitStatus::Failed {
-            actual_signature, ..
-        } => actual_signature.as_ref(),
-        YoctoUnitStatus::Blocked { .. } => None,
-    }
-}
-
-async fn failed_dependencies(
-    tx: &mut PgTransaction<'_>,
-    target: &Target,
-    dependencies: BTreeSet<&str>,
-) -> Result<BTreeSet<String>, BuildError> {
-    if dependencies.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    Ok(sqlx::query_scalar(
-        "SELECT result.unit FROM yocto_unit_results AS result
-         JOIN yocto_targets AS target USING (repository_id, arch)
-         JOIN yocto_plan_units AS current ON current.plan_id = target.current_plan_id
-            AND current.unit = result.unit
-         WHERE result.repository_id = $1 AND result.arch = $2
-           AND result.unit = ANY($3) AND result.status = 'failed'
-           AND COALESCE(result.actual_signature, result.expected_signature) = current.signature",
-    )
-    .bind(target.repository_id)
-    .bind(target.arch.as_str())
-    .bind(dependencies.into_iter().collect::<Vec<_>>())
-    .fetch_all(&mut **tx)
-    .await?
-    .into_iter()
-    .collect())
 }
 
 async fn write_results(
