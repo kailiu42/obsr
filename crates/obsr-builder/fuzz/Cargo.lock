@@ -774,7 +774,6 @@ dependencies = [
  "anyhow",
  "bzip2",
  "capctl",
- "ed25519-dalek",
  "flate2",
  "hex",
  "hmac",
