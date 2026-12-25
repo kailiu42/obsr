@@ -237,3 +237,135 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: has no matching srcstore shard
+
+  - it: adds only the four exact MCP paths on an exclusive Gateway host
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    set:
+      mcp.endpoints: both
+    documentSelector:
+      path: metadata.name
+      value: check-mcp
+    asserts:
+      - equal:
+          path: spec.hostnames
+          value: [mcp.ci.example.test]
+      - equal:
+          path: spec.rules
+          value:
+            - backendRefs: [{name: check-mcp, port: 8080}]
+              matches:
+                - {path: {type: Exact, value: /}}
+                - {path: {type: Exact, value: /.well-known/oauth-protected-resource}}
+                - {path: {type: Exact, value: /readonly}}
+                - {path: {type: Exact, value: /.well-known/oauth-protected-resource/readonly}}
+              timeouts: {request: 60s}
+
+  - it: limits the Gateway to the exact read-only paths during rollback
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-readonly-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-mcp
+    asserts:
+      - equal:
+          path: spec.rules[0].matches
+          value:
+            - {path: {type: Exact, value: /readonly}}
+            - {path: {type: Exact, value: /.well-known/oauth-protected-resource/readonly}}
+
+  - it: uses four exact paths in generic Ingress
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/ingress-generic-values.yaml]
+    set:
+      mcp.endpoints: both
+    documentSelector:
+      path: metadata.name
+      value: check-mcp
+    asserts:
+      - equal:
+          path: spec.rules[0].http.paths
+          value:
+            - path: /
+              pathType: Exact
+              backend: &mcpBackend {service: {name: check-mcp, port: {number: 8080}}}
+            - path: /.well-known/oauth-protected-resource
+              pathType: Exact
+              backend: *mcpBackend
+            - path: /readonly
+              pathType: Exact
+              backend: *mcpBackend
+            - path: /.well-known/oauth-protected-resource/readonly
+              pathType: Exact
+              backend: *mcpBackend
+
+  - it: uses two exact paths in read-only Traefik Ingress
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/ingress-traefik-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-mcp
+    asserts:
+      - equal:
+          path: spec.rules[0].http.paths
+          value:
+            - path: /readonly
+              pathType: Exact
+              backend: *mcpBackend
+            - path: /.well-known/oauth-protected-resource/readonly
+              pathType: Exact
+              backend: *mcpBackend
+
+  - it: does not publish the MCP host in none mode
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    set:
+      routing.mode: none
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: detects an overlapping wildcard owned by another route
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    set:
+      routing.hosts.build: "*.ci.example.test"
+      api.config.public.ui_url: https://build.ci.example.test
+    asserts:
+      - failedTemplate:
+          errorPattern: routing.routes.mcp requires an exclusive hostname
+
+  - it: detects a same-host conflict in split layout
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    set:
+      routing.hosts.mcp: build.ci.example.test
+    asserts:
+      - failedTemplate:
+          errorPattern: routing.routes.mcp requires an exclusive hostname
+
+  - it: resolves build hosts before checking MCP exclusivity in single layout
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-single-values.yaml]
+    set:
+      routing.hosts.api: agents.ci.example.test
+      routing.routes.api.host: download
+    asserts:
+      - failedTemplate:
+          errorPattern: routing.routes.mcp requires an exclusive hostname.*overlaps routing.routes.ui
+
+  - it: rejects a wildcard MCP hostname
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    set:
+      routing.hosts.mcp: "*.mcp.ci.example.test"
+    asserts:
+      - failedTemplate:
+          errorPattern: the MCP hostname must not be a wildcard
+
+  - it: rejects paths that attempt to replace the MCP exact matches
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    set:
+      routing.routes.mcp.paths: [/internal/mcp/v1]
+    asserts:
+      - failedTemplate:
+          errorPattern: routing.routes.mcp must use HTTP on port 8080 and cannot set paths
+
+  - it: rejects gRPC on the MCP backend
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    set:
+      routing.routes.mcp.kind: grpc
+    asserts:
+      - failedTemplate:
+          errorPattern: routing.routes.mcp must use HTTP on port 8080 and cannot set paths

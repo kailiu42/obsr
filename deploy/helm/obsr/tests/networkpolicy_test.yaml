@@ -5,6 +5,29 @@ release:
   name: check
   namespace: obsr
 tests:
+  - it: permits only this release's MCP Pods to reach API port 8443
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-api
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports
+          value: [{protocol: TCP, port: 8080}]
+      - equal:
+          path: spec.ingress[1]
+          value:
+            from:
+              - podSelector:
+                  matchLabels:
+                    app.kubernetes.io/component: mcp
+                    app.kubernetes.io/instance: check
+                    app.kubernetes.io/part-of: obsr
+            ports: [{protocol: TCP, port: 8443}]
+      - equal:
+          path: spec.ingress[2].ports
+          value: [{protocol: TCP, port: 9464}]
+
   - it: allows downloads on the data port and both admin ports only for monitoring
     values: [../ci/signer-values.yaml]
     set:

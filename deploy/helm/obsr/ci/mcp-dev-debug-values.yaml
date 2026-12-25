@@ -1,0 +1,8 @@
+global:
+  environment: test
+mcp:
+  devDebug:
+    enabled: true
+    namespaces: [ci-builds, ci-builds-extra]
+    database:
+      existingSecret: ci-mcp-debug-db

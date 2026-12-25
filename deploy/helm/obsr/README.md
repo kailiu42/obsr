@@ -562,7 +562,7 @@ the Web UI Service; the more specific `/ui-api/` still goes to the API.
 Add other entries to `routing.routes` and enable each owning component to
 render its routes.
 A route's `host` names one of `api`, `build`, `worker`, `storage`, `download`,
-`srcstore`, or `repostore`. Hostnames default to `<host>.<global.domain>` and can be
+`srcstore`, `repostore`, or `mcp`. Hostnames default to `<host>.<global.domain>` and can be
 changed in `routing.hosts`. Under `routing.layout: single`, the `build`
 host uses the API hostname. List the XML API path prefixes explicitly;
 the default `uiApi` route already handles `/ui-api/` separately:
@@ -615,6 +615,88 @@ streaming routes, support URLs of at least 20,000 bytes, and allow SSE and
 logs to run for at least an hour. These are controller settings, not
 portable Ingress fields. Test h2c and long-lived streams through the actual
 controller before deploying workers.
+
+## MCP
+
+MCP is disabled by default. To enable it, set `api.enabled=true`, configure the
+API's HTTPS OIDC issuer and set `mcp.enabled=true`. Supply a TLS hostname in
+`routing.hosts.mcp` (or use `mcp.<global.domain>`) and set `routing.publicPort`
+when the gateway is not on port 443. Use the resulting HTTPS origin without a
+trailing slash as the read-write token audience, and add `/readonly` for the
+read-only audience. Use separate OIDC clients and issue tokens with exactly
+one of these audiences. Do not add either audience to the public API.
+
+Reference three existing Secrets in the release namespace:
+
+| Value | Default Secret keys | Consumer |
+| --- | --- | --- |
+| `mcp.apiTls.existingSecret` | `ca.crt`, `tls.crt`, `tls.key` | MCP: server trust bundle and workload client certificate/key |
+| `mcp.listenerTls.existingSecret` | `tls.crt`, `tls.key`, `client-ca.crt` | API: server certificate/key and workload-client trust bundle |
+| `mcp.cursorKeys.existingSecret` | `cursor_keys` | API: shared cursor key ring, mounted at `/etc/obsr/secrets/mcp-cursor/keys` |
+
+Use a dedicated mTLS CA, not the public Gateway CA. The server certificate
+must cover `<release>-api-mcp.<namespace>.svc` and have the `serverAuth`
+extended key usage; the workload certificate must have `clientAuth`. The
+cursor key ring is one to four lines, each a base64 encoding of a 32-byte key.
+The first key signs new cursors and handles; retain previous keys for
+verification during rotation. Provision one Secret shared by all API replicas
+through your normal Secret delivery process (for example, a SealedSecret in
+production). The chart does not generate keys; it mounts the file but does not
+emit `mcp.cursor_keys_file` until the API supports that setting.
+
+In `gateway` and `ingress` mode the chart publishes only exact MCP paths on
+the dedicated TLS host. That host cannot overlap any other rendered route,
+including in `single` layout. `routing.mode=none` publishes no route, but
+still uses the same public origin for MCP and the API. If you manage the
+route yourself, use the same exact paths; do not expose a catch-all prefix.
+The internal API mTLS Service on TCP 8443 and the MCP admin listener on TCP
+9464 are never public route backends.
+
+Preserve the `Authorization` and MCP headers, and disable caching, retries,
+and SSE buffering on this host. The Gateway request timeout defaults to 60s;
+keep the edge deadline above the service's 30s maximum request budget. The
+Traefik Ingress preset needs no extra annotations for MCP. For generic
+Ingress, apply the controller's equivalent settings on
+`routing.routes.mcp.ingress.annotations`, for example with ingress-nginx:
+
+```yaml
+routing:
+  routes:
+    mcp:
+      ingress:
+        annotations:
+          nginx.ingress.kubernetes.io/proxy-buffering: "off"
+          nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+          nginx.ingress.kubernetes.io/proxy-next-upstream: "off"
+```
+
+MCP is stateless and needs no session affinity. Rate limits in the workload
+apply per replica; configure a shared budget at the edge if required.
+The chart restricts MCP ingress to the Gateway and, when configured, the
+metrics peer. Egress is only to this release's API Pods on 8443 and DNS,
+even when `networkPolicy.egress.enabled=false`. Override
+`networkPolicy.allow.mcp.dns` when CoreDNS uses a different peer.
+If `networkPolicy.enabled=false`, install equivalent external policies,
+especially the MCP-only allowlist for API port 8443.
+
+For development diagnostics, opt in with `mcp.devDebug.enabled=true`, set
+`global.environment` to `dev` or `test`, list the build namespaces in
+`mcp.devDebug.namespaces`, and supply the diagnostic database role's password
+in `mcp.devDebug.database.existingSecret` (key `password` by default).
+The chart grants the API ServiceAccount read-only access to Pods, Pod logs,
+and Events in those namespaces, not in the release namespace or `kube-system`.
+When global egress is restricted, explicitly allow the API to reach the
+Kubernetes API and the diagnostic database. The MCP workload has no Kubernetes
+credentials or RBAC grant.
+
+Start with `mcp.endpoints=readonly` (the default), which serves `/readonly` and
+`/.well-known/oauth-protected-resource/readonly`. Set `mcp.endpoints=both`
+to add `/` and `/.well-known/oauth-protected-resource`. To withdraw write
+access, upgrade to `readonly`, wait for the rollout and edge reconciliation,
+and confirm both read-write paths return 404 while read-only still works.
+To roll back entirely, set `mcp.enabled=false`; the chart removes the MCP
+route, workload and private API listener. The public API and Web UI keep their
+existing endpoints.
 
 ## Worker gateway
 

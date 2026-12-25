@@ -288,7 +288,7 @@ jobs:
                 backend) flag="--set-string srcstore.image.name=backend --set-string srcstore.image.digest=$digest" ;;
                 publisher) flag="--set-string publisher.image.digest=$digest" ;;
                 api) flag="--set-string api.image.digest=$digest" ;;
-                mcp) flag='n/a' ;;
+                mcp) flag="--set-string mcp.image.digest=$digest" ;;
                 webui) flag="--set-string webui.image.digest=$digest" ;;
                 service-runner) flag="--set-string serviceRunner.image.digest=$digest" ;;
                 source-services)

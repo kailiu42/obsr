@@ -1,0 +1,75 @@
+{{- if .Values.mcp.enabled -}}
+{{- include "obsr.mcp.validate" . -}}
+{{- $context := dict "root" . "component" "mcp" -}}
+{{- $api := include "obsr.configData" (dict "root" . "component" "api" "dependencies" (list "database" "redis" "oidc")) | fromYaml -}}
+{{- $mcp := .Values.mcp -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "obsr.componentFullname" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  replicas: {{ $mcp.replicas }}
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.labels" $context | nindent 8 }}
+      {{- with $mcp.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "obsr.componentFullname" $context }}
+      {{- include "obsr.podSecurity" $context | nindent 6 }}
+      containers:
+        - name: mcp
+          image: {{ include "obsr.image" $context | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $mcp.image.pullPolicy }}
+          command: [obsr-mcp]
+          args:
+            - --listen=0.0.0.0:8080
+            - {{ printf "--admin-listen=0.0.0.0:%s" (include "obsr.adminPort" $context) | quote }}
+            - {{ printf "--public-origin=%s" (include "obsr.mcp.publicOrigin" .) | quote }}
+            - {{ printf "--issuer=%s" (required "MCP requires an issuer in the rendered API oidc.issuer configuration" $api.oidc.issuer) | quote }}
+            - {{ printf "--api-origin=https://%s.%s.svc:8443" (include "obsr.mcp.apiServiceName" .) .Release.Namespace | quote }}
+            - --api-ca-file=/etc/obsr/secrets/mcp-api/ca.crt
+            - --api-cert-file=/etc/obsr/secrets/mcp-api/tls.crt
+            - --api-key-file=/etc/obsr/secrets/mcp-api/tls.key
+            {{- if eq $mcp.endpoints "readonly" }}
+            - --read-only
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            {{- include "obsr.adminContainerPort" $context | nindent 12 }}
+          {{- include "obsr.containerSecurity" $context | nindent 10 }}
+          {{- include "obsr.adminProbes" $context | nindent 10 }}
+          {{- with include "obsr.mcp.env" (merge (dict "extraEnv" $mcp.extraEnv) $context) | trim }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          volumeMounts:
+            {{- include "obsr.secretMounts" $context | trim | nindent 12 }}
+          {{- with $mcp.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        {{- include "obsr.secretVolumes" $context | trim | nindent 8 }}
+      {{- with $mcp.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mcp.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mcp.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end -}}

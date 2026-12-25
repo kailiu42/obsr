@@ -328,6 +328,8 @@ done
 gateway_schemas="$tmp_dir/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
 kubernetes_schemas='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/8f3a9bddccbbf525cf0ec3580f752659011e1fa8/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
 gateway_values=(--values "$fixtures/gateway-values.yaml")
+mcp_values=("${gateway_values[@]}" --values "$fixtures/mcp-values.yaml")
+mcp_both_values=("${mcp_values[@]}" --set mcp.endpoints=both)
 external_status_values=("${gateway_values[@]}" "${scheduler_values[@]}" "${signer_values[@]}"
   --values "$fixtures/networkpolicy-off-values.yaml" --set publisher.enabled=true --set componentStatus.enabled=true)
 status_targets_override='[ {"id":"signer-7","role":"signer","origin":"http://signer-status.example.test:9490"} ]'
@@ -501,6 +503,13 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" ingress-generic "${gateway_values[@]}" --values "$fixtures/ingress-generic-values.yaml"
   render_case "$version" "$render_dir" ingress-traefik "${gateway_values[@]}" --values "$fixtures/ingress-traefik-values.yaml"
   render_case "$version" "$render_dir" single "${gateway_values[@]}" --values "$fixtures/single-values.yaml"
+  render_case "$version" "$render_dir" mcp-gateway "${mcp_both_values[@]}" --set-string "mcp.image.digest=$image_digest"
+  render_case "$version" "$render_dir" mcp-ingress-generic "${mcp_both_values[@]}" --values "$fixtures/ingress-generic-values.yaml"
+  render_case "$version" "$render_dir" mcp-ingress-traefik "${mcp_values[@]}" --values "$fixtures/ingress-traefik-values.yaml"
+  render_case "$version" "$render_dir" mcp-single "${mcp_both_values[@]}" --values "$fixtures/mcp-single-values.yaml"
+  render_case "$version" "$render_dir" mcp-readonly "${mcp_values[@]}" --values "$fixtures/mcp-readonly-values.yaml"
+  render_case "$version" "$render_dir" mcp-none "${mcp_values[@]}" --set routing.mode=none
+  render_case "$version" "$render_dir" mcp-dev-debug "${mcp_values[@]}" --values "$fixtures/mcp-dev-debug-values.yaml"
   render_case "$version" "$render_dir" networkpolicy-off "${gateway_values[@]}" --values "$fixtures/networkpolicy-off-values.yaml"
   render_case "$version" "$render_dir" storage-gateway "${storage_values[@]}" --set publisher.enabled=true
   render_case "$version" "$render_dir" storage-ingress "${storage_values[@]}" \
@@ -555,7 +564,7 @@ for version in 1.34.0 1.37.0; do
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     printf '\n==> Validate migration and API configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/gateway.yaml" admin check-migrate-config
-    for profile in gateway single scheduler dev dev-build; do
+    for profile in gateway single scheduler dev dev-build mcp-{gateway,ingress-generic,ingress-traefik,single,readonly,none,dev-debug}; do
       validate_config "$render_dir/$profile.yaml" api check-api-config
     done
     printf '\n==> Validate dispatcher configuration (Kubernetes %s)\n' "$version"

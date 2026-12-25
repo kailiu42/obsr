@@ -4,18 +4,26 @@
 {{- $hostKinds := dict -}}
 {{- $rootOwners := dict -}}
 {{- range $name, $route := $routing.routes -}}
+{{- if include "obsr.routeEnabled" (dict "root" $root "name" $name "route" $route) -}}
 {{- $owner := get $root.Values $route.component -}}
-{{- if and $owner $owner.enabled (or (ne $name "download") (include "obsr.downloadEnabled" $root)) -}}
 {{- if and (eq $route.component "dispatcher") $root.Values.dispatcher.tls.existingSecret -}}
   {{- fail (printf "routing.routes.%s requires h2c; remove the route when enabling dispatcher.tls" $name) -}}
 {{- end -}}
-{{- $hostname := include "obsr.routeHostname" (dict "root" $root "host" $route.host "name" $name) -}}
-{{- range $otherHost, $otherKind := $hostKinds -}}
-  {{- if and (ne $route.kind $otherKind) (include "obsr.routeHostnamesOverlap" (list $hostname $otherHost)) -}}
-    {{- fail (printf "HTTP and gRPC routes must use distinct hostnames: routing.routes.%s hostname %q overlaps %q" $name $hostname $otherHost) -}}
+{{- $mcp := eq $route.component "mcp" -}}
+{{- $hostname := "" -}}
+{{- if $mcp -}}
+  {{- include "obsr.mcp.validateRoute" $route -}}
+  {{- $hostname = include "obsr.mcp.hostname" $root -}}
+  {{- include "obsr.routeHostnameExclusive" (dict "root" $root "name" $name "hostname" $hostname) -}}
+{{- else -}}
+  {{- $hostname = include "obsr.routeHostname" (dict "root" $root "host" $route.host "name" $name) -}}
+  {{- range $otherHost, $otherKind := $hostKinds -}}
+    {{- if and (ne $route.kind $otherKind) (include "obsr.routeHostnamesOverlap" (list $hostname $otherHost)) -}}
+      {{- fail (printf "HTTP and gRPC routes must use distinct hostnames: routing.routes.%s hostname %q overlaps %q" $name $hostname $otherHost) -}}
+    {{- end -}}
   {{- end -}}
+  {{- $_ := set $hostKinds $hostname $route.kind -}}
 {{- end -}}
-{{- $_ := set $hostKinds $hostname $route.kind -}}
 {{- $grpc := eq $route.kind "grpc" -}}
 {{- $component := dict "root" $root "component" $route.component -}}
 {{- $service := include "obsr.componentFullname" $component -}}
@@ -38,6 +46,11 @@
     {{- fail (printf "routing.routes.%s must match only its worker storage prefix %s" $name $prefix) -}}
   {{- end -}}
   {{- $paths = list $prefix -}}
+{{- else if $mcp -}}
+  {{- $paths = list "/readonly" "/.well-known/oauth-protected-resource/readonly" -}}
+  {{- if eq $owner.endpoints "both" -}}
+    {{- $paths = concat (list "/" "/.well-known/oauth-protected-resource") $paths -}}
+  {{- end -}}
 {{- else if not $grpc -}}
   {{- $paths = default $paths $route.paths -}}
   {{- if eq $routing.layout "single" -}}
@@ -107,7 +120,7 @@ spec:
       matches:
         {{- range $paths }}
         - path:
-            type: PathPrefix
+            type: {{ ternary "Exact" "PathPrefix" $mcp }}
             value: {{ . | quote }}
         {{- end }}
       {{- with $route.timeouts }}
@@ -133,7 +146,7 @@ spec:
         paths:
           {{- range $paths }}
           - path: {{ . | quote }}
-            pathType: Prefix
+            pathType: {{ ternary "Exact" "Prefix" $mcp }}
             backend:
               service:
                 name: {{ $service | quote }}

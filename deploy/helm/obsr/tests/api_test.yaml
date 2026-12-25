@@ -3,6 +3,7 @@ templates:
   - templates/api/configmap.yaml
   - templates/api/deployment.yaml
   - templates/api/service.yaml
+  - templates/api/mcp-service.yaml
   - templates/routes.yaml
 release:
   name: check
@@ -41,6 +42,17 @@ tests:
           parse: yaml
           innerPath: oidc.web_client
         template: templates/api/configmap.yaml
+      - notExists:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: mcp
+        template: templates/api/configmap.yaml
+      - notExists:
+          path: spec.template.spec.containers[0].env
+        template: templates/api/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/api/mcp-service.yaml
       - equal:
           path: spec.ports
           value:
@@ -89,6 +101,114 @@ tests:
         documentSelector:
           path: metadata.name
           value: check-ui-api
+
+  - it: configures a separate mTLS listener with shared cursor keys on the API
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    set:
+      mcp.listenerTls.certKey: listener.pem
+      mcp.listenerTls.keyKey: listener-key.pem
+      mcp.listenerTls.clientCaKey: workload-ca.pem
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: mcp
+          value:
+            listen: 0.0.0.0:8443
+            cert_file: /etc/obsr/secrets/mcp-listener/tls.crt
+            key_file: /etc/obsr/secrets/mcp-listener/tls.key
+            client_ca_file: /etc/obsr/secrets/mcp-listener/client-ca.crt
+            resource: https://mcp.ci.example.test:8443
+        template: templates/api/configmap.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: mcp-cursor, mountPath: /etc/obsr/secrets/mcp-cursor, readOnly: true}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: mcp-cursor
+            secret:
+              secretName: ci-mcp-cursor-keys
+              defaultMode: 288
+              items: [{key: cursor_keys, path: keys}]
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: mcp-listener, mountPath: /etc/obsr/secrets/mcp-listener, readOnly: true}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: mcp-listener
+            secret:
+              secretName: ci-api-mcp-listener
+              defaultMode: 288
+              items:
+                - {key: workload-ca.pem, path: client-ca.crt}
+                - {key: listener.pem, path: tls.crt}
+                - {key: listener-key.pem, path: tls.key}
+        template: templates/api/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value: [{name: OBSR_DEPLOY_ENVIRONMENT, value: ""}]
+        template: templates/api/deployment.yaml
+      - equal:
+          path: spec.ports
+          value: [{name: mcp-mtls, port: 8443, targetPort: mcp-mtls, protocol: TCP}]
+        template: templates/api/mcp-service.yaml
+
+  - it: configures the API audience for an externally managed MCP host
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-single-values.yaml]
+    set:
+      routing.mode: none
+      routing.publicPort: 443
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: mcp.resource
+          value: https://agents.ci.example.test
+        template: templates/api/configmap.yaml
+
+  - it: projects development kube credentials and database password only into the API
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - {name: OBSR_DEPLOY_ENVIRONMENT, value: test}
+            - {name: OBSR_API_DEV_DEBUG, value: "true"}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: dev-debug-kube, mountPath: /var/run/secrets/obsr/dev-debug-kube, readOnly: true}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: dev-debug-kube
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken: {path: token, expirationSeconds: 3600}
+                - configMap:
+                    name: kube-root-ca.crt
+                    items: [{key: ca.crt, path: ca.crt}]
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: dev-debug-database, mountPath: /etc/obsr/secrets/dev-debug-database, readOnly: true}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: dev-debug-database
+            secret:
+              secretName: ci-mcp-debug-db
+              defaultMode: 288
+              items: [{key: password, path: password}]
+        template: templates/api/deployment.yaml
 
   - it: uses the API and admin listeners with restricted Pods and kubelet probes
     set:

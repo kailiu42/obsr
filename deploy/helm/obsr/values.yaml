@@ -2,6 +2,7 @@ fullnameOverride: ""
 
 global:
   domain: ""
+  environment: ""
   image:
     registry: ghcr.io/kailiu42
   # Existing ConfigMap in the release namespace, with key ca.crt.
@@ -102,6 +103,14 @@ routing:
       host: worker
       backend:
         port: 9090
+    mcp:
+      component: mcp
+      kind: http
+      host: mcp
+      backend:
+        port: 8080
+      timeouts:
+        request: 60s
     # Enabled with publisher. Set to null for internally served repositories.
     download:
       component: repostore
@@ -136,6 +145,9 @@ networkPolicy:
     api:
       gateway: true
       ports: [8080]
+    mcp:
+      # DNS peer; defaults to k8s-app=kube-dns Pods in kube-system.
+      dns: {}
     webui:
       gateway: true
       ports: [8080]
@@ -184,6 +196,37 @@ api:
     # encoding of a 32-byte key. The chart does not generate keys.
     existingSecret: ""
     key: keys
+mcp:
+  enabled: false
+  endpoints: readonly
+  replicas: 2
+  image: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  apiTls:
+    existingSecret: ""
+    caKey: ca.crt
+    certKey: tls.crt
+    keyKey: tls.key
+  listenerTls:
+    existingSecret: ""
+    certKey: tls.crt
+    keyKey: tls.key
+    clientCaKey: client-ca.crt
+  cursorKeys:
+    # All API replicas must share a key ring. The chart never generates keys.
+    existingSecret: ""
+    key: cursor_keys
+  devDebug:
+    enabled: false
+    namespaces: []
+    database:
+      existingSecret: ""
+      passwordKey: password
 webui:
   enabled: false
   replicas: 2

@@ -41,7 +41,8 @@
   {{- $gateway = true -}}
 {{- end -}}
 {{- $appIngress := or $components $gateway -}}
-{{- $ingress := or $appIngress $allow.metrics $buildinfoIngress -}}
+{{- $mcpIngress := and (eq .component "api") .root.Values.mcp.enabled -}}
+{{- $ingress := or $appIngress $allow.metrics $buildinfoIngress $mcpIngress -}}
 {{- $egress := list -}}
 {{- if or $signer $policy.egress.enabled -}}
   {{- $egress = $allow.egress | default list -}}
@@ -130,6 +131,15 @@ spec:
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+    {{- end }}
+    {{- if $mcpIngress }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "obsr.selectorLabels" (dict "root" .root "component" "mcp") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8443
     {{- end }}
     {{- if $buildinfoIngress }}
     - from:

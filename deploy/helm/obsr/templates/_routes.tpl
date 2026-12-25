@@ -12,6 +12,24 @@
 {{- end -}}
 {{- end -}}
 
+{{- define "obsr.routeEnabled" -}}
+{{- $component := get .root.Values .route.component -}}
+{{- if and $component $component.enabled (or (ne .name "download") (include "obsr.downloadEnabled" .root)) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "obsr.routeHostnameExclusive" -}}
+{{- range $name, $route := .root.Values.routing.routes -}}
+  {{- if and (ne $name $.name) (include "obsr.routeEnabled" (dict "root" $.root "name" $name "route" $route)) -}}
+    {{- $other := include "obsr.routeHostname" (dict "root" $.root "host" $route.host "name" $name) -}}
+    {{- if include "obsr.routeHostnamesOverlap" (list $.hostname $other) -}}
+      {{- fail (printf "routing.routes.%s requires an exclusive hostname: %q overlaps routing.routes.%s hostname %q" $.name $.hostname $name $other) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "obsr.routeHostname" -}}
 {{- $key := .host -}}
 {{- if and (eq .root.Values.routing.layout "single") (eq $key "build") -}}

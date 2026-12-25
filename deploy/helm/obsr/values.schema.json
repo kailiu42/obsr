@@ -61,6 +61,7 @@
             { "$ref": "#/$defs/dnsSubdomain", "maxLength": 244 }
           ]
         },
+        "environment": { "enum": ["", "dev", "test", "staging", "production"] },
         "image": {
           "type": "object",
           "additionalProperties": false,
@@ -227,9 +228,19 @@
                 "host": { "const": "download" },
                 "paths": { "const": ["/repositories/"] }
               }
+            },
+            "mcp": {
+              "$ref": "#/$defs/route",
+              "properties": {
+                "component": { "const": "mcp" },
+                "host": { "const": "mcp" }
+              }
             }
           },
-          "additionalProperties": { "$ref": "#/$defs/route" }
+          "additionalProperties": {
+            "$ref": "#/$defs/route",
+            "properties": { "component": { "not": { "const": "mcp" } } }
+          }
         }
       }
     },
@@ -261,6 +272,19 @@
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/componentKey" },
           "properties": {
+            "mcp": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dns"],
+              "properties": {
+                "dns": {
+                  "anyOf": [
+                    { "$ref": "#/$defs/peer" },
+                    { "type": "object", "maxProperties": 0 }
+                  ]
+                }
+              }
+            },
             "signer": {
               "type": "object",
               "additionalProperties": false,
@@ -327,6 +351,68 @@
           "properties": {
             "existingSecret": { "$ref": "#/$defs/optionalReference" },
             "key": { "$ref": "#/$defs/secretKey" }
+          }
+        }
+      }
+    },
+    "mcp": {
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "unevaluatedProperties": false,
+      "required": ["endpoints", "replicas", "apiTls", "listenerTls", "cursorKeys", "devDebug"],
+      "properties": {
+        "config": false,
+        "endpoints": { "enum": ["readonly", "both"] },
+        "apiTls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "caKey", "certKey", "keyKey"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "caKey": { "$ref": "#/$defs/secretKey" },
+            "certKey": { "$ref": "#/$defs/secretKey" },
+            "keyKey": { "$ref": "#/$defs/secretKey" }
+          }
+        },
+        "listenerTls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "certKey", "keyKey", "clientCaKey"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "certKey": { "$ref": "#/$defs/secretKey" },
+            "keyKey": { "$ref": "#/$defs/secretKey" },
+            "clientCaKey": { "$ref": "#/$defs/secretKey" }
+          }
+        },
+        "cursorKeys": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "key"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "key": { "$ref": "#/$defs/secretKey" }
+          }
+        },
+        "devDebug": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "namespaces", "database"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespaces": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/dnsLabel" }
+            },
+            "database": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["existingSecret", "passwordKey"],
+              "properties": {
+                "existingSecret": { "$ref": "#/$defs/optionalReference" },
+                "passwordKey": { "$ref": "#/$defs/secretKey" }
+              }
+            }
           }
         }
       }
@@ -937,7 +1023,7 @@
       }
     },
     "componentKey": {
-      "enum": ["api", "webui", "srcstore", "repostore", "scheduler", "dispatcher",
+      "enum": ["api", "mcp", "webui", "srcstore", "repostore", "scheduler", "dispatcher",
                "signer", "worker", "podWorker", "serviceRunner"]
     },
     "componentBase": {
@@ -1051,7 +1137,7 @@
         "resources": { "type": "object" }
       }
     },
-    "hostKey": { "enum": ["api", "build", "worker", "storage", "download", "srcstore", "repostore"] },
+    "hostKey": { "enum": ["api", "build", "worker", "storage", "download", "srcstore", "repostore", "mcp"] },
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "appPort": { "$ref": "#/$defs/port", "not": { "enum": [9464, 9465] } },
     "parentRefs": {
