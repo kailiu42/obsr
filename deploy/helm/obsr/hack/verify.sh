@@ -10,6 +10,8 @@ if [[ ! -x "$tools_dir/bin/helm" || ! -x "$tools_dir/bin/kubeconform" || ! -x "$
 fi
 tools_dir=$(cd -- "$tools_dir" && pwd)
 helm="$tools_dir/bin/helm"
+schema_cache="$tools_dir/kubeconform-cache"
+mkdir -p -- "$schema_cache"
 export HELM_PLUGINS="$tools_dir/plugins"
 
 "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$chart_dir"/hack/*.sh \
@@ -334,6 +336,7 @@ for kind in HTTPRoute GRPCRoute; do
 done
 
 gateway_schemas="$tmp_dir/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+# Bump the kubeconform-schemas cache key prefix in ci.yml when updating this commit.
 kubernetes_schemas='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/8f3a9bddccbbf525cf0ec3580f752659011e1fa8/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
 gateway_values=(--values "$fixtures/gateway-values.yaml")
 external_status_values=("${gateway_values[@]}" "${scheduler_values[@]}" "${signer_values[@]}"
@@ -348,7 +351,7 @@ image_digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab
 kubeconform() {
   local version=$1
   shift
-  "$tools_dir/bin/kubeconform" -strict -summary -kubernetes-version "$version" \
+  "$tools_dir/bin/kubeconform" -strict -summary -cache "$schema_cache" -kubernetes-version "$version" \
     -schema-location "$gateway_schemas" -schema-location "$kubernetes_schemas" "$@"
 }
 
