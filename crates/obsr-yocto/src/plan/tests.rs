@@ -65,6 +65,32 @@ fn parse(report: &Value, context: &PlanContext) -> Result<ValidatedPlan, PlanErr
 }
 
 #[test]
+fn installed_plan_rebuilds_edges_without_forging_source_context() {
+    let mut dependent = unit("app", "app", &["lib"]);
+    dependent["reason"] = json!({
+        "direct": [],
+        "origin": {"kind": "layer_commit", "layer": LAYER, "commit": OTHER_COMMIT},
+    });
+    let mut wire = report(vec![dependent, unit("lib", "lib", &[])]);
+    let ctx = context(&["app"]);
+    let bytes = serde_json::to_vec(&wire).expect("encode test report");
+    assert_eq!(
+        parse_plan(&bytes, &ctx).unwrap_err(),
+        PlanError::UnknownRevision
+    );
+    let graph = parse_installed_graph(&bytes, &ctx.limits).expect("installed graph");
+    let order: Vec<_> = graph.topological().map(|unit| unit.unit.as_str()).collect();
+    assert_eq!(order, ["lib", "app"]);
+
+    wire["units"][1]["dependencies"] = json!(["app"]);
+    let bytes = serde_json::to_vec(&wire).expect("encode cyclic plan");
+    assert_eq!(
+        parse_installed_graph(&bytes, &ctx.limits).unwrap_err(),
+        PlanError::DependencyCycle
+    );
+}
+
+#[test]
 fn deterministic_topological_order_and_unchanged_append_order() {
     let mut image = unit("image:debug", "image-debug", &["zlib", "base"]);
     image["appends"] = json!([

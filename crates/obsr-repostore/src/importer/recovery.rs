@@ -4,14 +4,16 @@ use anyhow::{Context, Result, ensure};
 use obsr_db::build::Target;
 use obsr_db::build::jobs::{BuildJobRepository as _, BuildJobState, JobAttempt, PgBuildJobs};
 use obsr_db::sign::PgBuildFollowups;
+use obsr_db::yocto::results::import_committed;
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::tree::TreeDirectory;
 use obsr_filestore::{StoreError, Volume, VolumePath};
-use obsr_model::types::{Attempt, JobId};
+use obsr_model::types::{Attempt, JobId, LeaseId};
 
 use crate::{full, state::RepostoreState, transfer, upload, writer};
 
 use super::journal::Journal;
+use super::yocto::journal::{DIRECTORY_PREFIX as YOCTO_PREFIX, Journal as YoctoJournal};
 
 // WriteIncoming capabilities last at most 24 hours. Leave an extra hour for skew.
 const INCOMING_GRACE: Duration = Duration::from_secs(25 * 60 * 60);
@@ -76,6 +78,7 @@ pub(crate) async fn repair_unsettled(state: &RepostoreState) {
 
 pub(super) struct Pending {
     imports: Vec<Journal>,
+    yocto_imports: Vec<YoctoJournal>,
     transfers: Vec<transfer::Journal>,
     wipe: Option<VolumePath>,
     repository: Option<VolumePath>,
@@ -83,6 +86,10 @@ pub(super) struct Pending {
 
 impl Pending {
     fn has_journals(&self) -> bool {
+        !self.yocto_imports.is_empty() || self.has_ordinary_journals()
+    }
+
+    fn has_ordinary_journals(&self) -> bool {
         !self.imports.is_empty()
             || !self.transfers.is_empty()
             || self.wipe.is_some()
@@ -120,10 +127,26 @@ pub(crate) async fn replay_target(state: &RepostoreState, target: &Target) -> Re
 async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
     let tmp = RepoLayout::tmp(target.repository_id, &target.arch)?;
     let mut imports = Vec::new();
+    let mut yocto_imports = Vec::new();
     let mut transfers = Vec::new();
     let mut wipe = None;
     let mut repository = None;
     for entry in directories(&state.volume, &tmp).await? {
+        if let Some(identity) = entry.name.strip_prefix(YOCTO_PREFIX) {
+            let (job, rest) = identity
+                .split_once('.')
+                .context("invalid Yocto journal job")?;
+            let (attempt, lease) = rest
+                .split_once('.')
+                .context("invalid Yocto journal attempt")?;
+            let lease = positive_id(lease).context("invalid Yocto journal lease")?;
+            yocto_imports.push(YoctoJournal::new(
+                target,
+                job_attempt(job, attempt)?,
+                LeaseId::new(lease.cast_unsigned()),
+            )?);
+            continue;
+        }
         let path = tmp.join(&entry.name)?;
         if entry.name == crate::repository::DIRECTORY {
             repository = Some(path);
@@ -148,6 +171,7 @@ async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
     }
     Ok(Pending {
         imports,
+        yocto_imports,
         transfers,
         wipe,
         repository,
@@ -155,8 +179,14 @@ async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
 }
 
 async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Result<()> {
-    let _fence = if pending.has_journals() {
+    if pending.has_journals() {
         state.mark_unsettled(target);
+    }
+    let ordinary = pending.has_ordinary_journals();
+    for journal in pending.yocto_imports {
+        replay_yocto(state, target, &journal).await?;
+    }
+    let _fence = if ordinary {
         Some(writer::fence(state, target).await?)
     } else {
         None
@@ -200,6 +230,33 @@ async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Re
     transfer::replay(state, target, pending.transfers).await
 }
 
+async fn replay_yocto(
+    state: &RepostoreState,
+    target: &Target,
+    journal: &YoctoJournal,
+) -> Result<()> {
+    let Some(packages) = journal.read(&state.volume, state.shard.id.0).await? else {
+        return journal.discard(&state.volume).await;
+    };
+    // The typed target lock, not the ordinary repository-writer fence, orders
+    // the commit check against any in-flight Yocto import.
+    let mut tx = state.db.pool().begin().await?;
+    if import_committed(
+        &mut tx,
+        state.shard.id.0,
+        target,
+        journal.job,
+        journal.lease,
+    )
+    .await?
+    {
+        journal.publish(state, target, &packages).await?;
+    }
+    journal.discard(&state.volume).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn sweep_jobs(state: &RepostoreState) -> Result<()> {
     let volume = &state.volume;
     let followups = PgBuildFollowups::new(&state.db);
@@ -225,7 +282,27 @@ async fn sweep_jobs(state: &RepostoreState) -> Result<()> {
             }
             let location = {
                 let mut conn = state.db.pool().acquire().await?;
-                PgBuildJobs.locate(&mut conn, job.id).await?
+                let location = PgBuildJobs.locate(&mut conn, job.id).await?;
+                if location.is_none()
+                    && let Some(typed) = PgBuildJobs.yocto_job(&mut conn, job.id).await?
+                {
+                    drop(conn);
+                    if typed.job == job && typed.repo_shard_id == state.shard.id.0 {
+                        match typed.state {
+                            BuildJobState::Finished if typed.committed_lease_id.is_some() => {
+                                continue;
+                            }
+                            BuildJobState::Dispatched | BuildJobState::Building => {
+                                upload::restore_uncommitted_seal(volume, job, &sealed).await?;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    volume.remove_tree(&sealed).await?;
+                    continue;
+                }
+                location
             };
             // Read the follow-up guard after locating the current attempt: a
             // signing transaction can hand off this seal while advancing the job.

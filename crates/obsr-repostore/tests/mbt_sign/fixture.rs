@@ -442,6 +442,7 @@ async fn open(db: &Db, root: &Path, shard: i64) -> Result<Repostore> {
             max_object_bytes: 12 * 1024 * 1024,
             evidence: None,
             pesign: Default::default(),
+            plan_cache: None,
         },
     )
     .await
@@ -532,6 +533,7 @@ async fn commit(
                     files,
                     telemetry: None,
                     resolution: None,
+                    yocto_output: None,
                 })?))?,
         )
         .await?;

@@ -158,6 +158,7 @@ impl Build {
             files,
             telemetry: None,
             resolution: None,
+            yocto_output: None,
         };
         let manifest = RepoLayout::job_manifest(lease.job.id, lease.job.attempt)?;
         fs::write(

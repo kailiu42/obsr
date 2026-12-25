@@ -31,11 +31,13 @@ use obsr_proto::{
 use obsr_storage_client::{
     ServiceToken,
     cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
-    routes::{BBSERV_PATH, BBSERV_UPGRADE, CACHE_FETCH_PATH, CACHE_OBJECT_PATH},
+    routes::{
+        BBSERV_PATH, BBSERV_UPGRADE, CACHE_FETCH_PATH, CACHE_INTERNAL_PATH, CACHE_OBJECT_PATH,
+    },
     server::{
         auth::{
-            AuthError, CallerAuthenticator, FetchServiceCaller, ServiceTokenVerifier, Verification,
-            WorkerCaller,
+            AuthError, CallerAuthenticator, FetchServiceCaller, ServiceCaller,
+            ServiceTokenVerifier, Verification, WorkerCaller,
         },
         cache::{CacheCreate, authorize_read, read_response},
         response::ApiError,
@@ -100,22 +102,33 @@ async fn read(
     key: CacheKey,
 ) -> Result<Response, Response> {
     authorize_read(&caller, &key).map_err(IntoResponse::into_response)?;
+    Ok(read_object(&store, &key))
+}
+
+async fn internal_read(State(store): State<Store>, _: ServiceCaller, key: CacheKey) -> Response {
+    if !matches!(key.class(), CacheClass::Plan | CacheClass::Attribution) {
+        return AuthError::Forbidden.into_response();
+    }
+    read_object(&store, &key)
+}
+
+fn read_object(store: &Store, key: &CacheKey) -> Response {
     if key.path().as_str() == "redirect" {
-        return Ok(redirect());
+        return redirect();
     }
     let objects = store.objects.lock().expect("store lock");
-    let Some((metadata, bytes)) = objects.get(&key) else {
-        return Ok(StatusCode::NOT_FOUND.into_response());
+    let Some((metadata, bytes)) = objects.get(key) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     match key.path().as_str() {
-        "corrupt" => Ok(read_response(metadata, Body::from(vec![0; bytes.len()]))),
+        "corrupt" => read_response(metadata, Body::from(vec![0; bytes.len()])),
         "truncated" => {
             let body = Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>(
                 bytes.slice(..bytes.len() - 1),
             )]));
-            Ok(read_response(metadata, body))
+            read_response(metadata, body)
         }
-        _ => Ok(read_response(metadata, Body::from(bytes.clone()))),
+        _ => read_response(metadata, Body::from(bytes.clone())),
     }
 }
 
@@ -227,6 +240,7 @@ impl Fixture {
         let router = Router::new()
             .route(CACHE_OBJECT_PATH, get(read).put(worker_create))
             .route(CACHE_FETCH_PATH, put(fetch_create))
+            .route(CACHE_INTERNAL_PATH, get(internal_read))
             .route(BBSERV_PATH, get(bbserv))
             .route(
                 "/redirect-target",
@@ -568,6 +582,62 @@ async fn class_paths_are_isolated_and_writes_need_only_the_exact_write_grant() {
             Err(CacheError::Transfer(DataPlaneError::Forbidden))
         ));
     }
+}
+
+#[tokio::test]
+async fn internal_reads_verify_size_and_bytes_with_service_credentials() {
+    let fixture = Fixture::start(Protocol::H2).await;
+    let credential = ServiceToken::new(fixture.file("service", b"generic-storage-service\n"));
+    let bytes = Bytes::from_static(b"pinned compressed bytes");
+    let meta = metadata(&bytes);
+    let plan = key(DOMAIN, CacheClass::Plan, "installed.json.zst");
+    let corrupt = key(DOMAIN, CacheClass::Plan, "corrupt");
+    fixture.store.objects.lock().expect("store lock").extend([
+        (plan.clone(), (meta.clone(), bytes.clone())),
+        (corrupt.clone(), (meta.clone(), bytes.clone())),
+    ]);
+
+    let mut sink = Vec::new();
+    assert!(matches!(
+        fixture
+            .client
+            .read_internal(&plan, &meta.sha256, &credential, meta.size - 1, &mut sink)
+            .await,
+        Err(CacheError::Transfer(DataPlaneError::TooLarge))
+    ));
+    assert!(matches!(
+        fixture
+            .client
+            .read_internal(
+                &plan,
+                &metadata(b"other plan").sha256,
+                &credential,
+                meta.size,
+                &mut sink,
+            )
+            .await,
+        Err(CacheError::Transfer(DataPlaneError::DigestMismatch))
+    ));
+    assert!(sink.is_empty());
+    fixture
+        .client
+        .read_internal(&plan, &meta.sha256, &credential, meta.size, &mut sink)
+        .await
+        .expect("verified service read");
+    assert_eq!(sink.as_slice(), bytes.as_ref());
+    assert!(matches!(
+        fixture
+            .client
+            .read_internal(
+                &corrupt,
+                &meta.sha256,
+                &credential,
+                meta.size,
+                &mut Vec::new()
+            )
+            .await,
+        Err(CacheError::Transfer(DataPlaneError::DigestMismatch))
+    ));
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ use obsr_model::types::{
     BuildOutcome, FailureResolution, FileName, LeaseId, Login, Md5, MultibuildName, PackageName,
     ProjectName, RepoName, ResourceTelemetry, Rev, Sha256, SrcMd5, VRev,
 };
+use obsr_model::yocto::YoctoBuildOutput;
 use obsr_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -251,7 +252,7 @@ pub struct CommitRequest {
     pub lease_id: LeaseId,
     /// The worker-reported outcome.
     pub outcome: BuildOutcome,
-    /// Complete manifest of staged results, including the uploaded log.
+    /// Complete manifest of staged results. Package builds must include a log.
     pub files: Vec<CommitFile>,
     /// Observations for the first accepted submission; not part of the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,6 +260,9 @@ pub struct CommitRequest {
     /// Advisory failure decision for settlement; not part of the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<FailureResolution>,
+    /// Typed report for a Yocto build, retained in the sealed manifest for import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yocto_output: Option<YoctoBuildOutput>,
 }
 
 /// The result of checking and accepting a commit. Fencing and conflicts are HTTP errors.

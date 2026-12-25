@@ -542,5 +542,26 @@ The alphabet admits OBS result names such as `logfile`, `meta`, `rpmlint.log`,
 basenames; v1 intentionally applies its own path restrictions rather than
 accepting arbitrary legacy archive entries.
 
+### Yocto result files and package logs
+
+In a Yocto `CommitResult`, each deployed file has exactly one artifact
+claim. The claim uses the exact uploaded name, length and SHA-256, and
+identifies a successful member of the assigned job. Do not upload raw
+`.wic` images; use `.wic.zst` and, when produced, its `.bmap` sidecar.
+The top-level names `meta`, `logfile`, `.job`, `.success-job` and
+`.success-transfer` are reserved and cannot be artifact paths.
+
+Upload the combined log as `logfile`. To archive individual package logs,
+upload `meta` as a UTF-8 JSON document like this:
+
+```json
+{"version":1,"logs":[{"unit":"image","offset":0,"size":1024}]}
+```
+
+`offset` and `size` are byte counts in the uploaded `logfile`. A unit
+may appear at most once, including when it failed or did not run. Listed
+ranges must be nonempty, inside the file, and disjoint. Omit units with
+no log segment. `meta` and `logfile` are not deployment artifacts.
+
 [digest]: https://www.rfc-editor.org/rfc/rfc9530.html
 [worker]: https://github.com/openSUSE/open-build-service/blob/d0db5019b2/src/backend/bs_worker#L4999-L5234

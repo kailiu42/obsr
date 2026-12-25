@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use obsr_db::build::jobs::{JobAttempt, PgBuildJobs};
 use obsr_db::storage::ShardKind;
-use obsr_model::types::{FailureResolution, FileName, LeaseId, Md5, MultibuildName};
+use obsr_model::types::{BuildOutcome, FailureResolution, FileName, LeaseId, Md5, MultibuildName};
 use obsr_model::yocto::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
 };
 use obsr_proto::dataplane::validate_result_name;
 use obsr_proto::worker::v1::{
-    BeginUploadRequest, BeginUploadResponse, BootFailure, CommitResultRequest,
-    CommitResultResponse, CommitResultStatus, JobOutcome, ResultFile, yocto_unit_result,
+    BeginUploadResponse, BootFailure, CommitResultRequest, CommitResultResponse,
+    CommitResultStatus, JobOutcome, ResultFile, yocto_unit_result,
 };
 use obsr_storage_client::routes::worker_upload_url;
 use obsr_storage_client::v1::{
@@ -79,16 +79,16 @@ impl ResultCommitter for StorageClient {
 
 pub(crate) async fn begin(
     g: &Gateway,
-    a: &Authorized,
-    _req: BeginUploadRequest,
+    job: JobAttempt,
+    repo_shard: i64,
+    expires_at: u64,
 ) -> Result<BeginUploadResponse, Status> {
-    let base = external_url(&shards(g).await?, ShardKind::Repo, a.inputs.repo_shard_id)?;
-    let job = a.inputs.job;
+    let base = external_url(&shards(g).await?, ShardKind::Repo, repo_shard)?;
     let url = worker_upload_url(&base, job.id, job.attempt).map_err(unavailable)?;
     Ok(BeginUploadResponse {
         upload_url: url.into(),
         max_chunk_bytes: MAX_UPLOAD_CHUNK_BYTES as u32,
-        expires_at: a.capability.not_after(),
+        expires_at,
     })
 }
 
@@ -242,14 +242,30 @@ fn manifest(req: CommitResultRequest) -> Result<CommitRequest, Status> {
         files,
         telemetry: req.telemetry.map(telemetry::cleanse),
         resolution: None,
+        yocto_output: None,
     })
 }
 
-/// Maps a worker report without trusting it to supply the job's membership or file metadata.
-pub(crate) fn validate_yocto_result<'a>(
+pub(crate) async fn commit_yocto<'a>(
+    g: &Gateway,
+    job: JobAttempt,
+    shard: i64,
     req: CommitResultRequest,
     members: impl IntoIterator<Item = &'a MultibuildName>,
-) -> Result<YoctoBuildOutput, Status> {
+) -> Result<CommitResultResponse, Status> {
+    let result = yocto_manifest(req, members)?;
+    let response =
+        g.0.committer
+            .commit_result(ShardId(shard), job, &result)
+            .await?;
+    commit_response(response)
+}
+
+/// Maps a worker report without trusting it to supply the job's membership or file metadata.
+fn yocto_manifest<'a>(
+    mut req: CommitResultRequest,
+    members: impl IntoIterator<Item = &'a MultibuildName>,
+) -> Result<CommitRequest, Status> {
     if req.boot_failure.is_some() {
         return Err(Status::invalid_argument(
             "Yocto output cannot report ProjectBoot failure",
@@ -257,11 +273,21 @@ pub(crate) fn validate_yocto_result<'a>(
     }
     let output = req
         .yocto_output
+        .take()
         .ok_or_else(|| Status::invalid_argument("missing Yocto output"))?;
     let schema_version = YoctoSchemaVersion::try_from(output.schema_version)
         .map_err(|_| Status::invalid_argument("unsupported Yocto output schema"))?;
-    if req.files.len() > MAX_RESULT_FILES || output.artifacts.len() > req.files.len() {
+    if output.artifacts.len() > req.files.len() {
         return Err(Status::invalid_argument("invalid Yocto result file count"));
+    }
+    // Resource sizing and advisory retries are only available to package jobs.
+    req.telemetry = None;
+    let mut request = manifest(req)?;
+    if !matches!(
+        request.outcome,
+        BuildOutcome::Succeeded | BuildOutcome::Failed
+    ) {
+        return Err(Status::invalid_argument("invalid Yocto outcome"));
     }
     let mut members: HashMap<_, _> = members
         .into_iter()
@@ -312,10 +338,9 @@ pub(crate) fn validate_yocto_result<'a>(
             Ok(YoctoUnitResult { unit, status })
         })
         .collect::<Result<Vec<_>, Status>>()?;
-    let mut files = HashMap::with_capacity(req.files.len());
-    for file in req.files {
-        let file = commit_file(file)?;
-        if files.insert(file.name, (file.size, file.sha256)).is_some() {
+    let mut files = HashMap::with_capacity(request.files.len());
+    for file in &request.files {
+        if files.insert(file.name.as_str(), file).is_some() {
             return Err(Status::invalid_argument("duplicate Yocto result file"));
         }
     }
@@ -326,14 +351,13 @@ pub(crate) fn validate_yocto_result<'a>(
             if !members.contains_key(artifact.unit.as_str()) {
                 return Err(Status::invalid_argument("unknown Yocto artifact owner"));
             }
-            let (size, sha256) = files
-                .remove(&artifact.path)
-                .filter(|(size, sha256)| {
-                    *size == artifact.size && sha256.as_str() == artifact.sha256
-                })
-                .ok_or_else(|| {
-                    Status::invalid_argument("Yocto artifact does not match a unique result file")
-                })?;
+            if !files.remove(artifact.path.as_str()).is_some_and(|file| {
+                file.size == artifact.size && file.sha256.as_str() == artifact.sha256
+            }) {
+                return Err(Status::invalid_argument(
+                    "Yocto artifact does not match a unique result file",
+                ));
+            }
             Ok(YoctoBuildArtifact {
                 unit: artifact
                     .unit
@@ -343,24 +367,28 @@ pub(crate) fn validate_yocto_result<'a>(
                     .path
                     .try_into()
                     .map_err(|_| Status::invalid_argument("invalid Yocto artifact path"))?,
-                sha256,
-                size,
+                sha256: artifact
+                    .sha256
+                    .try_into()
+                    .map_err(|_| Status::invalid_argument("invalid Yocto artifact SHA-256"))?,
+                size: artifact.size,
             })
         })
         .collect::<Result<Vec<_>, Status>>()?;
     if files
         .keys()
-        .any(|name| !matches!(name.as_str(), "logfile" | "meta"))
+        .any(|name| !matches!(*name, "logfile" | "meta"))
     {
         return Err(Status::invalid_argument(
             "Yocto result file has no artifact owner",
         ));
     }
-    Ok(YoctoBuildOutput {
+    request.yocto_output = Some(YoctoBuildOutput {
         schema_version,
         units,
         artifacts,
-    })
+    });
+    Ok(request)
 }
 
 fn commit_file(file: ResultFile) -> Result<CommitFile, Status> {
@@ -530,7 +558,9 @@ mod tests {
             units,
             artifacts,
         });
-        let validated = validate_yocto_result(req.clone(), &members)?;
+        let committed = yocto_manifest(req.clone(), &members)?;
+        assert_eq!(committed.files.len(), MAX_RESULT_FILES);
+        let validated = committed.yocto_output.expect("typed report is preserved");
         assert!(matches!(
             validated.units[0].status,
             YoctoUnitStatus::Failed { .. }
@@ -556,7 +586,7 @@ mod tests {
         mixed.boot_failure = Some(1);
         for invalid in [excess, unowned, mixed] {
             assert_eq!(
-                validate_yocto_result(invalid, &members)
+                yocto_manifest(invalid, &members)
                     .expect_err("reject invalid Yocto manifest")
                     .code(),
                 Code::InvalidArgument
@@ -576,7 +606,7 @@ mod tests {
             let mut invalid = req.clone();
             mutation(invalid.yocto_output.as_mut().expect("fixture report"));
             assert_eq!(
-                validate_yocto_result(invalid, &members)
+                yocto_manifest(invalid, &members)
                     .expect_err("reject inconsistent Yocto result")
                     .code(),
                 Code::InvalidArgument
@@ -601,8 +631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maps_storage_fencing_and_retries_without_losing_mismatch_details() -> anyhow::Result<()>
-    {
+    async fn maps_storage_fencing_mismatch_and_typed_replay() -> anyhow::Result<()> {
         let storage = MockServer::start().await;
         let shard = ShardId(13);
         let catalog = SingleShard(ShardEndpoint {
@@ -658,6 +687,46 @@ mod tests {
             commit_response(ResultCommitter::commit_result(&client, shard, job, &req).await?)?;
         assert_eq!(response.status(), CommitResultStatus::Mismatch);
         assert_eq!(response.mismatched, ["logfile", "products/missing.rpm"]);
+
+        let member = "recipe".parse()?;
+        let mut typed = request();
+        typed.yocto_output = Some(obsr_proto::worker::v1::YoctoBuildOutput {
+            schema_version: 1,
+            units: vec![obsr_proto::worker::v1::YoctoUnitResult {
+                unit: "recipe".into(),
+                status: Some(yocto_unit_result::Status::Failed(
+                    obsr_proto::worker::v1::YoctoFailed {
+                        actual_signature: None,
+                        details: Some("compiler error".into()),
+                    },
+                )),
+            }],
+            artifacts: Vec::new(),
+        });
+        let typed = yocto_manifest(typed, [&member])?;
+        Mock::given(method("POST"))
+            .and(path("/v1/jobs/45/2/commit"))
+            .and(body_json(json!({
+                "lease_id": 91,
+                "outcome": "failed",
+                "files": [{"name": "logfile", "size": 5, "md5": MD5, "sha256": SHA256}],
+                "yocto_output": {
+                    "schema_version": 1,
+                    "units": [{
+                        "unit": "recipe",
+                        "status": {"code": "failed", "details": "compiler error"}
+                    }]
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "already_committed"
+            })))
+            .expect(1)
+            .mount(&storage)
+            .await;
+        let response =
+            commit_response(ResultCommitter::commit_result(&client, shard, job, &typed).await?)?;
+        assert_eq!(response.status(), CommitResultStatus::AlreadyCommitted);
         Ok(())
     }
 

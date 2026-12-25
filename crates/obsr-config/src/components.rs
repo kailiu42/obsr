@@ -27,6 +27,6 @@ pub use scheduler::{
 };
 pub use signer::{KeyBackend, SignerAuthConfig, SignerConfig, SignerSettings};
 pub use storage::{
-    LayerLimitsConfig, RepostoreConfig, RepostoreEvidenceConfig, ScmsyncConfig, SrcstoreConfig,
-    StorageConfig,
+    LayerLimitsConfig, RepostoreConfig, RepostoreEvidenceConfig, RepostorePlanCacheConfig,
+    ScmsyncConfig, SrcstoreConfig, StorageConfig,
 };

@@ -261,6 +261,28 @@
       ],
       "type": "object"
     },
+    "RepostorePlanCacheConfig": {
+      "additionalProperties": false,
+      "description": "Trusted endpoint and TLS roots for repository reads of installed plans.",
+      "properties": {
+        "ca_file": {
+          "description": "Cache CA bundle in PEM format; defaults to the platform trust roots.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "Dedicated cachestore HTTPS origin.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "endpoint"
+      ],
+      "type": "object"
+    },
     "Secret": {
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
@@ -434,6 +456,17 @@
         "allowed_packages": []
       },
       "description": "Allowlist for processing pesign signing inputs."
+    },
+    "plan_cache": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RepostorePlanCacheConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Cachestore connection for importing Yocto results."
     },
     "probes": {
       "$ref": "#/$defs/ProbesConfig",

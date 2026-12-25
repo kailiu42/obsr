@@ -81,23 +81,67 @@ pub enum TargetResolution {
 /// A plan with checked provenance, target coverage, and graph integrity.
 #[derive(Clone)]
 pub struct ValidatedPlan {
-    output: YoctoPlanOutput,
-    by_name: BTreeMap<MultibuildName, usize>,
-    order: Vec<usize>,
+    graph: PlanGraph,
     targets: BTreeMap<String, TargetResolution>,
 }
 
 impl fmt::Debug for ValidatedPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ValidatedPlan")
-            .field("unit_count", &self.output.units.len())
+            .field("unit_count", &self.graph.output.units.len())
             .field("target_count", &self.targets.len())
             .finish_non_exhaustive()
     }
 }
 
 impl ValidatedPlan {
+    /// The plan's graph, independent of provenance and target resolutions.
+    #[must_use]
+    pub fn graph(&self) -> &PlanGraph {
+        &self.graph
+    }
+
     /// The validated wire DTO, retaining source and append order.
+    #[must_use]
+    pub fn output(&self) -> &YoctoPlanOutput {
+        self.graph.output()
+    }
+
+    #[must_use]
+    pub fn unit(&self, name: &MultibuildName) -> Option<&YoctoPlanUnit> {
+        self.graph.unit(name)
+    }
+
+    /// Visit dependencies before dependents, breaking ties by unit name.
+    pub fn topological(&self) -> impl Iterator<Item = &YoctoPlanUnit> {
+        self.graph.topological()
+    }
+
+    #[must_use]
+    pub fn targets(&self) -> &BTreeMap<String, TargetResolution> {
+        &self.targets
+    }
+}
+
+/// An indexed plan with checked graph integrity, but no proof of provenance
+/// or configured target resolution.
+#[derive(Clone)]
+pub struct PlanGraph {
+    output: YoctoPlanOutput,
+    by_name: BTreeMap<MultibuildName, usize>,
+    order: Vec<usize>,
+}
+
+impl fmt::Debug for PlanGraph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlanGraph")
+            .field("unit_count", &self.output.units.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PlanGraph {
+    /// The wire DTO, retaining source and append order.
     #[must_use]
     pub fn output(&self) -> &YoctoPlanOutput {
         &self.output
@@ -113,11 +157,6 @@ impl ValidatedPlan {
     /// Visit dependencies before dependents, breaking ties by unit name.
     pub fn topological(&self) -> impl Iterator<Item = &YoctoPlanUnit> {
         self.order.iter().map(|&index| &self.output.units[index])
-    }
-
-    #[must_use]
-    pub fn targets(&self) -> &BTreeMap<String, TargetResolution> {
-        &self.targets
     }
 }
 
@@ -194,13 +233,43 @@ impl std::error::Error for PlanError {}
 /// Returns an error for resource limits, invalid JSON or wire data, inconsistent
 /// dependencies or target coverage, or source claims outside the trusted context.
 pub fn parse_plan(bytes: &[u8], context: &PlanContext) -> Result<ValidatedPlan, PlanError> {
-    preflight::check(bytes, &context.limits)?;
-    let output: YoctoPlanOutput =
-        serde_json::from_slice(bytes).map_err(|_| PlanError::InvalidDocument)?;
-    validate(output, context)
+    let output = parse_output(bytes, &context.limits)?;
+    let (plan, graph) = index_graph(output, Some(context))?;
+    let (targets, roots) = resolve_targets(&plan.output, &plan.by_name, context)?;
+    graph.validate_closure(roots)?;
+    Ok(ValidatedPlan {
+        graph: plan,
+        targets,
+    })
 }
 
-fn validate(output: YoctoPlanOutput, context: &PlanContext) -> Result<ValidatedPlan, PlanError> {
+/// Parse decompressed bytes from a digest-verified installed plan.
+///
+/// This rechecks report shape and graph integrity. It does not check source
+/// provenance or target coverage; that requires [`parse_plan`] before installation.
+///
+/// # Errors
+///
+/// Returns an error for resource limits, invalid JSON or wire data, or an
+/// inconsistent graph.
+pub fn parse_installed_graph(bytes: &[u8], limits: &PlanLimits) -> Result<PlanGraph, PlanError> {
+    let output = parse_output(bytes, limits)?;
+    for reason in output.skipped_targets.values() {
+        validate_skip(reason, true)?;
+    }
+    let (plan, _) = index_graph(output, None)?;
+    Ok(plan)
+}
+
+fn parse_output(bytes: &[u8], limits: &PlanLimits) -> Result<YoctoPlanOutput, PlanError> {
+    preflight::check(bytes, limits)?;
+    serde_json::from_slice(bytes).map_err(|_| PlanError::InvalidDocument)
+}
+
+fn index_graph(
+    output: YoctoPlanOutput,
+    context: Option<&PlanContext>,
+) -> Result<(PlanGraph, Graph), PlanError> {
     let units = &output.units;
     let mut by_name = BTreeMap::new();
     for (index, unit) in units.iter().enumerate() {
@@ -212,15 +281,14 @@ fn validate(output: YoctoPlanOutput, context: &PlanContext) -> Result<ValidatedP
     let graph = Graph::new(units, &by_name)?;
     let order = graph.topological(units)?;
     graph.validate_roots(units, &by_name, &order)?;
-    let (targets, roots) = resolve_targets(&output, &by_name, context)?;
-    graph.validate_closure(roots)?;
-
-    Ok(ValidatedPlan {
-        output,
-        by_name,
-        order,
-        targets,
-    })
+    Ok((
+        PlanGraph {
+            output,
+            by_name,
+            order,
+        },
+        graph,
+    ))
 }
 
 fn recipe_name(name: &str) -> bool {
@@ -257,18 +325,18 @@ fn validate_skip(reason: &YoctoSkipReason, is_target: bool) -> Result<(), PlanEr
     }
 }
 
-fn validate_unit(unit: &YoctoPlanUnit, context: &PlanContext) -> Result<(), PlanError> {
+fn validate_unit(unit: &YoctoPlanUnit, context: Option<&PlanContext>) -> Result<(), PlanError> {
     if !recipe_name(&unit.pn) || unit.kind == YoctoPackageKind::Append {
         return Err(PlanError::InvalidUnit);
     }
     if !has_extension(&unit.recipe_path, "bb")
-        || !regular_file(context, &unit.layer, &unit.recipe_path)
+        || context.is_some_and(|ctx| !regular_file(ctx, &unit.layer, &unit.recipe_path))
     {
         return Err(PlanError::InvalidRecipe);
     }
     for append in &unit.appends {
         if !has_extension(&append.path, "bbappend")
-            || !regular_file(context, &append.layer, &append.path)
+            || context.is_some_and(|ctx| !regular_file(ctx, &append.layer, &append.path))
         {
             return Err(PlanError::InvalidAppend);
         }
@@ -280,31 +348,31 @@ fn validate_unit(unit: &YoctoPlanUnit, context: &PlanContext) -> Result<(), Plan
         for direct in &reason.direct {
             let valid = match direct {
                 YoctoDirectCause::Variable { name } => !name.trim().is_empty(),
-                YoctoDirectCause::File { layer, path } => {
-                    context.layers.get(layer).is_some_and(|snapshot| {
+                YoctoDirectCause::File { layer, path } => context.is_none_or(|ctx| {
+                    ctx.layers.get(layer).is_some_and(|snapshot| {
                         snapshot.regular_files.contains(path)
-                            || context
+                            || ctx
                                 .removed_files
                                 .get(layer)
                                 .is_some_and(|paths| paths.contains(path))
                     })
-                }
+                }),
                 YoctoDirectCause::Dependency { .. } => continue, // Checked against indexed edges.
             };
             if !valid {
                 return Err(PlanError::InvalidDirectCause);
             }
         }
-        let trusted_origin = match &reason.origin {
-            Some(YoctoChangeOrigin::LayerCommit { layer, commit }) => context
+        let trusted_origin = context.is_none_or(|ctx| match &reason.origin {
+            Some(YoctoChangeOrigin::LayerCommit { layer, commit }) => ctx
                 .layers
                 .get(layer)
                 .is_some_and(|snapshot| snapshot.commit == *commit),
             Some(YoctoChangeOrigin::Autorev { pn, revision }) => {
-                context.resolved_autorev.get(pn) == Some(revision)
+                ctx.resolved_autorev.get(pn) == Some(revision)
             }
             None => true,
-        };
+        });
         if !trusted_origin {
             return Err(PlanError::UnknownRevision);
         }

@@ -4,6 +4,7 @@ mod extract;
 pub(crate) mod journal;
 pub(crate) mod recovery;
 mod signed;
+pub(crate) mod yocto;
 
 use anyhow::{Context, Result};
 use obsr_db::build::jobs::{BuildImport, BuildJobRepository as _, FailureStage, PgBuildJobs};
@@ -36,6 +37,13 @@ pub(crate) async fn gc(state: &RepostoreState) -> Result<()> {
 
 /// Claims and settles one finished job; returns false when no work is available.
 pub(crate) async fn import_one(state: &RepostoreState) -> Result<bool> {
+    // Scan both queues even if one lacks work or its oldest result needs retrying.
+    let package = import_package(state).await;
+    let composition = yocto::import_one(state).await;
+    Ok(package? | composition?)
+}
+
+async fn import_package(state: &RepostoreState) -> Result<bool> {
     let mut attempt = 1;
     loop {
         match import_inner(state).await {

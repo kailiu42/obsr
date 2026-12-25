@@ -30,11 +30,13 @@ obsr-model.workspace = true
 obsr-proto.workspace = true
 obsr-solv.workspace = true
 obsr-storage-client = { workspace = true, features = ["server", "sign-rpm"] }
+obsr-yocto.workspace = true
 md-5.workspace = true
 percent-encoding.workspace = true
 pgp.workspace = true
 rpm.workspace = true
 rpm-version.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

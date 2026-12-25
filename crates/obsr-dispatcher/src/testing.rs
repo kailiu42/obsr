@@ -13,6 +13,7 @@ use obsr_config::components::DispatcherSettings;
 use obsr_db::auth::users::{OidcIdentity, PgUsers, UserProfile, UserRepository};
 use obsr_db::build::jobs::{
     BuildJobRepository, CommitStatus, JobAttempt, JobLease, NewBuildJob, PgBuildJobs, ResultFile,
+    YoctoCommit,
 };
 use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target, policies, resolve_target};
 use obsr_db::leader::{LeaderElector, Leadership};
@@ -128,7 +129,7 @@ impl ResultCommitter for PgDirectCommitter {
 
     async fn commit_result(
         &self,
-        _shard: ShardId,
+        shard: ShardId,
         job: JobAttempt,
         result: &CommitRequest,
     ) -> Result<CommitResponse, Status> {
@@ -147,22 +148,43 @@ impl ResultCommitter for PgDirectCommitter {
             job,
             lease_id: result.lease_id,
         };
-        let status = PgBuildJobs
-            .commit_result_with_telemetry(
-                &mut tx,
-                lease,
-                &result.outcome,
-                &manifest,
-                result.telemetry.clone(),
-                result.resolution.clone(),
-            )
-            .await
-            .map_err(|error| match error {
-                BuildError::Fenced | BuildError::Conflict => {
-                    Status::failed_precondition("attempt or lease no longer accepts this result")
-                }
-                error => unavailable(error),
-            })?;
+        let status = match &result.yocto_output {
+            Some(output) => {
+                PgBuildJobs
+                    .commit_yocto_result(
+                        &mut tx,
+                        shard.0,
+                        lease,
+                        YoctoCommit {
+                            outcome: &result.outcome,
+                            manifest: &manifest,
+                            output,
+                        },
+                    )
+                    .await
+            }
+            None => {
+                PgBuildJobs
+                    .commit_result_with_telemetry(
+                        &mut tx,
+                        lease,
+                        &result.outcome,
+                        &manifest,
+                        result.telemetry.clone(),
+                        result.resolution.clone(),
+                    )
+                    .await
+            }
+        }
+        .map_err(|error| match error {
+            BuildError::Fenced | BuildError::Conflict => {
+                Status::failed_precondition("attempt or lease no longer accepts this result")
+            }
+            BuildError::InvalidInput if result.yocto_output.is_some() => {
+                Status::invalid_argument("invalid Yocto result manifest")
+            }
+            error => unavailable(error),
+        })?;
         tx.commit().await.map_err(unavailable)?;
         Ok(match status {
             CommitStatus::Accepted => CommitResponse::Accepted,

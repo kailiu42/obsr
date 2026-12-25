@@ -24,3 +24,7 @@ storage:
     allowed_service_accounts:
       - "system:serviceaccount:obsr:obsr-api"
 signer_endpoint: https://signer.example.test:9443
+# Configure to import Yocto results using the projected storage service token.
+# plan_cache:
+#   endpoint: https://cachestore.example.test:8443/
+#   ca_file: /etc/obsr/keys/cache-ca.pem

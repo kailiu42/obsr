@@ -9,6 +9,7 @@ mod repository;
 mod signing;
 mod transfer;
 mod wipe;
+mod yocto;
 
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::MetadataExt as _;
@@ -237,6 +238,7 @@ impl Fixture {
                 root: dir.path().to_owned(),
                 max_object_bytes,
                 pesign,
+                plan_cache: None,
                 evidence: evidence_max_bytes.map(|max_bytes| EvidenceSettings {
                     root: workspace.path().join("evidence"),
                     max_bytes,
@@ -476,6 +478,7 @@ impl Fixture {
                 files,
                 telemetry,
                 resolution,
+                yocto_output: None,
             })
             .expect("encode commit"),
         )

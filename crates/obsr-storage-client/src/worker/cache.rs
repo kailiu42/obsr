@@ -189,6 +189,38 @@ impl CacheClient {
         self.read_object(key, Some(expected), cap, sink).await
     }
 
+    /// Reads a trusted plan or attribution object from the internal service route.
+    ///
+    /// The caller derives the trust domain and expected digest from installed
+    /// metadata, not an untrusted report. Discard the sink on failure.
+    ///
+    /// # Errors
+    ///
+    /// Rejects other classes, invalid service credentials, failed transfers,
+    /// objects larger than `max_bytes`, and mismatched lengths or digests.
+    pub async fn read_internal(
+        &self,
+        key: &CacheKey,
+        expected: &Sha256,
+        credential: &ServiceToken,
+        max_bytes: u64,
+        sink: &mut (impl AsyncWrite + Unpin + Send),
+    ) -> Result<CacheMetadata, CacheError> {
+        if !matches!(key.class(), CacheClass::Plan | CacheClass::Attribution) {
+            return Err(DataPlaneError::InvalidName.into());
+        }
+        let response = self
+            .http
+            .client
+            .get(self.url(key, "cache-internal")?)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(AUTHORIZATION, credential.authorization().await?)
+            .timeout(self.http.request_timeout)
+            .send()
+            .await?;
+        verify_read(response, Some(expected), max_bytes, sink).await
+    }
+
     /// Reads an sstate archive by its name, verifying the response's length and digest.
     ///
     /// BitBake can know the archive name without knowing the SHA-256 of its
@@ -224,38 +256,8 @@ impl CacheClient {
             .get(self.url(key, "cache")?)
             .header(ACCEPT_ENCODING, "identity");
         let mut requests = 0;
-        let mut response = self.http.send(request, cap, &mut requests).await?;
-        if response.status() != StatusCode::OK {
-            return Err(DataPlaneError::response(response).await.into());
-        }
-        let headers = response.headers();
-        if !identity_encoding(headers) {
-            return Err(DataPlaneError::Protocol.into());
-        }
-        let size = single_header(headers, CONTENT_LENGTH)
-            .and_then(decimal)
-            .ok_or(DataPlaneError::Protocol)?;
-        let digest = single_header(headers, REPR_DIGEST)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| decode_repr_digest(value).ok())
-            .ok_or(DataPlaneError::Protocol)?;
-        if expected.is_some_and(|expected| !matches_sha256(&digest, expected)) {
-            return Err(DataPlaneError::DigestMismatch.into());
-        }
-        let mut body = CacheBody::new(size, digest);
-        while let Some(chunk) = response.chunk().await? {
-            body.update(&chunk)?;
-            sink.write_all(&chunk).await?;
-        }
-        let actual = body.finish()?;
-        sink.flush().await?;
-        let sha256 = match expected {
-            Some(expected) => expected.clone(),
-            None => lower_hex(&actual)
-                .try_into()
-                .map_err(|_| DataPlaneError::Protocol)?,
-        };
-        Ok(CacheMetadata { sha256, size })
+        let response = self.http.send(request, cap, &mut requests).await?;
+        verify_read(response, expected, u64::MAX, sink).await
     }
 
     /// Creates an sstate object without overwriting an existing key.
@@ -380,6 +382,48 @@ impl CacheClient {
         }
         Ok(request.send().await?)
     }
+}
+
+async fn verify_read(
+    mut response: Response,
+    expected: Option<&Sha256>,
+    max_bytes: u64,
+    sink: &mut (impl AsyncWrite + Unpin + Send),
+) -> Result<CacheMetadata, CacheError> {
+    if response.status() != StatusCode::OK {
+        return Err(DataPlaneError::response(response).await.into());
+    }
+    let headers = response.headers();
+    if !identity_encoding(headers) {
+        return Err(DataPlaneError::Protocol.into());
+    }
+    let size = single_header(headers, CONTENT_LENGTH)
+        .and_then(decimal)
+        .ok_or(DataPlaneError::Protocol)?;
+    if size > max_bytes {
+        return Err(DataPlaneError::TooLarge.into());
+    }
+    let digest = single_header(headers, REPR_DIGEST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| decode_repr_digest(value).ok())
+        .ok_or(DataPlaneError::Protocol)?;
+    if expected.is_some_and(|expected| !matches_sha256(&digest, expected)) {
+        return Err(DataPlaneError::DigestMismatch.into());
+    }
+    let mut body = CacheBody::new(size, digest);
+    while let Some(chunk) = response.chunk().await? {
+        body.update(&chunk)?;
+        sink.write_all(&chunk).await?;
+    }
+    let actual = body.finish()?;
+    sink.flush().await?;
+    let sha256 = match expected {
+        Some(expected) => expected.clone(),
+        None => lower_hex(&actual)
+            .try_into()
+            .map_err(|_| DataPlaneError::Protocol)?,
+    };
+    Ok(CacheMetadata { sha256, size })
 }
 
 async fn next_chunk(mut file: Take<File>) -> io::Result<Option<(Bytes, Take<File>)>> {
