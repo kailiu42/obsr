@@ -118,6 +118,7 @@ token_file: {{ $directory }}/token
 {{- if eq .component "api" -}}
   {{- $_ := include "obsr.api.setWebClientSecrets" (dict "root" .root "config" $config) -}}
   {{- $_ := include "obsr.api.setPublicURLs" (dict "root" .root "public" $config.public) -}}
+  {{- $_ := include "obsr.api.setMcp" (dict "root" .root "config" $config) -}}
 {{- end -}}
 {{- toYaml $config -}}
 {{- end -}}
@@ -168,30 +169,69 @@ key names without changing the in-container paths or the runtime mappings.
   {{- if has $dependency $dependencies -}}
     {{- with get $values $dependency -}}
       {{- if .existingSecret -}}
-        {{- $_ := set $refs $dependency (dict "name" .existingSecret "key" .passwordKey "file" "password") -}}
+        {{- $_ := set $refs $dependency (dict "name" .existingSecret "items" (dict "password" .passwordKey)) -}}
       {{- end -}}
       {{- if .tls.caSecret -}}
-        {{- $_ := set $refs (printf "%s-ca" $dependency) (dict "name" .tls.caSecret "key" .tls.caKey "file" "ca.crt") -}}
+        {{- $_ := set $refs (printf "%s-ca" $dependency) (dict "name" .tls.caSecret "items" (dict "ca.crt" .tls.caKey)) -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- if and (has "oidc" $dependencies) $values.oidc.existingSecret -}}
-  {{- $_ := set $refs "oidc" (dict "name" $values.oidc.existingSecret "key" $values.oidc.clientSecretKey "file" "client-secret") -}}
+  {{- $_ := set $refs "oidc" (dict "name" $values.oidc.existingSecret "items" (dict "client-secret" $values.oidc.clientSecretKey)) -}}
 {{- end -}}
 {{- if eq .component "api" -}}
   {{- with $values.api.introspection -}}
     {{- if .existingSecret -}}
-      {{- $_ := set $refs "oidc-introspection" (dict "name" .existingSecret "key" .key "file" "client-secret") -}}
+      {{- $_ := set $refs "oidc-introspection" (dict "name" .existingSecret "items" (dict "client-secret" .key)) -}}
     {{- end -}}
   {{- end -}}
   {{- with $values.api.session -}}
     {{- if .existingSecret -}}
-      {{- $_ := set $refs "api-session" (dict "name" .existingSecret "key" .key "file" "keys") -}}
+      {{- $_ := set $refs "api-session" (dict "name" .existingSecret "items" (dict "keys" .key)) -}}
     {{- end -}}
+  {{- end -}}
+  {{- if $values.mcp.enabled -}}
+    {{- with $values.mcp.listenerTls -}}
+      {{- $_ := set $refs "mcp-listener" (dict "name" .existingSecret "items" (dict "tls.crt" .certKey "tls.key" .keyKey "client-ca.crt" .clientCaKey)) -}}
+    {{- end -}}
+    {{- with $values.mcp.cursorKeys -}}
+      {{- $_ := set $refs "mcp-cursor" (dict "name" .existingSecret "items" (dict "keys" .key)) -}}
+    {{- end -}}
+    {{- if $values.mcp.devDebug.enabled -}}
+      {{- with $values.mcp.devDebug.database -}}
+        {{- $_ := set $refs "dev-debug-database" (dict "name" .existingSecret "items" (dict "password" .passwordKey)) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- else if eq .component "mcp" -}}
+  {{- with $values.mcp.apiTls -}}
+    {{- $_ := set $refs "mcp-api" (dict "name" .existingSecret "items" (dict "ca.crt" .caKey "tls.crt" .certKey "tls.key" .keyKey)) -}}
   {{- end -}}
 {{- end -}}
 {{- toYaml $refs -}}
+{{- end -}}
+
+{{- define "obsr.secretMounts" -}}
+{{- range $type, $_ := include "obsr.secretFiles" . | fromYaml }}
+- name: {{ $type }}
+  mountPath: /etc/obsr/secrets/{{ $type }}
+  readOnly: true
+{{- end -}}
+{{- end -}}
+
+{{- define "obsr.secretVolumes" -}}
+{{- range $type, $ref := include "obsr.secretFiles" . | fromYaml }}
+- name: {{ $type }}
+  secret:
+    secretName: {{ $ref.name | quote }}
+    defaultMode: 288 # 0440: root and the pod's fsGroup
+    items:
+      {{- range $path, $key := $ref.items }}
+      - key: {{ $key | quote }}
+        path: {{ $path }}
+      {{- end }}
+{{- end -}}
 {{- end -}}
 
 {{- define "obsr.volumeMounts" -}}
@@ -200,10 +240,8 @@ volumeMounts:
     mountPath: /etc/obsr/{{ include "obsr.configFilename" . }}
     subPath: {{ include "obsr.configFilename" . }}
     readOnly: true
-  {{- range $type, $_ := include "obsr.secretFiles" . | fromYaml }}
-  - name: {{ $type }}
-    mountPath: /etc/obsr/secrets/{{ $type }}
-    readOnly: true
+  {{- with include "obsr.secretMounts" . | trim }}
+  {{- . | nindent 2 }}
   {{- end }}
   {{- if and (ne .component "migrate") .root.Values.global.trustedCA }}
   - name: trusted-ca
@@ -217,14 +255,8 @@ volumes:
   - name: config
     configMap:
       name: {{ include "obsr.configName" . }}
-  {{- range $type, $ref := include "obsr.secretFiles" . | fromYaml }}
-  - name: {{ $type }}
-    secret:
-      secretName: {{ $ref.name | quote }}
-      defaultMode: 288 # 0440: root and the pod's fsGroup
-      items:
-        - key: {{ $ref.key | quote }}
-          path: {{ $ref.file }}
+  {{- with include "obsr.secretVolumes" . | trim }}
+  {{- . | nindent 2 }}
   {{- end }}
   {{- if and (ne .component "migrate") .root.Values.global.trustedCA }}
   - name: trusted-ca

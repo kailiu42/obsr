@@ -17,19 +17,19 @@ Run the following commands from the repository root:
 
 ```sh
 deploy/kind/obsr-kind.sh quickstart
-# Reuse the six obsr-*:quickstart images already built from this checkout:
+# Reuse the seven obsr-*:quickstart images already built from this checkout:
 deploy/kind/obsr-kind.sh quickstart --skip-build
 ```
 
 `quickstart` starts the cluster, builds and loads the local images, rolls out
-OBSR and its worker, and seeds the `obsr-quickstart:base` build root. It writes
+OBSR, MCP and the worker, and seeds the `obsr-quickstart:base` build root. It writes
 `deploy/kind/.state/oscrc` with the API URL and CA path, not credentials.
 It uses a privileged worker with nested Podman; see the
 [quickstart prerequisites](../../docs/quickstart.md#prerequisites) before
 running it.
 
 `build-images TAG [TARGET...]` only builds local images. With no targets
-specified, it builds `admin`, `backend`, `api`, `webui`, `publisher` and
+specified, it builds `admin`, `backend`, `api`, `webui`, `mcp`, `publisher` and
 `worker`. To build only some targets, pass their names explicitly:
 
 ```sh
@@ -63,7 +63,7 @@ trusting `deploy/kind/.state/ca.crt` in a dedicated development profile.
 With curl, pass its path via `--cacert`; do not disable TLS verification.
 If a host resolver cannot resolve `.localhost` subdomains, run
 `OBSR_DEV_DOMAIN=obsr.test deploy/kind/obsr-kind.sh up` for a new environment
-and map `id`, `api`, `build`, `worker`, `storage`, and `download` under
+and map `id`, `api`, `build`, `worker`, `storage`, `download`, and `mcp` under
 `obsr.test` to `127.0.0.1` in the hosts file. The chosen domain is kept in
 the local state; changing it requires `down --purge`.
 
@@ -136,6 +136,63 @@ Open `https://build.obsr.localhost:8443/` in a browser that trusts the
 development CA. Choose **Log In**, sign in as `alice` or `bob`, then choose
 **Log Out** from the user menu. Replace `obsr.localhost` if you chose a
 different domain.
+
+## Try MCP and rehearse rollback
+
+`quickstart` enables MCP on its own HTTPS host in `both` mode. For a manual
+deployment, build and load the `mcp` image from the same checkout as the API
+image, run `up` (including on an existing cluster), and add
+`-f deploy/kind/values-mcp.yaml --set-string mcp.image.tag=dev-1` to your
+usual `deploy` arguments. The base `values-dev.yaml` leaves MCP disabled.
+The overlay enables the development environment but not deep diagnostics.
+
+For `obsr.localhost`, configure your MCP client to trust `.state/ca.crt`
+and use one of these Streamable HTTP endpoints. If you changed the
+development domain, replace it in both the endpoint and issuer.
+
+| Mode | Endpoint | Browser OAuth client | Client credentials |
+| --- | --- | --- | --- |
+| Read/write endpoint | `https://mcp.obsr.localhost:8443/` | `obsr-mcp-agent` | `obsr-mcp-ci` |
+| Read-only endpoint | `https://mcp.obsr.localhost:8443/readonly` | `obsr-mcp-agent-readonly` | `obsr-mcp-ci-readonly` |
+
+The issuer is `https://id.obsr.localhost:8443/realms/obsr`. For interactive
+login use Authorization Code with PKCE S256, `scope=openid`, and callback
+`http://127.0.0.1:8765/callback`. Sign in to the Web UI first so that OBSR
+knows your user, then sign in as the same user with the MCP client. The
+protected-resource metadata is at `/.well-known/oauth-protected-resource`
+for read/write and `/.well-known/oauth-protected-resource/readonly` for
+read-only. The read/write token audience is the HTTPS origin **without**
+the trailing slash; the read-only audience includes `/readonly`. Do not
+reuse Web UI, `osc`, or opposite-endpoint access tokens.
+
+`creds` lists the generated client-credentials secrets as
+`OBSR_MCP_CI_SECRET` and `OBSR_MCP_CI_READONLY_SECRET`. They let you obtain
+tokens with the corresponding audience; granting the service accounts
+access to OBSR resources is separate. To try a tool interactively, call
+`obsr_instance_read` with `{"action":"about"}`.
+
+Only MCP pods can reach the API's private TCP/8443 listener. `up`
+provisions a separate workload CA and server/client certificates under
+`.state/mcp-tls/`; never use the Gateway CA for this connection. It also
+provisions the shared API cursor-key Secret `obsr-mcp-cursor-keys` from
+`.state/mcp-cursor.keys`. All API replicas mount the same key. Keep these
+files private; `down --purge` removes them, but `up`, a Helm upgrade, and
+a Helm rollback preserve the cursor key.
+
+```sh
+deploy/kind/obsr-kind.sh check
+deploy/kind/obsr-kind.sh mcp-rollout-check
+```
+
+When MCP is deployed, `check` verifies discovery, audience isolation,
+authenticated calls across replicas, the private network and mTLS boundary,
+and early SSE delivery through a disposable Gateway route.
+`mcp-rollout-check` starts from `both`, changes to `readonly` (read/write
+paths return 404), disables MCP (all routes and the API listener go away),
+then restores the original Helm revision. It verifies `osc` access to
+`/source` and Web UI login at each step, and attempts to restore the
+original revision if interrupted or a check fails. Run it only against a
+development release you can interrupt; do not deploy concurrently.
 
 ## Signer access to the Kubernetes API
 

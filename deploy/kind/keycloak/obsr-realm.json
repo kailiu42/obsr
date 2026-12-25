@@ -56,6 +56,38 @@
           }
         }
       ]
+    },
+    {
+      "name": "obsr-mcp",
+      "protocol": "openid-connect",
+      "protocolMappers": [
+        {
+          "name": "MCP read/write audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "https://mcp.@@DOMAIN@@:8443",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    },
+    {
+      "name": "obsr-mcp-readonly",
+      "protocol": "openid-connect",
+      "protocolMappers": [
+        {
+          "name": "MCP read-only audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "https://mcp.@@DOMAIN@@:8443/readonly",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
     }
   ],
   "clients": [
@@ -121,6 +153,68 @@
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
       "defaultClientScopes": ["basic", "obsr-token"]
+    },
+    {
+      "clientId": "obsr-mcp-agent",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": ["http://127.0.0.1:8765/callback"],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "defaultClientScopes": ["basic", "obsr-mcp"],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "obsr-mcp-agent-readonly",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": ["http://127.0.0.1:8765/callback"],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "defaultClientScopes": ["basic", "obsr-mcp-readonly"],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "obsr-mcp-ci",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${OBSR_MCP_CI_SECRET}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": ["basic", "obsr-mcp"],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "obsr-mcp-ci-readonly",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${OBSR_MCP_CI_READONLY_SECRET}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": ["basic", "obsr-mcp-readonly"],
+      "optionalClientScopes": []
     }
   ],
   "users": [
@@ -179,6 +273,18 @@
       "enabled": true,
       "serviceAccountClientId": "obsr-ci",
       "groups": ["/obsr-bots"]
+    },
+    {
+      "id": "9542637a-4b80-4ece-a19c-16846476101e",
+      "username": "service-account-obsr-mcp-ci",
+      "enabled": true,
+      "serviceAccountClientId": "obsr-mcp-ci"
+    },
+    {
+      "id": "8e677fca-a6fa-4988-802b-9f906d88ab57",
+      "username": "service-account-obsr-mcp-ci-readonly",
+      "enabled": true,
+      "serviceAccountClientId": "obsr-mcp-ci-readonly"
     }
   ]
 }

@@ -12,6 +12,14 @@ pub struct Config {
     #[arg(long, default_value = "127.0.0.1:8080")]
     pub listen: SocketAddr,
 
+    /// Private listener for liveness and readiness probes.
+    #[arg(long, default_value = "0.0.0.0:9464")]
+    pub admin_listen: SocketAddr,
+
+    /// Serve only the read-only MCP resource and its OAuth metadata.
+    #[arg(long)]
+    pub read_only: bool,
+
     /// Gateway's canonical HTTPS origin, with no path.
     #[arg(long)]
     pub public_origin: String,

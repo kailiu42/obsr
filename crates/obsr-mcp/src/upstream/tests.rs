@@ -57,6 +57,8 @@ impl Fixture {
     pub(crate) fn config(&self) -> Config {
         Config {
             listen: ([127, 0, 0, 1], 0).into(),
+            admin_listen: ([127, 0, 0, 1], 0).into(),
+            read_only: false,
             public_origin: "https://mcp.example.test".into(),
             issuer: "https://issuer.example.test".into(),
             api_origin: format!("https://{}", self.address),

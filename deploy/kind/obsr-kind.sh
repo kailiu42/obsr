@@ -10,7 +10,7 @@ app_release=obsr
 context=kind-$cluster
 export KUBECONFIG=$state/kubeconfig
 export KIND_EXPERIMENTAL_PROVIDER=${KIND_EXPERIMENTAL_PROVIDER:-docker}
-image_targets=(admin backend api webui publisher worker)
+image_targets=(admin backend api webui mcp publisher worker)
 
 # shellcheck source=versions.env
 source "$here/versions.env"
@@ -102,6 +102,70 @@ make_tls() {
     mv "$state/tls.crt.next" "$state/tls.crt"
     rm "$state/tls.csr"
 }
+make_mcp_tls() {
+    local dir=$state/mcp-tls host=$app_release-api-mcp.obsr.svc role purpose extensions
+    mkdir -p "$dir"
+    if [[ ! -s $dir/ca.key || ! -s $dir/ca.crt ]] ||
+        ! openssl x509 -in "$dir/ca.crt" -checkend 86400 -noout >/dev/null; then
+        openssl req -new -x509 -nodes -newkey rsa:3072 -sha256 -days 365 \
+            -subj '/CN=OBSR kind MCP workload CA' \
+            -addext 'basicConstraints=critical,CA:true,pathlen:0' \
+            -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+            -keyout "$dir/ca.key" -out "$dir/ca.crt"
+    fi
+    for role in server client; do
+        local -a verify=(-CAfile "$dir/ca.crt")
+        if [[ $role == server ]]; then
+            purpose=serverAuth
+            extensions="subjectAltName=DNS:$host,DNS:$host.cluster.local"
+            verify+=(-purpose sslserver -verify_hostname "$host")
+        else
+            purpose=clientAuth
+            extensions=
+            verify+=(-purpose sslclient)
+        fi
+        if [[ -s $dir/$role.key && -s $dir/$role.crt ]] &&
+            openssl x509 -in "$dir/$role.crt" -checkend 86400 -noout >/dev/null &&
+            openssl verify "${verify[@]}" "$dir/$role.crt" >/dev/null 2>&1; then
+            continue
+        fi
+        openssl req -new -nodes -newkey rsa:2048 -sha256 -subj "/CN=obsr-mcp-$role" \
+            -keyout "$dir/$role.key.next" -out "$dir/$role.csr"
+        openssl x509 -req -sha256 -days 30 -in "$dir/$role.csr" \
+            -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
+            -set_serial "0x$(openssl rand -hex 16)" -out "$dir/$role.crt.next" \
+            -extfile <(printf 'basicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\n%s\n' \
+                "$purpose" "$extensions")
+        mv "$dir/$role.key.next" "$dir/$role.key"
+        mv "$dir/$role.crt.next" "$dir/$role.crt"
+        rm "$dir/$role.csr"
+        mcp_tls_rotated=true
+    done
+}
+provision_mcp_secrets() {
+    local dir=$state/mcp-tls mcp_tls_rotated=false deployed
+    make_mcp_tls
+    k -n obsr create secret generic obsr-mcp-api-client \
+        --from-file="ca.crt=$dir/ca.crt" --from-file="tls.crt=$dir/client.crt" \
+        --from-file="tls.key=$dir/client.key" --dry-run=client -o yaml | secret_stream
+    k -n obsr create secret generic obsr-api-mcp-listener \
+        --from-file="client-ca.crt=$dir/ca.crt" --from-file="tls.crt=$dir/server.crt" \
+        --from-file="tls.key=$dir/server.key" --dry-run=client -o yaml | secret_stream
+    if [[ ! -s $state/mcp-cursor.keys ]]; then
+        openssl rand -base64 32 >"$state/mcp-cursor.keys.next"
+        mv "$state/mcp-cursor.keys.next" "$state/mcp-cursor.keys"
+    fi
+    k -n obsr create secret generic obsr-mcp-cursor-keys \
+        --from-file="cursor_keys=$state/mcp-cursor.keys" --dry-run=client -o yaml | secret_stream
+    # Both processes load TLS files on startup, not when the volume is updated.
+    if [[ $mcp_tls_rotated == true ]]; then
+        deployed=$(k -n obsr get deployment "$app_release-mcp" --ignore-not-found -o name) ||
+            die 'cannot determine MCP deployment status after renewing certificates'
+        if [[ -n $deployed ]]; then
+            k -n obsr rollout restart "deployment/$app_release-api" "$deployed"
+        fi
+    fi
+}
 namespace() {
     k create namespace "$1" --dry-run=client -o yaml | k apply -f -
 }
@@ -167,6 +231,14 @@ up() {
         done >"$state/credentials.env.next"
         mv "$state/credentials.env.next" "$state/credentials.env"
     fi
+    # Add MCP credentials without replacing credentials in an existing cluster.
+    local client_key client_secret
+    for client_key in MCP_CI_SECRET MCP_CI_READONLY_SECRET; do
+        if ! grep -q "^OBSR_$client_key=" "$state/credentials.env"; then
+            client_secret=$(openssl rand -hex 32)
+            printf 'OBSR_%s=%s\n' "$client_key" "$client_secret" >>"$state/credentials.env"
+        fi
+    done
     if [[ ! -s $state/api-session.keys ]]; then
         openssl rand -base64 32 >"$state/api-session.keys.next"
         mv "$state/api-session.keys.next" "$state/api-session.keys"
@@ -188,6 +260,7 @@ up() {
         --key="$state/tls.key" --dry-run=client -o yaml | secret_stream
     k -n obsr create configmap obsr-dev-ca --from-file="ca.crt=$state/ca.crt" \
         --dry-run=client -o yaml | k apply -f -
+    provision_mcp_secrets
 
     stage 'Install Gateway API and the Traefik data plane'
     download "$GATEWAY_API_MANIFEST_URL" "$GATEWAY_API_MANIFEST_SHA256" "$state/gateway-api.yaml"
@@ -318,7 +391,7 @@ build_images() {
     fi
     for target in "$@"; do
         case $target in
-            admin|backend|api|webui|publisher|worker) ;;
+            admin|backend|api|webui|mcp|publisher|worker) ;;
             *) die "unknown image target '$target'; choose from: ${image_targets[*]}" ;;
         esac
     done
@@ -361,7 +434,7 @@ timed_stage() {
 quickstart_hosts() {
     local part host
     local -a hosts=() unresolved=()
-    for part in api build id worker storage download; do
+    for part in api build id worker storage download mcp; do
         host=$part.$domain
         hosts+=("$host")
         # An IPv6 loopback answer is harmless, but kind publishes on IPv4 only.
@@ -373,7 +446,7 @@ quickstart_hosts() {
     if (( ${#unresolved[@]} )); then
         printf 'Hosts not resolving to IPv4 loopback: %s\nAdd this line to /etc/hosts:\n  127.0.0.1 %s\n' \
             "${unresolved[*]}" "${hosts[*]}" >&2
-        die 'For a new environment, you can also set OBSR_DEV_DOMAIN=obsr.test and map the same six names under obsr.test.'
+        die 'For a new environment, you can also set OBSR_DEV_DOMAIN=obsr.test and map the same names under obsr.test.'
     fi
 }
 
@@ -430,20 +503,20 @@ quickstart() (
     done
     timed_stage 'Load local OBSR images' load_image "${images[@]}"
 
-    for component in migrations api webui dispatcher scheduler signer publisher srcstore repostore; do
+    for component in migrations api webui mcp dispatcher scheduler signer publisher srcstore repostore; do
         app_values+=(--set-string "$component.image.tag=$tag" --set-string "$component.image.pullPolicy=Never")
         # Keep the stable local tag, but roll out rebuilt images. The publisher
         # is a sidecar in the repostore Pod; the migration Job is recreated by Helm.
         case $component in
             migrations|publisher) continue ;;
-            api|webui) id=${image_ids[$component]} ;;
+            api|webui|mcp) id=${image_ids[$component]} ;;
             repostore) id=${image_ids[backend]}/${image_ids[publisher]} ;;
             *) id=${image_ids[backend]} ;;
         esac
         app_values+=(--set-string "$component.podAnnotations.quickstart-image-id=$id")
     done
-    timed_stage 'Deploy OBSR and storage' deploy \
-        -f "$here/values-storage.yaml" -f "$here/values-build.yaml" \
+    timed_stage 'Deploy OBSR, storage and MCP' deploy \
+        -f "$here/values-storage.yaml" -f "$here/values-build.yaml" -f "$here/values-mcp.yaml" \
         --set-string "global.image.registry=$registry" \
         --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
         --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443" \
@@ -460,8 +533,8 @@ quickstart() (
     oscrc=$(mktemp "$state/oscrc.XXXXXXXX")
     printf '[general]\napiurl=%s\n\n[%s]\ncafile=%s\n' "$api" "$api" "$state/ca.crt" >"$oscrc"
     mv -- "$oscrc" "$state/oscrc"
-    printf '\nAPI: %s\nWeb UI: https://build.%s:8443/\nDownloads: %s\nCA: %s\nosc config: %s\n' \
-        "$api" "$domain" "$download_url" "$state/ca.crt" "$state/oscrc"
+    printf '\nAPI: %s\nWeb UI: https://build.%s:8443/\nMCP: https://mcp.%s:8443/\nDownloads: %s\nCA: %s\nosc config: %s\n' \
+        "$api" "$domain" "$domain" "$download_url" "$state/ca.crt" "$state/oscrc"
     printf 'View generated credentials in a private terminal: %q creds\nNext steps: docs/quickstart.md\n' "$0"
 )
 
@@ -634,7 +707,7 @@ image_smoke() (
 )
 
 usage() {
-    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build]|allow-containers PROJECT...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
+    printf 'Usage: %s {up|down [--purge]|status|check|mcp-rollout-check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build]|allow-containers PROJECT...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
 }
 choose_domain
 case ${1:-} in
@@ -648,14 +721,18 @@ case ${1:-} in
         k -n obsr-deps get clusters,pods
         h list -n obsr
         ;;
-    check)
-        [[ $# == 1 ]] || die 'check takes no arguments'
+    check|mcp-rollout-check)
+        [[ $# == 1 ]] || die "$1 takes no arguments"
         need kubectl helm curl jq openssl
         require_cluster
         credentials
         # shellcheck source=check.sh
         source "$here/check.sh"
-        check_environment
+        if [[ $1 == check ]]; then
+            check_environment
+        else
+            mcp_rollout_check
+        fi
         ;;
     deploy) shift; deploy "$@" ;;
     deploy-worker) shift; deploy_worker "$@" ;;
@@ -667,7 +744,7 @@ case ${1:-} in
     creds)
         [[ $# == 1 ]] || die 'creds takes no arguments'
         [[ -s $state/credentials.env ]] || die 'development credentials not found'
-        printf 'Realm users: admin, alice, bob. Confidential clients: obsr-webui, obsr-worker-default, obsr-ci.\n'
+        printf 'Realm users: admin, alice, bob. Confidential clients: obsr-webui, obsr-worker-default, obsr-ci, obsr-mcp-ci, obsr-mcp-ci-readonly.\n'
         cat "$state/credentials.env"
         ;;
     -h|--help) usage ;;

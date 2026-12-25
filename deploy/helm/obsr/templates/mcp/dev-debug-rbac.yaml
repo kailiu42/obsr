@@ -1,0 +1,40 @@
+{{- if and .Values.mcp.enabled .Values.mcp.devDebug.enabled -}}
+{{- include "obsr.mcp.devDebug.validate" . -}}
+{{- $context := dict "root" . "component" "mcp" -}}
+{{- $api := include "obsr.componentFullname" (dict "root" . "component" "api") -}}
+{{- $suffix := printf "%s-mcp-dev-debug" .Release.Namespace -}}
+{{- $name := include "obsr.suffixedName" (dict "root" . "suffix" $suffix) -}}
+{{- range .Values.mcp.devDebug.namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ . | quote }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods, events]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ . | quote }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $api }}
+    namespace: {{ $.Release.Namespace | quote }}
+{{- end -}}
+{{- end -}}
