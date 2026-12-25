@@ -209,10 +209,29 @@ pub fn extract_tar_with_quota(
 }
 
 pub(super) fn extract_tar_preserving_mounts(
+    input: impl Read,
+    root: &File,
+    remaining: &mut ArchiveLimits,
+    mount_dirs: &[&str],
+) -> io::Result<()> {
+    extract_tar_payload(input, root, remaining, mount_dirs, false)
+}
+
+pub(super) fn extract_arch_tar(
+    input: impl Read,
+    root: &File,
+    remaining: &mut ArchiveLimits,
+    mount_dirs: &[&str],
+) -> io::Result<()> {
+    extract_tar_payload(input, root, remaining, mount_dirs, true)
+}
+
+fn extract_tar_payload(
     mut input: impl Read,
     root: &File,
     remaining: &mut ArchiveLimits,
     mount_dirs: &[&str],
+    arch: bool,
 ) -> io::Result<()> {
     let mut tree = Tree::new(root, remaining, mount_dirs);
     let mut extensions = TarExtensions::default();
@@ -271,7 +290,15 @@ pub(super) fn extract_tar_preserving_mounts(
                 let name = current.path.as_deref().unwrap_or(&name);
                 let path = member_path(name)?;
                 let directory = kind.is_dir() || (kind.is_file() && name.ends_with(b"/"));
-                if mount_dirs.iter().any(|mount| path == Path::new(mount)) && directory {
+                if arch && arch_metadata(&path) {
+                    if !kind.is_file() || directory {
+                        return Err(invalid("Arch metadata must be a regular file"));
+                    }
+                    tree.record(&path)?;
+                    if io::copy(&mut (&mut input).take(size), &mut io::sink())? != size {
+                        return Err(invalid("truncated Arch metadata"));
+                    }
+                } else if mount_dirs.iter().any(|mount| path == Path::new(mount)) && directory {
                     empty_body(size)?;
                     tree.record(&path)?;
                 } else if under_mount(&path, mount_dirs) {
@@ -298,8 +325,12 @@ pub(super) fn extract_tar_preserving_mounts(
                                 symlink(&parent, &path, target)?;
                             } else {
                                 let target = member_path(target)?;
-                                if under_mount(&target, mount_dirs) {
-                                    return Err(invalid("archive cannot link to a runtime mount"));
+                                if under_mount(&target, mount_dirs)
+                                    || (arch && arch_metadata(&target))
+                                {
+                                    return Err(invalid(
+                                        "archive cannot hardlink to a reserved path",
+                                    ));
                                 }
                                 links.push((path, target));
                             }
@@ -315,6 +346,13 @@ pub(super) fn extract_tar_preserving_mounts(
     }
     tail(&mut input)?;
     tree.tar_links(links)
+}
+
+fn arch_metadata(path: &Path) -> bool {
+    matches!(
+        path.as_os_str().as_bytes(),
+        b".PKGINFO" | b".BUILDINFO" | b".MTREE" | b".INSTALL" | b".CHANGELOG"
+    )
 }
 
 fn under_mount(path: &Path, mount_dirs: &[&str]) -> bool {
@@ -906,8 +944,8 @@ fn hardlink(root: &File, source: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ArchiveLimits, EntryType, Header, extract_cpio, extract_cpio_with_quota, extract_tar,
-        extract_tar_with_quota,
+        ArchiveLimits, EntryType, Header, extract_arch_tar, extract_cpio, extract_cpio_with_quota,
+        extract_tar, extract_tar_with_quota,
     };
     use std::fs::{self, File};
     use std::io;
@@ -990,6 +1028,30 @@ mod tests {
         let a = fs::metadata(dir.join(a)).expect("read first hardlink metadata");
         let b = fs::metadata(dir.join(b)).expect("read second hardlink metadata");
         assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+    }
+
+    #[test]
+    fn arch_bootstrap_skips_metadata_but_still_charges_it_to_the_quota() -> io::Result<()> {
+        let (dir, root) = sandbox();
+        let archive = tar(&[
+            (EntryType::Regular, ".PKGINFO", b"pkgname = demo\n"),
+            (EntryType::Regular, ".INSTALL", b"package script"),
+            (EntryType::Regular, "usr/bin/tool", b"payload"),
+        ]);
+        let mut quota = LIMITS;
+        extract_arch_tar(archive.as_slice(), &root, &mut quota, &[])?;
+        assert_eq!(fs::read(dir.path().join("usr/bin/tool"))?, b"payload");
+        assert!(!dir.path().join(".PKGINFO").exists());
+        assert!(!dir.path().join(".INSTALL").exists());
+        assert_eq!(quota.bytes, LIMITS.bytes - 36);
+
+        let (_dir, root) = sandbox();
+        let mut quota = ArchiveLimits {
+            bytes: 14,
+            ..LIMITS
+        };
+        assert!(extract_arch_tar(archive.as_slice(), &root, &mut quota, &[]).is_err());
+        Ok(())
     }
 
     #[test]

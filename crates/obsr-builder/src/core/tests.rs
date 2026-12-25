@@ -593,7 +593,69 @@ fn debian_options_cannot_inject_environment_or_select_rpm_behavior() {
     options.baselibs = Some(true);
     assert!(matches!(
         validate_spec(&spec),
-        Err(ValidationError::Unsupported("RPM build options for Debian"))
+        Err(ValidationError::Unsupported(
+            "RPM options for a non-RPM build"
+        ))
+    ));
+}
+
+#[test]
+fn arch_requires_a_pkgbuild_and_native_arch_or_any_dependency() {
+    let mut spec = debian_spec();
+    spec.format = v1::RecipeFormat::Arch.into();
+    "_service:source:fetch:PKGBUILD".clone_into(&mut spec.recipe);
+    spec.inputs
+        .as_mut()
+        .unwrap()
+        .sources
+        .as_mut()
+        .unwrap()
+        .entries[0]
+        .name
+        .clone_from(&spec.recipe);
+    add_dep(&mut spec, "libdemo", v1::DependencyFlags::default());
+    let dep = debian_dependency(&mut spec);
+    dep.binary = Some("libdemo-2.1-3-any.pkg.tar.zst".into());
+    dep.nevra.as_mut().unwrap().arch = Some("any".into());
+    let validated = validate_spec(&spec).unwrap();
+    assert_eq!(validated.recipe(), "PKGBUILD");
+    assert_eq!(validated.budget().jobs, 2);
+    let wrong = debian_dependency(&mut spec).nevra.as_mut().unwrap();
+    wrong.arch = Some("aarch64".into());
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Unsupported("non-native Arch dependency"))
+    ));
+    let dep = debian_dependency(&mut spec);
+    dep.nevra.as_mut().unwrap().arch = Some("x86_64".into());
+    dep.binary = Some("libdemo-2.1-3.src.tar.gz".into());
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Invalid("dependency filename extension"))
+    ));
+    let dep = debian_dependency(&mut spec);
+    dep.binary = Some("libdemo-2.1-3-x86_64.pkg.tar.xz".into());
+    let mut duplicate = spec
+        .inputs
+        .as_ref()
+        .unwrap()
+        .sources
+        .as_ref()
+        .unwrap()
+        .entries[0]
+        .clone();
+    duplicate.name = "PKGBUILD".into();
+    spec.inputs
+        .as_mut()
+        .unwrap()
+        .sources
+        .as_mut()
+        .unwrap()
+        .entries
+        .push(duplicate);
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Duplicate("materialized source name"))
     ));
 }
 

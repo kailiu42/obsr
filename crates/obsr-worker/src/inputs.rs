@@ -742,9 +742,7 @@ pub(crate) fn matches_binary_suffix(recipe: RecipeType, filename: &str) -> bool 
                     .any(|suffix| filename.ends_with(suffix))
         }
         RecipeType::Dsc => filename.ends_with(".deb"),
-        RecipeType::Arch => [".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"]
-            .into_iter()
-            .any(|suffix| filename.ends_with(suffix)),
+        RecipeType::Arch => obsr_builder::core::is_arch_binary(filename),
         RecipeType::Apk => filename.ends_with(".apk"),
         _ => false,
     }

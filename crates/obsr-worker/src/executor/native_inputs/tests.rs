@@ -342,6 +342,46 @@ fn packs_debian_pins_and_preserves_native_vm_bootstrap_selection() -> Result<()>
 }
 
 #[test]
+fn packs_arch_pins_and_rejects_nonlocal_engine_options() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut info, mut prepared) = debian_inputs(root.path(), b"bound Arch package object")?;
+    let recipe = "_service:fetch:PKGBUILD";
+    info.file = Some(recipe.into());
+    info.config = Some("Type: arch\nBinarytype: arch\nBuildFlags: maxjobs:2\n".into());
+    prepared.sources[0].name = recipe.into();
+    prepared.dependencies[0].arch = Some("any".parse()?);
+    prepared.dependencies[0].version = Some("1.0_rc1".into());
+    prepared.dependencies[0].release = Some("3".into());
+    prepared.dependencies[0].binary = Some("libsample-1.0_rc1-3-any.pkg.tar.zst".parse()?);
+    let NativeInputs { start, objects } = pack(root.path(), &info, &prepared, 4096, 4096)?;
+    let validated = validate(
+        &start,
+        "job-42-shadow",
+        &profile(),
+        objects.as_file().metadata()?.len(),
+    )?;
+    assert_eq!(validated.spec().format(), v1::RecipeFormat::Arch);
+    assert_eq!(validated.recipe(), "PKGBUILD");
+    assert_eq!(validated.budget().jobs, 2);
+    let (_, dep) = validated
+        .recipe_dependencies()
+        .next()
+        .context("test dependency")?;
+    assert_eq!(
+        dep.nevra.as_ref().and_then(|pin| pin.arch.as_deref()),
+        Some("any")
+    );
+    assert_eq!(validated.bootstrap().vminstall, [dep.object_id]);
+
+    info.config = Some("Type: arch\nBuildFlags: buildengine.arch:external\n".into());
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, 4096, 4096),
+        "unsupported native non-RPM build options",
+    );
+    Ok(())
+}
+
+#[test]
 fn rejects_debian_input_with_conflicting_format_or_architecture() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (info, mut prepared) = debian_inputs(root.path(), b"not a deb")?;

@@ -2,6 +2,8 @@
 
 //! Pure validation and state transitions shared by builder drivers.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod arch;
 pub mod debian;
 mod limits;
 mod manifest;
@@ -20,14 +22,14 @@ pub use session::{SessionError, SessionState, StartDisposition};
 #[cfg(target_os = "linux")]
 pub(crate) use validate::validate_install_start;
 pub use validate::{
-    SUPPORTED_FEATURES, TrustedProfile, ValidatedSource, ValidatedSpec, debian_arch, recipe_format,
-    validate,
+    SUPPORTED_FEATURES, TrustedProfile, ValidatedSource, ValidatedSpec, debian_arch,
+    is_arch_binary, recipe_format, validate,
 };
 
 use obsr_proto::builder::CodecError;
 use thiserror::Error;
 
-/// A build specification or result violates the native RPM contract.
+/// A build specification or result violates the native builder contract.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ValidationError {
@@ -46,7 +48,7 @@ pub enum ValidationError {
     /// The selected execution or bootstrap profile is not trusted for this run.
     #[error("builder profile does not match the trusted profile")]
     Profile,
-    /// The build requires unsupported native RPM behavior.
+    /// The build requires behavior unsupported by the native builder.
     #[error("unsupported builder operation: {0}")]
     Unsupported(&'static str),
     /// An ID, name, or directive occurs more than once.
@@ -75,7 +77,7 @@ pub enum ValidationError {
 /// Resolved bootstrap directives, using object IDs from this build's inputs.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Bootstrap {
-    /// Packages to unpack before initialization of the RPM database.
+    /// Packages to unpack before initialization of the package database.
     pub preinstall: Vec<u64>,
     /// Additional packages to unpack during VM preparation only.
     pub vminstall: Vec<u64>,

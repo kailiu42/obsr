@@ -249,7 +249,6 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
 
     use crate::driver::Cancellation;
 
@@ -283,10 +282,7 @@ mod tests {
             })
             .collect::<Result<Vec<_>>>()?;
         let cancellation = Cancellation::default();
-        let worker = WorkerControl {
-            cancellation: &cancellation,
-            output_failed: AtomicBool::new(false),
-        };
+        let worker = WorkerControl::new(&cancellation);
         let graph = Graph::new(&packages, "amd64", &worker)?;
         let mut observed = Vec::new();
         graph.install(&packages, &[0, 1, 2], &[], |stage| {

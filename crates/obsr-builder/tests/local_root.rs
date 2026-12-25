@@ -22,6 +22,8 @@
 #[allow(dead_code)] // This test uses the shared lock, extraction and metadata, not Docker replay.
 #[path = "fixtures/leap_patch/support.rs"]
 mod fixture;
+#[path = "local_root/native_arch.rs"]
+mod native_arch;
 #[path = "local_root/native_debian.rs"]
 mod native_debian;
 
@@ -345,9 +347,11 @@ fn fingerprint(mut reader: impl Read) -> Result<[u8; 32]> {
 struct Podman {
     runner: PathBuf,
     image: String,
+    arch_install: bool,
 }
 
-const ROOT_SETUP: &str = r#"mkdir -p /buildroot/proc /buildroot/run /buildroot/dev/pts /buildroot/dev/shm
+const ROOT_SETUP: &str = r#"mount --make-rprivate /
+mkdir -p /buildroot/proc /buildroot/run /buildroot/dev/pts /buildroot/dev/shm
 mount -t proc -o ro,nosuid,nodev,noexec proc /buildroot/proc
 mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,nosuid,noexec devpts /buildroot/dev/pts
 if ! test -L /buildroot/dev/ptmx; then ln -s pts/ptmx /buildroot/dev/ptmx; fi
@@ -469,6 +473,9 @@ impl ContainerLauncher for Podman {
             "SETPCAP",
         ] {
             command.args(["--cap-add", cap]);
+        }
+        if self.arch_install && request.args[1] == "install" {
+            command.arg("--cap-add=SETFCAP");
         }
         bind(
             &mut command,
@@ -837,6 +844,7 @@ fn local_podman_build_and_reenter() -> Result<()> {
         Harness::Oci(Podman {
             runner: runner_path,
             image: IMAGE.into(),
+            arch_install: false,
         }),
         container_profile(&mapping.stdout),
         budget,
@@ -897,6 +905,7 @@ fn rejects_nonempty_install_target_without_modifying_it() -> Result<()> {
         budget(false),
     )?;
     let mut podman = Podman {
+        arch_install: false,
         runner: env!("CARGO_BIN_EXE_obsr-builder-runner").into(),
         image: IMAGE.into(),
     };

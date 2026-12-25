@@ -69,10 +69,11 @@ pub(crate) fn build(
         "native build requires the trusted native architecture"
     );
     let format = recipe_format(plan.name).context("unsupported native recipe filename")?;
-    let (kind, binary_type) = if format == v1::RecipeFormat::Debian {
-        (RecipeType::Dsc, b"deb".as_slice())
-    } else {
-        (RecipeType::Spec, b"rpm".as_slice())
+    let (kind, binary_type): (_, &[u8]) = match format {
+        v1::RecipeFormat::Rpm => (RecipeType::Spec, b"rpm"),
+        v1::RecipeFormat::Debian => (RecipeType::Dsc, b"deb"),
+        v1::RecipeFormat::Arch => (RecipeType::Arch, b"arch"),
+        _ => bail!("unsupported native recipe format"),
     };
     ensure!(
         plan.kind == kind
@@ -85,7 +86,10 @@ pub(crate) fn build(
         matches!(
             effective_engine(plan.kind, &plan.config),
             None | Some(b"build")
-        ),
+        ) && (format != v1::RecipeFormat::Arch
+            || plan.config.buildengine.as_deref().is_none_or(|name| {
+                matches!(name.as_slice(), b"" | b"0" | b"UNDEFINED" | b"build")
+            })),
         "build requires an unsupported native engine"
     );
     let options = options(info, &plan.config, arch, format)?;
@@ -106,7 +110,7 @@ pub(crate) fn build(
     let certificate = if prepared.recipe.needs_project_certificate {
         ensure!(
             format == v1::RecipeFormat::Rpm,
-            "native Debian does not support project certificate requests"
+            "only native RPM supports project certificate requests"
         );
         let certificate = prepared
             .project_certificate
@@ -461,7 +465,12 @@ fn options(
     format: v1::RecipeFormat,
 ) -> Result<v1::BuildOptions> {
     let active = |name| config.buildflag(name).filter(|flag| flag.is_truthy());
-    let debian = format == v1::RecipeFormat::Debian;
+    let engine_flag: &[u8] = match format {
+        v1::RecipeFormat::Rpm => b"buildengine.spec",
+        v1::RecipeFormat::Debian => b"buildengine.dsc",
+        v1::RecipeFormat::Arch => b"buildengine.arch",
+        _ => bail!("unsupported native recipe format"),
+    };
     if let Some(warning) = config.warnings.first() {
         bail!("unsupported native project configuration: {warning}");
     }
@@ -472,9 +481,7 @@ fn options(
             .next()
             .unwrap_or_default();
         ensure!(
-            matches!(name, b"maxjobs" | b"nodisturl" | b"setvcs")
-                || (debian && name == b"buildengine.dsc")
-                || (!debian && name == b"buildengine.spec"),
+            matches!(name, b"maxjobs" | b"nodisturl" | b"setvcs") || name == engine_flag,
             "unsupported native project build flag: {}",
             String::from_utf8_lossy(name)
         );
@@ -507,15 +514,19 @@ fn options(
         })
         .transpose()?;
     let macros = macros(config, arch)?;
-    if debian {
+    if format != v1::RecipeFormat::Rpm {
         ensure!(
             macros.is_empty()
                 && info.debuginfo != Some(true)
                 && active(b"setvcs").is_none()
                 && config.release_templates.is_none()
                 && config.releaseprg.is_none()
-                && config.releasesuffix.is_none(),
-            "unsupported native Debian build options"
+                && config.releasesuffix.is_none()
+                && (format != v1::RecipeFormat::Arch
+                    || config.buildflag(engine_flag).is_none_or(|flag| {
+                        matches!(flag.as_bytes(), b"" | b"0" | b"UNDEFINED" | b"build")
+                    })),
+            "unsupported native non-RPM build options"
         );
         return Ok(v1::BuildOptions {
             release: info.release.clone(),
@@ -759,7 +770,7 @@ impl<'a> ObjectDisk<'a> {
     fn inspect_recipe(&mut self, size: u64) -> Result<RecipeFeatures> {
         ensure!(
             size != 0 && size <= MAX_RECIPE_BYTES,
-            "native RPM recipe is empty or exceeds the builder size limit"
+            "native recipe is empty or exceeds the builder size limit"
         );
         self.file.seek(io::SeekFrom::Start(self.len - size))?;
         let mut recipe = BufReader::new((&mut self.file).take(size));

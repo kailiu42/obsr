@@ -35,11 +35,27 @@ pub(super) const DEVICES: [(&str, u32, u32); 5] = [
     ("tty", 5, 0),
 ];
 
+pub(super) fn link_process_descriptors(root: &Path) -> Result<()> {
+    // Bash process substitution in makepkg needs /dev/fd. Its target is
+    // always the private PID namespace's read-only proc mount.
+    let link = root.join("dev/fd");
+    let target = Path::new("/proc/self/fd");
+    match std::os::unix::fs::symlink(target, &link) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(fs::read_link(link)? == target, "invalid buildroot /dev/fd");
+            Ok(())
+        }
+        Err(error) => Err(error).context("create buildroot /dev/fd"),
+    }
+}
+
 pub(super) fn preflight(
     root: &Path,
     objects: Option<&File>,
     budget: Budget,
     local: Option<LocalStart>,
+    arch_install: bool,
 ) -> Result<()> {
     ensure!(
         root == Path::new("/buildroot") && std::process::id() == 1,
@@ -58,10 +74,14 @@ pub(super) fn preflight(
     );
     // CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID and SYS_CHROOT only.
     const ALLOWED: u64 = 0x4_00eb;
+    const SETFCAP: u64 = 1 << 31;
+    let allowed = ALLOWED | if arch_install { SETFCAP } else { 0 };
     for key in ["CapPrm:", "CapEff:", "CapBnd:", "CapAmb:", "CapInh:"] {
         let caps = u64::from_str_radix(status_value(key).context("missing capability state")?, 16)?;
         ensure!(
-            caps & !ALLOWED == 0,
+            caps & !allowed == 0
+                && (caps & SETFCAP != 0 || !arch_install || !matches!(key, "CapPrm:" | "CapEff:"))
+                && (!matches!(key, "CapAmb:" | "CapInh:") || caps & SETFCAP == 0),
             "unexpected runner capability in {key}"
         );
     }

@@ -18,7 +18,7 @@ use obsr_proto::builder::v1::{
 use rustix::fs::{Dir, FileType, Mode, OFlags, open, openat};
 use sha2::{Digest, Sha256};
 
-use super::{Context, IO_BUFFER, debian, rpm};
+use super::{Context, IO_BUFFER, arch as arch_packages, debian, rpm};
 use crate::core::{validate_manifest, validate_output_name};
 
 /// Verify staged products against the trusted recipe format and target architecture.
@@ -36,7 +36,7 @@ pub fn verify_artifacts(
 ) -> Result<()> {
     match format {
         RecipeFormat::Rpm => rpm::verify_rpm_artifacts(staging, manifest),
-        RecipeFormat::Debian => {
+        RecipeFormat::Debian | RecipeFormat::Arch => {
             let dir = open(staging, dir_flags(), Mode::empty())?;
             let mut files = BTreeMap::new();
             for entry in &manifest.files {
@@ -44,18 +44,22 @@ pub fn verify_artifacts(
                 let file = regular_file(&dir, &entry.relative_name)?;
                 ensure!(
                     file.metadata()?.len() == entry.size_bytes,
-                    "invalid Debian staging size"
+                    "invalid staged artifact size"
                 );
                 ensure!(
                     files.insert(entry.relative_name.clone(), file).is_none(),
-                    "duplicate staged Debian artifact"
+                    "duplicate staged artifact"
                 );
             }
-            let roles = debian::roles(&mut files, arch, || Ok(()))?;
+            let roles = if format == RecipeFormat::Arch {
+                arch_packages::roles(&mut files, arch, || Ok(()))?
+            } else {
+                debian::roles(&mut files, arch, || Ok(()))?
+            };
             for entry in &manifest.files {
                 ensure!(
                     entry.role == roles[&entry.relative_name] as i32,
-                    "staged Debian artifact role disagrees with declarations: {}",
+                    "staged artifact role disagrees with declarations: {}",
                     entry.relative_name
                 );
             }
@@ -83,7 +87,7 @@ pub(super) fn collect(context: &mut Context<'_>, credits: &super::Credits) -> Re
     let mut max_files = limits.max_output_files;
     let mut max_bytes = limits.max_output_bytes;
     let format = context.spec.spec().format();
-    let (rpm_name, deb_roles) = match format {
+    let (rpm_name, package_roles) = match format {
         RecipeFormat::Rpm => {
             let srpms = openat(&top, "SRPMS", dir_flags(), Mode::empty())?;
             scan(
@@ -123,6 +127,26 @@ pub(super) fn collect(context: &mut Context<'_>, credits: &super::Credits) -> Re
             })?;
             (None, roles)
         }
+        RecipeFormat::Arch => {
+            let packages = openat(&top, "ARCHPKGS", dir_flags(), Mode::empty())?;
+            let roles = (|| {
+                scan(
+                    &packages,
+                    Layout::Arch,
+                    &mut max_files,
+                    &mut max_bytes,
+                    &mut files,
+                )?;
+                arch_packages::roles(&mut files, &context.spec.spec().target_arch, || {
+                    context.check_running()?;
+                    context.heartbeat()
+                })
+            })()
+            .inspect_err(|_| {
+                context.report.outcome = obsr_proto::builder::v1::Outcome::RecipeFailure as i32
+            })?;
+            (None, roles)
+        }
         _ => unreachable!("validated recipe format"),
     };
     let mut manifest = Manifest {
@@ -142,7 +166,7 @@ pub(super) fn collect(context: &mut Context<'_>, credits: &super::Credits) -> Re
             );
             role
         } else {
-            deb_roles[name]
+            package_roles[name]
         };
         let mut sha = Sha256::new();
         let mut md5 = Md5::new();
@@ -219,6 +243,7 @@ enum Layout {
     RpmNested,
     RpmFlat,
     Debian,
+    Arch,
 }
 
 fn scan(
@@ -257,7 +282,7 @@ fn scan(
         let filename = name.to_str()?;
         validate_output_name(filename)?;
         ensure!(
-            matches!(layout, Layout::Debian) || filename.ends_with(".rpm"),
+            matches!(layout, Layout::Debian | Layout::Arch) || filename.ends_with(".rpm"),
             "unexpected RPM output extension"
         );
         *max_files = max_files

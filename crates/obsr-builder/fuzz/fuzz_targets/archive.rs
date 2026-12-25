@@ -7,7 +7,7 @@ use flate2::bufread::MultiGzDecoder;
 use libfuzzer_sys::fuzz_target;
 use obsr_builder::runtime::{
     archive::{ArchiveLimits, extract_cpio, extract_tar},
-    fuzz_debian_archive,
+    fuzz_arch_archive, fuzz_debian_archive,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -20,10 +20,11 @@ fuzz_target!(|data: &[u8]| {
         bytes: 64 * 1024,
         files: 128,
     };
-    match format % 4 {
+    match format % 5 {
         0 => drop(extract_tar(body, &root, limits)),
         1 => drop(extract_cpio(body, &root, limits)),
         2 => drop(extract_tar(MultiGzDecoder::new(body), &root, limits)),
-        _ => drop(fuzz_debian_archive(body, &root, limits)),
+        3 => drop(fuzz_debian_archive(body, &root, limits)),
+        _ => drop(fuzz_arch_archive(body, &root, limits)),
     }
 });
