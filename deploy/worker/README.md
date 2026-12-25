@@ -146,10 +146,10 @@ The `rollout` configuration has these fields:
 |---|---|
 | `state_dir` | Protected shared directory with cross-host `flock`, atomic rename and directory `fsync`. Every replica of a managed pool must use this authority and the same configuration. Never substitute per-host directories or restore a stale snapshot. |
 | `evidence_dir` | Protected directory only the trusted QA collector can update. Packages and guests must have no access. |
-| `capture_dir` | One `0700` directory per daemon on the build-root filesystem. The worker reserves `output_mib + 2 MiB` for at most one retained sample. Move `sample` out before collecting the next one. |
+| `capture_dir` | One `0700` directory per daemon on the build-root filesystem. The worker reserves `output_mib + 3 MiB` for at most one retained sample. Move `sample` out before collecting the next one. |
 | `evidence_ttl_secs` | Maximum validity, in seconds, of a QA attestation. |
 | `kvm_manifest_sha256` | Lowercase SHA-256 of the fixed boot composition, not the kernel or runner digest alone. |
-| `groups` | Exact QA v1 group keys. Use `format: rpm`, `candidate_engine: native`, the worker's pool and architecture, and `profile: kvm:<composition digest>`. `configuration` is the lowercase SHA-256 of the decoded expanded `<config>` bytes; `quota` is the lowercase SHA-256 of the worker v1 `ResourceGrant` encoded with prost. Pin the legacy and candidate versions and image digests and the QA baseline. Deploy exactly the versions named by those pins. |
+| `groups` | Exact QA v1 group keys. Use `format: rpm`, `candidate_engine: native`, the worker's pool and architecture, and `profile: kvm:<composition digest>`. `configuration` hashes the decoded expanded `<config>` bytes; `quota` hashes the worker v1 `ResourceGrant` encoded with prost. `baseline` is the trusted collector's digest of the locked source snapshot (for Leap `patch`, the pinned SRPM); report that exact digest as `input.source` for the fixed baseline pairs. Use lowercase SHA-256 for these three fields. Deploy the pinned legacy and native versions and images. |
 | `shadow` | `cpu_millis`, `memory_bytes`, and `disk_bytes` budget for one independent replay. Both runs must fit the worker's remaining capacity, including executor overhead. Delegate CPU and memory controllers. |
 
 Use the worker service identity for these commands:
@@ -164,7 +164,8 @@ obsr-worker rollout --config /etc/obsr/worker.yaml compare "$GROUP"
 continues to run obs-build as the only publisher. A missing grant,
 unsupported assignment or lack of extra capacity cannot produce a sample.
 The private `sample` directory contains the shadow artifact staging,
-bounded log prefix and an observation record. Its contents are not a QA
+bounded log prefix, original `_buildenv` and `_statistics` on success,
+and an observation record. Its contents are not a QA
 verdict. The collector must independently pair them with the matching
 legacy captures, complete the same-input/same-grant provenance, make
 fresh roots for offline installation, measure host and guest resources,
@@ -176,13 +177,18 @@ The attestation contains `schema_version: 1`, `generation`, `report_sha256`
 (hex of the exact report bytes), and `collected_at` and `expires_at` (Unix
 seconds). Attest only samples collected for that generation; rewrapping an
 earlier bundle is not fresh evidence. The next qualifying assignment
-triggers automatic promotion. At least 30 distinct pairs and all QA
-scenarios must pass, and each machine/cache/jobs bucket must be within
-10% of the legacy total-time p95. The worker will not combine reports.
+triggers automatic promotion only if it can be admitted using the native
+grant and the pool is still running. At least 30 distinct pairs and all QA
+scenarios must pass, including two fresh cold installs of the pinned
+baseline. The reported job parallelism must match the grant, and every
+machine/cache/jobs bucket must be within 10% of the legacy total-time p95.
+The worker will not combine reports.
 
 Use `rollout … stop` to refuse new assignments pool-wide and cancel
-in-flight work. Before resuming after an executor or isolation failure,
-confirm all replicas have observed the stop and cleaned up their runs.
+in-flight work. An attempt predating a stop cannot regain a lease on
+reconnect, even if the pool has since resumed. Before resuming after an
+executor or isolation failure, confirm all replicas have observed the stop
+and cleaned up their runs.
 Run `rollout … rollback "$GROUP"` before `resume` to return that group to
 the verified legacy path. An isolation failure without a safe legacy path
 must remain stopped. Rollback changes the comparison generation; use

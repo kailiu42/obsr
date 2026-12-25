@@ -164,7 +164,7 @@ pub(crate) async fn execute(
                         let stats = if observed.project {
                             ObsStatistics::default()
                         } else {
-                            observed.statistics()
+                            observed.guest.statistics()
                         };
                         match collect(attempt, report, stats).await {
                             Ok(result) => result,
@@ -251,7 +251,7 @@ fn rejected_report(run: &RunResult, observed: &Observed) -> Option<boot::Settlem
     if observed.oom_kills.is_some() {
         Some(boot::Settlement::plain(JobOutcome::Failed))
     } else if matches!(outcome, Outcome::InfrastructureFailure | Outcome::Capacity)
-        || (observed.project && outcome == Outcome::Timeout && observed.started.is_none())
+        || (observed.project && outcome == Outcome::Timeout && observed.guest.started.is_none())
     {
         // A guest report is not independent evidence of a host fault or sizing error.
         Some(if observed.project {
@@ -369,7 +369,7 @@ fn build(
                 log_error = Some(error);
                 cancellation.stop(StopReason::Canceled);
             }
-            observed.event(body);
+            observed.guest.event(body);
         },
     );
     observed.project = project.get();
@@ -392,7 +392,7 @@ fn build(
     Ok((attempt, result))
 }
 
-fn read_counter(path: &Path) -> Option<u64> {
+pub(crate) fn read_counter(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path)
         .ok()?
         .trim_ascii()
@@ -530,20 +530,16 @@ async fn collect(
                 .files
                 .insert(file.relative_name.clone(), dir.join(file.relative_name));
         }
-        Metadata {
-            info: &attempt.info,
-            config: attempt
-                .info
-                .config
-                .as_deref()
-                .context("missing build configuration")?,
-            dependencies: &attempt.inputs.dependencies,
-            hostarch: &attempt.runtime.config.worker.hostarch,
-            workerid: &attempt.runtime.config.worker.id,
-            jobid: attempt.identity.job_id,
-            recipe: plan.name,
-            clock: attempt.clock,
-        }
+        metadata(
+            &plan,
+            &attempt.inputs,
+            (
+                &attempt.runtime.config.worker.hostarch,
+                &attempt.runtime.config.worker.id,
+            ),
+            attempt.identity.job_id,
+            attempt.clock,
+        )?
         .write(&attempt.root, &mut result, &mut stats)
         .await?;
     } else if outcome == JobOutcome::Failed && !report.unmet_dynamic_requirements.is_empty() {
@@ -560,6 +556,29 @@ async fn collect(
         }
     }
     Ok(result)
+}
+
+pub(crate) fn metadata<'a>(
+    plan: &BuildPlan<'a>,
+    inputs: &'a PreparedInputs,
+    (hostarch, workerid): (&'a str, &'a str),
+    jobid: u64,
+    clock: BuildClock,
+) -> Result<Metadata<'a>> {
+    Ok(Metadata {
+        info: plan.info,
+        config: plan
+            .info
+            .config
+            .as_deref()
+            .context("missing build configuration")?,
+        dependencies: &inputs.dependencies,
+        hostarch,
+        workerid,
+        jobid,
+        recipe: plan.name,
+        clock,
+    })
 }
 
 fn generated(requirements: &[String]) -> Result<Vec<u8>> {
@@ -585,6 +604,12 @@ struct Observed {
     project: bool,
     log_failed: bool,
     oom_kills: Option<u32>,
+    guest: GuestObservations,
+}
+
+/// Read-only observations of protocol events; no runtime or publication state.
+#[derive(Default)]
+pub(crate) struct GuestObservations {
     last: Sample,
     pressure: [Option<u64>; 3],
     count: u32,
@@ -608,10 +633,12 @@ impl Observed {
         if self.project {
             return None;
         }
-        self.telemetry()
+        self.guest.telemetry()
     }
+}
 
-    fn event(&mut self, body: &Body) {
+impl GuestObservations {
+    pub(crate) fn event(&mut self, body: &Body) {
         let now = Instant::now();
         self.finished = Some(now);
         match body {
@@ -661,7 +688,11 @@ impl Observed {
         }
     }
 
-    fn statistics(&self) -> ObsStatistics {
+    pub(crate) fn peaks(&self) -> (Option<u64>, Option<u64>) {
+        (self.last.memory_peak_bytes, self.last.root_used_peak_bytes)
+    }
+
+    pub(crate) fn statistics(&self) -> ObsStatistics {
         let mut stats = ObsStatistics::default();
         stats.disk_size = self
             .last
@@ -740,7 +771,7 @@ mod tests {
 
     #[test]
     fn disconnect_keeps_the_last_guest_measurement_without_inventing_a_final_value() {
-        let mut observed = Observed::default();
+        let mut observed = GuestObservations::default();
         observed.event(&Body::Sample(Sample {
             memory_peak_bytes: Some(900),
             ..Sample::default()
@@ -754,7 +785,7 @@ mod tests {
 
     #[test]
     fn guest_oom_kill_counter_preserves_missing_zero_and_kills() {
-        let mut observed = Observed::default();
+        let mut observed = GuestObservations::default();
         observed.event(&Body::Sample(Sample {
             oom_events: Some(3),
             ..Sample::default()
@@ -794,7 +825,7 @@ mod tests {
             project: true,
             ..Default::default()
         };
-        observed.event(&Body::Sample(Sample {
+        observed.guest.event(&Body::Sample(Sample {
             oom_kills: Some(5),
             ..Default::default()
         }));
@@ -817,7 +848,7 @@ mod tests {
 
     #[test]
     fn guest_pressure_keeps_missing_totals_unknown() {
-        let mut observed = Observed::default();
+        let mut observed = GuestObservations::default();
         observed.event(&Body::Sample(Sample {
             psi: Some(wire::PressureStall {
                 memory: Some(wire::Pressure {
@@ -836,7 +867,7 @@ mod tests {
 
     #[test]
     fn guest_pressure_keeps_last_some_total_per_resource() {
-        let mut observed = Observed::default();
+        let mut observed = GuestObservations::default();
         observed.event(&Body::Sample(Sample {
             psi: Some(wire::PressureStall {
                 cpu: Some(wire::Pressure {

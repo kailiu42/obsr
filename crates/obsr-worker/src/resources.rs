@@ -202,10 +202,25 @@ impl Resources {
         })
     }
 
-    pub(crate) fn route(&self, assign: &AssignJob) -> Result<Route> {
-        self.rollout
-            .as_ref()
-            .map_or(Ok(Route::Legacy), |rollout| rollout.route(assign))
+    pub(crate) fn admit<T>(
+        &self,
+        assign: AssignJob,
+        decide: impl FnOnce(AssignJob, Route, usize, &mut dyn FnMut() -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        match &self.rollout {
+            Some(rollout) => rollout.admit(assign, decide),
+            None => decide(assign, Route::Legacy, 0, &mut || Ok(())),
+        }
+    }
+
+    pub(crate) fn with_pool_fence<T>(
+        &self,
+        act: impl FnOnce(bool, usize) -> Result<T>,
+    ) -> Result<T> {
+        match &self.rollout {
+            Some(rollout) => rollout.with_pool_fence(act),
+            None => act(false, 0),
+        }
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -225,6 +240,14 @@ impl Resources {
 
     pub(crate) fn stop_rollout(&self) -> Result<()> {
         self.rollout.as_ref().map_or(Ok(()), Rollout::stop)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resume_rollout(&self) -> Result<()> {
+        self.rollout
+            .as_ref()
+            .context("missing fixture rollout")?
+            .resume()
     }
 
     pub(crate) fn capture(
@@ -418,6 +441,18 @@ impl Resources {
             delegated: true,
             rollout: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rollout_fixture(
+        capacity: ResourceVector,
+        static_charge: ResourceVector,
+        state_dir: &Path,
+    ) -> Result<Self> {
+        Ok(Self {
+            rollout: Some(Rollout::fixture(state_dir)?),
+            ..Self::fixture(capacity, static_charge)
+        })
     }
 }
 

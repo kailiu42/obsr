@@ -1,5 +1,6 @@
 //! Generate OBS result metadata outside the build's writable tree.
 
+use std::borrow::Cow;
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -78,7 +79,7 @@ pub(crate) struct Metadata<'a> {
     pub(crate) clock: BuildClock,
 }
 
-impl Metadata<'_> {
+impl<'a> Metadata<'a> {
     /// Stages metadata for successful outcomes and adds it to the files to upload.
     ///
     /// # Errors
@@ -96,8 +97,8 @@ impl Metadata<'_> {
             _ => return Ok(()),
         };
         let times = self.clock.finish().context("reading worker build times")?;
-        let statistics = self.statistics_xml(times, stats)?;
         let buildenv = succeeded.then(|| self.buildenv_xml()).transpose()?;
+        let statistics = self.statistics().xml_at(times, stats)?;
 
         let dir = root.join(STAGED_METADATA);
         let (statistics, buildenv) = tokio::task::spawn_blocking(move || {
@@ -120,7 +121,7 @@ impl Metadata<'_> {
         Ok(())
     }
 
-    fn buildenv_xml(&self) -> Result<String> {
+    pub(crate) fn buildenv_xml(&self) -> Result<String> {
         let info = self.info;
         xml::to_string(&BuildEnvironment {
             project: info.project.as_ref(),
@@ -141,8 +142,56 @@ impl Metadata<'_> {
         .context("serializing worker build environment")
     }
 
-    fn statistics_xml(&self, times: BuildTimes, stats: &mut ObsStatistics) -> Result<String> {
-        let info = self.info;
+    /// Project only the fields required after the build has finished.
+    pub(crate) fn statistics(self) -> StatisticsMetadata<'a> {
+        StatisticsMetadata {
+            workerid: Cow::Borrowed(self.workerid),
+            hostarch: Cow::Borrowed(self.hostarch),
+            srcmd5: self.info.srcmd5.as_ref().map(Cow::Borrowed),
+            verifymd5: self.info.verifymd5.as_ref().map(Cow::Borrowed),
+            rev: self.info.rev.as_ref().map(Cow::Borrowed),
+            recipe: Cow::Borrowed(self.recipe),
+            readytime: self.info.readytime.or(self.info.legacy_readytime),
+            jobid: self.jobid,
+            clock: self.clock,
+        }
+    }
+}
+
+/// The small result-statistics projection, without paths or prepared inputs.
+pub(crate) struct StatisticsMetadata<'a> {
+    workerid: Cow<'a, str>,
+    hostarch: Cow<'a, str>,
+    srcmd5: Option<Cow<'a, SrcMd5>>,
+    verifymd5: Option<Cow<'a, SrcMd5>>,
+    rev: Option<Cow<'a, RevSpec>>,
+    recipe: Cow<'a, str>,
+    readytime: Option<u64>,
+    jobid: u64,
+    clock: BuildClock,
+}
+
+impl StatisticsMetadata<'_> {
+    pub(crate) fn into_owned(self) -> StatisticsMetadata<'static> {
+        StatisticsMetadata {
+            workerid: Cow::Owned(self.workerid.into_owned()),
+            hostarch: Cow::Owned(self.hostarch.into_owned()),
+            srcmd5: self.srcmd5.map(|value| Cow::Owned(value.into_owned())),
+            verifymd5: self.verifymd5.map(|value| Cow::Owned(value.into_owned())),
+            rev: self.rev.map(|value| Cow::Owned(value.into_owned())),
+            recipe: Cow::Owned(self.recipe.into_owned()),
+            readytime: self.readytime,
+            jobid: self.jobid,
+            clock: self.clock,
+        }
+    }
+
+    pub(crate) fn xml(&self, stats: &mut ObsStatistics) -> Result<String> {
+        let times = self.clock.finish().context("reading worker build times")?;
+        self.xml_at(times, stats)
+    }
+
+    fn xml_at(&self, times: BuildTimes, stats: &mut ObsStatistics) -> Result<String> {
         stats.times.total = Phase::seconds(times.elapsed);
         let usage = DiskUsage {
             size: stats.disk_size.map(Measurement::megabytes),
@@ -162,12 +211,12 @@ impl Metadata<'_> {
             }),
             times: &stats.times,
             info: ResultInfo {
-                workerid: self.workerid,
-                hostarch: self.hostarch,
-                srcmd5: info.srcmd5.as_ref(),
-                verifymd5: info.verifymd5.as_ref(),
-                rev: info.rev.as_ref(),
-                file: self.recipe,
+                workerid: &self.workerid,
+                hostarch: &self.hostarch,
+                srcmd5: self.srcmd5.as_deref(),
+                verifymd5: self.verifymd5.as_deref(),
+                rev: self.rev.as_deref(),
+                file: &self.recipe,
                 buildtype: match RecipeType::from_recipe_name(self.recipe.as_bytes()) {
                     Some(RecipeType::Spec) => Some("spec"),
                     Some(RecipeType::Dsc) => Some("dsc"),
@@ -175,7 +224,7 @@ impl Metadata<'_> {
                     Some(RecipeType::Apk) => Some("apk"),
                     _ => None,
                 },
-                readytime: info.readytime.or(info.legacy_readytime),
+                readytime: self.readytime,
                 starttime: times.start,
                 endtime: times.end,
                 jobid: self.jobid,
@@ -481,7 +530,9 @@ mod tests {
         let mut dispatched: BuildInfo = xml::from_str(DISPATCHED).unwrap();
         dispatched.verifymd5 = Some("abcdef0123456789abcdef0123456789".parse().unwrap());
         let generated = metadata(&dispatched, &[])
-            .statistics_xml(
+            .statistics()
+            .into_owned()
+            .xml_at(
                 BuildTimes {
                     start: 1_700_000_000,
                     end: 1_700_000_004,

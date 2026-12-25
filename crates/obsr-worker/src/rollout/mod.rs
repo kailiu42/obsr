@@ -85,6 +85,7 @@ impl Config {
                     && group.arch == worker.worker.hostarch
                     && group.profile == manifest
                     && group.candidate_engine == "native"
+                    && is_digest(&group.baseline)
                     && is_digest(&group.configuration)
                     && group.quota.as_deref().is_some_and(is_digest)
                     && group
@@ -176,7 +177,7 @@ impl Config {
             .native_kvm
             .as_ref()
             .expect("validated rollout has native KVM");
-        (u64::from(native.output_mib) + 2) * crate::resources::MIB
+        (u64::from(native.output_mib) + 3) * crate::resources::MIB
     }
 }
 
@@ -280,6 +281,15 @@ impl Rollout {
         store::transact(&self.state_dir, |state| Ok(state.stopped()))
     }
 
+    pub(crate) fn with_pool_fence<T>(
+        &self,
+        act: impl FnOnce(bool, usize) -> Result<T>,
+    ) -> Result<T> {
+        store::transact(&self.state_dir, |state| {
+            act(state.stopped(), state.stop_epoch())
+        })
+    }
+
     pub(crate) fn native_active(&self) -> Result<bool> {
         let time = now()?;
         store::transact(&self.state_dir, |state| {
@@ -300,38 +310,111 @@ impl Rollout {
         })
     }
 
-    pub(crate) fn route(&self, assign: &AssignJob) -> Result<Route> {
-        let selected = assignment_key(assign, &self.architecture)
+    #[cfg(test)]
+    pub(crate) fn resume(&self) -> Result<()> {
+        store::transact(&self.state_dir, |state| {
+            state.resume();
+            Ok(())
+        })
+    }
+
+    pub(crate) fn admit<T>(
+        &self,
+        assign: AssignJob,
+        decide: impl FnOnce(AssignJob, Route, usize, &mut dyn FnMut() -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        let selected = assignment_key(&assign, &self.architecture)
             .as_ref()
             .and_then(|key| self.groups.get(key));
-        let route = store::transact(&self.state_dir, |state| select(state, selected))?;
-        let (Route::Compare(comparison), Some(group)) = (&route, selected) else {
-            return Ok(route);
-        };
-        // QA parsing can be expensive. Do it outside the shared lock, then
-        // recheck the generation and stop before recording a promotion.
-        let qualified = match self.evidence(group, &comparison.generation, now()?) {
-            Ok(qualified) => qualified,
-            Err(error) => {
-                tracing::warn!(group = %group.id, %error, "rollout evidence did not qualify");
+        let jobs = assign.grant.as_ref().map_or(0, |grant| grant.jobs);
+        let qualified = if let Some(group) = selected {
+            let generation = store::transact(&self.state_dir, |state| {
+                let current = state.read(&group.id);
+                Ok((!state.stopped() && current.mode == Mode::Compare)
+                    .then(|| current.generation.to_owned()))
+            })?;
+            if let Some(generation) = generation {
+                match self.evidence(group, &generation, now()?, jobs) {
+                    Ok(evidence) => evidence.map(|evidence| (group, generation, evidence)),
+                    Err(error) => {
+                        tracing::warn!(group = %group.id, %error, "rollout evidence did not qualify");
+                        None
+                    }
+                }
+            } else {
                 None
             }
+        } else {
+            None
         };
+        // Evidence parsing is outside the lock. Resolve the route again and
+        // keep the final decision and local admission serialized with controls.
         store::transact(&self.state_dir, |state| {
-            let current = state.read(&group.id);
-            if !state.stopped()
-                && current.mode == Mode::Compare
-                && current.generation == comparison.generation
-                && let Some(evidence) = qualified
-                && now()? < evidence.valid_until
+            let route = select(state, selected, jobs)?;
+            let promotion = if let (Route::Compare(current), Some((group, generation, evidence))) =
+                (&route, qualified)
             {
-                if state.report_used(&evidence.report_sha256) {
-                    tracing::warn!(group = %group.id, "rollout attestation reused a prior report");
+                if current.generation == generation && now()? < evidence.valid_until {
+                    if state.report_used(&evidence.report_sha256) {
+                        tracing::warn!(group = %group.id, "rollout attestation reused a prior report");
+                        None
+                    } else {
+                        Some((group, generation, evidence))
+                    }
                 } else {
-                    state.promote(&group.id, &comparison.generation, evidence)?;
+                    None
                 }
-            }
-            select(state, selected)
+            } else {
+                None
+            };
+            let native_valid_until = if let Some((_, _, evidence)) = &promotion {
+                Some(evidence.valid_until)
+            } else if route == Route::Native {
+                selected.and_then(|group| {
+                    state
+                        .read(&group.id)
+                        .evidence
+                        .map(|evidence| evidence.valid_until)
+                })
+            } else {
+                None
+            };
+            let route = if promotion.is_some() {
+                Route::Native
+            } else {
+                route
+            };
+            let stopped = route == Route::Stopped;
+            let epoch = state.stop_epoch();
+            let mut promotion = promotion;
+            decide(assign, route, epoch, &mut || {
+                ensure!(!stopped, "cannot admit a job into a stopped pool");
+                if let Some(valid_until) = native_valid_until {
+                    ensure!(
+                        now()? < valid_until,
+                        "rollout evidence expired during admission"
+                    );
+                }
+                if let Some((group, generation, evidence)) = promotion.take() {
+                    state.promote(&group.id, &generation, evidence)?;
+                }
+                state.flush()
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(state_dir: &Path) -> Result<Self> {
+        store::initialize(state_dir)?;
+        Ok(Self {
+            state_dir: state_dir.to_owned(),
+            capture_dir: state_dir.to_owned(),
+            evidence_dir: state_dir.to_owned(),
+            _capture_lock: File::open(state_dir)?,
+            evidence_ttl_secs: 600,
+            architecture: "x86_64".into(),
+            groups: BTreeMap::new(),
+            shadow_budget: ResourceVector::default(),
         })
     }
 
@@ -364,6 +447,10 @@ impl Rollout {
                 "root_bytes": evidence.vm_budget.root_bytes,
                 "jobs": evidence.vm_budget.jobs,
                 "cpu_limit_millis": evidence.cpu_limit_millis,
+                "run": evidence.provenance,
+                "tool_status_protobuf": evidence.tool_status.as_ref().map(|s| hex::encode(s.encode_to_vec())),
+                "failure_stage": evidence.failure_stage,
+                "unmet_dynamic_requirements": evidence.unmet_dynamic_requirements,
                 "observations_protobuf": evidence.observations.iter().map(|sample| hex::encode(sample.encode_to_vec())).collect::<Vec<_>>(),
                 "manifest_protobuf": evidence.manifest.as_ref().map(|m| hex::encode(m.encode_to_vec())),
             });
@@ -374,6 +461,10 @@ impl Rollout {
             );
             std::fs::write(output.join("observation.json"), observation)?;
             std::fs::write(output.join("logfile"), &evidence.log)?;
+            if let Some(metadata) = &evidence.metadata {
+                std::fs::write(output.join("_buildenv"), &metadata.buildenv)?;
+                std::fs::write(output.join("_statistics"), &metadata.statistics)?;
+            }
             if let Some(artifacts) = &evidence.artifacts {
                 std::fs::rename(artifacts.path(), output.join("artifacts"))?;
             }
@@ -404,6 +495,7 @@ impl Rollout {
         group: &Group,
         generation: &str,
         time: u64,
+        jobs: u32,
     ) -> Result<Option<gate::Evidence>> {
         let Some(attestation) = read_bounded(
             &self
@@ -430,12 +522,14 @@ impl Rollout {
             generation,
             time,
             self.evidence_ttl_secs,
+            jobs,
+            &group.key.baseline,
         )
         .map(Some)
     }
 }
 
-fn select(state: &mut store::State, group: Option<&Group>) -> Result<Route> {
+fn select(state: &mut store::State, group: Option<&Group>, jobs: u32) -> Result<Route> {
     if state.stopped() {
         return Ok(Route::Stopped);
     }
@@ -449,18 +543,17 @@ fn select(state: &mut store::State, group: Option<&Group>) -> Result<Route> {
             group: group.id.clone(),
             generation: decision.generation.to_owned(),
         }),
-        Mode::Native
-            if now()?
-                < decision
-                    .evidence
-                    .context("missing promotion evidence")?
-                    .valid_until =>
-        {
-            Route::Native
-        }
         Mode::Native => {
-            state.rollback(&group.id)?;
-            Route::Legacy
+            let evidence = decision.evidence.context("missing promotion evidence")?;
+            if now()? < evidence.valid_until
+                && evidence.jobs == jobs
+                && evidence.baseline_source == group.key.baseline
+            {
+                Route::Native
+            } else {
+                state.rollback(&group.id)?;
+                Route::Legacy
+            }
         }
     })
 }
