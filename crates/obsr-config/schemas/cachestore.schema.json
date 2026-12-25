@@ -26,7 +26,7 @@
         "hashequiv_retention": {
           "$ref": "#/$defs/Duration",
           "default": "30days",
-          "description": "Minimum idle time before hash equivalence records can be deleted."
+          "description": "Minimum idle time before hash equivalence records can be deleted.\n\nWritable lookups refresh the local binding at most once per hour.\nSet this retention period well above one hour."
         },
         "interval": {
           "$ref": "#/$defs/Duration",

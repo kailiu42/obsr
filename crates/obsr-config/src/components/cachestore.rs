@@ -159,6 +159,9 @@ pub struct CacheGcConfig {
     /// Grace period before unreferenced plans and attribution can be deleted.
     pub plan_grace: Duration,
     /// Minimum idle time before hash equivalence records can be deleted.
+    ///
+    /// Writable lookups refresh the local binding at most once per hour.
+    /// Set this retention period well above one hour.
     pub hashequiv_retention: Duration,
     /// Maximum candidates per LRU batch, retained plans per page, or bindings per domain.
     pub batch: NonZeroU32,

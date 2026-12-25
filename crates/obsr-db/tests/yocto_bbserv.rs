@@ -91,10 +91,11 @@ async fn hash_reads_are_read_only_and_prefer_the_nearest_domain() {
     read.commit().await.expect("finish planner lookup");
 
     let mut writer = pool.begin().await.expect("begin local report");
-    assert!(
-        !hashequiv::touch(&mut writer, leaf, METHOD, "root-only")
+    assert_eq!(
+        hashequiv::touch(&mut writer, leaf, &[(METHOD, "root-only")], Duration::ZERO)
             .await
-            .expect("touch only the requested domain")
+            .expect("touch only the requested domain"),
+        0
     );
     assert_eq!(
         hashequiv::report(
@@ -121,6 +122,101 @@ async fn hash_reads_are_read_only_and_prefer_the_nearest_domain() {
         Some("leaf-uni")
     );
     writer.commit().await.expect("publish local report");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn touch_refreshes_only_unlocked_stale_local_bindings() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut setup = pool.begin().await.expect("begin retention setup");
+    let parent = domain(&mut setup, "parent").await;
+    let child = domain(&mut setup, "child").await;
+    set_parent(&mut setup, child, Some(parent))
+        .await
+        .expect("attach child to parent");
+    let other_method = "oe.other";
+    for (domain, method, taskhash) in [
+        (parent, METHOD, "stale"),
+        (child, METHOD, "stale"),
+        (child, METHOD, "locked"),
+        (child, other_method, "recent"),
+        (child, other_method, "stale"),
+    ] {
+        hashequiv::report_equiv(&mut setup, domain, method, taskhash, "uni")
+            .await
+            .expect("record task equivalence");
+    }
+    sqlx::query(
+        "UPDATE hashequiv_unihashes
+         SET last_used_at = CASE WHEN taskhash = 'recent'
+                                 THEN clock_timestamp() - interval '5 minutes'
+                                 ELSE '2000-01-01 00:00:00 UTC' END",
+    )
+    .execute(&mut *setup)
+    .await
+    .expect("age the retention fixture");
+    setup.commit().await.expect("publish the retention fixture");
+
+    let retention = "SELECT domain_id, method, taskhash, last_used_at
+                     FROM hashequiv_unihashes ORDER BY domain_id, method, taskhash";
+    let mut touch = pool.acquire().await.expect("acquire retention session");
+    let before = sqlx::query_as::<_, (i64, String, String, OffsetDateTime)>(retention)
+        .fetch_all(&mut *touch)
+        .await
+        .expect("read the original retention timestamps");
+    let mut holder = pool.begin().await.expect("begin competing transaction");
+    sqlx::query_scalar::<_, i64>(
+        "SELECT domain_id FROM hashequiv_unihashes
+         WHERE domain_id = $1 AND method = $2 AND taskhash = 'locked'
+         FOR UPDATE",
+    )
+    .bind(child)
+    .bind(METHOD)
+    .fetch_one(&mut *holder)
+    .await
+    .expect("lock a stale local binding");
+
+    assert_eq!(
+        timeout(
+            LOCK_DEADLINE,
+            hashequiv::touch(
+                &mut touch,
+                child,
+                &[
+                    (METHOD, "stale"),
+                    (other_method, "recent"),
+                    (METHOD, "locked"),
+                    (METHOD, "stale"),
+                ],
+                hashequiv::TOUCH_INTERVAL,
+            ),
+        )
+        .await
+        .expect("refresh skips the locked binding without waiting")
+        .expect("refresh the requested bindings"),
+        1
+    );
+    holder.rollback().await.expect("release the row lock");
+    let after = sqlx::query_as::<_, (i64, String, String, OffsetDateTime)>(retention)
+        .fetch_all(&mut *touch)
+        .await
+        .expect("read the resulting retention timestamps");
+    assert_eq!(before.len(), after.len());
+    for ((id, method, taskhash, old), (new_id, new_method, new_taskhash, new)) in
+        before.into_iter().zip(after)
+    {
+        assert_eq!(
+            (id, &method, &taskhash),
+            (new_id, &new_method, &new_taskhash)
+        );
+        if id == child && method == METHOD && taskhash == "stale" {
+            assert!(new > old, "refresh the stale local binding");
+        } else {
+            assert_eq!(new, old, "leave binding {id}/{method}/{taskhash} untouched");
+        }
+    }
+    drop(touch);
     fixture.close().await;
 }
 
@@ -429,10 +525,16 @@ async fn gc_skips_in_use_canonical_evidence_and_removes_only_idle_local_rows() {
     .execute(&mut *setup)
     .await
     .expect("age all initial bindings deterministically");
-    assert!(
-        hashequiv::touch(&mut setup, id, METHOD, "touched")
-            .await
-            .expect("refresh an existing local binding")
+    assert_eq!(
+        hashequiv::touch(
+            &mut setup,
+            id,
+            &[(METHOD, "touched")],
+            hashequiv::TOUCH_INTERVAL
+        )
+        .await
+        .expect("refresh an existing local binding"),
+        1
     );
     setup.commit().await.expect("publish GC fixture");
 

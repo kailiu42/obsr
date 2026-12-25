@@ -140,6 +140,7 @@ pub(crate) async fn serve(
     let mut mode = Mode::Requests;
     // An authenticated session must not expose activity from other trust domains.
     let mut stats = hash::Stats::default();
+    let mut refresh = hash::Refresh::default();
     loop {
         match mode {
             Mode::Requests => {
@@ -148,7 +149,7 @@ pub(crate) async fn serve(
                     .map_err(|_| Error::Timeout)?;
                 let value = match incoming {
                     Ok(Some(value)) => value,
-                    Ok(None) => return Ok(()),
+                    Ok(None) => break,
                     Err(Error::Protocol(message)) => {
                         return reject(&mut framing, io.get_mut(), deadline, message).await;
                     }
@@ -174,6 +175,7 @@ pub(crate) async fn serve(
                                 hash::execute(
                                     &server.pool,
                                     &access,
+                                    &mut refresh,
                                     needs_headers.is_some(),
                                     name,
                                     args,
@@ -211,7 +213,7 @@ pub(crate) async fn serve(
                     .await
                     .map_err(|_| Error::Timeout)??
                 else {
-                    return Ok(());
+                    break;
                 };
                 let unihash;
                 let response: &[u8] = match stream_request(mode, line)? {
@@ -220,9 +222,9 @@ pub(crate) async fn serve(
                         b"ok".as_slice()
                     }
                     StreamRequest::Get(method, taskhash) => {
-                        unihash = stream_query(
+                        unihash = timed_query(
                             deadline,
-                            hash::get(&server.pool, &access, method, taskhash),
+                            hash::get(&server.pool, &access, &mut refresh, method, taskhash),
                         )
                         .await?;
                         let value = unihash.as_deref().unwrap_or_default();
@@ -232,7 +234,7 @@ pub(crate) async fn serve(
                         value.as_bytes()
                     }
                     StreamRequest::Exists(unihash) => {
-                        if stream_query(deadline, hash::exists(&server.pool, &access, unihash))
+                        if timed_query(deadline, hash::exists(&server.pool, &access, unihash))
                             .await?
                         {
                             b"true"
@@ -246,10 +248,15 @@ pub(crate) async fn serve(
                     .map_err(|_| Error::Timeout)??;
             }
         }
+        // Request replies and END flush immediately; stream hits otherwise batch.
+        if mode == Mode::Requests || refresh.is_full() {
+            timed_query(deadline, refresh.flush(&server.pool, &access)).await?;
+        }
     }
+    timed_query(deadline, refresh.flush(&server.pool, &access)).await
 }
 
-async fn stream_query<T>(
+async fn timed_query<T>(
     deadline: std::time::Duration,
     query: impl Future<Output = Result<T, CommandError>>,
 ) -> Result<T, Error> {

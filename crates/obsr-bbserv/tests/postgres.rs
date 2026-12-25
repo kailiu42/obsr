@@ -6,6 +6,7 @@ use std::time::Duration;
 use obsr_bbserv::{Access, Error, Limits, Protocol, Server, SessionAccess};
 use obsr_db::testing::TestDb;
 use obsr_db::yocto::domains::{create_domain, set_parent};
+use obsr_db::yocto::hashequiv;
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestCaseResult, TestRunner};
 use serde_json::{Value, json};
@@ -261,6 +262,11 @@ async fn hash_ancestry_and_read_only_wire_access() {
             .await,
         binding(&task, &proposal)
     );
+    assert_eq!(ro.call(json!({"get-stream": null})).await, "ok");
+    ro.send_frame(format!("{METHOD} {task}\n").as_bytes()).await;
+    assert_eq!(ro.receive_line().await.trim_end(), leaf_uni);
+    ro.send_frame(b"END\n").await;
+    assert_eq!(ro.receive_line().await, "ok\n");
     let denied = ro.call(equiv(&task, &proposal)).await;
     assert!(denied["invoke-error"]["message"].is_string(), "{denied}");
     assert!(matches!(ro.disconnect().await, Err(Error::Protocol(_))));
@@ -298,6 +304,130 @@ async fn hash_ancestry_and_read_only_wire_access() {
     for wire in [root, branch, leaf, sibling] {
         wire.disconnect().await.expect("close hash session");
     }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn writable_lookups_refresh_local_retention() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let root_id = domain(pool, "root", None).await;
+    let leaf_id = domain(pool, "leaf", Some(root_id)).await;
+    let server = server(pool);
+    let mut root = Wire::open(&server, root_id, Access::ReadWrite, HASH).await;
+    let mut leaf = Wire::open(&server, leaf_id, Access::ReadWrite, HASH).await;
+    let uni = digest(1);
+    assert_eq!(
+        root.call(equiv("ancestor", &uni)).await,
+        binding("ancestor", &uni)
+    );
+    root.disconnect().await.expect("close ancestor session");
+    for task in ["plain", "batch", "end", "eof"] {
+        assert_eq!(leaf.call(equiv(task, &uni)).await, binding(task, &uni));
+    }
+    for (task, output) in [("detailed", "details-out"), ("idle", "idle-out")] {
+        assert_eq!(
+            leaf.call(report(task, output, &uni, "leaf")).await,
+            binding(task, &uni)
+        );
+    }
+    sqlx::query("UPDATE hashequiv_unihashes SET last_used_at = '2000-01-01 00:00:00 UTC'")
+        .execute(pool)
+        .await
+        .expect("age all test bindings");
+
+    assert_eq!(
+        leaf.call(hash_get("plain", false)).await,
+        binding("plain", &uni)
+    );
+    assert_details(
+        &leaf.call(hash_get("detailed", true)).await,
+        "detailed",
+        "details-out",
+        &uni,
+        "leaf",
+    );
+    assert_details(
+        &leaf.call(output_get("idle-out")).await,
+        "idle",
+        "idle-out",
+        &uni,
+        "leaf",
+    );
+    assert_eq!(
+        leaf.call(hash_get("ancestor", false)).await,
+        binding("ancestor", &uni)
+    );
+    assert!(leaf.call(hash_get("missing", false)).await.is_null());
+    assert_eq!(leaf.call(json!({"get-stream": null})).await, "ok");
+    let cutoff = sqlx::query_scalar("SELECT now() - interval '1 day'")
+        .fetch_one(pool)
+        .await
+        .expect("choose GC cutoff");
+    let refreshed = |task: &'static str| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT last_used_at >= $2 FROM hashequiv_unihashes
+             WHERE domain_id = $1 AND method = $3 AND taskhash = $4",
+        )
+        .bind(leaf_id)
+        .bind(cutoff)
+        .bind(METHOD)
+        .bind(task)
+        .fetch_one(pool)
+    };
+    let batch_line = format!("{METHOD} batch\n");
+    for _ in 0..127 {
+        leaf.send_frame(batch_line.as_bytes()).await;
+        assert_eq!(leaf.receive_line().await.trim_end(), uni);
+    }
+    // A miss lets the previous response's post-write work finish without
+    // adding a refresh key itself.
+    let miss_line = format!("{METHOD} missing\n");
+    leaf.send_frame(miss_line.as_bytes()).await;
+    assert_eq!(leaf.receive_line().await, "\n");
+    assert!(!refreshed("batch").await.expect("inspect partial batch"));
+    leaf.send_frame(batch_line.as_bytes()).await;
+    assert_eq!(leaf.receive_line().await.trim_end(), uni);
+    leaf.send_frame(miss_line.as_bytes()).await;
+    assert_eq!(leaf.receive_line().await, "\n");
+    assert!(refreshed("batch").await.expect("inspect full batch"));
+
+    leaf.send_frame(format!("{METHOD} end\n").as_bytes()).await;
+    assert_eq!(leaf.receive_line().await.trim_end(), uni);
+    leaf.send_frame(b"END\n").await;
+    assert_eq!(leaf.receive_line().await, "ok\n");
+    assert_eq!(leaf.call(json!({"get-stream": null})).await, "ok");
+    assert!(refreshed("end").await.expect("inspect stream end flush"));
+    leaf.send_frame(format!("{METHOD} eof\n").as_bytes()).await;
+    assert_eq!(leaf.receive_line().await.trim_end(), uni);
+    leaf.disconnect().await.expect("flush on clean EOF");
+
+    let mut tx = pool.begin().await.expect("begin GC");
+    assert_eq!(
+        hashequiv::gc_idle(&mut tx, leaf_id, cutoff, 100)
+            .await
+            .expect("collect stale bindings"),
+        1
+    );
+    tx.commit().await.expect("commit GC");
+    let survivors: Vec<String> = sqlx::query_scalar(
+        "SELECT taskhash FROM hashequiv_unihashes WHERE domain_id = $1 ORDER BY taskhash",
+    )
+    .bind(leaf_id)
+    .fetch_all(pool)
+    .await
+    .expect("read surviving bindings");
+    assert_eq!(survivors, ["batch", "detailed", "end", "eof", "plain"]);
+    let ancestor_unchanged: bool = sqlx::query_scalar(
+        "SELECT last_used_at = '2000-01-01 00:00:00 UTC' FROM hashequiv_unihashes
+         WHERE domain_id = $1 AND method = $2 AND taskhash = 'ancestor'",
+    )
+    .bind(root_id)
+    .bind(METHOD)
+    .fetch_one(pool)
+    .await
+    .expect("inspect ancestor binding");
+    assert!(ancestor_unchanged);
     fixture.close().await;
 }
 
