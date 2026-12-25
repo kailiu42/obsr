@@ -16,6 +16,7 @@ pub(crate) struct ChangePlan<'a> {
     pub(crate) proto: bool,
     pub(crate) kani: bool,
     pub(crate) fuzz: bool,
+    pub(crate) release: bool,
     pub(crate) reasons: BTreeMap<&'static str, &'a str>,
 }
 

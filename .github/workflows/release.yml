@@ -1,0 +1,181 @@
+name: Release packages
+
+on:
+  pull_request:
+  push:
+    tags: ['v*.*.*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/ci-changes
+        id: plan
+
+  prepare:
+    if: github.event_name == 'push' && !github.event.deleted && github.repository == 'kailiu42/obsr'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ref.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag, source commit and release availability
+        id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(bash deploy/release/check-ref.sh)
+          bash deploy/release/github-release.sh prepare
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build packages (${{ matrix.arch }})
+    needs: [changes, prepare]
+    if: >-
+      !cancelled() && (needs.prepare.result == 'success' ||
+      (github.event_name == 'pull_request' &&
+      (needs.changes.result != 'success' || needs.changes.outputs.release == 'true')))
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s deploy/release/tests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build runner and BCI binaries and verify archives
+        run: |
+          [[ $(uname -m) == "$ARCH" && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          version=$RELEASE_VERSION
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          fi
+          path="$RUNNER_TEMP"
+          bash crates/obsr-guest-agent/bundle/build.sh --arch "$ARCH" --out "$path/runner"
+          build_args=(-f deploy/container/Containerfile --build-arg "OBSR_GIT_COMMIT=${GITHUB_SHA:0:12}")
+          docker buildx build "${build_args[@]}" --target release-binaries \
+            --output "type=local,dest=$path/binaries" .
+          metadata=(--arch "$ARCH" --version "$version" --repo "$GITHUB_REPOSITORY"
+                    --tag "v$version" --commit "$GITHUB_SHA")
+          python3 -B deploy/release/package.py "${metadata[@]}" \
+            --mtime "$(git show -s --format=%ct HEAD)" --binaries "$path/binaries" \
+            --runner "$path/runner" --out "$path/packages"
+          python3 -B deploy/release/verify.py package "${metadata[@]}" "$path/packages"
+
+          # Execute the unpacked binaries with the same glibc as the builder.
+          mkdir "$path/unpacked"
+          for pkg in obsr-worker obsr-osc; do
+            tar -xzf "$path/packages/$pkg-$version-$ARCH.tar.gz" -C "$path/unpacked"
+          done
+          docker buildx build "${build_args[@]}" --target release-smoke \
+            --load --tag obsr-release-smoke .
+          run=(docker run --rm --network none --mount "type=bind,src=$path/unpacked,dst=/packages,readonly")
+          worker="/packages/obsr-worker-$version-$ARCH/bin/obsr-worker"
+          osc="/packages/obsr-osc-$version-$ARCH/bin/osc"
+          "${run[@]}" --entrypoint "$worker" obsr-release-smoke --version
+          "${run[@]}" --entrypoint "$worker" obsr-release-smoke config schema
+          "${run[@]}" --entrypoint "$osc" obsr-release-smoke --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'kailiu42/obsr'
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/incoming
+      - name: Collect and check all six packages
+        run: |
+          export LC_ALL=C
+          shopt -s dotglob nullglob
+          incoming=("$RUNNER_TEMP"/incoming/*)
+          [[ ${#incoming[@]} -eq 2 && -d "$RUNNER_TEMP/incoming/release-x86_64" &&
+            -d "$RUNNER_TEMP/incoming/release-aarch64" ]]
+          mkdir "$RUNNER_TEMP/packages"
+          cd "$RUNNER_TEMP/packages"
+          for arch in x86_64 aarch64; do
+            group=("$RUNNER_TEMP/incoming/release-$arch"/*)
+            [[ ${#group[@]} -eq 3 ]]
+            for file in "${group[@]}"; do
+              [[ -f "$file" && ! -L "$file" && "$file" == *-"$arch".tar.gz &&
+                ! -e "${file##*/}" ]]
+              mv -- "$file" .
+            done
+          done
+          sha256sum -- *.tar.gz > SHA256SUMS
+          python3 -B "$GITHUB_WORKSPACE/deploy/release/verify.py" release \
+            --version "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" .
+      - name: Sign six packages and SHA256SUMS
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: provenance
+        with:
+          subject-path: |
+            ${{ runner.temp }}/packages/*.tar.gz
+            ${{ runner.temp }}/packages/SHA256SUMS
+      - name: Verify provenance and publish the checked draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          python3 -B deploy/release/verify.py release \
+            --version "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" \
+            --bundle "$BUNDLE" "$RUNNER_TEMP/packages"
+          cp -- "$BUNDLE" "$RUNNER_TEMP/packages/obsr-$RELEASE_VERSION.sigstore.json"
+          bash deploy/release/github-release.sh publish "$RUNNER_TEMP/packages"

@@ -11,6 +11,14 @@ database backend.
 - [`deploy/helm/obsr/`](deploy/helm/obsr/): Helm chart.
 - [`deploy/kind/`](deploy/kind/): local Kubernetes development environment.
 
+## Linux releases
+
+Official [GitHub Releases](https://github.com/kailiu42/obsr/releases) publish
+`obsr-worker`, `osc`, and the native KVM runner for Linux `x86_64` and
+`aarch64`. Follow the [release guide](deploy/release/README.md) to verify the
+checksums and provenance, check the host glibc floor, and install or roll
+back the packages. The native KVM runner does not include a kernel or initrd.
+
 ## Quickstart
 
 From the repository root, with the [quickstart prerequisites](docs/quickstart.md#prerequisites):
@@ -47,8 +55,8 @@ a project's `VMinstall: kernel-obs-build` as boot input or requires UEFI.
 Use `OBSR_NATIVE_KVM_RUNNER` to specify a different runner and set
 `OBSR_NATIVE_KVM_FALLBACK_KERNEL` and `OBSR_NATIVE_KVM_FALLBACK_INITRD` together
 to specify a different pair. Use absolute paths. Invalid explicit paths do not
-fall back to the defaults. Generic host kernels are not discovered automatically,
-and their initrds may contain host secrets; inspect them before opting in.
+fall back to the defaults. Use only a dedicated guest kernel and its matching
+guest-safe initrd, never the running host's kernel and initrd.
 Files must be readable and host-managed: use root-owned, non-symlink paths
 without group or other write access. The same checks apply when running `osc`
 as a non-root user. Unset the obsolete `OBSR_NATIVE_KVM_BUNDLE` and
