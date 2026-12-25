@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use obsr_db::build::workers::{WorkerHardware, WorkerHello, WorkerLinux};
 use obsr_model::types::{Arch, ExecutionClass, ResourceVector};
 use obsr_proto::worker::v1::{self as wire, Hello};
+use obsr_proto::{YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
 
 use crate::telemetry::MAX_BYTES;
 
@@ -59,7 +60,11 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
         capabilities: hello
             .capabilities
             .iter()
-            .filter(|_| revision_two)
+            .filter(|capability| {
+                revision_two
+                    && (capability.as_str() != YOCTO_CAPABILITY
+                        || hello.protocol_revision >= YOCTO_PROTOCOL_REVISION)
+            })
             .cloned()
             .collect(),
         worker_id: hello.worker_id.clone(),
@@ -89,6 +94,11 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
         protocol_revision: hello.protocol_revision,
         slots: hello.slots,
     })
+}
+
+pub(crate) fn supports_yocto(worker: &WorkerHello) -> bool {
+    worker.protocol_revision >= YOCTO_PROTOCOL_REVISION
+        && worker.capabilities.contains(YOCTO_CAPABILITY)
 }
 
 // Sizing treats zero as unknown; don't turn implausible reports into real capacity.

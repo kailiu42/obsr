@@ -236,7 +236,7 @@ async fn project_boot_capability_follows_the_negotiation_of_each_lease() -> anyh
     let replica = fixture.replica(None).await;
     fixture.enqueue("project-kernel").await;
     let mut modern = hello("project-boot-worker", 1);
-    modern.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION + 1;
+    modern.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
     modern.execution_class = ExecutionClass::Kvm.into();
     let (mut worker, welcome) = replica.connect(WORKER_BEARER, modern.clone()).await;
     assert_eq!(welcome.protocol_revision, PROJECT_BOOT_PROTOCOL_REVISION);

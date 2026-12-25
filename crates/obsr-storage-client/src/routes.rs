@@ -14,6 +14,10 @@ use crate::v1::{BuildMetaKind, CpioQuery, LogSelect, RepositoryUploadOptions};
 
 /// Service shard identity.
 pub const SHARD_PATH: &str = "/v1/shard";
+/// Worker access to an immutable cache object.
+pub const CACHE_OBJECT_PATH: &str = "/v1/cache/{domain}/{class}/{*path}";
+/// Trusted fetch service ingestion into the download mirror.
+pub const CACHE_FETCH_PATH: &str = "/v1/cache-fetch/{domain}/{class}/{*path}";
 /// Service-side source blob upload.
 pub const SOURCE_PUT_PATH: &str = "/v1/src/{project}/{package}/{name}";
 /// Service-side source blob download or metadata lookup.

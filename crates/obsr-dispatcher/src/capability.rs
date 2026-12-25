@@ -6,8 +6,9 @@ use anyhow::Context as _;
 use obsr_config::components::DispatcherConfig;
 use obsr_db::build::{
     jobs::{BuildJobRepository, BuildJobState, DispatchInputs, JobLease, PgBuildJobs},
-    workers::{PgWorkers, WorkerRepository},
+    workers::{PgWorkers, Worker, WorkerRepository},
 };
+use obsr_db::yocto::results::{self, YoctoJobUnit};
 use obsr_model::{
     types::{Arch, JobId, ProjectName, Prp, SrcMd5},
     xml::{
@@ -182,22 +183,15 @@ pub(crate) async fn authorize(
     attempt: u32,
     usage: Use,
 ) -> Result<Authorized, Status> {
-    let rejected = || Status::unauthenticated("valid job capability required");
-    let raw = auth::metadata_value(metadata, CAPABILITY_METADATA_KEY).ok_or_else(rejected)?;
-    let now = unix_seconds(g.0.clock.now())?;
-    let capability = g.0.keys.verify(raw, now).map_err(|_| rejected())?;
-    let denied = || Status::permission_denied("capability does not grant this access");
-    capability.ensure_job(job, attempt).map_err(|_| denied())?;
-
+    let capability = verified_job(g, metadata, job, attempt)?;
     let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
-    let worker = PgWorkers
-        .get(&mut conn, capability.worker_id())
-        .await
-        .map_err(unavailable)?;
-    if !worker.is_some_and(|worker| worker.auth_subject == identity.subject) {
-        return Err(denied());
-    }
-
+    ensure_worker(
+        identity,
+        PgWorkers
+            .get(&mut conn, capability.worker_id())
+            .await
+            .map_err(unavailable)?,
+    )?;
     let stale = || Status::failed_precondition("job attempt is no longer current");
     let id = JobId::new(i64::try_from(job).map_err(|_| stale())?);
     let inputs = PgBuildJobs
@@ -225,6 +219,75 @@ pub(crate) async fn authorize(
         Use::Commit => {}
     }
     Ok(Authorized { inputs, capability })
+}
+
+/// Authorizes the live typed lease, never a package lease, and reads its pinned membership.
+pub(crate) async fn authorize_yocto_result(
+    g: &Gateway,
+    metadata: &MetadataMap,
+    job: u64,
+    attempt: u32,
+    lease_id: u64,
+) -> Result<Vec<YoctoJobUnit>, Status> {
+    let identity = g.0.auth.authenticate(metadata).await?;
+    let capability = verified_job(g, metadata, job, attempt)?;
+    let stale = || Status::failed_precondition("Yocto result lease is not current");
+    capability
+        .ensure_lease(job, attempt, lease_id)
+        .map_err(|_| stale())?;
+
+    let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
+    ensure_worker(
+        &identity,
+        PgWorkers
+            .get(&mut conn, capability.worker_id())
+            .await
+            .map_err(unavailable)?,
+    )?;
+    let id = JobId::new(i64::try_from(job).map_err(|_| stale())?);
+    // The regular assignment issuer only sees package jobs. A signed lease for
+    // this typed job can only come from the Yocto assignment path.
+    let assignment = PgBuildJobs
+        .yocto_job(&mut conn, id)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| Status::permission_denied("result lease does not grant Yocto submission"))?;
+    if assignment.job.attempt.get() != attempt
+        || assignment.lease_id.map(|lease| lease.get()) != Some(lease_id)
+        || !matches!(
+            assignment.state,
+            BuildJobState::Dispatched | BuildJobState::Building
+        )
+    {
+        return Err(stale());
+    }
+    results::job_units(&mut conn, id).await.map_err(unavailable)
+}
+
+fn verified_job(
+    g: &Gateway,
+    metadata: &MetadataMap,
+    job: u64,
+    attempt: u32,
+) -> Result<VerifiedCapability, Status> {
+    let rejected = || Status::unauthenticated("valid job capability required");
+    let raw = auth::metadata_value(metadata, CAPABILITY_METADATA_KEY).ok_or_else(rejected)?;
+    let now = unix_seconds(g.0.clock.now())?;
+    let capability = g.0.keys.verify(raw, now).map_err(|_| rejected())?;
+    capability
+        .ensure_job(job, attempt)
+        .map_err(|_| Status::permission_denied("capability does not grant this access"))?;
+    Ok(capability)
+}
+
+fn ensure_worker(identity: &auth::Identity, worker: Option<Worker>) -> Result<(), Status> {
+    if worker.is_some_and(|worker| worker.auth_subject == identity.subject) {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "capability does not grant this access",
+        ))
+    }
 }
 
 pub(crate) fn unix_seconds(date: OffsetDateTime) -> Result<u64, Status> {
@@ -258,6 +321,7 @@ fn claims(
         }],
         binaries: binary_grants(buildinfo)?,
         project_boot_capable,
+        ..CapabilityClaims::default()
     })
 }
 

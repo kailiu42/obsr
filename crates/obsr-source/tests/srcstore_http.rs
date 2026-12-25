@@ -812,8 +812,7 @@ fn credentials() -> (
                     package: PACKAGE.into(),
                     srcmd5: SRCMD5.into(),
                 }],
-                binaries: vec![],
-                project_boot_capable: false,
+                ..CapabilityClaims::default()
             })
             .expect("issue fixture capability")
     };

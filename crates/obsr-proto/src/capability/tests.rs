@@ -9,7 +9,7 @@ use super::{
     AccessDenied, CapabilityKeyring, CapabilitySigner, CapabilityToken, IssueError, KeyError,
     MalformedCapability, StorageAccess, VerifyError,
 };
-use crate::worker::v1::{BinaryGrant, CapabilityClaims, SourceGrant};
+use crate::worker::v1::{BinaryGrant, CacheGrant, CapabilityClaims, LayerGrant, SourceGrant};
 
 const KID: &str = "vector";
 const NEXT_KID: &str = "next";
@@ -59,6 +59,8 @@ fn claims() -> CapabilityClaims {
             arch: "x86_64".into(),
         }],
         project_boot_capable: false,
+        layers: Vec::new(),
+        caches: Vec::new(),
     }
 }
 
@@ -124,6 +126,72 @@ fn project_boot_grant_is_signed_and_does_not_expand_storage_scope() {
         }),
         Err(AccessDenied)
     );
+}
+
+#[test]
+fn yocto_grants_are_exact_and_legacy_grants_do_not_imply_access() {
+    let claims = CapabilityClaims {
+        layers: vec![LayerGrant {
+            project: "Demo:Core".into(),
+            snapshot_id: 17,
+        }],
+        caches: vec![
+            CacheGrant {
+                domain: 1,
+                read: true,
+                write: false,
+            },
+            CacheGrant {
+                domain: 2,
+                read: false,
+                write: true,
+            },
+        ],
+        ..claims()
+    };
+    let token = signer().issue(&claims).expect("issue Yocto grants");
+    let keys = keyring();
+    let legacy = keys.verify(TOKEN, NOW).expect("verify old token");
+    let current = keys.verify(token.as_str(), NOW).expect("verify new token");
+    for (access, allowed) in [
+        (
+            StorageAccess::ReadLayer {
+                project: "Demo:Core",
+                snapshot_id: 17,
+            },
+            true,
+        ),
+        (
+            StorageAccess::ReadLayer {
+                project: "Other:Core",
+                snapshot_id: 17,
+            },
+            false,
+        ),
+        (
+            StorageAccess::ReadLayer {
+                project: "Demo:Core",
+                snapshot_id: 18,
+            },
+            false,
+        ),
+        (StorageAccess::ReadCache { domain: 1 }, true),
+        (StorageAccess::WriteCache { domain: 1 }, false),
+        (StorageAccess::ReadCache { domain: 2 }, false),
+        (StorageAccess::WriteCache { domain: 2 }, true),
+        (StorageAccess::ReadCache { domain: 3 }, false),
+        (StorageAccess::WriteCache { domain: 3 }, false),
+    ] {
+        assert_eq!(legacy.authorize(&access), Err(AccessDenied), "{access:?}");
+        assert_eq!(current.authorize(&access).is_ok(), allowed, "{access:?}");
+    }
+    let old_access = StorageAccess::ReadSource {
+        project: "Demo:Core",
+        package: "pkg",
+        srcmd5: SOURCE_MD5,
+    };
+    assert_eq!(legacy.authorize(&old_access), Ok(()));
+    assert_eq!(current.authorize(&old_access), Ok(()));
 }
 
 #[test]
@@ -303,7 +371,7 @@ fn issuer_and_verifier_enforce_claim_limits() {
             package: "s".into(),
             srcmd5: "m".into(),
         };
-        128
+        64
     ];
     boundary.binaries = vec![
         BinaryGrant {
@@ -311,7 +379,22 @@ fn issuer_and_verifier_enforce_claim_limits() {
             repository: "r".into(),
             arch: "a".into(),
         };
-        128
+        64
+    ];
+    boundary.layers = vec![
+        LayerGrant {
+            project: "p".into(),
+            snapshot_id: 1,
+        };
+        64
+    ];
+    boundary.caches = vec![
+        CacheGrant {
+            domain: 1,
+            read: true,
+            write: false,
+        };
+        64
     ];
     let issued = signer
         .issue(&boundary)
@@ -319,7 +402,7 @@ fn issuer_and_verifier_enforce_claim_limits() {
     assert!(keyring.verify(issued.as_str(), NOW).is_ok());
 
     type ClaimsMutation = fn(&mut CapabilityClaims);
-    let invalid_claims: [(&str, ClaimsMutation); 6] = [
+    let invalid_claims: [(&str, ClaimsMutation); 9] = [
         ("zero job", |claims| claims.job_id = 0),
         ("zero attempt", |claims| claims.attempt = 0),
         ("zero lease", |claims| claims.lease_id = 0),
@@ -327,8 +410,13 @@ fn issuer_and_verifier_enforce_claim_limits() {
             claims.not_after = NOW - 1
         }),
         ("TTL above 24h", |claims| claims.not_after += 1),
+        ("invalid snapshot", |claims| {
+            claims.layers[0].snapshot_id = 0
+        }),
+        ("invalid domain", |claims| claims.caches[0].domain = 0),
+        ("no cache access", |claims| claims.caches[0].read = false),
         ("combined grant count above 256", |claims| {
-            claims.binaries.push(claims.binaries[0].clone());
+            claims.caches.push(claims.caches[0]);
         }),
     ];
     for (kind, invalidate) in invalid_claims {

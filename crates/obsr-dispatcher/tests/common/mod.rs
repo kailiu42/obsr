@@ -247,6 +247,7 @@ pub fn failed_result(assignment: &AssignJob) -> CommitResultRequest {
         files: Vec::new(),
         telemetry: None,
         boot_failure: None,
+        yocto_output: None,
     }
 }
 

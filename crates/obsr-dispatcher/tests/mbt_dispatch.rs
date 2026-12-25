@@ -1106,6 +1106,7 @@ impl Trace {
                     ..v1::ResourceTelemetry::default()
                 }),
                 boot_failure: None,
+                yocto_output: None,
             },
             testing::WORKER_BEARER,
             Some(&a.capability),

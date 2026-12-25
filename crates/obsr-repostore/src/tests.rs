@@ -593,13 +593,12 @@ fn capability(lease: JobLease, age: u64, attempt_offset: u32) -> CapabilityToken
             worker_id: "worker".into(),
             issued_at: now,
             not_after: now + 300,
-            sources: vec![],
             binaries: vec![BinaryGrant {
                 project: PROJECT.into(),
                 repository: REPO.into(),
                 arch: ARCH.into(),
             }],
-            project_boot_capable: false,
+            ..CapabilityClaims::default()
         })
         .expect("valid capability")
 }

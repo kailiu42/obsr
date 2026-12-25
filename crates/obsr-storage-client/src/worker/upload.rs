@@ -16,7 +16,7 @@ use url::Url;
 
 use super::{CapabilitySource, DataPlaneError, Retry, WorkerDataPlane, decimal};
 use crate::routes::{UploadRouteError, worker_result_url};
-use crate::v1::MAX_UPLOAD_CHUNK_BYTES;
+use crate::v1::{MAX_UPLOAD_CHUNK_BYTES, lower_hex};
 
 const UPLOAD_CLOCK_SKEW: u64 = 30;
 const PREFIX_READ_BYTES: u64 = 64 * 1024;
@@ -353,16 +353,6 @@ fn upload_offset(headers: &HeaderMap) -> Result<Option<u64>, DataPlaneError> {
         return Err(DataPlaneError::Protocol);
     }
     decimal(value).map(Some).ok_or(DataPlaneError::Protocol)
-}
-
-fn lower_hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        hex.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        hex.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    hex
 }
 
 #[cfg(test)]
