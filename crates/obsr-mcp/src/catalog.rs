@@ -71,7 +71,7 @@ impl Kind {
             Self::String => value.as_str().filter(|s| bounded(s)).map(str::to_owned),
             Self::Opaque => value
                 .as_str()
-                .filter(|s| s.len() <= MAX_OPAQUE as usize && bounded(s))
+                .filter(|s| !s.is_empty() && s.len() <= MAX_OPAQUE as usize && !s.contains('\0'))
                 .map(str::to_owned),
             Self::List => {
                 let items = value.as_array()?;
@@ -478,6 +478,17 @@ fn limit_text(text: &mut String, remaining: &mut usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_download_handle_still_enforces_its_own_bounds() {
+        for invalid in [
+            String::new(),
+            "h\0".into(),
+            "h".repeat(MAX_OPAQUE as usize + 1),
+        ] {
+            assert_eq!(Kind::Opaque.encode(&json!(invalid)), None);
+        }
+    }
 
     #[test]
     fn about_context_budget_reserves_metadata_and_does_not_split_utf8() {
