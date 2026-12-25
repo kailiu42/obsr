@@ -301,9 +301,15 @@ pub fn settle<'a>(
     }
 
     let mut units: BTreeMap<_, AppliedUnit<'_>> = BTreeMap::new();
-    for member in job.plan.topological() {
-        let name = &member.unit;
-        let (Some(&report), Some(expected)) = (reports.get(name), job.expected.get(name)) else {
+    for wanted in current
+        .plan
+        .topological()
+        .filter(|unit| unit.skip_reason.is_none())
+    {
+        let (Some((&name, &report)), Some(expected)) = (
+            reports.get_key_value(&wanted.unit),
+            job.expected.get(&wanted.unit),
+        ) else {
             continue;
         };
         let actual = match report {
@@ -312,9 +318,6 @@ pub fn settle<'a>(
                 actual_signature, ..
             } => actual_signature.as_ref(),
             YoctoUnitStatus::Blocked { .. } => None,
-        };
-        let Some(wanted) = current.plan.unit(name).filter(|u| u.skip_reason.is_none()) else {
-            continue;
         };
         if !accepts(job, current, name, actual, &wanted.signature) {
             continue;
@@ -338,21 +341,26 @@ pub fn settle<'a>(
                 actual.or(Some(expected)),
                 None,
             ),
-            YoctoUnitStatus::Blocked { dependency } => {
-                let current_failure = current.plan.unit(dependency).is_some_and(|dep| {
-                    dep.skip_reason.is_none()
-                        && units.get(dependency).map_or_else(
-                            || {
-                                current
-                                    .history
-                                    .get(dependency)
-                                    .and_then(|h| h.failed.as_ref())
-                                    == Some(&dep.signature)
-                            },
-                            |result| result.failure_signature == Some(&dep.signature),
-                        )
-                });
-                if current_failure {
+            YoctoUnitStatus::Blocked { .. } => {
+                let blocker = wanted
+                    .dependencies
+                    .iter()
+                    .filter(|&dependency| {
+                        current.plan.unit(dependency).is_some_and(|dep| {
+                            dep.skip_reason.is_none()
+                                && units.get(dependency).map_or_else(
+                                    || {
+                                        current
+                                            .history
+                                            .get(dependency)
+                                            .and_then(|h| h.failed.as_ref())
+                                    },
+                                    |result| result.failure_signature,
+                                ) == Some(&dep.signature)
+                        })
+                    })
+                    .min();
+                if let Some(dependency) = blocker {
                     (
                         Status::with_details(
                             Code::Blocked,
@@ -365,7 +373,7 @@ pub fn settle<'a>(
                     (
                         Status::with_details(
                             Code::Failed,
-                            format!("blocking dependency {dependency} is not failed"),
+                            "no dependency has failed at its current signature",
                         ),
                         Some(expected),
                         None,

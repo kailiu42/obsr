@@ -45,6 +45,10 @@ impl Default for PlanLimits {
 pub struct PlanContext {
     /// Included source trees indexed by their project names.
     pub layers: BTreeMap<ProjectName, LayerSnapshot>,
+    /// Regular files removed in this plan's revision comparison, keyed by layer.
+    ///
+    /// Derive these records from the compared snapshots, never from the planner report.
+    pub removed_files: BTreeMap<ProjectName, BTreeSet<LayerPath>>,
     /// Already resolved `AUTOREV` revisions keyed by BitBake `PN`.
     pub resolved_autorev: BTreeMap<String, CommitSha>,
     /// Configured BitBake targets, including any `:do_…` selectors.
@@ -276,9 +280,14 @@ fn validate_unit(unit: &YoctoPlanUnit, context: &PlanContext) -> Result<(), Plan
         for direct in &reason.direct {
             let valid = match direct {
                 YoctoDirectCause::Variable { name } => !name.trim().is_empty(),
-                YoctoDirectCause::File { layer, .. } => {
-                    // A changed file may have been deleted from the current tree.
-                    context.layers.contains_key(layer)
+                YoctoDirectCause::File { layer, path } => {
+                    context.layers.get(layer).is_some_and(|snapshot| {
+                        snapshot.regular_files.contains(path)
+                            || context
+                                .removed_files
+                                .get(layer)
+                                .is_some_and(|paths| paths.contains(path))
+                    })
                 }
                 YoctoDirectCause::Dependency { .. } => continue, // Checked against indexed edges.
             };
