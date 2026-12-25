@@ -384,8 +384,8 @@ and POST requests to `_buildinfo` return HTTP 503.
 
 Set `mcp.cursor_keys_file` to a mounted file with one to four distinct,
 independently generated 32-byte keys, encoded as standard or URL-safe base64
-with or without padding. Separate the keys with whitespace. Use a file mode
-such as `0400` or `0600`; group and other users must have no permissions.
+with or without padding. Separate the keys with whitespace. Use mode `0400`,
+or `0440` for Kubernetes mounts readable by the pod's `fsGroup`.
 The setting is optional and has no default key. You can override the file
 path with `OBSR__MCP__CURSOR_KEYS_FILE`, but cannot supply the keys inline
 in YAML or through the environment. Do not reuse Web UI session or operation

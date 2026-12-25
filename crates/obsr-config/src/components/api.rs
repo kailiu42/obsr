@@ -203,7 +203,7 @@ struct CursorKeyFile(Result<CursorKeys, KeyRingError>);
 
 impl<'de> Deserialize<'de> for CursorKeyFile {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let file = PrivateFileSecret::deserialize_owner_only(deserializer)?;
+        let file = PrivateFileSecret::deserialize(deserializer)?;
         // Keep only the decoded keys. Report format errors in semantic validation
         // so path-only checks don't look at the loader's empty file placeholder.
         Ok(Self(

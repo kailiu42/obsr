@@ -437,15 +437,25 @@ fn cursor_keys_reject_inline_values_in_yaml_and_environment() {
 }
 
 #[test]
-fn cursor_key_files_must_not_be_accessible_to_group_or_other_users() {
+fn cursor_key_files_allow_fs_group_but_not_other_users() {
     let encoded = STANDARD.encode(CURRENT);
-    for mode in [0o440, 0o404] {
+    for mode in [0o400, 0o440] {
+        let file = mount(&encoded, mode);
+        let api = load_api(Some(&listener_with_key_file(file.path())), &["obsr-api"])
+            .expect("load a private cursor key file, including a Kubernetes fsGroup mount");
+        let keys = api
+            .mcp
+            .and_then(|mcp| mcp.cursor_keys())
+            .expect("load cursor keys");
+        assert_eq!(keys.issuing(), &CURRENT);
+    }
+    for mode in [0o404, 0o444] {
         let file = mount(&encoded, mode);
         let error = load_api(Some(&listener_with_key_file(file.path())), &["obsr-api"])
-            .expect_err("reject cursor key accessible to group or others");
+            .expect_err("reject cursor key accessible to other users");
         assert_cursor_issue(
             &error,
-            "secret file must not grant group or other users permissions",
+            "secret file must not grant permissions to other users",
             &[&encoded],
         );
     }
@@ -465,7 +475,7 @@ fn path_only_cursor_validation_skips_contents_and_permissions_but_checks_paths()
         ),
         (
             publicly_readable.path(),
-            "secret file must not grant group or other users permissions",
+            "secret file must not grant permissions to other users",
         ),
     ] {
         let (_file, mut options) = api_options(
