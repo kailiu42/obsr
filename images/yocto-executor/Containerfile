@@ -51,7 +51,12 @@ RUN --mount=type=secret,id=bootstrap-ca \
     }; \
     mkdir -p /opt/obsr; \
     checkout "$OE_CORE_REPOSITORY" "$OE_CORE_COMMIT" /opt/obsr/oe-core; \
-    checkout "$BITBAKE_REPOSITORY" "$BITBAKE_COMMIT" /opt/obsr/bitbake
+    mkdir /snapshot; \
+    checkout "$BITBAKE_REPOSITORY" "$BITBAKE_COMMIT" /snapshot/source; \
+    printf '%s\n' "$BITBAKE_COMMIT" >/snapshot/commit
+
+FROM scratch AS bitbake-snapshot
+COPY --from=upstream /snapshot/ /
 
 FROM host-tools AS executor
 ARG RELEASE
@@ -60,8 +65,8 @@ ARG BITBAKE_COMMIT
 LABEL org.opencontainers.image.title="OBSR Yocto executor" \
       org.opencontainers.image.version="${RELEASE}" \
       org.obsr.yocto.oe-core="${OE_CORE_COMMIT}" \
-      org.obsr.yocto.bitbake="${BITBAKE_COMMIT}"
-COPY --from=upstream /opt/obsr/ /opt/obsr/
+      org.obsr.yocto.bitbake-reference="${BITBAKE_COMMIT}"
+COPY --from=upstream /opt/obsr/oe-core/ /opt/obsr/oe-core/
 COPY runner/ /opt/obsr/runner/
 COPY guest/init /opt/obsr/guest/init
 RUN set -eu; \
@@ -70,7 +75,7 @@ RUN set -eu; \
     groupadd --gid 1000 obsr; \
     useradd --uid 1000 --gid 1000 --home-dir /obsr/work --no-create-home obsr; \
     mkdir -p /obsr/layers /obsr/downloads /obsr/artifacts /obsr/previous \
-        /obsr/parse-cache /obsr/proxy /obsr/sockets /obsr/work; \
+        /obsr/parse-cache /obsr/proxy /obsr/sockets /obsr/work /obsr/bitbake; \
     chown 1000:1000 /obsr/work; \
     printf '%s\n' "$RELEASE" >/opt/obsr/release
 

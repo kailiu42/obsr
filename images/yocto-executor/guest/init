@@ -36,7 +36,7 @@ read -r -a cmdline < /proc/cmdline
 for arg in "${cmdline[@]}"; do
     case "$arg" in
         obsr.mode=*) mode=${arg#*=} ;;
-        obsr.share=layers|obsr.share=downloads|obsr.share=previous)
+        obsr.share=layers|obsr.share=downloads|obsr.share=previous|obsr.share=bitbake)
             share=${arg#*=}
             mount -t virtiofs -o ro,nodev,nosuid "obsr-$share" "/obsr/$share"
             ;;

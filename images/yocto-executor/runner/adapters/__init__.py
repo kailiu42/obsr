@@ -13,8 +13,6 @@ from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
-SIGGEN = "bb.parse.siggen"
-
 
 def evaluate(d, expression, data):
     """Read live server state through the Tinfoil datastore connector.
@@ -84,28 +82,60 @@ def dependency_tree(t, targets, task):
             raise RuntimeError(f"BitBake dependency graph failed: {message}")
 
 
-def task_metadata(d, tids, include_files):
-    # Both runqueue versions publish their computed hashes on the server's
-    # siggen. Scarthgap's getTaskSignatures command omits dependency recipes and
-    # nostamp tasks; its output is not a substitute for this closure.
-    hashes, setscene, files = evaluate(
-        d,
-        f"[[{SIGGEN}.get_unihash(tid) for tid in arg[0]], "
-        f"[tid for tid in arg[0] if tid in {SIGGEN}.setscenetasks], "
-        f"dict((tid, [path for path, _ in {SIGGEN}.file_checksum_values.get(tid, [])]) "
-        "for tid in arg[0]) if arg[1] else None]",
-        [tids, include_files],
-    )
-    return dict(zip(tids, hashes, strict=True)), set(setscene), files
+def prepare_plan(t, s):
+    evaluate(t.config_data,
+             "(__import__('sys').path.insert(0, arg), "
+             "__import__('adapters.recipe_cache', fromlist=['install']).install())[1]",
+             str(Path(__file__).resolve().parents[1]))
+    persist = s.request.get("cache", {}).get("parse", False)
+    t.run_command("obsrPreparePlan", s.release, s.expected, s.request.get("revisions", {}), persist)
 
 
-def dump_sigdata(d, fn, paths):
-    evaluate(
-        d,
-        f"[{SIGGEN}.dump_sigtask(arg[0], task, path, "
-        "'customfile:' + d.getVar('STAMP')) for task, path in arg[1]]",
-        [fn, paths],
-    )
+def wait_for_plan_cache(t):
+    from bb import command
+
+    if t.run_command("obsrWaitForPlanCache", handle_events=False) is not True:
+        raise RuntimeError("BitBake did not start waiting for the recipe cache")
+    while True:
+        message = t.wait_event(120)
+        if message is None:
+            raise RuntimeError("timed out waiting for BitBake's recipe cache")
+        if isinstance(message, command.CommandCompleted):
+            return
+        if isinstance(message, command.CommandFailed):
+            raise RuntimeError(f"BitBake could not finish the recipe cache: {message.error}")
+        if isinstance(message, command.CommandExit):
+            raise RuntimeError(f"BitBake recipe cache command exited: {message}")
+        if isinstance(message, logging.LogRecord):
+            logger.handle(message)
+
+
+def plan_metadata(t, files, details, attribution):
+    error, metadata = t.run_command("obsrPlanMetadata", files, details, attribution)
+    if error:
+        raise ValueError(error)
+    return metadata
+
+
+def dump_sigdata(t, outputs):
+    # Each upstream dump starts a compressor. Bound work per synchronous
+    # command, including the case of a single recipe with many tasks.
+    limit = 128
+    batch = {}
+    remaining = limit
+    for fn, paths in outputs.items():
+        start = 0
+        while start < len(paths):
+            count = min(len(paths) - start, remaining)
+            batch[fn] = paths if count == len(paths) else paths[start:start + count]
+            start += count
+            remaining -= count
+            if not remaining:
+                t.run_command("obsrDumpPlanSigdata", batch)
+                batch = {}
+                remaining = limit
+    if batch:
+        t.run_command("obsrDumpPlanSigdata", batch)
 
 
 def _probe_sstate(entries):
@@ -129,18 +159,9 @@ def missing_sstate(d, archives):
     """Check real archive paths without modifying the cache or following redirects."""
     if not archives:
         return set()
-    paths = evaluate(
-        d,
-        "[(lambda shared: (d.getVar('NATIVELSBSTRING') + '/' "
-        "if hashfn[0] == 'True' and not shared else '') "
-        "+ generate_sstatefn(hashfn[2 if shared else 1], unihash, task, False, d))"
-        "(task in ('fetch', 'unpack', 'patch', 'populate_lic', 'preconfigure') and hashfn[2]) "
-        "for _, hashfn, task, unihash in arg]",
-        archives,
-    )
     local = Path(d.getVar("SSTATE_DIR"))
     absent = []
-    for (tid, *_), path in zip(archives, paths, strict=True):
+    for tid, path in archives:
         relative = PurePosixPath(path)
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError("BitBake produced a nonrelative sstate path")

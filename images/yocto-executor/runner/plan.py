@@ -8,7 +8,10 @@ import json
 from pathlib import Path
 import re
 
-from adapters import compare_sigfiles
+from adapters import (
+    compare_sigfiles, dependency_tree, dump_sigdata, missing_sstate, plan_metadata,
+    prepare_plan, wait_for_plan_cache,
+)
 
 
 PREVIOUS = Path("/obsr/previous")
@@ -33,7 +36,7 @@ def _flavor(base, flavor):
     return f"{base}{'-' if ':' in base else ':'}{flavor}"
 
 
-def _identity(pn, variant, inherits, d):
+def _identity(pn, variant, inherits, bpn):
     if variant.startswith("multilib:"):
         ml = variant.split(":", 1)[1]
         return _flavor(pn.removeprefix(ml + "-"), ml)
@@ -42,7 +45,7 @@ def _identity(pn, variant, inherits, d):
     if variant == "nativesdk" or "nativesdk" in inherits:
         return _flavor(pn.removeprefix("nativesdk-"), "nativesdk")
     if variant:
-        return _flavor(d.getVar("BPN"), variant.replace(":", "-"))
+        return _flavor(bpn, variant.replace(":", "-"))
     return pn
 
 
@@ -84,7 +87,7 @@ def _excluded(t, s, mc, name):
 def _event_graph(t, s, targets, default_task):
     """Retry an unresolved group individually so a good target is not lost."""
     def generate(group):
-        tree, missing, absent, dangling = s.adapter.dependency_tree(
+        tree, missing, absent, dangling = dependency_tree(
             t, [target_argument(target) for target in group], default_task,
         )
         if dangling:
@@ -249,9 +252,9 @@ def _scheduling_dependencies(tree, owners, edges):
     return result
 
 
-def _recipes(s, t, tree, deps, unihashes, setscene, details):
+def _recipes(s, t, tree, deps, details):
     from bb.cache import virtualfn2realfn
-    from sources import download_requirements, verify_revisions
+    from sources import download_requirements
 
     tids = {}
     reports = {}
@@ -262,31 +265,25 @@ def _recipes(s, t, tree, deps, unihashes, setscene, details):
     for tid in deps:
         fn, task = tid.rsplit(":", 1)
         files[fn].append(task)
-    archives = []
-    for info in tree.get("pn", {}).values():
-        fn = info["filename"]
+    metadata, unihashes, archives, checksums = plan_metadata(
+        t, dict(files), details, details and bool(s.request.get("previous")),
+    )
+    by_file = {info["filename"]: info for info in tree["pn"].values()}
+    outputs = defaultdict(list)
+    for fn, tasks in files.items():
+        pn, bpn, appended, sources = metadata[fn]
         realfile, variant, mc = virtualfn2realfn(fn)
         project, path = _source(s, realfile)
-        d = t.parse_recipe_file(fn)
-        s.validate(d, recipe=True)
-        pn = d.getVar("PN")
-        inherits = {Path(name).stem for name in info["inherits"] or ()}
-        base = _identity(pn, variant, inherits, d)
+        inherits = {Path(name).stem for name in by_file[fn]["inherits"] or ()}
+        base = _identity(pn, variant, inherits, bpn)
         if mc:
             base = _flavor(base, f"mc-{mc}")
         appends = [
             {"layer": layer, "path": append}
-            for layer, append in (_source(s, name) for name in t.get_file_appends(realfile, mc))
+            for layer, append in (_source(s, name) for name in appended)
         ]
-        needed = []
-        if "do_fetch" in files[fn]:
-            if details:
-                needed = download_requirements(s, d)
-            else:
-                verify_revisions(s, d)
-        outputs = []
-        archive_spec = (d.getVar("BB_HASHFILENAME") or "").split(" ", 2) if details else []
-        for task in files[fn]:
+        needed = download_requirements(s, sources) if sources else []
+        for task in tasks:
             sdk = SDK_TASKS.get(task)
             unit = _flavor(base, sdk) if sdk else base
             if not UNIT.fullmatch(unit) or not TASK.fullmatch(task):
@@ -307,14 +304,10 @@ def _recipes(s, t, tree, deps, unihashes, setscene, details):
             if details:
                 output = s.tmp / "obsr-sigdata" / unit / (task + ".sigdata")
                 paths[unit][task] = output
-                outputs.append((task, str(output)))
-                if tid in setscene:
-                    if len(archive_spec) != 3:
-                        raise ValueError(f"invalid BB_HASHFILENAME for setscene task {tid}")
-                    archives.append((tid, archive_spec, task.removeprefix("do_"), unihashes[tid]))
-        if outputs:
-            s.adapter.dump_sigdata(d, fn, outputs)
-    for tid in s.adapter.missing_sstate(t.config_data, archives):
+                outputs[fn].append((task, str(output)))
+    if outputs:
+        dump_sigdata(t, dict(outputs))
+    for tid in missing_sstate(t.config_data, archives):
         unit, task = tids[tid]
         reports[unit]["missing_sstate"].append(task)
     edges = {unit: set() for unit in reports}
@@ -326,7 +319,7 @@ def _recipes(s, t, tree, deps, unihashes, setscene, details):
         report["signature"] = unit_signature(signatures[unit])
         report["dependencies"] = sorted(scheduled[unit])
         report["missing_sstate"].sort()
-    return reports, tids, paths, edges
+    return reports, tids, paths, edges, checksums
 
 
 def _previous_file(path):
@@ -470,16 +463,14 @@ def snapshot(s, targets=None, *, details=False):
         if not task.startswith("do_"):
             task = "do_" + task
         if targets:
+            prepare_plan(t, s)
             tree, skips = _event_graph(t, s, targets, task)
+            if s.request.get("cache", {}).get("parse"):
+                wait_for_plan_cache(t)
             deps = _by_task(tree)
             if deps:
-                unihashes, setscene, checksums = s.adapter.task_metadata(
-                    t.config_data, list(deps), details and bool(s.request.get("previous"))
-                )
-                reports, tids, paths, edges = _recipes(
-                    s, t, tree, deps, unihashes, setscene, details,
-                )
-                for tid, files in (checksums or {}).items():
+                reports, tids, paths, edges, checksums = _recipes(s, t, tree, deps, details)
+                for tid, files in checksums.items():
                     for filename in files:
                         try:
                             inputs[tids[tid][0]].add(_source(s, filename))

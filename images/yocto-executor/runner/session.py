@@ -18,7 +18,7 @@ TOKEN = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9_.+-]*")
 PROJECT = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9_.+:-]*")
 TARGET = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9_./+:-]*")
 COMMIT = re.compile(r"[0-9a-f]{40}")
-RELEASES = {"kirkstone", "scarthgap"}
+RELEASES = {"kirkstone": ("2", "0"), "scarthgap": ("2", "8")}
 PORTS = {"sstate": 18080, "hashserv": 18686, "prserv": 18585}
 ASSIGNMENT = re.compile(r"^\s*([\w:+.${}-]+)(?:\[[^]]+\])?\s*(?:[:+?.]?=|=\+|=\.)", re.M)
 PROXY_CA = OBS / "proxy/ca.pem"
@@ -92,6 +92,51 @@ def mount_type(path):
     return None
 
 
+def bitbake_source(snapshot, commit):
+    if not mount_type(snapshot) or not os.statvfs(snapshot).f_flag & os.ST_RDONLY:
+        raise ValueError("mount the selected BitBake snapshot read-only at /obsr/bitbake")
+    marker = snapshot / "commit"
+    if marker.is_symlink() or not marker.is_file():
+        raise ValueError("BitBake snapshot commit marker is missing")
+    if marker.read_text(encoding="ascii").strip() != commit:
+        raise ValueError("BitBake snapshot commit does not match bitbake_commit")
+    source = snapshot / "source"
+    if source.resolve() != source or not (source / "bin/bitbake").is_file() \
+            or not (source / "lib/bb/tinfoil.py").is_file():
+        raise ValueError("BitBake snapshot source tree is incomplete")
+    return source
+
+
+def validate_datastore(data, expected, top, revisions, *, recipe=False):
+    """Check the active datastore, not just the configuration file."""
+    for key, value in expected.items():
+        actual = data.getVar(key)
+        if key == "BBLAYERS":
+            actual = " ".join((actual or "").split())
+        elif key == "BB_HASHSERVE" and value == "auto":
+            if actual == f"unix://{top}/hashserve.sock":
+                continue
+        elif key == "UNINATIVE_URL":
+            value = value.replace("${UNINATIVE_VERSION}", data.getVar("UNINATIVE_VERSION"))
+        elif recipe and key == "PARALLEL_MAKE" and not actual:
+            # Recipes may intentionally use an empty value to disable parallel make.
+            continue
+        if (actual or "") != value:
+            # Metadata can contain credentials; never print its proposed value.
+            raise ValueError(f"OBSR-managed variable overridden: {key}")
+    if any(data.getVar(key) for key in
+           ("BB_HASHSERVE_UPSTREAM", "BB_HASHSERVE_USERNAME", "BB_HASHSERVE_PASSWORD")):
+        raise ValueError("OBSR-managed hashserv credentials or upstream overridden")
+    inherited = set((data.getVar("INHERIT") or "").split())
+    if not {"own-mirrors", "uninative", "create-spdx"} <= inherited:
+        raise ValueError("OBSR-managed INHERIT classes removed")
+    if recipe:
+        pn = data.getVar("PN")
+        revision = revisions.get(pn)
+        if revision is not None and data.getVar("SRCREV") != revision:
+            raise ValueError(f"OBSR-managed variable overridden: SRCREV:pn-{pn}")
+
+
 class Session:
     def __init__(self, release, mode, request):
         self.release = token(release, TOKEN, "release")
@@ -101,7 +146,7 @@ class Session:
                 or request["schema_version"] != 1:
             raise ValueError("expected numeric schema_version 1")
         allowed = {"schema_version", "core_project", "targets", "layers", "machine", "distro",
-                   "local_conf", "jobs", "cache", "revisions", "proxy", "proxy_ca"}
+                   "local_conf", "jobs", "cache", "revisions", "proxy", "proxy_ca", "bitbake_commit"}
         allowed.update({"plan": {"previous"}, "build": {"units"}, "fetch": {"downloads"}}
                        .get(mode, ()))
         if extra := request.keys() - allowed:
@@ -113,7 +158,7 @@ class Session:
         self.mirror = OBS / "downloads"
         self.dl = self.top / "downloads"
         self.artifacts = self.top / "artifacts"
-        self.bindir = TOOL / "bitbake/bin"
+        self.bitbake_commit = token(request.get("bitbake_commit"), COMMIT, "bitbake_commit")
         self.conf = self.top / "conf/obsr-managed.conf"
         self.layers = self._layers()
         targets = request.get("targets")
@@ -186,7 +231,8 @@ class Session:
             raise ValueError("jobs must be a positive integer")
         def endpoint(name, default):
             return f"127.0.0.1:{PORTS[name]}" if name in self.relays else default
-        parse_cache = OBS / "parse-cache" if cache.get("parse") else self.top / "parse-cache"
+        parse_cache = (OBS / "parse-cache" / self.bitbake_commit
+                       if cache.get("parse") else self.top / "parse-cache")
         return {
             "BBLAYERS": " ".join(str(path) for _, _, path in self.layers),
             "MACHINE": token(self.request.get("machine"), TOKEN, "MACHINE"),
@@ -245,33 +291,8 @@ class Session:
         self.conf.write_text("\n".join(managed) + "\n", encoding="utf-8")
 
     def validate(self, data, recipe=False):
-        """Check the active datastore, not just the configuration file."""
-        for key, expected in self.expected.items():
-            actual = data.getVar(key)
-            if key == "BBLAYERS":
-                actual = " ".join((actual or "").split())
-            elif key == "BB_HASHSERVE" and expected == "auto":
-                if actual == f"unix://{self.top}/hashserve.sock":
-                    continue
-            elif key == "UNINATIVE_URL":
-                expected = expected.replace("${UNINATIVE_VERSION}", data.getVar("UNINATIVE_VERSION"))
-            elif recipe and key == "PARALLEL_MAKE" and not actual:
-                # Recipes may intentionally use an empty value to disable parallel make.
-                continue
-            if (actual or "") != expected:
-                # Metadata can contain credentials; never print its proposed value.
-                raise ValueError(f"OBSR-managed variable overridden: {key}")
-        if any(data.getVar(key) for key in
-               ("BB_HASHSERVE_UPSTREAM", "BB_HASHSERVE_USERNAME", "BB_HASHSERVE_PASSWORD")):
-            raise ValueError("OBSR-managed hashserv credentials or upstream overridden")
-        inherited = set((data.getVar("INHERIT") or "").split())
-        if not {"own-mirrors", "uninative", "create-spdx"} <= inherited:
-            raise ValueError("OBSR-managed INHERIT classes removed")
-        if recipe and self.mode != "resolve":
-            pn = data.getVar("PN")
-            revision = self.request.get("revisions", {}).get(pn)
-            if revision is not None and data.getVar("SRCREV") != revision:
-                raise ValueError(f"OBSR-managed variable overridden: SRCREV:pn-{pn}")
+        revisions = self.request.get("revisions", {}) if self.mode != "resolve" else {}
+        validate_datastore(data, self.expected, self.top, revisions, recipe=recipe)
 
     @contextlib.contextmanager
     def activate(self):
@@ -283,6 +304,8 @@ class Session:
             raise RuntimeError("BitBake needs a fresh work directory")
         if not self.mirror.is_dir():
             raise RuntimeError("download mirror must be mounted")
+        source = bitbake_source(OBS / "bitbake", self.bitbake_commit)
+        self.bindir = source / "bin"
         if self.request.get("cache", {}).get("parse") and not (OBS / "parse-cache").is_dir():
             raise RuntimeError("parse cache directory is missing")
         home = self.top / "home"
@@ -311,7 +334,11 @@ class Session:
         os.environ.clear()
         os.environ.update(env)
         os.chdir(self.top)
-        sys.path.insert(0, str(TOOL / "bitbake/lib"))
+        sys.path.insert(0, str(source / "lib"))
+        from bb import __version__
+
+        if tuple(__version__.split(".")[:2]) != RELEASES[self.release]:
+            raise ValueError(f"BitBake snapshot is not compatible with {self.release}")
         self.adapter = importlib.import_module(f"adapters.{self.release}")
         with contextlib.ExitStack() as cleanup:
             relays = {}
@@ -338,9 +365,10 @@ class Session:
             self.validate(handle.config_data)
             yield handle
 
-    def run(self, *args, check=False, capture=False):
+    def run(self, *args, check=False, capture=False, extra_conf=()):
+        config = [arg for path in (self.conf, *extra_conf) for arg in ("-R", str(path))]
         return subprocess.run(
-            [str(self.bindir / "bitbake"), "-R", str(self.conf), *args],
+            [str(self.bindir / "bitbake"), *config, *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE if capture else sys.stderr,
             stderr=subprocess.STDOUT,

@@ -5,9 +5,12 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
+import subprocess
+import tarfile
 import tempfile
 from urllib.parse import urlsplit, urlunsplit
 
@@ -207,8 +210,8 @@ def resolve(s):
             with s.tinfoil(extra_conf=(pins,)) as pinned:
                 for pn, filename, scopes in affected:
                     d = pinned.parse_recipe_file(filename)
-                    for fetch_scope, resolved in scopes:
-                        _check_pin(d, pn, fetch_scope, resolved, revisions[pn])
+                    for scope, original in zip((d.createCopy(), _fetch_scope(d)), scopes):
+                        _check_pin(s, scope, pn, original, revisions[pn])
     return {"schema_version": 1, "revisions": revisions}
 
 
@@ -218,56 +221,52 @@ def _resolve_candidates(s, t, candidates):
     recipes = t.cooker.recipecaches[""].pkg_pn
     for pn in sorted(candidates):
         # Pinning is by PN, so versions of the same recipe must agree.
+        versions = []
         for filename in sorted(recipes.get(pn, ())):
             d = t.parse_recipe_file(filename)
             s.validate(d, recipe=True)
-            scopes = []
-            for fetch_scope in (False, True):
-                src = _fetch_scope(d) if fetch_scope else d.createCopy()
-                resolved = _resolve_recipe(s, src, pn, revisions)
-                if resolved:
-                    scopes.append((fetch_scope, resolved))
-            if scopes:
-                affected.append((pn, filename, scopes))
+            scopes = [_recipe_revisions(s, scope, pn) for scope in (d.createCopy(), _fetch_scope(d))]
+            for sources in scopes:
+                for var, selector, commit in sources.values():
+                    if selector != "AUTOINC":
+                        continue
+                    if var.startswith("SRCREV_") or not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
+                        raise ValueError(f"{pn}: cannot freeze {var} with SRCREV:pn-{pn}")
+                    if revisions.setdefault(pn, commit) != commit:
+                        raise ValueError(f"{pn}: AUTOREV resolved to different commits")
+            versions.append((pn, filename, scopes))
+        if pn in revisions:
+            affected.extend(versions)
     return revisions, affected
 
 
-def _resolve_recipe(s, d, pn, revisions):
+def _recipe_revisions(s, d, pn):
     # Git requires this context marker for symbolic refs even when PV has no SRCPV.
     d.setVar("__BBSEENSRCREV" if s.release == "kirkstone" else "__BBSRCREV_SEEN", "1")
-    resolved, selectors = {}, {}
+    revisions, selectors = {}, {}
     for url in _source_urls(d):
         inputs = _revision_inputs(d, pn, url, selectors)
-        if not any(rev == "AUTOINC" for _, rev in inputs.values()):
-            continue
         ud = _fetchdata(d, pn, url, inputs, resolving=True)
-        if not ud.method.supports_srcrev():
-            continue
-        for name, (var, rev) in inputs.items():
-            if rev != "AUTOINC":
-                continue
-            commit = ud.revisions[name]
-            if var.startswith("SRCREV_") or not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
-                raise ValueError(f"{pn}: cannot freeze {var} with SRCREV:pn-{pn}")
-            if revisions.setdefault(pn, commit) != commit:
-                raise ValueError(f"{pn}: AUTOREV resolved to different commits")
-            resolved[url, name] = commit
-    return resolved
+        if ud.method.supports_srcrev():
+            for name, (var, selector) in inputs.items():
+                revisions[url, name] = var, selector, ud.revisions[name]
+    return revisions
 
 
-def _check_pin(d, pn, fetch_scope, resolved, commit):
+def _check_pin(s, d, pn, original, commit):
     pin = f"SRCREV:pn-{pn}"
-    if fetch_scope:
-        d = _fetch_scope(d)
     if d.getVar(pin) != commit:
         raise ValueError(f"{pn}: recipe overrides {pin}; AUTOREV cannot be frozen")
-    urls, selectors = set(_source_urls(d)), {}
-    for url, name in resolved:
-        if url not in urls:
-            raise ValueError(f"{pn}: {pin} changes the effective AUTOREV source URI")
-        var, rev = _revision_inputs(d, pn, url, selectors)[name]
-        if rev != commit:
-            raise ValueError(f"{pn}: {var} overrides the fixed revision from {pin}")
+    pinned = _recipe_revisions(s, d, pn)
+    if pinned.keys() != original.keys():
+        raise ValueError(f"{pn}: {pin} changes the effective SCM source URIs")
+    for source, (var, selector, revision) in original.items():
+        _, new_selector, new_revision = pinned[source]
+        if new_selector == "AUTOINC":
+            raise ValueError(f"{pn}: {var} still selects AUTOREV with {pin}")
+        if new_revision != revision or (selector == "AUTOINC" and new_selector != commit):
+            kind = "resolved" if selector == "AUTOINC" else "fixed"
+            raise ValueError(f"{pn}: {pin} changes the {kind} revision selected by {var}")
 
 
 def _source_uri(url):
@@ -286,33 +285,112 @@ def _requirement(filename, url, sha256=None):
     return requirement
 
 
-def _download_candidates(s, d):
+def _git_archives(ud):
+    archives = []
+    for filename in ud.mirrortarballs:
+        worktree = ud.shallow and filename == ud.shallowtarball and not ud.bareclone
+        refs = "refs/remotes/origin" if worktree else "refs/heads"
+        revisions = tuple(
+            (ud.revisions[name], None if ud.nobranch else f"{refs}/{ud.branches[name]}")
+            for name in ud.names
+        )
+        archives.append((filename, worktree, revisions))
+    return tuple(archives)
+
+
+def _git_archive_has_revisions(root, archive, scratch):
+    filename, worktree, revisions = archive
+    # Only materialize Git's data, not its configuration, hooks, alternates,
+    # or worktree. The archive and its refs must be usable without network.
+    with tempfile.TemporaryDirectory(dir=scratch) as temp:
+        repo = Path(temp)
+        (repo / "refs").mkdir()
+        (repo / "objects").mkdir()
+        try:
+            with tarfile.open(root / filename, "r|gz") as stream:
+                for member in stream:
+                    path = PurePosixPath(member.name)
+                    parts = path.parts
+                    if path.is_absolute() or ".." in parts:
+                        return False
+                    if worktree:
+                        if parts[:1] != (".git",):
+                            continue
+                        parts = parts[1:]
+                    if not parts or member.isdir():
+                        continue
+                    if not (
+                        parts in {("HEAD",), ("packed-refs",), ("shallow",)}
+                        or parts[:1] == ("refs",)
+                        or len(parts) == 3 and parts[0] == "objects" and parts[1] != "info"
+                    ):
+                        continue
+                    if not member.isfile():
+                        return False
+                    dest = repo.joinpath(*parts)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with stream.extractfile(member) as blob, dest.open("wb") as output:
+                        shutil.copyfileobj(blob, output)
+        except (tarfile.TarError, EOFError):
+            return False
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "--no-replace-objects", f"--git-dir={repo}", *args],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode == 0
+
+        return all(
+            git("merge-base", "--is-ancestor", revision, ref) if ref
+            else git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
+            for revision, ref in revisions
+        )
+
+
+def source_descriptors(s, d):
+    """Capture source metadata without inspecting the current download mirror."""
     candidates = {}
     for url, ud in _sources(s, d):
         if ud.type == "gitsm":
             raise ValueError(f"{d.getVar('PN')}: gitsm:// has implicit sources not declared in SRC_URI")
-        if ud.mirrortarballs:
+        if ud.type == "git":
             primary = (
                 ud.shallowtarball
-                if getattr(ud, "shallow", False) and ud.write_shallow_tarballs
+                if ud.shallow and ud.write_shallow_tarballs
                 else ud.mirrortarballs[-1]
             )
-            present = any(_file(s.mirror, name) for name in ud.mirrortarballs)
             requirement = _requirement(primary, url)
+            archives = _git_archives(ud)
+        elif ud.mirrortarballs:
+            requirement = _requirement(ud.mirrortarballs[-1], url)
+            archives = ()
         else:
             filename = _filename(s.dl, ud.localpath)
             requirement = _requirement(filename, url, ud.sha256_expected)
-            present = _file(s.mirror, filename)
-        candidate = url, requirement, present
+            archives = ()
+        candidate = url, requirement, archives
         if candidates.setdefault(requirement["filename"], candidate) != candidate:
             raise ValueError(f'conflicting SRC_URI entries for {requirement["filename"]}')
     return candidates
 
 
-def download_requirements(s, d):
+def _mirror_has_download(s, filename, archives):
+    if archives:
+        # BitBake uses the first available archive, preferring the shallow
+        # archive to the full one. A stale shallow archive masks the full one.
+        for archive in archives:
+            if _file(s.mirror, archive[0]):
+                return _git_archive_has_revisions(s.mirror, archive, s.top)
+        return False
+    return _file(s.mirror, filename)
+
+
+def download_requirements(s, descriptors):
     """Describe downloads missing from the immutable mirror, in filename order."""
-    candidates = _download_candidates(s, d)
-    return [candidates[name][1] for name in sorted(candidates) if not candidates[name][2]]
+    return [
+        requirement for name, (_, requirement, archives) in sorted(descriptors.items())
+        if not _mirror_has_download(s, name, archives)
+    ]
 
 
 def _uninative(s, d):
@@ -395,7 +473,7 @@ def _temporary_class(root, name, body, conf):
     return config
 
 
-def _fetch_recipe(s, recipe, pn, urls, config_dir):
+def _fetch_recipe(s, recipe, pn, urls, skip_git_premirror, config_dir):
     selection = config_dir / "selected.json"
     selection.write_text(json.dumps(sorted(urls)), encoding="utf-8")
     config = _temporary_class(
@@ -417,6 +495,13 @@ def _fetch_recipe(s, recipe, pn, urls, config_dir):
         '    for name in ("BB_STRICT_CHECKSUM", "BB_GENERATE_MIRROR_TARBALLS"):\n'
         '        if d.getVar(name) != "1":\n'
         '            bb.fatal("Effective do_fetch must set %s = 1" % name)\n'
+        # BitBake accepts a shallow tarball by name before checking the commit.
+        f'    if {skip_git_premirror!r}:\n'
+        '        mirror = d.getVar("SOURCE_MIRROR_URL")\n'
+        '        for name in ("PREMIRRORS", "MIRRORS"):\n'
+        '            rules = bb.fetch2.mirror_from_string(d.getVar(name))\n'
+        '            d.setVar(name, "\\n".join(" ".join(rule) for rule in rules\n'
+        '                      if rule != ("git://.*/.*", mirror)))\n'
         '    d.setVar("SRC_URI", " ".join(url for url in urls if url in selected))\n'
         '}\n',
         'INHERIT:remove = "uninative"\n',
@@ -447,6 +532,7 @@ def fetch(s):
     outputs = {}
     jobs = []
     requested = {}
+    git_outputs = {}
     with s.tinfoil(config_only=not any(pn and items for pn, items in selection.items())) as t:
         uninative = None
         for pn, requirements in sorted(selection.items()):
@@ -457,14 +543,15 @@ def fetch(s):
                 d = t.parse_recipe_file(recipe)
                 if d.getVar("PN") != pn:
                     raise ValueError(f"{pn}: fetch selection must use the recipe PN")
-                candidates = _download_candidates(s, d)
+                candidates = source_descriptors(s, d)
             else:
                 expected = _uninative(s, t.config_data)
                 candidates = (
-                    {expected["filename"]: (None, expected, bool(_file(s.mirror, expected["filename"])))}
+                    {expected["filename"]: (None, expected, ())}
                     if expected else {}
                 )
             urls = set()
+            skip_git_premirror = False
             for requirement in requirements:
                 filename = requirement.get("filename") if isinstance(requirement, dict) else None
                 candidate = candidates.get(filename) if isinstance(filename, str) else None
@@ -472,21 +559,32 @@ def fetch(s):
                     raise ValueError(f"{pn}: requested download does not match the recipe: {filename!r}")
                 if requested.setdefault(filename, requirement) != requirement:
                     raise ValueError(f"conflicting requests for {filename}")
-                url, _, present = candidate
-                if present:
+                url, _, archives = candidate
+                if _mirror_has_download(s, filename, archives):
                     continue
                 outputs[filename] = requirement
+                if archives:
+                    git_outputs.setdefault(filename, set()).update(
+                        archive for archive in archives if archive[0] == filename
+                    )
+                    if len(archives) > 1 and _file(s.mirror, archives[0][0]):
+                        skip_git_premirror = True
                 if pn:
                     urls.add(url)
                 else:
                     uninative = requirement
             if urls:
-                jobs.append((pn, recipe, urls))
+                jobs.append((pn, recipe, urls, skip_git_premirror))
         if uninative:
             _fetch_uninative(s, t.config_data, uninative)
 
     if jobs:
         with tempfile.TemporaryDirectory(dir=s.top) as config_dir:
-            for pn, recipe, urls in jobs:
-                _fetch_recipe(s, recipe, pn, urls, Path(config_dir))
+            for pn, recipe, urls, skip_git_premirror in jobs:
+                _fetch_recipe(s, recipe, pn, urls, skip_git_premirror, Path(config_dir))
+    for filename, archives in git_outputs.items():
+        if not _file(s.dl, filename) or not all(
+            _git_archive_has_revisions(s.dl, archive, s.top) for archive in archives
+        ):
+            raise ValueError(f"fetched Git archive is missing required revisions: {filename}")
     return {"schema_version": 1, "downloads": [_report(s, outputs[name]) for name in sorted(outputs)]}

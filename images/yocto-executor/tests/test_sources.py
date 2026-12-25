@@ -2,13 +2,15 @@
 
 import hashlib
 from pathlib import Path
+import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
-from sources import _report, uninative_requirement, verify_uninative
+from sources import _report, download_requirements, uninative_requirement, verify_uninative
 
 
 class DownloadTests(unittest.TestCase):
@@ -16,7 +18,7 @@ class DownloadTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         root = Path(scratch.name)
-        self.session = SimpleNamespace(mirror=root / "mirror", dl=root / "downloads")
+        self.session = SimpleNamespace(top=root, mirror=root / "mirror", dl=root / "downloads")
         self.session.mirror.mkdir()
         self.session.dl.mkdir()
 
@@ -82,3 +84,36 @@ class DownloadTests(unittest.TestCase):
         for disallowed in ("archive.done", "archive.lock", "archive.tmp", "git2/archive"):
             with self.subTest(disallowed=disallowed), self.assertRaisesRegex(ValueError, "path"):
                 _report(self.session, {**requirement, "filename": disallowed})
+
+    def test_git_mirror_checks_every_revision_and_its_branch(self):
+        repo = self.session.top / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+        git("init", "-q", "-b", "main")
+        commit = ("-c", "user.name=Contract", "-c", "user.email=contract@invalid",
+                  "commit", "--allow-empty", "-qm")
+        git(*commit, "first")
+        first = git("rev-parse", "HEAD")
+        git("checkout", "-qb", "other")
+        git(*commit, "second")
+        second = git("rev-parse", "HEAD")
+        git("repack", "-ad")
+        git("pack-refs", "--all")
+        filename = "git2_repo.tar.gz"
+        with tarfile.open(self.session.mirror / filename, "w:gz") as archive:
+            archive.add(repo / ".git", arcname=".")
+        origin = "git://example.com/repo;name=src,aux;branch=main,other"
+        requirement = {"filename": filename, "source_uri": origin}
+
+        def downloads(*revisions):
+            archives = ((filename, False, revisions),)
+            return download_requirements(self.session, {filename: (origin, requirement, archives)})
+
+        self.assertEqual(downloads((first, "refs/heads/main"), (second, "refs/heads/other")), [])
+        self.assertEqual(downloads((first, "refs/heads/main"), (second, None)), [])
+        self.assertEqual(downloads((first, "refs/heads/main"), (second, "refs/heads/main")),
+                         [requirement])
+        self.assertEqual(downloads((first, "refs/heads/main"), ("f" * 40, None)), [requirement])

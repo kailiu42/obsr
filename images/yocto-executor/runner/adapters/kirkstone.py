@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """BitBake 2.0 and kirkstone metadata."""
 
-from . import dependency_tree, dump_sigdata, missing_sstate, task_metadata
-
 
 def skipped_recipes(t, mc):
     from bb.cache import virtualfn2realfn

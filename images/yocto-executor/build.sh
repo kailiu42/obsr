@@ -59,16 +59,21 @@ build() (
     work=$(mktemp -d "$output/.$release.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
 
-    podman build --platform linux/amd64 --pull=missing \
+    args=(--platform linux/amd64 --pull=missing
         --secret "id=bootstrap-ca,src=$ca" \
         --build-arg "BASE_IMAGE=$BASE_IMAGE" --build-arg "APT_SNAPSHOT=$APT_SNAPSHOT" \
         --build-arg "KERNEL_ABI=$KERNEL_ABI" --build-arg "KERNEL_PACKAGE_VERSION=$KERNEL_PACKAGE_VERSION" \
         --build-arg "OE_CORE_REPOSITORY=$OE_CORE_REPOSITORY" --build-arg "OE_CORE_COMMIT=$oe_core" \
         --build-arg "BITBAKE_REPOSITORY=$BITBAKE_REPOSITORY" --build-arg "BITBAKE_COMMIT=$bitbake" \
-        --build-arg "RELEASE=$release" --iidfile "$work/image.id" --tag "$image" "$here"
+        --build-arg "RELEASE=$release")
+    podman build "${args[@]}" --iidfile "$work/image.id" --tag "$image" "$here"
     image_id=$(<"$work/image.id")
     podman save --format oci-archive --output "$work/image.oci.tar" "$image"
     rm -- "$work/image.id"
+    podman build "${args[@]}" --target bitbake-snapshot \
+        --output "type=local,dest=$work/snapshot" "$here"
+    tar -C "$work/snapshot" -cf "$work/bitbake.tar" commit source
+    rm -rf -- "$work/snapshot"
 
     # Read the very same merged OCI layers, in Podman's UID mapping. mke2fs -d
     # keeps numeric owners, symlinks, hardlinks and xattrs without starting OCI.
@@ -129,6 +134,7 @@ manifest = {
     "apt_snapshot": snapshot,
     "oe_core_commit": oe_core,
     "bitbake_commit": bitbake,
+    "bitbake_snapshot": artifact("bitbake.tar"),
     "oci": {**artifact(archive), "image": image, "digest": digest, "config_digest": config_digest},
     "guest": {
         "kernel_abi": kernel,

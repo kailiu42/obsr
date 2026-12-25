@@ -8,17 +8,26 @@ case "${1:-}" in
 esac
 [ "${2:---network=none}" = --network=none ] || exit 2
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-cd "$here/../.."
 : "${YOCTO_OUTPUT:=$here/out}"
 : "${YOCTO_TEST_MIRROR:?set to a seed mirror with the verified uninative archive for this release}"
-manifest="$YOCTO_OUTPUT/$release/manifest.json"
-image=$(jq -er '.oci.image' "$manifest")
+manifest="$(realpath -- "$YOCTO_OUTPUT")/$release/manifest.json"
+mirror=$(realpath -- "$YOCTO_TEST_MIRROR")
 config=$(jq -er '.oci.config_digest' "$manifest")
-local_id=$(podman image inspect --format '{{.Id}}' "$image")
-[ "${local_id#sha256:}" = "${config#sha256:}" ]
+bitbake_commit=$(jq -er '.bitbake_commit' "$manifest")
+(
+    cd "$(dirname -- "$manifest")"
+    jq -er '[.oci, .bitbake_snapshot, .guest.kernel, .guest.initramfs, .guest.rootfs][]
+            | "\(.sha256)  \(.file)"' manifest.json | sha256sum -c
+    podman load --input "$(jq -er .oci.file manifest.json)"
+)
 
 scratch=$(mktemp -d "${YOCTO_TEST_WORKDIR:-$here}/.contract.XXXXXX")
+scratch=$(realpath -- "$scratch")
 trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/bitbake"
+tar -xf "$(dirname -- "$manifest")/$(jq -er .bitbake_snapshot.file "$manifest")" \
+    -C "$scratch/bitbake"
+cd "$here/../.."
 target=$(cargo metadata --locked --no-deps --format-version=1 | jq -er .target_directory)
 model=$(jq -Rn --arg path "$PWD/crates/obsr-model" '$path')
 validator=$(jq -Rn --arg path "$here/tests/validate_wire.rs" '$path')
@@ -44,4 +53,4 @@ validator=$(jq -ers \
     '[.[] | select(.reason == "compiler-artifact") | .executable | select(. != null)] | last' \
     "$scratch/cargo.json")
 ln -s "$validator" "$scratch/validate-wire"
-python3 "$here/tests/contract.py" "${config#sha256:}" "$scratch" "$YOCTO_TEST_MIRROR"
+python3 "$here/tests/contract.py" "${config#sha256:}" "$scratch" "$mirror" "$bitbake_commit"

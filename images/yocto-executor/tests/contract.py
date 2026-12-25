@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the real pinned BitBake in an isolated OCI executor."""
 
+from contextlib import contextmanager
 import hashlib
 from functools import partial
 from graphlib import TopologicalSorter
@@ -15,6 +16,8 @@ import subprocess
 import sys
 from threading import Thread
 
+from source_contract import source_contract
+
 
 HERE = Path(__file__).resolve().parent
 
@@ -28,7 +31,7 @@ class CacheHandler(SimpleHTTPRequestHandler):
 
 
 class Contract:
-    def __init__(self, image, scratch, mirror):
+    def __init__(self, image, scratch, mirror, bitbake_commit):
         self.image = image
         self.scratch = scratch
         self.mirror = mirror
@@ -36,18 +39,20 @@ class Contract:
         self.cache.mkdir()
         self.request = {
             "schema_version": 1,
+            "bitbake_commit": bitbake_commit,
             "machine": "qemux86-64",
             "layers": [{"project": "Test:Layer", "mount": "test", "subdir": "."}],
             "cache": {"parse": True},
             "local_conf": ('require conf/multilib.conf\nMULTILIBS = "multilib:lib32"\n'
-                           'DEFAULTTUNE:virtclass-multilib-lib32 = "x86"\n'),
+                           'DEFAULTTUNE:virtclass-multilib-lib32 = "x86"\n'
+                           'INHERIT += "obsr-parse-probe"\n'),
             "targets": ["obsr-parent:obsr_report", "obsr-leaf-native:obsr_report",
                         "lib32-obsr-leaf:obsr_report", "obsr-skip"],
             "jobs": 2,
         }
 
     def invoke(self, name, layer, mode="plan", error=None, mirror=None, previous_dir=None,
-               socket_dir=None, **overrides):
+               socket_dir=None, mount_bitbake=True, timeout=180, **overrides):
         work = self.scratch / name
         work.mkdir()
         request = self.request | overrides
@@ -66,18 +71,22 @@ class Contract:
             command += ["-v", f"{previous_dir}:/obsr/previous:ro"]
         if socket_dir is not None:
             command += ["-v", f"{socket_dir}:/obsr/sockets:ro"]
+        if mount_bitbake:
+            command += ["-v", f"{self.scratch / 'bitbake'}:/obsr/bitbake:ro"]
         command += [self.image, mode]
         with (work / "runner.log").open("wb") as log:
             result = subprocess.run(command, input=json.dumps(request).encode(),
-                                    stdout=subprocess.PIPE, stderr=log, timeout=180)
+                                    stdout=subprocess.PIPE, stderr=log, timeout=timeout)
         log = (work / "runner.log").read_text(errors="replace")
         if error is not None:
             if result.returncode == 0 or result.stdout or not re.search(error, log, re.I):
                 raise AssertionError(f"{name}: expected clean failure matching {error!r}\n{log}")
+            print(f"{name}: expected rejection", flush=True)
             return None, log
         if result.returncode != 0:
             raise AssertionError(f"{name}: runner exited {result.returncode}\n{log}")
         subprocess.run([self.scratch / "validate-wire", mode], input=result.stdout, check=True)
+        print(f"{name}: report decoded", flush=True)
         return json.loads(result.stdout), log
 
     def snapshot(self, src, name):
@@ -99,6 +108,10 @@ class Contract:
         leaf.write_text(old.replace('"hello"', '"changed"', 1))
         changed, log = self.invoke("leaf-changed", edited)
         assert re.search(r"\b[1-9]\d* cached,\s*1 parsed\b", log), log
+        # The event is emitted for all finalizations, including any explicit
+        # parseRecipeFile calls after the dependency graph was generated.
+        parses = (self.scratch / "leaf-changed/recipe-parses").read_text().splitlines()
+        assert parses and all(name.endswith("/obsr-leaf.bb") for name in parses), parses
         assert signatures(changed)["obsr-leaf"] != signatures(baseline)["obsr-leaf"]
         assert signatures(changed)["obsr-parent"] != signatures(baseline)["obsr-parent"]
 
@@ -135,7 +148,18 @@ class Contract:
 
         self.invoke("managed-override", layer, error=r"OBSR-managed.*BB_NO_NETWORK",
                     local_conf=self.request["local_conf"] + 'BB_NO_NETWORK = "0"\n')
+        self.invoke("concurrency-in-signature", layer,
+                    error=r"obsr-threads.*do_obsr_report.*BB_NUMBER_THREADS",
+                    targets=["obsr-threads:obsr_report"])
+        self.invoke("parallel-in-signature", layer,
+                    error=r"obsr-threads.*do_obsr_parallel.*PARALLEL_MAKE",
+                    local_conf=self.request["local_conf"] +
+                    'BB_BASEHASH_IGNORE_VARS:remove = "PARALLEL_MAKE"\n',
+                    targets=["obsr-threads:obsr_parallel"])
         self.invoke("invalid-version", layer, error=r"schema_version", schema_version=2)
+        self.invoke("missing-bitbake", layer, error=r"mount the selected BitBake", mount_bitbake=False)
+        self.invoke("wrong-bitbake", layer, error=r"does not match bitbake_commit",
+                    bitbake_commit="0" * 40)
         self.invoke("invalid-path", layer, error=r"layer subdir",
                     layers=[{"project": "Test:Layer", "mount": "test", "subdir": "../etc"}])
         bad = self.scratch / "empty-mirror"
@@ -158,6 +182,7 @@ class Contract:
         statuses = {unit["unit"]: unit["status"]["code"] for unit in built["units"]}
         assert statuses == {"obsr-leaf": "succeeded", "obsr-fail": "failed",
                             "obsr-blocked": "blocked"}, statuses
+        self.image_build(layer)
 
         deployed, _ = self.invoke("deploy", layer, "build", targets=["obsr-deploy:deploy"])
         [artifact] = deployed["artifacts"]
@@ -165,16 +190,70 @@ class Contract:
         assert artifact["unit"] == "obsr-deploy" and payload == b"deploy payload\n"
         assert artifact["size"] == len(payload) and artifact["sha256"] == hashlib.sha256(payload).hexdigest()
         self.restore_sstate(layer, deployed)
+        self.native_pair(layer)
         self.invoke("unowned", layer, "build", targets=["obsr-unowned:obsr_report"],
                     error=r"unattributed|unowned|ownership|not-in-a-manifest")
 
         self.autorev(layer)
+        source_contract(self, layer)
         self.spdx_image_and_sdk(layer)
 
-    def restore_sstate(self, layer, cold):
-        socket_dir = self.scratch / "sockets"
+    def image_build(self, layer):
+        partial, _ = self.invoke(
+            "image-rootfs-partial", layer, "build", local_conf="",
+            targets=["obsr-image:rootfs", "obsr-nostamp:obsr_report",
+                     "obsr-fail:obsr_report", "obsr-blocked:obsr_report"],
+        )
+        units = {item["unit"]: item["status"] for item in partial["units"]}
+        assert {unit: status["code"] for unit, status in units.items()} == {
+            "obsr-image": "succeeded", "obsr-nostamp": "succeeded",
+            "obsr-fail": "failed", "obsr-blocked": "blocked",
+        }, units
+        assert units["obsr-blocked"]["dependency"] == "obsr-fail"
+        hash_file = self.scratch / "image-rootfs-partial/nostamp-unihash"
+        task_hash = hash_file.read_text().strip()
+        signature = hashlib.sha256(json.dumps([["do_obsr_report", task_hash]],
+                                              separators=(",", ":")).encode()).hexdigest()
+        assert units["obsr-nostamp"]["actual_signature"] == signature, units["obsr-nostamp"]
+        assert {(artifact["unit"], Path(artifact["path"]).name)
+                for artifact in partial["artifacts"]} == {
+            ("obsr-image", "license.manifest"), ("obsr-image", "package.manifest"),
+        }, partial
+        complete, _ = self.invoke("image-complete", layer, "build", local_conf="",
+                                  targets=["obsr-image:populate_lic_deploy"])
+        assert all(unit["status"]["code"] == "succeeded" for unit in complete["units"]), complete
+        names = {Path(artifact["path"]).name for artifact in complete["artifacts"]}
+        assert names >= {"license.manifest", "package.manifest", "image_license.manifest"}, names
+        assert any(name.endswith(".elf") for name in names), names
+
+    def native_pair(self, layer):
+        targets = ["obsr-tool-native:deploy"]
+        first, _ = self.invoke("native-first", layer, "build", targets=targets)
+        second, _ = self.invoke("native-second", layer, "build", targets=targets, jobs=8)
+        assert first["artifacts"] == second["artifacts"], (first, second)
+        [artifact] = first["artifacts"]
+        path = artifact["path"]
+        assert Path(path).name == "obsr-native-probe", artifact
+        for name in ("native-first", "native-second"):
+            binary = self.scratch / name / "artifacts" / path
+            dynamic = subprocess.check_output(["readelf", "-d", binary], text=True)
+            runpath = re.search(r"\(RUNPATH\).*\[([^]]+)\]", dynamic)
+            assert runpath and runpath[1].startswith("/obsr/work/tmp/"), dynamic
+            if name == "native-first":
+                expected = runpath[1]
+            else:
+                assert runpath[1] == expected, (runpath[1], expected)
+        with self.sstate_server("native-first") as socket_dir:
+            warm, _ = self.invoke("native-cache-plan", layer, targets=targets, socket_dir=socket_dir,
+                                  cache={"sstate": {"unix": "sstate.sock"}})
+        unit = keyed(warm)["obsr-tool:native"]
+        assert "do_deploy" not in unit.get("missing_sstate", ()), unit
+
+    @contextmanager
+    def sstate_server(self, producer):
+        socket_dir = self.scratch / f"{producer}-sockets"
         socket_dir.mkdir()
-        source = self.scratch / "deploy/sstate-cache"
+        source = self.scratch / producer / "sstate-cache"
         handler = partial(CacheHandler, directory=source)
         # Bind a relative address so a long checkout path cannot exceed sun_path.
         cwd = Path.cwd()
@@ -187,12 +266,16 @@ class Contract:
             serve = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
             serve.start()
             try:
-                warm, log = self.invoke("sstate-restored", layer, "build", socket_dir=socket_dir,
-                                        cache={"sstate": {"unix": "sstate.sock"}},
-                                        targets=["obsr-deploy:deploy"])
+                yield socket_dir
             finally:
                 server.shutdown()
                 serve.join()
+
+    def restore_sstate(self, layer, cold):
+        with self.sstate_server("deploy") as socket_dir:
+            warm, log = self.invoke("sstate-restored", layer, "build", socket_dir=socket_dir,
+                                    cache={"sstate": {"unix": "sstate.sock"}},
+                                    targets=["obsr-deploy:deploy"])
         assert re.search(r"obsr-deploy.*do_deploy_setscene.*Succeeded", log), log
         assert warm["artifacts"] == cold["artifacts"], warm
 
@@ -232,8 +315,10 @@ class Contract:
 
     def spdx_image_and_sdk(self, layer):
         targets = ["core-image-minimal", "core-image-minimal:populate_sdk"]
-        small, _ = self.invoke("spdx-image-sdk-2", layer, targets=targets, jobs=2, local_conf="")
-        large, _ = self.invoke("spdx-image-sdk-16", layer, targets=targets, jobs=16, local_conf="")
+        small, _ = self.invoke("spdx-image-sdk-2", layer, targets=targets, jobs=2, local_conf="",
+                               timeout=300)
+        large, _ = self.invoke("spdx-image-sdk-16", layer, targets=targets, jobs=16, local_conf="",
+                               timeout=300)
         for report in (small, large):
             assert not report.get("skipped_targets"), report.get("skipped_targets")
             units = keyed(report)
@@ -253,6 +338,6 @@ def signatures(report):
 
 
 if __name__ == "__main__":
-    image, scratch, mirror = sys.argv[1:]
-    Contract(image, Path(scratch).resolve(), Path(mirror).resolve()).execute()
+    image, scratch, mirror, bitbake_commit = sys.argv[1:]
+    Contract(image, Path(scratch).resolve(), Path(mirror).resolve(), bitbake_commit).execute()
     print("Offline resolve, plan, fetch and build contracts passed")
