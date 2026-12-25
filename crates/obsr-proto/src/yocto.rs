@@ -1,0 +1,807 @@
+//! Lexical and structural validation for Yocto worker assignments.
+
+use std::collections::HashSet;
+
+use thiserror::Error;
+
+use crate::worker::v1::{
+    YoctoExecution, YoctoInputKind, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoTask,
+};
+
+const DEFAULT_CORE_PROJECT: &str = "obsr:oe-core";
+const MAX_IDENTIFIER_BYTES: usize = 255;
+const MAX_SUBDIR_BYTES: usize = 1024;
+const MAX_LOCAL_CONF_BYTES: usize = 65_536;
+const MAX_TARGETS: usize = 256;
+const MAX_LAYERS: usize = 256;
+const MAX_REVISIONS: usize = 4096;
+const MAX_DOMAINS: usize = 16;
+
+/// A Yocto assignment did not satisfy the worker wire contract.
+///
+/// Errors identify the violated rule without retaining or displaying task data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum YoctoTaskError {
+    /// The task does not use schema version 1.
+    #[error("unsupported Yocto task schema version")]
+    SchemaVersion,
+    /// The plan ID is not positive.
+    #[error("Yocto plan ID must be positive")]
+    PlanId,
+    /// The task mode is unspecified or unknown.
+    #[error("invalid Yocto task mode")]
+    Mode,
+    /// The unit list is empty or contains an empty unit.
+    #[error("Yocto task requires nonempty build units")]
+    EmptyUnits,
+    /// A build unit occurs more than once.
+    #[error("duplicate Yocto build unit")]
+    DuplicateUnit,
+    /// The execution context is absent.
+    #[error("missing Yocto execution context")]
+    MissingExecution,
+    /// The release is unspecified or unknown.
+    #[error("invalid Yocto release")]
+    Release,
+    /// The executor image is not a canonical SHA-256 digest reference.
+    #[error("invalid Yocto executor image digest")]
+    ExecutorImage,
+    /// The context digest is not a lowercase hexadecimal SHA-256.
+    #[error("invalid Yocto context digest")]
+    ContextDigest,
+    /// The BitBake snapshot is absent.
+    #[error("missing Yocto BitBake snapshot")]
+    MissingBitbake,
+    /// The BitBake project identifier is invalid.
+    #[error("invalid Yocto BitBake project")]
+    BitbakeProject,
+    /// The BitBake commit is not a lowercase hexadecimal Git object ID.
+    #[error("invalid Yocto BitBake commit")]
+    BitbakeCommit,
+    /// The BitBake snapshot ID is not positive.
+    #[error("Yocto BitBake snapshot ID must be positive")]
+    BitbakeSnapshotId,
+    /// The machine token is invalid.
+    #[error("invalid Yocto machine")]
+    Machine,
+    /// The distro token is invalid.
+    #[error("invalid Yocto distro")]
+    Distro,
+    /// The local configuration exceeds the UTF-8 byte limit.
+    #[error("Yocto local configuration exceeds 65536 bytes")]
+    LocalConfTooLong,
+    /// The target count is outside the permitted range.
+    #[error("Yocto execution requires between 1 and 256 targets")]
+    TargetCount,
+    /// A BitBake target identifier is invalid.
+    #[error("invalid Yocto target")]
+    Target,
+    /// A target occurs more than once.
+    #[error("duplicate Yocto target")]
+    DuplicateTarget,
+    /// The revision map exceeds the permitted number of entries.
+    #[error("Yocto revision map exceeds 4096 entries")]
+    TooManyRevisions,
+    /// A revision map key is not a valid recipe PN.
+    #[error("invalid Yocto revision recipe name")]
+    RevisionPn,
+    /// A revision map value is not a lowercase hexadecimal Git object ID.
+    #[error("invalid Yocto revision commit")]
+    RevisionCommit,
+    /// The configured core project identifier is invalid.
+    #[error("invalid Yocto core project")]
+    CoreProject,
+    /// The domain chain length is outside the permitted range.
+    #[error("Yocto domain chain requires between 1 and 16 domains")]
+    DomainCount,
+    /// The domain chain contains a nonpositive domain.
+    #[error("Yocto domain chain requires positive IDs")]
+    DomainId,
+    /// A domain occurs more than once in the chain.
+    #[error("duplicate Yocto domain in chain")]
+    DuplicateDomain,
+    /// The layer count exceeds the permitted limit.
+    #[error("Yocto task exceeds 256 layers")]
+    TooManyLayers,
+    /// A layer project identifier is invalid.
+    #[error("invalid Yocto layer project")]
+    LayerProject,
+    /// A layer project occurs more than once.
+    #[error("duplicate Yocto layer project")]
+    DuplicateLayerProject,
+    /// A layer project matches the bundled core project.
+    #[error("Yocto layer project conflicts with the bundled core project")]
+    LayerIsCoreProject,
+    /// A layer commit is not a lowercase hexadecimal Git object ID.
+    #[error("invalid Yocto layer commit")]
+    LayerCommit,
+    /// A layer snapshot ID is not positive.
+    #[error("Yocto layer snapshot ID must be positive")]
+    LayerSnapshotId,
+    /// A layer mount token is invalid.
+    #[error("invalid Yocto layer mount")]
+    LayerMount,
+    /// A layer mount occurs more than once.
+    #[error("duplicate Yocto layer mount")]
+    DuplicateLayerMount,
+    /// A layer subdirectory is not a valid relative path.
+    #[error("invalid Yocto layer subdirectory")]
+    LayerSubdir,
+    /// A cache input's kind is unspecified or unknown.
+    #[error("invalid Yocto cache input kind")]
+    InputKind,
+    /// A cache input does not name a positive domain in the chain.
+    #[error("Yocto cache input must reference a domain in the domain chain")]
+    InputDomain,
+    /// A cache input does not name a safe relative object path.
+    #[error("invalid Yocto cache input path")]
+    InputPath,
+    /// A cache input digest is not a lowercase hexadecimal SHA-256.
+    #[error("invalid Yocto cache input digest")]
+    InputDigest,
+}
+
+/// Validates a decoded schema-1 Yocto task without changing its execution context.
+///
+/// The absent `core_project` is interpreted as `obsr:oe-core` for layer conflict
+/// validation. The domain chain is checked for structure and input membership,
+/// not against actual ancestry. Validation does not authorize cache access,
+/// verify fetched content, or recompute the context digest.
+///
+/// # Errors
+///
+/// Returns [`YoctoTaskError`] for an unsupported schema, missing required data,
+/// or a value that violates the task's syntax, bounds, or consistency rules.
+pub fn validate_task(task: &YoctoTask) -> Result<(), YoctoTaskError> {
+    use YoctoTaskError as E;
+
+    if task.schema_version != 1 {
+        return Err(E::SchemaVersion);
+    }
+    if task.plan_id <= 0 {
+        return Err(E::PlanId);
+    }
+    if !matches!(
+        YoctoMode::try_from(task.mode),
+        Ok(YoctoMode::Batch | YoctoMode::Precise)
+    ) {
+        return Err(E::Mode);
+    }
+    validate_units(&task.units)?;
+
+    let execution = task.execution.as_ref().ok_or(E::MissingExecution)?;
+    let core_project = validate_execution(execution)?;
+    validate_layers(&task.layers, core_project)?;
+
+    for input in &task.inputs {
+        if !matches!(
+            YoctoInputKind::try_from(input.kind),
+            Ok(YoctoInputKind::Sstate
+                | YoctoInputKind::Download
+                | YoctoInputKind::Plan
+                | YoctoInputKind::Attribution)
+        ) {
+            return Err(E::InputKind);
+        }
+        // A validated domain chain contains only positive IDs.
+        if !execution.domain_chain.contains(&input.domain) {
+            return Err(E::InputDomain);
+        }
+        if !is_cache_path(&input.path) {
+            return Err(E::InputPath);
+        }
+        if !is_context_digest(&input.sha256) {
+            return Err(E::InputDigest);
+        }
+    }
+    Ok(())
+}
+
+fn validate_units(units: &[String]) -> Result<(), YoctoTaskError> {
+    use YoctoTaskError as E;
+
+    let Some((first, rest)) = units.split_first() else {
+        return Err(E::EmptyUnits);
+    };
+    if first.is_empty() {
+        return Err(E::EmptyUnits);
+    }
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let mut seen = HashSet::new();
+    seen.insert(first.as_str());
+    for unit in rest {
+        if unit.is_empty() {
+            return Err(E::EmptyUnits);
+        }
+        if !seen.insert(unit.as_str()) {
+            return Err(E::DuplicateUnit);
+        }
+    }
+    Ok(())
+}
+
+fn validate_execution(execution: &YoctoExecution) -> Result<&str, YoctoTaskError> {
+    use YoctoTaskError as E;
+
+    if !matches!(
+        YoctoRelease::try_from(execution.release),
+        Ok(YoctoRelease::Kirkstone | YoctoRelease::Scarthgap)
+    ) {
+        return Err(E::Release);
+    }
+    if !execution
+        .executor_image
+        .strip_prefix("sha256:")
+        .is_some_and(is_context_digest)
+    {
+        return Err(E::ExecutorImage);
+    }
+    if !is_context_digest(&execution.context_digest) {
+        return Err(E::ContextDigest);
+    }
+    let bitbake = execution.bitbake.as_ref().ok_or(E::MissingBitbake)?;
+    if !is_project(&bitbake.project) {
+        return Err(E::BitbakeProject);
+    }
+    if !is_lower_hex(&bitbake.commit, 40) {
+        return Err(E::BitbakeCommit);
+    }
+    if bitbake.snapshot_id <= 0 {
+        return Err(E::BitbakeSnapshotId);
+    }
+    if !is_token(&execution.machine) {
+        return Err(E::Machine);
+    }
+    if !is_token(&execution.distro) {
+        return Err(E::Distro);
+    }
+    if execution.local_conf.len() > MAX_LOCAL_CONF_BYTES {
+        return Err(E::LocalConfTooLong);
+    }
+
+    if !(1..=MAX_TARGETS).contains(&execution.targets.len()) {
+        return Err(E::TargetCount);
+    }
+    let mut targets = HashSet::with_capacity(execution.targets.len());
+    for target in &execution.targets {
+        if !is_identifier(target, b":/")
+            || target.ends_with('/')
+            || target.split('/').any(|segment| segment == "..")
+        {
+            return Err(E::Target);
+        }
+        if !targets.insert(target.as_str()) {
+            return Err(E::DuplicateTarget);
+        }
+    }
+
+    if execution.revisions.len() > MAX_REVISIONS {
+        return Err(E::TooManyRevisions);
+    }
+    for (pn, commit) in &execution.revisions {
+        if !is_token(pn) {
+            return Err(E::RevisionPn);
+        }
+        if !is_lower_hex(commit, 40) {
+            return Err(E::RevisionCommit);
+        }
+    }
+    let core_project = execution
+        .core_project
+        .as_deref()
+        .unwrap_or(DEFAULT_CORE_PROJECT);
+    if !is_project(core_project) {
+        return Err(E::CoreProject);
+    }
+
+    let domains = &execution.domain_chain;
+    if !(1..=MAX_DOMAINS).contains(&domains.len()) {
+        return Err(E::DomainCount);
+    }
+    for (index, domain) in domains.iter().enumerate() {
+        if *domain <= 0 {
+            return Err(E::DomainId);
+        }
+        if domains[..index].contains(domain) {
+            return Err(E::DuplicateDomain);
+        }
+    }
+    Ok(core_project)
+}
+
+fn validate_layers(
+    layers: &[YoctoLayerSnapshot],
+    core_project: &str,
+) -> Result<(), YoctoTaskError> {
+    use YoctoTaskError as E;
+
+    if layers.len() > MAX_LAYERS {
+        return Err(E::TooManyLayers);
+    }
+    let mut projects = HashSet::with_capacity(layers.len());
+    let mut mounts = HashSet::with_capacity(layers.len());
+    for layer in layers {
+        if !is_project(&layer.project) {
+            return Err(E::LayerProject);
+        }
+        if layer.project == core_project {
+            return Err(E::LayerIsCoreProject);
+        }
+        if !projects.insert(layer.project.as_str()) {
+            return Err(E::DuplicateLayerProject);
+        }
+        if !is_lower_hex(&layer.commit, 40) {
+            return Err(E::LayerCommit);
+        }
+        if layer.snapshot_id <= 0 {
+            return Err(E::LayerSnapshotId);
+        }
+        if !is_token(&layer.mount) {
+            return Err(E::LayerMount);
+        }
+        if !mounts.insert(layer.mount.as_str()) {
+            return Err(E::DuplicateLayerMount);
+        }
+        if layer.subdir.len() > MAX_SUBDIR_BYTES
+            || (!layer.subdir.is_empty() && !layer.subdir.split('/').all(is_token))
+        {
+            return Err(E::LayerSubdir);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_context_digest(value: &str) -> bool {
+    is_lower_hex(value, 64)
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn is_token(value: &str) -> bool {
+    is_identifier(value, b"")
+}
+
+fn is_project(value: &str) -> bool {
+    is_identifier(value, b":")
+}
+
+fn is_identifier(value: &str, extra_tail: &[u8]) -> bool {
+    fn base(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+')
+    }
+
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        return false;
+    }
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(base)
+        && bytes.all(|byte| base(byte) || matches!(byte, b'.' | b'-') || extra_tail.contains(&byte))
+}
+
+fn is_cache_path(path: &str) -> bool {
+    // Use the cachestore's decoded relative path convention. The storage client
+    // encodes each segment before appending it to the configured origin.
+    !path.starts_with('-')
+        && !path.chars().any(|ch| ch.is_control() || ch == '\\')
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::v1::{YoctoBitbakeSnapshot, YoctoInputRef};
+    use YoctoTaskError as E;
+
+    fn layer(index: usize) -> YoctoLayerSnapshot {
+        YoctoLayerSnapshot {
+            project: format!("obsr:meta-{index}"),
+            commit: "abc123def0".repeat(4),
+            snapshot_id: 17,
+            mount: format!("meta-{index}"),
+            subdir: "layers/meta-obsr".into(),
+        }
+    }
+
+    fn task() -> YoctoTask {
+        YoctoTask {
+            schema_version: 1,
+            plan_id: 49,
+            mode: YoctoMode::Batch as i32,
+            units: vec!["core-image-minimal:debug+qemu".into(), "sdk@variant".into()],
+            layers: vec![layer(0)],
+            inputs: vec![
+                YoctoInputRef {
+                    domain: 21,
+                    kind: YoctoInputKind::Plan as i32,
+                    path: "plans/49.json".into(),
+                    sha256: "a1".repeat(32),
+                },
+                YoctoInputRef {
+                    domain: 5,
+                    kind: YoctoInputKind::Download as i32,
+                    path: "upstream/src+patch.tar.gz".into(),
+                    sha256: "b2".repeat(32),
+                },
+            ],
+            execution: Some(YoctoExecution {
+                release: YoctoRelease::Scarthgap as i32,
+                executor_image: format!("sha256:{}", "c3".repeat(32)),
+                context_digest: "d4".repeat(32),
+                bitbake: Some(YoctoBitbakeSnapshot {
+                    project: "obsr:bitbake".into(),
+                    commit: "ef12".repeat(10),
+                    snapshot_id: 11,
+                }),
+                machine: "qemux86-64".into(),
+                distro: "poky".into(),
+                local_conf: "PACKAGE_CLASSES = \"package_rpm\"\n".into(),
+                targets: vec!["core-image-minimal".into(), "mc:sdk/firmware".into()],
+                revisions: [("linux-yocto".into(), "abcd1234".repeat(5))].into(),
+                core_project: None,
+                domain_chain: vec![21, 5],
+            }),
+        }
+    }
+
+    fn reject(expected: E, change: impl FnOnce(&mut YoctoTask)) {
+        let mut assignment = task();
+        change(&mut assignment);
+        assert_eq!(validate_task(&assignment), Err(expected));
+    }
+
+    fn execution(task: &mut YoctoTask) -> &mut YoctoExecution {
+        task.execution.as_mut().expect("fixture has execution")
+    }
+
+    fn reject_execution(expected: E, change: impl FnOnce(&mut YoctoExecution)) {
+        reject(expected, |task| change(execution(task)));
+    }
+
+    fn reject_bitbake(expected: E, change: impl FnOnce(&mut YoctoBitbakeSnapshot)) {
+        reject_execution(expected, |exec| {
+            change(exec.bitbake.as_mut().expect("fixture has BitBake"));
+        });
+    }
+
+    fn reject_layer(expected: E, change: impl FnOnce(&mut YoctoLayerSnapshot)) {
+        reject(expected, |task| change(&mut task.layers[0]));
+    }
+
+    #[test]
+    fn accepts_valid_batch_and_minimal_precise_tasks() {
+        let mut batch = task();
+        batch.inputs.extend([
+            YoctoInputRef {
+                domain: 21,
+                kind: YoctoInputKind::Sstate as i32,
+                path: "a0/sstate-linux-yocto.tgz".into(),
+                sha256: "a0".repeat(32),
+            },
+            YoctoInputRef {
+                domain: 5,
+                kind: YoctoInputKind::Attribution as i32,
+                path: "attribution/49.json".into(),
+                sha256: "b9".repeat(32),
+            },
+        ]);
+        assert_eq!(validate_task(&batch), Ok(()));
+
+        let mut precise = task();
+        precise.plan_id = 1;
+        precise.mode = YoctoMode::Precise as i32;
+        precise.units.truncate(1);
+        precise.layers.clear();
+        precise.inputs.clear();
+        let exec = execution(&mut precise);
+        exec.release = YoctoRelease::Kirkstone as i32;
+        exec.machine = "q".into();
+        exec.distro = "+".into();
+        exec.bitbake
+            .as_mut()
+            .expect("fixture has BitBake")
+            .snapshot_id = 1;
+        exec.local_conf.clear();
+        exec.targets = vec!["_".into()];
+        exec.revisions.clear();
+        exec.core_project = Some("o".into());
+        exec.domain_chain = vec![1];
+        assert_eq!(validate_task(&precise), Ok(()));
+    }
+
+    #[test]
+    fn accepts_exact_inclusive_limits() {
+        let mut assignment = task();
+        assignment.layers = (0..256).map(layer).collect();
+        assignment.layers[0].project = "obsr:".to_owned() + &"p".repeat(250);
+        assignment.layers[0].mount = "m".repeat(255);
+        assignment.layers[0].subdir = [
+            "x".repeat(255),
+            "y".repeat(255),
+            "z".repeat(255),
+            "d".repeat(254),
+            "r".into(),
+        ]
+        .join("/");
+        assignment.layers[1].subdir.clear();
+        assignment.layers[1].snapshot_id = 1;
+        let exec = execution(&mut assignment);
+        exec.machine = "m".repeat(255);
+        exec.distro = "d".repeat(255);
+        exec.local_conf = "é".repeat(32_768);
+        exec.targets = (0..255).map(|i| format!("core-image-{i}")).collect();
+        exec.targets.push("x".repeat(255));
+        exec.revisions = (0..4095)
+            .map(|i| (format!("recipe-{i}"), "abcd".repeat(10)))
+            .collect();
+        exec.revisions.insert("p".repeat(255), "1234".repeat(10));
+        exec.core_project = Some("obsr:".to_owned() + &"c".repeat(250));
+        exec.bitbake.as_mut().expect("fixture has BitBake").project =
+            "obsr:".to_owned() + &"b".repeat(250);
+        // Lexical validation does not try to establish actual ancestry or require
+        // IDs to be sorted.
+        exec.domain_chain = (1..=15).rev().chain([21]).collect();
+        assert_eq!(validate_task(&assignment), Ok(()));
+    }
+
+    #[test]
+    fn rejects_invalid_outer_task_fields() {
+        for version in [0, 2] {
+            reject(E::SchemaVersion, |task| task.schema_version = version);
+        }
+        for id in [0, -49] {
+            reject(E::PlanId, |task| task.plan_id = id);
+        }
+        for mode in [YoctoMode::Unspecified as i32, 17] {
+            reject(E::Mode, |task| task.mode = mode);
+        }
+        reject(E::EmptyUnits, |task| task.units.clear());
+        reject(E::EmptyUnits, |task| task.units.push(String::new()));
+        reject(E::DuplicateUnit, |task| {
+            task.units.push("core-image-minimal:debug+qemu".into());
+        });
+        reject(E::MissingExecution, |task| task.execution = None);
+    }
+
+    #[test]
+    fn rejects_invalid_executor_identity_and_bitbake_snapshot() {
+        for release in [YoctoRelease::Unspecified as i32, 99] {
+            reject_execution(E::Release, |exec| exec.release = release);
+        }
+        for image in [
+            "registry.example/obsr/yocto:scarthgap".to_owned(),
+            format!("sha512:{}", "a".repeat(64)),
+            format!("sha256:{}", "a".repeat(63)),
+            format!("sha256:{}X", "a".repeat(63)),
+            format!("sha256:{}", "a".repeat(65)),
+        ] {
+            reject_execution(E::ExecutorImage, |exec| exec.executor_image = image);
+        }
+        for digest in [
+            format!("sha256:{}", "a".repeat(64)),
+            "a".repeat(63),
+            "A".repeat(64),
+            "a".repeat(65),
+        ] {
+            reject_execution(E::ContextDigest, |exec| exec.context_digest = digest);
+        }
+        reject_execution(E::MissingBitbake, |exec| exec.bitbake = None);
+        for project in ["obsr/bitbake".into(), ":bitbake".into(), "b".repeat(256)] {
+            reject_bitbake(E::BitbakeProject, |bitbake| bitbake.project = project);
+        }
+        for commit in [
+            "main".into(),
+            "C".repeat(40),
+            "c".repeat(39),
+            "c".repeat(41),
+        ] {
+            reject_bitbake(E::BitbakeCommit, |bitbake| bitbake.commit = commit);
+        }
+        for id in [0, -11] {
+            reject_bitbake(E::BitbakeSnapshotId, |bitbake| bitbake.snapshot_id = id);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_configuration_targets_and_revisions() {
+        for token in [
+            "".into(),
+            "-qemu".into(),
+            "qemu:arm".into(),
+            "q".repeat(256),
+        ] {
+            reject_execution(E::Machine, |exec| exec.machine = token);
+        }
+        for token in [
+            ".poky".into(),
+            "poky/alt".into(),
+            "pöký".into(),
+            "d".repeat(256),
+        ] {
+            reject_execution(E::Distro, |exec| exec.distro = token);
+        }
+        reject_execution(E::LocalConfTooLong, |exec| {
+            exec.local_conf = "é".repeat(32_768) + "\n";
+        });
+        reject_execution(E::TargetCount, |exec| exec.targets.clear());
+        reject_execution(E::TargetCount, |exec| {
+            exec.targets = (0..257).map(|i| format!("image-{i}")).collect();
+        });
+        for target in [
+            "".into(),
+            "/core-image-minimal".into(),
+            "meta/../core-image-minimal".into(),
+            "meta/..".into(),
+            "mc:alt/core-image-minimal/".into(),
+            "virtual/kernel?pv".into(),
+            "t".repeat(256),
+        ] {
+            reject_execution(E::Target, |exec| exec.targets[0] = target);
+        }
+        reject_execution(E::DuplicateTarget, |exec| {
+            exec.targets.push("mc:sdk/firmware".into());
+        });
+        reject_execution(E::TooManyRevisions, |exec| {
+            exec.revisions = (0..4097)
+                .map(|i| (format!("recipe-{i}"), "abcd".repeat(10)))
+                .collect();
+        });
+        for pn in [
+            "".into(),
+            "virtual/kernel".into(),
+            "python:foo".into(),
+            "p".repeat(256),
+        ] {
+            reject_execution(E::RevisionPn, |exec| {
+                exec.revisions.insert(pn, "abcd".repeat(10));
+            });
+        }
+        for commit in [
+            "AUTOREV".into(),
+            "a".repeat(39),
+            "G".repeat(40),
+            "a".repeat(41),
+        ] {
+            reject_execution(E::RevisionCommit, |exec| {
+                exec.revisions.insert("linux-yocto".into(), commit);
+            });
+        }
+        for core in ["".into(), "obsr/oe-core".into(), "p".repeat(256)] {
+            reject_execution(E::CoreProject, |exec| exec.core_project = Some(core));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_domain_chains_and_input_references() {
+        reject_execution(E::DomainCount, |exec| exec.domain_chain.clear());
+        reject_execution(E::DomainCount, |exec| {
+            exec.domain_chain = (1..=17).collect()
+        });
+        for id in [0, -21] {
+            reject_execution(E::DomainId, |exec| exec.domain_chain.push(id));
+        }
+        reject_execution(E::DuplicateDomain, |exec| exec.domain_chain.push(21));
+
+        for kind in [YoctoInputKind::Unspecified as i32, 37] {
+            reject(E::InputKind, |task| task.inputs[0].kind = kind);
+        }
+        for domain in [0, -21, 4] {
+            reject(E::InputDomain, |task| task.inputs[0].domain = domain);
+        }
+        for path in [
+            "",
+            "/plans/49.json",
+            "//cache.example/plans/49.json",
+            "https://cache.example/plans/49.json",
+            "plans//49.json",
+            "plans/49.json/",
+            "plans/./49.json",
+            "plans/../49.json",
+            "-plans/49.json",
+            "plans\\49.json",
+            "plans/49.json\0",
+            "plans/49.json\n",
+        ] {
+            reject(E::InputPath, |task| task.inputs[0].path = path.into());
+        }
+        for digest in [
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+            "b".repeat(65),
+        ] {
+            reject(E::InputDigest, |task| task.inputs[0].sha256 = digest);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_conflicting_layers() {
+        reject(E::TooManyLayers, |task| {
+            task.layers = (0..257).map(layer).collect()
+        });
+        for project in ["".into(), "obsr/meta".into(), "p".repeat(256)] {
+            reject_layer(E::LayerProject, |layer| layer.project = project);
+        }
+        reject_layer(E::LayerIsCoreProject, |layer| {
+            layer.project = "obsr:oe-core".into()
+        });
+        reject(E::LayerIsCoreProject, |task| {
+            execution(task).core_project = Some("obsr:meta-0".into());
+        });
+        // The default core project is not reserved if the task names a different one.
+        let mut assignment = task();
+        assignment.layers[0].project = "obsr:oe-core".into();
+        execution(&mut assignment).core_project = Some("obsr:custom-core".into());
+        assert_eq!(validate_task(&assignment), Ok(()));
+        reject(E::DuplicateLayerProject, |task| {
+            task.layers.push(YoctoLayerSnapshot {
+                project: "obsr:meta-0".into(),
+                ..layer(1)
+            });
+        });
+        for commit in [
+            "HEAD".into(),
+            "b".repeat(39),
+            "B".repeat(40),
+            "b".repeat(41),
+        ] {
+            reject_layer(E::LayerCommit, |layer| layer.commit = commit);
+        }
+        for id in [0, -17] {
+            reject_layer(E::LayerSnapshotId, |layer| layer.snapshot_id = id);
+        }
+        for mount in [
+            "".into(),
+            "-meta".into(),
+            "meta/vendor".into(),
+            "m".repeat(256),
+        ] {
+            reject_layer(E::LayerMount, |layer| layer.mount = mount);
+        }
+        reject(E::DuplicateLayerMount, |task| {
+            task.layers.push(YoctoLayerSnapshot {
+                mount: "meta-0".into(),
+                ..layer(1)
+            });
+        });
+        for subdir in [
+            "/meta".into(),
+            "layers//meta".into(),
+            "layers/./meta".into(),
+            "layers/../meta".into(),
+            "layers/meta/".into(),
+            "layers/meta:vendor".into(),
+            "layers/".to_owned() + &"m".repeat(256),
+            ("x".repeat(255) + "/").repeat(4) + "x",
+        ] {
+            reject_layer(E::LayerSubdir, |layer| layer.subdir = subdir);
+        }
+    }
+
+    #[test]
+    fn error_display_does_not_disclose_task_values() {
+        let mut assignment = task();
+        assignment.plan_id = 8_554_631;
+        assignment.inputs[0].path = "https://secret-fetch.example/private-plan".into();
+        execution(&mut assignment).local_conf = "PRIVATE_MIRROR = \"internal.example\"".into();
+        let error =
+            validate_task(&assignment).expect_err("absolute URL is not a cache object path");
+        assert_eq!(error, E::InputPath);
+        let message = error.to_string();
+        for value in [
+            "8554631",
+            "secret-fetch.example",
+            "private-plan",
+            "internal.example",
+        ] {
+            assert!(!message.contains(value));
+        }
+    }
+}

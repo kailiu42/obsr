@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     tonic_prost_build::configure()
         .build_transport(false)
+        .btree_map(".obsr.worker.v1.YoctoExecution.revisions")
         .skip_debug([
             ".obsr.worker.v1.AssignJob",
             ".obsr.worker.v1.CommitResultRequest",
@@ -19,6 +20,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".obsr.worker.v1.ResourceTelemetry",
             ".obsr.worker.v1.YoctoTask",
             ".obsr.worker.v1.YoctoLayerSnapshot",
+            ".obsr.worker.v1.YoctoExecution",
+            ".obsr.worker.v1.YoctoBitbakeSnapshot",
             ".obsr.worker.v1.YoctoInputRef",
             ".obsr.worker.v1.YoctoBuildOutput",
             ".obsr.worker.v1.YoctoUnitResult",

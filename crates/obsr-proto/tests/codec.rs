@@ -8,11 +8,13 @@ use obsr_proto::worker::v1::{
     Ready, RejectJob, RejectReason, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant,
     ResourceTelemetry, ResourceVector, ResultFile, ResumeJob, SessionRequest, SessionResponse,
     SlotState, SlotStatus, SourceInput, StreamLogRequest, StreamLogResponse, Sysrq,
-    UpgradeRequired, Welcome, YoctoBlocked, YoctoBuildArtifact, YoctoBuildOutput, YoctoFailed,
-    YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoSucceeded, YoctoTask,
-    YoctoUnitResult, session_request::Message as RequestMessage,
-    session_response::Message as ResponseMessage, yocto_unit_result::Status as UnitStatus,
+    UpgradeRequired, Welcome, YoctoBitbakeSnapshot, YoctoBlocked, YoctoBuildArtifact,
+    YoctoBuildOutput, YoctoExecution, YoctoFailed, YoctoInputKind, YoctoInputRef,
+    YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoSucceeded, YoctoTask, YoctoUnitResult,
+    session_request::Message as RequestMessage, session_response::Message as ResponseMessage,
+    yocto_unit_result::Status as UnitStatus,
 };
+use obsr_proto::yocto::{YoctoTaskError, validate_task};
 use prost::Message;
 
 const JOB_ID: u64 = 1 << 40;
@@ -454,6 +456,7 @@ fn yocto_task_is_an_additive_assign_job_field() {
                 project: "p".into(),
                 commit: "g".into(),
                 snapshot_id: 23,
+                ..Default::default()
             }],
             inputs: vec![YoctoInputRef {
                 domain: 7,
@@ -461,6 +464,7 @@ fn yocto_task_is_an_additive_assign_job_field() {
                 path: "a".into(),
                 sha256: SHA256.into(),
             }],
+            execution: None,
         }),
     };
     let fields = [
@@ -474,6 +478,95 @@ fn yocto_task_is_an_additive_assign_job_field() {
         assignment.encode_to_vec(),
         [&legacy[..], fields.as_slice()].concat()
     );
+}
+
+#[test]
+fn yocto_execution_is_additive() {
+    // Revision 3 task with tags 1–6 and a layer with tags 1–3.
+    let old = b"\x08\x01\x10\x18\x18\x01\x22\x01f\x2a\x08\x0a\x01p\x12\x01g\x18\x17\x32\x00";
+    let mut task = YoctoTask::decode(old.as_slice()).expect("decode old rev 3 task");
+    assert!(task.execution.is_none());
+    assert!(task.layers[0].mount.is_empty());
+    assert!(task.layers[0].subdir.is_empty());
+    assert_eq!(task.encode_to_vec(), old.as_slice());
+
+    task.execution = Some(YoctoExecution {
+        release: YoctoRelease::Kirkstone.into(),
+        ..Default::default()
+    });
+    let execution = b"\x3a\x02\x08\x01";
+    assert_additive_wire_fields::<_, legacy::YoctoTask>(&task, old, execution);
+    assert_eq!(task.encode_to_vec(), [old.as_slice(), execution].concat());
+
+    let layer = &mut task.layers[0];
+    layer.mount = "m".into();
+    layer.subdir = "s".into();
+    assert_additive_wire_fields::<_, legacy::YoctoLayerSnapshot>(
+        layer,
+        b"\x0a\x01p\x12\x01g\x18\x17",
+        b"\x22\x01m\x2a\x01s",
+    );
+    let encoded = task.encode_to_vec();
+    assert_eq!(
+        legacy::YoctoTask::decode(encoded.as_slice()).expect("old reader skips new fields"),
+        legacy::YoctoTask::decode(old.as_slice()).expect("old reader accepts old fields")
+    );
+}
+
+#[test]
+fn yocto_execution_round_trips() {
+    const COMMIT: &str = "1234567890abcdef1234567890abcdef12345678";
+
+    let task = YoctoTask {
+        schema_version: 1,
+        plan_id: 24,
+        mode: YoctoMode::Precise.into(),
+        units: vec!["core-image-minimal".into()],
+        layers: vec![YoctoLayerSnapshot {
+            project: "Yocto:Products".into(),
+            commit: COMMIT.into(),
+            snapshot_id: 10,
+            mount: "products".into(),
+            subdir: "layers/meta-product".into(),
+        }],
+        inputs: vec![YoctoInputRef {
+            domain: 7,
+            kind: YoctoInputKind::Plan.into(),
+            path: "24/plan.json.zst".into(),
+            sha256: SHA256.into(),
+        }],
+        execution: Some(YoctoExecution {
+            release: YoctoRelease::Scarthgap.into(),
+            executor_image: format!("sha256:{SHA256}"),
+            context_digest: SHA256.into(),
+            bitbake: Some(YoctoBitbakeSnapshot {
+                project: "Yocto:BitBake".into(),
+                commit: COMMIT.into(),
+                snapshot_id: 23,
+            }),
+            machine: "qemux86-64".into(),
+            distro: "nodistro".into(),
+            local_conf: "# build configuration\n".into(),
+            targets: vec!["core-image-minimal".into()],
+            revisions: [
+                ("zlib".into(), COMMIT.into()),
+                ("bzip2".into(), COMMIT.into()),
+            ]
+            .into(),
+            core_project: Some("Yocto:Core".into()),
+            domain_chain: vec![8, 7],
+        }),
+    };
+    validate_task(&task).expect("complete task is valid");
+    let mut old = task.clone();
+    old.execution = None;
+    let encoded = old.encode_to_vec();
+    let old = YoctoTask::decode(encoded.as_slice()).expect("decode task without execution");
+    assert_eq!(validate_task(&old), Err(YoctoTaskError::MissingExecution));
+    round_trip(AssignJob {
+        yocto_task: Some(task),
+        ..Default::default()
+    });
 }
 
 #[test]
@@ -975,6 +1068,33 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
         project: SECRET.into(),
         commit: SECRET.into(),
         snapshot_id: 23,
+        mount: SECRET.into(),
+        subdir: SECRET.into(),
+    };
+    let bitbake = YoctoBitbakeSnapshot {
+        project: SECRET.into(),
+        commit: SECRET.into(),
+        snapshot_id: 19,
+    };
+    let execution = YoctoExecution {
+        release: YoctoRelease::Kirkstone.into(),
+        executor_image: SECRET.into(),
+        context_digest: SHA256.into(),
+        bitbake: Some(bitbake.clone()),
+        machine: SECRET.into(),
+        distro: SECRET.into(),
+        local_conf: SECRET.into(),
+        targets: vec![SECRET.into()],
+        revisions: [(SECRET.into(), SECRET.into())].into(),
+        core_project: Some(SECRET.into()),
+        domain_chain: vec![7, 1],
+    };
+    let debug = format!("{execution:?}");
+    assert!(debug.contains(SHA256));
+    assert!(debug.contains(&format!("local_conf_bytes: {}", SECRET.len())));
+    let invalid_digest = YoctoExecution {
+        context_digest: SECRET.into(),
+        ..Default::default()
     };
     let input = YoctoInputRef {
         domain: 7,
@@ -998,6 +1118,9 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
     };
     let leaves = [
         format!("{layer:?}"),
+        format!("{bitbake:?}"),
+        debug,
+        format!("{invalid_digest:?}"),
         format!("{input:?}"),
         format!("{failed:?}"),
         format!("{status:?}"),
@@ -1021,6 +1144,7 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
                 units: vec![SECRET.into()],
                 layers: vec![layer],
                 inputs: vec![input],
+                execution: Some(execution),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1059,7 +1183,7 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
 mod legacy {
     use obsr_proto::worker::v1::{
         BootFailure, CrateVersion, Hardware, Heartbeat, JobFinished, JobOutcome, JobStarted, Linux,
-        ResourceTelemetry, ResultFile, ResumeJob,
+        ResourceTelemetry, ResultFile, ResumeJob, YoctoInputRef, YoctoMode,
     };
     use prost::{Message, Oneof};
 
@@ -1117,6 +1241,32 @@ mod legacy {
         buildinfo: Vec<u8>,
         #[prost(string, tag = "7")]
         capability_token: String,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct YoctoTask {
+        #[prost(uint32, tag = "1")]
+        schema_version: u32,
+        #[prost(int64, tag = "2")]
+        plan_id: i64,
+        #[prost(enumeration = "YoctoMode", tag = "3")]
+        mode: i32,
+        #[prost(string, repeated, tag = "4")]
+        units: Vec<String>,
+        #[prost(message, repeated, tag = "5")]
+        layers: Vec<YoctoLayerSnapshot>,
+        #[prost(message, repeated, tag = "6")]
+        inputs: Vec<YoctoInputRef>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct YoctoLayerSnapshot {
+        #[prost(string, tag = "1")]
+        project: String,
+        #[prost(string, tag = "2")]
+        commit: String,
+        #[prost(int64, tag = "3")]
+        snapshot_id: i64,
     }
 
     #[derive(Clone, PartialEq, Message)]

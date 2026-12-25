@@ -8,6 +8,7 @@
 pub mod builder;
 pub mod capability;
 pub mod dataplane;
+pub mod yocto;
 
 /// Maximum encoded size of a worker gateway message, including large buildinfo XML.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
