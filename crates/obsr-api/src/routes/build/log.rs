@@ -1,4 +1,4 @@
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::{
     Extension,
@@ -23,11 +23,14 @@ use crate::{
         live::{self, Mode, Offsets},
     },
     error::ApiError,
-    source::invalid,
+    mcp::{PIN_HEADER, PureRead},
+    source::{invalid, services::Access},
     xml::{BACKEND_XML_CONTENT_TYPE, backend_response},
 };
 
 const PLAIN_TEXT_CONTENT_TYPE: &str = "text/plain";
+const MCP_LIVE_BYTES: u64 = 64 * 1024;
+const MCP_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 pub(crate) struct LogPath {
@@ -40,6 +43,7 @@ pub(crate) struct LogPath {
 pub(crate) async fn get(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
+    pure: Option<Extension<PureRead>>,
     path: Result<Path<LogPath>, PathRejection>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
@@ -77,23 +81,31 @@ pub(crate) async fn get(
         end: offset(&query, "end")?,
     };
     // Source diagnostics apply only when start is omitted or literally zero.
-    if matches!(query.one("start"), None | Some("0"))
-        && let Some(message) = state
-            .sources
-            .build_source_error(target.project(), &source)
-            .await?
-    {
-        let len = message.len() as u64;
-        return if entry {
-            log_entry(len, None)
+    if matches!(query.one("start"), None | Some("0")) {
+        let message = if pure.is_some() {
+            state
+                .sources
+                .build_source_error_pure(target.project(), &source, &Access::new(&state, &subject))
+                .await?
         } else {
-            // Upstream getlogfile returns the raw diagnostic via stdreply, which defaults to text/xml.
-            Ok(text(
-                Body::from(message),
-                BACKEND_XML_CONTENT_TYPE,
-                Some(len),
-            ))
+            state
+                .sources
+                .build_source_error(target.project(), &source)
+                .await?
         };
+        if let Some(message) = message {
+            let len = message.len() as u64;
+            return if entry {
+                log_entry(len, None)
+            } else {
+                // Upstream stdreply defaults to text/xml even for raw diagnostics.
+                Ok(text(
+                    Body::from(message),
+                    BACKEND_XML_CONTENT_TYPE,
+                    Some(len),
+                ))
+            };
+        }
     }
 
     let reads = state.builds.as_ref().ok_or_else(live::unavailable)?;
@@ -102,7 +114,19 @@ pub(crate) async fn get(
     } else {
         LogSelect::Last
     };
-    if !query.flag("last") && which == LogSelect::Last {
+    if !query.flag("last") && which == LogSelect::Last && pure.is_some() {
+        let snapshot = live_snapshot(reads.as_ref(), &target, &package, offsets, entry);
+        let response = tokio::select! {
+            biased;
+            () = state.build_shutdown.cancelled() => return Err(live::unavailable()),
+            result = tokio::time::timeout(MCP_LIVE_TIMEOUT, snapshot) => {
+                result.map_err(|_| live::unavailable())??
+            }
+        };
+        if let Some(response) = response {
+            return Ok(response);
+        }
+    } else if !query.flag("last") && which == LogSelect::Last {
         let (start, max_bytes) = if entry { (0, 0) } else { offsets.probe() };
         let first = tokio::select! {
             biased;
@@ -138,6 +162,76 @@ pub(crate) async fn get(
         return log_entry(info.len, Some(mtime));
     }
     archived(reads.as_ref(), &target, &package, which, offsets).await
+}
+
+/// Capture only bytes already present in one active attempt. The MCP download
+/// envelope fingerprints this finite representation, not a follow stream.
+async fn live_snapshot(
+    reads: &dyn BuildReads,
+    target: &Prpa,
+    package: &MultibuildName,
+    offsets: Offsets,
+    entry: bool,
+) -> Result<Option<Response>, ApiError> {
+    let Some(probe) = reads.live_log(target, package, 0, 0).await? else {
+        return Ok(None);
+    };
+    let tail = probe.end.ok_or_else(live::unavailable)?;
+    if entry {
+        // The live facade reports only bytes; zero denotes an unknown timestamp.
+        return log_entry(tail, Some(0)).map(Some);
+    }
+    let start = if offsets.start < 0 {
+        if offsets.end.is_some() {
+            return Err(invalid("end"));
+        }
+        tail.checked_sub(offsets.start.unsigned_abs())
+            .ok_or_else(|| invalid("start"))?
+    } else {
+        u64::try_from(offsets.start)
+            .ok()
+            .filter(|&start| start <= tail)
+            .ok_or_else(|| invalid("start"))?
+    };
+    let end = match offsets.end {
+        Some(end) => u64::try_from(end)
+            .ok()
+            .filter(|&end| end >= start)
+            .ok_or_else(|| invalid("end"))?
+            .min(tail),
+        None => tail,
+    };
+    let len = end - start;
+    if len > MCP_LIVE_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "log_snapshot_too_large",
+            "Choose a live log interval of at most 65536 bytes",
+        ));
+    }
+    let body = if len == 0 {
+        Body::empty()
+    } else {
+        let chunk = reads
+            .live_log(target, package, start, len as usize)
+            .await?
+            .filter(|chunk| {
+                chunk.job == probe.job && chunk.offset == start && chunk.data.len() as u64 == len
+            })
+            .ok_or_else(live::unavailable)?;
+        Body::from(chunk.data)
+    };
+    let mut response = text(body, PLAIN_TEXT_CONTENT_TYPE, Some(len));
+    response.headers_mut().insert(
+        PIN_HEADER,
+        HeaderValue::from_str(&format!(
+            "{}:{}",
+            probe.job.id.get(),
+            probe.job.attempt.get()
+        ))
+        .map_err(ApiError::internal)?,
+    );
+    Ok(Some(response))
 }
 
 fn offset(query: &Query, name: &str) -> Result<Option<i64>, ApiError> {

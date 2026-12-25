@@ -1,0 +1,131 @@
+# tool	action	profile	target	query keys
+obsr_artifact_read	binaries_download	download	/build/{project}/{repository}/{arch}/{package}/{file}	
+obsr_artifact_read	binaries_list	page	/build/{project}/{repository}/{arch}/{package}	
+obsr_artifact_read	cpio	download	/build/{project}/{repository}/{arch}/{package}?view=cpio	binary[],module[]
+obsr_artifact_read	download_build_binary	download	/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries/{filename}	
+obsr_artifact_read	download_build_log	download	/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/download	which
+obsr_artifact_read	get_build_log	page	/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log	offset,tail_bytes
+obsr_artifact_read	list_build_binaries	page	/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries	
+obsr_artifact_read	log_get	download	/build/{project}/{repository}/{arch}/{package}/_log	start,end,last,lastsucceeded,nostream
+obsr_artifact_read	log_metadata	page	/build/{project}/{repository}/{arch}/{package}/_log?view=entry	start,end,last,lastsucceeded,nostream
+obsr_artifact_read	published_descendant	dynamic	/published/{project}/{repository}/{*path}	
+obsr_artifact_read	published_projects	page	/published	
+obsr_artifact_read	published_publishedpath	page	/published/{project}/{repository}?view=publishedpath	medium
+obsr_artifact_read	published_repositories	page	/published/{project}	
+obsr_artifact_read	published_repository	page	/published/{project}/{repository}	medium
+obsr_artifact_read	published_status	page	/published/{project}/{repository}?view=status	
+obsr_artifact_read	stream_build_log	page	@stream_build_log	project,repository,arch,package,offset,attempt
+obsr_build_read	buildconfig_get	page	/build/{project}/{repository}/_buildconfig	
+obsr_build_read	buildinfo_get	page	@buildinfo_get	project,repository,arch,package,rev,job_id,attempt
+obsr_build_read	get_isolation	page	/obsr/v1/projects/{project}/packages/{package}/build-isolation	
+obsr_build_read	get_project_result_summary	page	/ui-api/v1/projects/{project}/results?view=summary	package
+obsr_build_read	get_project_results	page	/ui-api/v1/projects/{project}/results	package
+obsr_build_read	history_jobs	page	/build/{project}/{repository}/{arch}/_jobhistory	package[],code[],endtime_start,endtime_end,limit
+obsr_build_read	history_package	page	/build/{project}/{repository}/{arch}/{package}/_history	limit
+obsr_build_read	history_project_jobs	page	/build/{project}/_jobhistory	package[],code[],endtime_start,endtime_end,limit
+obsr_build_read	listing_architectures	page	/build/{project}/{repository}	
+obsr_build_read	listing_packages	page	/build/{project}/{repository}/{arch}	
+obsr_build_read	listing_projects	page	/build	
+obsr_build_read	listing_repositories	page	/build/{project}	
+obsr_build_read	project_result_events	page	@project_result_events	project,package,since
+obsr_build_read	repository_status	page	/build/{project}/{repository}/{arch}?view=status	
+obsr_build_read	results_binaries	page	/build/{project}/_result?view=binarylist	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
+obsr_build_read	results_get	page	/build/{project}/_result	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
+obsr_build_read	results_summary	page	/build/{project}/_result?view=summary	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
+obsr_build_read	results_versions	page	/build/{project}/_result?view=versrel	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
+obsr_identity_read	group_for_person	page	/person/{login}/group	
+obsr_identity_read	group_list	page	/group	
+obsr_identity_read	group_show	page	/group/{title}	
+obsr_identity_read	person_show	page	/person/{login}	
+obsr_instance_read	about	page	@about	
+obsr_instance_read	architecture	page	/architectures/{arch}	
+obsr_instance_read	architectures	page	/architectures	
+obsr_instance_read	configuration	page	/configuration	
+obsr_instance_read	current_principal	page	@current_principal	
+obsr_instance_read	get_components	page	/ui-api/v1/components	
+obsr_instance_read	get_configuration	page	/ui-api/v1/configuration	
+obsr_instance_read	get_worker_status	page	/ui-api/v1/workerstatus	
+obsr_instance_read	list_architectures	page	/ui-api/v1/architectures	
+obsr_instance_read	workerstatus	page	/build/_workerstatus	
+obsr_key_read	get_project_key	page	/ui-api/v1/projects/{project}/key	
+obsr_key_read	keyinfo	page	/source/{project}/_keyinfo	
+obsr_key_read	pubkey	page	/source/{project}/_pubkey	
+obsr_meta_read	attribute_history	page	/source/{project}/_attribute?view=history	
+obsr_meta_read	attribute_history_named	page	/source/{project}/_attribute/{attribute}?view=history	
+obsr_meta_read	binary_attribute_history	page	/source/{project}/{package}/{binary}/_attribute?view=history	
+obsr_meta_read	binary_attribute_history_named	page	/source/{project}/{package}/{binary}/_attribute/{attribute}?view=history	
+obsr_meta_read	get_package_flags	page	/ui-api/v1/projects/{project}/packages/{package}/flags	
+obsr_meta_read	get_package_meta	page	/source/{project}/{package}/_meta	
+obsr_meta_read	get_package_role_principals	page	/ui-api/v1/projects/{project}/packages/{package}/roles/principals	
+obsr_meta_read	get_package_roles	page	/ui-api/v1/projects/{project}/packages/{package}/roles	
+obsr_meta_read	get_prjconf	page	/source/{project}/_config	
+obsr_meta_read	get_project_flags	page	/ui-api/v1/projects/{project}/flags	
+obsr_meta_read	get_project_meta	page	/source/{project}/_meta	
+obsr_meta_read	get_project_role_principals	page	/ui-api/v1/projects/{project}/roles/principals	
+obsr_meta_read	get_project_roles	page	/ui-api/v1/projects/{project}/roles	
+obsr_meta_read	list_definitions	page	/attribute/{namespace}	
+obsr_meta_read	list_namespaces	page	/attribute	
+obsr_meta_read	package_attribute_history	page	/source/{project}/{package}/_attribute?view=history	
+obsr_meta_read	package_attribute_history_named	page	/source/{project}/{package}/_attribute/{attribute}?view=history	
+obsr_meta_read	show_binary_attributes	page	/source/{project}/{package}/{binary}/_attribute	
+obsr_meta_read	show_binary_attributes_by_name	page	/source/{project}/{package}/{binary}/_attribute/{attribute}	
+obsr_meta_read	show_definition	page	/attribute/{namespace}/{name}/_meta	
+obsr_meta_read	show_namespace	page	/attribute/{namespace}/_meta	
+obsr_meta_read	show_package_attributes	page	/source/{project}/{package}/_attribute	
+obsr_meta_read	show_package_attributes_by_name	page	/source/{project}/{package}/_attribute/{attribute}	
+obsr_meta_read	show_project_attributes	page	/source/{project}/_attribute	
+obsr_meta_read	show_project_attributes_by_name	page	/source/{project}/_attribute/{attribute}	
+obsr_project_read	get_package	page	/ui-api/v1/projects/{project}/packages/{package}	
+obsr_project_read	get_project	page	/ui-api/v1/projects/{project}	
+obsr_project_read	list_packages	page	/source/{project}	
+obsr_project_read	list_projects	page	/source	
+obsr_resource_read	get_build_resources	page	/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/resources	
+obsr_resource_read	get_package_resource_policy	page	/ui-api/v1/projects/{project}/packages/{package}/resource-policy	
+obsr_resource_read	get_project_resource_policy	page	/ui-api/v1/projects/{project}/resource-policy	
+obsr_resource_read	get_resource_options	page	/ui-api/v1/resource-options	
+obsr_resource_read	get_resource_pools	page	/ui-api/v1/resource-pools	
+obsr_resource_read	get_resource_statistics	page	/ui-api/v1/resource-statistics	
+obsr_scm_read	get_package_scmsync	page	/ui-api/v1/projects/{project}/packages/{package}/scmsync	
+obsr_scm_read	get_project_scmsync	page	/ui-api/v1/projects/{project}/scmsync	
+obsr_scm_read	list_egress_origins	page	/ui-api/v1/egress/origins	
+obsr_scm_read	list_scm_credentials	page	/ui-api/v1/scm/credentials	
+obsr_search_read	channel	page	/search/channel	match,limit,offset
+obsr_search_read	channel_binary	page	/search/channel/binary	match,limit,offset
+obsr_search_read	channel_binary_id	page	/search/channel/binary/id	match,limit,offset
+obsr_search_read	issue	page	/search/issue	match,limit,offset
+obsr_search_read	missing_owner	page	/search/missing_owner	project,attribute,filter,devel,limit,offset
+obsr_search_read	owner	page	/search/owner	binary,user,group,package,project,attribute,filter,devel,limit,offset
+obsr_search_read	package	page	/search/package	match,limit,offset
+obsr_search_read	package_id	page	/search/package/id	match,limit,offset
+obsr_search_read	person	page	/search/person	match,limit,offset
+obsr_search_read	project	page	/search/project	match,limit,offset
+obsr_search_read	project_id	page	/search/project/id	match,limit,offset
+obsr_search_read	published_binary_id	page	/search/published/binary/id	match,limit,offset
+obsr_search_read	published_pattern_id	page	/search/published/pattern/id	match,limit,offset
+obsr_search_read	published_repoinfo_id	page	/search/published/repoinfo/id	match,limit,offset
+obsr_search_read	released_binary	page	/search/released/binary	match,limit,offset
+obsr_search_read	released_binary_id	page	/search/released/binary/id	match,limit,offset
+obsr_search_read	repository_id	page	/search/repository/id	match,limit,offset
+obsr_service_read	get_source_services	page	/ui-api/v1/projects/{project}/packages/{package}/services	
+obsr_service_read	project_services	page	@project_services	project,package
+obsr_service_read	source_service_events	page	@source_service_events	project,package,since
+obsr_service_read	wait	page	@wait	project,package,since
+obsr_source_read	diff	page	@diff	project,package,oproject,opackage,rev,orev,linkrev,olinkrev,expand,meta,missingok,unified,view,file[],filelimit,tarlimit,withissues,onlyissues
+obsr_source_read	directory	page	@directory	project,package,rev,expand,linkrev,meta
+obsr_source_read	get_file	download	@get_file	project,package,file,rev,expand,linkrev,meta
+obsr_source_read	get_source_file	download	@get_source_file	project,package,file,rev,expand,linkrev,meta
+obsr_source_read	history	page	/source/{project}/{package}/_history	
+obsr_source_read	linkdiff	page	@linkdiff	project,package,rev,linkrev,unified,view,file[],filelimit,tarlimit,withissues,onlyissues
+obsr_source_read	list_files	page	@list_files	project,package,rev,expand,linkrev,meta
+obsr_source_read	list_revisions	page	/ui-api/v1/projects/{project}/packages/{package}/revisions	limit,before
+obsr_token_read	list_token	page	/person/{login}/token	
+obsr_yocto_read	config_history	page	/source/{project}/_yocto/history	
+obsr_yocto_read	get_config	page	/source/{project}/_yocto	
+obsr_yocto_read	get_layer_diff	page	/ui-api/v1/projects/{project}/layer/diff	from,to,path
+obsr_yocto_read	get_layer_file	download	/ui-api/v1/projects/{project}/layer/snapshots/{id}/file	path
+obsr_yocto_read	get_layer_tree	page	/ui-api/v1/projects/{project}/layer/snapshots/{id}/tree	path
+obsr_yocto_read	get_yocto_config	page	/ui-api/v1/projects/{project}/yocto/config	
+obsr_yocto_read	get_yocto_role	page	/ui-api/v1/projects/{project}/yocto	
+obsr_yocto_read	list_layer_snapshots	page	/ui-api/v1/projects/{project}/layer/snapshots	limit,before
+obsr_yocto_read	list_yocto_config_revisions	page	/ui-api/v1/projects/{project}/yocto/config/revisions	
+obsr_yocto_read	list_yocto_domains	page	/ui-api/v1/yocto/domains	

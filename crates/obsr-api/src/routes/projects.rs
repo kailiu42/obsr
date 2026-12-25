@@ -43,6 +43,7 @@ use crate::{
 };
 
 mod collaboration;
+pub(crate) use collaboration::pure_diff;
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()

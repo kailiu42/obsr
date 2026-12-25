@@ -3,15 +3,16 @@ mod backend;
 #[path = "mcp/bridge.rs"]
 mod bridge;
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
 use aws_lc_rs::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _},
 };
 use axum::{Router, body::Body, http::Request};
-use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use obsr_api::Api;
+use obsr_backend::{source::BackendSourceService, testing::TestSourceStore};
 use obsr_config::{EnvSource, FileSource, LoadOptions, components::ApiConfig};
 use obsr_db::{
     auth::users::{OidcIdentity, PgUsers, Suspension, UserProfile, UserRepository},
@@ -52,10 +53,15 @@ struct Fixture {
     key: EcdsaKeyPair,
     _idp: MockServer,
     listener: JoinHandle<anyhow::Result<()>>,
+    _store: Option<TestSourceStore>,
 }
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with_source_store(false).await
+    }
+
+    async fn start_with_source_store(real: bool) -> Self {
         let key = signing_key();
         let (idp, issuer) = idp(&key).await;
         let tls = TlsFiles::new();
@@ -88,13 +94,23 @@ impl Fixture {
             .expect("seed machine identity");
         tx.commit().await.expect("commit identity fixture");
 
-        let api = Api::new(
-            &tls.config(&issuer),
-            pool.clone(),
-            None,
-            backend::sources(&db),
-        )
-        .expect("assemble API");
+        let store = if real {
+            Some(TestSourceStore::start(db.db()).await)
+        } else {
+            None
+        };
+        let sources = store.as_ref().map_or_else(
+            || backend::sources(&db),
+            |store| {
+                Arc::new(
+                    BackendSourceService::connect(db.db().clone(), store.token_path())
+                        .expect("connect to real source store"),
+                )
+            },
+        );
+        let api = Api::new(&tls.config(&issuer), pool.clone(), None, sources.clone())
+            .expect("assemble API")
+            .with_layers(sources);
         let listener = api
             .bind_mcp_listener()
             .await
@@ -111,6 +127,7 @@ impl Fixture {
             key,
             _idp: idp,
             listener: tokio::spawn(listener.serve(tokio_util::sync::CancellationToken::new())),
+            _store: store,
         }
     }
 
@@ -168,6 +185,194 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn source_reads_pin_chunks_and_do_not_write_even_when_expanding_a_link() {
+    let fixture = Fixture::start_with_source_store(true).await;
+    let public = fixture.token(json!(PUBLIC_AUDIENCE));
+    for (uri, body) in [
+        ("/source/home:alice:mcp/_meta", "<project/>"),
+        ("/source/home:alice:mcp/base/_meta", "<package/>"),
+        ("/source/home:alice:mcp/base/note", "first revision\n"),
+        ("/source/home:alice:mcp/linked/_meta", "<package/>"),
+        (
+            "/source/home:alice:mcp/linked/_link",
+            r#"<link package="base"/>"#,
+        ),
+        // Change the floating base after the link write, so the first MCP read
+        // needs an expansion that no commit has materialized.
+        ("/source/home:alice:mcp/base/note", "pinned revision\n"),
+        (
+            "/source/home:alice:mcp/base/note?rev=upload",
+            "upload revision\n",
+        ),
+    ] {
+        let response = fixture
+            .public
+            .clone()
+            .oneshot(
+                Request::put(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {public}"))
+                    .body(Body::from(body))
+                    .expect("seed source request"),
+            )
+            .await
+            .expect("seed source response");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
+    let pool = fixture.db.db().pool();
+    sqlx::raw_sql(r#"
+        CREATE FUNCTION mcp_reject_business_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'unexpected business DML: %.%', TG_TABLE_NAME, TG_OP; END $$;
+        DO $$
+        DECLARE relation record;
+        BEGIN
+            FOR relation IN
+                SELECT c.relname FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid
+                WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+            LOOP
+                EXECUTE format(
+                    'CREATE TRIGGER mcp_assert_read_only BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
+                    ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION mcp_reject_business_write()', relation.relname);
+            END LOOP;
+        END $$;
+    "#).execute(pool).await.expect("install test-only DML guard");
+
+    let client = fixture.tls.client(Some(fixture.tls.identity()));
+    for (mode, audience) in [("ro", RO_AUDIENCE), ("rw", RW_AUDIENCE)] {
+        let token = fixture.token(json!(audience));
+        let route = format!(
+            "{}/internal/mcp/v1/{mode}/read/obsr_source_read",
+            fixture.url
+        );
+        let get = |action: &str, query: &[(&str, &str)]| {
+            let mut url = reqwest::Url::parse(&format!("{route}/{action}")).expect("fixture URL");
+            url.query_pairs_mut().extend_pairs(query);
+            client.get(url).bearer_auth(&token)
+        };
+        let target = [("project", "home:alice:mcp"), ("package", "linked")];
+        let listing = get("directory", &[target[0], target[1], ("expand", "true")])
+            .send()
+            .await
+            .expect("expanded listing");
+        assert_eq!(listing.status(), StatusCode::OK);
+        assert!(
+            listing.json::<Value>().await.expect("directory envelope")["data"]["text"]
+                .as_str()
+                .expect("directory XML")
+                .contains("note")
+        );
+
+        for (action, query) in [
+            (
+                "diff",
+                vec![
+                    target[0],
+                    target[1],
+                    ("oproject", "home:alice:mcp"),
+                    ("opackage", "base"),
+                    ("orev", "1"),
+                    ("expand", "true"),
+                ],
+            ),
+            ("linkdiff", vec![target[0], target[1]]),
+        ] {
+            let diff = get(action, &query)
+                .send()
+                .await
+                .expect("pure diff response");
+            assert_eq!(diff.status(), StatusCode::OK, "{action}");
+        }
+
+        let path = [target[0], target[1], ("file", "note"), ("expand", "true")];
+        let meta = get("get_file", &path)
+            .send()
+            .await
+            .expect("source file metadata");
+        assert_eq!(meta.status(), StatusCode::OK);
+        let meta: Value = meta.json().await.expect("versioned file metadata");
+        let id = meta["data"]["id"].as_str().expect("download handle");
+        let mut query = path.to_vec();
+        query.extend([
+            ("handle", id),
+            ("offset", "7"),
+            ("length", "8"),
+            ("encoding", "base64"),
+        ]);
+        let chunk = get("get_file", &query)
+            .send()
+            .await
+            .expect("versioned source chunk");
+        assert_eq!(chunk.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(chunk.headers()[header::CONTENT_RANGE], "bytes 7-14/16");
+        let chunk: Value = chunk.json().await.expect("chunk envelope");
+        assert_eq!(chunk["data"]["base64"], BASE64_STANDARD.encode("revision"));
+        for (selector, expected) in [
+            (
+                vec![("package", "base"), ("file", "note"), ("rev", "latest")],
+                "pi",
+            ),
+            (
+                vec![("package", "base"), ("file", "note"), ("rev", "upload")],
+                "up",
+            ),
+            (vec![("package", "linked"), ("file", "_link")], "<l"),
+        ] {
+            let mut params = Vec::from([target[0]]);
+            params.extend(selector);
+            let meta = get("get_source_file", &params)
+                .send()
+                .await
+                .expect("stored source metadata");
+            assert_eq!(meta.status(), StatusCode::OK, "{params:?}");
+            let meta: Value = meta.json().await.expect("stored source envelope");
+            assert_eq!(meta["data"]["range_supported"], true);
+            params.extend([
+                (
+                    "handle",
+                    meta["data"]["id"].as_str().expect("stored source handle"),
+                ),
+                ("length", "2"),
+                ("encoding", "base64"),
+            ]);
+            let chunk = get("get_source_file", &params)
+                .send()
+                .await
+                .expect("stored source chunk");
+            assert_eq!(chunk.status(), StatusCode::PARTIAL_CONTENT, "{params:?}");
+            let chunk: Value = chunk.json().await.expect("stored source chunk envelope");
+            assert_eq!(chunk["data"]["base64"], BASE64_STANDARD.encode(expected));
+            params.push(("offset", "1048576"));
+            assert_eq!(
+                get("get_source_file", &params)
+                    .send()
+                    .await
+                    .expect("out-of-bounds chunk")
+                    .status(),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+            );
+        }
+        let wrong_mode = if mode == "ro" { "rw" } else { "ro" };
+        let wrong_audience = if mode == "ro" {
+            RW_AUDIENCE
+        } else {
+            RO_AUDIENCE
+        };
+        let mut other = reqwest::Url::parse(&format!(
+            "{}/internal/mcp/v1/{wrong_mode}/read/obsr_source_read/get_file",
+            fixture.url
+        ))
+        .expect("other audience URL");
+        other.query_pairs_mut().extend_pairs(&query);
+        let rejected = client
+            .get(other)
+            .bearer_auth(fixture.token(json!(wrong_audience)))
+            .send()
+            .await
+            .expect("cross-audience handle rejection");
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.listener.abort();
@@ -216,6 +421,10 @@ impl TlsFiles {
 
     fn config(&self, issuer: &str) -> ApiConfig {
         let file = self.dir.path().join("api.yaml");
+        let cursor_keys = self.dir.path().join("cursor.keys");
+        fs::write(&cursor_keys, BASE64_STANDARD.encode([0xC2; 32])).expect("write fake cursor key");
+        fs::set_permissions(&cursor_keys, fs::Permissions::from_mode(0o400))
+            .expect("set cursor key permissions");
         fs::write(
             &file,
             format!(
@@ -241,10 +450,12 @@ mcp:
   cert_file: '{}'
   key_file: '{}'
   client_ca_file: '{}'
+  cursor_keys_file: '{}'
 ",
                 self.dir.path().join("server.pem").display(),
                 self.dir.path().join("server-key.pem").display(),
                 self.dir.path().join("client-ca.pem").display(),
+                cursor_keys.display(),
             ),
         )
         .expect("write API fixture configuration");
@@ -432,6 +643,45 @@ async fn listener_requires_workload_mtls_and_exposes_only_exact_reads() {
         .await
         .expect("public router response");
     assert_eq!(public.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn business_reads_use_the_same_read_allowlist_on_both_audiences() {
+    let fixture = Fixture::start().await;
+    let client = fixture.tls.client(Some(fixture.tls.identity()));
+    for (mode, audience) in [("rw", RW_AUDIENCE), ("ro", RO_AUDIENCE)] {
+        let token = fixture.token(json!(audience));
+        let prefix = format!("/internal/mcp/v1/{mode}/read");
+        let about = format!("{prefix}/obsr_instance_read/about");
+        let response = fixture.read(&client, &about, &token).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.json::<Value>().await.expect("read envelope");
+        assert_eq!(body["data"]["title"], "Open Build Service API");
+        assert_eq!(body["truncated"], false);
+        for (suffix, status) in [
+            ("obsr_project_write/create", StatusCode::NOT_FOUND),
+            ("obsr_source_read/unknown", StatusCode::NOT_FOUND),
+            (
+                "obsr_instance_read/about?cmd=write",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "obsr_instance_read/about?page_limit=1&page_limit=2",
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let route = format!("{prefix}/{suffix}");
+            assert_eq!(fixture.read(&client, &route, &token).await.status(), status);
+        }
+        let denied = fixture
+            .read(
+                &client,
+                &format!("{prefix}/obsr_project_read/get_project?project=DoesNotExist"),
+                &token,
+            )
+            .await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    }
 }
 
 #[tokio::test]

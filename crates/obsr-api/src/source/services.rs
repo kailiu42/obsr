@@ -1,6 +1,6 @@
 //! Authorization, validation, and public errors shared by source service entry points.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use obsr_backend::source::{
@@ -13,7 +13,8 @@ use obsr_db::source::{
     services::{self, RunSelector},
 };
 use obsr_model::{
-    service::{ServiceMark, ServiceParameterError, ServicePlanError},
+    scm::ScmUrl,
+    service::{ServiceMark, ServiceParameterError, ServicePlanError, ServiceRunId},
     types::{PackageName, ProjectName, Rev},
     xml::{
         revision::Revision,
@@ -344,6 +345,144 @@ pub(crate) async fn merge(
         )
         .await
         .map_err(error)
+}
+
+/// Which operation the bounded read is observing. Never serialize the SCM URL.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ObservedOperation {
+    Idle,
+    Service(ServiceRunId),
+    Scm(i64, Arc<ScmUrl>),
+}
+
+impl ObservedOperation {
+    pub(crate) fn key(&self) -> (&'static str, Option<i64>) {
+        match self {
+            Self::Idle => ("idle", None),
+            Self::Service(id) => ("service", Some(id.get())),
+            Self::Scm(id, _) => ("scm", Some(*id)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ServiceObservation {
+    pub(crate) package_id: i64,
+    pub(crate) revision: Option<Rev>,
+    pub(crate) operation: ObservedOperation,
+    pub(crate) state: Option<services::RunState>,
+}
+
+/// Observe the current committed source service state without registering a
+/// waiter, taking a write lock, or carrying a connection across polls. XML
+/// waitservice also observes the SCM operation when SCM manages the package.
+pub(crate) async fn observe_status(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    package: &PackageName,
+    include_scm: bool,
+    pinned: Option<&ServiceObservation>,
+) -> Result<ServiceObservation, ApiError> {
+    use services::RunState;
+
+    let scope = read_package(state, subject, project, package).await?;
+    let package_id = scope.id();
+    if pinned.is_some_and(|observed| observed.package_id != package_id) {
+        return Err(ApiError::missing());
+    }
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(ApiError::internal)?;
+    let pinned_operation = pinned.map(|observed| &observed.operation);
+    let source = if include_scm && !matches!(pinned_operation, Some(ObservedOperation::Service(_)))
+    {
+        find_managing_source(&mut tx, scope.project().id(), Some(package_id))
+            .await
+            .map_err(ApiError::internal)?
+    } else {
+        None
+    };
+    let observation = if let Some(source) = source {
+        let operation = match pinned_operation {
+            None => ObservedOperation::Scm(source.id, Arc::new(source.url)),
+            Some(ObservedOperation::Scm(id, url)) if *id == source.id && **url == source.url => {
+                ObservedOperation::Scm(*id, Arc::clone(url))
+            }
+            Some(_) => {
+                tx.commit().await.map_err(ApiError::internal)?;
+                return Ok(ServiceObservation {
+                    package_id,
+                    revision: None,
+                    operation: ObservedOperation::Idle,
+                    state: None,
+                });
+            }
+        };
+        let run_state = match (source.stale, source.state) {
+            (true, ScmState::Pending) => RunState::Pending,
+            (true, ScmState::Running) => RunState::Running,
+            _ => {
+                let failed = source.last_error.is_some()
+                    || list_sync_issues(&mut tx, source.id)
+                        .await
+                        .map_err(ApiError::internal)?
+                        .iter()
+                        .any(|issue| issue.package_name() == package.as_str());
+                if failed {
+                    RunState::Failed
+                } else {
+                    RunState::Succeeded
+                }
+            }
+        };
+        ServiceObservation {
+            package_id,
+            revision: None,
+            operation,
+            state: Some(run_state),
+        }
+    } else if matches!(pinned_operation, Some(ObservedOperation::Scm(..))) {
+        ServiceObservation {
+            package_id,
+            revision: None,
+            operation: ObservedOperation::Idle,
+            state: None,
+        }
+    } else {
+        let (revision, selector) = if let Some(ObservedOperation::Service(id)) = pinned_operation {
+            (
+                pinned.and_then(|head| head.revision),
+                Some(RunSelector::Id(*id)),
+            )
+        } else {
+            let rev = PgSources
+                .get_revision(&mut tx, package_id, RevisionSelector::Latest)
+                .await
+                .map_err(ApiError::internal)?
+                .map(|head| head.rev);
+            (rev, rev.map(|rev| RunSelector::Revision(package_id, rev)))
+        };
+        let run = match selector {
+            Some(selector) => services::get(&mut tx, selector)
+                .await
+                .map_err(ApiError::internal)?
+                .filter(|run| run.package_id == package_id),
+            None => None,
+        };
+        ServiceObservation {
+            package_id,
+            revision,
+            operation: run.as_ref().map_or(ObservedOperation::Idle, |run| {
+                ObservedOperation::Service(run.id)
+            }),
+            state: run.map(|run| run.state),
+        }
+    };
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(observation)
 }
 
 /// Wait for one mark without holding a DB connection or metadata lock.

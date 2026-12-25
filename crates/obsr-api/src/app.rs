@@ -391,7 +391,7 @@ impl Api {
     /// Returns an error if workload TLS cannot be configured or the listener cannot bind.
     pub async fn bind_mcp_listener(&self) -> anyhow::Result<Option<McpListener>> {
         match &self.0.mcp {
-            Some(mcp) => mcp.bind().await.map(Some),
+            Some(mcp) => mcp.bind(&self.0).await.map(Some),
             None => Ok(None),
         }
     }

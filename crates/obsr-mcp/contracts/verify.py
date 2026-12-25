@@ -452,63 +452,52 @@ def verify_classification(row, key, method):
         raise ValueError(f"{key}: missing permission or action")
     if row["availability"] not in ("exposed", "adapter_required"):
         raise ValueError(f"{key}: invalid availability")
-    if effect == "read" and method not in ("GET", "HEAD"):
-        if row["availability"] != "adapter_required" or row.get("adapter_method") != "GET":
-            raise ValueError(f"{key}: a non-GET read requires a pure GET adapter")
+    if effect == "read" and method not in ("GET", "HEAD") and row.get("adapter_method") != "GET":
+        raise ValueError(f"{key}: a non-GET read requires a pure GET adapter")
 
 
 def verify_dispatch(contract):
-    catalog = rust(MCP / "catalog.rs")
-    upstream = rust(MCP / "upstream.rs")
-    names = re.findall(rf'\bconst NAME:\s*&str\s*=\s*({STRING});', catalog)
-    if len(names) != 1:
-        raise ValueError("cannot derive the advertised MCP tool name")
-    tool = json.loads(names[0])
-    functions = dict(rust_functions(catalog))
-    actions = dict(re.findall(rf'Self::(\w+)\s*=>\s*({STRING})', functions["name"]))
-    operations = dict(re.findall(r'Self::(\w+)\s*=>\s*ReadOp::(\w+)', functions["operation"]))
-    declared = set(re.search(r"\benum Action\s*\{([^}]+)\}", catalog)[1].replace(",", " ").split())
-    good = difference("MCP action enum", declared, actions)
-    good &= difference("MCP action dispatch", (
-        (json.loads(actions[name]), operation) for name, operation in operations.items()
-    ), ((action, row["read_op"]) for action, row in contract["dispatch"].items()))
-    published = re.search(r"\bconst ALL: \[Self;\s*\d+\]\s*=\s*\[([^\]]+)\]", catalog)[1]
-    good &= difference("MCP advertised actions", declared, re.findall(r"Self::(\w+)", published))
-    good &= difference("MCP exposed actions", ((tool, json.loads(v)) for v in actions.values()), (
-        (row["tool"], row["action"])
-        for section in ("api", "openapi", "mcp_native", "variants", "diagnostics")
-        for row in contract[section].values() if row.get("availability") == "exposed"
-    ))
-    dispatch = {}
-    for mode, variant, path in re.findall(
-        rf'\(Mode::(Rw|Ro),\s*Self::(\w+)\)\s*=>\s*({STRING})', upstream
-    ):
-        put(dispatch, (variant, mode.lower()), f"GET {json.loads(path)}")
-    read_ops = set(re.search(r"\benum ReadOp\s*\{([^}]+)\}", upstream)[1].replace(",", " ").split())
-    good &= difference("MCP read operations", read_ops, (op for op, _ in dispatch))
-    if not re.search(r"self\s*\.\s*client\s*\.\s*get\s*\(", upstream):
-        raise ValueError("closed MCP egress is not GET")
-    for action, row in contract["dispatch"].items():
-        if row["method"] != "GET" or set(row["paths"]) != {"ro", "rw"}:
-            raise ValueError(f"{action}: read dispatch must be GET on both audiences")
-        if row["input"] != {"action": action} or row["query_keys"]:
-            raise ValueError(f"{action}: read dispatch takes only a typed action")
-        for mode, path in row["paths"].items():
-            if not path.startswith(f"/internal/mcp/v1/{mode}/"):
-                raise ValueError(f"{action}: path does not match audience {mode}")
-    good &= difference("MCP egress", dispatch.items(), (
-        ((row["read_op"], mode), f"{row['method']} {path}")
-        for row in contract["dispatch"].values() for mode, path in row["paths"].items()
-    ))
-    private = dict(rust_functions(rust(API / "mcp.rs")))["dispatch"]
-    inbound = {}
-    for method, path, mode, variant in re.findall(
-        rf'\(&Method::([A-Z]+),\s*({STRING})\)\s*=>\s*\(Mode::(Rw|Ro),\s*Read::(\w+)\)',
-        private
-    ):
-        put(inbound, (variant, mode.lower()), f"{method} {json.loads(path)}")
-    good &= difference("MCP egress ↔ private API", dispatch.items(), inbound.items())
-    return good
+    exposed = {}
+    for section in ("api", "openapi", "mcp_native", "variants", "diagnostics"):
+        for route, entry in contract[section].items():
+            if (
+                section != "diagnostics"
+                and entry.get("effect") == "read"
+                and entry.get("availability") != "exposed"
+            ):
+                raise ValueError(f"{route}: business read is not exposed")
+            if entry.get("availability") == "exposed":
+                if entry["effect"] != "read" or entry["audiences"] != ["ro", "rw"]:
+                    raise ValueError(f"{route}: read manifest cannot include non-read effect")
+                key = entry["tool"], entry["action"]
+                exposed.setdefault(key, set()).add(route)
+
+    published = {}
+    manifest = HERE / "v1" / "reads.tsv"
+    for line in manifest.read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        tool, action, profile, target, keys = line.split("\t")
+        key = tool, action
+        fields = [field.removesuffix("[]") for field in keys.split(",")] if keys else []
+        if len(set(fields)) != len(fields) or any(
+            not re.fullmatch(r"[a-z][a-z0-9_]*", field)
+            or field in {"cmd", "cursor", "page_limit"}
+            for field in fields
+        ):
+            raise ValueError(f"{key}: ambiguous or invalid read query keys")
+        if profile not in {"page", "download", "dynamic"} or key in published:
+            raise ValueError(f"{key}: invalid profile or duplicate action")
+        if target.startswith("@"):
+            if target[1:] != action:
+                raise ValueError(f"{key}: adapter does not match action")
+        else:
+            route = f"GET {target.replace('?', ' ', 1)}"
+            aliases = {route, route.removesuffix("history") + "*"} if route.endswith(" view=history") else {route}
+            if exposed.get(key, set()).isdisjoint(aliases):
+                raise ValueError(f"{key}: target does not match a classified GET")
+        published[key] = target
+    return difference("MCP exposed reads", published, exposed)
 
 
 def verify():
@@ -561,7 +550,8 @@ def verify():
     for section in ("api", "openapi", "mcp_native", "variants", "diagnostics"):
         for key, row in contract[section].items():
             verify_classification(row, key, key.split()[0])
-    good &= verify_dispatch(contract)
+    if good:
+        good = verify_dispatch(contract)
     if good:
         good = rules.verify(contract, directory)
     if good:

@@ -751,7 +751,7 @@ fn passthrough_error(error: SourceServiceError) -> ApiError {
     }
 }
 
-fn directory_response(mut directory: Directory) -> Result<Response, ApiError> {
+pub(crate) fn directory_response(mut directory: Directory) -> Result<Response, ApiError> {
     // The facade emits linkinfo and serviceinfo before the entries, but
     // directory.xsd requires entries first.
     let metadata = directory

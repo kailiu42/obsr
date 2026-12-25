@@ -6,10 +6,7 @@ use std::{
 use axum::{body::HttpBody as _, http::StatusCode, response::Response};
 use uuid::Uuid;
 
-use crate::{
-    catalog::{self, Action},
-    upstream::Mode,
-};
+use crate::{catalog::Action, upstream::Mode};
 
 pub(crate) struct Audit {
     pub(crate) trace_id: Uuid,
@@ -55,6 +52,11 @@ impl Audit {
         self.response_bytes = response.body().size_hint().exact();
         self.streaming = streaming;
     }
+
+    pub(crate) fn complete_read(&mut self, status: StatusCode, bytes: usize) {
+        self.upstream_bytes += bytes;
+        self.upstream_status = Some(status);
+    }
 }
 
 impl Drop for Audit {
@@ -73,22 +75,22 @@ impl Drop for Audit {
             "not_verified"
         };
         tracing::info!(
-            trace_id = %self.trace_id,
-            mode = self.mode.name(),
-            subject_id = self.subject_id,
-            rpc = self.rpc,
-            tool = self.action.map(|_| catalog::NAME),
-            action = self.action.map(Action::name),
-            object = self.action.map(Action::target),
-            authorization,
-            http_status = self.status.map(|s| s.as_u16()),
-            upstream_status = self.upstream_status.map(|s| s.as_u16()),
-            request_bytes = self.request_bytes,
-            response_bytes = self.response_bytes,
-            upstream_bytes = self.upstream_bytes,
-            elapsed_ms = self.start.elapsed().as_millis(),
-            cancelled = self.status.is_none() || (self.streaming && self.upstream_status.is_none()),
-            "MCP request"
+                trace_id = %self.trace_id,
+                mode = self.mode.name(),
+                subject_id = self.subject_id,
+                rpc = self.rpc,
+                tool = self.action.map(|action| action.tool),
+                action = self.action.map(|action| action.name),
+                object = self.action.map(|action| action.target),
+                authorization,
+                http_status = self.status.map(|s| s.as_u16()),
+                upstream_status = self.upstream_status.map(|s| s.as_u16()),
+                request_bytes = self.request_bytes,
+                response_bytes = self.response_bytes,
+                upstream_bytes = self.upstream_bytes,
+                elapsed_ms = self.start.elapsed().as_millis(),
+                cancelled = self.status.is_none() || (self.streaming && self.upstream_status.is_none()),
+                "MCP request"
         );
     }
 }

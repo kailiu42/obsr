@@ -150,10 +150,14 @@ impl IntoResponse for UiError {
 }
 
 fn documented() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new()
+    documented_business()
         .routes(routes!(access::current))
         .routes(routes!(auth::login))
         .routes(routes!(auth::logout))
+}
+
+pub(crate) fn documented_business() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(v1::components::get_components))
         .merge(v1::instance::router())
         .merge(v1::sources::router())
