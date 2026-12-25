@@ -71,6 +71,10 @@ the runner's numeric exit status on the serial console before shutting down.
   collected from `/obsr/work/downloads`. The runner rejects `gitsm://`: its
   implicit submodules are not declared in `SRC_URI` and cannot be enumerated
   from metadata in the offline planner.
+  When shallow Git reads are enabled but shallow archive generation is
+  disabled, a stale shallow archive does not block a validated full archive.
+  The offline build stages the full clone in its private workspace without
+  modifying the shared mirror or disabling shallow reads for other sources.
 - `build` builds the passed targets together, keeping independent targets
   running if one fails. Optional `units` restricts which OBSR units the job
   may report. Artifact paths are relative to `/obsr/work/artifacts`.

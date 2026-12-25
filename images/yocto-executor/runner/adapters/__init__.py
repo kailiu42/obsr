@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Common interfaces of the pinned BitBake releases."""
 
-import base64
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPException
-import json
 import logging
 from pathlib import Path, PurePosixPath
 import re
@@ -14,19 +12,15 @@ from urllib.parse import quote
 logger = logging.getLogger(__name__)
 
 
-def evaluate(d, expression, data):
-    """Read live server state through the Tinfoil datastore connector.
-
-    Only runner-owned expressions are passed here. Quote the data separately
-    so neither recipe metadata nor request fields are Python/BitBake source.
-    """
-    arg = base64.b64encode(json.dumps(data).encode()).decode()
-    deserialize = f"__import__('json').loads(__import__('base64').b64decode('{arg}'))"
-    value = d.expand(
-        "${@__import__('json').dumps((lambda arg: "
-        + expression + ")(" + deserialize + "))}"
-    )
-    return json.loads(value)
+def plan_configuration(s):
+    # Read after the managed settings, before globally inherited classes.
+    # Only runner-owned paths and code are used in this post-read file.
+    conf = s.conf.with_name("obsr-plan.conf")
+    runner = str(Path(__file__).resolve().parents[1])
+    configure = (f"(__import__('sys').path.insert(0, {runner!r}), "
+                 "__import__('adapters.recipe_cache', fromlist=['install']).install())[1]")
+    conf.write_text(f'__obsr_plan_adapter := "${{@{configure}}}"\n', encoding="utf-8")
+    return conf
 
 
 def dependency_tree(t, targets, task):
@@ -83,10 +77,6 @@ def dependency_tree(t, targets, task):
 
 
 def prepare_plan(t, s):
-    evaluate(t.config_data,
-             "(__import__('sys').path.insert(0, arg), "
-             "__import__('adapters.recipe_cache', fromlist=['install']).install())[1]",
-             str(Path(__file__).resolve().parents[1]))
     persist = s.request.get("cache", {}).get("parse", False)
     t.run_command("obsrPreparePlan", s.release, s.expected, s.request.get("revisions", {}), persist)
 

@@ -10,7 +10,7 @@ import re
 
 from adapters import (
     compare_sigfiles, dependency_tree, dump_sigdata, missing_sstate, plan_metadata,
-    prepare_plan, wait_for_plan_cache,
+    plan_configuration, prepare_plan, wait_for_plan_cache,
 )
 
 
@@ -458,7 +458,8 @@ def snapshot(s, targets=None, *, details=False):
     paths = {}
     edges = {}
     inputs = defaultdict(set)
-    with s.tinfoil(config_only=True) as t:
+    extra_conf = [plan_configuration(s)] if targets else ()
+    with s.tinfoil(config_only=True, extra_conf=extra_conf) as t:
         task = t.config_data.getVar("BB_DEFAULT_TASK") or "build"
         if not task.startswith("do_"):
             task = "do_" + task

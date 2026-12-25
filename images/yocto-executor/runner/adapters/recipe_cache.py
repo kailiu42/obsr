@@ -15,8 +15,7 @@ import bb.parse
 from session import validate_datastore
 from sources import source_descriptors
 
-
-CONCURRENCY = {"BB_NUMBER_THREADS", "PARALLEL_MAKE"}
+from .concurrency import CONCURRENCY, install_immediate_tracking, signed_immediate_inputs
 
 
 class PlanInputs:
@@ -33,7 +32,7 @@ class PlanInputs:
 class PlanRecipeInfo(bb.cache.RecipeInfoCommon):
     # Bump when changing cached metadata or policy. BitBake checks that this
     # cache and its core cache both exist before using either for a recipe.
-    cachefile = "bb_cache_obsr_plan_2.dat"
+    cachefile = "bb_cache_obsr_plan_3.dat"
     inputs = None
 
     def __init__(self, filename, d):
@@ -44,6 +43,9 @@ class PlanRecipeInfo(bb.cache.RecipeInfoCommon):
         self.sources = ()
         self.error = None
         self.source_error = None
+        inputs = d.getVar("__obsr_siggen_inputs", False)
+        values = inputs[2] if inputs is not None else d.getVar("__siggen_varvals", False)
+        self.immediate = signed_immediate_inputs(d, values)
         try:
             self.inputs.validate(d, recipe=True)
         except ValueError as error:
@@ -190,7 +192,12 @@ def _metadata(_commands, command, args):
             taskdeps = cache.siggen_taskdeps[fn]
         for task in tasks:
             tid = f"{fn}:{task}"
-            if forbidden := CONCURRENCY.intersection(taskdeps[task]):
+            deps = taskdeps[task]
+            forbidden = CONCURRENCY.intersection(deps)
+            for name, origins in recipe.immediate.items():
+                if name == task or name in deps:
+                    forbidden.update(origins)
+            if forbidden:
                 return f"{pn}:{task}: concurrency variables in task signature: {', '.join(sorted(forbidden))}", None
             unihash = hashes[tid] = siggen.get_unihash(tid)
             if details and tid in siggen.setscenetasks:
@@ -226,6 +233,7 @@ def _dump(_commands, command, args):
 
 def install():
     """Register runner-owned RPCs on this private Tinfoil server."""
+    install_immediate_tracking()
     commands = bb.command.CommandsSync
     commands.obsrPreparePlan = _prepare_plan
     bb.command.CommandsAsync.obsrWaitForPlanCache = _wait_for_cache
