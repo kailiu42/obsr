@@ -42,7 +42,7 @@ pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease, QueueStats
 pub use retry::RetryContext;
 pub use sysrq::{SysrqHint, notify_sysrq};
 pub use waiting::WaitingJob;
-pub use yocto::{NewYoctoBuildJob, YoctoBuildJob};
+pub use yocto::{FinishedYoctoImport, NewYoctoBuildJob, YoctoBuildJob};
 
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
