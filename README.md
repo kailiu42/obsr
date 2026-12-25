@@ -38,25 +38,29 @@ over the network; run online after policy or inputs change. `osc chroot`
 reenters the last registered working root, or the one selected with `--root`,
 without downloading inputs. Native Podman requires a preloaded digest-pinned
 image, a verified `obsr-builder-runner`, and a dedicated size-capped filesystem
-with reflinks. KVM requires reflink-capable storage and independently signed
-boot components for the native host architecture. Set
-`OBSR_NATIVE_KVM_BUNDLE` to the parent of these v2 directories:
+with reflinks. KVM requires reflink-capable storage. Install the runner archive
+for the host architecture at `/usr/lib/obsr/native-runner.cpio` and the
+dedicated kernel and initrd from `kernel-obs-build` at `/boot/kernel.obs.guest`
+and `/boot/initrd.obs.guest`. Local KVM always boots a fixed pair; it never uses
+a project's `VMinstall: kernel-obs-build` as boot input or requires UEFI.
 
-- `runner/`: `runner.newc`, `manifest.json`, `manifest.ed25519`, `notices`
-- `fallback/`: `kernel`, `initrd`, `manifest.json`, `manifest.ed25519`, `notices`
+Use `OBSR_NATIVE_KVM_RUNNER` to specify a different runner and set
+`OBSR_NATIVE_KVM_FALLBACK_KERNEL` and `OBSR_NATIVE_KVM_FALLBACK_INITRD` together
+to specify a different pair. Use absolute paths. Invalid explicit paths do not
+fall back to the defaults. Generic host kernels are not discovered automatically,
+and their initrds may contain host secrets; inspect them before opting in.
+Files must be readable and host-managed: use root-owned, non-symlink paths
+without group or other write access. The same checks apply when running `osc`
+as a non-root user. Unset the obsolete `OBSR_NATIVE_KVM_BUNDLE` and
+`OBSR_NATIVE_KVM_PUBLIC_KEY`; setting either returns a migration error.
 
-Set `OBSR_NATIVE_KVM_PUBLIC_KEY` to the trusted 64-digit hexadecimal Ed25519
-public key itself, not a path. Local KVM verifies both signed components and
-boots the fixed kernel and initrd from `fallback/`. It does not use a project
-`VMinstall: kernel-obs-build` package as a boot input or require a UEFI image.
-
-To migrate a v1 bundle or replace components, prepare a complete v2 directory
-with valid signed files, then point `OBSR_NATIVE_KVM_BUNDLE` at it. A different
-boot profile cannot reuse the old build root or offline snapshot. Update the
-replay evidence for the executable and new profile, run
-`osc build --backend kvm --clean REPO ARCH` online for the same target, then run
-`osc chroot`. If a component fails verification, restore valid signed files
-first; `--clean` does not bypass verification.
+A different boot profile cannot reuse the old build root or offline snapshot.
+After changing boot components, update the replay evidence for the executable
+and new profile, then run `osc build --backend kvm --clean REPO ARCH` online for
+the same target before using `osc chroot` or `osc build --offline`. `--clean`
+does not bypass boot preflight or remove other profiles' roots. To reclaim that
+space, remove an unused dedicated root directory when no operation is using it,
+or use a new `--root` to keep builds separate.
 
 ## Development
 

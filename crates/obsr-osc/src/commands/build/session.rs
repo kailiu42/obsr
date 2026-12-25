@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -20,7 +21,9 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_builder::{
-    kvm::BootPlan,
+    kvm::{
+        BootPlan, DEFAULT_FALLBACK_INITRD_PATH, DEFAULT_FALLBACK_KERNEL_PATH, DEFAULT_RUNNER_PATH,
+    },
     local::{
         self, ContainerConnection, ContainerLaunch, ContainerLauncher, LocalBudget,
         LocalCancellation, LocalProfile, PtyInput, PtyIo, ReapError,
@@ -72,17 +75,13 @@ impl Runtime {
                     .with_local_interrupt(async |interrupt| {
                         super::run_local_with_interrupt(
                             move |cancel| {
-                                let paths = kvm_env_paths()?;
-                                let fallback_pair = paths
-                                    .fallback
-                                    .as_ref()
-                                    .map(|(kernel, initrd)| (kernel.as_path(), initrd.as_path()));
-                                let kvm = Kvm::load_fixed(
-                                    paths.runner.as_deref(),
-                                    fallback_pair,
+                                let kvm = Kvm::load_for_profile(
+                                    |name| env::var_os(name),
                                     host_arch,
+                                    &expected_profile,
+                                    mismatch,
+                                    cancel,
                                 )?;
-                                ensure!(kvm.id == expected_profile, "{mismatch}");
                                 kvm.probe(cancel)?;
                                 Ok(Self::Kvm(kvm))
                             },
@@ -241,11 +240,24 @@ impl Kvm {
         arch: &str,
     ) -> Result<Self> {
         let bundle = BootPlan::load(runner, fallback).map_err(|error| {
+            let runner_source = if runner.is_some() {
+                format!("explicit {KVM_RUNNER}")
+            } else {
+                format!("default {DEFAULT_RUNNER_PATH}")
+            };
+            let fallback_source = if fallback.is_some() {
+                format!("explicit {KVM_KERNEL} and {KVM_INITRD}")
+            } else {
+                format!(
+                    "dedicated {DEFAULT_FALLBACK_KERNEL_PATH} + {DEFAULT_FALLBACK_INITRD_PATH}; \
+                     generic host kernels are not auto-discovered. To use one, set {KVM_KERNEL} \
+                     and {KVM_INITRD} together (host initrds can contain secrets)"
+                )
+            };
             let diagnostic = format!(
-                "local KVM boot materials are invalid; install a host-managed runner archive (default {}) and dedicated fallback pair ({} and {}) or configure explicit fallback paths: {error:#}",
-                obsr_builder::kvm::DEFAULT_RUNNER_PATH,
-                obsr_builder::kvm::DEFAULT_FALLBACK_KERNEL_PATH,
-                obsr_builder::kvm::DEFAULT_FALLBACK_INITRD_PATH,
+                "local KVM boot materials are invalid (runner: {runner_source}; \
+                 fallback: {fallback_source}). Invalid explicit paths never fall back to \
+                 automatic discovery: {error:#}"
             );
             error.context(diagnostic)
         })?;
@@ -256,6 +268,32 @@ impl Kvm {
         );
         let id = format!("kvm:{}", hex::encode(identity.composition_sha256));
         Ok(Self { bundle, id })
+    }
+
+    fn load_for_profile(
+        lookup: impl Fn(&str) -> Option<OsString>,
+        arch: &str,
+        expected_profile: &str,
+        mismatch: &str,
+        cancel: &LocalCancellation,
+    ) -> Result<Self> {
+        ensure!(
+            cancel.as_driver().reason().is_none(),
+            "local operation canceled"
+        );
+        let paths = KvmBootSelection::from_lookup(lookup)?;
+        let fallback = paths
+            .fallback
+            .as_ref()
+            .map(|(kernel, initrd)| (kernel.as_path(), initrd.as_path()));
+        let loaded = Self::load_fixed(paths.runner.as_deref(), fallback, arch);
+        ensure!(
+            cancel.as_driver().reason().is_none(),
+            "local operation canceled"
+        );
+        let kvm = loaded?;
+        ensure!(kvm.id == expected_profile, "{mismatch}");
+        Ok(kvm)
     }
 
     fn probe(&self, cancel: &LocalCancellation) -> Result<()> {
@@ -388,42 +426,44 @@ impl Podman {
     }
 }
 
-fn optional_path(name: &str) -> Result<Option<PathBuf>> {
-    let Some(raw) = env::var_os(name) else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(raw);
-    ensure!(path.is_absolute(), "{name} must be an absolute path");
-    Ok(Some(path))
-}
+const KVM_RUNNER: &str = "OBSR_NATIVE_KVM_RUNNER";
+const KVM_KERNEL: &str = "OBSR_NATIVE_KVM_FALLBACK_KERNEL";
+const KVM_INITRD: &str = "OBSR_NATIVE_KVM_FALLBACK_INITRD";
 
-struct KvmEnvPaths {
+#[derive(Debug)]
+struct KvmBootSelection {
     runner: Option<PathBuf>,
     fallback: Option<(PathBuf, PathBuf)>,
 }
 
-fn kvm_env_paths() -> Result<KvmEnvPaths> {
-    if env::var_os("OBSR_NATIVE_KVM_BUNDLE").is_some()
-        || env::var_os("OBSR_NATIVE_KVM_PUBLIC_KEY").is_some()
-    {
-        bail!(
-            "OBSR_NATIVE_KVM_BUNDLE and OBSR_NATIVE_KVM_PUBLIC_KEY were removed; use the host-managed runner (default {} or OBSR_NATIVE_KVM_RUNNER) and dedicated {} + {} (or OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD)",
-            obsr_builder::kvm::DEFAULT_RUNNER_PATH,
-            obsr_builder::kvm::DEFAULT_FALLBACK_KERNEL_PATH,
-            obsr_builder::kvm::DEFAULT_FALLBACK_INITRD_PATH,
-        );
+impl KvmBootSelection {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        if lookup("OBSR_NATIVE_KVM_BUNDLE").is_some()
+            || lookup("OBSR_NATIVE_KVM_PUBLIC_KEY").is_some()
+        {
+            bail!(
+                "OBSR_NATIVE_KVM_BUNDLE and OBSR_NATIVE_KVM_PUBLIC_KEY were removed; use the \
+                 host-managed runner (default {DEFAULT_RUNNER_PATH} or {KVM_RUNNER}) and dedicated \
+                 {DEFAULT_FALLBACK_KERNEL_PATH} + {DEFAULT_FALLBACK_INITRD_PATH} (or {KVM_KERNEL} \
+                 and {KVM_INITRD})"
+            );
+        }
+        let path = |name| {
+            let Some(raw) = lookup(name) else {
+                return Ok(None);
+            };
+            let path = PathBuf::from(raw);
+            ensure!(path.is_absolute(), "{name} must be an absolute path");
+            Ok(Some(path))
+        };
+        let runner = path(KVM_RUNNER)?;
+        let fallback = match (path(KVM_KERNEL)?, path(KVM_INITRD)?) {
+            (Some(kernel), Some(initrd)) => Some((kernel, initrd)),
+            (None, None) => None,
+            _ => bail!("{KVM_KERNEL} and {KVM_INITRD} must be set together or both omitted"),
+        };
+        Ok(Self { runner, fallback })
     }
-    let runner = optional_path("OBSR_NATIVE_KVM_RUNNER")?;
-    let kernel = optional_path("OBSR_NATIVE_KVM_FALLBACK_KERNEL")?;
-    let initrd = optional_path("OBSR_NATIVE_KVM_FALLBACK_INITRD")?;
-    let fallback = match (kernel, initrd) {
-        (Some(kernel), Some(initrd)) => Some((kernel, initrd)),
-        (None, None) => None,
-        _ => bail!(
-            "OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD must be set together or both omitted"
-        ),
-    };
-    Ok(KvmEnvPaths { runner, fallback })
 }
 
 fn required_path(name: &str) -> Result<PathBuf> {

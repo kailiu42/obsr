@@ -3,11 +3,15 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use std::{
-    env::consts::ARCH,
+    env::{self, consts::ARCH},
     fs,
     io::{Seek as _, Write as _},
-    os::unix::fs::PermissionsExt as _,
-    path::Path,
+    os::unix::{
+        fs::{PermissionsExt as _, symlink},
+        process::CommandExt as _,
+    },
+    path::{Path, PathBuf},
+    process::Command,
 };
 
 use anyhow::{Context as _, Result};
@@ -21,7 +25,9 @@ use obsr_builder::{
 use rustix::process::geteuid;
 use sha2::{Digest as _, Sha256};
 
-use super::{Kvm, Runtime};
+use super::{
+    KVM_INITRD, KVM_KERNEL, KVM_RUNNER, Kvm, KvmBootSelection, LocalCancellation, Runtime,
+};
 
 #[path = "../../../../tests/fixtures/kvm/support.rs"]
 mod kvm_fixture;
@@ -33,20 +39,94 @@ const OTHER_ARCH: &str = if cfg!(target_arch = "x86_64") {
 };
 
 #[test]
-fn fixed_kvm_rejects_untrusted_tempdir_for_non_root_users() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (runner, kernel, initrd) = kvm_fixture::install(root.path(), ARCH, "fixture", 1, None)?;
-    if !geteuid().is_root() {
-        assert!(Kvm::load_fixed(Some(&runner), Some((&kernel, &initrd)), ARCH).is_err());
+fn kvm_path_overrides() -> Result<()> {
+    let select = |entries: &[(&str, &str)]| {
+        KvmBootSelection::from_lookup(|name| {
+            entries
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).into())
+        })
+    };
+    let defaults = select(&[])?;
+    assert!(defaults.runner.is_none() && defaults.fallback.is_none());
+    let runner = select(&[(KVM_RUNNER, "/runner")])?;
+    assert_eq!(runner.runner.as_deref(), Some(Path::new("/runner")));
+    assert!(runner.fallback.is_none());
+    let pair = select(&[(KVM_KERNEL, "/kernel"), (KVM_INITRD, "/initrd")])?;
+    assert_eq!(pair.fallback, Some(("/kernel".into(), "/initrd".into())));
+    assert!(pair.runner.is_none());
+
+    for name in [KVM_KERNEL, KVM_INITRD] {
+        let error = select(&[(name, "/file")]).unwrap_err().to_string();
+        assert!(error.contains("must be set together") && error.contains(KVM_KERNEL));
+        assert!(error.contains(KVM_INITRD));
+    }
+    for name in [KVM_RUNNER, KVM_KERNEL, KVM_INITRD] {
+        for value in ["", "relative"] {
+            assert_eq!(
+                select(&[(name, value)]).unwrap_err().to_string(),
+                format!("{name} must be an absolute path")
+            );
+        }
+    }
+    for name in ["OBSR_NATIVE_KVM_BUNDLE", "OBSR_NATIVE_KVM_PUBLIC_KEY"] {
+        let error = select(&[(name, "private-value"), (KVM_RUNNER, "relative")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("were removed") && error.contains(name));
+        assert!(!error.contains("private-value"));
     }
     Ok(())
 }
 
 #[test]
+fn fixed_kvm_rejects_untrusted_tempdir() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o777))?;
+    let (runner, kernel, initrd) = kvm_fixture::install(root.path(), ARCH, "fixture", 1, None)?;
+    let error = Kvm::load_fixed(Some(&runner), Some((&kernel, &initrd)), ARCH)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("explicit OBSR_NATIVE_KVM_RUNNER"), "{error}");
+    assert!(
+        error.contains("explicit OBSR_NATIVE_KVM_FALLBACK_KERNEL"),
+        "{error}"
+    );
+    assert!(!error.contains("dedicated /boot"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn fixed_kvm_preflight_stops_before_lookup_when_canceled() {
+    let cancel = LocalCancellation::default();
+    cancel.cancel();
+    let error = Kvm::load_for_profile(
+        |_| panic!("canceled preflight looked up boot paths"),
+        ARCH,
+        "unused profile",
+        "unused mismatch",
+        &cancel,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "local operation canceled");
+}
+
+#[test]
 fn host_managed_fixed_kvm_when_running_as_root() -> Result<()> {
     if !geteuid().is_root() {
-        // Real root-owned host path positive tests run in a rootful Linux container
-        // without relaxing production trust checks.
+        if let Ok(expected) = env::var("OBSR_TEST_KVM_EXPECTED_PROFILE") {
+            assert_eq!(geteuid().as_raw(), 65534);
+            let path = |name: &str| {
+                env::var_os(name)
+                    .map(PathBuf::from)
+                    .context("missing fixture path")
+            };
+            let (runner, kernel, initrd) =
+                (path(KVM_RUNNER)?, path(KVM_KERNEL)?, path(KVM_INITRD)?);
+            let kvm = Kvm::load_fixed(Some(&runner), Some((&kernel, &initrd)), ARCH)?;
+            assert_eq!(kvm.id, expected);
+        }
         return Ok(());
     }
     let root = tempfile::tempdir_in("/")?;
@@ -67,6 +147,54 @@ fn host_managed_fixed_kvm_when_running_as_root() -> Result<()> {
     assert_eq!(first_kvm.bundle.identity(), second_kvm.bundle.identity());
     assert_eq!(first_kvm.bundle.identity().source, BootSource::Fixed);
     assert_eq!(first_kvm.bundle.profile().id, "fixture");
+
+    let test_binary = root.path().join("osc-test");
+    fs::copy(env::current_exe()?, &test_binary)?;
+    fs::set_permissions(&test_binary, fs::Permissions::from_mode(0o755))?;
+    let output = Command::new(test_binary)
+        .uid(65534)
+        .gid(65534)
+        .current_dir(root.path())
+        .arg("host_managed_fixed_kvm_when_running_as_root")
+        .env(KVM_RUNNER, &r1)
+        .env(KVM_KERNEL, &k1)
+        .env(KVM_INITRD, &i1)
+        .env("OBSR_TEST_KVM_EXPECTED_PROFILE", &first_kvm.id)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let old_profile = &second_kvm.id;
+    let lookup = |name: &str| match name {
+        KVM_RUNNER => Some(r2.clone().into_os_string()),
+        KVM_KERNEL => Some(k2.clone().into_os_string()),
+        KVM_INITRD => Some(i2.clone().into_os_string()),
+        _ => None,
+    };
+    fs::write(&k2, kvm_fixture::kernel_image(ARCH, 2))?;
+    let mismatch = "native KVM lock profile mismatch; run --clean online";
+    let cancel = LocalCancellation::default();
+    let error = Kvm::load_for_profile(lookup, ARCH, old_profile, mismatch, &cancel).unwrap_err();
+    assert_eq!(error.to_string(), mismatch);
+    fs::write(&k2, kvm_fixture::kernel_image(ARCH, 1))?;
+    let replacement = second.join("replacement");
+    fs::write(
+        &replacement,
+        kvm_fixture::runner_archive(ARCH, "replacement")?,
+    )?;
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o644))?;
+    fs::rename(&replacement, &r2)?;
+    let error = Kvm::load_for_profile(lookup, ARCH, old_profile, mismatch, &cancel).unwrap_err();
+    assert_eq!(error.to_string(), mismatch);
+    fs::set_permissions(&r2, fs::Permissions::from_mode(0o664))?;
+    assert!(Kvm::load_fixed(Some(&r2), Some((&k2, &i2)), ARCH).is_err());
+    fs::remove_file(&r2)?;
+    symlink(&r1, &r2)?;
+    assert!(Kvm::load_fixed(Some(&r2), Some((&k2, &i2)), ARCH).is_err());
 
     // 2. Each component swap changes the fixed KVM profile ID.
     let baseline = first_kvm.bundle.identity();
@@ -178,6 +306,5 @@ fn host_managed_fixed_kvm_when_running_as_root() -> Result<()> {
             Some(install.install_key())
         );
     }
-    let _ = Path::new("/");
     Ok(())
 }
