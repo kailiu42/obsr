@@ -3,6 +3,7 @@
 mod audit;
 mod catalog;
 mod config;
+mod diag;
 mod limits;
 mod protocol;
 mod transport;

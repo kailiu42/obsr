@@ -41,6 +41,7 @@ use crate::{
     audit::Audit,
     catalog::{self, Catalog, Operation, Read},
     config::{Config, issuer, origin},
+    diag,
     limits::{Limits, SubjectPermit},
     protocol,
     upstream::{Api, Failure, Mode, Principal, ReadResult},
@@ -306,7 +307,7 @@ async fn post_request(
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
     Audit::lock(audit).request_bytes = bytes.len();
-    let request = match protocol::validate(&app.catalog, &parts.headers, &bytes) {
+    let mut request = match protocol::validate(&app.catalog, &parts.headers, &bytes) {
         Ok(request) => request,
         Err(rejection) => return rejection.response(),
     };
@@ -340,12 +341,17 @@ async fn post_request(
             return StatusCode::GATEWAY_TIMEOUT.into_response();
         }
     };
+    request.read = request.read.filter(|read| read.visible_to(principal.admin));
     {
         let mut audit = Audit::lock(audit);
         audit.subject_id = Some(principal.subject_id);
         audit.upstream_bytes = principal_bytes;
     }
-    let subject = match app.limits.subject(principal.subject_id, mode) {
+    let diagnostic = request
+        .read
+        .as_ref()
+        .is_some_and(|read| read.action().tool == catalog::DIAG);
+    let subject = match app.limits.subject(principal.subject_id, mode, diagnostic) {
         Ok(permit) => permit,
         Err(delay) => return rate_limit(delay),
     };
@@ -369,6 +375,7 @@ async fn post_request(
             parts.extensions.insert(ListScope {
                 mode,
                 subject: principal.subject_id,
+                admin: principal.admin,
             });
         }
         protocol::Rpc::Discover => {}
@@ -461,6 +468,7 @@ struct Invocation {
 struct ListScope {
     mode: Mode,
     subject: i64,
+    admin: bool,
 }
 
 struct ListCursor {
@@ -556,11 +564,12 @@ impl ServerHandler for Server {
                 .and_then(|request| request.cursor.as_deref()),
             now,
         )?;
-        let end = (start + TOOLS_PER_PAGE).min(self.catalog.tools.len());
-        let next_cursor = (end < self.catalog.tools.len()).then(|| cursors.issue(*scope, end, now));
-        drop(cursors);
-        let mut page = ListToolsResult::with_all_items(self.catalog.tools[start..end].to_vec());
-        page.next_cursor = next_cursor;
+        let mut visible = self.catalog.tools_for(scope.admin).skip(start);
+        let tools = visible.by_ref().take(TOOLS_PER_PAGE).cloned().collect();
+        let mut page = ListToolsResult::with_all_items(tools);
+        page.next_cursor = visible
+            .next()
+            .map(|_| cursors.issue(*scope, start + TOOLS_PER_PAGE, now));
         Ok(page)
     }
 
@@ -614,10 +623,18 @@ impl ServerHandler for Server {
                 status: StatusCode::GATEWAY_TIMEOUT, retry_after: None,
             })),
         };
-        let (result, status, bytes) = match result {
-            Ok((value, bytes)) => {
-                let mut result =
-                    CallToolResult::success(vec![ContentBlock::text(action.summary())]);
+        let (result, status, bytes) = match result.and_then(|(value, bytes)| {
+            let summary = if action.tool == catalog::DIAG {
+                Cow::Owned(
+                    diag::summary(action.name, value.data()).ok_or_else(Failure::bad_gateway)?,
+                )
+            } else {
+                Cow::Borrowed(action.summary())
+            };
+            Ok((value, bytes, summary))
+        }) {
+            Ok((value, bytes, summary)) => {
+                let mut result = CallToolResult::success(vec![ContentBlock::text(summary)]);
                 result.structured_content = Some(value.into_content(call.trace));
                 (result, StatusCode::OK, bytes)
             }
@@ -640,7 +657,10 @@ impl ServerHandler for Server {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     use serde_json::Value;
     use tokio::sync::mpsc;
@@ -728,19 +748,26 @@ mod tests {
 
     #[tokio::test]
     async fn stateless_catalog_pages_are_ordered_and_bound_to_authenticated_scope() {
-        async fn principal(headers: HeaderMap) -> Json<Value> {
+        async fn principal(
+            State(admin): State<Arc<AtomicBool>>,
+            headers: HeaderMap,
+        ) -> Json<Value> {
             let subject = if headers[header::AUTHORIZATION] == "Bearer other-subject" {
                 2
             } else {
                 1
             };
-            Json(json!({"subject_id": subject, "admin": false, "dev_allowed": false}))
+            Json(json!({
+                "subject_id": subject, "admin": admin.load(Ordering::Relaxed), "dev_allowed": false,
+            }))
         }
 
+        let admin = Arc::new(AtomicBool::new(false));
         let fixture = serve(
             Router::new()
                 .route("/internal/mcp/v1/ro/principal", get(principal))
-                .route("/internal/mcp/v1/rw/principal", get(principal)),
+                .route("/internal/mcp/v1/rw/principal", get(principal))
+                .with_state(admin.clone()),
         )
         .await;
         let app = router(fixture.config()).expect("MCP fixture");
@@ -811,6 +838,41 @@ mod tests {
         ] {
             assert!(published.iter().any(|name| name == tool), "missing {tool}");
         }
+        assert!(!published.iter().any(|name| name == catalog::DIAG));
+
+        let list =
+            |params| authenticated(sdk_request("tools/list", params), "Bearer fixture-token");
+        admin.store(true, Ordering::Relaxed);
+        assert_eq!(
+            json_rpc(&app, list(json!({"cursor": cursor}))).await["error"]["code"],
+            -32602
+        );
+        let admin_page = json_rpc(&app, list(json!({}))).await;
+        assert!(names(&admin_page).iter().any(|name| name == catalog::DIAG));
+        let admin_cursor = admin_page["result"]["nextCursor"]
+            .as_str()
+            .expect("admin's second-page cursor");
+
+        admin.store(false, Ordering::Relaxed);
+        assert_eq!(
+            json_rpc(&app, list(json!({"cursor": admin_cursor}))).await["error"]["code"],
+            -32602
+        );
+        assert!(
+            !names(&json_rpc(&app, list(json!({}))).await)
+                .iter()
+                .any(|name| name == catalog::DIAG)
+        );
+        let unknown = authenticated(
+            sdk_request(
+                "tools/call",
+                json!({"name": "obsr_unknown_read", "arguments": {"action": "metrics"}}),
+            ),
+            "Bearer fixture-token",
+        );
+        let hidden = json_rpc(&app, diagnostic_request(None)).await;
+        assert_eq!(hidden["error"]["code"], -32602);
+        assert_eq!(hidden["error"], json_rpc(&app, unknown).await["error"]);
     }
 
     #[test]
@@ -818,6 +880,7 @@ mod tests {
         let scope = ListScope {
             mode: Mode::Ro,
             subject: 1,
+            admin: false,
         };
         let now = Instant::now();
         let mut cursors = ListCursors::default();
@@ -887,6 +950,112 @@ mod tests {
             params["_meta"] = json!({"progressToken": "fixture-progress"});
         }
         authenticated(sdk_request("tools/call", params), "Bearer fixture-token")
+    }
+
+    fn diagnostic_request(component: Option<&str>) -> Request {
+        let mut arguments = json!({"action": "metrics"});
+        if let Some(component) = component {
+            arguments["component"] = json!(component);
+        }
+        authenticated(
+            sdk_request(
+                "tools/call",
+                json!({"name": catalog::DIAG, "arguments": arguments}),
+            ),
+            "Bearer fixture-token",
+        )
+    }
+
+    #[tokio::test]
+    async fn diagnostic_calls_validate_upstream_data_and_apply_a_separate_http_quota() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let api = Router::new()
+            .route(
+                "/internal/mcp/v1/ro/principal",
+                get(|| async { Json(json!({"subject_id": 1, "admin": true, "dev_allowed": false})) }),
+            )
+            .route(
+                "/internal/mcp/v1/ro/read/obsr_diag_read/metrics",
+                get({
+                    let hits = hits.clone();
+                    move |request: Request| {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            let mut response = json!({
+                                "data": {
+                                    "as_of": "2026-12-26T00:00:00Z",
+                                    "sources": [{
+                                        "name": "prometheus", "state": "fresh",
+                                        "observed_at": "2026-12-26T00:00:00Z",
+                                    }],
+                                    "partial": false,
+                                    "result": {
+                                        "component": "queue", "window": "5m",
+                                        "unit": "count", "value": 2.0,
+                                    },
+                                },
+                                "truncated": false,
+                                "trace_id": request.headers()["x-request-id"].to_str().expect("trace"),
+                            });
+                            match request.uri().query() {
+                                Some("component=failure") => {
+                                    response["data"]["result"]["unexpected"] =
+                                        json!("sensitive marker");
+                                }
+                                Some("component=space") => {
+                                    response["unexpected"] = json!("sensitive marker");
+                                }
+                                _ => {}
+                            }
+                            Json(response)
+                        }
+                    }
+                }),
+            );
+        let fixture = serve(api).await;
+        let app = router(fixture.config()).expect("MCP fixture");
+        for component in ["failure", "space"] {
+            let result = json_rpc(&app, diagnostic_request(Some(component))).await;
+            assert_eq!(result["result"]["isError"], true);
+            assert_eq!(result["result"]["structuredContent"]["code"], "unavailable");
+            assert_eq!(
+                result["result"]["structuredContent"]["upstream_status"],
+                502
+            );
+            assert!(!result.to_string().contains("sensitive marker"));
+        }
+        for _ in 0..8 {
+            let result = json_rpc(&app, diagnostic_request(None)).await;
+            assert_eq!(
+                result["result"]["structuredContent"]["data"]["result"]["value"],
+                2.0
+            );
+            assert!(
+                result["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("diagnostic text summary")
+                    .contains("08:00")
+            );
+        }
+        let response = app
+            .clone()
+            .oneshot(diagnostic_request(None))
+            .await
+            .expect("diagnostic limit response");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let delay: u64 = response.headers()[header::RETRY_AFTER]
+            .to_str()
+            .expect("retry delay")
+            .parse()
+            .expect("delay in seconds");
+        assert!((1..=60).contains(&delay));
+        assert_eq!(hits.load(Ordering::Relaxed), 10);
+        let unaffected = json_rpc(&app, tool_request("current_principal", false)).await;
+        assert_eq!(
+            unaffected["result"]["structuredContent"]["data"]["admin"],
+            true
+        );
     }
 
     #[tokio::test]

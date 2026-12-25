@@ -15,6 +15,7 @@ const STORAGE_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/storage/token";
 const SIGNER_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/signer/token";
 const BUILDINFO_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/buildinfo/token";
 const COMPONENT_TARGETS: &str = "OBSR_COMPONENT_TARGETS";
+const DIAGNOSTICS_METRICS_URL: &str = "OBSR_DIAGNOSTICS_METRICS_URL";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -29,11 +30,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         ..LoadOptions::default()
     })
     .context("load API configuration")?;
-    let component_targets = match env::var(COMPONENT_TARGETS) {
-        Ok(value) => Some(value),
-        Err(env::VarError::NotPresent) => None,
-        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{COMPONENT_TARGETS} must be UTF-8"),
-    };
+    let component_targets = optional_env(COMPONENT_TARGETS)?;
+    let diagnostics_metrics_url = optional_env(DIAGNOSTICS_METRICS_URL)?;
     let _logging = obsr_telemetry::init_logging(&LogOptions {
         service: "obsr-api",
         format: match config.log.format {
@@ -78,6 +76,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
     let mut api = obsr_api::Api::new(&config, pool, cache, sources.clone())?
         .with_component_targets(component_targets.as_deref())?
+        .with_diagnostics_metrics(diagnostics_metrics_url.as_deref())
+        .context("configure diagnostics metrics")?
+        .with_diagnostics_backend(builds.clone(), &db)
         .with_layers(sources)
         .with_worker_components(builds.clone())
         .with_source_service_wakeups(&db)
@@ -91,7 +92,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     if let Some(buildinfo) = config.buildinfo {
         let buildinfo = BuildInfoService::new(buildinfo.endpoints, BUILDINFO_CLIENT_TOKEN)
             .context("configure buildinfo schedulers")?;
-        api = api.with_buildinfo(Arc::new(buildinfo));
+        api = api.with_buildinfo_service(Arc::new(buildinfo));
     }
     let (listener, admin_listener) = tokio::try_join!(
         TcpListener::bind(config.api.listen),
@@ -171,4 +172,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     signals.abort();
     cleanup.await.context("join API cleanup")?;
     result.map(|_| ())
+}
+
+fn optional_env(name: &str) -> anyhow::Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be UTF-8"),
+    }
 }

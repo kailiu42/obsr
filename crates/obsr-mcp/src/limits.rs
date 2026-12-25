@@ -13,6 +13,7 @@ use crate::upstream::Mode;
 const WINDOW: Duration = Duration::from_secs(60);
 const SOURCE_REQUESTS: u32 = 240;
 const SUBJECT_READS: u32 = 120;
+const SUBJECT_DIAG: u32 = 10;
 const SUBJECT_IN_FLIGHT: u32 = 4;
 const PROCESS_IN_FLIGHT: usize = 128;
 const MAX_KEYS: usize = 4096;
@@ -23,6 +24,7 @@ pub(crate) struct Limits {
     pending: Arc<Semaphore>,
     sources: Mutex<Buckets<Option<IpAddr>>>,
     subjects: Arc<Mutex<Subjects>>,
+    diagnostics: Mutex<Subjects>,
 }
 
 impl Limits {
@@ -31,6 +33,7 @@ impl Limits {
             pending: Arc::new(Semaphore::new(PROCESS_IN_FLIGHT)),
             sources: Mutex::new(Buckets::new()),
             subjects: Arc::new(Mutex::new(Buckets::new())),
+            diagnostics: Mutex::new(Buckets::new()),
         }
     }
 
@@ -40,13 +43,30 @@ impl Limits {
             .clone()
             .try_acquire_owned()
             .map_err(|_| 1_u64)?;
-        lock(&self.sources).take(source, SOURCE_REQUESTS, None, Instant::now())?;
+        lock(&self.sources)
+            .available(source, SOURCE_REQUESTS, None, Instant::now())?
+            .used += 1;
         Ok(pending)
     }
 
-    pub(crate) fn subject(&self, subject_id: i64, mode: Mode) -> Result<SubjectPermit, u64> {
+    pub(crate) fn subject(
+        &self,
+        subject_id: i64,
+        mode: Mode,
+        diagnostic: bool,
+    ) -> Result<SubjectPermit, u64> {
         let key = (subject_id, mode);
-        lock(&self.subjects).take(key, SUBJECT_READS, Some(SUBJECT_IN_FLIGHT), Instant::now())?;
+        let mut subjects = lock(&self.subjects);
+        let now = Instant::now();
+        let subject = subjects.available(key, SUBJECT_READS, Some(SUBJECT_IN_FLIGHT), now)?;
+        if diagnostic {
+            // Both quotas must admit the call before either is charged.
+            lock(&self.diagnostics)
+                .available(key, SUBJECT_DIAG, None, now)?
+                .used += 1;
+        }
+        subject.used += 1;
+        subject.in_flight += 1;
         Ok(SubjectPermit {
             buckets: self.subjects.clone(),
             key,
@@ -87,13 +107,13 @@ impl<K: Eq + Hash + Copy> Buckets<K> {
         }
     }
 
-    fn take(
+    fn available(
         &mut self,
         key: K,
         quota: u32,
         simultaneous: Option<u32>,
         now: Instant,
-    ) -> Result<(), u64> {
+    ) -> Result<&mut Bucket, u64> {
         if self.entries.len() == MAX_KEYS && !self.entries.contains_key(&key) {
             self.entries
                 .retain(|_, b| b.in_flight != 0 || now < b.reset);
@@ -114,14 +134,10 @@ impl<K: Eq + Hash + Copy> Buckets<K> {
             let delay = bucket.reset - now;
             return Err(delay.as_secs() + u64::from(delay.subsec_nanos() != 0));
         }
-        if let Some(max) = simultaneous {
-            if bucket.in_flight >= max {
-                return Err(1);
-            }
-            bucket.in_flight += 1;
+        if simultaneous.is_some_and(|max| bucket.in_flight >= max) {
+            return Err(1);
         }
-        bucket.used += 1;
-        Ok(())
+        Ok(bucket)
     }
 }
 
@@ -141,32 +157,48 @@ mod tests {
         let mut permits = (0..4)
             .map(|_| {
                 limits
-                    .subject(1, Mode::Ro)
+                    .subject(1, Mode::Ro, false)
                     .expect("first four reads admitted")
             })
             .collect::<Vec<_>>();
-        assert!(matches!(limits.subject(1, Mode::Ro), Err(1)));
-        assert!(limits.subject(1, Mode::Rw).is_ok());
-        assert!(limits.subject(2, Mode::Ro).is_ok());
+        assert!(matches!(limits.subject(1, Mode::Ro, false), Err(1)));
+        assert!(limits.subject(1, Mode::Rw, false).is_ok());
+        assert!(limits.subject(2, Mode::Ro, false).is_ok());
         permits.pop();
-        assert!(limits.subject(1, Mode::Ro).is_ok());
+        assert!(limits.subject(1, Mode::Ro, false).is_ok());
+    }
+
+    #[test]
+    fn diagnostic_rejections_do_not_charge_the_general_quota() {
+        let limits = Limits::new();
+        for _ in 0..SUBJECT_DIAG {
+            assert!(limits.subject(1, Mode::Ro, true).is_ok());
+        }
+        assert!(limits.subject(1, Mode::Ro, true).is_err());
+        assert!(limits.subject(1, Mode::Rw, true).is_ok());
+        assert!(limits.subject(2, Mode::Ro, true).is_ok());
+        for _ in SUBJECT_DIAG..SUBJECT_READS {
+            assert!(limits.subject(1, Mode::Ro, false).is_ok());
+        }
+        assert!(limits.subject(1, Mode::Ro, false).is_err());
     }
 
     #[test]
     fn rate_window_reports_rounded_retry_and_keeps_in_flight_calls_across_reset() {
         let mut buckets = Buckets::new();
         let now = Instant::now();
-        assert_eq!(buckets.take(1, 1, Some(1), now), Ok(()));
-        assert_eq!(
-            buckets.take(1, 1, Some(1), now + WINDOW - Duration::from_millis(1)),
+        let issued = buckets.available(1, 1, Some(1), now).expect("first call");
+        issued.used += 1;
+        issued.in_flight += 1;
+        assert!(matches!(
+            buckets.available(1, 1, Some(1), now + WINDOW - Duration::from_millis(1)),
             Err(1)
-        );
-        assert_eq!(buckets.take(1, 1, Some(1), now + WINDOW), Err(1));
-        buckets
-            .entries
-            .get_mut(&1)
-            .expect("live bucket is retained")
-            .in_flight -= 1;
-        assert_eq!(buckets.take(1, 1, Some(1), now + WINDOW), Ok(()));
+        ));
+        assert!(matches!(
+            buckets.available(1, 1, Some(1), now + WINDOW),
+            Err(1)
+        ));
+        buckets.entries.get_mut(&1).expect("live bucket").in_flight -= 1;
+        assert!(buckets.available(1, 1, Some(1), now + WINDOW).is_ok());
     }
 }

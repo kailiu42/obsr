@@ -475,10 +475,28 @@ def adapter_inventory():
     return result
 
 
+def admin_only_tool():
+    catalog = rust(MCP / "catalog.rs")
+    predicate = re.search(r"\badmin_only:\s*name\s*==\s*(\w+)\s*,", catalog)
+    if predicate:
+        name = re.search(rf"\bconst\s+{predicate[1]}\s*:\s*&str\s*=\s*({STRING})\s*;", catalog)
+        if name:
+            return json.loads(name[1])
+    raise ValueError("MCP catalog: missing name-derived admin_only tool")
+
+
 def verify_dispatch(contract):
+    admin_tool = admin_only_tool()
     exposed = {}
+    diagnostic_queries = {}
     for section in ("api", "openapi", "mcp_native", "variants", "diagnostics"):
         for route, entry in contract[section].items():
+            admin_only = entry.get("tool") == admin_tool
+            # Business tools can mix actions with different permissions. The
+            # diagnostics tool, in contrast, has a tool-wide discovery gate.
+            if admin_only or (section == "diagnostics" and entry.get("availability") == "exposed"):
+                if not admin_only or entry.get("permission") != "instance_admin":
+                    raise ValueError(f"{route}: diagnostics require an admin_only tool and instance_admin permission")
             if (
                 section != "diagnostics"
                 and entry.get("effect") == "read"
@@ -490,6 +508,8 @@ def verify_dispatch(contract):
                     raise ValueError(f"{route}: read manifest cannot include non-read effect")
                 key = entry["tool"], entry["action"]
                 exposed.setdefault(key, set()).add(route)
+                if section == "diagnostics":
+                    diagnostic_queries[key] = entry["query_keys"]
 
     published = {}
     adapters = set()
@@ -499,16 +519,29 @@ def verify_dispatch(contract):
             continue
         tool, action, profile, target, keys = line.split("\t")
         key = tool, action
-        fields = [field.removesuffix("[]") for field in keys.split(",")] if keys else []
+        query = keys.split(",") if keys else []
+        fields = [field.removesuffix("[]") for field in query]
         if len(set(fields)) != len(fields) or any(
             not re.fullmatch(r"[a-z][a-z0-9_]*", field)
             or field in {"cmd", "cursor", "page_limit"}
             for field in fields
         ):
             raise ValueError(f"{key}: ambiguous or invalid read query keys")
-        if profile not in {"page", "download", "dynamic"} or key in published:
+        diagnostic = key in diagnostic_queries
+        profiles = {"native"} if diagnostic else {"page", "download", "dynamic"}
+        if profile not in profiles or key in published:
             raise ValueError(f"{key}: invalid profile or duplicate action")
-        if target.startswith("@"):
+        if diagnostic:
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", action) or target != f"@diag_{action}":
+                raise ValueError(f"{key}: invalid diagnostics adapter")
+            if set(query) != set(diagnostic_queries[key]):
+                raise ValueError(f"{key}: query keys do not match the diagnostics contract")
+            if any(field in {"handle", "length", "encoding"} for field in fields) or (
+                "offset" in fields and action != "failures"
+            ):
+                raise ValueError(f"{key}: download parameters are not diagnostics query keys")
+            adapters.add(target[1:])
+        elif target.startswith("@"):
             if target[1:] != action:
                 raise ValueError(f"{key}: adapter does not match action")
             adapters.add(target[1:])

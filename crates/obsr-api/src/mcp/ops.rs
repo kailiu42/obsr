@@ -18,6 +18,7 @@ pub(super) enum Adapter {
     CurrentPrincipal,
     Source(SourceAdapter),
     Backend(BackendAdapter),
+    Diagnostic(DiagnosticAdapter),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +39,18 @@ pub(super) enum BackendAdapter {
     SourceServiceEvents,
     StreamBuildLog,
     Wait,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DiagnosticAdapter {
+    SchedulerQueues,
+    SchedulerExplain,
+    DispatcherQueue,
+    Workers,
+    Daemons,
+    Storage,
+    Failures,
+    Metrics,
 }
 
 const ADAPTERS: &[(&str, Adapter)] = &[
@@ -73,6 +86,38 @@ const ADAPTERS: &[(&str, Adapter)] = &[
         Adapter::Backend(BackendAdapter::StreamBuildLog),
     ),
     ("wait", Adapter::Backend(BackendAdapter::Wait)),
+    (
+        "diag_scheduler_queues",
+        Adapter::Diagnostic(DiagnosticAdapter::SchedulerQueues),
+    ),
+    (
+        "diag_scheduler_explain",
+        Adapter::Diagnostic(DiagnosticAdapter::SchedulerExplain),
+    ),
+    (
+        "diag_dispatcher_queue",
+        Adapter::Diagnostic(DiagnosticAdapter::DispatcherQueue),
+    ),
+    (
+        "diag_workers",
+        Adapter::Diagnostic(DiagnosticAdapter::Workers),
+    ),
+    (
+        "diag_daemons",
+        Adapter::Diagnostic(DiagnosticAdapter::Daemons),
+    ),
+    (
+        "diag_storage",
+        Adapter::Diagnostic(DiagnosticAdapter::Storage),
+    ),
+    (
+        "diag_failures",
+        Adapter::Diagnostic(DiagnosticAdapter::Failures),
+    ),
+    (
+        "diag_metrics",
+        Adapter::Diagnostic(DiagnosticAdapter::Metrics),
+    ),
 ];
 
 pub(super) struct Catalog(Vec<ReadOp>);
@@ -109,7 +154,9 @@ impl Catalog {
                     .and_then(|name| name.strip_suffix("_read"))
                     .is_some_and(identifier)
                     && identifier(action)
-                    && matches!(profile, "page" | "download" | "dynamic")
+                    && matches!(profile, "page" | "download" | "dynamic" | "native")
+                    && (profile == "native") == (tool == "obsr_diag_read")
+                    && (profile != "native" || target.strip_prefix("@diag_") == Some(action))
                     && seen.insert((tool, action)),
                 "invalid or duplicate MCP read operation {tool}/{action}"
             );
@@ -129,6 +176,10 @@ impl Catalog {
                 );
                 None
             };
+            ensure!(
+                matches!(adapter, Some(Adapter::Diagnostic(_))) == (profile == "native"),
+                "invalid diagnostics profile for {tool}/{action}"
+            );
             let query: Vec<_> = query.split(',').filter(|key| !key.is_empty()).collect();
             let mut keys = HashSet::new();
             ensure!(
@@ -242,7 +293,7 @@ impl ReadOp {
         self.path_params().any(|field| field == key)
             || self.query.iter().any(|field| bare(field) == key)
             || self.profile != "download" && PAGE.contains(&key)
-            || self.profile != "page" && TRANSFER.contains(&key)
+            || matches!(self.profile, "download" | "dynamic") && TRANSFER.contains(&key)
     }
 
     pub(super) fn uri(&self, params: &BTreeMap<String, String>) -> Result<Uri, StatusCode> {

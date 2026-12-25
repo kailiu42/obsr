@@ -9,8 +9,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    catalog::{Operation, Read},
+    catalog::{DIAG, Operation, Read},
     config::{Config, origin},
+    protocol,
 };
 
 #[cfg(test)]
@@ -21,6 +22,29 @@ const CALL: Duration = Duration::from_secs(15);
 const IO: Duration = Duration::from_secs(30);
 const LEGACY_RESPONSE_LIMIT: usize = 64 * 1024;
 const BRIDGE_RESPONSE_LIMIT: usize = 68 * 1024;
+
+#[derive(Clone, Copy)]
+enum ResponseFormat {
+    Legacy,
+    Bridge { chunk: bool },
+    Diagnostic,
+}
+
+impl ResponseFormat {
+    fn byte_limit(self) -> usize {
+        match self {
+            Self::Legacy => LEGACY_RESPONSE_LIMIT,
+            Self::Bridge { .. } | Self::Diagnostic => BRIDGE_RESPONSE_LIMIT,
+        }
+    }
+
+    fn malformed(self) -> Failure {
+        match self {
+            Self::Diagnostic => Failure::bad_gateway(),
+            _ => Failure::dependency(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Mode {
@@ -79,8 +103,7 @@ pub(crate) struct ReadResult {
     revision: Option<String>,
     next_cursor: Option<String>,
     truncated: bool,
-    #[serde(rename = "trace_id")]
-    _trace_id: Option<String>,
+    trace_id: Option<String>,
 }
 
 impl ReadResult {
@@ -90,8 +113,12 @@ impl ReadResult {
             revision: None,
             next_cursor: None,
             truncated,
-            _trace_id: None,
+            trace_id: None,
         }
+    }
+
+    pub(crate) fn data(&self) -> &Value {
+        &self.data
     }
 
     pub(crate) fn into_content(self, trace: Uuid) -> Value {
@@ -126,6 +153,10 @@ impl Failure {
 
     fn dependency() -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    pub(crate) fn bad_gateway() -> Self {
+        Self::new(StatusCode::BAD_GATEWAY)
     }
 
     fn network(error: reqwest::Error) -> Self {
@@ -232,22 +263,28 @@ impl Api {
         let mut url = self.origin.clone();
         url.set_path(&path);
         let mut query = read.query().peekable();
-        let chunk = read.query().any(|(key, _)| key == "handle");
+        let format = if action.tool == DIAG {
+            ResponseFormat::Diagnostic
+        } else {
+            ResponseFormat::Bridge {
+                chunk: read.query().any(|(key, _)| key == "handle"),
+            }
+        };
         if query.peek().is_some() {
             url.query_pairs_mut().extend_pairs(query);
         }
         let (result, bytes) = self
-            .get::<ReadResult>(
-                url,
-                &path,
-                authorization,
-                trace,
-                BRIDGE_RESPONSE_LIMIT,
-                chunk,
-            )
+            .get::<ReadResult>(url, &path, authorization, trace, format)
             .await?;
-        if result.revision.as_deref() == Some("") || result.next_cursor.as_deref() == Some("") {
-            return Err(Failure::dependency());
+        if result.revision.as_deref() == Some("")
+            || result.next_cursor.as_deref() == Some("")
+            || (matches!(format, ResponseFormat::Diagnostic)
+                && result
+                    .trace_id
+                    .as_deref()
+                    .is_none_or(|id| Uuid::try_parse(id).is_err()))
+        {
+            return Err(format.malformed());
         }
         Ok((result, bytes))
     }
@@ -262,15 +299,8 @@ impl Api {
         let path = op.path(mode);
         let mut url = self.origin.clone();
         url.set_path(path);
-        self.get(
-            url,
-            path,
-            authorization,
-            trace,
-            LEGACY_RESPONSE_LIMIT,
-            false,
-        )
-        .await
+        self.get(url, path, authorization, trace, ResponseFormat::Legacy)
+            .await
     }
 
     async fn get<T: DeserializeOwned>(
@@ -279,8 +309,7 @@ impl Api {
         path: &str,
         authorization: HeaderValue,
         trace: Uuid,
-        response_limit: usize,
-        chunk: bool,
+        format: ResponseFormat,
     ) -> Result<(T, usize), Failure> {
         let request = self
             .client
@@ -304,7 +333,8 @@ impl Api {
             .map_err(Failure::network)?;
         match response.status() {
             StatusCode::OK => {}
-            StatusCode::PARTIAL_CONTENT if chunk => {}
+            StatusCode::PARTIAL_CONTENT
+                if matches!(format, ResponseFormat::Bridge { chunk: true }) => {}
             status @ (StatusCode::BAD_REQUEST
             | StatusCode::UNPROCESSABLE_ENTITY
             | StatusCode::RANGE_NOT_SATISFIABLE
@@ -328,28 +358,34 @@ impl Api {
                 }
                 return Err(failure);
             }
+            status if status.is_success() => return Err(format.malformed()),
             _ => return Err(Failure::dependency()),
         }
+        let response_limit = format.byte_limit();
         if !response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(crate::protocol::is_json)
+            .is_some_and(protocol::is_json)
             || response
                 .content_length()
                 .is_some_and(|n| n > response_limit as u64)
         {
-            return Err(Failure::dependency());
+            return Err(format.malformed());
         }
         let mut payload = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(Failure::network)? {
             if chunk.len() > response_limit - payload.len() {
-                return Err(Failure::dependency());
+                return Err(format.malformed());
             }
             payload.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&payload)
+        let decoded = match format {
+            ResponseFormat::Diagnostic => protocol::strict_json(&payload),
+            _ => serde_json::from_slice(&payload),
+        };
+        decoded
             .map(|data| (data, payload.len()))
-            .map_err(|_| Failure::dependency())
+            .map_err(|_| format.malformed())
     }
 }

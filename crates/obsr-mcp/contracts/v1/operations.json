@@ -508,20 +508,20 @@
     "PUT /person/register": {"exclusion": "API rejects modification of the IdP-managed identity mirror."}
   },
   "diagnostics": {
-    "GET /admin/debug/v1/daemons": {"tool": "obsr_diag_read", "action": "daemons", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "adapter_required", "query_keys": ["role"]},
+    "GET /admin/debug/v1/daemons": {"tool": "obsr_diag_read", "action": "daemons", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "exposed", "query_keys": ["role"]},
     "GET /admin/debug/v1/dev/container-log": {"tool": "obsr_diag_dev_read", "action": "container-log", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin_dev_grant_and_source_readiness", "availability": "adapter_required"},
     "GET /admin/debug/v1/dev/events": {"tool": "obsr_diag_dev_read", "action": "events", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin_dev_grant_and_source_readiness", "availability": "adapter_required"},
     "GET /admin/debug/v1/dev/pg/activity": {"tool": "obsr_diag_dev_read", "action": "pg/activity", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin_dev_grant_and_source_readiness", "availability": "adapter_required"},
     "GET /admin/debug/v1/dev/pg/backlog": {"tool": "obsr_diag_dev_read", "action": "pg/backlog", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin_dev_grant_and_source_readiness", "availability": "adapter_required"},
     "GET /admin/debug/v1/dev/pg/locks": {"tool": "obsr_diag_dev_read", "action": "pg/locks", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin_dev_grant_and_source_readiness", "availability": "adapter_required"},
     "GET /admin/debug/v1/dev/pods": {"tool": "obsr_diag_dev_read", "action": "pods", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin_dev_grant_and_source_readiness", "availability": "adapter_required"},
-    "GET /admin/debug/v1/dispatcher/queue": {"tool": "obsr_diag_read", "action": "dispatcher/queue", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "adapter_required", "query_keys": ["arch", "pool", "job_id"]},
-    "GET /admin/debug/v1/failures": {"tool": "obsr_diag_read", "action": "failures", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "adapter_required", "query_keys": ["job_id", "attempt", "offset", "q"]},
-    "GET /admin/debug/v1/metrics": {"tool": "obsr_diag_read", "action": "metrics", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "adapter_required", "query_keys": ["component", "window"]},
-    "GET /admin/debug/v1/scheduler/explain": {"tool": "obsr_diag_read", "action": "scheduler/explain", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "adapter_required", "query_keys": ["project", "package", "repository", "arch", "rev"]},
-    "GET /admin/debug/v1/scheduler/queues": {"tool": "obsr_diag_read", "action": "scheduler/queues", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "adapter_required", "query_keys": ["arch"]},
-    "GET /admin/debug/v1/storage": {"tool": "obsr_diag_read", "action": "storage", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "adapter_required", "query_keys": ["kind", "shard"]},
-    "GET /admin/debug/v1/workers": {"tool": "obsr_diag_read", "action": "workers", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "adapter_required", "query_keys": ["arch", "pool", "job_id"]}
+    "GET /admin/debug/v1/dispatcher/queue": {"tool": "obsr_diag_read", "action": "dispatcher_queue", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "exposed", "query_keys": ["arch", "pool", "job_id"]},
+    "GET /admin/debug/v1/failures": {"tool": "obsr_diag_read", "action": "failures", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "exposed", "query_keys": ["job_id", "attempt", "offset", "q"]},
+    "GET /admin/debug/v1/metrics": {"tool": "obsr_diag_read", "action": "metrics", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "exposed", "query_keys": ["component", "window"]},
+    "GET /admin/debug/v1/scheduler/explain": {"tool": "obsr_diag_read", "action": "scheduler_explain", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "exposed", "query_keys": ["project", "package", "repository", "arch", "rev"]},
+    "GET /admin/debug/v1/scheduler/queues": {"tool": "obsr_diag_read", "action": "scheduler_queues", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "exposed", "query_keys": ["arch"]},
+    "GET /admin/debug/v1/storage": {"tool": "obsr_diag_read", "action": "storage", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "exposed", "query_keys": ["kind", "shard"]},
+    "GET /admin/debug/v1/workers": {"tool": "obsr_diag_read", "action": "workers", "effect": "read", "audiences": ["ro", "rw"], "permission": "instance_admin", "availability": "exposed", "query_keys": ["arch", "pool", "job_id"]}
   },
   "mcp_native": {
     "GET principal": {"tool": "obsr_instance_read", "action": "current_principal", "effect": "read", "audiences": ["ro", "rw"], "permission": "authenticated_principal", "availability": "exposed"}

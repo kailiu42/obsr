@@ -65,7 +65,7 @@ impl ReadRequest<'_> {
             hash_field(&mut hash, value);
         }
         let transport: &[&str] = match purpose {
-            Purpose::Cursor => &PAGE_KEYS,
+            Purpose::Cursor | Purpose::Native => &PAGE_KEYS,
             Purpose::Download => &DOWNLOAD_KEYS,
         };
         for (key, value) in self.params {
@@ -87,6 +87,7 @@ fn hash_field(hash: &mut Sha256, value: &str) {
 enum Purpose {
     Cursor = 1,
     Download = 2,
+    Native = 3,
 }
 
 #[derive(Debug)]
@@ -201,6 +202,43 @@ impl Keys {
 struct Cursor {
     snapshot: [u8; 32],
     position: usize,
+}
+
+pub(super) async fn execute_native<F>(
+    request: ReadRequest<'_>,
+    keys: &Keys,
+    fetch: impl FnOnce(usize, Option<String>) -> F,
+) -> Result<Response, StatusCode>
+where
+    F: Future<Output = Result<(StatusCode, Value, Option<String>), StatusCode>>,
+{
+    let invalid = StatusCode::BAD_REQUEST;
+    // `offset` is an action-specific log filter for failures, not a download argument.
+    if ["handle", "length", "encoding"]
+        .iter()
+        .any(|key| request.param(key).is_some())
+    {
+        return Err(invalid);
+    }
+    let limit = request.param("page_limit").map_or(Ok(25), |raw| {
+        raw.parse::<usize>()
+            .ok()
+            .filter(|n| (1..=100).contains(n))
+            .ok_or(invalid)
+    })?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let boundary = request
+        .param("cursor")
+        .map(|encoded| keys.open::<String>(&request, Purpose::Native, encoded, now))
+        .transpose()?
+        .map(|token| token.state);
+    let (status, data, next_boundary) = fetch(limit, boundary).await?;
+    let next = next_boundary
+        .map(|boundary| keys.seal(&request, Purpose::Native, &boundary, now))
+        .transpose()?;
+    let mut response = envelope(data, None, next.as_deref(), next.is_some(), request.trace)?;
+    *response.status_mut() = status;
+    Ok(response)
 }
 
 pub(super) async fn execute<F>(
@@ -618,6 +656,99 @@ mod tests {
             action: "history",
             params,
             trace: Uuid::nil(),
+        }
+    }
+
+    #[tokio::test]
+    async fn native_continuation_is_bound_to_identity_mode_action_and_filter() {
+        let keys = Keys::new(&[[1; 32]]).expect("keys");
+        let mut params = BTreeMap::from([("arch".into(), "x86_64".into())]);
+        let first = execute_native(request(&params), &keys, |limit, boundary| async move {
+            assert_eq!(limit, 25);
+            assert_eq!(boundary, None);
+            Ok((StatusCode::OK, json!({"first": 1}), Some("2".into())))
+        })
+        .await
+        .expect("first page");
+        let first = data(first).await;
+        params.insert(
+            "cursor".into(),
+            first["next_cursor"].as_str().expect("next cursor").into(),
+        );
+        params.insert("page_limit".into(), "1".into());
+        let next = execute_native(request(&params), &keys, |limit, boundary| async move {
+            assert_eq!(limit, 1);
+            assert_eq!(boundary.as_deref(), Some("2"));
+            Ok((StatusCode::OK, json!({"second": 2}), None))
+        })
+        .await
+        .expect("second page");
+        assert_eq!(data(next).await["data"]["second"], 2);
+
+        for changed in [
+            ReadRequest {
+                subject_id: 43,
+                ..request(&params)
+            },
+            ReadRequest {
+                mode: "rw",
+                ..request(&params)
+            },
+            ReadRequest {
+                action: "directory",
+                ..request(&params)
+            },
+        ] {
+            assert_eq!(
+                execute_native(changed, &keys, |_, _| async { panic!("must not query") })
+                    .await
+                    .expect_err("wrong binding"),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        params.insert("arch".into(), "aarch64".into());
+        assert_eq!(
+            execute_native(request(&params), &keys, |_, _| async {
+                panic!("must not query")
+            })
+            .await
+            .expect_err("wrong filter"),
+            StatusCode::BAD_REQUEST
+        );
+        params.remove("cursor");
+        let expired = keys
+            .seal(&request(&params), Purpose::Native, &"2", 0)
+            .expect("token");
+        params.insert("cursor".into(), expired);
+        assert_eq!(
+            execute_native(request(&params), &keys, |_, _| async {
+                panic!("must not query")
+            })
+            .await
+            .expect_err("expired cursor"),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn native_does_not_accept_chunk_parameters_or_out_of_range_limits() {
+        let keys = Keys::new(&[[1; 32]]).expect("keys");
+        for (key, value) in [
+            ("handle", "opaque"),
+            ("length", "20"),
+            ("encoding", "base64"),
+            ("page_limit", "0"),
+            ("page_limit", "101"),
+        ] {
+            let params = BTreeMap::from([(key.into(), value.into())]);
+            assert_eq!(
+                execute_native(request(&params), &keys, |_, _| async {
+                    panic!("must not query")
+                })
+                .await
+                .expect_err("invalid pagination"),
+                StatusCode::BAD_REQUEST
+            );
         }
     }
 
