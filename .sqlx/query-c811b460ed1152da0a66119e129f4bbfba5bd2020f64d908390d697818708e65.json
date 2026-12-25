@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET state = 'failed', failure_reason = 'lease_retry_exhausted',\n                 finished_at = clock_timestamp(), updated_at = clock_timestamp()\n             WHERE id = ANY($1::bigint[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c811b460ed1152da0a66119e129f4bbfba5bd2020f64d908390d697818708e65"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, attempt, lease_id AS \"lease_id!\", worker_id AS \"worker_id!\", arch\n               FROM build_jobs\n               WHERE kind = 'package' AND state IN ('dispatched', 'building')\n                   AND lease_expires_at <= clock_timestamp()\n               ORDER BY lease_expires_at, id LIMIT $1",
+  "query": "SELECT id, attempt, lease_id AS \"lease_id!\", worker_id AS \"worker_id!\", arch\n               FROM build_jobs\n               WHERE state IN ('dispatched', 'building')\n                   AND lease_expires_at <= clock_timestamp()\n               ORDER BY lease_expires_at, id LIMIT $1",
   "describe": {
     "columns": [
       {
@@ -72,5 +72,5 @@
       false
     ]
   },
-  "hash": "a5a6834505aad33f4f0f6280eb83647d24f28138f6560af820d6ad6dbe59c7ba"
+  "hash": "55af7e47b7af7a7d8454788dfdb9efe201f9418c8a378808d905b0583d974de1"
 }

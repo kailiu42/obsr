@@ -1,8 +1,12 @@
 #![cfg(feature = "testing")]
 
-use obsr_db::build::jobs::JobAttempt;
-use obsr_db::build::{BuildError, SchedulerEpoch, Target};
-use obsr_db::testing::TestDb;
+use obsr_db::build::jobs::{
+    BuildJobRepository, BuildJobState, JobAttempt, JobLease, PgBuildJobQueue, PgBuildJobs,
+    YoctoBuildJob,
+};
+use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
+use obsr_db::dispatch::DispatchQueue;
+use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_db::yocto::results::{
     YoctoImport, YoctoResultState, YoctoWaveJob, enqueue_wave, import_result, job_units,
     reject_import, settle_lost, unit_results,
@@ -150,6 +154,170 @@ async fn a_wave_is_atomic_and_waits_for_a_plan_started_after_settlement() {
     f.enqueue(fresh, &batch)
         .await
         .expect("new plan started after settlement");
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn expired_yocto_leases_retry_then_fail_and_require_a_fresh_plan() {
+    let f = Fixture::new().await;
+    let units = [unit("a")];
+    let wave = [job("batch", &units)];
+    let plan = f.install_plan(1, 0, &[("a", A)]).await;
+    let id = f.enqueue_two_attempt_wave(plan, &wave).await;
+    let queue = PgBuildJobQueue::new(f.db.db());
+    let reaper = ReaperEpoch { epoch: 2 };
+    let stale = ReaperEpoch { epoch: 1 };
+    sqlx::query(
+        "INSERT INTO leader_epochs (name, epoch, holder, acquired_at)
+         VALUES ($1, $2, 'reaper', clock_timestamp())",
+    )
+    .bind(ReaperEpoch::ELECTION_NAME)
+    .bind(reaper.epoch)
+    .execute(f.pool())
+    .await
+    .expect("seed the current reaper epoch");
+
+    let first = f.dispatch(id, LEASE).await;
+    assert!(
+        expire_build_job_lease(f.pool(), id)
+            .await
+            .expect("expire the first Yocto worker lease")
+    );
+    let expired = queue.expired_leases(10).await.expect("scan expired leases");
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].lease, first);
+    assert_eq!(expired[0].worker_id, "worker");
+    assert_eq!(expired[0].arch, f.target.arch);
+    assert!(matches!(
+        queue.reap(&stale, &[first]).await,
+        Err(BuildError::Fenced)
+    ));
+    assert!(matches!(
+        queue.requeue_expired(&stale, 1).await,
+        Err(BuildError::Fenced)
+    ));
+
+    let recovered = queue
+        .reap(&reaper, &[first])
+        .await
+        .expect("recover the first expired attempt by token");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].job, first.job);
+    assert_eq!(recovered[0].state, BuildJobState::Scheduled);
+    let retry = f.stored_job(id).await;
+    assert_eq!(retry.state, BuildJobState::Scheduled);
+    assert_eq!(retry.lease_id, None);
+
+    let last = f.dispatch(id, LeaseId::new(8)).await;
+    assert_eq!(last.job.attempt, Attempt::new(2));
+    assert!(
+        expire_build_job_lease(f.pool(), id)
+            .await
+            .expect("expire the final Yocto worker lease")
+    );
+    let wrong_attempt = JobLease {
+        job: first.job,
+        ..last
+    };
+    let wrong_lease = JobLease {
+        lease_id: first.lease_id,
+        ..last
+    };
+    assert!(
+        queue
+            .reap(&reaper, &[first, wrong_attempt, wrong_lease])
+            .await
+            .expect("skip old and mismatched assignments")
+            .is_empty()
+    );
+    let expired = queue
+        .expired_leases(10)
+        .await
+        .expect("scan the final lease");
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].lease, last);
+    assert_eq!(
+        queue
+            .requeue_expired(&reaper, 1)
+            .await
+            .expect("recover the final attempt in a batch"),
+        1
+    );
+    let failed = f.stored_job(id).await;
+    assert_eq!(failed.job, last.job);
+    assert_eq!(failed.state, BuildJobState::Failed);
+    assert_eq!(failed.lease_id, None);
+
+    let premature = f.install_plan(2, 0, &[("a", A)]).await;
+    assert!(matches!(
+        f.enqueue(premature, &wave).await,
+        Err(BuildError::Conflict)
+    ));
+    let mut tx = f.pool().begin().await.expect("begin lost job settlement");
+    let YoctoImport::Applied(lost) = settle_lost(
+        &mut tx,
+        &f.epoch,
+        &f.target,
+        last.job,
+        "worker lease expired",
+    )
+    .await
+    .expect("settle the exhausted job") else {
+        panic!("the exhausted job must settle");
+    };
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].unit, units[0]);
+    assert_eq!(lost[0].state, YoctoResultState::Failed);
+    tx.commit().await.expect("commit lost job settlement");
+    assert_eq!(f.watermarks().await, (3, 1));
+    assert!(matches!(
+        f.enqueue(premature, &wave).await,
+        Err(BuildError::Conflict)
+    ));
+    let fresh = f.install_plan(3, 1, &[("a", B)]).await;
+    let next = f
+        .enqueue(fresh, &wave)
+        .await
+        .expect("a plan started after settlement can enqueue the next wave");
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0], id);
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn a_yocto_job_released_on_its_final_attempt_can_settle_as_lost() {
+    let f = Fixture::new().await;
+    let units = [unit("a")];
+    let plan = f.install_plan(1, 0, &[("a", A)]).await;
+    let id = f
+        .enqueue_two_attempt_wave(plan, &[job("batch", &units)])
+        .await;
+
+    for (lease_id, expected_attempt) in [(LEASE, 1), (LeaseId::new(8), 2)] {
+        let lease = f.dispatch(id, lease_id).await;
+        assert_eq!(lease.job.attempt, Attempt::new(expected_attempt));
+        let mut tx = f.pool().begin().await.expect("begin lease release");
+        PgBuildJobs
+            .release(&mut tx, lease)
+            .await
+            .expect("release the live worker lease without a result");
+        tx.commit().await.expect("commit lease release");
+        assert_eq!(f.stored_job(id).await.state, BuildJobState::Scheduled);
+
+        let mut tx = f.pool().begin().await.expect("begin loss settlement");
+        let settlement =
+            settle_lost(&mut tx, &f.epoch, &f.target, lease.job, "worker released").await;
+        if expected_attempt == 1 {
+            assert!(matches!(settlement, Err(BuildError::InvalidTransition)));
+        } else {
+            assert!(matches!(settlement, Ok(YoctoImport::Applied(units)) if units.len() == 1));
+        }
+        tx.commit()
+            .await
+            .expect("commit the settlement transaction");
+    }
+    assert_eq!(f.watermarks().await, (2, 1));
+    assert_eq!(f.result("a").await, ("failed".into(), A.into(), None, None));
     f.db.close().await;
 }
 
@@ -532,6 +700,50 @@ impl Fixture {
         .await?;
         tx.commit().await?;
         Ok(jobs)
+    }
+
+    async fn enqueue_two_attempt_wave(&self, plan: i64, wave: &[YoctoWaveJob<'_>]) -> JobId {
+        let jobs = self.enqueue(plan, wave).await.expect("enqueue a Yocto job");
+        let [id] = jobs.as_slice() else {
+            panic!("the wave must enqueue one job");
+        };
+        sqlx::query("UPDATE build_jobs SET max_attempts = 2 WHERE id = $1")
+            .bind(id.get())
+            .execute(self.pool())
+            .await
+            .expect("cap the fixture job at two attempts");
+        *id
+    }
+
+    async fn dispatch(&self, id: JobId, lease_id: LeaseId) -> JobLease {
+        // The ordinary dispatcher does not claim typed Yocto work.
+        let attempt: i32 = sqlx::query_scalar(
+            "UPDATE build_jobs SET state = 'dispatched', attempt = attempt + 1, lease_id = $2,
+                 lease_expires_at = clock_timestamp() + interval '1 minute', session_id = 'worker',
+                 worker_id = 'worker', host_arch = arch, dispatched_at = clock_timestamp()
+             WHERE id = $1 AND state = 'scheduled' AND attempt < max_attempts RETURNING attempt",
+        )
+        .bind(id.get())
+        .bind(i64::try_from(lease_id.get()).expect("valid fixture lease ID"))
+        .fetch_one(self.pool())
+        .await
+        .expect("assign the fixture job's worker lease");
+        JobLease {
+            job: JobAttempt {
+                id,
+                attempt: Attempt::new(u32::try_from(attempt).expect("positive attempt")),
+            },
+            lease_id,
+        }
+    }
+
+    async fn stored_job(&self, id: JobId) -> YoctoBuildJob {
+        let mut conn = self.pool().acquire().await.expect("acquire job reader");
+        PgBuildJobs
+            .yocto_job(&mut conn, id)
+            .await
+            .expect("read the Yocto job")
+            .expect("find the Yocto job")
     }
 
     async fn committed(&self, id: JobId, signing: bool) -> JobAttempt {
