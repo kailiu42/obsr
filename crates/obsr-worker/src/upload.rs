@@ -237,25 +237,25 @@ impl CommitPayload<'_> {
             return Err(Failure::Fenced);
         }
         self.kind.check_revision(connection.revision)?;
-        let (boot_failure, telemetry) = match self.kind {
-            ResultKind::ProjectBootFailure(phase) => (Some(phase.into()), None),
-            ResultKind::Outcome(_)
-                if connection.revision >= RESOURCE_PROTOCOL_REVISION
-                    && cancel == CancelMode::Unspecified =>
-            {
-                (None, self.telemetry.cloned())
-            }
-            ResultKind::Outcome(_) => (None, None),
-        };
-        Ok(CommitResultRequest {
+        let mut request = CommitResultRequest {
             job_id: self.job_id,
             attempt: self.attempt,
             lease_id: connection.id,
             outcome: self.kind.outcome().into(),
             files: self.files.to_vec(),
-            telemetry,
-            boot_failure,
-        })
+            ..Default::default()
+        };
+        match self.kind {
+            ResultKind::ProjectBootFailure(phase) => request.boot_failure = Some(phase.into()),
+            ResultKind::Outcome(_)
+                if connection.revision >= RESOURCE_PROTOCOL_REVISION
+                    && cancel == CancelMode::Unspecified =>
+            {
+                request.telemetry = self.telemetry.cloned();
+            }
+            ResultKind::Outcome(_) => {}
+        }
+        Ok(request)
     }
 }
 
