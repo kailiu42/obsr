@@ -113,6 +113,10 @@ dev dependencies of the crates listed in `verify-plan.kani.pr`.
 | `kani` and `fuzz-smoke` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
 | `helm`, `proto`, `kani`, and `fuzz-smoke` | `.github/workflows/ci.yml` |
 
+`fuzz-smoke` reports the combined result of the `fuzz-smoke-run (<package>)`
+matrix, with one job per fuzz project. Each target gets `480s / target count`
+across the full plan; the plan fails if that would give any target less than 20s.
+
 The filters fail open: if `changes` fails or is skipped, eligible jobs run
 without path filtering. CI runs all four conditional jobs on pushes to
 `main`, nightly runs, and manual runs. Manual Images runs smoke-test all
