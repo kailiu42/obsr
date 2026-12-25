@@ -5,6 +5,7 @@ pub mod domains;
 pub mod downloads;
 pub mod hashequiv;
 pub mod layers;
+pub mod planning;
 pub mod plans;
 pub mod pr;
 pub mod projects;
