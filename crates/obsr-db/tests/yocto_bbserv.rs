@@ -125,6 +125,177 @@ async fn hash_reads_are_read_only_and_prefer_the_nearest_domain() {
 }
 
 #[tokio::test]
+async fn task_output_returns_the_first_report_when_timestamps_tie() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut setup = pool.begin().await.expect("begin output setup");
+    let id = domain(&mut setup, "local").await;
+    let one_source = json!({"PN": "one"});
+    let one = OutputReport {
+        source: Some(&one_source),
+        ..output("task", "output-z", "uni")
+    };
+    let two_source = json!({"PN": "two"});
+    let two = OutputReport {
+        source: Some(&two_source),
+        ..output("task", "output-a", "uni")
+    };
+    for report in [one, two] {
+        hashequiv::report(&mut setup, id, report)
+            .await
+            .expect("report a distinct output for the same task");
+    }
+    sqlx::query("UPDATE hashequiv_outhashes SET created_at = '2000-01-01 00:00:00 UTC'")
+        .execute(&mut *setup)
+        .await
+        .expect("tie the output timestamps deterministically");
+    setup.commit().await.expect("publish the output reports");
+
+    let mut read = pool.begin().await.expect("begin output lookup");
+    let first = hashequiv::get_task_output(&mut read, id, METHOD, one.taskhash)
+        .await
+        .expect("look up a task with multiple outputs")
+        .expect("the first output is visible");
+    let second = hashequiv::get_outhash(&mut read, id, METHOD, two.outhash)
+        .await
+        .expect("look up the second output directly")
+        .expect("the second output is visible");
+    assert_output_mapping(&mut read, &first, id, one).await;
+    assert_output_mapping(&mut read, &second, id, two).await;
+    assert_eq!(first.created_at, second.created_at);
+    assert!(first.id < second.id, "the lower identity breaks the tie");
+    read.commit().await.expect("finish output lookup");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn output_details_follow_output_evidence_without_refreshing_retention() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut setup = pool.begin().await.expect("begin output hierarchy setup");
+    let root = domain(&mut setup, "root").await;
+    let parent = domain(&mut setup, "parent").await;
+    let child = domain(&mut setup, "child").await;
+    let sibling = domain(&mut setup, "sibling").await;
+    for (domain_id, ancestor) in [(parent, root), (child, parent), (sibling, parent)] {
+        set_parent(&mut setup, domain_id, Some(ancestor))
+            .await
+            .expect("attach a domain to its ancestor");
+    }
+
+    let root_report = output("shared-task", "shared-output", "root-uni");
+    let parent_source = json!({"PN": "parent"});
+    let parent_report = OutputReport {
+        source: Some(&parent_source),
+        ..output("shared-task", "shared-output", "parent-uni")
+    };
+    let sibling_report = output("sibling-task", "sibling-output", "sibling-uni");
+    let alternate_report = OutputReport {
+        method: "alternate.hash",
+        ..output("shared-task", "shared-output", "alternate-uni")
+    };
+    for (domain_id, report) in [
+        (root, root_report),
+        (parent, parent_report),
+        (sibling, sibling_report),
+        (child, alternate_report),
+    ] {
+        hashequiv::report(&mut setup, domain_id, report)
+            .await
+            .expect("report domain-local output evidence");
+    }
+    for (taskhash, unihash) in [
+        ("pure-equiv", "pure-uni"),
+        (parent_report.taskhash, "child-uni"),
+    ] {
+        hashequiv::report_equiv(&mut setup, child, METHOD, taskhash, unihash)
+            .await
+            .expect("report child equivalence without output evidence");
+    }
+    sqlx::query(
+        "UPDATE hashequiv_outhashes
+         SET created_at = CASE WHEN domain_id = $1
+                               THEN TIMESTAMPTZ '1999-01-01 00:00:00 UTC'
+                               ELSE TIMESTAMPTZ '2000-01-01 00:00:00 UTC' END",
+    )
+    .bind(root)
+    .execute(&mut *setup)
+    .await
+    .expect("make the root output strictly older than the parent output");
+    sqlx::query("UPDATE hashequiv_unihashes SET last_used_at = '2000-01-01 00:00:00 UTC'")
+        .execute(&mut *setup)
+        .await
+        .expect("set retention timestamps independently of the clock");
+    setup.commit().await.expect("publish hierarchy and reports");
+
+    let retention = "SELECT domain_id, method, taskhash, last_used_at
+                     FROM hashequiv_unihashes ORDER BY domain_id, method, taskhash";
+    let before: Vec<(i64, String, String, OffsetDateTime)> = sqlx::query_as(retention)
+        .fetch_all(pool)
+        .await
+        .expect("snapshot retention before lookup");
+    let mut read = pool.begin().await.expect("begin output hierarchy lookup");
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *read)
+        .await
+        .expect("make output hierarchy lookup read-only");
+
+    for (taskhash, unihash) in [
+        ("pure-equiv", "pure-uni"),
+        (parent_report.taskhash, "child-uni"),
+    ] {
+        assert_eq!(
+            hashequiv::get(&mut read, child, METHOD, taskhash)
+                .await
+                .expect("look up the child's explicit equivalence")
+                .as_deref(),
+            Some(unihash)
+        );
+    }
+    for taskhash in ["pure-equiv", sibling_report.taskhash] {
+        assert!(
+            hashequiv::get_task_output(&mut read, child, METHOD, taskhash)
+                .await
+                .expect("look up a task without visible output evidence")
+                .is_none(),
+            "unexpected output evidence for {taskhash}"
+        );
+    }
+    assert!(
+        hashequiv::get_outhash(&mut read, child, METHOD, sibling_report.outhash)
+            .await
+            .expect("look up a sibling's output hash")
+            .is_none()
+    );
+
+    for (lookup_domain, expected_domain, report) in [
+        (child, parent, parent_report),
+        (child, child, alternate_report),
+        (sibling, sibling, sibling_report),
+    ] {
+        let by_task =
+            hashequiv::get_task_output(&mut read, lookup_domain, report.method, report.taskhash)
+                .await
+                .expect("look up output evidence by task")
+                .expect("the expected task output is visible");
+        let by_output =
+            hashequiv::get_outhash(&mut read, lookup_domain, report.method, report.outhash)
+                .await
+                .expect("look up output evidence by output hash")
+                .expect("the expected output hash is visible");
+        assert_output_mapping(&mut read, &by_task, expected_domain, report).await;
+        assert_eq!(by_output, by_task);
+    }
+    read.commit().await.expect("finish the read-only lookup");
+    let after: Vec<(i64, String, String, OffsetDateTime)> = sqlx::query_as(retention)
+        .fetch_all(pool)
+        .await
+        .expect("snapshot retention after lookup");
+    assert_eq!(before, after, "lookups must not refresh last_used_at");
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn concurrent_output_reports_use_the_oldest_mapping_and_preserve_provenance() {
     let fixture = TestDb::start().await;
     let pool = fixture.db().pool();
@@ -442,6 +613,32 @@ async fn serialized_writes_reject_transaction_isolation_without_fresh_snapshots(
     ));
     tx.rollback().await.expect("end the snapshot transaction");
     fixture.close().await;
+}
+
+async fn assert_output_mapping(
+    tx: &mut PgTransaction<'_>,
+    mapping: &hashequiv::OutputMapping,
+    domain_id: i64,
+    report: OutputReport<'_>,
+) {
+    let stored: (i64, OffsetDateTime) = sqlx::query_as(
+        "SELECT id, created_at FROM hashequiv_outhashes
+         WHERE domain_id = $1 AND method = $2 AND taskhash = $3 AND outhash = $4",
+    )
+    .bind(domain_id)
+    .bind(report.method)
+    .bind(report.taskhash)
+    .bind(report.outhash)
+    .fetch_one(&mut **tx)
+    .await
+    .expect("read the stored output identity and timestamp");
+    assert_eq!(mapping.id, stored.0);
+    assert_eq!(mapping.created_at, stored.1);
+    assert_eq!(mapping.domain_id, domain_id);
+    assert_eq!(mapping.taskhash, report.taskhash);
+    assert_eq!(mapping.outhash, report.outhash);
+    assert_eq!(mapping.unihash, report.unihash);
+    assert_eq!(mapping.source.as_ref(), report.source);
 }
 
 fn output<'a>(taskhash: &'a str, outhash: &'a str, unihash: &'a str) -> OutputReport<'a> {
