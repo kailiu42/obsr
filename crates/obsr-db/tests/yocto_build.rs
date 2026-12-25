@@ -1096,6 +1096,66 @@ async fn commit_fences_old_attempts_and_leases_after_handover() {
 }
 
 #[tokio::test]
+async fn commit_fences_an_expired_yocto_lease() {
+    let f = Fixture::new().await;
+    let lease = f.leased_batch(&["a"]).await;
+    let mut listener = PgListener::connect(f.db.url())
+        .await
+        .expect("open a dedicated dispatch listener");
+    listener
+        .listen("obsr_dispatch")
+        .await
+        .expect("listen for import hints");
+
+    assert!(
+        expire_build_job_lease(f.pool(), lease.job.id)
+            .await
+            .expect("expire the Yocto worker lease")
+    );
+    let output = report(vec![success("a", A)]);
+    let status = f
+        .commit(
+            lease,
+            YoctoCommit {
+                outcome: &BuildOutcome::Succeeded,
+                manifest: &[],
+                output: &output,
+            },
+        )
+        .await;
+    assert!(matches!(status, Err(BuildError::Fenced)), "{status:?}");
+
+    let stored = f.stored_job(lease.job.id).await;
+    assert_eq!(stored.state, BuildJobState::Dispatched);
+    assert_eq!(stored.committed_lease_id, None);
+
+    let mut conn = f
+        .pool()
+        .acquire()
+        .await
+        .expect("acquire discovery connection");
+    assert!(
+        PgBuildJobs
+            .finished_yocto_imports(&mut conn, f.repo_shard, None, 10)
+            .await
+            .expect("scan after the fenced commit")
+            .is_empty()
+    );
+    sqlx::query("SELECT pg_notify('obsr_dispatch', 'end-of-commit-notifications')")
+        .execute(&mut *conn)
+        .await
+        .expect("send an ordering marker after the rejected commit");
+    assert_eq!(
+        receive_hint(&mut listener).await,
+        "end-of-commit-notifications"
+    );
+
+    drop(conn);
+    drop(listener);
+    f.db.close().await;
+}
+
+#[tokio::test]
 async fn discard_blocks_commit_and_kill_accepts_only_failure() {
     for mode in [CancelMode::Discard, CancelMode::Kill] {
         let f = Fixture::new().await;
