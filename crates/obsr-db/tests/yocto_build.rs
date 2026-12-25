@@ -3,8 +3,8 @@
 use std::{num::NonZeroU16, time::Duration};
 
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobState, JobAttempt, JobLease, PgBuildJobQueue, PgBuildJobs,
-    YoctoBuildJob,
+    BuildJobRepository, BuildJobState, CancelMode, CommitStatus, JobAttempt, JobLease,
+    PgBuildJobQueue, PgBuildJobs, ResultFile, YoctoBuildJob, YoctoCommit,
 };
 use obsr_db::build::prpa_state::{
     PackStatusSnapshot, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
@@ -24,17 +24,24 @@ use obsr_db::yocto::results::{
     enqueue_wave, import_committed, job_units, reject_import, settle_lost, unit_results,
 };
 use obsr_db::yocto::tasks::{self, Completion, TaskKind};
-use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName, RepoStateCode, Sha256};
+use obsr_model::types::{
+    Attempt, BuildOutcome, JobId, LeaseId, MultibuildName, RepoStateCode, Sha256,
+};
 use obsr_model::yocto::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoPackageKind,
     YoctoPlanUnit, YoctoRole, YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
 };
 use serde_json::json;
+use sqlx::postgres::PgListener;
 use sqlx::{PgPool, PgTransaction};
+use tokio::sync::Barrier;
+use tokio::time::timeout;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const LEASE: LeaseId = LeaseId::new(7);
+const DEADLINE: Duration = Duration::from_secs(5);
+const MD5: &str = "0123456789abcdef0123456789abcdef";
 
 #[tokio::test]
 async fn a_wave_is_atomic_and_waits_for_a_plan_started_after_settlement() {
@@ -505,6 +512,19 @@ async fn expired_yocto_leases_retry_then_fail_and_require_a_fresh_plan() {
             .await
             .expect("expire the first Yocto worker lease")
     );
+    let output = report(vec![success("a", A)]);
+    assert!(matches!(
+        f.commit(
+            first,
+            YoctoCommit {
+                outcome: &BuildOutcome::Succeeded,
+                manifest: &[],
+                output: &output,
+            },
+        )
+        .await,
+        Err(BuildError::Fenced)
+    ));
     let expired = queue.expired_leases(10).await.expect("scan expired leases");
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].lease, first);
@@ -951,6 +971,538 @@ async fn a_superseded_plan_only_updates_matching_units_without_newer_results() {
     f.db.close().await;
 }
 
+#[tokio::test]
+async fn commit_routes_by_job_kind_and_repository_shard() {
+    let f = Fixture::new().await;
+    let yocto = f.leased_batch(&["a"]).await;
+    let package = f
+        .dispatch(f.schedule_package().await, LeaseId::new(8))
+        .await;
+    let other_shard: i64 = sqlx::query_scalar(
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url)
+         VALUES ('repo', 'alternate', 'https://other.example', 'https://other.example')
+         RETURNING id",
+    )
+    .fetch_one(f.pool())
+    .await
+    .expect("seed another repository shard");
+    let output = report(vec![success("a", A)]);
+    let submission = || YoctoCommit {
+        outcome: &BuildOutcome::Succeeded,
+        manifest: &[],
+        output: &output,
+    };
+
+    // Neither commit entry point may accept the wrong kind, even as a replay.
+    for expected in [CommitStatus::Accepted, CommitStatus::AlreadyCommitted] {
+        let mut tx = f
+            .pool()
+            .begin()
+            .await
+            .expect("begin rejected package commit");
+        assert!(matches!(
+            PgBuildJobs
+                .commit_result(&mut tx, yocto, &BuildOutcome::Succeeded, &[])
+                .await,
+            Err(BuildError::Fenced)
+        ));
+        tx.rollback().await.expect("end rejected package commit");
+        let mut tx = f.pool().begin().await.expect("begin wrong-shard commit");
+        assert!(matches!(
+            PgBuildJobs
+                .commit_yocto_result(&mut tx, other_shard, yocto, submission())
+                .await,
+            Err(BuildError::Fenced)
+        ));
+        tx.rollback().await.expect("end wrong-shard commit");
+        assert!(matches!(
+            f.commit(package, submission()).await,
+            Err(BuildError::Fenced)
+        ));
+
+        assert_eq!(
+            f.commit(yocto, submission())
+                .await
+                .expect("commit Yocto result"),
+            expected
+        );
+        let mut tx = f.pool().begin().await.expect("begin package result");
+        assert_eq!(
+            PgBuildJobs
+                .commit_result(&mut tx, package, &BuildOutcome::Succeeded, &[])
+                .await
+                .expect("commit ordinary package result"),
+            expected
+        );
+        tx.commit().await.expect("persist package result");
+    }
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn commit_fences_old_attempts_and_leases_after_handover() {
+    let f = Fixture::new().await;
+    let first = f.leased_batch(&["a"]).await;
+    let mut tx = f.pool().begin().await.expect("begin lease release");
+    PgBuildJobs
+        .release(&mut tx, first)
+        .await
+        .expect("release the first attempt");
+    tx.commit().await.expect("persist lease release");
+
+    let second = f.dispatch(first.job.id, LeaseId::new(8)).await;
+    let mut tx = f.pool().begin().await.expect("begin lease handover");
+    // The fixture assigns leases directly; handover uses the real sequence.
+    sqlx::query("SELECT setval('build_job_lease_seq', $1)")
+        .bind(i64::try_from(second.lease_id.get()).expect("valid fixture lease ID"))
+        .execute(&mut *tx)
+        .await
+        .expect("advance the sequence to the fixture lease");
+    let current = PgBuildJobs
+        .hand_over(&mut tx, second, "replacement", Duration::from_secs(60))
+        .await
+        .expect("hand over the second attempt")
+        .lease;
+    tx.commit().await.expect("persist lease handover");
+    let output = report(vec![success("a", A)]);
+    let submission = || YoctoCommit {
+        outcome: &BuildOutcome::Succeeded,
+        manifest: &[],
+        output: &output,
+    };
+    let stale = [
+        first,
+        JobLease {
+            job: first.job,
+            ..current
+        },
+        second,
+    ];
+    for expected in [CommitStatus::Accepted, CommitStatus::AlreadyCommitted] {
+        for lease in stale {
+            assert!(matches!(
+                f.commit(lease, submission()).await,
+                Err(BuildError::Fenced)
+            ));
+        }
+        assert_eq!(
+            f.commit(current, submission())
+                .await
+                .expect("commit with current lease"),
+            expected
+        );
+    }
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn discard_blocks_commit_and_kill_accepts_only_failure() {
+    for mode in [CancelMode::Discard, CancelMode::Kill] {
+        let f = Fixture::new().await;
+        let lease = f.leased_batch(&["a"]).await;
+        let mut tx = f.pool().begin().await.expect("begin cancellation");
+        PgBuildJobs
+            .cancel(&mut tx, &f.epoch, lease.job, mode)
+            .await
+            .expect("request worker cancellation");
+        tx.commit().await.expect("persist cancellation");
+
+        let succeeded = report(vec![success("a", A)]);
+        assert!(matches!(
+            f.commit(
+                lease,
+                YoctoCommit {
+                    outcome: &BuildOutcome::Succeeded,
+                    manifest: &[],
+                    output: &succeeded,
+                },
+            )
+            .await,
+            Err(BuildError::Fenced)
+        ));
+        let failed = report(vec![failed("a", None)]);
+        let manifest = [result_file("logfile", 4, signature(A))];
+        let status = f
+            .commit(
+                lease,
+                YoctoCommit {
+                    outcome: &BuildOutcome::Failed,
+                    manifest: &manifest,
+                    output: &failed,
+                },
+            )
+            .await;
+        if mode == CancelMode::Kill {
+            assert_eq!(
+                status.expect("accept killed build's failure"),
+                CommitStatus::Accepted
+            );
+            let result: String = sqlx::query_scalar(
+                "SELECT result FROM build_jobs WHERE id = $1 AND state = 'finished'",
+            )
+            .bind(lease.job.id.get())
+            .fetch_one(f.pool())
+            .await
+            .expect("find finished result after kill");
+            assert_eq!(result, "failed");
+        } else {
+            assert!(matches!(status, Err(BuildError::Fenced)));
+            assert_eq!(f.stored_job(lease.job.id).await.committed_lease_id, None);
+        }
+        f.db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn rollback_allows_reacceptance_and_only_the_finished_commit_is_discoverable() {
+    let f = Fixture::new().await;
+    let lease = f.leased_batch(&["a"]).await;
+    let output = report(vec![success("a", A)]);
+    let submission = || YoctoCommit {
+        outcome: &BuildOutcome::Succeeded,
+        manifest: &[],
+        output: &output,
+    };
+    let mut listener = PgListener::connect(f.db.url())
+        .await
+        .expect("open a dedicated dispatch listener");
+    listener
+        .listen("obsr_dispatch")
+        .await
+        .expect("listen for import hints");
+
+    let mut tx = f
+        .pool()
+        .begin()
+        .await
+        .expect("begin reversible worker commit");
+    assert_eq!(
+        PgBuildJobs
+            .commit_yocto_result(&mut tx, f.repo_shard, lease, submission())
+            .await
+            .expect("accept result inside the transaction"),
+        CommitStatus::Accepted
+    );
+    tx.rollback().await.expect("roll back result");
+
+    let mut conn = f
+        .pool()
+        .acquire()
+        .await
+        .expect("acquire discovery connection");
+    assert!(
+        PgBuildJobs
+            .finished_yocto_imports(&mut conn, f.repo_shard, None, 10)
+            .await
+            .expect("scan after the rollback")
+            .is_empty()
+    );
+    assert_eq!(
+        f.commit(lease, submission())
+            .await
+            .expect("retry the rolled-back commit"),
+        CommitStatus::Accepted
+    );
+    assert_eq!(
+        f.commit(lease, submission())
+            .await
+            .expect("replay the persisted commit"),
+        CommitStatus::AlreadyCommitted
+    );
+    assert_eq!(
+        receive_hint(&mut listener).await,
+        format!("import:{}", f.repo_shard)
+    );
+    sqlx::query("SELECT pg_notify('obsr_dispatch', 'end-of-commit-notifications')")
+        .execute(&mut *conn)
+        .await
+        .expect("send an ordering marker after the replay");
+    assert_eq!(
+        receive_hint(&mut listener).await,
+        "end-of-commit-notifications"
+    );
+
+    let [import]: [_; 1] = PgBuildJobs
+        .finished_yocto_imports(&mut conn, f.repo_shard, None, 10)
+        .await
+        .expect("discover finished jobs on the repository shard")
+        .try_into()
+        .expect("exactly one import from the persisted result");
+    assert_eq!(import.job, lease.job);
+    assert_eq!(import.committed_lease_id, lease.lease_id);
+    assert_eq!(import.target, f.target);
+    assert_eq!(import.job_name, "batch");
+
+    let mut tx = f.pool().begin().await.expect("begin discovered import");
+    let YoctoImportStart::Pending(handle) = begin_import(
+        &mut tx,
+        f.repo_shard,
+        &import.target,
+        import.job,
+        import.committed_lease_id,
+        &output,
+    )
+    .await
+    .expect("start the discovered import") else {
+        panic!("the finished result must be pending import");
+    };
+    handle
+        .apply(
+            &[applied("a", YoctoResultState::Succeeded, Some(A), None)],
+            &[],
+        )
+        .await
+        .expect("settle the discovered import");
+    tx.commit().await.expect("commit import settlement");
+    assert!(
+        PgBuildJobs
+            .finished_yocto_imports(&mut conn, f.repo_shard, None, 10)
+            .await
+            .expect("rescan after import")
+            .is_empty()
+    );
+    drop(conn);
+    drop(listener);
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_commits_accept_one_result_and_replay_only_its_payload() {
+    for same_payload in [true, false] {
+        let f = Fixture::new().await;
+        let lease = f.leased_batch(&["a"]).await;
+        let left = report(vec![success("a", A)]);
+        let right = report(vec![success("a", if same_payload { A } else { B })]);
+        let ready = Barrier::new(2);
+        let submit = async |output: &YoctoBuildOutput| {
+            let mut tx = f.pool().begin().await.expect("begin concurrent commit");
+            ready.wait().await;
+            let result = PgBuildJobs
+                .commit_yocto_result(
+                    &mut tx,
+                    f.repo_shard,
+                    lease,
+                    YoctoCommit {
+                        outcome: &BuildOutcome::Succeeded,
+                        manifest: &[],
+                        output,
+                    },
+                )
+                .await;
+            if result.is_ok() {
+                tx.commit().await.expect("persist concurrent result");
+            } else {
+                tx.rollback().await.expect("end rejected concurrent commit");
+            }
+            result
+        };
+        let (first, second) = timeout(DEADLINE, async {
+            tokio::join!(submit(&left), submit(&right))
+        })
+        .await
+        .expect("both commit transactions must complete");
+        match (same_payload, first, second) {
+            (true, Ok(CommitStatus::Accepted), Ok(CommitStatus::AlreadyCommitted))
+            | (true, Ok(CommitStatus::AlreadyCommitted), Ok(CommitStatus::Accepted)) => (),
+            (false, Ok(CommitStatus::Accepted), Err(BuildError::Conflict))
+            | (false, Err(BuildError::Conflict), Ok(CommitStatus::Accepted)) => (),
+            actual => panic!("unexpected results from competing commits: {actual:?}"),
+        }
+        f.db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn replay_canonicalizes_order_but_binds_unit_signatures_states_and_artifact_owners() {
+    let f = Fixture::new().await;
+    let lease = f.leased_batch(&["a", "b", "c", "d"]).await;
+    let mut output = report(vec![
+        success("a", A),
+        success("b", A),
+        success("c", A),
+        failed("d", None),
+    ]);
+    output.artifacts = vec![
+        build_artifact("a", "deploy/a.bin"),
+        build_artifact("b", "deploy/b.bin"),
+    ];
+    let mut manifest = vec![
+        artifact_file(&output.artifacts[0]),
+        result_file("meta", 8, signature(B)),
+        artifact_file(&output.artifacts[1]),
+        result_file("logfile", 16, signature(A)),
+    ];
+    let outcome = &BuildOutcome::Failed;
+    assert_eq!(
+        f.commit(
+            lease,
+            YoctoCommit {
+                outcome,
+                manifest: &manifest,
+                output: &output
+            }
+        )
+        .await
+        .expect("commit the partially successful report"),
+        CommitStatus::Accepted
+    );
+    let mut reordered = output.clone();
+    reordered.units.reverse();
+    reordered.artifacts.reverse();
+    manifest.reverse();
+    assert_eq!(
+        f.commit(
+            lease,
+            YoctoCommit {
+                outcome,
+                manifest: &manifest,
+                output: &reordered
+            }
+        )
+        .await
+        .expect("replay report and manifest in a different order"),
+        CommitStatus::AlreadyCommitted
+    );
+
+    let mut signature_changed = output.clone();
+    signature_changed.units[0] = success("a", B);
+    let mut state_changed = output.clone();
+    state_changed.units[2].status = YoctoUnitStatus::Failed {
+        actual_signature: Some(signature(A)),
+        details: None,
+    };
+    let mut owner_changed = output;
+    owner_changed.artifacts[0].unit = unit("b");
+    for (change, output) in [
+        ("actual signature", signature_changed),
+        ("artifact-less unit's state", state_changed),
+        ("artifact owner (another succeeded unit)", owner_changed),
+    ] {
+        let result = f
+            .commit(
+                lease,
+                YoctoCommit {
+                    outcome,
+                    manifest: &manifest,
+                    output: &output,
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(BuildError::Conflict)),
+            "{change}: {result:?}"
+        );
+    }
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn commit_rejects_incomplete_members_and_unverified_or_invalid_outputs() {
+    let f = Fixture::new().await;
+    let lease = f.leased_batch(&["a", "b"]).await;
+    let mut output = report(vec![success("a", A), failed("b", None)]);
+    output.artifacts = vec![build_artifact("a", "deploy/a.bin")];
+    let manifest = vec![artifact_file(&output.artifacts[0])];
+    let outcome = &BuildOutcome::Failed;
+
+    let mut absent_member = output.clone();
+    absent_member.units.pop();
+    let mut extra_member = output.clone();
+    extra_member.units.push(success("extra", A));
+    let mut duplicate_member = output.clone();
+    duplicate_member.units.push(success("a", A));
+    let mut duplicate_artifact = output.clone();
+    duplicate_artifact
+        .artifacts
+        .push(output.artifacts[0].clone());
+    let mut failed_owner = output.clone();
+    failed_owner.artifacts[0].unit = unit("b");
+    let mut unknown_owner = output.clone();
+    unknown_owner.artifacts[0].unit = unit("extra");
+    let mut nul = output.clone();
+    nul.units[1] = failed("b", Some("invalid\0diagnostic"));
+    for (change, output) in [
+        ("absent member", absent_member),
+        ("extra member", extra_member),
+        ("duplicate member", duplicate_member),
+        ("duplicate artifact", duplicate_artifact),
+        ("failed artifact owner", failed_owner),
+        ("unknown artifact owner", unknown_owner),
+        ("NUL diagnostic", nul),
+    ] {
+        let result = f
+            .commit(
+                lease,
+                YoctoCommit {
+                    outcome,
+                    manifest: &manifest,
+                    output: &output,
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(BuildError::InvalidInput)),
+            "{change}: {result:?}"
+        );
+    }
+    let mut wrong_size = manifest.clone();
+    wrong_size[0].size += 1;
+    let mut wrong_sha = manifest.clone();
+    wrong_sha[0].sha256 = signature(B);
+    let mut duplicated_file = manifest.clone();
+    duplicated_file.push(manifest[0].clone());
+    let mut extra_file = manifest.clone();
+    extra_file.push(result_file("arbitrary.txt", 1, signature(B)));
+    for (change, manifest) in [
+        ("missing artifact upload", vec![]),
+        ("artifact size mismatch", wrong_size),
+        ("artifact SHA-256 mismatch", wrong_sha),
+        ("duplicate manifest entry", duplicated_file),
+        ("arbitrary extra file", extra_file),
+    ] {
+        let result = f
+            .commit(
+                lease,
+                YoctoCommit {
+                    outcome,
+                    manifest: &manifest,
+                    output: &output,
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(BuildError::InvalidInput)),
+            "{change}: {result:?}"
+        );
+    }
+    assert!(matches!(
+        f.commit(
+            lease,
+            YoctoCommit {
+                outcome: &BuildOutcome::BadHost,
+                manifest: &manifest,
+                output: &output
+            },
+        )
+        .await,
+        Err(BuildError::InvalidInput)
+    ));
+    assert_eq!(
+        f.commit(
+            lease,
+            YoctoCommit {
+                outcome,
+                manifest: &manifest,
+                output: &output
+            }
+        )
+        .await
+        .expect("accept the original valid submission after all rejections"),
+        CommitStatus::Accepted
+    );
+    f.db.close().await;
+}
+
 struct Fixture {
     db: TestDb,
     target: Target,
@@ -1028,6 +1580,55 @@ impl Fixture {
 
     fn pool(&self) -> &PgPool {
         self.db.db().pool()
+    }
+
+    async fn schedule_package(&self) -> JobId {
+        let id = sqlx::query_scalar(
+            "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id,
+                 job_name, srcmd5, versrel, bcnt, buildinfo, epoch)
+             VALUES ($1, $2, 'pkg', $3, 'package-job', $4, '1-1', 1, '<buildinfo/>', $5)
+             RETURNING id",
+        )
+        .bind(self.target.repository_id)
+        .bind(self.target.arch.as_str())
+        .bind(self.repo_shard)
+        .bind(MD5)
+        .bind(self.epoch.epoch)
+        .fetch_one(self.pool())
+        .await
+        .expect("schedule a package job on the shard");
+        JobId::new(id)
+    }
+
+    async fn leased_batch(&self, names: &[&str]) -> JobLease {
+        let members: Vec<_> = names.iter().map(|&name| (name, A)).collect();
+        let units: Vec<_> = names.iter().map(|name| unit(name)).collect();
+        let plan = self.install_plan(1, 0, &members).await;
+        let id = self
+            .enqueue_two_attempt_wave(plan, &[job("batch", &units)])
+            .await;
+        self.dispatch(id, LEASE).await
+    }
+
+    async fn commit(
+        &self,
+        lease: JobLease,
+        result: YoctoCommit<'_>,
+    ) -> Result<CommitStatus, BuildError> {
+        let mut tx = self
+            .pool()
+            .begin()
+            .await
+            .expect("begin Yocto result transaction");
+        let status = PgBuildJobs
+            .commit_yocto_result(&mut tx, self.repo_shard, lease, result)
+            .await;
+        if status.is_ok() {
+            tx.commit().await.expect("persist Yocto result");
+        } else {
+            tx.rollback().await.expect("end rejected Yocto result");
+        }
+        status
     }
 
     async fn planning_snapshot(&self) -> Snapshot {
@@ -1270,6 +1871,16 @@ fn success(name: &str, actual: &str) -> YoctoUnitResult {
     }
 }
 
+fn failed(name: &str, details: Option<&str>) -> YoctoUnitResult {
+    YoctoUnitResult {
+        unit: unit(name),
+        status: YoctoUnitStatus::Failed {
+            actual_signature: None,
+            details: details.map(str::to_owned),
+        },
+    }
+}
+
 fn blocked(name: &str, dependency: &str) -> YoctoUnitResult {
     YoctoUnitResult {
         unit: unit(name),
@@ -1286,6 +1897,32 @@ fn build_artifact(name: &str, path: &str) -> YoctoBuildArtifact {
         sha256: signature(A),
         size: 4,
     }
+}
+
+fn result_file(name: &str, size: u64, sha256: Sha256) -> ResultFile {
+    ResultFile {
+        name: name.to_owned(),
+        size,
+        sha256,
+        md5: MD5.parse().expect("valid file MD5"),
+    }
+}
+
+fn artifact_file(artifact: &YoctoBuildArtifact) -> ResultFile {
+    result_file(
+        artifact.path.as_str(),
+        artifact.size,
+        artifact.sha256.clone(),
+    )
+}
+
+async fn receive_hint(listener: &mut PgListener) -> String {
+    timeout(DEADLINE, listener.recv())
+        .await
+        .expect("receive dispatch hint before deadline")
+        .expect("receive PostgreSQL notification")
+        .payload()
+        .to_owned()
 }
 
 fn applied(

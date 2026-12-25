@@ -1,6 +1,7 @@
 //! Atomic Yocto wave creation and result settlement for a composition target.
 
 mod import;
+pub(crate) mod submission;
 
 use std::collections::BTreeSet;
 

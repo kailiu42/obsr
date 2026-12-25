@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest, max_attempts,\n                   resource_retries, weak_retry_used, race_retry_used,\n                   sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS \"digest!\"\n               FROM build_jobs WHERE id = $1 AND attempt = $2\n                   AND (lease_id = $3 OR committed_lease_id = $3)\n               FOR UPDATE",
+  "query": "SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest, max_attempts,\n                   resource_retries, weak_retry_used, race_retry_used,\n                   sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS \"digest!\"\n               FROM build_jobs WHERE id = $1 AND attempt = $2\n                   AND (lease_id = $3 OR committed_lease_id = $3) AND kind = 'package'\n               FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -143,5 +143,5 @@
       null
     ]
   },
-  "hash": "5d8013dfd057ad7ef2157b2af922f1c6268bdc3f7f92f0cfe4d5646fc984042b"
+  "hash": "653bef0126d10f77bb4815edaf3650b943a6208446d84cfa91d349f5975bbc38"
 }

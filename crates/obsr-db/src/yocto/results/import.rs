@@ -1,14 +1,13 @@
 //! Fenced, transactional handoff from the repository importer to PostgreSQL.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use obsr_model::types::{LeaseId, Sha256};
-use obsr_model::yocto::{
-    YoctoBuildArtifact, YoctoBuildOutput, YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
-};
+use obsr_model::yocto::{YoctoBuildArtifact, YoctoBuildOutput, YoctoUnitStatus};
 use serde_json::{Value, json};
 use sqlx::{Acquire as _, PgConnection, PgTransaction};
 
+use super::submission::Submission;
 use super::{
     LockedJob, YoctoAppliedUnit, YoctoJobUnit, YoctoResultState, YoctoStoredUnit, job_units,
     lock_job, lock_target, record_settlement, settlement, unit_results, write_results,
@@ -68,35 +67,6 @@ pub struct YoctoImportHandle<'a> {
     view: YoctoImportView,
 }
 
-#[derive(serde::Serialize)]
-struct Submission<'a> {
-    schema_version: YoctoSchemaVersion,
-    units: BTreeMap<&'a str, &'a YoctoUnitResult>,
-    artifacts: BTreeMap<&'a str, &'a YoctoBuildArtifact>,
-}
-
-impl<'a> Submission<'a> {
-    fn new(output: &'a YoctoBuildOutput) -> Result<Self, BuildError> {
-        let mut units = BTreeMap::new();
-        for result in &output.units {
-            if units.insert(result.unit.as_str(), result).is_some() {
-                return Err(BuildError::InvalidInput);
-            }
-        }
-        let mut artifacts = BTreeMap::new();
-        for artifact in &output.artifacts {
-            if artifacts.insert(artifact.path.as_str(), artifact).is_some() {
-                return Err(BuildError::InvalidInput);
-            }
-        }
-        Ok(Self {
-            schema_version: output.schema_version,
-            units,
-            artifacts,
-        })
-    }
-}
-
 /// Check the finished attempt under the target → job lock order.
 ///
 /// Call in a READ COMMITTED transaction before taking any job row lock. Replay
@@ -140,18 +110,7 @@ pub async fn begin_import<'a>(
     }
     let report = report?;
     let members = job_units(&mut tx, job.id).await?;
-    if members.is_empty()
-        || members.len() != report.units.len()
-        || members
-            .iter()
-            .any(|member| !report.units.contains_key(member.unit.as_str()))
-        || report.artifacts.values().any(|artifact| {
-            !report
-                .units
-                .get(artifact.unit.as_str())
-                .is_some_and(|result| matches!(result.status, YoctoUnitStatus::Succeeded { .. }))
-        })
-    {
+    if !report.matches_members(&members) || !report.artifacts_have_successful_owners() {
         return Err(BuildError::InvalidInput);
     }
     let pinned_id = row.task_spec.0.plan_id;

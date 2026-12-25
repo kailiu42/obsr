@@ -44,7 +44,7 @@ pub use retry::RetryContext;
 pub use saved::{SavedBuildInfo, SavedBuildInfoSelector};
 pub use sysrq::{SysrqHint, notify_sysrq};
 pub use waiting::WaitingJob;
-pub use yocto::{FinishedYoctoImport, NewYoctoBuildJob, YoctoBuildJob};
+pub use yocto::{FinishedYoctoImport, NewYoctoBuildJob, YoctoBuildJob, YoctoCommit};
 
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
@@ -893,7 +893,7 @@ impl PgBuildJobs {
                    resource_retries, weak_retry_used, race_retry_used,
                    sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS "digest!"
                FROM build_jobs WHERE id = $1 AND attempt = $2
-                   AND (lease_id = $3 OR committed_lease_id = $3)
+                   AND (lease_id = $3 OR committed_lease_id = $3) AND kind = 'package'
                FOR UPDATE"#,
             id,
             attempt,

@@ -186,17 +186,19 @@ async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
         .expect("read assigned Yocto job")
         .expect("Yocto job exists");
     tx.commit().await.expect("end read transaction");
-    fixture
-        .commit(
-            JobLease {
-                job: assigned.job,
-                lease_id: assigned.lease_id.expect("assigned Yocto job has a lease"),
-            },
-            &BuildOutcome::Failed,
-            &[],
-        )
-        .await
-        .expect("commit Yocto result through the shared lifecycle");
+    // Seed a finished Yocto row for the package import and purge assertions.
+    // The Yocto commit tests exercise the real submission path with pinned units.
+    sqlx::query(
+        "UPDATE build_jobs SET state = 'finished', result = 'failed',
+             manifest = '[]', manifest_digest = sha256('[]'::bytea),
+             committed_lease_id = lease_id, committed_at = clock_timestamp(),
+             finished_at = clock_timestamp(), lease_id = NULL, session_id = NULL,
+             lease_expires_at = NULL WHERE id = $1",
+    )
+    .bind(assigned.job.id.get())
+    .execute(pool)
+    .await
+    .expect("seed a finished Yocto job outside the package pipeline");
     fixture
         .commit(lease, &BuildOutcome::Failed, &[])
         .await
