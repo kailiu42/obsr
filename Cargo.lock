@@ -3933,6 +3933,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsr-bbserv"
+version = "0.1.0"
+dependencies = [
+ "obsr-db",
+ "proptest",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "obsr-builder"
 version = "0.1.0"
 dependencies = [

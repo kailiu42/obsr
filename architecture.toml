@@ -81,6 +81,11 @@ fuzz-targets = ["plan"]
 domain = "obsr-backend-core"
 allowed-dependencies = ["obsr-model"]
 
+[crates.obsr-bbserv]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-db"]
+verification = { level = "required", modules = ["src/codec", "src/session", "src/pr"], fuzz-targets = ["protocol"] }
+
 [crates.obsr-source]
 domain = "obsr-backend-core"
 allowed-dependencies = [
