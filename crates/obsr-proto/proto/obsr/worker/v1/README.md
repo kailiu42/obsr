@@ -199,7 +199,8 @@ available, reject the commit rather than publish ordinary results.
 
 Dispatcher and worker use `obsr_proto::yocto::validate_task` to check the
 payload. Old revision 3 messages still decode, but a Yocto task without
-`execution` is incomplete. For any invalid task, the worker sends
+`execution` or any required snapshot `storage_url` is incomplete. For any
+invalid task, the worker sends
 `RejectJob(REJECT_REASON_INVALID_GRANT)` before `JobStarted`; do not run the
 runner or call `CommitResult`.
 
@@ -213,6 +214,18 @@ runner or call `CommitResult`.
 - All snapshot IDs are positive; snapshot commits and `revisions` values
   are 40 lowercase hex digits. Projects, including `bitbake.project` and the
   optional `core_project`, match `[A-Za-z0-9_+][A-Za-z0-9_.+:-]*`.
+- Each layer and BitBake snapshot carries its own `storage_url`, an absolute
+  HTTPS gateway base URL that may include a path prefix. The dispatcher takes it
+  from the snapshot project's src shard (`projects.src_shard_id` →
+  `storage_shards.external_url`); snapshots may live on different shards.
+  Never log the URL. Before attaching a capability or sending any request,
+  the worker must parse the URL and check it against its locally configured
+  `TrustedOrigins`. If the URL is missing or fails either check, send
+  `RejectJob(REJECT_REASON_INVALID_GRANT)` before `JobStarted`.
+  Remove a trailing `/` and append `v1/layers/<project>/<snapshot_id>/…`,
+  encoding each segment separately. Do not resolve it as a relative URL
+  reference or follow redirects. See “Yocto layer snapshots” in the
+  [Storage HTTP subset](#storage-http-subset) for routes and grants (OBSR-525).
 - `machine`, `distro`, `mount`, revision keys (BitBake PN), and each `subdir`
   segment match `[A-Za-z0-9_+][A-Za-z0-9_.+-]*`. There are at most 256 layers
   with distinct projects and distinct mounts. No layer project may equal

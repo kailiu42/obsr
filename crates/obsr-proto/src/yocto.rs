@@ -11,6 +11,7 @@ use crate::worker::v1::{
 const DEFAULT_CORE_PROJECT: &str = "obsr:oe-core";
 const MAX_IDENTIFIER_BYTES: usize = 255;
 const MAX_SUBDIR_BYTES: usize = 1024;
+const MAX_STORAGE_URL_BYTES: usize = 2048;
 const MAX_LOCAL_CONF_BYTES: usize = 65_536;
 const MAX_TARGETS: usize = 256;
 const MAX_LAYERS: usize = 256;
@@ -62,6 +63,9 @@ pub enum YoctoTaskError {
     /// The BitBake snapshot ID is not positive.
     #[error("Yocto BitBake snapshot ID must be positive")]
     BitbakeSnapshotId,
+    /// The BitBake storage URL is missing or does not meet the lexical rules.
+    #[error("invalid Yocto BitBake storage URL")]
+    BitbakeStorageUrl,
     /// The machine token is invalid.
     #[error("invalid Yocto machine")]
     Machine,
@@ -128,6 +132,9 @@ pub enum YoctoTaskError {
     /// A layer subdirectory is not a valid relative path.
     #[error("invalid Yocto layer subdirectory")]
     LayerSubdir,
+    /// A layer storage URL is missing or does not meet the lexical rules.
+    #[error("invalid Yocto layer storage URL")]
+    LayerStorageUrl,
     /// A cache input's kind is unspecified or unknown.
     #[error("invalid Yocto cache input kind")]
     InputKind,
@@ -148,6 +155,8 @@ pub enum YoctoTaskError {
 /// validation. The domain chain is checked for structure and input membership,
 /// not against actual ancestry. Validation does not authorize cache access,
 /// verify fetched content, or recompute the context digest.
+/// Storage URLs are checked lexically only. The worker must parse them and
+/// check its local `TrustedOrigins` before sending a capability.
 ///
 /// # Errors
 ///
@@ -252,6 +261,9 @@ fn validate_execution(execution: &YoctoExecution) -> Result<&str, YoctoTaskError
     if bitbake.snapshot_id <= 0 {
         return Err(E::BitbakeSnapshotId);
     }
+    if !is_storage_url(&bitbake.storage_url) {
+        return Err(E::BitbakeStorageUrl);
+    }
     if !is_token(&execution.machine) {
         return Err(E::Machine);
     }
@@ -350,8 +362,34 @@ fn validate_layers(
         {
             return Err(E::LayerSubdir);
         }
+        if !is_storage_url(&layer.storage_url) {
+            return Err(E::LayerStorageUrl);
+        }
     }
     Ok(())
+}
+
+fn is_storage_url(value: &str) -> bool {
+    if value.len() > MAX_STORAGE_URL_BYTES
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'?' | b'#' | b'%'))
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    scheme.eq_ignore_ascii_case("https")
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && (path.is_empty()
+            || path
+                .strip_suffix('/')
+                .unwrap_or(path)
+                .split('/')
+                .all(|segment| !matches!(segment, "" | "." | "..")))
 }
 
 pub(crate) fn is_context_digest(value: &str) -> bool {
@@ -407,6 +445,7 @@ mod tests {
             snapshot_id: 17,
             mount: format!("meta-{index}"),
             subdir: "layers/meta-obsr".into(),
+            storage_url: "https://layer.example/src".into(),
         }
     }
 
@@ -439,6 +478,7 @@ mod tests {
                     project: "obsr:bitbake".into(),
                     commit: "ef12".repeat(10),
                     snapshot_id: 11,
+                    storage_url: "https://bitbake.example/src".into(),
                 }),
                 machine: "qemux86-64".into(),
                 distro: "poky".into(),
@@ -786,6 +826,51 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_storage_urls() {
+        let over_limit = "https://gw/".to_owned() + &"x".repeat(2049 - "https://gw/".len());
+        for url in [
+            "",
+            "/src",
+            "http://gw",
+            "https://",
+            "https:///src",
+            "https://u@gw",
+            "https://gw/src?q",
+            "https://gw/src#f",
+            "https://gw/my src",
+            "https://gw/src\n",
+            "https://gw/src\\path",
+            "https://gw/%2e",
+            "https://gw/café",
+            "https://gw/./src",
+            "https://gw/../src",
+            "https://gw/a//b",
+            "https://gw//",
+            &over_limit,
+        ] {
+            reject_layer(E::LayerStorageUrl, |layer| layer.storage_url = url.into());
+            reject_bitbake(E::BitbakeStorageUrl, |bitbake| {
+                bitbake.storage_url = url.into();
+            });
+        }
+    }
+
+    #[test]
+    fn accepts_storage_url_prefixes_and_byte_limit() {
+        let at_limit = "https://gw/".to_owned() + &"x".repeat(2048 - "https://gw/".len());
+        for url in ["HTTPS://Gw:8443/src-1", "https://gw/src-1/", &at_limit] {
+            let mut assignment = task();
+            assignment.layers[0].storage_url = url.into();
+            execution(&mut assignment)
+                .bitbake
+                .as_mut()
+                .expect("fixture has BitBake")
+                .storage_url = url.into();
+            assert_eq!(validate_task(&assignment), Ok(()));
+        }
+    }
+
+    #[test]
     fn error_display_does_not_disclose_task_values() {
         let mut assignment = task();
         assignment.plan_id = 8_554_631;
@@ -803,5 +888,20 @@ mod tests {
         ] {
             assert!(!message.contains(value));
         }
+
+        let mut assignment = task();
+        assignment.layers[0].storage_url = "http://private-layer.example/prefix".into();
+        let error = validate_task(&assignment).expect_err("layer URL requires HTTPS");
+        assert_eq!(error, E::LayerStorageUrl);
+        assert!(!error.to_string().contains("private-layer.example"));
+
+        execution(&mut assignment)
+            .bitbake
+            .as_mut()
+            .expect("fixture has BitBake")
+            .storage_url = "http://private-bitbake.example/prefix".into();
+        let error = validate_task(&assignment).expect_err("BitBake URL requires HTTPS");
+        assert_eq!(error, E::BitbakeStorageUrl);
+        assert!(!error.to_string().contains("private-bitbake.example"));
     }
 }
