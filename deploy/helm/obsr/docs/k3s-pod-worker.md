@@ -144,7 +144,12 @@ helm upgrade --install pilot deploy/helm/obsr --namespace obsr \
   --values ./pod-worker-values.yaml --wait --timeout 5m
 ```
 
-## Opt in to native RPM on dedicated scratch
+## Native RPM on dedicated scratch (not available in production)
+
+Leave `podWorker.config.kubernetes.native` unset. The worker refuses to
+start a native Pod controller until credential-free shadow replay and
+per-profile rollout qualification are available. The platform details
+below describe the dedicated scratch pilot, not a production opt-in.
 
 Leave `podWorker.config.kubernetes.native` unset for the existing Pod executor.
 Native is a separate worker pool; it does not fall back to the existing executor

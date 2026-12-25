@@ -17,7 +17,7 @@ use tokio::{
 };
 use tonic::{Code, Request, Response, Status};
 
-use crate::{Runtime, executor::pesign::Mode, gateway, resources::Execution};
+use crate::{Runtime, executor::pesign::Mode, gateway, resources::Execution, rollout::Comparison};
 
 pub(crate) const OWNER: &str = ".obsr-slot";
 
@@ -70,6 +70,7 @@ impl LeaseConnection {
 
 pub(crate) struct Launch {
     pub(super) execution: Execution,
+    pub(super) shadow: Option<Comparison>,
     pub(super) revision: u32,
     pub(super) deadline: Instant,
     pub(super) pesign_admitted: bool,
@@ -119,7 +120,7 @@ fn start(
     let kube = runtime.kube.as_ref();
     let initialized =
         accepted.is_none() || kube.is_none_or(|kube| kube.initialize(slot, &assign).is_ok());
-    let (cap, lease, execution, pesign_admitted) = match accepted {
+    let (cap, lease, execution, shadow, pesign_admitted) = match accepted {
         Some((token, launch)) => (
             token,
             Some(LeaseConnection {
@@ -128,6 +129,7 @@ fn start(
                 deadline: launch.deadline,
             }),
             launch.execution,
+            launch.shadow,
             launch.pesign_admitted,
         ),
         // The recovery task must not consume this value. No gateway or storage
@@ -137,6 +139,7 @@ fn start(
                 .expect("fixed inert recovery token is syntactically valid"),
             None,
             Execution::Legacy,
+            None,
             false,
         ),
     };
@@ -150,6 +153,7 @@ fn start(
         slot,
         grant: assign.grant,
         execution,
+        shadow,
         pesign_admitted,
         generation: assign.lease_id,
         root: kube.map_or_else(
@@ -222,6 +226,7 @@ pub(crate) struct Job {
     pub(crate) slot: u32,
     pub(crate) grant: Option<ResourceGrant>,
     execution: Execution,
+    shadow: Option<Comparison>,
     pesign_admitted: bool,
     generation: u64,
     pub root: PathBuf,
@@ -287,6 +292,7 @@ impl Job {
                 slot,
                 grant: assign.grant,
                 execution: Execution::Legacy,
+                shadow: None,
                 pesign_admitted: false,
                 generation: assign.lease_id,
                 root,

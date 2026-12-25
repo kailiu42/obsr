@@ -272,9 +272,16 @@ impl GatewayServer {
     }
 
     pub(crate) async fn accept(&mut self) -> Session {
-        within("Hello on a TLS session", self.sessions.recv())
+        self.accept_within(DEADLINE)
             .await
-            .expect("expected the worker to connect to the test gateway")
+            .expect("timed out waiting for Hello on a TLS session")
+    }
+
+    pub(crate) async fn accept_within(&mut self, wait: std::time::Duration) -> Option<Session> {
+        tokio::time::timeout(wait, self.sessions.recv())
+            .await
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn script(&self, replies: impl IntoIterator<Item = CommitReply>) {

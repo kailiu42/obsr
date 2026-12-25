@@ -33,6 +33,7 @@ use crate::config::NativeBootPolicy;
 use crate::executor::pesign;
 use crate::gateway::Gateway;
 use crate::resources::{self, Execution, Resources};
+use crate::rollout::Route;
 use crate::{Runtime, slot};
 
 const RETRY_MIN: Duration = Duration::from_millis(250);
@@ -395,6 +396,13 @@ impl Supervisor {
         let native_boot_policy = self.runtime.config.native_boot_policy();
         let mut hello = hello.clone();
         hello.resume = self.slots.resume();
+        match self.runtime.resources.native_active() {
+            Ok(true) => hello
+                .capabilities
+                .push(crate::executor::native::CAPABILITY.to_owned()),
+            Ok(false) => {}
+            Err(error) => tracing::error!(%error, "cannot advertise native rollout capability"),
+        }
         let connecting = async {
             if !delay.is_zero() {
                 time::sleep(delay).await;
@@ -472,9 +480,12 @@ impl Supervisor {
                     .advertise(sink, &self.runtime.resources, self.mode)?
             {
                 advertise = false;
-                if self.mode == Mode::Accepting && !sink.native_quarantined() {
-                    self.runtime.ready.send_replace(true);
-                }
+                self.runtime.ready.send_replace(
+                    self.mode == Mode::Accepting
+                        && !sink.native_quarantined()
+                        && !self.slots.paused
+                        && !runtime.resources.stopped(),
+                );
             }
             if self.exit() {
                 return Ok(());
@@ -500,7 +511,17 @@ impl Supervisor {
                     }
                 }
                 Some(event) = self.events.recv() => advertise |= self.event(event),
-                _ = ticks.tick() => send(sink.outbox, Outgoing::Heartbeat(self.slots.heartbeat()))?,
+                _ = ticks.tick() => {
+                    let stopped = runtime.resources.stopped();
+                    if stopped && !self.slots.paused {
+                        runtime.ready.send_replace(false);
+                        for assignment in self.slots.entries.iter_mut().flatten() {
+                            assignment.reject();
+                        }
+                    }
+                    advertise |= mem::replace(&mut self.slots.paused, stopped) != stopped;
+                    send(sink.outbox, Outgoing::Heartbeat(self.slots.heartbeat()))?;
+                }
                 message = receive_message(stream) => {
                     let message = message?.context("worker session stream ended")?;
                     self.control(sink, message)?;
@@ -681,6 +702,7 @@ async fn until(deadline: Option<Instant>) {
 
 struct Slots {
     entries: Vec<Option<Assignment>>,
+    paused: bool,
     deferred_start: bool,
     cooldown_until: Option<Instant>,
 }
@@ -689,6 +711,7 @@ impl Slots {
     fn new(count: u32) -> Self {
         Self {
             entries: (0..count).map(|_| None).collect(),
+            paused: false,
             deferred_start: false,
             cooldown_until: None,
         }
@@ -718,6 +741,7 @@ impl Slots {
             // Recovery persists the latest generation but not its deadline.
             lease: Lease::AwaitingResume(None),
             charge,
+            shadow: false,
             start,
             work: Work::Running(spawn(assign)),
         });
@@ -813,7 +837,22 @@ impl Slots {
         {
             return self.reject(sink, resources, &assign, reason);
         }
-        let execution = resources.execution(&assign);
+        let route = match resources.route(&assign) {
+            Ok(route) => route,
+            Err(error) => {
+                tracing::error!(%error, "cannot determine executor rollout state");
+                Route::Stopped
+            }
+        };
+        if route == Route::Stopped {
+            return self.refuse(sink, resources, Mode::Draining, &assign);
+        }
+        let execution = if route == Route::Native {
+            Execution::NativeKvm
+        } else {
+            Execution::Legacy
+        };
+        let remaining = self.remaining(resources);
         let charge = match assign
             .grant
             .as_ref()
@@ -824,8 +863,7 @@ impl Slots {
             Err(reason) => return self.reject(sink, resources, &assign, reason),
         };
         let enforce_static = resources.enforces_static_budget() || assign.grant.is_some();
-        let Some(index) =
-            idle.filter(|_| !enforce_static || resources::fits(charge, self.remaining(resources)))
+        let Some(index) = idle.filter(|_| !enforce_static || resources::fits(charge, remaining))
         else {
             if !sink.sends_resources() {
                 return self.refuse(sink, resources, mode, &assign);
@@ -837,6 +875,32 @@ impl Slots {
                 RejectReason::InsufficientResources,
             );
         };
+        let compare = if let Route::Compare(comparison) = route {
+            Some(comparison)
+        } else {
+            None
+        };
+        let shadow_charge =
+            if compare.is_some() && self.entries.iter().flatten().all(|entry| !entry.shadow) {
+                assign
+                    .grant
+                    .as_ref()
+                    .and_then(|grant| resources.shadow_charge(grant, charge, remaining))
+            } else {
+                None
+            };
+        if compare.is_some() && shadow_charge.is_none() {
+            tracing::info!(
+                job_id = assign.job_id,
+                attempt = assign.attempt,
+                "shadow replay not covered: independent capacity unavailable"
+            );
+        }
+        let charge = shadow_charge.map_or(charge, |shadow| ResourceVector {
+            cpu_millis: charge.cpu_millis + shadow.cpu_millis,
+            memory_bytes: charge.memory_bytes + shadow.memory_bytes,
+            disk_bytes: charge.disk_bytes + shadow.disk_bytes,
+        });
         let start = if self.deferred_start {
             Start::Pending
         } else {
@@ -852,6 +916,7 @@ impl Slots {
         };
         let launch = slot::Launch {
             execution,
+            shadow: compare.filter(|_| shadow_charge.is_some()),
             deadline: expiry.deadline,
             revision: sink.revision,
             pesign_admitted: sink.admits_pesign(),
@@ -862,6 +927,7 @@ impl Slots {
             generation: assign.lease_id,
             lease: Lease::Held(expiry),
             charge,
+            shadow: shadow_charge.is_some(),
             start,
             work: Work::Running(spawn(index as u32, assign, token, launch)),
         });
@@ -918,7 +984,7 @@ impl Slots {
     }
 
     fn advertise(&self, sink: SessionSink<'_>, resources: &Resources, mode: Mode) -> Result<bool> {
-        if sink.native_quarantined() {
+        if sink.native_quarantined() || self.paused || resources.stopped() {
             send(
                 sink.outbox,
                 Outgoing::Ready(Ready {
@@ -1244,6 +1310,7 @@ struct Assignment {
     generation: u64,
     lease: Lease,
     charge: ResourceVector,
+    shadow: bool,
     start: Start,
     work: Work,
 }
@@ -1459,6 +1526,7 @@ mod tests {
             generation: GENERATION,
             lease: Lease::Held(expiry),
             charge: vector(1),
+            shadow: false,
             start: Start::Reported,
             work: Work::Running(slot::Handle {
                 lease: lease_tx,

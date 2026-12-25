@@ -34,6 +34,7 @@ pub(crate) struct WorkerConfig {
     pub(crate) cache: Cache,
     pub(crate) capacity: Option<Capacity>,
     pub(crate) kubernetes: Option<crate::kube::Kubernetes>,
+    pub(crate) rollout: Option<crate::rollout::Config>,
     #[serde(default)]
     pub(crate) telemetry: Telemetry,
 }
@@ -545,6 +546,9 @@ impl WorkerConfig {
                 "native KVM filesystem allowance does not cover log and staging metadata"
             );
         }
+        if let Some(rollout) = &self.rollout {
+            rollout.validate(self)?;
+        }
 
         let gateway_path = validate_https("gateway.url", &self.gateway.url)?;
         ensure!(
@@ -568,6 +572,10 @@ impl WorkerConfig {
                     "Kubernetes requires explicit CPU, memory and disk capacity"
                 );
                 kube.validate(&self.storage.trusted_origins)?;
+                ensure!(
+                    kube.native.is_none(),
+                    "native Kubernetes production execution is closed pending independent Pod rollout evidence"
+                );
             }
             (None, VmType::Kube) => bail!("Kubernetes workers require a kubernetes section"),
             (Some(_), _) => bail!("the kubernetes section requires build.vm_type: kube"),

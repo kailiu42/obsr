@@ -83,6 +83,14 @@ pub(crate) fn classify(error: &DataPlaneError) -> Option<JobOutcome> {
     }
 }
 
+/// Selects whether verified input hashes must be retained for native execution.
+#[derive(Clone, Copy)]
+pub(crate) enum Capture {
+    Legacy,
+    Native(u64),
+    Compare(u64),
+}
+
 /// Stages the verified source tree and packages under a slot's build root.
 ///
 /// A rejected credential leaves neither directory published, so a caller can wait
@@ -93,7 +101,7 @@ pub(crate) async fn prepare(
     plan: &BuildPlan<'_>,
     resolved: &ResolveInputsResponse,
     cap: &watch::Receiver<CapabilityToken>,
-    native_input_cap: Option<u64>,
+    capture: Capture,
     grant: Option<&ResourceGrant>,
 ) -> Result<PreparedInputs, InputError> {
     let budget = if plan.mode.is_followup() {
@@ -107,7 +115,11 @@ pub(crate) async fn prepare(
             log: config.logsizelimit,
         })
     } else {
-        native_input_cap.map_or(StageBudget::Unbounded, StageBudget::Native)
+        match capture {
+            Capture::Legacy => StageBudget::Unbounded,
+            Capture::Native(bytes) => StageBudget::Native(bytes),
+            Capture::Compare(bytes) => StageBudget::Compare(bytes),
+        }
     };
     let mut prepared = stage_with_budget(
         &runtime.plane,
@@ -158,6 +170,7 @@ pub(crate) async fn stage(
 enum StageBudget {
     Unbounded,
     Native(u64),
+    Compare(u64),
     Followup(FollowupDisk),
 }
 
@@ -180,7 +193,7 @@ async fn stage_with_budget(
     let binaries = binaries(plan, resolved)?;
     let (capture_native, native_staged_bytes) = match budget {
         StageBudget::Unbounded => (false, 0),
-        StageBudget::Native(limit) => {
+        StageBudget::Native(limit) | StageBudget::Compare(limit) => {
             // Cache materialization can copy across filesystems or retain an
             // unlinked inode. Charge the full staged size before downloading.
             let sizes = resolved
@@ -188,14 +201,17 @@ async fn stage_with_budget(
                 .iter()
                 .map(|input| input.size)
                 .chain(resolved.binaries.iter().map(|input| input.size));
-            let size = sum_staged(sizes, 4096)
-                .filter(|&size| size <= limit)
-                .ok_or(InputError::Manifest(
-                    "native input staging exceeds its budget",
-                ))?;
-            (true, size)
+            match sum_staged(sizes, 4096).filter(|&size| size <= limit) {
+                Some(size) => (true, size),
+                None if matches!(budget, StageBudget::Compare(_)) => (false, 0),
+                None => {
+                    return Err(InputError::Manifest(
+                        "native input staging exceeds its budget",
+                    ));
+                }
+            }
         }
-        StageBudget::Followup(limits) => {
+        StageBudget::Followup(ref limits) => {
             let slot = DiskSpace::inspect(root)?;
             let cache = cache
                 .filter(|_| !binaries.is_empty())
@@ -267,7 +283,9 @@ async fn stage_with_budget(
             metrics::counter!("obsr_worker_download_bytes_total").increment(outcome.size);
         }
         if capture_native {
-            dependency.srcmd5 = plan.info.build_dependencies[index].srcmd5.clone();
+            if matches!(budget, StageBudget::Native(_)) {
+                dependency.srcmd5 = plan.info.build_dependencies[index].srcmd5.clone();
+            }
             inputs
                 .package_pins
                 .insert(file.name().to_owned(), (record.size, record.sha256.clone()));
