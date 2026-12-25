@@ -632,6 +632,43 @@ fn assert_redacted(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn pod_worker_rejects_api_outside_the_managed_cluster() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let work = tempfile::tempdir()?;
+    fs::write(work.path().join("mode"), "userns")?;
+    fs::write(
+        work.path().join("deploy.env"),
+        "API_URL=https://api.qa-pod-worker.localhost:8443\n\
+         BUILD_NAMESPACE=obsr-build-jobs\nPOD_WORKER_DEPLOYMENT=obsr-pod-worker\nDISK_OVERHEAD_MIB=512\n",
+    )?;
+    let url = "https://outside.example.test";
+    let output = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
+        .args(["--root"])
+        .arg(&fixture.root)
+        .args(["e2e", "run", "--scenario", "pod-worker"])
+        .env("OBSR_QA_POD_WORK", work.path())
+        .args([
+            "--api",
+            url,
+            "--download-url",
+            url,
+            "--token-url",
+            url,
+            "--ca",
+        ])
+        .arg(&fixture.secret)
+        .arg("--secret-file")
+        .arg(&fixture.secret)
+        .output()?;
+    assert_exit(&output, 2);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("API differs from the disposable Pod worker deployment")
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_steps_pass_and_artifacts_are_redacted() -> Result<()> {
     let server = server(Mode::Success).await?;

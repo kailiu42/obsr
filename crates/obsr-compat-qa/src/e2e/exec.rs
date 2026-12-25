@@ -53,38 +53,50 @@ impl Run {
     }
 
     pub(super) async fn allow_containers(&self, projects: &[&str]) -> Result<()> {
-        self.exec(
-            Command::new(self.root.join("e2e/env.sh"))
-                .args(["allow-containers", &self.api])
-                .args(projects),
-        )
-        .await
-        .context("allowing the fixture projects to build with the kind worker")?;
+        if let Some(config) = &self.pod_worker {
+            return super::p2_source::bff::Browser::set_pod_worker_policy(
+                self,
+                projects,
+                config.isolation(),
+            )
+            .await;
+        }
+        self.exec(self.environment("allow-containers").args(projects))
+            .await
+            .context("setting the fixture projects' worker policy")?;
         Ok(())
+    }
+
+    fn environment(&self, action: &str) -> Command {
+        let mut cmd = Command::new("bash");
+        if let Some(config) = &self.pod_worker {
+            cmd.arg(self.root.join("e2e/pod-worker.sh"))
+                .arg(action)
+                .arg(config.work());
+        } else {
+            cmd.arg(self.root.join("e2e/env.sh")).arg(action);
+        }
+        cmd.arg(&self.api);
+        cmd
     }
 
     pub(super) async fn kind_token(&self, login: &str) -> Result<String> {
         // Never send the login helper's output through the command log.
         let output = timeout(
             Duration::from_secs(90),
-            Command::new(self.root.join("e2e/env.sh"))
-                .args([login, &self.api])
+            self.environment(login)
                 .env_remove("OSC_ACCESS_TOKEN")
                 .env_remove("OSC_OIDC_CLIENT_SECRET")
                 .kill_on_drop(true)
                 .output(),
         )
         .await
-        .with_context(|| format!("kind {login} timed out"))??;
-        ensure!(
-            output.status.success(),
-            "kind {login} failed: {}",
-            output.status
-        );
+        .with_context(|| format!("{login} timed out"))??;
+        ensure!(output.status.success(), "{login} failed: {}", output.status);
         let token = std::str::from_utf8(&output.stdout)?.trim_end();
         ensure!(
             !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-            "invalid kind {login} token"
+            "invalid {login} token"
         );
         Ok(token.into())
     }

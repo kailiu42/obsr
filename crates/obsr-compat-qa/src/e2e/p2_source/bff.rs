@@ -114,6 +114,10 @@ pub(in crate::e2e) struct Browser {
 
 impl Browser {
     pub(in crate::e2e) async fn login(run: &Run) -> Result<Self> {
+        Self::login_as(run, USER, "OBSR_ALICE_PASSWORD").await
+    }
+
+    async fn login_as(run: &Run, user: &str, credential: &str) -> Result<Self> {
         let api = crate::http::credential_url(&run.api)?;
         let domain = api
             .host_str()
@@ -157,12 +161,12 @@ impl Browser {
         let page = login.text().await.map_err(reqwest::Error::without_url)?;
         let action = login_action(&page).context("kind login form has no action")?;
         let form = same_endpoint(&idp, IDP_FORM, &action)?;
-        let password = alice_password(run)?;
+        let password = fixture_password(run, credential)?;
         let accepted = send(
             client
                 .post(form)
                 .header(header::COOKIE, idp_cookies)
-                .form(&[("username", USER), ("password", password.as_str())]),
+                .form(&[("username", user), ("password", password.as_str())]),
             "submit kind login",
         )
         .await?;
@@ -190,8 +194,8 @@ impl Browser {
         )
         .await?;
         ensure!(
-            session["user"]["login"] == USER,
-            "BFF session is not for Alice"
+            session["user"]["login"] == user,
+            "BFF session belongs to the wrong fixture user"
         );
         let csrf = session["csrf_token"]
             .as_str()
@@ -203,6 +207,48 @@ impl Browser {
             cookie,
             csrf: sensitive_header(csrf)?,
         })
+    }
+
+    pub(in crate::e2e) async fn set_pod_worker_policy(
+        run: &Run,
+        projects: &[&str],
+        isolation: &str,
+    ) -> Result<()> {
+        let browser = Self::login_as(run, "admin", "OBSR_ADMIN_PASSWORD").await?;
+        for project in projects {
+            let path = format!("/ui-api/v1/projects/{project}/resource-policy");
+            let current = request(
+                browser.request(Method::GET, &path),
+                StatusCode::OK,
+                "read fixture policy",
+            )
+            .await?;
+            let etag = current
+                .headers()
+                .get(header::ETAG)
+                .context("fixture policy ETag absent")?;
+            let saved: Value = read_json(
+                request(
+                    browser
+                        .request(Method::PUT, &path)
+                        .header(header::IF_MATCH, etag)
+                        .header("x-csrf-token", &browser.csrf)
+                        .json(
+                            &json!({"isolation_policy": isolation, "worker_pool": "qa-pod-worker"}),
+                        ),
+                    StatusCode::OK,
+                    "set fixture policy",
+                )
+                .await?,
+            )
+            .await?;
+            ensure!(
+                saved["effective"]["isolation_policy"] == isolation
+                    && saved["effective"]["worker_pool"] == "qa-pod-worker",
+                "fixture worker policy did not take effect"
+            );
+        }
+        browser.logout().await
     }
 
     pub(in crate::e2e) fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -225,20 +271,25 @@ impl Browser {
     }
 }
 
-fn alice_password(run: &Run) -> Result<String> {
-    let file = File::open(run.root.join("../../deploy/kind/.state/credentials.env"))
-        .context("open disposable kind credentials")?;
+fn fixture_password(run: &Run, key: &str) -> Result<String> {
+    let path = match &run.pod_worker {
+        Some(config) => config.work().join("private/credentials.env"),
+        None => run.root.join("../../deploy/kind/.state/credentials.env"),
+    };
+    let file = File::open(path).context("open disposable cluster credentials")?;
     for line in BufReader::new(file).lines() {
         let line = line.context("read disposable kind credentials")?;
-        if let Some(password) = line.strip_prefix("OBSR_ALICE_PASSWORD=") {
+        if let Some((name, password)) = line.split_once('=')
+            && name == key
+        {
             ensure!(
                 !password.is_empty() && password.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                "invalid disposable kind Alice credential"
+                "invalid disposable fixture credential"
             );
             return Ok(password.to_owned());
         }
     }
-    bail!("disposable kind Alice credential not found")
+    bail!("disposable fixture credential not found")
 }
 
 fn redirect_to(response: &Response, origin: &Url, path: &str) -> Result<Url> {

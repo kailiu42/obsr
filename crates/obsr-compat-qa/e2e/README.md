@@ -21,6 +21,80 @@ they use the same `obsr-dev` cluster name and `deploy/kind/.state` directory.
 
 ## Run from the repository root
 
+### Per-build Pod acceptance (K3s)
+
+This is separate from the kind suite. From a disposable Ubuntu 24.04 amd64
+runner with writable `/dev/kvm`, QEMU, `xorriso`, Docker/Buildx, `crane`,
+and the package tooling below:
+
+```sh
+bash crates/obsr-compat-qa/e2e/pod-worker.sh userns
+```
+
+Use a single-node local Buildx builder with OCI export (for example the
+`docker-container` driver). Ensure `api.qa-pod-worker.localhost`,
+`id.qa-pod-worker.localhost`, `build.qa-pod-worker.localhost`, and
+`download.qa-pod-worker.localhost` all resolve to loopback.
+
+The runner owns two KVM guests on a private LAN. It deploys a single controller
+on the trusted node, and admits jobs only on the dedicated build node. Only
+fixture projects use the `qa-pod-worker` pool with enforced sizing. It refuses
+to substitute kind, TCG, a privileged Pod, or host user namespaces. Use a
+fresh `OBSR_QA_POD_REPORT` directory for each rerun. The runner keeps
+credentials and verbose logs private and archives only step statuses,
+aggregate Kubernetes/OBS observations and package archive digests.
+
+The RPM, Debian, Arch and Alpine fixtures each build one generation and
+install the downloaded binaries in fresh digest-pinned containers with
+networking disabled. A continuous Kubernetes watch starts at the initial
+list revision and correlates Job owners, Pod UIDs and OBS attempts. OOM and
+disk recovery require native Kubernetes evidence and the actual OBS grants;
+exit 137 alone and node `DiskPressure` are not accepted. The restart
+preserves the controller's original volume and verifies a single accepted
+result. Cancellation uses the OBS `abortbuild` command and requires
+cleanup within 120 seconds, followed by observation through 180 seconds.
+
+**Isolation is a separate acceptance gate.** The harness verifies the
+actual Pod permissions, admission policies and storage-only egress rules.
+An independent security reviewer supplies observed isolation results and
+working positive controls for the same deployment via
+`OBSR_QA_POD_ISOLATION_EVIDENCE`. The file must be privately supplied by
+the reviewer; do not add it to the repository or put real credentials,
+probe commands, logs or API response bodies in it. The runner publishes
+`pod-scope.json` after preflight; scope in the evidence must match all its
+fields, including the build namespace UID. Each required check has
+`actual` (`denied` or `allowed`), `positive_control` (`allowed`), and
+an opaque `reference` to the review evidence. The top-level object has
+`scope` and `checks` fields. Missing, stale, incomplete or failing evidence
+fails `pod.isolation`; an automatic run with only the policy checks is not
+a passing isolation review. The review file itself is never published.
+
+| Runtime | Required denied observations | Record, do not gate |
+| --- | --- | --- |
+| userns | `external_network`, `storage_network`, `kubernetes_api`, `metadata_service`, `service_account`, `job_ticket`, `worker_credentials`, `pod_network_reentry`, `pod_abstract_socket` | — |
+| Kata | `external_network`, `kubernetes_api`, `metadata_service`, `host`, `worker_credentials` | `guest_root`, `job_ticket`, `storage_network` |
+
+**Kata (human-optional, not a pass when unexecuted).** Provision the two
+VMs with `vm.sh up "$work"` (use a private absolute directory created by
+`mktemp -d`). On the dedicated build guest only, install and pin an
+approved Kata runtime as described in
+[the Pod worker deployment guide](../../../deploy/helm/obsr/docs/k3s-pod-worker.md).
+Select a non-fallback RuntimeClass with VM CPU and memory overhead,
+enable guest seccomp and use `block-plain` storage. Apply the selected
+class with the existing protected build-node selector, then run:
+
+```sh
+OBSR_QA_KATA_RUNTIME_CLASS=obsr-kata \
+  OBSR_QA_POD_REPORT="$PWD/target/compat/e2e-pod-worker/kata" \
+  bash crates/obsr-compat-qa/e2e/pod-worker.sh kata "$work"
+```
+
+Review the Kata report with the same independent-evidence gate. The runner
+destroys both VMs on exit; if you stop before invoking it, use
+`vm.sh down "$work"`. Never run the QA overlay on a shared cluster.
+
+### kind
+
 Use the prerequisites from [kind](../../../deploy/kind/README.md), Docker,
 Rust, `xmllint`, `cpio`, `rpmkeys`, GNU coreutils and Python 3.12 with venv
 and Ubuntu's `python3-rpm`. The tooling and wheel hashes target Ubuntu 24.04

@@ -1,0 +1,92 @@
+webui:
+  enabled: true
+  replicas: 1
+
+api:
+  replicas: 1
+  config:
+    oidc:
+      client_logins:
+        obsr-ci: obsr-e2e
+
+worker:
+  enabled: false
+
+serviceRunner:
+  enabled: false
+
+dispatcher:
+  replicas: 1
+  config:
+    dispatcher:
+      sizing:
+        pools:
+          qa-pod-worker:
+            mode: enforce
+            enforce: [memory, disk, jobs]
+        params:
+          default_resources:
+            cpu_millis: 2000
+            memory_bytes: 402653184 # 384 MiB, first escalation to 576 MiB.
+            disk_bytes: 1073741824 # 1024 MiB, before the executor overhead.
+          default_jobs: 2
+          prior_slope_bytes: 67108864
+          memory_padding_bytes: 268435456
+          disk_multiplier: 1.0
+          disk_padding_bytes: 0
+
+podWorker:
+  enabled: true
+  oidc:
+    existingSecret: obsr-pod-worker-oidc
+  nodeSelector:
+    obsr.io.node-restriction.kubernetes.io/qa-control: "true"
+  workspace:
+    size: 16Gi
+    storageClassName: local-path
+  config:
+    worker:
+      pool: qa-pod-worker
+      slots: 2
+      jobs: 2
+    oidc:
+      client_id: obsr-worker-default
+    capacity:
+      cpu_millis: 4000
+      memory: 4096
+      disk: 16384
+    kubernetes:
+      namespace: obsr-build-jobs
+      owner: qa-pod-worker
+      node_selector:
+        obsr.io.node-restriction.kubernetes.io/build: "true"
+
+# The fixture attaches the storage routes exclusively to its storage listener.
+srcstore:
+  enabled: true
+  capabilityKeys: &storageKeys
+    - kid: kind
+      existingSecret: obsr-dispatcher-public-key
+      publicKeyKey: public.pem
+  serviceAuth:
+    allowedServiceAccounts: [system:serviceaccount:obsr:obsr-api]
+  shards: &storageShards
+    - name: main
+      default: true
+      externalOrigin: https://@@STORAGE_HOST@@
+      persistence:
+        size: 2Gi
+        storageClassName: local-path
+
+repostore:
+  enabled: true
+  capabilityKeys: *storageKeys
+  shards: *storageShards
+
+networkPolicy:
+  allow:
+    srcstore:
+      components: [api]
+      gateway: true
+    repostore:
+      gateway: true

@@ -9,6 +9,7 @@ mod obs;
 mod osc;
 mod p2_source;
 mod pending;
+mod pod_worker;
 mod publish;
 mod report;
 mod sizing;
@@ -73,6 +74,7 @@ enum Scenario {
     Debian,
     Alpine,
     Sizing,
+    PodWorker,
     #[value(skip)]
     P2Source,
 }
@@ -129,6 +131,7 @@ struct Run {
     osc: PathBuf,
     python_osc: PathBuf,
     p2_source_url: Option<Url>,
+    pod_worker: Option<pod_worker::Config>,
     client: Client,
     token: String,
     admin_token: String,
@@ -201,6 +204,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         | Scenario::Debian
         | Scenario::Alpine
         | Scenario::Sizing
+        | Scenario::PodWorker
         | Scenario::P2Source) => {
             ensure!(
                 args.pending.is_none(),
@@ -210,7 +214,18 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
             pending::Pending::new()
         }
     };
+    let pod_worker = match scenario {
+        Scenario::PodWorker => {
+            let work = std::env::var_os("OBSR_QA_POD_WORK")
+                .context("Pod worker scenario requires a disposable runner workspace")?;
+            Some(pod_worker::Config::load(std::path::Path::new(&work))?)
+        }
+        _ => None,
+    };
     let api = http::credential_url(&args.api)?;
+    if let Some(config) = &pod_worker {
+        config.check_api(&api)?;
+    }
     let download_url = http::credential_url(&args.download_url)?;
     let token_url = http::credential_url(&args.token_url)?;
     let p2_source_url = source_archive(args.p2_source, args.p2_source_url.as_deref())?;
@@ -249,6 +264,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         osc: program(args.osc)?,
         python_osc: program(args.python_osc)?,
         p2_source_url,
+        pod_worker,
         client,
         token: String::new(),
         admin_token: String::new(),
@@ -283,6 +299,7 @@ mod tests {
             osc: PathBuf::new(),
             python_osc: PathBuf::new(),
             p2_source_url: None,
+            pod_worker: None,
             client: Client::new(),
             token: "token-value".into(),
             admin_token: "admin-token-value".into(),
