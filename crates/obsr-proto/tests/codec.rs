@@ -514,6 +514,30 @@ fn yocto_execution_is_additive() {
 }
 
 #[test]
+fn yocto_snapshot_storage_url_is_additive() {
+    let old_layer = b"\x0a\x01p\x12\x01g\x18\x17\x22\x01m\x2a\x01s";
+    let mut layer = YoctoLayerSnapshot::decode(old_layer.as_slice()).expect("decode old layer");
+    assert_eq!(layer.encode_to_vec(), old_layer.as_slice());
+    layer.storage_url = "u".into();
+    assert_additive_wire_fields::<_, legacy::YoctoLayerSnapshotRev3>(
+        &layer,
+        old_layer,
+        b"\x32\x01u",
+    );
+
+    let old_bitbake = b"\x0a\x01p\x12\x01g\x18\x17";
+    let mut bitbake =
+        YoctoBitbakeSnapshot::decode(old_bitbake.as_slice()).expect("decode old BitBake snapshot");
+    assert_eq!(bitbake.encode_to_vec(), old_bitbake.as_slice());
+    bitbake.storage_url = "u".into();
+    assert_additive_wire_fields::<_, legacy::YoctoBitbakeSnapshotRev3>(
+        &bitbake,
+        old_bitbake,
+        b"\x22\x01u",
+    );
+}
+
+#[test]
 fn yocto_execution_round_trips() {
     const COMMIT: &str = "1234567890abcdef1234567890abcdef12345678";
 
@@ -528,6 +552,7 @@ fn yocto_execution_round_trips() {
             snapshot_id: 10,
             mount: "products".into(),
             subdir: "layers/meta-product".into(),
+            storage_url: "https://layer.example/src".into(),
         }],
         inputs: vec![YoctoInputRef {
             domain: 7,
@@ -543,6 +568,7 @@ fn yocto_execution_round_trips() {
                 project: "Yocto:BitBake".into(),
                 commit: COMMIT.into(),
                 snapshot_id: 23,
+                storage_url: "https://bitbake.example/src".into(),
             }),
             machine: "qemux86-64".into(),
             distro: "nodistro".into(),
@@ -563,6 +589,27 @@ fn yocto_execution_round_trips() {
     let encoded = old.encode_to_vec();
     let old = YoctoTask::decode(encoded.as_slice()).expect("decode task without execution");
     assert_eq!(validate_task(&old), Err(YoctoTaskError::MissingExecution));
+
+    let mut old = task.clone();
+    old.layers[0].storage_url.clear();
+    let old =
+        YoctoTask::decode(old.encode_to_vec().as_slice()).expect("decode task without layer URL");
+    assert_eq!(validate_task(&old), Err(YoctoTaskError::LayerStorageUrl));
+
+    let mut old = task.clone();
+    old.layers.clear();
+    old.execution
+        .as_mut()
+        .expect("fixture has execution")
+        .bitbake
+        .as_mut()
+        .expect("fixture has BitBake")
+        .storage_url
+        .clear();
+    let old =
+        YoctoTask::decode(old.encode_to_vec().as_slice()).expect("decode task without BitBake URL");
+    assert_eq!(validate_task(&old), Err(YoctoTaskError::BitbakeStorageUrl));
+
     round_trip(AssignJob {
         yocto_task: Some(task),
         ..Default::default()
@@ -1064,17 +1111,21 @@ fn commit_result_debug_does_not_expose_telemetry_evidence() {
 #[test]
 fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
     const SECRET: &str = "private yocto value";
+    const LAYER_URL: &str = "https://private-layer.example/prefix";
+    const BITBAKE_URL: &str = "https://private-bitbake.example/prefix";
     let layer = YoctoLayerSnapshot {
         project: SECRET.into(),
         commit: SECRET.into(),
         snapshot_id: 23,
         mount: SECRET.into(),
         subdir: SECRET.into(),
+        storage_url: LAYER_URL.into(),
     };
     let bitbake = YoctoBitbakeSnapshot {
         project: SECRET.into(),
         commit: SECRET.into(),
         snapshot_id: 19,
+        storage_url: BITBAKE_URL.into(),
     };
     let execution = YoctoExecution {
         release: YoctoRelease::Kirkstone.into(),
@@ -1174,7 +1225,9 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
         format!("{progress:?}"),
         format!("{commit:?}"),
     ]) {
-        assert!(!debug.contains(SECRET), "Yocto Debug leaked an input field");
+        for value in [SECRET, LAYER_URL, BITBAKE_URL] {
+            assert!(!debug.contains(value), "Yocto Debug leaked an input field");
+        }
     }
 }
 
@@ -1261,6 +1314,30 @@ mod legacy {
 
     #[derive(Clone, PartialEq, Message)]
     pub(super) struct YoctoLayerSnapshot {
+        #[prost(string, tag = "1")]
+        project: String,
+        #[prost(string, tag = "2")]
+        commit: String,
+        #[prost(int64, tag = "3")]
+        snapshot_id: i64,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct YoctoLayerSnapshotRev3 {
+        #[prost(string, tag = "1")]
+        project: String,
+        #[prost(string, tag = "2")]
+        commit: String,
+        #[prost(int64, tag = "3")]
+        snapshot_id: i64,
+        #[prost(string, tag = "4")]
+        mount: String,
+        #[prost(string, tag = "5")]
+        subdir: String,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct YoctoBitbakeSnapshotRev3 {
         #[prost(string, tag = "1")]
         project: String,
         #[prost(string, tag = "2")]

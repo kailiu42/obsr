@@ -245,6 +245,11 @@ message YoctoLayerSnapshot {
   string mount = 4;
   // Layer root relative to the snapshot tree. Empty means the tree root.
   string subdir = 5;
+  // Gateway base URL (possibly with a path prefix) of the src shard for
+  // project: storage_shards.external_url via projects.src_shard_id.
+  // Required for schema version 1. Check against local trusted origins before
+  // attaching a capability. Do not log.
+  string storage_url = 6;
 }
 
 message YoctoExecution {
@@ -275,6 +280,11 @@ message YoctoBitbakeSnapshot {
   string commit = 2;
   // The immutable snapshot identity scoped by project.
   int64 snapshot_id = 3;
+  // Gateway base URL (possibly with a path prefix) of the src shard for
+  // project: storage_shards.external_url via projects.src_shard_id.
+  // Required for schema version 1. Check against local trusted origins before
+  // attaching a capability. Do not log.
+  string storage_url = 4;
 }
 
 enum YoctoRelease {
