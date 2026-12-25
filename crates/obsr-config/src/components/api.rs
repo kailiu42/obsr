@@ -3,6 +3,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use obsr_model::types::Arch;
@@ -11,10 +12,12 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use url::{Host, Url};
 
 use crate::{
-    Component, ComponentConfig, Validate, ValidationIssues,
+    Component, ComponentConfig, PrivateFileSecret, SecretFiles, Validate, ValidationIssues,
     sections::{
         ApiOidcConfig, DatabaseConfig, LogConfig, ProbesConfig, PublicConfig, RedisConfig,
-        TriggerTokensConfig, validate_http_endpoint,
+        TriggerTokenMaterials, TriggerTokensConfig,
+        key_ring::{KEY_LEN, KeyRing, KeyRingError, decode_ring, session_key_materials},
+        validate_http_endpoint,
     },
 };
 
@@ -85,19 +88,55 @@ impl Validate for ApiConfig {
                 issues.add("oidc.audiences", "must not include either MCP audience");
             }
         }
-        if let Some(tokens) = &self.trigger_tokens {
-            let session_keys = self
-                .oidc
-                .web_client
-                .as_ref()
-                .and_then(|client| client.session_keys.as_ref());
-            tokens.validate(session_keys, issues);
-        }
+        self.validate_key_separation(issues);
         if let Some(signer) = &self.signer {
             validate_http_endpoint(&signer.endpoint, "signer.endpoint", issues);
         }
         if let Some(client) = &self.buildinfo {
             client.validate(issues);
+        }
+    }
+}
+
+impl ApiConfig {
+    fn validate_key_separation(&self, issues: &mut ValidationIssues) {
+        let mut trigger_keys = self
+            .trigger_tokens
+            .as_ref()
+            .map(|tokens| tokens.validate(issues));
+        if issues.secret_files != SecretFiles::Read {
+            return;
+        }
+        let mut cursor_keys = self
+            .mcp
+            .as_ref()
+            .and_then(|mcp| mcp.validate_cursor_keys(trigger_keys.as_ref(), issues));
+        if cursor_keys.is_none()
+            && trigger_keys
+                .as_ref()
+                .is_none_or(TriggerTokenMaterials::is_empty)
+        {
+            return;
+        }
+        let Some(session_keys) = self
+            .oidc
+            .web_client
+            .as_ref()
+            .and_then(|client| client.session_keys.as_ref())
+        else {
+            return;
+        };
+        for session_key in session_key_materials(session_keys) {
+            if let Some(trigger_keys) = &mut trigger_keys {
+                trigger_keys.validate_session_key(&session_key, issues);
+            }
+            if cursor_keys.is_some_and(|keys| keys.all().contains(session_key.bytes())) {
+                issues.add(
+                    CURSOR_KEYS_PATH,
+                    "key material must not be reused from web session keys",
+                );
+                cursor_keys = None;
+            }
         }
     }
 }
@@ -125,9 +164,53 @@ pub struct McpConfig {
         regex(pattern = r"^[Hh][Tt][Tt][Pp][Ss]://[^/?#@\\%\s]+/?$")
     )]
     read_only_audience: String,
+    /// Private key ring file shared by API replicas for MCP cursors and download handles.
+    /// Must not reuse Web UI session or operation token keys.
+    #[serde(rename = "cursor_keys_file", alias = "cursor_keys")]
+    #[schemars(with = "Option<PrivateFileSecret>")]
+    cursor_keys: Option<CursorKeyFile>,
 }
 
 const READ_ONLY_PATH: &str = "/readonly";
+const CURSOR_KEYS_PATH: &str = "mcp.cursor_keys_file";
+
+/// Loaded MCP cursor keys, in file order. Treat the key bytes as confidential.
+/// The decoded keys are cleared when the last owner drops them.
+pub struct CursorKeys(Arc<KeyRing>);
+
+impl CursorKeys {
+    /// Key used to issue new cursors and download handles.
+    #[must_use]
+    pub fn issuing(&self) -> &[u8; KEY_LEN] {
+        &self.all()[0]
+    }
+
+    /// Keys used to open cursors and download handles, with the issuing key first.
+    #[must_use]
+    pub fn all(&self) -> &[[u8; KEY_LEN]] {
+        self.0.all()
+    }
+}
+
+impl fmt::Debug for CursorKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CursorKeys(***)")
+    }
+}
+
+#[derive(Debug)]
+struct CursorKeyFile(Result<CursorKeys, KeyRingError>);
+
+impl<'de> Deserialize<'de> for CursorKeyFile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let file = PrivateFileSecret::deserialize_owner_only(deserializer)?;
+        // Keep only the decoded keys. Report format errors in semantic validation
+        // so path-only checks don't look at the loader's empty file placeholder.
+        Ok(Self(
+            decode_ring(file.expose()).map(|keys| CursorKeys(Arc::new(keys))),
+        ))
+    }
+}
 
 impl McpConfig {
     /// JWT audience for read-write access: the canonical origin without a trailing slash.
@@ -140,6 +223,34 @@ impl McpConfig {
     #[must_use]
     pub fn ro_audience(&self) -> &str {
         &self.read_only_audience
+    }
+
+    /// Returns the loaded cursor keys, or `None` if no key file was configured.
+    #[must_use]
+    pub fn cursor_keys(&self) -> Option<CursorKeys> {
+        let keys = self.cursor_keys.as_ref()?.0.as_ref().ok()?;
+        Some(CursorKeys(Arc::clone(&keys.0)))
+    }
+
+    fn validate_cursor_keys(
+        &self,
+        trigger_keys: Option<&TriggerTokenMaterials>,
+        issues: &mut ValidationIssues,
+    ) -> Option<&CursorKeys> {
+        let keys = match &self.cursor_keys.as_ref()?.0 {
+            Ok(keys) => keys,
+            Err(error) => {
+                issues.add(CURSOR_KEYS_PATH, error.reason());
+                return None;
+            }
+        };
+        if trigger_keys.is_some_and(|trigger| keys.all().iter().any(|key| trigger.contains(key))) {
+            issues.add(
+                CURSOR_KEYS_PATH,
+                "key material must not be reused from operation token keys",
+            );
+        }
+        Some(keys)
     }
 }
 

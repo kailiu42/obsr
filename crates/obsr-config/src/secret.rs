@@ -13,6 +13,12 @@ use crate::loader::SecretFiles;
 
 pub(crate) const NEWTYPE_NAME: &str = "obsr-config::Secret";
 pub(crate) const PRIVATE_FILE_NEWTYPE_NAME: &str = "obsr-config::PrivateFileSecret";
+pub(crate) const OWNER_ONLY_FILE_NEWTYPE_NAME: &str = "obsr-config::OwnerOnlyFileSecret";
+
+pub(crate) fn clear_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
 
 /// Sensitive text whose debug and display representations never reveal its value.
 #[derive(JsonSchema)]
@@ -38,6 +44,12 @@ impl fmt::Display for Secret {
     }
 }
 
+impl Drop for Secret {
+    fn drop(&mut self) {
+        clear_bytes(&mut std::mem::take(&mut self.0).into_bytes());
+    }
+}
+
 impl<'de> Deserialize<'de> for Secret {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_newtype_struct(NEWTYPE_NAME, SecretVisitor(Secret))
@@ -57,6 +69,12 @@ impl PrivateFileSecret {
     pub fn expose(&self) -> &str {
         self.0.expose()
     }
+
+    pub(crate) fn deserialize_owner_only<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        deserialize_private_file(deserializer, OWNER_ONLY_FILE_NEWTYPE_NAME)
+    }
 }
 
 impl fmt::Debug for PrivateFileSecret {
@@ -73,11 +91,18 @@ impl fmt::Display for PrivateFileSecret {
 
 impl<'de> Deserialize<'de> for PrivateFileSecret {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_newtype_struct(
-            PRIVATE_FILE_NEWTYPE_NAME,
-            SecretVisitor(|value| PrivateFileSecret(Secret(value))),
-        )
+        deserialize_private_file(deserializer, PRIVATE_FILE_NEWTYPE_NAME)
     }
+}
+
+fn deserialize_private_file<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    name: &'static str,
+) -> Result<PrivateFileSecret, D::Error> {
+    deserializer.deserialize_newtype_struct(
+        name,
+        SecretVisitor(|value| PrivateFileSecret(Secret(value))),
+    )
 }
 
 struct SecretVisitor<T>(fn(String) -> T);

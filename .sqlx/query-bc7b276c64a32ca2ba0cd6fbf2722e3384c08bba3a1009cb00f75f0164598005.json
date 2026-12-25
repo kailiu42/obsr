@@ -1,0 +1,144 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id, j.attempt, j.state, p.package_id, j.srcmd5, j.verifymd5, j.rev,\n                  j.versrel, j.bcnt, j.buildinfo AS \"buildinfo!\"\n           FROM build_job_producers p\n           JOIN build_jobs j ON j.id = p.job_id\n           JOIN packages k ON k.id = p.package_id AND k.deleted_at IS NULL AND k.name = $5\n           JOIN repositories r ON r.id = j.repository_id\n           JOIN projects pr ON pr.id = r.project_id AND pr.deleted_at IS NULL\n           WHERE p.package_id = $1 AND j.repository_id = $2 AND j.arch = $3\n             AND j.package_name = $4 AND j.kind = 'package'\n             AND ($6::text IS NULL OR j.srcmd5 = $6)\n             AND ($7::text IS NULL OR j.rev = $7)\n             AND ($8::bigint IS NULL OR (j.id = $8 AND (\n                 $9::integer BETWEEN 1 AND j.attempt OR ($9 = 0 AND j.attempt = 0)\n             )))\n           ORDER BY j.id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "package_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_job_producers",
+            "name": "package_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "verifymd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "verifymd5"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "rev",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "versrel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "versrel"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "bcnt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "bcnt"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "buildinfo!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "buildinfo"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "bc7b276c64a32ca2ba0cd6fbf2722e3384c08bba3a1009cb00f75f0164598005"
+}
