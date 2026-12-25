@@ -121,7 +121,7 @@ impl PgBuildJobQueue {
         sqlx::query!(
             r#"SELECT id, attempt, lease_id AS "lease_id!", worker_id AS "worker_id!", arch
                FROM build_jobs
-               WHERE kind = 'package' AND state IN ('dispatched', 'building')
+               WHERE state IN ('dispatched', 'building')
                    AND lease_expires_at <= clock_timestamp()
                ORDER BY lease_expires_at, id LIMIT $1"#,
             i64::from(limit),

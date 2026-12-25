@@ -2455,7 +2455,7 @@ async fn recover_jobs(
     let rows = sqlx::query!(
             r#"WITH expired AS MATERIALIZED (
                    SELECT id, lease_expires_at FROM build_jobs
-                   WHERE kind = 'package' AND state IN ('dispatched', 'building')
+                   WHERE state IN ('dispatched', 'building')
                        AND lease_expires_at <= clock_timestamp()
                        AND ($1::bigint IS NOT NULL OR (id, attempt, lease_id) IN (
                            SELECT * FROM unnest($2::bigint[], $3::integer[], $4::bigint[])
@@ -2467,7 +2467,7 @@ async fn recover_jobs(
                    finished_at = CASE WHEN cancel_requested_at IS NOT NULL THEN clock_timestamp() END,
                    updated_at = clock_timestamp()
                FROM expired WHERE j.id = expired.id AND expired.lease_expires_at <= clock_timestamp()
-               RETURNING j.id, j.attempt, j.arch, j.state, j.max_attempts"#,
+               RETURNING j.id, j.attempt, j.arch, j.state, j.max_attempts, j.kind"#,
             limit,
             ids,
             attempts,
@@ -2478,19 +2478,43 @@ async fn recover_jobs(
         .map_err(job_write)?;
     let mut hints = HashSet::new();
     let mut cancelled = Vec::new();
+    let mut yocto_exhausted = Vec::new();
     for row in &rows {
-        let state = BuildJobState::parse(&row.state)?;
-        if state == BuildJobState::Scheduled {
-            hints.insert((&row.arch, row.attempt >= row.max_attempts));
-        } else {
-            cancelled.push((row.id, row.attempt));
-        }
+        let exhausted = row.attempt >= row.max_attempts;
+        let state = match BuildJobState::parse(&row.state)? {
+            BuildJobState::Scheduled if exhausted && row.kind == "yocto_build" => {
+                yocto_exhausted.push(row.id);
+                BuildJobState::Failed
+            }
+            BuildJobState::Scheduled => {
+                hints.insert((&row.arch, exhausted));
+                BuildJobState::Scheduled
+            }
+            state => {
+                cancelled.push((row.id, row.attempt));
+                state
+            }
+        };
         if let Some(output) = &mut output {
             output.push(Reaped {
                 job: from_db_attempt(row.id, row.attempt)?,
                 state,
             });
         }
+    }
+    if !yocto_exhausted.is_empty() {
+        // The first update holds these rows until commit. Follow the same
+        // live -> scheduled -> failed transitions as package exhaustion,
+        // but do not expose Yocto work to the legacy package scheduler.
+        sqlx::query!(
+            "UPDATE build_jobs SET state = 'failed', failure_reason = 'lease_retry_exhausted',
+                 finished_at = clock_timestamp(), updated_at = clock_timestamp()
+             WHERE id = ANY($1::bigint[])",
+            &yocto_exhausted,
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(job_write)?;
     }
     for (arch, exhausted) in hints {
         notify_job(tx, arch, exhausted).await?;

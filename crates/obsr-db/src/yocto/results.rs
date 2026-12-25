@@ -508,7 +508,7 @@ pub async fn reject_import(
     Ok(())
 }
 
-/// Accounts for a cancelled or failed job with no importable unit output.
+/// Accounts for a cancelled, failed, or retry-exhausted job with no importable output.
 ///
 /// Applies failure at each expected signature that is still relevant, advances
 /// the settlement watermark, and requests another plan. Replays are a no-op.
@@ -531,7 +531,8 @@ pub async fn settle_lost(
     fence_target(&mut lost, epoch, target).await?;
     lock_target(&mut lost, target).await?;
     let row = lock_job(&mut lost, target, job).await?;
-    if !matches!(row.state.as_str(), "failed" | "cancelled") {
+    let exhausted = row.state == "scheduled" && row.attempt >= row.max_attempts;
+    if !exhausted && !matches!(row.state.as_str(), "failed" | "cancelled") {
         return Err(BuildError::InvalidTransition);
     }
     if let Some(settled) = settlement(&mut lost, job.id).await? {
@@ -557,6 +558,18 @@ pub async fn settle_lost(
             })
         })
         .collect::<Result<Vec<_>, BuildError>>()?;
+    if exhausted {
+        // A worker may have released its last live lease without a result.
+        sqlx::query(
+            "UPDATE build_jobs SET state = 'failed', failure_reason = $2,
+                 finished_at = clock_timestamp(), updated_at = clock_timestamp()
+             WHERE id = $1",
+        )
+        .bind(job.id.get())
+        .bind(reason)
+        .execute(&mut *lost)
+        .await?;
+    }
     write_results(&mut lost, target, job, row.attempt, &applied).await?;
     record_settlement(&mut lost, target, job.id, row.attempt, None).await?;
     lost.commit().await?;
@@ -577,6 +590,7 @@ async fn fence_target(
 #[derive(sqlx::FromRow)]
 struct LockedJob {
     attempt: i32,
+    max_attempts: i32,
     state: String,
     committed_lease_id: Option<i64>,
 }
@@ -588,7 +602,7 @@ async fn lock_job(
 ) -> Result<LockedJob, BuildError> {
     let attempt = i32::try_from(job.attempt.get()).map_err(|_| BuildError::Fenced)?;
     sqlx::query_as(
-        "SELECT attempt, state, committed_lease_id FROM build_jobs
+        "SELECT attempt, max_attempts, state, committed_lease_id FROM build_jobs
          WHERE id = $1 AND attempt = $2 AND repository_id = $3 AND arch = $4
            AND kind = 'yocto_build' FOR UPDATE",
     )
