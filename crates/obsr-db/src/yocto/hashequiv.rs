@@ -1,10 +1,15 @@
 //! Domain-scoped BitBake hash equivalence and retention.
 
+use std::time::Duration;
+
 use serde_json::Value;
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
 use crate::advisory;
+
+/// Minimum idle time before a writable BitBake lookup refreshes a binding.
+pub const TOUCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// An output report with the proposed task equivalence and optional provenance.
 #[derive(Debug, Clone, Copy)]
@@ -55,7 +60,8 @@ pub enum ReportError {
 
 /// Finds the task's equivalent signature in the domain or its nearest matching ancestor.
 ///
-/// This is a read-only lookup; it does not refresh the retention timestamp.
+/// This lookup is read-only. Writable callers can use [`touch`] to refresh
+/// retention in the requested domain without updating inherited bindings.
 ///
 /// # Errors
 ///
@@ -298,9 +304,10 @@ pub async fn report_equiv(
     .await
 }
 
-/// Refreshes retention for a local task binding without writing through to an ancestor.
+/// Refreshes local task bindings that have been idle for longer than `min_idle`.
 ///
-/// Returns whether the requested domain holds the binding.
+/// Returns the number of rows refreshed. Locked rows and ancestor bindings
+/// are skipped, and repeated keys count only once.
 ///
 /// # Errors
 ///
@@ -308,19 +315,35 @@ pub async fn report_equiv(
 pub async fn touch(
     conn: &mut PgConnection,
     domain_id: i64,
-    method: &str,
-    taskhash: &str,
-) -> Result<bool, sqlx::Error> {
+    method_taskhashes: &[(&str, &str)],
+    min_idle: Duration,
+) -> Result<u64, sqlx::Error> {
+    if method_taskhashes.is_empty() {
+        return Ok(0);
+    }
+    let (methods, taskhashes): (Vec<_>, Vec<_>) = method_taskhashes.iter().copied().unzip();
     let updated = sqlx::query(
-        "UPDATE hashequiv_unihashes SET last_used_at = GREATEST(last_used_at, clock_timestamp())
-         WHERE domain_id = $1 AND method = $2 AND taskhash = $3",
+        "WITH stale AS (
+             SELECT domain_id, method, taskhash
+             FROM hashequiv_unihashes
+             WHERE domain_id = $1
+               AND (method, taskhash) IN (SELECT * FROM unnest($2::text[], $3::text[]))
+               AND last_used_at < statement_timestamp() - make_interval(secs => $4)
+             ORDER BY method, taskhash
+             FOR NO KEY UPDATE SKIP LOCKED
+         )
+         UPDATE hashequiv_unihashes u
+         SET last_used_at = GREATEST(u.last_used_at, clock_timestamp())
+         FROM stale s
+         WHERE (u.domain_id, u.method, u.taskhash) = (s.domain_id, s.method, s.taskhash)",
     )
     .bind(domain_id)
-    .bind(method)
-    .bind(taskhash)
+    .bind(methods)
+    .bind(taskhashes)
+    .bind(min_idle.as_secs_f64())
     .execute(conn)
     .await?;
-    Ok(updated.rows_affected() != 0)
+    Ok(updated.rows_affected())
 }
 
 /// Removes up to `limit` idle bindings in a domain and their dependent output reports.

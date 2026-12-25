@@ -30,7 +30,8 @@ use tokio::sync::Semaphore;
 pub enum Access {
     /// Look up data without writing or refreshing it.
     ReadOnly,
-    /// Look up data and report or allocate in the session's domain.
+    /// Report or allocate in the session's domain, and refresh local hash
+    /// equivalence retention on successful task lookups.
     ReadWrite,
 }
 

@@ -6,9 +6,51 @@ use crate::{CommandError, SessionAccess, begin_read, begin_write, storage_error,
 
 const PROVENANCE: [&str; 6] = ["owner", "PN", "PV", "PR", "task", "outhash_siginfo"];
 
+#[derive(Default)]
+pub(crate) struct Refresh {
+    pending: Vec<(Box<str>, Box<str>)>,
+}
+
+impl Refresh {
+    pub(crate) fn is_full(&self) -> bool {
+        self.pending.len() >= 128
+    }
+
+    fn push(&mut self, access: &SessionAccess, method: &str, taskhash: &str) {
+        if access.can_write() {
+            self.pending.push((method.into(), taskhash.into()));
+        }
+    }
+
+    pub(crate) async fn flush(
+        &mut self,
+        pool: &PgPool,
+        access: &SessionAccess,
+    ) -> Result<(), CommandError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        self.pending.sort_unstable();
+        self.pending.dedup();
+        let keys: Vec<_> = self
+            .pending
+            .iter()
+            .map(|(method, taskhash)| (method.as_ref(), taskhash.as_ref()))
+            .collect();
+        let mut tx = begin_write(pool).await?;
+        hashequiv::touch(&mut tx, access.domain_id, &keys, hashequiv::TOUCH_INTERVAL)
+            .await
+            .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        self.pending.clear();
+        Ok(())
+    }
+}
+
 pub(crate) async fn execute(
     pool: &PgPool,
     access: &SessionAccess,
+    refresh: &mut Refresh,
     extended: bool,
     command: &str,
     args: &Value,
@@ -30,9 +72,12 @@ pub(crate) async fn execute(
                     .await
                     .map_err(storage_error)?;
                 tx.commit().await.map_err(storage_error)?;
+                if row.is_some() {
+                    refresh.push(access, method, taskhash);
+                }
                 Ok(row.map_or(Value::Null, |row| detailed(method, row)))
             } else {
-                Ok(get(pool, access, method, taskhash)
+                Ok(get(pool, access, refresh, method, taskhash)
                     .await?
                     .map_or(Value::Null, |unihash| mapping(method, taskhash, &unihash)))
             }
@@ -166,6 +211,7 @@ async fn get_outhash(
 pub(crate) async fn get(
     pool: &PgPool,
     access: &SessionAccess,
+    refresh: &mut Refresh,
     method: &str,
     taskhash: &str,
 ) -> Result<Option<String>, CommandError> {
@@ -174,6 +220,9 @@ pub(crate) async fn get(
         .await
         .map_err(storage_error)?;
     tx.commit().await.map_err(storage_error)?;
+    if unihash.is_some() {
+        refresh.push(access, method, taskhash);
+    }
     Ok(unihash)
 }
 
