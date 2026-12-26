@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, attempt, lease_id AS \"lease_id!\"\n           FROM build_jobs\n           WHERE worker_id = $1 AND kind = 'package' AND state IN ('dispatched', 'building')\n           ORDER BY id",
+  "query": "SELECT id, attempt, lease_id AS \"lease_id!\"\n           FROM build_jobs\n           WHERE worker_id = $1 AND kind IN ('package', 'yocto_build')\n               AND state IN ('dispatched', 'building')\n           ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -48,5 +48,5 @@
       true
     ]
   },
-  "hash": "a81567b58b881be3a35ca85a8a965b54b9d9ed5c20c958b953ce65f2f4b0dfc2"
+  "hash": "ccd97d0058c5395e6f3965eb72220def7336191876b91e47df9cff52b777ee4c"
 }

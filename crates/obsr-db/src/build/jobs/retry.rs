@@ -44,7 +44,7 @@ impl PgBuildJobs {
     ) -> Result<Option<RetryContext>, BuildError> {
         let (id, attempt) = job.db()?;
         let row = sqlx::query!(
-            r#"SELECT repository_id, arch, package_name, max_attempts, worker_id AS "worker_id!",
+            r#"SELECT repository_id, arch, kind, package_name, max_attempts, worker_id AS "worker_id!",
                       resource_grant AS "grant!: Json<GrantRecord>", resource_retries,
                       weak_retry_used, race_retry_used,
                       ARRAY(
@@ -52,7 +52,7 @@ impl PgBuildJobs {
                           WHERE value::timestamptz > statement_timestamp()
                       ) AS "badhosts!"
                FROM build_jobs
-               WHERE id = $1 AND attempt = $2 AND kind = 'package'
+               WHERE id = $1 AND attempt = $2 AND kind IN ('package', 'yocto_build')
                    AND state IN ('dispatched', 'building')
                    AND resource_grant -> 'attempt' = to_jsonb(attempt)"#,
             id,
@@ -63,11 +63,17 @@ impl PgBuildJobs {
         let Some(row) = row else {
             return Ok(None);
         };
-        let package_name: MultibuildName = row.package_name.try_into()?;
-        let policy = policies::load_effective_batch(conn, &[(row.repository_id, &package_name)])
-            .await?
-            .pop()
-            .expect("one effective policy per input key");
+        let package_name: Option<MultibuildName> = if row.kind == "package" {
+            Some(row.package_name.try_into()?)
+        } else {
+            None
+        };
+        let mut policy = policies::load_effective_scopes(
+            conn,
+            std::iter::once((row.repository_id, package_name.as_ref())),
+        )
+        .await?;
+        let policy = policy.pop().ok_or(BuildError::InvalidInput)?;
         Ok(Some(RetryContext {
             grant: row.grant.0,
             state: RetryState {

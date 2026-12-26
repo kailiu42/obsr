@@ -4,10 +4,13 @@ use std::{num::NonZeroU16, time::Duration};
 
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use obsr_model::types::Sha256;
+use serde::Deserialize as _;
+use serde::de::value::{Error as DeserializeError, StrDeserializer};
 use serde_json::Value;
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
+use super::planning::TaskState;
 use crate::build::Target;
 use crate::wakeup::{self, Topic};
 
@@ -444,6 +447,36 @@ pub async fn output(conn: &mut PgConnection, task_id: i64) -> Result<Option<Valu
             .fetch_optional(conn)
             .await?,
     )
+}
+
+/// Reads the newest fetch for the target and context after an exclusive task ID.
+///
+/// # Errors
+///
+/// Returns a database or decoding error if the fetch state could not be read.
+pub async fn latest_fetch(
+    conn: &mut PgConnection,
+    target: &Target,
+    context_id: i64,
+    after_task_id: i64,
+) -> Result<Option<(i64, TaskState)>, TaskError> {
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, state FROM yocto_tasks
+         WHERE repository_id = $1 AND arch = $2 AND context_id = $3 AND kind = 'fetch'
+           AND id > $4 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(context_id)
+    .bind(after_task_id)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|(id, state)| {
+        let state = TaskState::deserialize(StrDeserializer::<DeserializeError>::new(&state))
+            .map_err(|_| TaskError::InvalidStoredValue)?;
+        Ok((id, state))
+    })
+    .transpose()
 }
 
 /// Requeues expired claims or cancels exhausted tasks using the database clock.

@@ -119,19 +119,17 @@ pub async fn load_batch(
 pub(super) type PricingProfiles = (Option<ResourceProfile>, Option<ResourceProfile>);
 
 /// Loads exact and fallback profiles in input order, ignoring corrupt profile data.
-pub(super) async fn load_pricing_batch(
+pub(super) async fn load_pricing_batch<'a>(
     conn: &mut PgConnection,
     arch: &Arch,
-    keys: &[(i64, &MultibuildName)],
+    keys: impl ExactSizeIterator<Item = (i64, &'a str)> + Clone,
 ) -> Result<Vec<PricingProfiles>, BuildError> {
-    if keys.is_empty() {
+    let len = keys.len();
+    if len == 0 {
         return Ok(Vec::new());
     }
-    let (mut repositories, mut packages): (Vec<_>, Vec<_>) = keys
-        .iter()
-        .map(|&(repository, package)| (repository, package.as_str()))
-        .unzip();
-    let mut profiles = vec![(None, None); keys.len()];
+    let (mut repositories, mut packages): (Vec<_>, Vec<_>) = keys.clone().unzip();
+    let mut profiles = vec![(None, None); len];
     {
         let mut rows = sqlx::query(EXACT_PROFILES)
             .bind(&repositories)
@@ -140,18 +138,18 @@ pub(super) async fn load_pricing_batch(
             .fetch(&mut *conn);
         while let Some(row) = rows.try_next().await? {
             let index = input_index(&row)?;
-            let (repository, package) = keys[index];
-            profiles[index].0 = pricing_profile(&row, repository, arch.as_str(), package.as_str());
+            profiles[index].0 =
+                pricing_profile(&row, repositories[index], arch.as_str(), packages[index]);
         }
     }
 
     repositories.clear();
     packages.clear();
     let mut missing = Vec::new();
-    for (index, (&(repository, package), (exact, _))) in keys.iter().zip(&profiles).enumerate() {
+    for (index, ((repository, package), (exact, _))) in keys.zip(&profiles).enumerate() {
         if exact.is_none() {
             repositories.push(repository);
-            packages.push(package.as_str());
+            packages.push(package);
             missing.push(index);
         }
     }

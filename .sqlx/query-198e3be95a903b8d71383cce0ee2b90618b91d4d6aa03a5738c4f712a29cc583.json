@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET state = 'failed', failure_reason = 'worker_failed',\n                     finished_at = committed_at WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "198e3be95a903b8d71383cce0ee2b90618b91d4d6aa03a5738c4f712a29cc583"
+}

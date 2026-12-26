@@ -10,5 +10,6 @@ pub mod plans;
 pub mod pr;
 pub mod projects;
 pub mod publications;
+pub mod rebuilds;
 pub mod results;
 pub mod tasks;

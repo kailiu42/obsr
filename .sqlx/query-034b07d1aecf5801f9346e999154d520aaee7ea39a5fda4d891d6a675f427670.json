@@ -1,0 +1,51 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.task_spec AS \"task_spec!: Json<YoctoJobSpec>\",\n                  (SELECT coalesce(jsonb_agg(jsonb_build_array(u.unit, p.pn) ORDER BY u.unit), '[]')\n                   FROM yocto_job_units u JOIN yocto_plan_units p USING (plan_id, unit)\n                   WHERE u.job_id = j.id) AS \"units!: Json<Vec<(MultibuildName, String)>>\",\n                  (SELECT coalesce(jsonb_object_agg(p.name, s.external_url), '{}')\n                   FROM (\n                       SELECT j.task_spec #>> '{execution,bitbake,project}' AS project\n                       UNION\n                       SELECT layer ->> 'project'\n                       FROM jsonb_array_elements(j.task_spec #> '{execution,layers}') AS layer\n                   ) input\n                   JOIN projects p ON p.name = input.project AND p.deleted_at IS NULL\n                   JOIN storage_shards s ON s.id = p.src_shard_id\n                  ) AS \"storage_urls!: Json<BTreeMap<ProjectName, String>>\",\n                  EXISTS (SELECT 1 FROM yocto_domains d\n                          WHERE to_jsonb(d.id) = j.task_spec #> '{execution,domain_chain,0}'\n                  ) AS \"domain_exists!\"\n           FROM build_jobs j\n           WHERE j.id = $1 AND j.attempt = $2 AND j.kind = 'yocto_build'\n             AND (($3::bigint IS NULL AND j.state = 'scheduled')\n                  OR (j.lease_id = $3 AND j.state IN ('dispatched', 'building')\n                      AND j.lease_expires_at > statement_timestamp()))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_spec!: Json<YoctoJobSpec>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "task_spec"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "units!: Json<Vec<(MultibuildName, String)>>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "storage_urls!: Json<BTreeMap<ProjectName, String>>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "domain_exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "034b07d1aecf5801f9346e999154d520aaee7ea39a5fda4d891d6a675f427670"
+}

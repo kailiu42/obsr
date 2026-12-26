@@ -82,6 +82,9 @@ async fn typed_jobs_cannot_enter_package_dispatch_or_resume_and_progress_cannot_
                     version: YoctoSchemaVersion::V1,
                     plan_id: 1,
                     mode: YoctoJobMode::Batch,
+                    execution: Some(obsr_db::testing::yocto_execution()),
+                    inputs: Vec::new(),
+                    ignore_sstate: Vec::new(),
                 },
                 dispatch_score: 100.0,
             },
@@ -119,8 +122,8 @@ async fn typed_jobs_cannot_enter_package_dispatch_or_resume_and_progress_cannot_
             .code(),
         Code::PermissionDenied
     );
-    // No typed claim API exists yet. Even a capable worker cannot present a
-    // typed job with another live lease and turn it into a resume.
+    // Even a capable worker cannot present a typed job with another live
+    // lease and turn it into a resume.
     profile.resume = vec![
         ResumeJob {
             job_id: typed_id_wire,

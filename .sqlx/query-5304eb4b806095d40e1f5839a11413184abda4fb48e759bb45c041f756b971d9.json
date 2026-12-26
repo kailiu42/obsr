@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET state = 'failed', failure_reason = $4,\n                 finished_at = clock_timestamp(), updated_at = clock_timestamp()\n             WHERE id = $1 AND attempt = $2 AND arch = $3\n                 AND kind = 'yocto_build' AND state = 'scheduled'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5304eb4b806095d40e1f5839a11413184abda4fb48e759bb45c041f756b971d9"
+}

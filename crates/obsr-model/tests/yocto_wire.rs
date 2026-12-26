@@ -1,12 +1,113 @@
 use obsr_model::yocto::{
     YoctoBuildOutput, YoctoChangeOrigin, YoctoDirectCause, YoctoFetchOutput, YoctoJobMode,
-    YoctoJobSpec, YoctoPlanOutput, YoctoResolveOutput, YoctoSkipReason, YoctoUnitStatus,
+    YoctoJobSpec, YoctoJobSpecError, YoctoPlanOutput, YoctoResolveOutput, YoctoSkipReason,
+    YoctoUnitStatus,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value, json, to_value};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const SIGNATURE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn legacy_job_spec_reencodes_identically_but_is_not_assignable() {
+    let wire = r#"{"version":1,"plan_id":17,"mode":"batch"}"#;
+    let spec: YoctoJobSpec = serde_json::from_str(wire).expect("old spec decodes");
+    assert_eq!(serde_json::to_string(&spec).expect("encode old spec"), wire);
+    assert_eq!(spec.validate(), Err(YoctoJobSpecError::Execution));
+}
+
+fn dispatch_spec_wire() -> Value {
+    json!({
+        "version": 1, "plan_id": 17, "mode": "batch",
+        "execution": {
+            "release": "scarthgap",
+            "executor_image": format!("sha256:{SIGNATURE}"),
+            "context_digest": SIGNATURE,
+            "bitbake": {"project": "home:bitbake", "snapshot_id": 8, "commit": COMMIT},
+            "core_project": null,
+            "layers": [
+                {"project": "home:meta", "snapshot_id": 9, "commit": COMMIT,
+                 "subdir": "meta-foo", "mount": "first"},
+                {"project": "home:product", "snapshot_id": 10, "commit": COMMIT,
+                 "subdir": null, "mount": "second"}
+            ],
+            "machine": "qemux86-64",
+            "distro": "poky",
+            "local_conf": "# sensitive literal",
+            "targets": ["virtual/kernel", "core-image-minimal:do_populate_sdk"],
+            "revisions": {"zlib": COMMIT},
+            "domain_chain": [4, 1]
+        },
+        "inputs": [{"domain": 1, "kind": "sstate", "path": "zlib/cache.tgz", "sha256": SIGNATURE}],
+        "ignore_sstate": ["zlib"]
+    })
+}
+
+#[test]
+fn pins_dispatch_inputs_without_logging_local_conf_or_persisting_routes() {
+    let wire = dispatch_spec_wire();
+    let spec: YoctoJobSpec = from_value(wire.clone()).expect("decode execution spec");
+    spec.validate().expect("valid dispatch inputs");
+    let debug = format!("{spec:?}");
+    assert!(debug.contains("<redacted 19 bytes>"));
+    assert!(!debug.contains("sensitive literal"));
+    assert_eq!(to_value(spec).expect("encode execution spec"), wire);
+    let mut with_route = wire;
+    with_route["execution"]["layers"][0]["storage_url"] = json!("https://storage.example/");
+    assert!(from_value::<YoctoJobSpec>(with_route).is_err());
+}
+
+#[test]
+fn validates_yocto_dispatch_boundaries() {
+    for (field, value, expected) in [
+        ("targets", json!([]), YoctoJobSpecError::Targets),
+        (
+            "targets",
+            json!(vec!["zlib"; 257]),
+            YoctoJobSpecError::Targets,
+        ),
+        (
+            "local_conf",
+            json!("é".repeat(32_769)),
+            YoctoJobSpecError::LocalConf,
+        ),
+        ("domain_chain", json!([]), YoctoJobSpecError::DomainChain),
+        (
+            "domain_chain",
+            json!([4, 0]),
+            YoctoJobSpecError::DomainChain,
+        ),
+        (
+            "executor_image",
+            json!(format!("sha256:{}", "A".repeat(64))),
+            YoctoJobSpecError::ExecutorImage,
+        ),
+    ] {
+        let mut wire = dispatch_spec_wire();
+        wire["execution"][field] = value;
+        assert_eq!(
+            from_value::<YoctoJobSpec>(wire)
+                .expect("decodes")
+                .validate(),
+            Err(expected)
+        );
+    }
+    let mut wire = dispatch_spec_wire();
+    wire["execution"]["targets"] = json!(vec!["zlib"; 256]);
+    wire["execution"]["local_conf"] = json!("é".repeat(32_768));
+    from_value::<YoctoJobSpec>(wire.clone())
+        .expect("decodes")
+        .validate()
+        .expect("valid limits");
+    wire["inputs"][0]["domain"] = json!(2);
+    assert_eq!(
+        from_value::<YoctoJobSpec>(wire)
+            .expect("decodes")
+            .validate(),
+        Err(YoctoJobSpecError::Input)
+    );
+}
 
 #[test]
 fn resolves_recipe_revisions_and_reports_fetches() {

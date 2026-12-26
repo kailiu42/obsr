@@ -704,7 +704,9 @@ async fn settle(
                     YoctoCommit {
                         outcome,
                         manifest: &manifest,
-                        output,
+                        output: Some(output),
+                        telemetry: None,
+                        resolution: None,
                     },
                 )
                 .await?

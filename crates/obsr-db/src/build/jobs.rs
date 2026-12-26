@@ -41,13 +41,16 @@ mod waiting;
 mod yocto;
 pub use reads::{
     ActiveJob, BuildingJob, ControlJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants,
-    control_jobs, lock_control_job,
+    control_jobs, lock_control_job, yocto_control_jobs,
 };
 pub use retry::RetryContext;
 pub use saved::{SavedBuildInfo, SavedBuildInfoSelector};
 pub use sysrq::{SysrqHint, notify_sysrq};
 pub use waiting::WaitingJob;
 pub use yocto::{FinishedYoctoImport, NewYoctoBuildJob, YoctoBuildJob, YoctoCommit};
+pub use yocto::{
+    YoctoAssignmentView, YoctoClaim, YoctoDomainCaps, YoctoDomainRef, YoctoPricedCandidate,
+};
 
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
@@ -75,7 +78,7 @@ pub enum BuildJobState {
     Done,
     /// The job was cancelled.
     Cancelled,
-    /// The job failed before dispatch or during import.
+    /// The job failed without an importable result.
     Failed,
 }
 
@@ -478,7 +481,7 @@ pub trait BuildJobRepository: Sync {
         connection: &mut PgConnection,
     ) -> impl Future<Output = Result<Vec<ActiveJob>, BuildError>> + Send;
 
-    /// Lists a package worker's dispatched and building leases in job ID order.
+    /// Lists a worker's dispatched and building package and Yocto leases in job ID order.
     /// Unknown workers have no leases.
     ///
     /// Use this unlocked snapshot only to prefilter resume requests. A lease
@@ -870,8 +873,8 @@ impl PgBuildJobs {
         lease: JobLease,
         outcome: &BuildOutcome,
         manifest: &[ResultFile],
-        mut observations: Option<ResourceTelemetry>,
-        mut resolution: Option<FailureResolution>,
+        observations: Option<ResourceTelemetry>,
+        resolution: Option<FailureResolution>,
     ) -> Result<CommitStatus, BuildError> {
         let (id, attempt, lease_id) = lease.db()?;
         let outcome = match outcome {
@@ -921,23 +924,13 @@ impl PgBuildJobs {
             return Err(BuildError::Fenced);
         }
         let uncancelled_failure = outcome == "failed" && row.cancel_mode.is_none();
-        let retry = match &resolution {
-            Some(FailureResolution::Retry {
-                state,
-                floor,
-                jobs_cap,
-                ..
-            }) if uncancelled_failure && attempt < row.max_attempts => {
-                let current = RetryState {
-                    resource_retries: u8::try_from(row.resource_retries)
-                        .map_err(|_| BuildError::InvalidInput)?,
-                    weak_used: row.weak_retry_used,
-                    race_used: row.race_retry_used,
-                };
-                retry::advances_retry(current, *state).then_some((state, floor, jobs_cap))
-            }
-            _ => None,
-        };
+        let retry = commit_retry(
+            resolution.as_ref(),
+            uncancelled_failure && attempt < row.max_attempts,
+            row.resource_retries,
+            row.weak_retry_used,
+            row.race_retry_used,
+        )?;
         let (state, result) = match (outcome, retry.is_some()) {
             ("badhost", _) | (_, true) => ("scheduled", None),
             ("succeeded", _) if row.sign => ("signing", Some(outcome)),
@@ -981,34 +974,27 @@ impl PgBuildJobs {
             manifest,
             row.digest,
             penalty,
-            retry.map(|(state, _, _)| i32::from(state.resource_retries)),
-            retry.map(|(state, _, _)| state.weak_used),
-            retry.map(|(state, _, _)| state.race_used),
-            retry.map(|(_, floor, _)| Json(floor)) as _,
-            retry.map(|(_, _, cap)| i32::try_from(cap.get()).unwrap_or(i32::MAX)),
+            retry.map(|retry| i32::from(retry.state.resource_retries)),
+            retry.map(|retry| retry.state.weak_used),
+            retry.map(|retry| retry.state.race_used),
+            retry.map(|retry| Json(retry.floor)) as _,
+            retry.map(|retry| retry.jobs_cap),
         )
         .execute(&mut **tx)
         .await
         .map_err(job_write)?;
         fence_updated(updated.rows_affected())?;
         let requeued = retry.is_some();
-        if let Some(observations) = &mut observations {
-            observations.normalize();
-            let reason = resolution.as_mut().and_then(|resolution| {
-                let applied = match resolution {
-                    FailureResolution::Retry { .. } => requeued,
-                    FailureResolution::Stop { .. } => uncancelled_failure,
-                };
-                if !applied {
-                    return None;
-                }
-                resolution.normalize();
-                let (FailureResolution::Retry { reason, .. } | FailureResolution::Stop { reason }) =
-                    resolution;
-                (!reason.is_empty()).then_some(reason.as_str())
-            });
-            telemetry::record_commit(tx, id, attempt, outcome, observations, reason).await?;
-        }
+        record_commit_telemetry(
+            tx,
+            (id, attempt),
+            outcome,
+            observations,
+            resolution,
+            uncancelled_failure,
+            requeued,
+        )
+        .await?;
         match state {
             "scheduled" => notify_job(tx, &row.arch, attempt >= row.max_attempts).await?,
             "signing" => notify_shard(tx, "sign", row.repo_shard_id).await?,
@@ -1279,7 +1265,7 @@ impl BuildJobRepository for PgBuildJobs {
         epoch.fence(tx).await?;
         let (id, attempt) = job.db()?;
         let row = sqlx::query!(
-            "SELECT state, cancel_mode FROM build_jobs
+            "SELECT state, cancel_mode, kind FROM build_jobs
              WHERE id = $1 AND attempt = $2 AND arch = $3 FOR UPDATE",
             id,
             attempt,
@@ -1288,14 +1274,18 @@ impl BuildJobRepository for PgBuildJobs {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(BuildError::Fenced)?;
-        cancel_locked(
+        let outcome = cancel_locked(
             tx,
             (id, attempt),
             &row.state,
             row.cancel_mode.as_deref(),
             mode,
         )
-        .await
+        .await?;
+        if row.kind == "yocto_build" && outcome == CancelOutcome::Cancelled {
+            notify_job(tx, epoch.arch.as_str(), false).await?;
+        }
+        Ok(outcome)
     }
 
     async fn cancel_package(
@@ -1450,14 +1440,16 @@ impl BuildJobRepository for PgBuildJobs {
                  finished_at = CASE WHEN cancel_requested_at IS NOT NULL THEN clock_timestamp() END,
                  updated_at = clock_timestamp(), lease_id = NULL, lease_expires_at = NULL, session_id = NULL
              WHERE id = $1 AND lease_expires_at > clock_timestamp()
-             RETURNING state, arch, max_attempts",
+             RETURNING state, arch, max_attempts, kind",
             id,
         )
         .fetch_optional(&mut **tx)
         .await
         .map_err(job_write)?
         .ok_or(BuildError::Fenced)?;
-        if row.state == "scheduled" {
+        if row.kind == "yocto_build" {
+            notify_job(tx, &row.arch, false).await?;
+        } else if row.state == "scheduled" {
             notify_job(tx, &row.arch, attempt >= row.max_attempts).await?;
         } else {
             emit_cancelled(tx, &[(id, attempt)]).await?;
@@ -1934,13 +1926,13 @@ pub struct Candidate {
 /// Inputs for pricing a scheduled job without loading its buildinfo.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct PricedCandidate {
+pub struct PricedCandidate<P = MultibuildName> {
     /// Job ID.
     pub id: JobId,
     /// Repository of the build destination.
     pub repository_id: i64,
-    /// Source package, with its flavor if applicable.
-    pub package_name: MultibuildName,
+    /// Source package and flavor, or a synthetic Yocto resource-profile key.
+    pub package_name: P,
     /// Whether the job is a pesign follow-up rather than a source build.
     pub pesign_followup: bool,
     /// Combined package version and release.
@@ -1961,11 +1953,11 @@ pub struct PricedCandidate {
     pub resource_floor: Option<ResourceVector>,
     /// Parallelism ceiling on the next retry, if any.
     pub retry_jobs_cap: Option<u32>,
-    /// Effective control-plane policy for the destination package.
+    /// Effective control-plane policy for the destination.
     pub policy: EffectivePolicy,
-    /// Most recent folded profile of the destination package flavor.
+    /// Most recent folded profile for the resource-profile key.
     pub profile: Option<ResourceProfile>,
-    /// Fallback profile of the same package flavor in another repository or architecture.
+    /// Fallback profile for the same key in another repository or architecture.
     pub sibling_profile: Option<ResourceProfile>,
 }
 
@@ -2006,9 +1998,25 @@ pub struct PgBuildJobQueue {
 }
 
 #[derive(Clone, Copy)]
+enum DispatchKind {
+    Package,
+    Yocto,
+}
+
+impl DispatchKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Package => "package",
+            Self::Yocto => "yocto_build",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct DispatchWorker<'a> {
     id: &'a str,
     pesign_followups: bool,
+    kind: DispatchKind,
 }
 
 impl PgBuildJobQueue {
@@ -2032,6 +2040,7 @@ impl PgBuildJobQueue {
         DispatchWorker {
             id,
             pesign_followups: self.pesign_followups,
+            kind: DispatchKind::Package,
         }
     }
 
@@ -2146,7 +2155,7 @@ async fn reserved_in_tx(
         r#"SELECT j.id, repository_id, package_name, versrel, recipe_type, recipe_max_jobs,
                   dispatch_score, ready_at, tail_seconds, resource_retries,
                   resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
-                  (f.job_id IS NOT NULL) AS "pesign_followup!"
+                  (f.job_id IS NOT NULL) AS "pesign_followup!", NULL::bigint AS domain_id
            FROM build_jobs j
            LEFT JOIN build_followups f ON f.job_id = j.id
            WHERE j.id = $1 AND arch = $2 AND j.kind = 'package' AND j.state = 'scheduled'
@@ -2292,6 +2301,7 @@ struct CandidateRow {
     resource_floor: Option<Json<ResourceVector>>,
     retry_jobs_cap: Option<i32>,
     pesign_followup: bool,
+    domain_id: Option<i64>,
 }
 
 async fn candidate_page(
@@ -2313,10 +2323,11 @@ async fn candidate_page(
                    dispatch_score, ready_at, tail_seconds, resource_retries,
                    CASE WHEN $6 THEN resource_floor END AS resource_floor,
                    CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap,
-                   (f.job_id IS NOT NULL) AS pesign_followup
+                   (f.job_id IS NOT NULL) AS pesign_followup,
+                   (j.task_spec #>> '{execution,domain_chain,0}')::bigint AS domain_id
                FROM build_jobs j
                LEFT JOIN build_followups f ON f.job_id = j.id
-               WHERE arch = $1 AND j.kind = 'package' AND j.state = 'scheduled'
+               WHERE arch = $1 AND j.kind = $8 AND j.state = 'scheduled'
                    AND dispatch_score = $2 AND j.id > $3
                    AND attempt < max_attempts
                    AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
@@ -2330,10 +2341,11 @@ async fn candidate_page(
                    dispatch_score, ready_at, tail_seconds, resource_retries,
                    CASE WHEN $6 THEN resource_floor END AS resource_floor,
                    CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap,
-                   (f.job_id IS NOT NULL) AS pesign_followup
+                   (f.job_id IS NOT NULL) AS pesign_followup,
+                   (j.task_spec #>> '{execution,domain_chain,0}')::bigint AS domain_id
                FROM build_jobs j
                LEFT JOIN build_followups f ON f.job_id = j.id
-               WHERE arch = $1 AND j.kind = 'package' AND j.state = 'scheduled' AND dispatch_score < $2
+               WHERE arch = $1 AND j.kind = $8 AND j.state = 'scheduled' AND dispatch_score < $2
                    AND attempt < max_attempts
                    AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
                    AND ($7 OR f.job_id IS NULL)
@@ -2345,7 +2357,7 @@ async fn candidate_page(
                recipe_max_jobs, dispatch_score AS "dispatch_score!",
                ready_at AS "ready_at!", tail_seconds, resource_retries AS "resource_retries!",
                resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
-               pesign_followup AS "pesign_followup!"
+               pesign_followup AS "pesign_followup!", domain_id
            FROM tied
            UNION ALL SELECT * FROM lower
            ORDER BY "dispatch_score!" DESC, "id!""#,
@@ -2356,6 +2368,7 @@ async fn candidate_page(
         worker.id,
         priced,
         worker.pesign_followups,
+        worker.kind.as_str(),
     )
     .fetch_all(connection)
     .await?)
@@ -2373,51 +2386,65 @@ async fn priced_page(
             Ok((row, package))
         })
         .collect::<Result<Vec<(_, MultibuildName)>, BuildError>>()?;
-    let keys: Vec<_> = rows
-        .iter()
-        .map(|(row, package)| (row.repository_id, package))
-        .collect();
-    let policies = policies::load_effective_batch(connection, &keys).await?;
-    let profiles = profiles::load_pricing_batch(connection, arch, &keys).await?;
+    let policies = policies::load_effective_scopes(
+        connection,
+        rows.iter()
+            .map(|(row, package)| (row.repository_id, Some(package))),
+    )
+    .await?;
+    let profiles = profiles::load_pricing_batch(
+        connection,
+        arch,
+        rows.iter()
+            .map(|(row, package)| (row.repository_id, package.as_str())),
+    )
+    .await?;
     rows.into_iter()
         .zip(policies)
         .zip(profiles)
-        .map(
-            |(((row, package_name), policy), (profile, sibling_profile))| {
-                Ok(PricedCandidate {
-                    id: JobId::new(row.id),
-                    repository_id: row.repository_id,
-                    package_name,
-                    pesign_followup: row.pesign_followup,
-                    versrel: row.versrel,
-                    recipe_type: row.recipe_type,
-                    recipe_max_jobs: row
-                        .recipe_max_jobs
-                        .map(u32::try_from)
-                        .transpose()
-                        .map_err(|_| BuildError::InvalidInput)?,
-                    dispatch_score: row.dispatch_score,
-                    ready_at: row.ready_at,
-                    tail_seconds: row
-                        .tail_seconds
-                        .map(u64::try_from)
-                        .transpose()
-                        .map_err(|_| BuildError::InvalidInput)?,
-                    resource_retries: u32::try_from(row.resource_retries)
-                        .map_err(|_| BuildError::InvalidInput)?,
-                    resource_floor: row.resource_floor.map(|value| value.0),
-                    retry_jobs_cap: row
-                        .retry_jobs_cap
-                        .map(u32::try_from)
-                        .transpose()
-                        .map_err(|_| BuildError::InvalidInput)?,
-                    policy,
-                    profile,
-                    sibling_profile,
-                })
-            },
-        )
+        .map(|(((row, package), policy), profiles)| row.price(package, policy, profiles))
         .collect()
+}
+
+impl CandidateRow {
+    fn price<P>(
+        self,
+        package_name: P,
+        policy: EffectivePolicy,
+        (profile, sibling_profile): profiles::PricingProfiles,
+    ) -> Result<PricedCandidate<P>, BuildError> {
+        Ok(PricedCandidate {
+            id: JobId::new(self.id),
+            repository_id: self.repository_id,
+            package_name,
+            pesign_followup: self.pesign_followup,
+            versrel: self.versrel,
+            recipe_type: self.recipe_type,
+            recipe_max_jobs: self
+                .recipe_max_jobs
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| BuildError::InvalidInput)?,
+            dispatch_score: self.dispatch_score,
+            ready_at: self.ready_at,
+            tail_seconds: self
+                .tail_seconds
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| BuildError::InvalidInput)?,
+            resource_retries: u32::try_from(self.resource_retries)
+                .map_err(|_| BuildError::InvalidInput)?,
+            resource_floor: self.resource_floor.map(|value| value.0),
+            retry_jobs_cap: self
+                .retry_jobs_cap
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| BuildError::InvalidInput)?,
+            policy,
+            profile,
+            sibling_profile,
+        })
+    }
 }
 
 impl DispatchQueue for PgBuildJobQueue {
@@ -2549,15 +2576,20 @@ async fn recover_jobs(
     let mut yocto_exhausted = Vec::new();
     for row in &rows {
         let exhausted = row.attempt >= row.max_attempts;
+        let yocto = row.kind == "yocto_build";
+        if yocto {
+            hints.insert((&row.arch, false));
+        }
         let state = match BuildJobState::parse(&row.state)? {
-            BuildJobState::Scheduled if exhausted && row.kind == "yocto_build" => {
+            BuildJobState::Scheduled if exhausted && yocto => {
                 yocto_exhausted.push(row.id);
                 BuildJobState::Failed
             }
-            BuildJobState::Scheduled => {
+            BuildJobState::Scheduled if !yocto => {
                 hints.insert((&row.arch, exhausted));
                 BuildJobState::Scheduled
             }
+            BuildJobState::Scheduled => BuildJobState::Scheduled,
             state => {
                 cancelled.push((row.id, row.attempt));
                 state
@@ -2600,14 +2632,66 @@ async fn assign(
     matching: Option<&[i64]>,
     grant: Option<&GrantRecord>,
 ) -> Result<Vec<Claim<BuildAssignment>>, BuildError> {
+    assign_rows(tx, selector, limit, micros, worker, matching, grant)
+        .await?
+        .into_iter()
+        .map(|row| {
+            row.claim(|lease, job_name, buildinfo| {
+                Ok(BuildAssignment {
+                    lease,
+                    job_name,
+                    buildinfo: buildinfo.ok_or(BuildError::InvalidInput)?,
+                })
+            })
+        })
+        .collect()
+}
+
+struct AssignedRow {
+    id: i64,
+    attempt: i32,
+    lease_id: i64,
+    lease_expires_at: OffsetDateTime,
+    job_name: String,
+    buildinfo: Option<String>,
+}
+
+impl AssignedRow {
+    fn claim<T>(
+        self,
+        decode: impl FnOnce(JobLease, String, Option<String>) -> Result<T, BuildError>,
+    ) -> Result<Claim<T>, BuildError> {
+        let lease = JobLease {
+            job: from_db_attempt(self.id, self.attempt)?,
+            lease_id: from_db_lease(self.lease_id)?,
+        };
+        Ok(Claim {
+            id: self.id,
+            attempt: QueueAttempt::new(self.attempt),
+            lease_expires_at: self.lease_expires_at,
+            item: decode(lease, self.job_name, self.buildinfo)?,
+        })
+    }
+}
+
+async fn assign_rows(
+    tx: &mut PgTransaction<'_>,
+    selector: &BuildJobSelector,
+    limit: i64,
+    micros: i64,
+    worker: DispatchWorker<'_>,
+    matching: Option<&[i64]>,
+    grant: Option<&GrantRecord>,
+) -> Result<Vec<AssignedRow>, BuildError> {
     // The direct legacy claim can lock a newer job version than its statement
     // snapshot. A changed attempt could have produced a follow-up not visible
     // in that snapshot. Matching and pricing paths already hold the job lock.
-    let rows = sqlx::query!(
+    sqlx::query_as!(
+        AssignedRow,
         r#"WITH picked AS (
                SELECT j.id, j.attempt AS picked_attempt
                FROM build_jobs j
-               WHERE arch = $1 AND j.kind = 'package' AND j.state = 'scheduled'
+               WHERE arch = $1 AND j.kind = $10 AND j.state = 'scheduled'
                    AND attempt < max_attempts
                    AND ((badhosts ->> $4::text)::timestamptz > clock_timestamp()) IS NOT TRUE
                    AND ($6::bigint[] IS NULL OR j.id = ANY($6))
@@ -2632,7 +2716,7 @@ async fn assign(
                DELETE FROM dispatch_reservations r USING assigned WHERE r.job_id = assigned.id
            )
            SELECT id, attempt, lease_id AS "lease_id!", lease_expires_at AS "lease_expires_at!",
-               job_name, buildinfo AS "buildinfo!" FROM assigned ORDER BY dispatch_score DESC, id"#,
+               job_name, buildinfo FROM assigned ORDER BY dispatch_score DESC, id"#,
         selector.arch.as_str(),
         limit,
         micros,
@@ -2642,27 +2726,11 @@ async fn assign(
         selector.host_arch.as_str(),
         grant.map(Json) as _,
         worker.pesign_followups,
+        worker.kind.as_str(),
     )
     .fetch_all(&mut **tx)
     .await
-    .map_err(job_write)?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(Claim {
-                id: row.id,
-                attempt: QueueAttempt::new(row.attempt),
-                lease_expires_at: row.lease_expires_at,
-                item: BuildAssignment {
-                    lease: JobLease {
-                        job: from_db_attempt(row.id, row.attempt)?,
-                        lease_id: from_db_lease(row.lease_id)?,
-                    },
-                    job_name: row.job_name,
-                    buildinfo: row.buildinfo,
-                },
-            })
-        })
-        .collect()
+    .map_err(job_write)
 }
 
 async fn lock_live(
@@ -2686,6 +2754,75 @@ async fn lock_live(
     .await?
     .ok_or(BuildError::Fenced)?;
     BuildJobState::parse(&state)
+}
+
+#[derive(Clone, Copy)]
+struct CommitRetry<'a> {
+    state: RetryState,
+    floor: &'a ResourceVector,
+    jobs_cap: i32,
+}
+
+fn commit_retry(
+    resolution: Option<&FailureResolution>,
+    eligible: bool,
+    resource_retries: i32,
+    weak_used: bool,
+    race_used: bool,
+) -> Result<Option<CommitRetry<'_>>, BuildError> {
+    match resolution {
+        Some(FailureResolution::Retry {
+            state,
+            floor,
+            jobs_cap,
+            ..
+        }) if eligible => {
+            let current = RetryState {
+                resource_retries: u8::try_from(resource_retries)
+                    .map_err(|_| BuildError::InvalidInput)?,
+                weak_used,
+                race_used,
+            };
+            Ok(
+                retry::advances_retry(current, *state).then_some(CommitRetry {
+                    state: *state,
+                    floor,
+                    jobs_cap: i32::try_from(jobs_cap.get()).unwrap_or(i32::MAX),
+                }),
+            )
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn record_commit_telemetry(
+    tx: &mut PgTransaction<'_>,
+    (id, attempt): (i64, i32),
+    outcome: &str,
+    observations: Option<ResourceTelemetry>,
+    mut resolution: Option<FailureResolution>,
+    uncancelled_failure: bool,
+    requeued: bool,
+) -> Result<(), BuildError> {
+    let Some(mut observations) = observations else {
+        return Ok(());
+    };
+    observations.normalize();
+    let reason = resolution.as_mut().and_then(|resolution| {
+        let applied = match resolution {
+            FailureResolution::Retry { .. } => requeued,
+            FailureResolution::Stop { .. } => uncancelled_failure,
+        };
+        if !applied {
+            return None;
+        }
+        resolution.normalize();
+        let (FailureResolution::Retry { reason, .. } | FailureResolution::Stop { reason }) =
+            resolution;
+        (!reason.is_empty()).then_some(reason.as_str())
+    });
+    telemetry::record_commit(tx, id, attempt, outcome, &observations, reason).await?;
+    Ok(())
 }
 
 async fn notify_job(

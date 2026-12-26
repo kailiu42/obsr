@@ -244,14 +244,21 @@ pub async fn load_effective_batch(
     conn: &mut PgConnection,
     keys: &[(i64, &MultibuildName)],
 ) -> Result<Vec<EffectivePolicy>, BuildError> {
-    if keys.is_empty() {
+    load_effective_scopes(conn, keys.iter().map(|&(repo, name)| (repo, Some(name)))).await
+}
+
+/// `None` selects project policy only, even if a synthetic job name matches a package.
+pub(super) async fn load_effective_scopes<'a>(
+    conn: &mut PgConnection,
+    keys: impl ExactSizeIterator<Item = (i64, Option<&'a MultibuildName>)>,
+) -> Result<Vec<EffectivePolicy>, BuildError> {
+    let len = keys.len();
+    if len == 0 {
         return Ok(Vec::new());
     }
-    let repositories: Vec<_> = keys.iter().map(|&(repository, _)| repository).collect();
-    let packages: Vec<_> = keys
-        .iter()
-        .map(|&(_, name)| producer_base_name(name))
-        .collect();
+    let (repositories, packages): (Vec<_>, Vec<_>) = keys
+        .map(|(repository, name)| (repository, name.map(producer_base_name)))
+        .unzip();
     let rows = sqlx::query_as::<_, IndexedPolicy>(
         "SELECT k.ord, policy.package_id, policy.isolation_policy, policy.worker_pool,
                 policy.capabilities, policy.max_jobs, policy.cap_cpu, policy.cap_memory,
@@ -270,8 +277,8 @@ pub async fn load_effective_batch(
     .fetch_all(conn)
     .await?;
     let mut rows = rows.into_iter().peekable();
-    let mut policies = Vec::with_capacity(keys.len());
-    for ord in 1..=i64::try_from(keys.len()).map_err(|_| BuildError::InvalidInput)? {
+    let mut policies = Vec::with_capacity(len);
+    for ord in 1..=i64::try_from(len).map_err(|_| BuildError::InvalidInput)? {
         let mut project = None;
         let mut package = None;
         while let Some(row) = rows.next_if(|row| row.ord == ord) {

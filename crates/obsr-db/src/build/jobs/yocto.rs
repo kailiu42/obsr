@@ -1,7 +1,11 @@
 //! The versioned job payload and trusted routing for Yocto builds.
 
+mod assignment;
+mod claim;
 mod commit;
 
+pub use assignment::YoctoAssignmentView;
+pub use claim::{YoctoClaim, YoctoDomainCaps, YoctoDomainRef, YoctoPricedCandidate};
 pub use commit::YoctoCommit;
 
 use futures_util::TryStreamExt as _;
@@ -80,8 +84,9 @@ impl PgBuildJobs {
     ///
     /// # Errors
     ///
-    /// Rejects stale leadership, an invalid target or profile slot, a conflicting
-    /// runnable job, or a database failure. Roll back the transaction on error.
+    /// Rejects stale leadership, invalid pinned execution data, an invalid
+    /// target or profile slot, a conflicting runnable job, or a database
+    /// failure. Roll back the transaction on error.
     pub async fn create_yocto(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -94,6 +99,7 @@ impl PgBuildJobs {
             (YoctoJobMode::Batch, 0) | (YoctoJobMode::Precise, 1..)
         ) || !job.dispatch_score.is_finite()
             || job.task_spec.plan_id <= 0
+            || job.task_spec.validate().is_err()
         {
             return Err(BuildError::InvalidInput);
         }
