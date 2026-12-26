@@ -1,8 +1,8 @@
 use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
-    LayerSyncedV1, ProjectChange, ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoFinishedV1,
-    RepoFinishedV2, RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1,
-    SourceServiceChangedV1, YoctoConfigChangedV1,
+    LayerSyncedV1, ProjectChange, ProjectChangedV1, RepoAbortJob, RepoAbortV1, RepoAbortV2,
+    RepoAbortV3, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1, RepoWipeV1,
+    SourceChange, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
 };
 use obsr_model::service::{ServiceMark, ServiceRunId};
 use obsr_model::types::{
@@ -161,6 +161,38 @@ fn repo_wipe_v1() {
 }
 
 #[test]
+fn repo_rebuild_v1_with_repository_id() {
+    let (project, repository, arch) = target().into_parts();
+    let mut expected = RepoRebuildV1::new(project);
+    expected.package = Some("hello:extra".parse().expect("valid build flavor"));
+    expected.repository = Some(repository);
+    expected.arch = Some(arch);
+    expected.repository_id = Some(42);
+    assert_golden(
+        "repo.rebuild",
+        include_str!("data/events/repo.rebuild.v1.repository-id.json"),
+        expected,
+        Event::RepoRebuildV1,
+    );
+}
+
+#[test]
+fn repo_wipe_v1_with_repository_id() {
+    let (project, repository, arch) = target().into_parts();
+    let mut expected = RepoWipeV1::new(project);
+    expected.package = Some("hello:extra".parse().expect("valid build flavor"));
+    expected.repository = Some(repository);
+    expected.arch = Some(arch);
+    expected.repository_id = Some(42);
+    assert_golden(
+        "repo.wipe",
+        include_str!("data/events/repo.wipe.v1.repository-id.json"),
+        expected,
+        Event::RepoWipeV1,
+    );
+}
+
+#[test]
 fn repo_abort_v1() {
     let mut expected = RepoAbortV1::new(project());
     expected.package = Some("hello:extra".parse().expect("valid build flavor"));
@@ -185,6 +217,39 @@ fn repo_abort_v2() {
         include_str!("data/events/repo.abort.v2.json"),
         expected,
         Event::RepoAbortV2,
+    );
+}
+
+#[test]
+fn repo_abort_v3() {
+    let fixture = include_str!("data/events/repo.abort.v3.json");
+    assert_eq!(RepoAbortV3::VERSION, 3);
+    assert_golden(
+        "repo.abort",
+        fixture,
+        RepoAbortV3::new(
+            target(),
+            42,
+            AbortMode::Restart,
+            vec![RepoAbortJob {
+                package: "hello:extra".parse().expect("valid build flavor"),
+                job_id: JobId::new(4_294_967_297),
+            }],
+        ),
+        Event::RepoAbortV3,
+    );
+
+    let payload: Value = serde_json::from_str(fixture).expect("valid v3 golden JSON");
+    for version in [1, 2] {
+        assert!(Event::decode("repo.abort", version, payload.clone()).is_err());
+    }
+    assert_eq!(
+        Event::decode("repo.abort", 4, payload.clone()).expect("preserve unsupported version"),
+        Event::Unknown {
+            event_type: "repo.abort".to_owned(),
+            version: 4,
+            payload,
+        }
     );
 }
 

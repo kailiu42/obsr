@@ -464,7 +464,7 @@ async fn full_solv(
     Ok(response)
 }
 
-pub(crate) async fn local_target(state: &RepostoreState, prpa: &Prpa) -> Result<Target> {
+pub(crate) async fn local_target(state: &RepostoreState, prpa: &Prpa) -> Result<Target, ApiError> {
     let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
     let project = PgProjects
         .get_by_name(&mut conn, prpa.project())
@@ -472,7 +472,7 @@ pub(crate) async fn local_target(state: &RepostoreState, prpa: &Prpa) -> Result<
         .map_err(internal_error)?
         .ok_or_else(not_found)?;
     if project.repo_shard_id != state.shard.id.0 {
-        return Err(misdirected().into());
+        return Err(misdirected());
     }
     let target = resolve_target(&mut conn, prpa)
         .await
@@ -484,7 +484,7 @@ pub(crate) async fn local_target(state: &RepostoreState, prpa: &Prpa) -> Result<
         .map_err(internal_error)?
         .ok_or_else(not_found)?;
     if owner.project_id != project.id || owner.prpa != *prpa {
-        return Err(not_found().into());
+        return Err(not_found());
     }
     Ok(target)
 }

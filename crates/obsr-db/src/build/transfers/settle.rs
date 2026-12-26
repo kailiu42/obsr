@@ -10,7 +10,7 @@ use crate::{
     build::{
         Target,
         binaries::{BinaryFile, BinaryKind, BinaryRepository, FullChange, FullEntry, PgBinaries},
-        describe_target,
+        describe_target, try_lock_repository_writer,
     },
     events::{self, NewEvent},
     publish::{PgPublishedRepos, PublishedRepoRepository},
@@ -231,15 +231,13 @@ pub(super) async fn fence_writers(
     tx: &mut PgTransaction<'_>,
     plan: &TransferPlan,
 ) -> Result<(), TransferError> {
-    // Import locks results before taking this fence, but wipe takes it first.
     // Never wait for a writer while holding the result locks it might need.
     for group in plan
         .targets
         .chunk_by(|a, b| a.repository_id == b.repository_id && a.arch == b.arch)
     {
         let target = &group[0];
-        let name = format!("{}/{}", target.repository_id, target.arch);
-        if !advisory::try_xact_lock(tx, "repository-writer", &name).await? {
+        if !try_lock_repository_writer(tx, target.repository_id, &target.arch).await? {
             return Err(TransferError::WriterBusy);
         }
     }

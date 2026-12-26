@@ -1,22 +1,12 @@
 //! Fence journal replay against a lost COMMIT response, even on first insert.
 
 use anyhow::Result;
-use obsr_db::{advisory, build::Target};
-use sqlx::PgTransaction;
+use obsr_db::advisory;
+use obsr_db::build::{Target, try_fence_repository_writer};
 
 use crate::RepostoreState;
 
-const NAMESPACE: &str = "repository-writer";
-
-fn lock_name(target: &Target) -> String {
-    format!("{}/{}", target.repository_id, target.arch)
-}
-
-/// Hold on the outer transaction through COMMIT or rollback.
-pub(crate) async fn lock_writer(tx: &mut PgTransaction<'_>, target: &Target) -> Result<()> {
-    advisory::xact_lock(tx, NAMESPACE, &lock_name(target)).await?;
-    Ok(())
-}
+pub(crate) use obsr_db::build::lock_repository_writer as lock_writer;
 
 #[derive(Debug, thiserror::Error)]
 #[error("repository writer transaction still in progress")]
@@ -27,7 +17,7 @@ pub(crate) async fn fence(
     state: &RepostoreState,
     target: &Target,
 ) -> Result<advisory::SessionLock> {
-    advisory::try_session_lock(&state.db, NAMESPACE, &lock_name(target))
+    try_fence_repository_writer(&state.db, target)
         .await?
         .ok_or_else(|| WriterInFlight.into())
 }

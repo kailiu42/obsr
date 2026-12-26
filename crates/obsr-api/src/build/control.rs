@@ -1,9 +1,25 @@
 use futures_util::future::BoxFuture;
-use obsr_backend::{BackendError, BuildControl, BuildControlQuery, PublishedRepos};
+use obsr_backend::{
+    BackendError, BuildControl, BuildControlAction, BuildControlPlan, BuildControlQuery,
+    ControlExecution, PublishedRepos,
+};
 use obsr_model::types::{Arch, MultibuildName, Prp, SysrqKey};
 
 /// Object-safe subset of the backend for authorized build and publication commands.
 pub trait BuildCommands: Send + Sync {
+    /// Resolves the selection to a version-bound plan without applying it.
+    fn preview<'a>(
+        &'a self,
+        action: BuildControlAction,
+        query: &'a BuildControlQuery,
+    ) -> BoxFuture<'a, Result<BuildControlPlan, BackendError>>;
+
+    /// Executes only the planned items whose versions still match.
+    fn execute<'a>(
+        &'a self,
+        plan: &'a BuildControlPlan,
+    ) -> BoxFuture<'a, Result<ControlExecution, BackendError>>;
+
     /// Clears build metadata and queues a scheduler recheck for the selection.
     fn rebuild<'a>(
         &'a self,
@@ -40,6 +56,21 @@ pub trait BuildCommands: Send + Sync {
 }
 
 impl<T: BuildControl + PublishedRepos> BuildCommands for T {
+    fn preview<'a>(
+        &'a self,
+        action: BuildControlAction,
+        query: &'a BuildControlQuery,
+    ) -> BoxFuture<'a, Result<BuildControlPlan, BackendError>> {
+        Box::pin(BuildControl::preview(self, action, query))
+    }
+
+    fn execute<'a>(
+        &'a self,
+        plan: &'a BuildControlPlan,
+    ) -> BoxFuture<'a, Result<ControlExecution, BackendError>> {
+        Box::pin(BuildControl::execute(self, plan))
+    }
+
     fn rebuild<'a>(
         &'a self,
         query: &'a BuildControlQuery,

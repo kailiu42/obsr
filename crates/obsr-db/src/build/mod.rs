@@ -22,7 +22,51 @@ pub mod workers;
 use obsr_model::types::{Arch, Prpa};
 use sqlx::{PgConnection, PgTransaction};
 
+use crate::advisory;
 use crate::leader::{self, FenceError};
+use crate::pool::Db;
+
+const REPOSITORY_WRITER: &str = "repository-writer";
+
+fn repository_writer_name(repository_id: i64, arch: &Arch) -> String {
+    format!("{repository_id}/{arch}")
+}
+
+/// Serializes writers of ordinary package results for this target until transaction end.
+///
+/// # Errors
+///
+/// Returns a database error if the lock cannot be acquired.
+pub async fn lock_repository_writer(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+) -> Result<(), BuildError> {
+    let name = repository_writer_name(target.repository_id, &target.arch);
+    advisory::xact_lock(tx, REPOSITORY_WRITER, &name).await?;
+    Ok(())
+}
+
+pub(crate) async fn try_lock_repository_writer(
+    tx: &mut PgTransaction<'_>,
+    repository_id: i64,
+    arch: &Arch,
+) -> Result<bool, sqlx::Error> {
+    let name = repository_writer_name(repository_id, arch);
+    advisory::try_xact_lock(tx, REPOSITORY_WRITER, &name).await
+}
+
+/// Tries the repository writer lock on a dedicated session for journal replay.
+///
+/// # Errors
+///
+/// Returns a database error if the lock cannot be checked.
+pub async fn try_fence_repository_writer(
+    db: &Db,
+    target: &Target,
+) -> Result<Option<advisory::SessionLock>, BuildError> {
+    let name = repository_writer_name(target.repository_id, &target.arch);
+    Ok(advisory::try_session_lock(db, REPOSITORY_WRITER, &name).await?)
+}
 
 /// The durable repository and architecture of a build target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -163,6 +207,34 @@ pub async fn resolve_target(
         repository_id,
         arch: prpa.arch().clone(),
     }))
+}
+
+/// Pins the active named target and shard assignment for a guarded repository write.
+///
+/// # Errors
+///
+/// Returns a database error if the target identity cannot be checked or locked.
+pub async fn lock_local_target(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    prpa: &Prpa,
+    shard_id: i64,
+) -> Result<bool, BuildError> {
+    let current = sqlx::query_scalar!(
+        "SELECT r.id FROM projects p JOIN repositories r ON r.project_id = p.id
+         JOIN repository_architectures ra ON ra.repository_id = r.id
+         WHERE r.id = $1 AND ra.arch = $2 AND p.name = $3 AND r.name = $4
+           AND p.repo_shard_id = $5 AND p.deleted_at IS NULL
+         FOR SHARE OF p, r, ra",
+        target.repository_id,
+        prpa.arch().as_str(),
+        prpa.project().as_str(),
+        prpa.repository().as_str(),
+        shard_id,
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(current.is_some())
 }
 
 /// Looks up the current project and OBS names for a durable build target.

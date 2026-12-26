@@ -1,9 +1,17 @@
-use std::collections::BTreeSet;
+mod execute;
+mod plan;
+
+pub use plan::{
+    BuildControlAction, BuildControlPlan, ControlExecution, ControlReport, ItemOutcome,
+    PlannedItem, PlannedJobState, PlannedTarget,
+};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs, notify_sysrq};
 use obsr_db::build::meta::{BuildMetaRepository, PgBuildMeta};
-use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository};
+use obsr_db::build::prpa_state::{PackStatusSnapshot, PgPrpaState, PrpaStateRepository};
 use obsr_db::build::{BuildError, Target};
 use obsr_db::events::{self, NewEvent};
 use obsr_model::events::{
@@ -51,6 +59,40 @@ impl BuildControlQuery {
 
 /// Changes build controls after the caller has authorized the selected scope.
 pub trait BuildControl: Send + Sync {
+    /// Resolves concrete targets and versions in one read-only database snapshot.
+    ///
+    /// Compare the serialized preview again at confirmation; a different plan (or a missing
+    /// previously previewed object) is a precondition failure. Neither preview performs writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid selection, a read failure, or more than 5000 items.
+    fn preview(
+        &self,
+        action: BuildControlAction,
+        query: &BuildControlQuery,
+    ) -> impl Future<Output = Result<BuildControlPlan, BackendError>> + Send;
+
+    /// Applies only a freshly confirmed plan, checking its item versions at execution.
+    ///
+    /// `Accepted` does not mean a job was cancelled, restarted, or notified. The recipient
+    /// still checks the bound job or attempt. A replacement restart job is scheduled normally.
+    /// Repostore checks wipe result versions under its writer lock. Wipe's code filter is
+    /// rechecked before the shard request; a code-only snapshot change can still occur in
+    /// transit, but cannot cause a newer result or an unlisted package to be wiped.
+    ///
+    /// Deploy the updated scheduler and all repostore writers before enabling confirmed
+    /// commands. An older scheduler skips bound cancellation events, and an older shard
+    /// does not support guarded wipe; neither path falls back to unbound execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a global database failure. Action failures are reported per target.
+    fn execute(
+        &self,
+        plan: &BuildControlPlan,
+    ) -> impl Future<Output = Result<ControlExecution, BackendError>> + Send;
+
     /// Clears selected last-build metadata and requests a new scheduler check atomically.
     ///
     /// # Errors
@@ -110,6 +152,18 @@ pub trait BuildControl: Send + Sync {
 }
 
 impl BuildControl for Backend {
+    async fn preview(
+        &self,
+        action: BuildControlAction,
+        query: &BuildControlQuery,
+    ) -> Result<BuildControlPlan, BackendError> {
+        plan::preview(self, action, query).await
+    }
+
+    async fn execute(&self, plan: &BuildControlPlan) -> Result<ControlExecution, BackendError> {
+        execute::execute(self, plan).await
+    }
+
     async fn rebuild(&self, query: &BuildControlQuery) -> Result<(), BackendError> {
         // Let DELETE recheck a metadata row after a concurrent import commits.
         let mut tx = self
@@ -283,10 +337,50 @@ async fn result_packages(
     if query.code.is_none() && !query.packages.is_empty() {
         return Ok(dedup_packages(&query.packages));
     }
-    let snapshot = PgPrpaState
+    let (mut candidates, codes) = result_selection(conn, prpa, target, query).await?;
+    if let Some(code) = &query.code {
+        candidates.retain(|name| codes.get(name) == code);
+    }
+    Ok(candidates)
+}
+
+struct ResultCodes {
+    snapshot: Option<PackStatusSnapshot>,
+    outcomes: Option<BTreeMap<MultibuildName, PackageCode>>,
+}
+
+impl ResultCodes {
+    fn get(&self, name: &MultibuildName) -> &PackageCode {
+        self.outcomes
+            .as_ref()
+            .and_then(|outcomes| outcomes.get(name))
+            .or_else(|| {
+                self.snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.packages.get(name))
+                    .map(|status| &status.code)
+            })
+            .unwrap_or(&PackageCode::Unknown)
+    }
+}
+
+async fn result_snapshot(
+    conn: &mut PgConnection,
+    target: &Target,
+) -> Result<Option<PackStatusSnapshot>, BuildError> {
+    Ok(PgPrpaState
         .load(conn, target)
         .await?
-        .map(|state| state.content.packstatus);
+        .map(|state| state.content.packstatus))
+}
+
+async fn result_selection(
+    conn: &mut PgConnection,
+    prpa: &Prpa,
+    target: &Target,
+    query: &BuildControlQuery,
+) -> Result<(Vec<MultibuildName>, ResultCodes), BuildError> {
+    let snapshot = result_snapshot(conn, target).await?;
     let candidates = if query.packages.is_empty() {
         let mut packages = BTreeSet::new();
         if let Some(snapshot) = &snapshot {
@@ -307,30 +401,21 @@ async fn result_packages(
     } else {
         dedup_packages(&query.packages)
     };
-    let Some(code) = &query.code else {
-        return Ok(candidates);
-    };
-    let outcomes = if query.lastbuild {
-        Some(last_outcomes(conn, prpa, &candidates).await?)
+    let outcomes = result_outcomes(conn, prpa, &candidates, query).await?;
+    Ok((candidates, ResultCodes { snapshot, outcomes }))
+}
+
+async fn result_outcomes<'a>(
+    conn: &mut PgConnection,
+    prpa: &Prpa,
+    packages: impl IntoIterator<Item = &'a MultibuildName>,
+    query: &BuildControlQuery,
+) -> Result<Option<BTreeMap<MultibuildName, PackageCode>>, BuildError> {
+    if query.code.is_some() && query.lastbuild {
+        Ok(Some(last_outcomes(conn, prpa, packages).await?))
     } else {
-        None
-    };
-    Ok(candidates
-        .into_iter()
-        .filter(|name| {
-            outcomes
-                .as_ref()
-                .and_then(|outcomes| outcomes.get(name))
-                .or_else(|| {
-                    snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.packages.get(name))
-                        .map(|status| &status.code)
-                })
-                .unwrap_or(&PackageCode::Unknown)
-                == code
-        })
-        .collect())
+        Ok(None)
+    }
 }
 
 fn event_packages<'packages>(

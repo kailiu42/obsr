@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, attempt, state, cancel_mode FROM build_jobs\n         WHERE repository_id = $1 AND arch = $2 AND package_name = $3\n             AND kind = 'package'\n             AND state IN ('scheduled', 'dispatched', 'building')\n             AND ($4 OR state <> 'scheduled')\n         FOR UPDATE",
+  "query": "SELECT id, attempt, package_name, state FROM build_jobs\n         WHERE repository_id = $1 AND arch = $2 AND package_name = $3 AND id = $4\n             AND kind = 'package' AND state IN ('scheduled', 'dispatched', 'building')\n         FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -27,23 +27,23 @@
       },
       {
         "ordinal": 2,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "state",
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "build_jobs",
             "name": "state"
-          }
-        }
-      },
-      {
-        "ordinal": 3,
-        "name": "cancel_mode",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "build_jobs",
-            "name": "cancel_mode"
           }
         }
       }
@@ -53,15 +53,15 @@
         "Int8",
         "Text",
         "Text",
-        "Bool"
+        "Int8"
       ]
     },
     "nullable": [
       false,
       false,
       false,
-      true
+      false
     ]
   },
-  "hash": "ad50c9542c2ea22309f506a21f04a28c7fa6b790d1d2d0f77930f40223c7a703"
+  "hash": "c91091fb18f491e4277434679b16b72886aec85540cedd7dd4b62930910b2b98"
 }

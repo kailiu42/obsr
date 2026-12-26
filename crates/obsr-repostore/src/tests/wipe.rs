@@ -1,10 +1,14 @@
 use std::{fs, slice};
 
+use obsr_db::build::binaries::BinaryOrigin;
 use obsr_db::build::history::{PackageHistoryRow, package_history};
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository as _};
 use obsr_filestore::VolumePath;
-use obsr_model::types::Producer;
-use obsr_storage_client::v1::{MAX_WIPE_JSON_BYTES, MAX_WIPE_PACKAGES, WipeRequest, WipeResponse};
+use obsr_model::types::{Attempt, Producer, Prpa};
+use obsr_storage_client::v1::{
+    GuardedWipePackage, GuardedWipeRequest, GuardedWipeResponse, MAX_WIPE_JSON_BYTES,
+    MAX_WIPE_PACKAGES, ResultVersion, WipeRequest, WipeResponse,
+};
 
 use super::*;
 use crate::importer::recovery;
@@ -13,6 +17,148 @@ use crate::writer::WriterInFlight;
 
 const BUILT_REQUIREMENTS: &[u8] = b"BuildRequires: demo\n";
 const WORKER_META: &[u8] = b"0123456789abcdef0123456789abcdef  pkg\n";
+
+#[tokio::test]
+async fn guarded_wipe_applies_matching_results_only() -> anyhow::Result<()> {
+    let fixture = built_fixture().await?;
+    let before = fixture.generation().await?;
+    let previous_history = history(&fixture).await?;
+    let mut request = guarded_request(&fixture).await?;
+
+    request.repository_id += 1;
+    assert!(
+        post_guarded_wipe(&fixture, &request)
+            .await?
+            .applied
+            .is_empty()
+    );
+    assert_eq!(fixture.generation().await?, before);
+    assert_catalog(&fixture, true).await?;
+    assert_result_paths(&fixture, true)?;
+    request.repository_id = fixture.target.repository_id;
+
+    let mut stale = request.packages[0].clone();
+    stale.last = None;
+    let current = std::mem::replace(&mut request.packages[0], stale);
+    let other = "pkg:unbuilt".parse()?;
+    request.packages.push(GuardedWipePackage {
+        name: other,
+        last: None,
+        success: None,
+    });
+    assert_eq!(
+        post_guarded_wipe(&fixture, &request).await?.applied,
+        slice::from_ref(&request.packages[1].name)
+    );
+    assert_eq!(fixture.generation().await?, before);
+    assert_catalog(&fixture, true).await?;
+    assert_result_paths(&fixture, true)?;
+
+    request.packages.clear();
+    request.packages.push(current);
+    assert_eq!(
+        post_guarded_wipe(&fixture, &request).await?.applied,
+        slice::from_ref(&fixture.package)
+    );
+    let generation = fixture.generation().await?;
+    assert!(generation > before);
+    assert_wiped(&fixture, u64::try_from(generation)?, &previous_history).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_wipe_preserves_independently_replaced_binaries() -> anyhow::Result<()> {
+    let fixture = built_fixture().await?;
+    let request = guarded_request(&fixture).await?;
+    let producer = Producer::from(fixture.package.clone());
+    let pool = fixture.db().pool();
+    let mut tx = pool.begin().await?;
+    let mut files: Vec<_> = PgBinaries
+        .list_package(&mut tx, &fixture.target, &producer)
+        .await?
+        .into_iter()
+        .map(|row| row.file)
+        .collect();
+    assert!(!files.is_empty());
+    let success = request.packages[0].success.expect("successful result");
+    for file in &mut files {
+        file.origin = BinaryOrigin::Job {
+            id: success.job_id,
+            attempt: Attempt::new(success.attempt.get() + 1),
+        };
+    }
+    // Like a transfer, replace binary data without touching either metadata row.
+    PgBinaries
+        .replace_package_results(&mut tx, &fixture.target, &producer, &files, None)
+        .await?;
+    tx.commit().await?;
+    let generation = fixture.generation().await?;
+
+    assert!(
+        post_guarded_wipe(&fixture, &request)
+            .await?
+            .applied
+            .is_empty()
+    );
+    assert_eq!(fixture.generation().await?, generation);
+    assert_eq!(guarded_request(&fixture).await?, request);
+    let mut conn = pool.acquire().await?;
+    let preserved: Vec<_> = PgBinaries
+        .list_package(&mut conn, &fixture.target, &producer)
+        .await?
+        .into_iter()
+        .map(|row| row.file)
+        .collect();
+    assert_eq!(preserved, files);
+    let payload = fixture
+        .download(&format!("{REPO_URL}/{PACKAGE}/payload.rpm"))
+        .await;
+    assert_eq!(payload.status(), StatusCode::OK);
+    assert_eq!(bytes(payload).await, RPM_1);
+    drop(conn);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_wipe_replays_on_either_side_of_commit() -> anyhow::Result<()> {
+    let fixture = built_fixture().await?;
+    let request = guarded_request(&fixture).await?;
+    let prpa: Prpa = REPO_URL.trim_start_matches("/v1/repo/").parse()?;
+    let before = fixture.generation().await?;
+    let previous_history = history(&fixture).await?;
+    let state = &fixture.store.state;
+    let target = &fixture.target;
+    let intent =
+        RepoLayout::tmp(target.repository_id, &target.arch)?.join(wipe_service::DIRECTORY)?;
+    let intent = fixture.dir.path().join(intent.as_str());
+
+    for commit in [false, true] {
+        let tx = wipe_service::pending_guarded_wipe(state, target, &prpa, &request).await?;
+        assert_catalog(&fixture, true).await?;
+        assert_result_paths(&fixture, true)?;
+        if commit {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        state.mark_settled(target);
+        importer::recover(state).await?;
+        assert!(!intent.try_exists()?);
+        let generation = fixture.generation().await?;
+        if commit {
+            assert!(generation > before);
+            assert_wiped(&fixture, u64::try_from(generation)?, &previous_history).await?;
+        } else {
+            assert_eq!(generation, before);
+            assert_catalog(&fixture, true).await?;
+            assert_result_paths(&fixture, true)?;
+        }
+    }
+    fixture.close().await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn wipe_removes_results_and_preserves_history_and_buildreqs() -> anyhow::Result<()> {
@@ -256,6 +402,51 @@ async fn post_wipe(
         body,
     )
     .await)
+}
+
+async fn post_guarded_wipe(
+    fixture: &Fixture,
+    request: &GuardedWipeRequest,
+) -> anyhow::Result<GuardedWipeResponse> {
+    let response = send(
+        &fixture.app,
+        Method::POST,
+        &format!("{REPO_URL}/_wipe-guarded"),
+        SERVICE,
+        &[("content-type", "application/json")],
+        serde_json::to_vec(request)?,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(serde_json::from_slice(&bytes(response).await)?)
+}
+
+async fn guarded_request(fixture: &Fixture) -> anyhow::Result<GuardedWipeRequest> {
+    let mut conn = fixture.db().pool().acquire().await?;
+    let last = PgBuildMeta
+        .get(&mut conn, &fixture.target, &fixture.package)
+        .await?;
+    let success = PgSuccessMeta
+        .get_many(
+            &mut conn,
+            &fixture.target,
+            slice::from_ref(&fixture.package),
+        )
+        .await?;
+    Ok(GuardedWipeRequest {
+        repository_id: fixture.target.repository_id,
+        packages: vec![GuardedWipePackage {
+            name: fixture.package.clone(),
+            last: last.map(|row| ResultVersion {
+                job_id: row.metadata.job_id,
+                attempt: row.metadata.job_attempt,
+            }),
+            success: success.get(&fixture.package).map(|row| ResultVersion {
+                job_id: row.metadata.job_id,
+                attempt: row.metadata.job_attempt,
+            }),
+        }],
+    })
 }
 
 async fn wipe(fixture: &Fixture, packages: &[&str]) -> anyhow::Result<u64> {

@@ -1,7 +1,8 @@
-//! Unlocked dispatcher snapshots. Jobs remain visible during project deletion.
+//! Dispatcher snapshots and build control reads. Jobs remain visible during project deletion.
 
 use obsr_model::types::{Arch, JobId, LeaseId, MultibuildName, Prpa, ResourceVector};
 use sqlx::PgConnection;
+use sqlx::postgres::PgTransaction;
 use time::OffsetDateTime;
 
 use crate::build::diagnostic_queue::{
@@ -448,6 +449,106 @@ pub(super) async fn dispatch_inputs(
             buildinfo: row.buildinfo,
         })
     })
+    .transpose()
+}
+
+/// A package job's identity and state as used by build control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ControlJob {
+    /// Package or build flavor.
+    pub package_name: MultibuildName,
+    /// Current durable job identity and attempt.
+    pub job: JobAttempt,
+    /// Current job state.
+    pub state: BuildJobState,
+}
+
+struct ControlJobRow {
+    id: i64,
+    attempt: i32,
+    package_name: String,
+    state: String,
+}
+
+impl TryFrom<ControlJobRow> for ControlJob {
+    type Error = BuildError;
+
+    fn try_from(row: ControlJobRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            package_name: row.package_name.try_into()?,
+            job: from_db_attempt(row.id, row.attempt)?,
+            state: BuildJobState::parse(&row.state)?,
+        })
+    }
+}
+
+/// Lists scheduled, dispatched, or building jobs matching the supplied packages and state names.
+///
+/// `None` selects all packages; an empty package slice selects none. Both filters are
+/// applied before the limit, and results are ordered by package and then job ID.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored job value is invalid.
+pub async fn control_jobs(
+    conn: &mut PgConnection,
+    target: &Target,
+    packages: Option<&[MultibuildName]>,
+    states: &[&str],
+    limit: i64,
+) -> Result<Vec<ControlJob>, BuildError> {
+    let packages =
+        packages.map(|names| names.iter().map(MultibuildName::as_str).collect::<Vec<_>>());
+    sqlx::query_as!(
+        ControlJobRow,
+        "SELECT id, attempt, package_name, state FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND kind = 'package'
+             AND state IN ('scheduled', 'dispatched', 'building')
+             AND ($3::text[] IS NULL OR package_name = ANY($3))
+             AND state = ANY($4)
+         ORDER BY package_name, id LIMIT $5",
+        target.repository_id,
+        target.arch.as_str(),
+        packages.as_deref() as _,
+        states as _,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(ControlJob::try_from)
+    .collect()
+}
+
+/// Locks an exact scheduled, dispatched, or building job of the specified target and package.
+///
+/// Callers should use `READ COMMITTED` and recheck their action's state or attempt
+/// requirements against the returned row before accepting the action in this transaction.
+///
+/// # Errors
+///
+/// Returns an error if locking the job fails or a stored job value is invalid.
+pub async fn lock_control_job(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    package: &MultibuildName,
+    id: JobId,
+) -> Result<Option<ControlJob>, BuildError> {
+    sqlx::query_as!(
+        ControlJobRow,
+        "SELECT id, attempt, package_name, state FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND package_name = $3 AND id = $4
+             AND kind = 'package' AND state IN ('scheduled', 'dispatched', 'building')
+         FOR UPDATE",
+        target.repository_id,
+        target.arch.as_str(),
+        package.as_str(),
+        id.get(),
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .map(ControlJob::try_from)
     .transpose()
 }
 

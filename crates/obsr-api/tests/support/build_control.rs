@@ -2,7 +2,9 @@ use std::sync::Mutex;
 
 use futures_util::future::BoxFuture;
 use obsr_api::BuildCommands;
-use obsr_backend::{BackendError, BuildControlQuery};
+use obsr_backend::{
+    BackendError, BuildControlAction, BuildControlPlan, BuildControlQuery, ControlExecution,
+};
 use obsr_model::types::{Arch, MultibuildName, Prp, SysrqKey};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,6 +40,21 @@ impl FakeBuildControl {
 }
 
 impl BuildCommands for FakeBuildControl {
+    fn preview<'a>(
+        &'a self,
+        _: BuildControlAction,
+        _: &'a BuildControlQuery,
+    ) -> BoxFuture<'a, Result<BuildControlPlan, BackendError>> {
+        panic!("fake build control does not support preview");
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _: &'a BuildControlPlan,
+    ) -> BoxFuture<'a, Result<ControlExecution, BackendError>> {
+        panic!("fake build control does not support conditional execution");
+    }
+
     fn rebuild<'a>(
         &'a self,
         query: &'a BuildControlQuery,

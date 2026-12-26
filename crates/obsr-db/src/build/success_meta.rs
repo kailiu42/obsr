@@ -7,7 +7,7 @@ use obsr_model::types::{Attempt, JobId, Md5, MultibuildName, SrcMd5};
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
-use super::meta::{BuildMetaContents, meta_md5};
+use super::meta::{BuildMetaContents, meta_md5, sql_result_version};
 use super::{BuildError, Target};
 use crate::error::constraint;
 
@@ -82,6 +82,76 @@ pub trait SuccessMetaRepository: Sync {
 /// PostgreSQL successful build metadata repository.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PgSuccessMeta;
+
+/// Expected metadata identities for a package's entire result.
+pub struct PackageResultGuard<'a> {
+    /// Package or multibuild flavor.
+    pub name: &'a MultibuildName,
+    /// Last metadata identity; `None` requires absence.
+    pub last: Option<(JobId, Attempt)>,
+    /// Successful metadata identity; `None` requires absence.
+    pub success: Option<(JobId, Attempt)>,
+}
+
+/// Selects packages whose metadata and binary provenance still match the given result versions.
+///
+/// The caller must hold the repository writer lock. Transfers can replace binaries without
+/// updating metadata, so every existing binary must also belong to the expected successful build.
+///
+/// # Errors
+///
+/// Returns a database error if the guards cannot be evaluated.
+pub async fn matching_results<'a>(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    guards: impl ExactSizeIterator<Item = PackageResultGuard<'a>>,
+) -> Result<Vec<MultibuildName>, BuildError> {
+    let count = guards.len();
+    let mut names = Vec::with_capacity(count);
+    let mut last_jobs = Vec::with_capacity(count);
+    let mut last_attempts = Vec::with_capacity(count);
+    let mut success_jobs = Vec::with_capacity(count);
+    let mut success_attempts = Vec::with_capacity(count);
+    for guard in guards {
+        names.push(guard.name.as_str());
+        let (job, attempt) = sql_result_version(guard.last);
+        last_jobs.push(job);
+        last_attempts.push(attempt);
+        let (job, attempt) = sql_result_version(guard.success);
+        success_jobs.push(job);
+        success_attempts.push(attempt);
+    }
+    let matched = sqlx::query_scalar!(
+        r#"SELECT g.package_name AS "package_name!"
+           FROM UNNEST($3::text[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[])
+             AS g(package_name, last_job, last_attempt, success_job, success_attempt)
+           LEFT JOIN build_meta m
+             ON m.repository_id = $1 AND m.arch = $2 AND m.package_name = g.package_name
+           LEFT JOIN build_success_meta s
+             ON s.repository_id = $1 AND s.arch = $2 AND s.package_name = g.package_name
+           WHERE (m.job_id, m.job_attempt) IS NOT DISTINCT FROM (g.last_job, g.last_attempt)
+             AND (s.job_id, s.job_attempt) IS NOT DISTINCT FROM (g.success_job, g.success_attempt)
+             AND NOT EXISTS (
+                 SELECT FROM binaries b
+                 WHERE b.repository_id = $1 AND b.arch = $2 AND b.package_name = g.package_name
+                   AND (b.job_id, b.job_attempt) IS DISTINCT FROM (g.success_job, g.success_attempt)
+             )
+           ORDER BY g.package_name"#,
+        target.repository_id,
+        target.arch.as_str(),
+        &names as _,
+        &last_jobs as _,
+        &last_attempts as _,
+        &success_jobs as _,
+        &success_attempts as _,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    matched
+        .into_iter()
+        .map(|name| name.try_into().map_err(BuildError::from))
+        .collect()
+}
 
 impl SuccessMetaRepository for PgSuccessMeta {
     async fn put(

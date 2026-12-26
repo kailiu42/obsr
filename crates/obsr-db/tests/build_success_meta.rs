@@ -1,7 +1,8 @@
 #![cfg(feature = "testing")]
 
 use obsr_db::build::meta::{
-    BuildMeta, BuildMetaContents, BuildMetaRepository, INLINE_META_LIMIT, PgBuildMeta, meta_md5,
+    BuildMeta, BuildMetaContents, BuildMetaRepository, INLINE_META_LIMIT, PgBuildMeta, delete_if,
+    meta_md5,
 };
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository};
 use obsr_db::build::{BuildError, Target};
@@ -152,6 +153,58 @@ async fn build_meta_batches_are_target_scoped() {
     );
     drop(conn);
     test.close().await;
+}
+
+#[tokio::test]
+async fn conditional_meta_delete_requires_the_exact_attempt_or_absence() -> Result<(), BuildError> {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let target = target(pool).await;
+    let package = "tool:tests".parse()?;
+    let metadata = BuildMeta {
+        srcmd5: "0123456789abcdef0123456789abcdef".parse()?,
+        meta_md5: meta_md5("meta"),
+        is_fake: false,
+        contents: BuildMetaContents::Inline("meta".into()),
+        job_id: JobId::new(10),
+        job_attempt: Attempt::new(2),
+        consecutive_failures: 0,
+    };
+    let mut tx = pool.begin().await?;
+    assert!(delete_if(&mut tx, &target, &package, None).await?);
+    PgBuildMeta
+        .put(&mut tx, &target, &package, &metadata)
+        .await?;
+    assert!(!delete_if(&mut tx, &target, &package, None).await?);
+    assert!(
+        !delete_if(
+            &mut tx,
+            &target,
+            &package,
+            Some((metadata.job_id, Attempt::new(1)))
+        )
+        .await?
+    );
+    assert!(
+        delete_if(
+            &mut tx,
+            &target,
+            &package,
+            Some((metadata.job_id, metadata.job_attempt))
+        )
+        .await?
+    );
+    tx.commit().await?;
+    let mut conn = pool.acquire().await?;
+    assert!(
+        PgBuildMeta
+            .get(&mut conn, &target, &package)
+            .await?
+            .is_none()
+    );
+    drop(conn);
+    test.close().await;
+    Ok(())
 }
 
 #[tokio::test]

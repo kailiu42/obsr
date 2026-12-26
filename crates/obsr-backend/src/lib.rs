@@ -26,7 +26,10 @@ mod worker_status;
 
 pub use backend::{Backend, BackendError, BackendErrorKind};
 pub use build_config::BuildConfigs;
-pub use build_control::{BuildControl, BuildControlQuery};
+pub use build_control::{
+    BuildControl, BuildControlAction, BuildControlPlan, BuildControlQuery, ControlExecution,
+    ControlReport, ItemOutcome, PlannedItem, PlannedJobState, PlannedTarget,
+};
 pub use build_results::{BuildResults, ResultQuery};
 pub use buildinfo::{
     BuildInfoRequest, BuildInfoService, BuildInfoSubject, MAX_BUILDINFO_UPLOAD_BYTES,

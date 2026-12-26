@@ -80,7 +80,7 @@ pub enum BackendErrorKind {
     InvalidInput,
     /// The requested build target or file does not exist.
     NotFound,
-    /// The upload exceeded the request size limit.
+    /// The upload or selection exceeded the request size limit.
     PayloadTooLarge,
     /// The repository upload set did not match the expected version.
     PreconditionFailed {
@@ -145,7 +145,10 @@ impl BackendError {
                 }
                 _ => BackendErrorKind::Internal,
             },
-            Failure::BuildInfoUploadTooLarge => BackendErrorKind::PayloadTooLarge,
+            Failure::BuildInfoUploadTooLarge | Failure::BuildControlTooLarge => {
+                BackendErrorKind::PayloadTooLarge
+            }
+            Failure::BuildControlFilter => BackendErrorKind::InvalidInput,
             _ => BackendErrorKind::Internal,
         }
     }
@@ -154,6 +157,8 @@ impl BackendError {
     #[must_use]
     pub fn detail(&self) -> Option<&str> {
         match &self.0 {
+            Failure::BuildControlTooLarge => Some("select at most 5000 build control items"),
+            Failure::BuildControlFilter => Some("code filter not supported for unpublish"),
             Failure::Storage(ClientError::Http(error))
                 if matches!(
                     error.status(),
@@ -195,6 +200,14 @@ impl BackendError {
 
     pub(crate) fn buildinfo_upload_too_large() -> Self {
         Self(Failure::BuildInfoUploadTooLarge)
+    }
+
+    pub(crate) fn build_control_too_large() -> Self {
+        Self(Failure::BuildControlTooLarge)
+    }
+
+    pub(crate) fn build_control_filter() -> Self {
+        Self(Failure::BuildControlFilter)
     }
 }
 
@@ -262,4 +275,8 @@ enum Failure {
     BuildInfoXml(#[source] XmlError),
     #[error("buildinfo upload exceeds the request size limit")]
     BuildInfoUploadTooLarge,
+    #[error("build control selection exceeds the request size limit")]
+    BuildControlTooLarge,
+    #[error("code filter not supported for unpublish")]
+    BuildControlFilter,
 }

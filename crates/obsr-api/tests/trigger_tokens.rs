@@ -15,7 +15,7 @@ use build_control::{Call, FakeBuildControl};
 use futures_util::future::BoxFuture;
 use obsr_api::{Api, BuildCommands};
 use obsr_backend::{
-    BackendError, BuildControlQuery,
+    BackendError, BuildControlAction, BuildControlPlan, BuildControlQuery, ControlExecution,
     testing::{TestLayerCommit, TestLayerFile},
 };
 use obsr_db::{
@@ -2108,6 +2108,21 @@ struct BuildGate {
 }
 
 impl BuildCommands for BuildGate {
+    fn preview<'a>(
+        &'a self,
+        _: BuildControlAction,
+        _: &'a BuildControlQuery,
+    ) -> BoxFuture<'a, Result<BuildControlPlan, BackendError>> {
+        panic!("rebuild trigger cannot preview a build command");
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _: &'a BuildControlPlan,
+    ) -> BoxFuture<'a, Result<ControlExecution, BackendError>> {
+        panic!("rebuild trigger cannot execute a build control plan");
+    }
+
     fn rebuild<'a>(&'a self, _: &'a BuildControlQuery) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
             self.entered.notify_one();

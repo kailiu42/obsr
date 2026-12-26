@@ -1,0 +1,8 @@
+{
+  "target": "home:alice/Factory/x86_64",
+  "repository_id": 42,
+  "mode": "restart",
+  "jobs": [
+    { "package": "hello:extra", "job_id": 4294967297 }
+  ]
+}
