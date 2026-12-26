@@ -158,6 +158,9 @@
   {{- $accounts = append $accounts (include "obsr.serviceRunner.identity" .root) | mustUniq -}}
   {{- $_ := set $config "source_service" (include "obsr.serviceRunner.sourcePolicy" .root | fromJson) -}}
 {{- end -}}
+{{- if and (eq .component "srcstore") .root.Values.planner.enabled -}}
+  {{- $accounts = append $accounts (include "obsr.planner.identity" .root) | mustUniq -}}
+{{- end -}}
 {{- $_ := set $auth "allowed_service_accounts" $accounts -}}
 {{- $_ := set $auth "token_review" (include "obsr.tokenReviewConfig" . | fromYaml) -}}
 {{- $_ := set $storage "service_auth" $auth -}}

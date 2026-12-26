@@ -15,6 +15,7 @@ fn fixture() -> (Workspace, Plan) {
         ("obsr-mcp", &[("model", "normal")]),
         ("obsr-webui", &[]),
         ("obsr-service-runner", &[("helper", "normal")]),
+        ("obsr-planner", &[("model", "normal")]),
         ("obsr-worker", &[("helper", "build"), ("unrelated", "dev")]),
         ("obsr-osc", &[]),
         ("obsr-guest-agent", &[]),
@@ -62,7 +63,7 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
-    let all = "admin backend publisher api mcp webui service-runner source-services";
+    let all = "admin backend publisher api mcp webui service-runner source-services planner";
     let rust = all;
     for (path, images, jobs) in [
         ("README.md", "", ""),
@@ -71,7 +72,7 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("crates/obsr-mcp/src/main.rs", "mcp", ""),
         (
             "crates/model/src/lib.rs",
-            "admin api mcp service-runner source-services",
+            "admin api mcp service-runner source-services planner",
             "helm kani fuzz",
         ),
         (
@@ -85,6 +86,7 @@ fn selects_only_affected_jobs() -> Result<()> {
             "",
         ),
         ("crates/recipe/fuzz/Cargo.toml", "", "kani fuzz"),
+        ("crates/obsr-planner/src/main.rs", "planner", ""),
         ("crates/obsr-proto/x.proto", "backend publisher", "proto"),
         ("crates/unrelated/Cargo.toml", rust, ""),
         ("build/component.rs", all, ""),

@@ -1,0 +1,154 @@
+suite: planner isolation
+templates:
+  - templates/planner/admission.yaml
+  - templates/planner/networkpolicy.yaml
+  - templates/planner/namespace.yaml
+  - templates/planner/rbac.yaml
+release:
+  name: check
+  namespace: obsr
+capabilities:
+  majorVersion: 1
+  minorVersion: 34
+tests:
+  - it: creates no planner policies, namespace or credentials by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: retains restricted PSA even after removing the release
+    template: templates/planner/namespace.yaml
+    values: &enabled [../ci/storage-values.yaml, ../ci/cachestore-values.yaml, ../ci/planner-values.yaml]
+    documentSelector:
+      path: kind
+      value: Namespace
+    asserts:
+      - equal:
+          path: metadata.name
+          value: ci-planner-sandbox
+      - equal:
+          path: metadata.labels["pod-security.kubernetes.io/enforce"]
+          value: restricted
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+
+  - it: leaves the sandbox account without a token or pull credentials
+    template: templates/planner/namespace.yaml
+    values: *enabled
+    documentSelector:
+      path: kind
+      value: ServiceAccount
+    asserts:
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+      - notExists:
+          path: imagePullSecrets
+      - notExists:
+          path: secrets
+
+  - it: denies both directions for every sandbox Pod by default
+    template: templates/planner/networkpolicy.yaml
+    values: *enabled
+    documentSelector:
+      path: metadata.name
+      value: default-deny
+    asserts:
+      - equal:
+          path: spec
+          value: {podSelector: {}, policyTypes: [Ingress, Egress], ingress: [], egress: []}
+
+  - it: allows only the release controller on TCP 8443, without DNS or CIDR exceptions
+    template: templates/planner/networkpolicy.yaml
+    values: *enabled
+    documentSelector:
+      path: metadata.name
+      value: transfer
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels: {kubernetes.io/metadata.name: obsr}
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+                      app.kubernetes.io/component: planner
+              ports: [{protocol: TCP, port: 8443}]
+      - notExists:
+          path: spec.ingress
+
+  - it: keeps transfer ingress dedicated to the planner namespace and workload
+    template: templates/planner/networkpolicy.yaml
+    values: *enabled
+    documentSelector:
+      path: metadata.name
+      value: check-planner
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels: {kubernetes.io/metadata.name: ci-planner-sandbox}
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: obsr-planner-task
+                      app.kubernetes.io/instance: check
+              ports: [{protocol: TCP, port: 8443}]
+
+  - it: fails closed and checks both actual Pod admission and ephemeral-container updates
+    template: templates/planner/admission.yaml
+    values: *enabled
+    documentSelector:
+      path: spec.matchConstraints.resourceRules[0].resources[1]
+      value: pods/ephemeralcontainers
+    asserts:
+      - equal:
+          path: spec.failurePolicy
+          value: Fail
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].operations
+          value: [CREATE, UPDATE]
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].resources
+          value: [pods, pods/ephemeralcontainers]
+      - matchRegex:
+          path: spec.validations[0].expression
+          pattern: '(?s)request.subResource == .*system:serviceaccount:kube-system:job-controller'
+
+  - it: applies fail-closed volume admission in the sandbox namespace
+    template: templates/planner/admission.yaml
+    values: *enabled
+    documentSelector:
+      path: spec.policyName
+      value: obsr-planner-ci-planner-sandbox-pvc
+    asserts:
+      - equal:
+          path: spec.validationActions
+          value: [Deny]
+      - equal:
+          path: spec.matchResources.namespaceSelector.matchLabels
+          value: {kubernetes.io/metadata.name: ci-planner-sandbox}
+
+  - it: never grants blanket access, credential listing or pod exec
+    template: templates/planner/rbac.yaml
+    values: *enabled
+    documentSelector:
+      path: rules[0].resources[0]
+      value: jobs
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [batch], resources: [jobs], verbs: [create, get, list, patch, delete]}
+            - {apiGroups: [batch], resources: [jobs/finalizers], verbs: [update]}
+            - {apiGroups: [""], resources: [pods], verbs: [create, get, list, delete]}
+            - {apiGroups: [""], resources: [pods/log], verbs: [get]}
+            - {apiGroups: [""], resources: [secrets, configmaps], verbs: [create, get]}
+            - {apiGroups: [""], resources: [persistentvolumeclaims], verbs: [create, get, list, delete]}
+            - {apiGroups: [""], resources: [serviceaccounts], resourceNames: [planner-sandbox], verbs: [get]}
+            - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: [list]}

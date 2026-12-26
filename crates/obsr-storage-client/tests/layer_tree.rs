@@ -119,18 +119,29 @@ async fn new_snapshots_only_fetch_changes_and_preserve_shared_inodes() {
     let modes = b"script".as_slice();
     let source = Source::new([unchanged, original, changed, modes]);
 
-    let first = cache
-        .assemble(
-            manifest(vec![
-                blob("meta/changed", original),
-                symlink("meta/current", "unchanged"),
-                blob("meta/unchanged", unchanged),
-                blob("scripts/tool", modes),
-            ]),
-            &source,
+    let first_manifest = manifest(vec![
+        blob("meta/changed", original),
+        symlink("meta/current", "unchanged"),
+        blob("meta/unchanged", unchanged),
+        blob("scripts/tool", modes),
+    ]);
+    let tree_key = first_manifest.tree_key().expect("tree key");
+    assert_eq!(
+        tree_key,
+        sha256(
+            &first_manifest
+                .canonical_bytes()
+                .expect("canonical manifest")
         )
+    );
+    let first = cache
+        .assemble(first_manifest, &source)
         .await
         .expect("first snapshot");
+    assert_eq!(
+        first.path(),
+        dir.path().join("trees").join(tree_key.as_str())
+    );
     assert_eq!(source.downloads(), 3);
     // Even a caller's subsequent access to a published blob must not update
     // its mtime, nor may another snapshot chmod the shared inode in place.

@@ -14,6 +14,10 @@ const API_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
 const MERGE_PATCH: &str = "application/merge-patch+json";
 
+mod workload;
+
+pub use workload::{STRICT_CREATE, job_owner_reference};
+
 /// Accept header for a single partial object.
 pub const METADATA: &str = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
 /// Accept header for a list of partial objects.

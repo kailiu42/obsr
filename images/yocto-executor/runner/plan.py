@@ -15,6 +15,7 @@ from adapters import (
 
 
 PREVIOUS = Path("/obsr/previous")
+OUTPUT = Path("/obsr/out")
 SDK_TASKS = {
     "do_populate_sdk": "sdk",
     "do_populate_sdk_ext": "sdk-ext",
@@ -496,5 +497,10 @@ def snapshot(s, targets=None, *, details=False):
 
 
 def run(s):
-    report, _ = snapshot(s, details=True)
+    report, graph = snapshot(s, details=True)
+    if OUTPUT.is_dir():
+        (OUTPUT / "targets.json").write_text(
+            json.dumps({"schema_version": 1, "targets": graph["targets"]}),
+            encoding="utf-8",
+        )
     return report

@@ -81,7 +81,12 @@ the runner's numeric exit status on the serial console before shutting down.
 
 Exit zero means a complete report is available, not that every build unit
 succeeded. All four modes emit a single v1 JSON report on stdout; diagnostic
-output uses stderr. Do not trust the runner, a recipe, or a produced path when
+output uses stderr. If `/obsr/out` is mounted as a directory, `plan` also writes
+`/obsr/out/targets.json` as `{"schema_version":1,"targets":{"virtual/kernel":"linux-yocto"}}`.
+It maps resolved configured targets to report units using BitBake's native
+provider selection; skipped or aggregate targets are not included. The stdout
+report is unchanged, and jobs without `/obsr/out` do not write the sidecar file.
+Do not trust the runner, a recipe, or a produced path when
 importing reports or uploading files. Scope cache and source permissions outside
 the sandbox, and never expose a host socket or credentials to the job.
 

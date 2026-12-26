@@ -1,0 +1,99 @@
+suite: planner controller and storage authentication
+templates:
+  - templates/planner/controller.yaml
+  - templates/planner/service.yaml
+  - templates/cachestore/config.yaml
+  - templates/storage/shards.yaml
+release:
+  name: check
+  namespace: obsr
+capabilities:
+  majorVersion: 1
+  minorVersion: 34
+tests:
+  - it: runs one digest-pinned controller, replacing it rather than overlapping old and new
+    template: templates/planner/controller.yaml
+    values: &enabled [../ci/storage-values.yaml, ../ci/cachestore-values.yaml, ../ci/planner-values.yaml]
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_TRANSFER_URL, value: "https://check-planner.obsr.svc:8443/"}
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/kailiu42/obsr-planner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+  - it: stages pending uploads on a bounded scratch volume with a read-only root filesystem
+    template: templates/planner/controller.yaml
+    values: *enabled
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: staging, mountPath: /tmp}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: staging, emptyDir: {sizeLimit: 5Gi}}
+
+  - it: exposes only the private transfer endpoint and reserves its static address
+    template: templates/planner/service.yaml
+    values: *enabled
+    asserts:
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - equal:
+          path: spec.clusterIP
+          value: 10.96.40.12
+      - equal:
+          path: spec.ports
+          value: [{name: transfer, protocol: TCP, port: 8443, targetPort: transfer}]
+
+  - it: gives cachestore a dedicated planner audience and authorizes internal plan reads
+    template: templates/cachestore/config.yaml
+    values: *enabled
+    asserts:
+      - matchRegex:
+          path: data["cachestore.yaml"]
+          pattern: '(?s)planner_auth:\s+allowed_service_accounts:\s+- system:serviceaccount:obsr:check-planner\s+audience: obsr\.planner\.service\.v1'
+      - matchRegex:
+          path: data["cachestore.yaml"]
+          pattern: '(?s)service_auth:\s+allowed_service_accounts:.*?system:serviceaccount:obsr:check-planner\s+audience: ci-storage'
+
+  - it: does not enable the cachestore planner verifier when the planner is disabled
+    template: templates/cachestore/config.yaml
+    values: [../ci/cachestore-values.yaml]
+    asserts:
+      - notMatchRegex:
+          path: data["cachestore.yaml"]
+          pattern: 'planner_auth:'
+
+  - it: authorizes the controller on each srcstore shard, not the sandbox identity
+    template: templates/storage/shards.yaml
+    values: *enabled
+    documentSelector:
+      path: metadata.name
+      value: check-srcstore-primary-config
+    asserts:
+      - matchRegex:
+          path: data["srcstore.yaml"]
+          pattern: 'system:serviceaccount:obsr:check-planner'
+      - notMatchRegex:
+          path: data["srcstore.yaml"]
+          pattern: 'planner-sandbox'

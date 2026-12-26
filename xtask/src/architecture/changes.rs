@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use super::{Plan, Workspace};
 use crate::ci_changes::ChangePlan;
 
-const IMAGE_TARGETS: [(&str, &str); 8] = [
+const IMAGE_TARGETS: [(&str, &str); 9] = [
     ("admin", "obsr-admin"),
     ("backend", "obsr-backend-server"),
     ("publisher", "obsr-backend-server"),
@@ -15,6 +15,7 @@ const IMAGE_TARGETS: [(&str, &str); 8] = [
     ("webui", "obsr-webui"),
     ("service-runner", "obsr-service-runner"),
     ("source-services", "obsr-service-runner"),
+    ("planner", "obsr-planner"),
 ];
 const RELEASE_PACKAGES: [&str; 3] = ["obsr-worker", "obsr-osc", "obsr-guest-agent"];
 

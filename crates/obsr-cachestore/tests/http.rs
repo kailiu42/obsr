@@ -28,11 +28,12 @@ use obsr_proto::{
     worker::v1::{CacheGrant, CapabilityClaims},
 };
 use obsr_storage_client::{
+    ServiceToken,
     cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
-    routes::BBSERV_UPGRADE,
+    routes::{BBSERV_DEADLINE, BBSERV_UPGRADE},
     server::auth::{AuthError, CallerAuthenticator, ServiceTokenVerifier, Verification},
     v1::ErrorBody,
-    worker::{BbservService, CacheClient, CacheError, DataPlaneError},
+    worker::{BbservService, CacheClient, CacheError, DataPlaneError, PlannerCacheClient},
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use sha2::{Digest as _, Sha256};
@@ -54,9 +55,10 @@ MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
 const KEY: &str = "cache-fixture";
 const FETCH: &str = "fetch-supervisor";
 const SERVICE: &str = "trusted-control-plane";
+const PLANNER: &str = "trusted-planner";
 const LIMIT: Duration = Duration::from_secs(5);
 
-struct Service(&'static str);
+struct Service(&'static str, AuthError);
 
 impl ServiceTokenVerifier for Service {
     fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
@@ -64,7 +66,7 @@ impl ServiceTokenVerifier for Service {
             if bearer == self.0 {
                 Ok(())
             } else {
-                Err(AuthError::Forbidden)
+                Err(self.1)
             }
         })
     }
@@ -132,7 +134,9 @@ fn app_with_sessions(store: CacheStore, pool: PgPool, sessions: BbservSessions) 
     router(
         store,
         pool,
-        CallerAuthenticator::new(keys, Service(SERVICE)).with_fetch_service(Service(FETCH)),
+        CallerAuthenticator::new(keys, Service(SERVICE, AuthError::Forbidden))
+            .with_fetch_service(Service(FETCH, AuthError::Forbidden))
+            .with_planner_service(Service(PLANNER, AuthError::InvalidToken)),
         1024 * 1024,
         sessions,
     )
@@ -142,6 +146,253 @@ fn lazy_pool() -> PgPool {
     PgPoolOptions::new()
         .connect_lazy("postgres://127.0.0.1/cachestore_routes_do_not_access_db")
         .expect("unused cache route pool")
+}
+
+#[tokio::test]
+async fn planner_writes_only_immutable_plan_artifacts() {
+    let temp = tempfile::tempdir().expect("volume");
+    let app = app(store(temp.path(), 0).await, lazy_pool());
+    let acl = token(&[(2, true, true)]);
+    let bytes = b"plan body";
+    let sha = hex::encode(Sha256::digest(bytes));
+    let path = format!("/v1/cache-plan/2/plan/{sha}.json.zst");
+    for credential in [SERVICE, acl.as_str()] {
+        assert_eq!(
+            request(&app, Method::PUT, &path, credential, bytes, bytes)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        request(&app, Method::PUT, &path, PLANNER, b"other", b"other")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(&app, Method::PUT, &path, PLANNER, b"other", bytes)
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    for (path, body) in [
+        (path, &bytes[..]),
+        (
+            format!("/v1/cache-plan/2/attribution/{sha}/sigdata.tar.zst"),
+            &b"archive"[..],
+        ),
+    ] {
+        for expected in [StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            assert_eq!(
+                request(&app, Method::PUT, &path, PLANNER, body, body)
+                    .await
+                    .status(),
+                expected
+            );
+        }
+        let read_path = path.replacen("/cache-plan/", "/cache-internal/", 1);
+        let response = request(&app, Method::GET, &read_path, SERVICE, b"", b"").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response_body = to_bytes(response.into_body(), 1024).await.expect("object");
+        assert_eq!(response_body.as_ref(), body);
+        assert_eq!(
+            request(&app, Method::GET, &path, PLANNER, b"", b"")
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for class in ["sstate", "download"] {
+        let path = format!("/v1/cache-plan/2/{class}/item");
+        assert_eq!(
+            request(&app, Method::PUT, &path, PLANNER, bytes, bytes)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let upgrade = |deadline| {
+        Request::get("/v1/planner-bbserv/2/hashequiv")
+            .header(header::AUTHORIZATION, format!("Bearer {PLANNER}"))
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, BBSERV_UPGRADE)
+            .header(BBSERV_DEADLINE, deadline)
+            .body(Body::empty())
+            .expect("hashserv upgrade request")
+    };
+    assert_eq!(
+        app.oneshot(upgrade("0"))
+            .await
+            .expect("upgrade rejection")
+            .status(),
+        StatusCode::REQUEST_TIMEOUT
+    );
+}
+
+#[tokio::test]
+async fn planner_inherits_sstate_and_read_only_hash_equivalence() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut tx = pool.begin().await.expect("setup transaction");
+    let parent = domains::create_domain(&mut tx, "planner-parent", None)
+        .await
+        .expect("parent")
+        .id;
+    let child = domains::create_domain(&mut tx, "planner-child", None)
+        .await
+        .expect("child")
+        .id;
+    let unrelated = domains::create_domain(&mut tx, "planner-unrelated", None)
+        .await
+        .expect("unrelated")
+        .id;
+    domains::set_parent(&mut tx, child, Some(parent))
+        .await
+        .expect("lineage");
+    hashequiv::report_equiv(&mut tx, parent, "oe.hash", "task", "inherited")
+        .await
+        .expect("seed parent equivalence");
+    tx.commit().await.expect("commit setup");
+
+    let temp = tempfile::tempdir().expect("volume");
+    let app = app(store(temp.path(), 0).await, pool.clone());
+    let cap = token(&[
+        (parent, true, true),
+        (child, true, true),
+        (unrelated, true, true),
+    ]);
+    for (domain, name, bytes) in [
+        (parent, "inherited", &b"parent archive"[..]),
+        (parent, "near", &b"shadowed archive"[..]),
+        (child, "near", &b"child archive"[..]),
+        (unrelated, "unrelated", &b"private archive"[..]),
+    ] {
+        let path = format!("/v1/cache/{domain}/sstate/{name}");
+        assert_eq!(
+            request(&app, Method::PUT, &path, cap.as_str(), bytes, bytes)
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+
+    let (listener, ca) = tls().await;
+    let origin = format!("https://{}", listener.local_addr().expect("address"));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let client = PlannerCacheClient::builder(&origin)
+        .expect("client")
+        .ca_pem(ca.as_bytes())
+        .read_timeout(LIMIT)
+        .build_planner()
+        .expect("planner TLS client");
+    let token_path = temp.path().join("planner-token");
+    tokio::fs::write(&token_path, PLANNER)
+        .await
+        .expect("planner credential");
+    let credential = ServiceToken::new(token_path);
+    let reader_path = temp.path().join("reader-token");
+    tokio::fs::write(&reader_path, SERVICE)
+        .await
+        .expect("internal reader credential");
+    let reader = ServiceToken::new(reader_path);
+    let artifact = b"verified attribution";
+    let metadata = CacheMetadata {
+        sha256: hex::encode(Sha256::digest(artifact))
+            .try_into()
+            .expect("digest"),
+        size: artifact.len() as u64,
+    };
+    let source = temp.path().join("sigdata.tar.zst");
+    tokio::fs::write(&source, artifact)
+        .await
+        .expect("staged artifact");
+    let attribution = CacheKey::new(
+        child,
+        CacheClass::Attribution,
+        &format!("{}/sigdata.tar.zst", "a".repeat(64)),
+    )
+    .expect("attribution key");
+    assert_eq!(
+        client
+            .create(&attribution, &metadata, &credential, &source)
+            .await
+            .expect("upload attribution"),
+        CacheCreation::Created
+    );
+    let mut retrieved = Vec::new();
+    assert_eq!(
+        client
+            .read_internal(&attribution, None, &reader, 64, &mut retrieved)
+            .await
+            .expect("read attribution without a pinned digest"),
+        metadata
+    );
+    assert_eq!(retrieved, artifact);
+
+    let key = CacheKey::new(child, CacheClass::Sstate, "inherited").expect("sstate key");
+    let head = client
+        .read_sstate(&key, Method::HEAD, &credential)
+        .await
+        .expect("inherited HEAD");
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()[REPR_DIGEST], digest(b"parent archive"));
+    assert!(head.bytes().await.expect("HEAD body").is_empty());
+    for (name, bytes) in [
+        ("inherited", &b"parent archive"[..]),
+        ("near", &b"child archive"[..]),
+    ] {
+        let key = CacheKey::new(child, CacheClass::Sstate, name).expect("sstate key");
+        let got = client
+            .read_sstate(&key, Method::GET, &credential)
+            .await
+            .expect("sstate GET");
+        assert_eq!(got.status(), StatusCode::OK);
+        assert_eq!(got.bytes().await.expect("sstate body").as_ref(), bytes);
+    }
+    let key = CacheKey::new(child, CacheClass::Sstate, "unrelated").expect("sstate key");
+    assert_eq!(
+        client
+            .read_sstate(&key, Method::GET, &credential)
+            .await
+            .expect("unrelated GET")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let mut io = BufReader::new(
+        client
+            .connect_hashserv(child, SystemTime::now() + LIMIT, &credential)
+            .await
+            .expect("planner hashserv stream"),
+    );
+    io.write_all(b"OEHASHEQUIV 1.1\n\n{\"get\":{\"method\":\"oe.hash\",\"taskhash\":\"task\"}}\n")
+        .await
+        .expect("look up inherited hash");
+    let mut reply = String::new();
+    timeout(LIMIT, io.read_line(&mut reply))
+        .await
+        .expect("lookup deadline")
+        .expect("lookup reply");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).expect("lookup JSON")["unihash"],
+        "inherited"
+    );
+    io.write_all(
+        b"{\"report-equiv\":{\"method\":\"oe.hash\",\"taskhash\":\"new\",\"unihash\":\"wrong\"}}\n",
+    )
+    .await
+    .expect("attempt to report equivalence");
+    reply.clear();
+    timeout(LIMIT, io.read_line(&mut reply))
+        .await
+        .expect("denial deadline")
+        .expect("denial reply");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).expect("denial JSON")["invoke-error"]["message"],
+        "read-only session"
+    );
+    task.abort();
 }
 
 fn digest(bytes: &[u8]) -> String {

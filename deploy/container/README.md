@@ -17,7 +17,7 @@ automatically; it identifies the commit, not uncommitted edits.
 revision=$(git rev-parse HEAD)
 git_commit=$(printf '%.12s' "$revision")
 tag=dev-$git_commit
-for target in admin backend publisher api mcp webui service-runner source-services; do
+for target in admin backend publisher api mcp webui service-runner source-services planner; do
   image=ghcr.io/kailiu42/obsr-$target:$tag
   docker buildx build --load -f deploy/container/Containerfile \
     --build-arg "OBSR_GIT_COMMIT=$git_commit" --target "$target" -t "$image" .
@@ -105,14 +105,14 @@ the same origin; `obsr-webui` only serves static content.
 ## Image contract
 
 - Image names follow their binaries: `obsr-admin`, `obsr-backend`,
-  `obsr-api`, `obsr-mcp`, `obsr-webui`, `obsr-service-runner`, and `obsr-worker`.
+  `obsr-api`, `obsr-mcp`, `obsr-webui`, `obsr-service-runner`, `obsr-planner`, and `obsr-worker`.
   Entrypoints are `/usr/bin/obsr-<name>` with no default arguments. The
   migrate hook uses `admin`; backend role templates pass `imageName: backend`
   to the chart's image helper. The `obsr-publisher` image runs
   `/usr/bin/obsr-backend` with the `publisher` subcommand supplied by the
   chart. Only this backend variant adds `createrepo_c` and its runtime
   libraries.
-- The `admin`, `backend`, `publisher`, `api`, `mcp`, `webui`, `service-runner`, and
+- The `admin`, `backend`, `publisher`, `api`, `mcp`, `webui`, `service-runner`, `planner`, and
   `source-services` images declare numeric `USER 10001:10001` and contain
   no setuid files. They support a read-only root filesystem and dropped
   capabilities. Mount an `emptyDir` at `/tmp` in the workload if it
@@ -141,7 +141,9 @@ the same origin; `obsr-webui` only serves static content.
   includes the Apache-2.0 `rmcp` license. The OCI source and revision labels
   identify the corresponding OBSR sources for published images.
   The Web UI image includes `THIRD-PARTY-NOTICES.txt` for its JS dependencies.
-- The controller uses the `service-runner` image. Its Jobs use a separate,
+- The Yocto planner controller and its trusted transfer containers use the
+  `planner` image. BitBake runs in a separate, digest-allowlisted executor.
+- The source service controller uses the `service-runner` image. Its Jobs use a separate,
   digest-pinned `source-services` image with no default command or control-plane
   credentials. The five supported upstream programs are installed under
   `/usr/lib/obs/service`; the source-service launcher invokes only those five

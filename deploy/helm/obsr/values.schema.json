@@ -876,6 +876,65 @@
         }
       }
     },
+    "planner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "image", "namespace", "runtimeClassName", "runtimeHandler", "pidLimit",
+                   "executors", "cpu", "memory", "slots", "deadlineSeconds", "workStorageClass",
+                   "workStorageSize", "domainStorageClass", "domainStorageSize", "transfer", "controllerEgress"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": { "$ref": "#/$defs/image", "not": { "required": ["tag"] } },
+        "resources": { "type": "object" },
+        "namespace": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+        "runtimeClassName": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+        "runtimeHandler": { "type": "string", "pattern": "^kata(-[a-z0-9]+)*$" },
+        "pidLimit": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "executors": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "allOf": [{ "$ref": "#/$defs/optionalPinnedImage" }, { "minLength": 1 }] }
+        },
+        "cpu": { "type": "integer", "minimum": 1, "maximum": 256 },
+        "memory": { "type": "string", "pattern": "^[1-9][0-9]{0,5}(Mi|Gi)$" },
+        "slots": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "deadlineSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "workStorageClass": { "$ref": "#/$defs/optionalReference" },
+        "workStorageSize": { "type": "string", "pattern": "^[1-9][0-9]{0,5}(Mi|Gi|Ti)$" },
+        "domainStorageClass": { "$ref": "#/$defs/optionalReference" },
+        "domainStorageSize": { "type": "string", "pattern": "^[1-9][0-9]{0,5}(Mi|Gi|Ti)$" },
+        "transfer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clusterIP", "tlsSecret", "caBundle"],
+          "properties": {
+            "clusterIP": { "$ref": "#/$defs/optionalIpv4" },
+            "tlsSecret": { "$ref": "#/$defs/optionalReference" },
+            "caBundle": { "type": "string" }
+          }
+        },
+        "controllerEgress": { "type": "array", "items": { "type": "object", "required": ["to", "ports"] } }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "properties": {
+          "image": { "required": ["digest"] },
+          "namespace": { "minLength": 1 },
+          "runtimeClassName": { "minLength": 1 },
+          "executors": { "minItems": 1 },
+          "workStorageClass": { "minLength": 1 },
+          "domainStorageClass": { "minLength": 1 },
+          "transfer": {
+            "properties": {
+              "clusterIP": { "minLength": 1 },
+              "tlsSecret": { "minLength": 1 },
+              "caBundle": { "$ref": "#/$defs/runnerCaBundle" }
+            }
+          }
+        }
+      }
+    },
     "serviceRunner": {
       "type": "object",
       "additionalProperties": false,

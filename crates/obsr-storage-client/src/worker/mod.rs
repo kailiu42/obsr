@@ -56,7 +56,7 @@ use reqwest::{Certificate, Client, ClientBuilder, Identity, redirect};
 use retry::{Retry, decimal};
 use std::time::Duration;
 
-pub use cache::{BbservService, CacheClient, CacheClientBuilder, CacheError};
+pub use cache::{BbservService, CacheClient, CacheClientBuilder, CacheError, PlannerCacheClient};
 pub use capability::CapabilitySource;
 pub use download::{DownloadOutcome, InputFile};
 pub use error::{ConflictKind, DataPlaneError};

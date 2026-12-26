@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::str::FromStr;
 
 use obsr_model::types::Sha256;
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest as _, Sha256 as Sha256Hasher};
 use thiserror::Error;
 
 mod read;
@@ -227,6 +229,35 @@ impl LayerManifest {
     /// Returns any serialization failure.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         serde_json::to_vec(self)
+    }
+
+    /// Derives the content address of the tree from its canonical manifest.
+    ///
+    /// Call [`Self::validate`] before hashing an untrusted manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns any serialization failure.
+    pub fn tree_key(&self) -> Result<Sha256, serde_json::Error> {
+        struct HashWriter(Sha256Hasher);
+
+        impl io::Write for HashWriter {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                self.0.update(buffer);
+                Ok(buffer.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut hash = HashWriter(Sha256Hasher::new());
+        serde_json::to_writer(&mut hash, self)?;
+        let digest = hash.0.finalize();
+        Ok(super::lower_hex(&digest)
+            .try_into()
+            .expect("a lowercase SHA-256 digest is a valid tree key"))
     }
 }
 

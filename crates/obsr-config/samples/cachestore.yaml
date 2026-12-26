@@ -22,6 +22,13 @@ storage:
     audience: obsr-cache-fetch
     allowed_service_accounts:
       - "system:serviceaccount:obsr:obsr-fetch-supervisor"
+  # When enabling planner, also add its service account to service_auth above
+  # for previous-plan reads using a separate token.
+  # planner_auth:
+  #   audience: obsr.planner.service.v1
+  #   allowed_service_accounts:
+  #     - "system:serviceaccount:obsr:obsr-planner"
+  # planner_bbserv_max_session: "1h"
 # Download cleanup is disabled until an idle retention period is set.
 # gc:
 #   download_retention: "90d"

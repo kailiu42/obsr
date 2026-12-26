@@ -1,0 +1,242 @@
+{{- if .Values.planner.enabled }}
+{{- $root := . }}
+{{- $planner := .Values.planner }}
+{{- $controller := include "obsr.planner.identity" . | mustToJson }}
+{{- $instance := .Release.Name | mustToJson }}
+{{- range $kind := list "job" "pod" "pvc" }}
+{{- $job := eq $kind "job" }}
+{{- $pvc := eq $kind "pvc" }}
+{{- $name := printf "obsr-planner-%s-%s" $planner.namespace $kind }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - operations: [CREATE, UPDATE]
+        apiGroups: [{{ ternary "batch" "" $job | quote }}]
+        apiVersions: [v1]
+        resources: {{ ternary (list "jobs") (ternary (list "persistentvolumeclaims") (list "pods" "pods/ephemeralcontainers") $pvc) $job | mustToJson }}
+        scope: Namespaced
+  {{- if $pvc }}
+  variables:
+    - name: ephemeral
+      expression: "'obsr.io/ephemeral' in object.metadata.labels && object.metadata.labels['obsr.io/ephemeral'] == 'true'"
+  validations:
+    - expression: >-
+        object.metadata.labels['app.kubernetes.io/name'] == 'obsr-planner-task' &&
+        object.metadata.labels['app.kubernetes.io/instance'] == {{ $instance }} &&
+        (!has(object.spec.volumeMode) || object.spec.volumeMode == 'Filesystem') &&
+        !has(object.spec.dataSource) && !has(object.spec.dataSourceRef) && !has(object.spec.selector) &&
+        (request.operation != 'CREATE' || !has(object.spec.volumeName) || object.spec.volumeName == '')
+      message: Claims must be planner-labeled filesystem volumes, with no cloning or prebinding.
+    - expression: >-
+        variables.ephemeral ?
+          ((request.operation != 'CREATE' || request.userInfo.username in
+              ['system:serviceaccount:kube-system:ephemeral-volume-controller', 'system:kube-controller-manager']) &&
+            size(object.metadata.ownerReferences) == 1 &&
+            object.metadata.ownerReferences[0].apiVersion == 'v1' &&
+            object.metadata.ownerReferences[0].kind == 'Pod' &&
+            object.metadata.ownerReferences[0].controller &&
+            object.metadata.name == object.metadata.ownerReferences[0].name + '-work' &&
+            object.spec.storageClassName == {{ $planner.workStorageClass | mustToJson }} &&
+            object.spec.accessModes == ['ReadWriteOnce']) :
+          ((request.operation != 'CREATE' || request.userInfo.username == {{ $controller }}) &&
+            object.metadata.labels['obsr.io/domain'].matches('^[1-9][0-9]{0,18}$') &&
+            object.metadata.name == 'obsr-planner-d' + object.metadata.labels['obsr.io/domain'] &&
+            object.spec.storageClassName == {{ $planner.domainStorageClass | mustToJson }} &&
+            object.spec.accessModes == ['ReadWriteOncePod'])
+      message: Only owned ephemeral work claims or controller-created single-Pod domain claims are allowed.
+  {{- else }}
+  variables:
+    - name: pod
+      expression: {{ ternary "object.spec.template.spec" "object.spec" $job }}
+    - name: meta
+      expression: {{ ternary "object.spec.template.metadata" "object.metadata" $job }}
+    - name: probe
+      {{- if $job }}
+      expression: "false"
+      {{- else }}
+      expression: "'obsr.io/planner-probe' in object.metadata.labels && object.metadata.labels['obsr.io/planner-probe'] == 'true'"
+      {{- end }}
+    - name: ownerName
+      {{- if $job }}
+      expression: object.metadata.name
+      {{- else }}
+      expression: "variables.probe ? object.metadata.name : object.metadata.ownerReferences[0].name"
+      {{- end }}
+  validations:
+    {{- if $job }}
+    - expression: >-
+        request.userInfo.username == {{ $controller }} ||
+        (request.operation == 'UPDATE' && object.spec == oldObject.spec &&
+         object.metadata.labels == oldObject.metadata.labels)
+      message: Only the planner controller may create or change planner Job workloads.
+    - expression: >-
+        object.spec.parallelism == 1 && object.spec.completions == 1 &&
+        object.spec.backoffLimit == 0 && object.spec.activeDeadlineSeconds == {{ $planner.deadlineSeconds }} &&
+        object.spec.podReplacementPolicy == 'Failed' &&
+        (!has(object.spec.manualSelector) || !object.spec.manualSelector) &&
+        (!has(object.spec.completionMode) || object.spec.completionMode == 'NonIndexed') &&
+        !has(object.spec.managedBy) && !has(object.spec.podFailurePolicy) &&
+        (request.operation != 'CREATE' ||
+          (size(object.metadata.annotations) == 1 &&
+           object.metadata.annotations['obsr.io/lease-id'].matches('^[1-9][0-9]{0,18}$'))) &&
+        !('obsr.io/planner-probe' in variables.meta.labels)
+      message: Planner Jobs execute one bounded workload without retries.
+    {{- else }}
+    - expression: >-
+        request.subResource == '' &&
+        (request.operation != 'CREATE' || !has(variables.pod.nodeName) || variables.pod.nodeName == '') &&
+        (variables.probe ?
+          (request.operation != 'CREATE' || request.userInfo.username == {{ $controller }}) &&
+          object.metadata.name.matches('^obsr-planner-probe-[a-f0-9]{32}$') &&
+          (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) :
+          (request.operation != 'CREATE' || request.userInfo.username in
+            ['system:serviceaccount:kube-system:job-controller', 'system:kube-controller-manager']) &&
+          size(object.metadata.ownerReferences) == 1 &&
+          object.metadata.ownerReferences[0].apiVersion == 'batch/v1' &&
+          object.metadata.ownerReferences[0].kind == 'Job' &&
+          object.metadata.ownerReferences[0].controller)
+      message: Only the Kubernetes Job controller may create planner Pods; the planner controller may create an isolated probe.
+    {{- end }}
+    - expression: >-
+        variables.meta.labels['app.kubernetes.io/name'] == 'obsr-planner-task' &&
+        variables.meta.labels['app.kubernetes.io/instance'] == {{ $instance }} &&
+        (variables.probe || (
+          variables.meta.labels['obsr.io/yocto-task'].matches('^[1-9][0-9]{0,18}$') &&
+          variables.meta.labels['obsr.io/attempt'].matches('^[1-9][0-9]{0,9}$') &&
+          variables.meta.labels['obsr.io/domain'].matches('^[1-9][0-9]{0,18}$') &&
+          variables.ownerName == 'obsr-plan-' + variables.meta.labels['obsr.io/yocto-task'] +
+            '-' + variables.meta.labels['obsr.io/attempt'])) &&
+        variables.meta.annotations['obsr.io/pod-pids-limit'] == {{ $planner.pidLimit | toString | mustToJson }}
+      message: Planner workloads must have the release and task identity and the configured PID limit.
+    - expression: >-
+        {{- if not $job }}
+        request.operation != 'CREATE' ||
+        {{- end }}
+        size(variables.meta.annotations) == 1
+      message: Planner workloads may not request additional networking or runtime annotations.
+    - expression: >-
+        variables.pod.runtimeClassName == {{ $planner.runtimeClassName | mustToJson }} &&
+        size(variables.pod.nodeSelector) == 1 &&
+        variables.pod.nodeSelector['obsr.io.node-restriction.kubernetes.io/planner'] == {{ $planner.runtimeClassName | mustToJson }} &&
+        variables.pod.schedulerName == 'default-scheduler' && !has(variables.pod.affinity) &&
+        variables.pod.tolerations.exists(t, t.key == 'obsr.io/planner' &&
+          t.operator == 'Equal' && t.value == 'true' && t.effect == 'NoSchedule') &&
+        variables.pod.tolerations.all(t,
+          (t.key == 'obsr.io/planner' && t.operator == 'Equal' && t.value == 'true' && t.effect == 'NoSchedule')
+          {{- if not $job }}
+          || (t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] &&
+            t.operator == 'Exists' && t.effect == 'NoExecute' &&
+            (!has(t.value) || t.value == '') && has(t.tolerationSeconds) && t.tolerationSeconds <= 300)
+          {{- end }})
+      message: Planner workloads only run with the configured Kata RuntimeClass on dedicated nodes.
+    - expression: >-
+        variables.pod.serviceAccountName == 'planner-sandbox' &&
+        has(variables.pod.automountServiceAccountToken) && !variables.pod.automountServiceAccountToken &&
+        has(variables.pod.enableServiceLinks) && !variables.pod.enableServiceLinks &&
+        variables.pod.restartPolicy == 'Never' &&
+        (!has(variables.pod.imagePullSecrets) || size(variables.pod.imagePullSecrets) == 0) &&
+        (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
+        (!has(variables.pod.hostPID) || !variables.pod.hostPID) &&
+        (!has(variables.pod.hostIPC) || !variables.pod.hostIPC) &&
+        (!has(variables.pod.shareProcessNamespace) || !variables.pod.shareProcessNamespace) &&
+        (!has(variables.pod.ephemeralContainers) || size(variables.pod.ephemeralContainers) == 0) &&
+        variables.pod.securityContext.runAsNonRoot &&
+        variables.pod.securityContext.runAsUser == 1000 && variables.pod.securityContext.runAsGroup == 1000 &&
+        variables.pod.securityContext.fsGroup == 1000 &&
+        variables.pod.securityContext.fsGroupChangePolicy == 'OnRootMismatch' &&
+        variables.pod.securityContext.seccompProfile.type == 'RuntimeDefault'
+      message: Planner workloads cannot use credentials, shared namespaces or elevated privileges.
+    - expression: >-
+        variables.pod.containers.all(c,{{ include "obsr.planner.containerSecurity" . | nindent 10 }}) &&
+        (!has(variables.pod.initContainers) || variables.pod.initContainers.all(c,{{ include "obsr.planner.containerSecurity" . | nindent 10 }}))
+      message: All containers run unprivileged without environment credentials, raw devices or shared mounts.
+    - expression: >-
+        variables.pod.volumes.all(v,
+          !has(v.hostPath) && !has(v.projected) &&
+          (v.name == 'work' ? has(v.ephemeral) &&
+              v.ephemeral.volumeClaimTemplate.metadata.labels['app.kubernetes.io/name'] == 'obsr-planner-task' &&
+              v.ephemeral.volumeClaimTemplate.metadata.labels['app.kubernetes.io/instance'] == {{ $instance }} &&
+              v.ephemeral.volumeClaimTemplate.metadata.labels['obsr.io/ephemeral'] == 'true' &&
+              v.ephemeral.volumeClaimTemplate.spec.storageClassName == {{ $planner.workStorageClass | mustToJson }} &&
+              v.ephemeral.volumeClaimTemplate.spec.accessModes == ['ReadWriteOnce'] &&
+              !has(v.ephemeral.volumeClaimTemplate.spec.dataSource) &&
+              !has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef) :
+           v.name == 'sockets' ? has(v.emptyDir) && v.emptyDir.medium == 'Memory' :
+           v.name == 'transfer-ca' ? has(v.configMap) && v.configMap.name == 'planner-transfer-ca' :
+           !variables.probe && (
+             v.name == 'domain' ? has(v.persistentVolumeClaim) &&
+               v.persistentVolumeClaim.claimName == 'obsr-planner-d' + variables.meta.labels['obsr.io/domain'] :
+             v.name == 'request' ? has(v.configMap) && v.configMap.name == variables.ownerName + '-request' :
+             v.name == 'prepare-ticket' ? has(v.secret) && v.secret.secretName == variables.ownerName + '-prepare' :
+             v.name == 'proxy-ticket' ? has(v.secret) && v.secret.secretName == variables.ownerName + '-proxy' :
+             v.name == 'send-ticket' ? has(v.secret) && v.secret.secretName == variables.ownerName + '-send' :
+             v.name == 'bitbake-meta' ? has(v.emptyDir) && v.emptyDir.medium == 'Memory' :
+             v.name in ['in', 'out', 'previous', 'downloads'] && has(v.emptyDir) && has(v.emptyDir.sizeLimit))))
+      message: Only the task's own labeled storage and narrowly scoped transfer volumes are allowed.
+    - expression: >-
+        size(variables.pod.containers) == 1 &&
+        (variables.probe ?
+          (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0) &&
+          variables.pod.containers[0].name == 'probe' &&
+          variables.pod.containers[0].image in {{ $planner.executors | mustToJson }} &&
+          variables.pod.containers[0].command == ['python3', '-c'] &&
+          size(variables.pod.containers[0].args) == 1 &&
+          size(variables.pod.volumes) == 3 &&
+          has(variables.pod.activeDeadlineSeconds) && variables.pod.activeDeadlineSeconds > 0 :
+          size(variables.pod.initContainers) == 3 &&
+          variables.pod.initContainers[0].name == 'prepare' &&
+          !has(variables.pod.initContainers[0].restartPolicy) &&
+          variables.pod.initContainers[1].name == 'proxy' &&
+          variables.pod.initContainers[1].restartPolicy == 'Always' &&
+          variables.pod.initContainers[2].name == 'bitbake' &&
+          !has(variables.pod.initContainers[2].restartPolicy) &&
+          variables.pod.initContainers[2].image in {{ $planner.executors | mustToJson }} &&
+          variables.pod.initContainers[2].command == ['/bin/sh', '-ec',
+            'exec python3 /opt/obsr/runner/main.py plan < /obsr/in/request.json > /obsr/out/plan.json'] &&
+          (!has(variables.pod.initContainers[2].args) || size(variables.pod.initContainers[2].args) == 0) &&
+          variables.pod.containers[0].name == 'send' &&
+          variables.pod.containers[0].image == {{ include "obsr.planner.image" $root | mustToJson }} &&
+          variables.pod.containers[0].command == ['/usr/bin/obsr-planner', 'send'] &&
+          variables.pod.initContainers[0].image == {{ include "obsr.planner.image" $root | mustToJson }} &&
+          variables.pod.initContainers[0].command == ['/usr/bin/obsr-planner', 'prepare'] &&
+          variables.pod.initContainers[1].image == {{ include "obsr.planner.image" $root | mustToJson }} &&
+          variables.pod.initContainers[1].command == ['/usr/bin/obsr-planner', 'proxy'])
+      message: Only the approved immutable images and planner container sequence are allowed.
+    - expression: >-
+        variables.probe ||
+        (variables.pod.initContainers[0].volumeMounts.all(m, m.name != 'proxy-ticket' && m.name != 'send-ticket') &&
+         variables.pod.initContainers[1].volumeMounts.all(m, m.name != 'prepare-ticket' && m.name != 'send-ticket') &&
+         variables.pod.containers[0].volumeMounts.all(m, m.name != 'prepare-ticket' && m.name != 'proxy-ticket') &&
+         variables.pod.initContainers[2].volumeMounts.all(m,
+           m.name in ['work', 'out'] ||
+           (m.name in ['in', 'previous', 'bitbake-meta', 'sockets', 'downloads'] && has(m.readOnly) && m.readOnly) ||
+           (m.name == 'domain' && has(m.subPath) &&
+             ((m.subPath.matches('^layers/trees/[a-f0-9]{64}(/[^/]+)*$') && has(m.readOnly) && m.readOnly) ||
+              (m.subPath == 'parse-cache' && m.mountPath == '/obsr/parse-cache')))) &&
+         (!has(variables.pod.initContainers[2].env) || size(variables.pod.initContainers[2].env) == 0))
+      message: BitBake may not mount tickets, request or CA volumes; only the approved storage paths are accessible.
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $planner.namespace | quote }}
+{{- end }}
+{{- end }}

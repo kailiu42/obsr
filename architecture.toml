@@ -233,6 +233,10 @@ allowed-dependencies = []
 domain = "obsr-worker"
 allowed-dependencies = []
 
+[crates.obsr-planner]
+domain = "obsr-worker"
+allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-kube", "obsr-storage-client", "obsr-telemetry", "obsr-yocto"]
+
 [crates.obsr-service-runner]
 domain = "obsr-worker"
 allowed-dependencies = [
