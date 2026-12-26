@@ -2,6 +2,7 @@ mod adapters;
 pub(crate) mod dev;
 mod diag;
 mod downloads;
+mod egress;
 mod ops;
 mod pages;
 mod source;
@@ -15,7 +16,7 @@ use anyhow::Context;
 use axum::{
     Json, Router,
     body::{Body, HttpBody as _, to_bytes},
-    extract::{Request, State},
+    extract::Request,
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -128,7 +129,7 @@ impl Mcp {
             .merge(crate::routes::build::uploads())
             .merge(crate::ui::documented_uploads())
             .with_state(app.clone());
-        let router = Router::new().fallback(dispatch).with_state(Dispatch {
+        let router = Router::new().fallback(egress::record).with_state(Dispatch {
             auth: Arc::clone(&self.state),
             app: app.clone(),
             business,
@@ -189,15 +190,8 @@ struct Identity {
     body: PrincipalBody,
 }
 
-fn operation<'a>(state: &'a StateInner, request: &Request) -> Option<(Mode, Read<'a>)> {
-    if request.method() != Method::GET {
-        return None;
-    }
-    let (mode, path) = request
-        .uri()
-        .path()
-        .strip_prefix("/internal/mcp/v1/")?
-        .split_once('/')?;
+fn read_route<'a>(catalog: &'a ops::Catalog, path: &str) -> Option<(Mode, Read<'a>)> {
+    let (mode, path) = path.strip_prefix("/internal/mcp/v1/")?.split_once('/')?;
     let mode = match mode {
         "rw" => Mode::Rw,
         "ro" => Mode::Ro,
@@ -208,30 +202,39 @@ fn operation<'a>(state: &'a StateInner, request: &Request) -> Option<(Mode, Read
         "instance/about" => Read::About,
         _ => {
             let (tool, action) = path.strip_prefix("read/")?.split_once('/')?;
-            let op = state.catalog.get(tool, action)?;
-            if op.adapter == Some(Adapter::DevDiagnostic) && state.dev.is_none() {
-                return None;
-            }
-            Read::Business(op)
+            Read::Business(catalog.get(tool, action)?)
         }
     };
     Some((mode, operation))
 }
 
-async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
+fn write_route(catalog: &writes::Catalog, path: &str) -> Option<writes::WriteOp> {
+    let (tool, action) = path
+        .strip_prefix("/internal/mcp/v1/rw/write/")?
+        .split_once('/')?;
+    catalog.get(tool, action)
+}
+
+async fn dispatch(state: Dispatch, request: Request) -> Response {
+    let path = request.uri().path();
     if request.method() == Method::POST
-        && let Some((tool, action)) = request
-            .uri()
-            .path()
-            .strip_prefix("/internal/mcp/v1/rw/write/")
-            .and_then(|path| path.split_once('/'))
-        && let Some(operation) = state.auth.writes.get(tool, action)
+        && let Some(operation) = write_route(&state.auth.writes, path)
     {
         return crate::ui::no_store(writes::dispatch(&state, operation, request).await);
     }
-    let Some((mode, operation)) = operation(&state.auth, &request) else {
+    let operation = if request.method() == Method::GET {
+        read_route(&state.auth.catalog, path)
+    } else {
+        None
+    };
+    let Some((mode, operation)) = operation else {
         return crate::ui::no_store(StatusCode::NOT_FOUND.into_response());
     };
+    if matches!(operation, Read::Business(op) if op.adapter == Some(Adapter::DevDiagnostic))
+        && state.auth.dev.is_none()
+    {
+        return crate::ui::no_store(StatusCode::NOT_FOUND.into_response());
+    }
     let start = std::time::Instant::now();
     let (trace_id, result) = match trace_id(request.headers()) {
         Ok(id) => (id.unwrap_or_else(Uuid::new_v4), Ok(request)),

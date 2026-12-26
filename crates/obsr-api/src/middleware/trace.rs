@@ -2,24 +2,33 @@ use std::time::Duration;
 
 use axum::{
     extract::MatchedPath,
-    http::{Request, Response},
+    http::{Method, Request, Response},
 };
 use tracing::{Span, field};
 
 use crate::app::REQUEST_ID;
+
+pub(crate) fn bounded_method(method: &Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
 
 pub(crate) fn span<B>(request: &Request<B>) -> Span {
     let route = request
         .extensions()
         .get::<MatchedPath>()
         .map_or("<unmatched>", MatchedPath::as_str);
-    let method = match request.method().as_str() {
-        method @ ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") => method,
-        _ => "OTHER",
-    };
     tracing::info_span!(
         "api.request",
-        method,
+        method = bounded_method(request.method()),
         route,
         request_id = request
             .headers()
