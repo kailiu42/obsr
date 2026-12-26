@@ -51,6 +51,14 @@
 //!   HTTPS reads. Also include `virtual/kernel` as an explicit target and enable
 //!   uninative.
 //! - `revision`: the expected commit at the private repo's fixture branch.
+//! - `next_context_id` (optional): a preseeded fixed context on the same
+//!   composition target and trust domain as `resolve_context_id`. Copy its
+//!   inputs, changing only `revisions` to pin the private Git PN to a
+//!   different commit. Use a full Git mirror for `private_git`. Both commits
+//!   must be reachable from the recipe's branch (the second pin can be an
+//!   ancestor of `revision`, so the branch need not move during the test).
+//!   The test fetches the second context after the first and verifies that
+//!   only the new Git object is fetched and both cache keys remain present.
 //! - `public_tarball`, `private_git`, `private_tarball`: each an object
 //!   `{ "pn": "...", "filename": "..." }` naming the actual plan entry
 //!   (for Git, the primary mirror tarball, not the unpacked `git2/` directory).
@@ -72,13 +80,14 @@
 //!   origin denial. The test sends no pack, creates no refs, and never probes
 //!   public services.
 //!
-//! Use fresh composition targets and independent trust domains for all
-//! online contexts, separate from the cold/hot domains. No expected fixture
-//! download (or uninative in the resolve context) may already be in its
-//! domain chain. Seed unrelated downloads or make them fetchable through the
-//! test proxy. Disable fallback mirrors for the deliberately broken URLs and
-//! serve checksum/404 responses locally; do not simulate these by changing
-//! public sources. Keep the successful and mixed origins reachable throughout.
+//! Use fresh composition targets and independent trust domains for the
+//! resolve and partial contexts, separate from the cold/hot domains.
+//! No expected fixture download (or uninative in the resolve context) may
+//! already be in its domain chain. Seed unrelated downloads or make them
+//! fetchable through the test proxy. Disable fallback mirrors for the
+//! deliberately broken URLs and serve checksum/404 responses locally; do not
+//! simulate these by changing public sources. Keep the successful and mixed
+//! origins reachable throughout.
 //! In the mixed context, a benign `do_fetch` prefunc that waits about 60 seconds
 //! (or a delayed fixture download) must keep BitBake running for `kubectl exec`.
 //! If necessary delay Git discovery in the resolve fixture enough for the Pod

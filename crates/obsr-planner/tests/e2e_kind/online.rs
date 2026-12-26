@@ -18,11 +18,14 @@ use obsr_db::{
 use obsr_model::{
     scm::CommitSha,
     types::MultibuildName,
-    yocto::{LayerPath, YoctoDownloadRequirement, YoctoResolveOutput},
+    yocto::{
+        LayerPath, PlannedDownload, YoctoDownloadRequirement, YoctoResolveOutput,
+        is_scm_mirror_name,
+    },
 };
 use obsr_storage_client::{
     ServiceToken,
-    cache::{CacheClass, CacheKey, CacheMetadata},
+    cache::{CacheKey, CacheMetadata},
     worker::PlannerCacheClient,
 };
 use obsr_yocto::{
@@ -44,6 +47,7 @@ use super::{
 #[serde(deny_unknown_fields)]
 pub(super) struct Release {
     resolve_context_id: i64,
+    next_context_id: Option<i64>,
     partial_context_id: i64,
     revision: CommitSha,
     public_tarball: Artifact,
@@ -129,6 +133,36 @@ impl Release {
             );
         }
         Ok(())
+    }
+
+    fn private_git<'a>(
+        &self,
+        plan: &'a ValidatedPlan,
+        revision: &CommitSha,
+    ) -> Result<&'a YoctoDownloadRequirement> {
+        let item = self.private_git.requirement(plan)?;
+        let repo = source(item)?;
+        ensure!(
+            repo.scheme() == "git"
+                && repo.host_str() == self.private_repository.host_str()
+                && repo.port().unwrap_or(443) == self.private_repository.port().unwrap_or(443)
+                && repo.path() == self.private_repository.path(),
+            "private Git mirror entry was not from the configured AUTOREV repository"
+        );
+        if is_scm_mirror_name(&item.filename) {
+            ensure!(
+                item.revisions
+                    .iter()
+                    .any(|item| item.revision == revision.as_str()),
+                "private Git mirror entry does not require the expected revision"
+            );
+        } else {
+            ensure!(
+                self.next_context_id.is_none(),
+                "revision coexistence requires a full Git mirror"
+            );
+        }
+        Ok(item)
     }
 
     pub(super) async fn probe(&self, cluster: &Cluster<'_>, pod: &str) -> Result<()> {
@@ -217,28 +251,31 @@ impl Mirror {
         })
     }
 
-    async fn head(&self, domain: i64, name: &LayerPath) -> Result<Option<CacheMetadata>> {
-        let key = CacheKey::new(domain, CacheClass::Download, name.as_str())?;
+    async fn head(&self, domain: i64, item: &PlannedDownload) -> Result<Option<CacheMetadata>> {
+        let key = CacheKey::planned_download(domain, item)?;
         Ok(self.client.head_download(&key, &self.token).await?)
     }
 
-    async fn absent(&self, domain: i64, item: &YoctoDownloadRequirement) -> Result<()> {
+    async fn absent(&self, domain: i64, item: &PlannedDownload) -> Result<()> {
         ensure!(
-            self.head(domain, &item.filename).await?.is_none(),
+            self.head(domain, item).await?.is_none(),
             "{} is already present in domain {domain}'s mirror",
-            item.filename
+            item.object_path
         );
         Ok(())
     }
 
-    async fn present(&self, domain: i64, item: &YoctoDownloadRequirement) -> Result<CacheMetadata> {
-        let meta = self.head(domain, &item.filename).await?.with_context(|| {
-            format!("{} is missing from domain {domain}'s mirror", item.filename)
+    async fn present(&self, domain: i64, item: &PlannedDownload) -> Result<CacheMetadata> {
+        let meta = self.head(domain, item).await?.with_context(|| {
+            format!(
+                "{} is missing from domain {domain}'s mirror",
+                item.object_path
+            )
         })?;
         ensure!(
             item.sha256.as_ref().is_none_or(|sha| *sha == meta.sha256),
             "mirror digest differs from the planned checksum for {}",
-            item.filename
+            item.object_path
         );
         Ok(meta)
     }
@@ -266,6 +303,17 @@ struct Audit {
 fn source(item: &YoctoDownloadRequirement) -> Result<Url> {
     Url::parse(item.source_uri.split(';').next().unwrap_or_default())
         .with_context(|| format!("invalid origin for {}", item.filename))
+}
+
+type DownloadObjects = BTreeMap<LayerPath, PlannedDownload>;
+
+fn planned_object<'a>(
+    objects: &'a DownloadObjects,
+    name: &LayerPath,
+) -> Result<&'a PlannedDownload> {
+    objects
+        .get(name)
+        .with_context(|| format!("no download object for {name}"))
 }
 
 fn downloads(plan: &ValidatedPlan) -> impl Iterator<Item = &YoctoDownloadRequirement> {
@@ -324,6 +372,25 @@ impl<'a, 'fixture> Acceptance<'a, 'fixture> {
             unresolved.1.revisions.is_empty() && unresolved.0.target != partial.0.target,
             "expected an unresolved seed and a separate target for the mixed fetch"
         );
+        let next = if let Some(id) = fixture.next_context_id {
+            let next = load(pool, id, name).await?;
+            let mut expected = unresolved.1.clone();
+            expected.revisions.clone_from(&next.1.revisions);
+            ensure!(
+                next.0.target == unresolved.0.target
+                    && next.1 == expected
+                    && next.1.revisions.len() == 1
+                    && next
+                        .1
+                        .revisions
+                        .get(&fixture.private_git.pn)
+                        .is_some_and(|revision| revision != &fixture.revision),
+                "next context must differ from the resolved context only by its private Git pin"
+            );
+            Some(next)
+        } else {
+            None
+        };
         for (ctx, inputs) in [&unresolved, &partial] {
             let domain = inputs.domain_id;
             ensure!(
@@ -337,7 +404,24 @@ impl<'a, 'fixture> Acceptance<'a, 'fixture> {
         let unit = fixture.private_git.pn.parse::<MultibuildName>()?;
         let (plan, _) =
             install_plan(self.cluster, self.storage, pool, &epoch, &fixed, run, &unit).await?;
-        self.success(fixture, &fixed, &plan).await?;
+        let objects = plan.output().download_objects()?;
+        self.success(fixture, &fixed, &plan, &objects).await?;
+
+        if let Some(next) = next {
+            let (plan, _) = exercise(
+                self.cluster,
+                self.storage,
+                pool,
+                &epoch,
+                &next,
+                Some(fixed.0.id),
+                &unit,
+            )
+            .await?;
+            let previous = planned_object(&objects, &fixture.private_git.filename)?;
+            self.revision_update(fixture, &next, &plan, previous)
+                .await?;
+        }
 
         let epoch = scheduler_epoch(self.db, elections, &partial.0).await?;
         unused_plan_target(pool, &partial.0).await?;
@@ -474,20 +558,13 @@ impl<'a, 'fixture> Acceptance<'a, 'fixture> {
         fixture: &Release,
         seed: &(Context, ContextInputs),
         plan: &ValidatedPlan,
+        objects: &DownloadObjects,
     ) -> Result<()> {
         image(plan)?;
         let domain = seed.1.domain_id;
         let public = fixture.public_tarball.archive(plan)?;
-        let private_git = fixture.private_git.requirement(plan)?;
+        let private_git = fixture.private_git(plan, &fixture.revision)?;
         let private_tarball = fixture.private_tarball.archive(plan)?;
-        let repo = source(private_git)?;
-        ensure!(
-            repo.scheme() == "git"
-                && repo.host_str() == fixture.private_repository.host_str()
-                && repo.port().unwrap_or(443) == fixture.private_repository.port().unwrap_or(443)
-                && repo.path() == fixture.private_repository.path(),
-            "private Git mirror entry was not from the configured AUTOREV repository"
-        );
         let uninative = downloads(plan)
             .find(|item| item.filename.as_str().starts_with("uninative/") && item.sha256.is_some())
             .context("online fixture did not plan uninative")?;
@@ -498,7 +575,9 @@ impl<'a, 'fixture> Acceptance<'a, 'fixture> {
             (uninative, false),
         ];
         for (item, _) in expected {
-            self.mirror.absent(domain, item).await?;
+            self.mirror
+                .absent(domain, planned_object(objects, &item.filename)?)
+                .await?;
         }
         let (task_id, receipt) = self.fetch(seed, None).await?;
         ensure!(
@@ -508,19 +587,63 @@ impl<'a, 'fixture> Acceptance<'a, 'fixture> {
         );
         let audit = read_audit(self.db.pool(), task_id, &receipt).await?;
         for (item, private) in expected {
-            self.verify_audit(&audit, domain, item, private).await?;
+            self.verify_audit(
+                &audit,
+                domain,
+                item,
+                planned_object(objects, &item.filename)?,
+                private,
+            )
+            .await?;
         }
 
-        // Check every required path through cachestore's real inherited mirror
-        // lookup. Replaying the old missing graph is not a no-op: a name-only
-        // hit does not prove a Git archive contains the pinned revision.
-        let mut checked = BTreeSet::new();
-        for item in downloads(plan) {
-            if checked.insert((&item.filename, &item.sha256)) {
-                self.mirror.present(domain, item).await?;
-            }
+        // Check every distinct cache object through the real inherited lookup.
+        for item in objects.values() {
+            self.mirror.present(domain, item).await?;
         }
         eprintln!("{} fetch={task_id}", seed.1.release);
+        Ok(())
+    }
+
+    async fn revision_update(
+        &self,
+        fixture: &Release,
+        seed: &(Context, ContextInputs),
+        plan: &ValidatedPlan,
+        previous: &PlannedDownload,
+    ) -> Result<()> {
+        image(plan)?;
+        let domain = seed.1.domain_id;
+        let revision = seed
+            .1
+            .revisions
+            .get(&fixture.private_git.pn)
+            .context("next context has no private Git pin")?;
+        let item = fixture.private_git(plan, revision)?;
+        let objects = plan.output().download_objects()?;
+        let current = planned_object(&objects, &item.filename)?;
+        ensure!(
+            previous.object_path != current.object_path,
+            "changing the Git revision did not change the cache key"
+        );
+        let before = self.mirror.present(domain, previous).await?;
+        self.mirror.absent(domain, current).await?;
+
+        let (task_id, receipt) = self.fetch(seed, None).await?;
+        ensure!(
+            receipt.downloads == 1 && receipt.failures.is_empty(),
+            "revision fetch {task_id} did not fetch just the new Git object: {} downloads, {:?}",
+            receipt.downloads,
+            receipt.failures
+        );
+        let audit = read_audit(self.db.pool(), task_id, &receipt).await?;
+        self.verify_audit(&audit, domain, item, current, true)
+            .await?;
+        ensure!(
+            self.mirror.present(domain, previous).await? == before,
+            "fetching the new Git object changed the previous object's metadata"
+        );
+        eprintln!("{} revision_fetch={task_id}", seed.1.release);
         Ok(())
     }
 
@@ -535,7 +658,11 @@ impl<'a, 'fixture> Acceptance<'a, 'fixture> {
         let checksum = fixture.checksum.archive(plan)?;
         let not_found = fixture.not_found.archive(plan)?;
         let good = fixture.partial_success.archive(plan)?;
-        for item in [checksum, not_found, good] {
+        let objects = plan.output().download_objects()?;
+        let checksum = planned_object(&objects, &checksum.filename)?;
+        let not_found = planned_object(&objects, &not_found.filename)?;
+        let good_object = planned_object(&objects, &good.filename)?;
+        for item in [checksum, not_found, good_object] {
             self.mirror.absent(domain, item).await?;
         }
         let (task_id, receipt) = self.fetch(seed, Some(fixture)).await?;
@@ -558,12 +685,13 @@ impl<'a, 'fixture> Acceptance<'a, 'fixture> {
             ensure!(
                 !audit
                     .iter()
-                    .any(|row| row.filename == item.filename.as_str()),
+                    .any(|row| row.filename == item.object_path.as_str()),
                 "failed file {} was audited",
-                item.filename
+                item.object_path
             );
         }
-        self.verify_audit(&audit, domain, good, false).await?;
+        self.verify_audit(&audit, domain, good, good_object, false)
+            .await?;
         eprintln!("{} mixed_fetch={task_id}", seed.1.release);
         Ok(())
     }
@@ -605,15 +733,16 @@ impl<'a, 'fixture> Acceptance<'a, 'fixture> {
         audit: &[Audit],
         domain: i64,
         item: &YoctoDownloadRequirement,
+        object: &PlannedDownload,
         private: bool,
     ) -> Result<()> {
-        let file = item.filename.as_str();
+        let file = object.object_path.as_str();
         let row = audit
             .iter()
             .find(|row| row.filename == file)
             .with_context(|| format!("fetch has no audit row for {file}"))?;
         let expected = source(item)?;
-        let meta = self.mirror.present(domain, item).await?;
+        let meta = self.mirror.present(domain, object).await?;
         ensure!(
             row.domain_id == domain
                 && row.private == private

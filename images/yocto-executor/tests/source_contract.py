@@ -86,7 +86,10 @@ def source_contract(contract, stock):
     assert filename.startswith("git2_"), required
     assert required["revisions"] == [{"revision": old, "branch": "main"}], required
     selection = {pn: [required]}
-    invoke("source-old-fetch", "fetch", proxy=proxy, downloads=selection)
+    fetched, log = invoke("source-old-fetch", "fetch", proxy=proxy, downloads=selection)
+    assert not fetched["failures"], (fetched, log)
+    [original] = fetched["downloads"]
+    assert original["filename"] == filename, fetched
     shutil.copyfile(contract.scratch / "source-old-fetch/downloads" / filename, mirror / filename)
     before = hashlib.sha256((mirror / filename).read_bytes()).hexdigest()
     assert not plan_downloads("source-old-hit", mirror=mirror)
@@ -140,6 +143,32 @@ def source_contract(contract, stock):
     assert resolved["revisions"] == {"obsr-mixed": new}, resolved
     dynamic.unlink()
     fixed.unlink()
+
+    git("branch", "other", new)
+    sibling_pn = "obsr-refresh-other"
+    sibling = recipes / f"{sibling_pn}.bb"
+    sibling_uri = uri.replace("branch=main", "branch=other")
+    sibling.write_text(common + f'SRC_URI = "{sibling_uri}"\nSRCREV = "{new}"\n')
+    union_targets = [*target, f"{sibling_pn}:fetch"]
+    plan, _ = invoke("source-union-plan", targets=union_targets)
+    selection = {
+        unit["pn"]: unit["downloads"] for unit in plan["units"] if unit["pn"] in {pn, sibling_pn}
+    }
+    assert selection[pn] == [required], selection
+    [other] = selection[sibling_pn]
+    assert other["filename"] == filename, selection
+    assert other["revisions"] == [{"revision": new, "branch": "other"}], selection
+    fetched, log = invoke("source-union-fetch", "fetch", targets=union_targets, proxy=proxy,
+                          downloads=selection)
+    assert not fetched["failures"], (fetched, log)
+    [union] = fetched["downloads"]
+    assert union["filename"] == filename and union["source_uri"] in {uri, other["source_uri"]}, fetched
+    union_mirror = contract.scratch / "source-union-mirror"
+    shutil.copytree(contract.mirror, union_mirror, copy_function=os.link)
+    shutil.copyfile(contract.scratch / "source-union-fetch/downloads" / filename,
+                    union_mirror / filename)
+    plan, _ = invoke("source-union-hit", targets=union_targets, mirror=union_mirror)
+    assert all(not unit.get("downloads") for unit in plan["units"]), plan
 
     # Exercise BitBake's native PREMIRRORS rule without an external network.
     # The FETCHCMD transport fixture only serves the exact HTTPS path.

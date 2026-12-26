@@ -20,10 +20,7 @@ use obsr_model::{
     types::Sha256,
     yocto::{LayerPath, YoctoFetchOutput},
 };
-use obsr_storage_client::{
-    cache::{CacheClass, CacheKey},
-    v1::repr_digest_header,
-};
+use obsr_storage_client::v1::repr_digest_header;
 use reqwest::{StatusCode, header};
 use rustix::{
     fs::{self, Mode, OFlags, ResolveFlags},
@@ -41,6 +38,7 @@ use super::{RETRY_DELAY, SMALL_REQUEST_TIMEOUT, TransferClient, TransferMode, re
 use crate::{
     job::PACK_PATH,
     output::{DiffLimits, OutputError, TARGET_LIMIT, pack_attribution},
+    transfer::is_native_download_path,
 };
 
 pub(crate) const OUTPUT_TOO_LARGE: i32 = 42;
@@ -398,7 +396,7 @@ fn read_output(dir: &impl AsFd, name: &str, limit: usize) -> Result<Vec<u8>> {
 }
 
 fn open_download(dir: &File, name: &LayerPath, limit: u64) -> Result<(File, u64)> {
-    CacheKey::new(1, CacheClass::Download, name.as_str()).map_err(|_| SendOutputError::Invalid)?;
+    ensure!(is_native_download_path(name), SendOutputError::Invalid);
     let (file, size) = open_regular(dir, name.as_str())?;
     ensure!(size <= limit, SendOutputError::TooLarge);
     Ok((file, size))
@@ -544,9 +542,12 @@ mod tests {
         std::fs::create_dir(path.join("git2"))?;
         std::fs::write(path.join("nested/source.tar"), b"abc")?;
         std::fs::write(path.join("git2/source.tar"), b"abc")?;
+        let git_archive: LayerPath = "git2_example.org.repo.tar.gz".parse()?;
+        std::fs::write(path.join(git_archive.as_str()), b"git")?;
         std::fs::write(path.join("source.tar.done"), b"abc")?;
         std::fs::write(path.join("source.tar.lock"), b"abc")?;
         std::fs::write(path.join("source.tar.tmp"), b"abc")?;
+        std::fs::write(path.join("source.tar.partial"), b"abc")?;
         std::os::unix::fs::symlink("nested", path.join("dirlink"))?;
         std::os::unix::fs::symlink("nested/source.tar", path.join("filelink"))?;
         let dir = File::open(path)?;
@@ -555,6 +556,7 @@ mod tests {
             "source.tar.done",
             "source.tar.lock",
             "source.tar.tmp",
+            "source.tar.partial",
             "dirlink/source.tar",
             "filelink",
             "nested",
@@ -563,6 +565,10 @@ mod tests {
             assert_eq!(exit_code(&error), Some(INVALID_OUTPUT), "{path}");
         }
         assert!("../source.tar".parse::<LayerPath>().is_err());
+        let (mut archive, _) = open_download(&dir, &git_archive, 3)?;
+        let mut content = [0; 3];
+        archive.read_exact(&mut content)?;
+        assert_eq!(&content, b"git");
         let name: LayerPath = "nested/source.tar".parse()?;
         let error = open_download(&dir, &name, 2).unwrap_err();
         assert_eq!(exit_code(&error), Some(OUTPUT_TOO_LARGE));

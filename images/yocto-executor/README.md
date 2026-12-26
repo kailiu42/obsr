@@ -73,6 +73,10 @@ the runner's numeric exit status on the serial console before shutting down.
   once even if multiple recipes share them. A recipe failure does not stop
   other recipes or change the report's exit code. Only the regular files listed
   in the result can be collected from `/obsr/work/downloads`.
+  A shared Git archive keeps its BitBake filename and is listed only if its
+  final contents satisfy every requested revision and branch. For versioned
+  non-Git archives the runner relies on BitBake's native fetch for one set of
+  revision constraints; it rejects different sets for the same filename.
   The runner rejects `gitsm://`: its
   implicit submodules are not declared in `SRC_URI` and cannot be enumerated
   from metadata in the offline planner.
