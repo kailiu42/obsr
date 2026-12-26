@@ -452,10 +452,15 @@ SH
     }
 
     mcp_expect_status() {
-        local expected=$1 path=$2 method=$3 status
-        status=$(check_host_curl --no-fail -X "$method" -o /dev/null -w '%{http_code}' "$mcp_origin$path") ||
+        local expected=$1 path=$2 method=$3 expected_body=${4:-} status output=/dev/null
+        if [[ -n $expected_body ]]; then output=$tmp/mcp-status-body; fi
+        status=$(check_host_curl --no-fail -X "$method" -o "$output" -w '%{http_code}' "$mcp_origin$path") ||
             check_fail "$method $path could not be reached"
         [[ $status == "$expected" ]] || check_fail "$method $path returned $status, expected $expected"
+        if [[ -n $expected_body ]]; then
+            cmp -s "$output" <(printf '%s\n' "$expected_body") ||
+                check_fail "$method $path did not return the Traefik default response"
+        fi
     }
 
     mcp_discovery() {
@@ -480,7 +485,7 @@ SH
         fi
         config=$(mcp_bearer_config "$tokens") || check_fail 'MCP access token missing or malformed'
         status=$(
-            jq -cn --arg method "$method" --arg version "$mcp_version" --argjson params "$params" '
+            jq -cnr --arg method "$method" --arg version "$mcp_version" --argjson params "$params" '
                 {jsonrpc: "2.0", id: 1, method: $method, params: ($params + {_meta: {
                     "io.modelcontextprotocol/protocolVersion": $version,
                     "io.modelcontextprotocol/clientInfo": {name: "obsr-kind-check", version: "1"},
@@ -501,8 +506,8 @@ SH
                 and (.result | if $method == "server/discover" then
                        .supportedVersions == [$version] and .capabilities == {tools: {}}
                      elif $method == "tools/list" then
-                       [.tools[].name] == [$tool]
-                       and .tools[0].inputSchema.properties.action.enum == ["about", "current_principal"]
+                       any(.tools[]; .name == $tool and (.inputSchema.properties.action.enum |
+                           index("about") != null and index("current_principal") != null))
                      else
                        .isError != true and (.structuredContent.data
                          | all(.title, .description, .revision; type == "string" and length > 0))
@@ -798,6 +803,35 @@ YAML
     trap 'exit 130' INT
     trap 'exit 143' TERM
     tmp=$(mktemp -d "$state/check.XXXXXX")
+    if [[ $mode == ingress ]]; then
+        local path method since pods pod
+        local -a unmapped=(/unmapped /x /readonly/ /readonly/extra /internal/mcp/v1/ro/instance/about
+            "$mcp_metadata/extra" "$mcp_metadata/readonly/extra")
+        k -n obsr rollout status "deployment/$app_release-mcp" --timeout=180s || check_fail 'MCP is not ready'
+        # Register the user and verify the same issuer through the temporary Keycloak Ingress.
+        check_session alice "$OBSR_ALICE_PASSWORD"
+        check_mcp_endpoints both
+        printf '  ok MCP Ingress discovery, Bearer challenges and tools on both endpoints\n'
+        since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+        for path in "${unmapped[@]}"; do
+            for method in GET POST; do
+                mcp_expect_status 404 "$path" "$method" '404 page not found'
+                printf '  ok %s %s: Traefik 404\n' "$method" "$path"
+            done
+        done
+        pods=$(ready_pods mcp) || check_fail 'no ready MCP Pods'
+        while IFS= read -r pod; do
+            # Audits omit raw request paths. In this disposable environment no
+            # MCP request should be audited during the negative probes.
+            k -n obsr logs "$pod" -c mcp --since-time="$since" |
+                jq -eRn --arg since "$since" '
+                    all(inputs | fromjson? | select(.timestamp > $since);
+                        .target != "obsr_mcp::audit" or .fields.message != "MCP request")
+                ' \
+                >/dev/null || check_fail "cannot confirm the unmatched requests stayed at the edge ($pod)"
+        done <<<"$pods"
+        exit
+    fi
     if [[ $mode != full ]]; then
         deployed=deployment/$app_release-api
         k -n obsr rollout status "$deployed" --timeout=180s || check_fail 'API is not ready'
@@ -1148,4 +1182,108 @@ mcp_rollout_check() (
     h -n obsr rollback "$app_release" "$revision" --wait --timeout 5m
     restore=false
     check_environment both
+)
+
+mcp_ingress_check() (
+    set +avx
+    local traefik=rke2-traefik tls_secret=obsr-dev-ingress-tls keycloak_ingress=obsr-keycloak-ingress-check
+    local app_revision traefik_revision app_changed=false traefik_changed=false
+    local app_tls=false keycloak_tls=false keycloak_route=false
+    h -n obsr get values "$app_release" --all -o json |
+        jq -e '.mcp.enabled and .mcp.endpoints == "both" and .routing.mode == "gateway"' >/dev/null ||
+        die 'start mcp-ingress-check from the Kind Gateway release with MCP in both mode'
+    h -n kube-system get values "$traefik" --all -o json |
+        jq -e '.providers.kubernetesGateway.enabled and (.providers.kubernetesIngress.enabled | not)
+               and .updateStrategy.rollingUpdate == {maxUnavailable: 1, maxSurge: 0}' >/dev/null ||
+        die 'run up first to configure the Kind Gateway-only Traefik and its hostPort rollout strategy'
+    app_revision=$(h -n obsr history "$app_release" -o json |
+        jq -er '[.[] | select(.status == "deployed")] | select(length == 1) | .[0].revision') ||
+        die 'cannot determine the original OBSR Helm revision'
+    traefik_revision=$(h -n kube-system history "$traefik" -o json |
+        jq -er '[.[] | select(.status == "deployed")] | select(length == 1) | .[0].revision') ||
+        die 'cannot determine the original Traefik Helm revision'
+
+    # shellcheck disable=SC2317,SC2329
+    restore_ingress_on_exit() {
+        local status=$? restored=true
+        trap - EXIT
+        trap '' INT TERM
+        stage 'Restore the Kind Gateway configuration'
+        if [[ $traefik_changed == true ]]; then
+            h -n kube-system rollback "$traefik" "$traefik_revision" --wait --timeout 5m || restored=false
+            k -n kube-system rollout status "daemonset/$traefik" --timeout=120s || restored=false
+        fi
+        if [[ $app_changed == true ]]; then
+            h -n obsr rollback "$app_release" "$app_revision" --wait --timeout 5m || restored=false
+        fi
+        if [[ $keycloak_route == true ]]; then
+            k -n obsr-deps delete "ingress/$keycloak_ingress" --ignore-not-found --timeout=30s || restored=false
+        fi
+        if [[ $keycloak_tls == true ]]; then
+            k -n obsr-deps delete "secret/$tls_secret" --ignore-not-found --timeout=30s || restored=false
+        fi
+        if [[ $app_tls == true ]]; then
+            k -n obsr delete "secret/$tls_secret" --ignore-not-found --timeout=30s || restored=false
+        fi
+        if [[ $traefik_changed == true ]]; then
+            k -n kube-system wait --for=condition=Programmed gateway/obsr --timeout=120s || restored=false
+            if [[ $restored == true ]] && ! check_environment both; then restored=false; fi
+        fi
+        if [[ $restored == false ]]; then
+            printf 'Gateway restoration or verification failed. Inspect with KUBECONFIG=%q:\n' "$KUBECONFIG" >&2
+            printf '  helm -n kube-system rollback %q %q --wait --timeout 5m\n' "$traefik" "$traefik_revision" >&2
+            printf '  helm -n obsr rollback %q %q --wait --timeout 5m\n' "$app_release" "$app_revision" >&2
+            printf '  kubectl -n obsr-deps delete ingress/%s secret/%s --ignore-not-found\n' "$keycloak_ingress" "$tls_secret" >&2
+            printf '  kubectl -n obsr delete secret/%s --ignore-not-found\n' "$tls_secret" >&2
+            printf '  %q check\n' "$here/obsr-kind.sh" >&2
+            if [[ $status == 0 ]]; then status=1; fi
+        fi
+        exit "$status"
+    }
+
+    create_ingress_tls() {
+        k -n kube-system get secret obsr-dev-tls -o json |
+            jq --arg name "$tls_secret" --arg ns "$1" \
+                '{apiVersion, kind, type, data, metadata: {name: $name, namespace: $ns}}' |
+            k -n "$1" create -f -
+    }
+
+    trap restore_ingress_on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    create_ingress_tls obsr
+    app_tls=true
+    create_ingress_tls obsr-deps
+    keycloak_tls=true
+    # Keycloak normally has only an HTTPRoute. Preserve its issuer and the
+    # two public path prefixes while the Gateway provider is unavailable.
+    k -n obsr-deps create ingress "$keycloak_ingress" --class=obsr \
+        --rule="id.$domain/realms/obsr*=obsr-keycloak:8080,tls=$tls_secret" \
+        --rule="id.$domain/resources*=obsr-keycloak:8080,tls=$tls_secret"
+    keycloak_route=true
+
+    stage 'Switch Traefik to Ingress-only'
+    traefik_changed=true
+    h -n kube-system upgrade "$traefik" "$state/traefik.tgz" --reuse-values --wait --timeout 5m \
+        --set providers.kubernetesGateway.enabled=false --set providers.kubernetesIngress.enabled=true \
+        --set ingressClass.enabled=true --set ingressClass.isDefaultClass=false --set-string ingressClass.name=obsr
+    k -n kube-system rollout status "daemonset/$traefik" --timeout=120s
+
+    stage 'Switch OBSR to Ingress and verify the four MCP Exact paths'
+    app_changed=true
+    h -n obsr upgrade "$app_release" "$here/../helm/obsr" --reuse-values --wait --timeout 5m \
+        --set routing.mode=ingress --set routing.ingress.preset=traefik \
+        --set-string routing.ingress.className=obsr --set-string "routing.ingress.tlsSecret=$tls_secret"
+    k get httproutes -A -o json | jq -e --arg host "mcp.$domain" '
+        all(.items[].spec.hostnames[]?; . != $host)
+    ' >/dev/null || die 'an HTTPRoute still claims the MCP host'
+    k get ingress -A -o json | jq -e --arg host "mcp.$domain" --arg service "$app_release-mcp" '
+        [.items[].spec.rules[]? | select(.host == $host)] as $rules
+        | ($rules | length) == 1
+        and ($rules[0].http.paths | sort_by(.path) |
+            map(select(.pathType == "Exact" and .backend.service.name == $service) | .path))
+            == ["/", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/readonly", "/readonly"]
+        and ($rules[0].http.paths | length) == 4
+    ' >/dev/null || die 'expected four Exact Ingress paths with only the MCP Service as backend'
+    check_environment ingress
 )

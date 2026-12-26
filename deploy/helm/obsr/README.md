@@ -711,6 +711,14 @@ route yourself, use the same exact paths; do not expose a catch-all prefix.
 The internal API mTLS Service on TCP 8443 and the MCP admin listener on TCP
 9464 are never public route backends.
 
+Reserve the MCP hostname on its entry point across **all** routing
+providers, not just the resources rendered by this chart. On Traefik 3.8
+and later, a Gateway listener on the same entry point (including a wildcard
+listener) can take over requests that match no Ingress path and return 421
+instead of 404 ([Traefik #14386](https://github.com/traefik/traefik/issues/14386)).
+Use Ingress-only on that entry point or put the overlapping Gateway listener
+on a separate entry point. Do not add a catch-all route to MCP.
+
 Preserve the `Authorization` and MCP headers, and disable caching, retries,
 and SSE buffering on this host. The Gateway request timeout defaults to 60s;
 keep the edge deadline above the service's 30s maximum request budget. The

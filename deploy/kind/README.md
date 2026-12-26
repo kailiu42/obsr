@@ -182,6 +182,7 @@ a Helm rollback preserve the cursor key.
 ```sh
 deploy/kind/obsr-kind.sh check
 deploy/kind/obsr-kind.sh mcp-rollout-check
+deploy/kind/obsr-kind.sh mcp-ingress-check
 ```
 
 When MCP is deployed, `check` verifies discovery, audience isolation,
@@ -193,6 +194,16 @@ then restores the original Helm revision. It verifies `osc` access to
 `/source` and Web UI login at each step, and attempts to restore the
 original revision if interrupted or a check fails. Run it only against a
 development release you can interrupt; do not deploy concurrently.
+
+`mcp-ingress-check` starts from Gateway mode with both endpoints enabled.
+Rerun `up` first on older clusters to configure the Traefik DaemonSet rollout.
+The check temporarily switches Traefik to Ingress-only, provides a temporary
+Keycloak Ingress on the same issuer URL, and checks the four Exact MCP paths
+and edge-generated 404s for unmatched paths. It restores both Helm releases
+even on failure and verifies Gateway access again. Use a disposable cluster:
+traffic is briefly interrupted, and you must not deploy concurrently.
+With both providers enabled, a wildcard Gateway listener can return 421
+for otherwise unmatched Ingress paths ([Traefik #14386](https://github.com/traefik/traefik/issues/14386)).
 
 ## Signer access to the Kubernetes API
 

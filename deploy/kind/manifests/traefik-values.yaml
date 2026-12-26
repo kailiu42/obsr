@@ -4,6 +4,13 @@ versionOverride: v3.8.1
 deployment:
   kind: DaemonSet
 
+# A second pod cannot bind the same host ports on the single Kind node.
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+    maxSurge: 0
+
 tolerations:
   - key: node-role.kubernetes.io/control-plane
     operator: Exists
