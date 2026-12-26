@@ -37,7 +37,8 @@ pub use download::{
 pub use logs::{LiveLog, LogEntry, LogSelect, LogService};
 pub use published::{PublishedDownload, PublishedListEntry, PublishedRepos};
 pub use repository_binaries::{
-    RepositoryBinaries, RepositoryChange, RepositoryUploadOptions, UploadStream,
+    ParseRepositoryVersionError, RepositoryBinaries, RepositoryChange, RepositoryUpload,
+    RepositoryUploadOptions, RepositoryUploadSet, RepositoryVersion, UploadStream,
 };
 pub use signing::{KeyOwner, ProjectKey, PublicKeyInfo, SigningError, SigningKeys};
 pub use worker_components::{WorkerComponent, WorkerComponentCrate, WorkerComponentStatus};

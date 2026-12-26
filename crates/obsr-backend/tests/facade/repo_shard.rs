@@ -1,10 +1,12 @@
 use std::error::Error;
 use std::time::{Duration, UNIX_EPOCH};
 
+use bytes::Bytes;
+use futures_util::stream;
 use obsr_backend::testing::{TestRepoShard, TestSourceStore};
 use obsr_backend::{
     Backend, BackendErrorKind, BuildResults, ByteRange, ContentRange, Download, LogSelect,
-    LogService,
+    LogService, RepositoryBinaries, RepositoryUploadOptions, RepositoryVersion, UploadStream,
 };
 use obsr_db::testing::{TestDb, TestRedis};
 use obsr_model::types::FileName;
@@ -196,6 +198,96 @@ async fn reads_package_and_repository_binaries_with_ranges() {
     assert_eq!(file.name, resolved);
     assert_download(file.download, b"oaded", Some(partial)).await;
     db.close().await;
+}
+
+#[tokio::test]
+async fn serializes_conditional_and_unconditional_upload_changes() -> anyhow::Result<()> {
+    let (fixture, repo) = start().await;
+    let Fixture {
+        db, backend, prpa, ..
+    } = fixture;
+    let build: FileName = ARTIFACT.parse()?;
+    repo.put_repository_binary(&prpa, &build, b"built".as_slice());
+
+    let initial = backend.repository_uploads(&prpa).await?;
+    assert_eq!(initial.version, RepositoryVersion::EMPTY);
+    assert!(initial.files.is_empty(), "build results are not uploads");
+
+    let first = "first.rpm".parse()?;
+    let second = "second.rpm".parse()?;
+    let upload =
+        |bytes| -> UploadStream { Box::pin(stream::iter([Ok(Bytes::from_static(bytes))])) };
+    let (first_result, second_result) = tokio::join!(
+        backend.put_repository_binary_if(
+            &prpa,
+            &first,
+            upload(b"first"),
+            RepositoryUploadOptions::default(),
+            initial.version,
+        ),
+        backend.put_repository_binary_if(
+            &prpa,
+            &second,
+            upload(b"second"),
+            RepositoryUploadOptions::default(),
+            initial.version,
+        ),
+    );
+    let (winner, change, stale) = match (first_result, second_result) {
+        (Ok(change), Err(stale)) => (first, change, stale),
+        (Err(stale), Ok(change)) => (second, change, stale),
+        results => anyhow::bail!("exactly one conditional upload should succeed: {results:?}"),
+    };
+    let version = change.version.expect("a successful write has a version");
+    assert_eq!(
+        stale.kind(),
+        BackendErrorKind::PreconditionFailed { current: version }
+    );
+    let current = backend.repository_uploads(&prpa).await?;
+    assert_eq!(current.version, version);
+    assert!(matches!(current.files.as_slice(), [file] if file.name == winner));
+
+    let mut options = RepositoryUploadOptions::default();
+    options.wipe = true;
+    let legacy: FileName = "legacy.rpm".parse()?;
+    let replaced = backend
+        .put_repository_binary(&prpa, &legacy, upload(b"legacy"), options)
+        .await?;
+    let current = backend.repository_uploads(&prpa).await?;
+    assert_eq!(
+        current.version.to_string(),
+        "\"501e92addca70e9dd68c3b90bc8c33595541c3c1a029df4ae175b1ff8f20cdf0\"",
+    );
+    assert_eq!(replaced.version, Some(current.version));
+    let [file] = current.files.as_slice() else {
+        anyhow::bail!("wipe must leave only the uploaded file");
+    };
+    assert_eq!(file.name, legacy);
+    assert_eq!(
+        file.sha256.as_str(),
+        "c49fea7425fa7f8699897a97c159c6690267d9003bb78c53fafa8fc15c325d84",
+    );
+    assert_eq!(file.size, 6);
+    let download = backend.open_repository_file(&prpa, &legacy, None).await?;
+    assert_download(download.download, b"legacy", None).await;
+
+    let stale = backend
+        .delete_repository_binary_if(&prpa, &legacy, version)
+        .await
+        .expect_err("the unconditional write invalidated the previous snapshot");
+    assert_eq!(
+        stale.kind(),
+        BackendErrorKind::PreconditionFailed {
+            current: current.version
+        }
+    );
+    let removed = backend.delete_repository_binary(&prpa, &legacy).await?;
+    assert_eq!(removed.version, Some(initial.version));
+    assert_eq!(backend.repository_uploads(&prpa).await?, initial);
+    let download = backend.open_repository_file(&prpa, &build, None).await?;
+    assert_download(download.download, b"built", None).await;
+    db.close().await;
+    Ok(())
 }
 
 #[tokio::test]

@@ -17,6 +17,8 @@ use reqwest::header::HeaderName;
 use thiserror::Error;
 use tonic::{Code, Status, transport};
 
+use crate::RepositoryVersion;
+
 /// Controls and reads builds through PostgreSQL and repository shards.
 #[derive(Debug, Clone)]
 pub struct Backend {
@@ -80,6 +82,11 @@ pub enum BackendErrorKind {
     NotFound,
     /// The upload exceeded the request size limit.
     PayloadTooLarge,
+    /// The repository upload set did not match the expected version.
+    PreconditionFailed {
+        /// The current version reported by the shard.
+        current: RepositoryVersion,
+    },
     /// The requested byte range did not select any bytes.
     RangeNotSatisfiable {
         /// The representation length, if provided by the shard.
@@ -106,6 +113,13 @@ impl BackendError {
                 StatusCode::BAD_REQUEST => BackendErrorKind::InvalidInput,
                 StatusCode::NOT_FOUND => BackendErrorKind::NotFound,
                 StatusCode::PAYLOAD_TOO_LARGE => BackendErrorKind::PayloadTooLarge,
+                StatusCode::PRECONDITION_FAILED => {
+                    error.etag().map_or(BackendErrorKind::Internal, |current| {
+                        BackendErrorKind::PreconditionFailed {
+                            current: RepositoryVersion::from_wire(current),
+                        }
+                    })
+                }
                 StatusCode::RANGE_NOT_SATISFIABLE => BackendErrorKind::RangeNotSatisfiable {
                     complete_length: match error.content_range() {
                         Some(ContentRange::Unsatisfied { complete_length }) => {

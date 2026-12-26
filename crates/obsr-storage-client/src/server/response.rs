@@ -8,14 +8,15 @@ use axum::response::{IntoResponse, Response};
 use obsr_model::types::{Md5, Sha256};
 use obsr_proto::dataplane::REPR_DIGEST;
 
-use crate::v1::{ByteRange, ContentRange, ErrorBody, repr_digest_header};
+use crate::v1::{ByteRange, ContentRange, ErrorBody, RepositoryVersion, repr_digest_header};
 
-/// An HTTP error with the v1 JSON envelope and an optional protocol-specific header.
+/// An HTTP error with the v1 JSON envelope and optional protocol-specific headers.
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     body: ErrorBody,
     content_range: Option<ContentRange>,
+    etag: Option<RepositoryVersion>,
 }
 
 impl ApiError {
@@ -28,6 +29,7 @@ impl ApiError {
                 message: message.into(),
             },
             content_range: None,
+            etag: None,
         }
     }
 
@@ -35,6 +37,13 @@ impl ApiError {
     #[must_use]
     pub fn into_parts(self) -> (StatusCode, ErrorBody) {
         (self.status, self.body)
+    }
+
+    /// Attaches the current repository upload version to the error response.
+    #[must_use]
+    pub fn with_etag(mut self, version: RepositoryVersion) -> Self {
+        self.etag = Some(version);
+        self
     }
 
     fn with_content_range(mut self, range: ContentRange) -> Self {
@@ -50,6 +59,11 @@ impl IntoResponse for ApiError {
             response
                 .headers_mut()
                 .insert(header::CONTENT_RANGE, protocol_value(range.to_string()));
+        }
+        if let Some(etag) = self.etag {
+            response
+                .headers_mut()
+                .insert(header::ETAG, protocol_value(etag.to_string()));
         }
         response
     }

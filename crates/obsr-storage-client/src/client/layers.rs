@@ -173,6 +173,7 @@ impl RunnerClient {
             status,
             body,
             content_range: None,
+            etag: None,
         })
         .into())
     }
