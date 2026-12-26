@@ -1,5 +1,8 @@
 {{- if .Values.planner.enabled }}
 {{- $planner := .Values.planner }}
+{{- if gt (int64 $planner.diffFileBytes) (int64 $planner.diffTotalBytes) }}
+  {{- fail "planner.diffFileBytes must not exceed planner.diffTotalBytes" }}
+{{- end }}
 {{- $context := dict "root" . "component" "planner" "dependencies" (list "database") }}
 {{- $name := include "obsr.planner.account" . }}
 {{- $db := (include "obsr.configData" $context | fromYaml).database | default dict }}

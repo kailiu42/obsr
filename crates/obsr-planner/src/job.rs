@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::{
     config::{number, required},
-    output::DiffLimits,
+    output::{DiffLimits, SIGDATA_TAR_LIMIT},
     pvc,
 };
 
@@ -44,6 +44,8 @@ const ROLES: [&str; 3] = ["prepare", "proxy", "send"];
 const POLL: Duration = Duration::from_secs(1);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 const GRACE: u64 = 5;
+const MIB: usize = 1024 * 1024;
+pub(crate) const PACK_PATH: &str = "/obsr/pack";
 
 pub(crate) struct JobConfig {
     pub(crate) namespace: String,
@@ -317,6 +319,7 @@ impl JobClient {
                 false,
             ),
             empty_dir("previous", "1Gi", false),
+            pack_volume(self.config.diff_limits.total_bytes),
             empty_dir("bitbake-meta", "1Mi", true),
             empty_dir("sockets", "16Mi", true),
             empty_dir("downloads", "1Mi", false),
@@ -359,6 +362,7 @@ impl JobClient {
             vec![
                 mount("out", "/obsr/out", true),
                 mount("work", "/obsr/work", true),
+                mount("pack", PACK_PATH, false),
             ],
         );
         send["env"]
@@ -929,6 +933,11 @@ pub(crate) fn empty_dir(name: &str, size: &str, memory: bool) -> Value {
     volume
 }
 
+fn pack_volume(diff_total_bytes: usize) -> Value {
+    let mib = (SIGDATA_TAR_LIMIT + diff_total_bytes + MIB).div_ceil(MIB);
+    empty_dir("pack", &format!("{mib}Mi"), false)
+}
+
 pub(crate) fn ca_volume() -> Value {
     json!({"name": "transfer-ca", "configMap": {
         "name": CA, "defaultMode": 0o444, "items": [{"key": "ca.crt", "path": "ca.crt"}],
@@ -1115,6 +1124,16 @@ fn normalize_pod_template(actual: &mut Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_volume_rounds_up_the_disk_budget_including_headroom() {
+        for (diff, size) in [(MIB, "66Mi"), (MIB + 1, "67Mi"), (256 * MIB, "321Mi")] {
+            assert_eq!(
+                pack_volume(diff),
+                json!({"name": "pack", "emptyDir": {"sizeLimit": size}})
+            );
+        }
+    }
 
     #[test]
     fn bitbake_gets_only_the_fixed_mounts_and_the_context_trees() {

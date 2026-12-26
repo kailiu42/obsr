@@ -332,8 +332,17 @@ do not run a second controller for the same deployment.
   for PostgreSQL, the API server and DNS in `planner.controllerEgress`.
 - `planner.diffFileBytes` (default 1 MiB) and `planner.diffTotalBytes`
   (default 64 MiB) bound individual BitBake sigdata diffs and the complete
-  uncompressed diff archive per plan, including tar overhead. Both the
-  upload container and the controller enforce these limits.
+  uncompressed diff archive per plan, including tar overhead. Set
+  `0 < diffFileBytes <= diffTotalBytes <= 256 MiB`. Both the upload
+  container and the controller enforce these limits. The upload container
+  keeps its 256 MiB memory limit and uses node-local disk for temporary
+  archives: budget `64 MiB + diffTotalBytes + 1 MiB`, rounded up to the
+  next whole MiB, per active upload.
+- The controller still buffers uploads in memory. Size
+  `planner.resources` for approximately
+  `slots × (planLimit + 64 MiB + 2 × diffTotalBytes) + baseline`,
+  where `planLimit` is the plan size cap (16 MiB by default) and the
+  baseline covers the controller and other overhead.
 
 The controller will not claim tasks if its admission, RBAC, runtime, storage
 or network isolation checks fail. A controller restart removes leftover

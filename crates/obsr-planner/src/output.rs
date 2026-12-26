@@ -1,10 +1,11 @@
 //! Validate reports and exchange bounded BitBake attribution archives.
 
 use std::{
+    cell::LazyCell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::fd::AsFd,
     path::Path,
 };
@@ -30,6 +31,7 @@ pub(crate) const TARGET_LIMIT: usize = 64 * 1024;
 pub(crate) const SIGDATA_TAR_LIMIT: usize = 64 * 1024 * 1024;
 pub(crate) const PREVIOUS_COMPRESSED_LIMIT: usize = SIGDATA_TAR_LIMIT + 1024 * 1024;
 const ARCHIVE_FILE_LIMIT: usize = 16_384;
+const MAX_DIFF_BYTES: usize = 256 * 1024 * 1024;
 const BLOCK: usize = 512;
 const LONG_NAME_RECORD: &str = "././@LongLink";
 const LONG_NAME_FILE: &str = "sigdata-file";
@@ -58,9 +60,20 @@ impl Default for DiffLimits {
 impl DiffLimits {
     pub(crate) fn from_env() -> Result<Self> {
         let defaults = Self::default();
+        Self::checked(
+            config::number("DIFF_FILE_BYTES", defaults.file_bytes)?,
+            config::number("DIFF_TOTAL_BYTES", defaults.total_bytes)?,
+        )
+    }
+
+    fn checked(file_bytes: usize, total_bytes: usize) -> Result<Self> {
+        ensure!(
+            (1..=total_bytes).contains(&file_bytes) && total_bytes <= MAX_DIFF_BYTES,
+            "planner diff limits must satisfy 0 < DIFF_FILE_BYTES <= DIFF_TOTAL_BYTES <= 256 MiB"
+        );
         Ok(Self {
-            file_bytes: config::number("DIFF_FILE_BYTES", defaults.file_bytes)?,
-            total_bytes: config::number("DIFF_TOTAL_BYTES", defaults.total_bytes)?,
+            file_bytes,
+            total_bytes,
         })
     }
 }
@@ -233,11 +246,19 @@ fn bindings(
     Ok(targets)
 }
 
+#[derive(Debug)]
+pub(crate) struct AttributionSizes {
+    pub(crate) sigdata: usize,
+    pub(crate) diff: Option<usize>,
+}
+
 /// Split the runner's exact sigdata directory into two deterministic archives.
 pub(crate) fn pack_attribution(
     work: &Path,
     diff_limits: DiffLimits,
-) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    sigdata_sink: impl Write,
+    diff_sink: impl Write,
+) -> Result<AttributionSizes> {
     let work = fs::open(work, DIRECTORY | OFlags::NOFOLLOW, Mode::empty())?;
     let root = match fs::openat2(&work, "tmp/obsr-sigdata", DIRECTORY, Mode::empty(), RESOLVE) {
         Ok(root) => Some(root),
@@ -246,8 +267,9 @@ pub(crate) fn pack_attribution(
             return Err(archive_open_error(error)).context("opening runner sigdata directory");
         }
     };
-    let mut sigdata = AttributionTar::new(ArchiveKind::Sigdata);
-    let mut diff = AttributionTar::new(ArchiveKind::Diff(diff_limits));
+    let mut sigdata = AttributionTar::new(ArchiveKind::Sigdata, sigdata_sink);
+    let diff_kind = ArchiveKind::Diff(diff_limits);
+    let mut diff = LazyCell::new(|| AttributionTar::new(diff_kind, diff_sink));
     if let Some(root) = root {
         let proc_fds = fs::open("/proc/self/fd", DIRECTORY, Mode::empty())?;
         for unit in names(&root, ARCHIVE_FILE_LIMIT, unit_name)? {
@@ -255,9 +277,9 @@ pub(crate) fn pack_attribution(
                 .map_err(archive_open_error)
                 .context("opening sigdata unit directory")?;
             for filename in names(&dir, 2 * ARCHIVE_FILE_LIMIT, |name| {
-                sigdata.kind.accepts(name) || diff.kind.accepts(name)
+                sigdata.kind.accepts(name) || diff_kind.accepts(name)
             })? {
-                if diff.kind.accepts(&filename) {
+                if diff_kind.accepts(&filename) {
                     diff.append(&proc_fds, &dir, &unit, &filename)?;
                 } else {
                     sigdata.append(&proc_fds, &dir, &unit, &filename)?;
@@ -265,22 +287,26 @@ pub(crate) fn pack_attribution(
             }
         }
     }
-    let diff = (diff.count != 0).then(|| diff.finish()).transpose()?;
-    Ok((sigdata.finish()?, diff))
+    Ok(AttributionSizes {
+        sigdata: sigdata.finish()?,
+        diff: LazyCell::get_mut(&mut diff)
+            .map(AttributionTar::finish)
+            .transpose()?,
+    })
 }
 
-struct AttributionTar {
+struct AttributionTar<W: Write> {
     kind: ArchiveKind,
-    tar: Builder<Vec<u8>>,
+    tar: Builder<W>,
     bytes: usize,
     count: usize,
 }
 
-impl AttributionTar {
-    fn new(kind: ArchiveKind) -> Self {
+impl<W: Write> AttributionTar<W> {
+    fn new(kind: ArchiveKind, sink: W) -> Self {
         Self {
             kind,
-            tar: Builder::new(Vec::new()),
+            tar: Builder::new(sink),
             bytes: 2 * BLOCK,
             count: 0,
         }
@@ -349,8 +375,9 @@ impl AttributionTar {
         Ok(())
     }
 
-    fn finish(self) -> Result<Vec<u8>> {
-        Ok(self.tar.into_inner()?)
+    fn finish(&mut self) -> Result<usize> {
+        self.tar.finish()?;
+        Ok(self.bytes)
     }
 }
 
@@ -597,6 +624,28 @@ mod tests {
 
     use super::*;
 
+    fn archives(work: &Path, limits: DiffLimits) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let mut sigdata = Vec::new();
+        let mut diff = Vec::new();
+        let sizes = pack_attribution(work, limits, &mut sigdata, &mut diff)?;
+        assert_eq!(sizes.sigdata, sigdata.len());
+        if let Some(size) = sizes.diff {
+            assert_eq!(size, diff.len());
+        } else {
+            assert!(diff.is_empty());
+        }
+        Ok((sigdata, sizes.diff.map(|_| diff)))
+    }
+
+    #[test]
+    fn diff_limits_enforce_the_positive_ordered_256_mib_bound() {
+        assert!(DiffLimits::checked(1, 1).is_ok());
+        assert!(DiffLimits::checked(MAX_DIFF_BYTES, MAX_DIFF_BYTES).is_ok());
+        for (file, total) in [(0, 1), (1, 0), (2, 1), (1, MAX_DIFF_BYTES + 1)] {
+            assert!(DiffLimits::checked(file, total).is_err());
+        }
+    }
+
     fn uploads(sigdata: Vec<u8>, diff: Option<Vec<u8>>) -> Uploads {
         Uploads {
             output: Bytes::from_static(br#"{"schema_version":1,"units":[]}"#),
@@ -618,7 +667,7 @@ mod tests {
             file_bytes: 5,
             total_bytes: 6 * BLOCK,
         };
-        let (sigdata, diff) = pack_attribution(work.path(), limits)?;
+        let (sigdata, diff) = archives(work.path(), limits)?;
         let output = validate(uploads(sigdata, diff), &[], 1024, limits)?;
         assert_eq!(
             previous_index(&output.sigdata)?,
@@ -652,7 +701,7 @@ mod tests {
         std::fs::create_dir_all(&root)?;
         std::fs::write(root.join("do_some.diff"), b"12345")?;
         std::fs::write(root.join("do_other.diff"), b"1")?;
-        let (sigdata, diff) = pack_attribution(work.path(), DiffLimits::default())?;
+        let (sigdata, diff) = archives(work.path(), DiffLimits::default())?;
         for limits in [
             DiffLimits {
                 file_bytes: 4,
@@ -663,7 +712,7 @@ mod tests {
                 total_bytes: 6 * BLOCK - 1,
             },
         ] {
-            let error = pack_attribution(work.path(), limits).unwrap_err();
+            let error = archives(work.path(), limits).unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<OutputError>(),
                 Some(OutputError::TooLarge)
@@ -689,7 +738,7 @@ mod tests {
         let limits = DiffLimits::default();
         let assert_invalid = || {
             assert!(matches!(
-                pack_attribution(work.path(), limits)
+                archives(work.path(), limits)
                     .unwrap_err()
                     .downcast_ref::<OutputError>(),
                 Some(OutputError::Invalid(_))
@@ -709,7 +758,7 @@ mod tests {
     fn diff_upload_rejects_links_and_sigdata_entries() -> Result<()> {
         let work = tempfile::tempdir()?;
         let limits = DiffLimits::default();
-        let (sigdata, _) = pack_attribution(work.path(), limits)?;
+        let (sigdata, _) = archives(work.path(), limits)?;
         for (path, kind) in [
             ("unit/do_build.sigdata", EntryType::Regular),
             ("unit/do_build.diff", EntryType::Symlink),
@@ -751,9 +800,9 @@ mod tests {
         let long_dir = work.path().join("tmp/obsr-sigdata").join(&long_unit);
         std::fs::create_dir_all(&long_dir)?;
         std::fs::write(long_dir.join("do_build.sigdata"), "long unit")?;
-        let (tar, diff) = pack_attribution(work.path(), DiffLimits::default())?;
+        let (tar, diff) = archives(work.path(), DiffLimits::default())?;
         assert!(diff.is_none());
-        assert_eq!(tar, pack_attribution(work.path(), DiffLimits::default())?.0);
+        assert_eq!(tar, archives(work.path(), DiffLimits::default())?.0);
         let compressed = compress_to_vec(tar.as_slice(), CompressionLevel::Fastest);
         assert_eq!(
             previous_index(&compressed)?,
@@ -782,7 +831,7 @@ mod tests {
         let outside = tempfile::tempdir()?;
         std::fs::create_dir(outside.path().join("obsr-sigdata"))?;
         std::os::unix::fs::symlink(outside.path(), work.path().join("tmp"))?;
-        let error = pack_attribution(work.path(), DiffLimits::default()).unwrap_err();
+        let error = archives(work.path(), DiffLimits::default()).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<OutputError>(),
             Some(OutputError::Invalid(_))

@@ -112,6 +112,13 @@ pub(crate) struct Uploads {
     pub(crate) diff: Option<Bytes>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Upstream {
+    Clean,
+    Failed,
+    Unknown,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Prepare,
@@ -146,6 +153,7 @@ struct Attempt {
     transfers: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
     rate: Mutex<Rate>,
+    recovered: bool,
     upstream_failed: AtomicBool,
     uploads: Mutex<UploadState>,
 }
@@ -185,9 +193,9 @@ impl Transfer {
         key: AttemptKey,
         tickets: &RoleTickets,
         inputs: &ContextInputs,
-        previous: Option<Bytes>,
-        previous_request: Option<Bytes>,
+        previous: Option<(Bytes, Bytes)>,
         lifetime: Duration,
+        recovered: bool,
     ) -> Result<AttemptHandle> {
         ensure!(
             key.domain_id > 0 && inputs.domain_id == key.domain_id,
@@ -195,9 +203,9 @@ impl Transfer {
         );
         ensure!(!lifetime.is_zero(), "planner transfer lifetime expired");
         ensure!(
-            previous_request
+            previous
                 .as_ref()
-                .is_none_or(|request| request.len() <= PREVIOUS_REQUEST_LIMIT),
+                .is_none_or(|(_, request)| request.len() <= PREVIOUS_REQUEST_LIMIT),
             "previous planner request exceeds transfer limit"
         );
         let now = Instant::now();
@@ -218,6 +226,7 @@ impl Transfer {
             "duplicate planner transfer ticket"
         );
         let cancel = self.shutdown.child_token();
+        let (previous, previous_request) = previous.unzip();
         let attempt = Arc::new(Attempt {
             key,
             layers: inputs
@@ -238,6 +247,7 @@ impl Transfer {
                 last: now,
                 available: REQUEST_COST * REQUEST_BURST,
             }),
+            recovered,
             upstream_failed: AtomicBool::new(false),
             uploads: Mutex::default(),
         });
@@ -364,8 +374,14 @@ impl AttemptHandle {
             .too_large
     }
 
-    pub(crate) fn upstream_failed(&self) -> bool {
-        self.attempt.upstream_failed.load(Ordering::Relaxed)
+    pub(crate) fn upstream(&self) -> Upstream {
+        if self.attempt.upstream_failed.load(Ordering::Relaxed) {
+            Upstream::Failed
+        } else if self.attempt.recovered {
+            Upstream::Unknown
+        } else {
+            Upstream::Clean
+        }
     }
 
     pub(crate) fn revoke_prepare(&self) {
@@ -1002,9 +1018,12 @@ mod tests {
             ATTEMPT,
             &tickets,
             &inputs,
-            Some(Bytes::from_static(b"previous")),
-            Some(Bytes::from_static(br#"{"units":[]}"#)),
+            Some((
+                Bytes::from_static(b"previous"),
+                Bytes::from_static(br#"{"units":[]}"#),
+            )),
             Duration::from_secs(30),
+            false,
         )?;
         let router = transfer.router();
         for (path, ticket, expected) in [
@@ -1081,8 +1100,8 @@ mod tests {
             &tickets,
             &inputs,
             None,
-            None,
             Duration::from_secs(30),
+            false,
         )?;
         let other = transfer.register(
             AttemptKey {
@@ -1092,8 +1111,8 @@ mod tests {
             &other_tickets,
             &inputs,
             None,
-            None,
             Duration::from_secs(30),
+            false,
         )?;
         let router = transfer.router();
         for (path, body, expected) in [
@@ -1153,8 +1172,8 @@ mod tests {
             &tickets,
             &inputs,
             None,
-            None,
             Duration::from_secs(30),
+            false,
         )?;
         let router = transfer.router();
         let response = call(
@@ -1190,20 +1209,20 @@ mod tests {
                 &Tickets::generate()?,
                 &inputs,
                 None,
-                None,
                 Duration::from_secs(30),
+                false,
             )?;
             // The cache client reports a missing hashserv endpoint as an error;
             // an sstate 404 is relayed directly as a normal cache miss.
             attempt
                 .attempt
                 .proxy_failure(DataPlaneError::NotFound.into());
-            assert!(!attempt.upstream_failed());
+            assert_eq!(attempt.upstream(), Upstream::Clean);
             assert_eq!(
                 attempt.attempt.proxy_failure(failure.into()),
                 StatusCode::BAD_GATEWAY
             );
-            assert!(attempt.upstream_failed());
+            assert_eq!(attempt.upstream(), Upstream::Failed);
         }
         Ok(())
     }
@@ -1216,8 +1235,8 @@ mod tests {
             &tickets,
             &inputs,
             None,
-            None,
             Duration::from_secs(30),
+            false,
         )?;
         let router = transfer.router();
         let body = Body::from_stream(stream::iter([
@@ -1251,8 +1270,13 @@ mod tests {
         let (transfer, inputs, tickets) = setup()?;
         let (replacement, _, _) = setup()?;
         let lifetime = Duration::from_secs(30);
-        let attempt = transfer.register(ATTEMPT, &tickets, &inputs, None, None, lifetime)?;
-        let adopted = replacement.register(ATTEMPT, &tickets, &inputs, None, None, lifetime)?;
+        let attempt = transfer.register(ATTEMPT, &tickets, &inputs, None, lifetime, false)?;
+        attempt
+            .attempt
+            .proxy_failure(DataPlaneError::Transport.into());
+        assert_eq!(attempt.upstream(), Upstream::Failed);
+        let adopted = replacement.register(ATTEMPT, &tickets, &inputs, None, lifetime, true)?;
+        assert_eq!(adopted.upstream(), Upstream::Unknown);
         adopted.revoke_prepare();
         drop(attempt);
 
@@ -1271,14 +1295,18 @@ mod tests {
             .await?;
             assert_eq!(response.status(), expected);
         }
+        adopted
+            .attempt
+            .proxy_failure(DataPlaneError::Transport.into());
+        assert_eq!(adopted.upstream(), Upstream::Failed);
         drop(adopted);
         let expired = setup()?.0.register(
             ATTEMPT,
             &tickets,
             &inputs,
             None,
-            None,
             Duration::from_millis(1),
+            false,
         )?;
         time::sleep_until(expired.attempt.deadline).await;
         let response = call(

@@ -8,7 +8,7 @@
 //! `OBSR_PLANNER_E2E_FIXTURE` to a local JSON file with these keys:
 //! `kind_cluster`, `controller_namespace`, `deployment`, `sandbox_namespace`,
 //! `runtime_class`, `srcstore_url`, `cachestore_url`, `cachestore_ca`, `kirkstone`,
-//! and `scarthgap`. The two release objects each have `cold_context_id` and
+//! `scarthgap`, and `isolation`. The two release objects each have `cold_context_id` and
 //! `edited_context_id` (preseeded `yocto_contexts` on one composition target per
 //! release, each in a separate unused trust domain), and `edited_unit` (for
 //! example `obsr-leaf` from the runner fixtures). Publish the matched, benign
@@ -17,6 +17,23 @@
 //! both contexts must include the edited recipe in the target closure and
 //! successfully resolve `virtual/kernel`. Use the production, digest-pinned
 //! executors and keep the chart's inert startup preflight enabled.
+//!
+//! `isolation` has `marker_context_id` and `probe_context_id` (fresh Scarthgap
+//! contexts in two further unused domains, targeting both `virtual/kernel`
+//! and `obsr-kind-canary`), and `canary_namespace` (a dedicated namespace labeled
+//! `obsr.io/planner-test-canaries=true`). Run two ordinary, non-host-network
+//! Pods named `planner-canary-a` and `planner-canary-b` there, each with a
+//! single Python 3 container listening on TCP 18080 and
+//! `automountServiceAccountToken: false`. Create an IPv4 ClusterIP Service
+//! named `planner-canary` in that namespace, selecting only `planner-canary-a`
+//! on TCP 18080. The namespace must allow the canary Pods to reach each other
+//! and the Service. In each test context publish
+//! `recipes-test/obsr-kind-canary/obsr-kind-canary.bb` in one fixture layer:
+//! concatenate `CANARY_RECIPE` with `MARKER_RECIPE` for the marker context,
+//! or `PROBE_RECIPE` for the probe context, replacing `@HOSTS@` with the JSON
+//! list (no spaces) of the two private Pod IPs in name order followed by the
+//! Service ClusterIP, and `@PORT@` with `18080`. The test verifies the pinned
+//! recipe digests before enqueueing either plan. Re-seed if an IP changes.
 //!
 //! Supply a direct test DB URL in `OBSR_PLANNER_E2E_DATABASE_URL` and readable
 //! scoped internal service credential files in `OBSR_PLANNER_E2E_SRCSTORE_TOKEN`
@@ -30,6 +47,7 @@ use std::{
     env, fs,
     io::Read as _,
     mem,
+    net::Ipv4Addr,
     num::NonZeroU16,
     path::PathBuf,
     process::Stdio,
@@ -40,7 +58,7 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use obsr_db::{
     build::SchedulerEpoch,
-    leader::LeaderElector,
+    leader::{LeaderElector, Leadership},
     pool::{Db, DbOptions},
     yocto::{
         planning::{self, PlanReceipt},
@@ -55,7 +73,7 @@ use obsr_model::{
 use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId, ShardKind,
     ShardRouter, StorageClient,
-    cache::{CacheClass, CacheKey},
+    cache::{AttributionKind, CacheClass, CacheKey},
     v1::layers::LayerManifest,
     worker::CacheClient,
 };
@@ -66,6 +84,7 @@ use obsr_yocto::{
 use ruzstd::decoding::StreamingDecoder;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256 as Sha256Hasher};
 use sqlx::PgPool;
 use tokio::{process::Command, time};
 use url::Url;
@@ -75,6 +94,58 @@ const POLL: Duration = Duration::from_millis(500);
 const TAR_LIMIT: u64 = 64 << 20;
 const OVERHEAD: u64 = 1 << 20;
 const APP: &str = "obsr-planner-task";
+const CANARIES: [&str; 2] = ["planner-canary-a", "planner-canary-b"];
+const CANARY_SERVICE: &str = "planner-canary";
+const CANARY_PORT: u16 = 18080;
+const CANARY_UNIT: &str = "obsr-kind-canary";
+const CANARY_PATH: &str = "recipes-test/obsr-kind-canary/obsr-kind-canary.bb";
+const MARKER_WRITTEN: &str = "planner kind canary: marker written";
+const BOUNDARY_CHECKED: &str = "planner kind canary: boundaries checked";
+
+const CANARY_RECIPE: &str = r#"SUMMARY = "Disposable planner isolation canary"
+LICENSE = "CLOSED"
+INHIBIT_DEFAULT_DEPS = "1"
+
+do_obsr_canary() {
+    :
+}
+addtask obsr_canary before do_build
+"#;
+
+const MARKER_RECIPE: &str = r#"
+python () {
+    from pathlib import Path
+
+    marker = Path("/obsr/parse-cache/obsr-kind-domain-canary")
+    marker.write_text("planner test marker\n", encoding="utf-8")
+    if marker.read_text(encoding="utf-8") != "planner test marker\n":
+        bb.fatal("planner kind canary: could not read the local test marker")
+    bb.warn("planner kind canary: marker written")
+}
+"#;
+
+const PROBE_RECIPE: &str = r#"
+python () {
+    import os
+    import socket
+
+    try:
+        os.lstat("/obsr/parse-cache/obsr-kind-domain-canary")
+    except FileNotFoundError:
+        pass
+    else:
+        bb.fatal("planner kind canary: another domain's test marker is visible")
+
+    for host in @HOSTS@:
+        try:
+            connection = socket.create_connection((host, @PORT@), timeout=2)
+        except OSError:
+            continue
+        connection.close()
+        bb.fatal("planner kind canary: reached an isolated test listener")
+    bb.warn("planner kind canary: boundaries checked")
+}
+"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,6 +160,7 @@ struct Fixture {
     cachestore_ca: PathBuf,
     kirkstone: ReleaseFixture,
     scarthgap: ReleaseFixture,
+    isolation: IsolationFixture,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +169,14 @@ struct ReleaseFixture {
     cold_context_id: i64,
     edited_context_id: i64,
     edited_unit: MultibuildName,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IsolationFixture {
+    marker_context_id: i64,
+    probe_context_id: i64,
+    canary_namespace: String,
 }
 
 struct Cluster<'a> {
@@ -256,6 +336,117 @@ impl Cluster<'_> {
             ],
         )
         .await
+    }
+
+    async fn canary_hosts(&self, ns: &str) -> Result<[Ipv4Addr; 3]> {
+        ensure!(
+            ns != self.fixture.sandbox_namespace && ns != self.fixture.controller_namespace,
+            "canaries must be in a dedicated test namespace"
+        );
+        let namespace = self.get(None, &["namespace", ns]).await?;
+        ensure!(
+            namespace["metadata"]["labels"]["obsr.io/planner-test-canaries"] == "true",
+            "canary namespace is not labeled as a disposable test namespace"
+        );
+        let mut hosts = [Ipv4Addr::UNSPECIFIED; 2];
+        for (host, name) in hosts.iter_mut().zip(CANARIES) {
+            let pod = self.get(Some(ns), &["pod", name]).await?;
+            let ip = pod["status"]["podIP"]
+                .as_str()
+                .context("test canary has no Pod IP")?;
+            *host = ip.parse()?;
+            ensure!(
+                host.is_private()
+                    && pod["status"]["hostIP"]
+                        .as_str()
+                        .is_some_and(|host| host != ip)
+                    && pod["spec"]["hostNetwork"].as_bool() != Some(true)
+                    && pod["spec"]["automountServiceAccountToken"] == false
+                    && pod["metadata"]["deletionTimestamp"].is_null()
+                    && pod["status"]["conditions"]
+                        .as_array()
+                        .is_some_and(|conditions| {
+                            conditions.iter().any(|condition| {
+                                condition["type"] == "Ready" && condition["status"] == "True"
+                            })
+                        }),
+                "test canary {name} must be ready on a private, non-host Pod IP"
+            );
+        }
+        let [first, second] = hosts;
+        let service = self.get(Some(ns), &["service", CANARY_SERVICE]).await?;
+        let service_ip: Ipv4Addr = service["spec"]["clusterIP"]
+            .as_str()
+            .context("test service lacks a ClusterIP")?
+            .parse()?;
+        let selector = format!("kubernetes.io/service-name={CANARY_SERVICE}");
+        let slices = self
+            .get(Some(ns), &["endpointslices", "--selector", &selector])
+            .await?;
+        let [slice] = items(&slices)? else {
+            bail!("test service must have exactly one IPv4 endpoint slice");
+        };
+        let endpoints = slice["endpoints"]
+            .as_array()
+            .context("test service endpoint list is missing")?;
+        let [endpoint] = endpoints.as_slice() else {
+            bail!("test service must have exactly one canary endpoint");
+        };
+        ensure!(
+            first != second
+                && service_ip.is_private()
+                && !hosts.contains(&service_ip)
+                && service["spec"]["type"] == "ClusterIP"
+                && empty(&service["spec"]["externalIPs"])
+                && service["spec"]["ports"].as_array().is_some_and(|ports| {
+                    matches!(ports.as_slice(), [port] if port["port"] == CANARY_PORT
+                        && port["protocol"] == "TCP")
+                })
+                && slice["addressType"] == "IPv4"
+                && slice["ports"].as_array().is_some_and(|ports| {
+                    matches!(ports.as_slice(), [port] if port["port"] == CANARY_PORT
+                        && port["protocol"] == "TCP")
+                })
+                && endpoint["addresses"] == json!([first])
+                && endpoint["targetRef"]["kind"] == "Pod"
+                && endpoint["targetRef"]["name"] == CANARIES[0]
+                && endpoint["conditions"]["ready"] == true,
+            "test service must route only to the ready canary Pod"
+        );
+        let port = CANARY_PORT.to_string();
+        for (name, address) in [
+            (CANARIES[0], second),
+            (CANARIES[1], first),
+            (CANARIES[1], service_ip),
+        ] {
+            let address = address.to_string();
+            let mut kubectl = self.kubectl();
+            let connect = concat!(
+                "import socket, sys; ",
+                "socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2).close()",
+            );
+            let cmd = kubectl.args([
+                "--namespace",
+                ns,
+                "exec",
+                name,
+                "--",
+                "python3",
+                "-c",
+                connect,
+                &address,
+                &port,
+            ]);
+            time::timeout(
+                Duration::from_secs(10),
+                checked(cmd, "canary positive control"),
+            )
+            .await?
+            .with_context(|| {
+                format!("fixture Pod {name} could not reach the canary at {address}")
+            })?;
+        }
+        Ok([first, second, service_ip])
     }
 
     async fn observe(
@@ -425,30 +616,39 @@ fn sandbox_pod(spec: &Value, runtime: &str, domain: i64, digest: &str) -> Result
 struct ParseCounts {
     cached: u64,
     parsed: u64,
+    marker_written: bool,
+    boundary_checked: bool,
 }
 
 fn parse_counts(logs: &[u8]) -> Result<ParseCounts> {
     let mut found = None;
+    let mut marker_written = false;
+    let mut boundary_checked = false;
     for line in String::from_utf8_lossy(logs).lines() {
+        marker_written |= line.ends_with(MARKER_WRITTEN);
+        boundary_checked |= line.ends_with(BOUNDARY_CHECKED);
         if let Some((cached, parsed)) = line
             .strip_prefix("BitBake recipes: ")
             .and_then(|line| line.strip_suffix(" parsed"))
             .and_then(|line| line.split_once(" cached, "))
         {
-            let count = ParseCounts {
-                cached: cached.parse()?,
-                parsed: parsed.parse()?,
-            };
+            let parsed: u64 = parsed.parse()?;
             // Ignore empty events emitted by subsequent cache-only traversals.
-            if count.parsed > 0 {
+            if parsed > 0 {
                 ensure!(
-                    found.replace(count).is_none(),
+                    found.replace((cached.parse()?, parsed)).is_none(),
                     "multiple recipe parsing passes in one planner job"
                 );
             }
         }
     }
-    found.context("BitBake did not log its recipe parse counters")
+    let (cached, parsed) = found.context("BitBake did not log its recipe parse counters")?;
+    Ok(ParseCounts {
+        cached,
+        parsed,
+        marker_written,
+        boundary_checked,
+    })
 }
 
 // The fixture's storage shard is reachable from the runner, not necessarily at
@@ -749,17 +949,14 @@ async fn validate(
         "BitBake did not resolve virtual/kernel via its persisted binding"
     );
 
-    let key = CacheKey::new(
-        domain,
-        CacheClass::Attribution,
-        &format!("{digest}/sigdata.tar.zst"),
-    )?;
+    let sigdata_digest = &receipt.stats.attribution.sigdata_sha256;
+    let key = CacheKey::attribution(domain, digest, AttributionKind::Sigdata, sigdata_digest)?;
     let mut sigdata = Vec::new();
     storage
         .cache
         .read_internal(
             &key,
-            &receipt.stats.attribution.sigdata_sha256,
+            sigdata_digest,
             &storage.token,
             TAR_LIMIT + OVERHEAD,
             &mut sigdata,
@@ -796,11 +993,7 @@ async fn validate(
             .diff_sha256
             .as_ref()
             .context("warm plan lacks native signature differences")?;
-        let key = CacheKey::new(
-            domain,
-            CacheClass::Attribution,
-            &format!("{digest}/diff.tar.zst"),
-        )?;
+        let key = CacheKey::attribution(domain, digest, AttributionKind::Diff, diff)?;
         let mut compressed = Vec::new();
         storage
             .cache
@@ -913,27 +1106,8 @@ async fn exercise(
     Ok((plan, counts))
 }
 
-async fn release(
-    cluster: &Cluster<'_>,
-    storage: &Storage,
-    db: &Db,
-    name: &str,
-    cold: (Context, ContextInputs),
-    edited: (Context, ContextInputs),
-    unit: &MultibuildName,
-) -> Result<()> {
-    let pool = db.pool();
-    let target = &cold.0.target;
-    let domain = cold.1.domain_id;
-    ensure!(
-        *target == edited.0.target,
-        "release contexts address different targets"
-    );
-    let (project, recipe) = edited_recipe(&storage.source, &cold.1, &edited.1).await?;
-    ensure!(
-        cluster.claim(domain).await?.is_null(),
-        "release {name} must start with an unused trust domain PVC"
-    );
+async fn unused_target(db: &Db, ctx: &Context) -> Result<(Leadership, SchedulerEpoch)> {
+    let target = &ctx.target;
     let leadership = LeaderElector::new(db)
         .acquire(
             &SchedulerEpoch::election_name(&target.arch),
@@ -947,11 +1121,35 @@ async fn release(
         arch: target.arch.clone(),
         epoch: leadership.epoch(),
     };
-    let initial = planning::snapshot(&mut *pool.acquire().await?, target).await?;
+    let initial = planning::snapshot(&mut *db.pool().acquire().await?, target).await?;
     ensure!(
         initial.is_none_or(|s| s.current_plan.is_none() && s.ready_plan.is_none()),
         "fixture target already has a completed plan"
     );
+    Ok((leadership, epoch))
+}
+
+async fn release(
+    cluster: &Cluster<'_>,
+    storage: &Storage,
+    db: &Db,
+    name: &str,
+    cold: (Context, ContextInputs),
+    edited: (Context, ContextInputs),
+    unit: &MultibuildName,
+) -> Result<()> {
+    let pool = db.pool();
+    let domain = cold.1.domain_id;
+    ensure!(
+        cold.0.target == edited.0.target,
+        "release contexts address different targets"
+    );
+    let (project, recipe) = edited_recipe(&storage.source, &cold.1, &edited.1).await?;
+    ensure!(
+        cluster.claim(domain).await?.is_null(),
+        "release {name} must start with an unused trust domain PVC"
+    );
+    let (_leadership, epoch) = unused_target(db, &cold.0).await?;
     let (first, counts) = exercise(cluster, storage, pool, &epoch, &cold, None, unit).await?;
     ensure!(
         counts.cached == 0 && counts.parsed > 1,
@@ -1017,6 +1215,110 @@ async fn release(
     Ok(())
 }
 
+async fn canary_recipe(
+    source: &StorageClient,
+    inputs: &ContextInputs,
+    tail: &str,
+) -> Result<(ProjectName, LayerPath)> {
+    let mut digest = Sha256Hasher::new();
+    digest.update(CANARY_RECIPE);
+    digest.update(tail);
+    let digest = hex::encode(digest.finalize());
+    let size = (CANARY_RECIPE.len() + tail.len()) as u64;
+    let mut recipe = None;
+    for layer in &inputs.layers {
+        let path = match &layer.subdir {
+            Some(subdir) => format!("{subdir}/{CANARY_PATH}"),
+            None => CANARY_PATH.to_owned(),
+        };
+        let manifest = manifest(source, &layer.project, layer.snapshot_id).await?;
+        if let Some(entry) = manifest.entries.iter().find(|e| e.path.as_str() == path) {
+            ensure!(
+                entry
+                    .kind
+                    .blob()
+                    .is_some_and(|(sha, len)| sha.as_str() == digest && len == size)
+                    && recipe
+                        .replace((layer.project.clone(), path.parse()?))
+                        .is_none(),
+                "fixture must contain exactly one copy of the expected canary recipe"
+            );
+        }
+    }
+    recipe.context("fixture is missing the pinned canary recipe")
+}
+
+async fn isolation(
+    cluster: &Cluster<'_>,
+    storage: &Storage,
+    db: &Db,
+    domains: &mut BTreeSet<i64>,
+) -> Result<()> {
+    let fixture = &cluster.fixture.isolation;
+    let marker = load(db.pool(), fixture.marker_context_id, "scarthgap").await?;
+    let probe = load(db.pool(), fixture.probe_context_id, "scarthgap").await?;
+    ensure!(
+        marker.0.target != probe.0.target,
+        "marker and probe contexts must address different targets"
+    );
+    for (_, inputs) in [&marker, &probe] {
+        ensure!(
+            domains.insert(inputs.domain_id)
+                && cluster.claim(inputs.domain_id).await?.is_null()
+                && inputs.targets.iter().any(|target| target == CANARY_UNIT),
+            "canary fixtures need separate unused domains and must target {CANARY_UNIT}"
+        );
+    }
+    let ns = &fixture.canary_namespace;
+    let hosts = cluster.canary_hosts(ns).await?;
+    let probe_recipe = PROBE_RECIPE
+        .replace("@HOSTS@", &json!(hosts).to_string())
+        .replace("@PORT@", &CANARY_PORT.to_string());
+    let marker_path = canary_recipe(&storage.source, &marker.1, MARKER_RECIPE).await?;
+    let probe_path = canary_recipe(&storage.source, &probe.1, &probe_recipe).await?;
+    let unit = CANARY_UNIT.parse()?;
+    for (seed, (project, path), writing) in
+        [(&marker, marker_path, true), (&probe, probe_path, false)]
+    {
+        if !writing {
+            ensure!(
+                cluster.canary_hosts(ns).await? == hosts,
+                "canary endpoints changed before the isolation check"
+            );
+        }
+        let (_leadership, epoch) = unused_target(db, &seed.0).await?;
+        let (plan, counts) =
+            exercise(cluster, storage, db.pool(), &epoch, seed, None, &unit).await?;
+        ensure!(
+            plan.unit(&unit)
+                .is_some_and(|planned| planned.layer == project && planned.recipe_path == path)
+                && counts.marker_written == writing
+                && counts.boundary_checked != writing,
+            "planned task did not execute the pinned canary recipe"
+        );
+    }
+    ensure!(
+        cluster.canary_hosts(ns).await? == hosts,
+        "canary endpoints changed during the isolation check"
+    );
+    let marker_claim = cluster.claim(marker.1.domain_id).await?;
+    let probe_claim = cluster.claim(probe.1.domain_id).await?;
+    let volume = |claim: &Value| {
+        claim["spec"]["volumeName"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    };
+    ensure!(
+        marker_claim["status"]["phase"] == "Bound"
+            && probe_claim["status"]["phase"] == "Bound"
+            && volume(&marker_claim)
+            && volume(&probe_claim)
+            && marker_claim["spec"]["volumeName"] != probe_claim["spec"]["volumeName"],
+        "test domains did not use separate bound volumes"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "needs a disposable kind + Kata cluster and preseeded source fixtures"]
 async fn kind_kata_planner_cold_and_hot() -> Result<()> {
@@ -1069,5 +1371,7 @@ async fn kind_kata_planner_cold_and_hot() -> Result<()> {
         .await
         .with_context(|| format!("planner acceptance for {name}"))?;
     }
-    Ok(())
+    isolation(&cluster, &storage, &db, &mut domains)
+        .await
+        .context("planner trust-boundary acceptance")
 }
