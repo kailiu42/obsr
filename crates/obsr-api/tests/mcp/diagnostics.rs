@@ -53,7 +53,8 @@ const EXPLAIN: &str = "scheduler_explain?project=Build&repository=standard&arch=
 const PRIVATE_SHARD: &str = "diagnostic-private-shard";
 const PRIVATE_PROBE: &str = "diagnostic-private-volume";
 const PRIVATE_PROMETHEUS: &str = "diagnostic-private-metric-label";
-const PRIVATE_DEPENDENCY: &str = "diagnostic-private-dependency";
+const MISSING_DEPENDENCY: &str = "obsr-diag-missing-provider";
+const UNSAFE_DEPENDENCY: &str = "https://user:pw@example.org/x?signature=s";
 const PRIVATE_WORKER: &str = "worker.example.test/private-listener";
 const PRIVATE_TOKEN: &str = "diagnostic-private-log-token";
 const PRIVATE_SIGNATURE: &str = "diagnostic-private-url-signature";
@@ -344,8 +345,12 @@ async fn scheduler_drill_distinguishes_current_decision_from_stale_evidence() ->
             package: "base".parse()?,
         },
         SchedulerReason::MissingProvider {
-            capability: PRIVATE_DEPENDENCY.into(),
+            capability: MISSING_DEPENDENCY.into(),
             constraint: Some(">= 2".into()),
+        },
+        SchedulerReason::MissingProvider {
+            capability: UNSAFE_DEPENDENCY.into(),
+            constraint: None,
         },
     ];
     let update = PrpaStateUpdate {
@@ -470,16 +475,26 @@ async fn scheduler_drill_distinguishes_current_decision_from_stale_evidence() ->
     assert_source(&wire, "scheduler_decision", "fresh");
     assert_source(&wire, "current_buildinfo", "unavailable");
     assert_eq!(wire["data"]["partial"], true);
+    assert_eq!(wire["data"]["result"]["rev"], 2);
+    assert_eq!(
+        wire["data"]["result"]["input_version"],
+        json!(input.version)
+    );
     assert_eq!(wire["data"]["result"]["result_code"], "unresolvable");
     assert_eq!(
         wire["data"]["result"]["reasons"],
         json!([
             {"kind":"blocked_by", "repository_id":repository, "package":"base"},
-            {"kind":"missing_provider", "capability":null, "constraint":null},
+            {"kind":"missing_provider", "capability":MISSING_DEPENDENCY, "constraint":">= 2"},
+            {
+                "kind":"missing_provider",
+                "capability":"capability-k4GAiNbTPG2ergXXpxgA1UWHORh3PfIRE0g1cR4S88g",
+                "constraint":null,
+            },
         ])
     );
-    assert_redacted(&wire.to_string(), &[PRIVATE_DEPENDENCY]);
-    audit.assert_safe(&wire, &[PRIVATE_DEPENDENCY]);
+    assert_redacted(&wire.to_string(), &[UNSAFE_DEPENDENCY]);
+    audit.assert_safe(&wire, &[MISSING_DEPENDENCY, UNSAFE_DEPENDENCY]);
     assert!(wire["data"]["result"]["current_buildinfo"].is_null());
     let stale = read.get(&format!("{EXPLAIN}&rev=3"), StatusCode::OK).await;
     assert_source(&stale, "scheduler_decision", "stale");
