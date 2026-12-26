@@ -16,6 +16,8 @@ mod diagnostics;
 mod handoffs;
 #[path = "mcp/key_writes.rs"]
 mod key_writes;
+#[path = "mcp/request_events.rs"]
+mod request_events;
 #[path = "mcp/source_writes.rs"]
 mod source_writes;
 #[path = "mcp/uploads.rs"]
