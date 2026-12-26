@@ -13,6 +13,7 @@ use obsr_yocto::{
 };
 use reqwest::{Method, StatusCode};
 use ruzstd::decoding::StreamingDecoder;
+use sqlx::{Connection as _, PgConnection};
 
 use super::*;
 use crate::{
@@ -90,6 +91,17 @@ async fn claim(pool: &PgPool) -> Result<LeasedTask> {
     Ok(claim)
 }
 
+async fn assert_unlocked(conn: &mut PgConnection, id: i64) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SELECT id FROM yocto_tasks WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("lease probe must release the task row before returning")?;
+    tx.rollback().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn recovery_and_completion_use_the_exact_live_database_lease() -> Result<()> {
     let fixture = TestDb::start().await;
@@ -97,7 +109,10 @@ async fn recovery_and_completion_use_the_exact_live_database_lease() -> Result<(
     let id = enqueue(pool).await?;
     let first = claim(pool).await?;
     assert_eq!(first.lease.task_id, id);
+    // Reserve a separate session so the assertion cannot reuse live()'s connection.
+    let mut lock_check = pool.acquire().await?;
     assert_eq!(live(pool, first.lease).await?.as_ref(), Some(&first));
+    assert_unlocked(&mut lock_check, id).await?;
 
     let mut tx = pool.begin().await?;
     let extended = tasks::renew(&mut tx, first.lease, Duration::from_secs(90)).await?;
@@ -110,6 +125,8 @@ async fn recovery_and_completion_use_the_exact_live_database_lease() -> Result<(
         .execute(pool)
         .await?;
     assert!(live(pool, first.lease).await?.is_none());
+    assert_unlocked(&mut lock_check, id).await?;
+    drop(lock_check);
     let mut tx = pool.begin().await?;
     assert_eq!(tasks::reap_expired(&mut tx, 1).await?, 1);
     tx.commit().await?;
