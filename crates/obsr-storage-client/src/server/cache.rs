@@ -1,9 +1,10 @@
 //! Cachestore route semantics without persistence.
 //!
-//! Mount worker `GET` and `PUT` at [`crate::routes::CACHE_OBJECT_PATH`], fetch-service
-//! `PUT` at [`crate::routes::CACHE_FETCH_PATH`], and planner operations at
-//! [`crate::routes::CACHE_PLAN_PATH`]. Authenticate using the corresponding caller
-//! extractor. Verify a create into private staging,
+//! Mount worker `GET` and `PUT` at [`crate::routes::CACHE_OBJECT_PATH`]. Mount planner
+//! plan artifact writes, inherited sstate `GET`/`HEAD`, and download `HEAD` only at
+//! [`crate::routes::CACHE_PLAN_PATH`]. Only the fetch service may write downloads,
+//! using `PUT` at [`crate::routes::CACHE_FETCH_PATH`]. Authenticate using the
+//! corresponding caller extractor. Verify a create into private staging,
 //! then publish with one atomic insert-if-absent operation; never implement
 //! the precondition using a separate existence check followed by an overwrite.
 

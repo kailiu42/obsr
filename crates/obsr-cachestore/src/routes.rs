@@ -180,18 +180,22 @@ fn object_response(object: CacheObject, method: &Method) -> Response {
     read_response(&object.metadata, body)
 }
 
+/// Looks up inherited sstate or download metadata without refreshing a lease.
 async fn planner_read(
     State(state): State<CacheState>,
     _: PlannerServiceCaller,
     key: CacheKey,
     method: Method,
 ) -> Result<Response, Response> {
-    if key.class() != CacheClass::Sstate {
+    if !matches!(
+        (key.class(), &method),
+        (CacheClass::Sstate, &Method::GET | &Method::HEAD) | (CacheClass::Download, &Method::HEAD)
+    ) {
         return Err(AuthError::Forbidden.into_response());
     }
     let parents = cache_ancestors(&state.pool, key.domain()).await?;
     for domain in std::iter::once(key.domain()).chain(parents.into_iter().map(|parent| parent.id)) {
-        let candidate = CacheKey::new(domain, CacheClass::Sstate, key.path().as_str())
+        let candidate = CacheKey::new(domain, key.class(), key.path().as_str())
             .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
         match state.store.get(&candidate, None).await {
             Ok(object) => return Ok(object_response(object, &method)),
