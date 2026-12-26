@@ -439,7 +439,7 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    pub(crate) fn new() -> Result<Self> {
+    pub(crate) fn new(writes: bool) -> Result<Self> {
         let mut actions: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (line, row) in MANIFEST.lines().enumerate() {
             if row.trim().is_empty() || row.starts_with('#') {
@@ -508,11 +508,13 @@ impl Catalog {
                 },
             );
         }
-        for (name, entry) in write::tools(&output)? {
-            ensure!(
-                tools.insert(name, entry).is_none(),
-                "duplicate MCP tool {name}"
-            );
+        if writes {
+            for (name, entry) in write::tools(&output)? {
+                ensure!(
+                    tools.insert(name, entry).is_none(),
+                    "duplicate MCP tool {name}"
+                );
+            }
         }
         Ok(Self { tools })
     }
@@ -532,21 +534,25 @@ impl Catalog {
             .map(|entry| &entry.tool)
     }
 
-    pub(crate) fn is_write_tool(&self, tool: &str) -> bool {
+    pub(crate) fn is_read_tool(&self, tool: &str) -> bool {
         self.tools
             .get(tool)
-            .is_some_and(|entry| matches!(entry.actions, Actions::Write(_)))
+            .is_some_and(|entry| matches!(entry.actions, Actions::Read { .. }))
+    }
+
+    pub(crate) fn write_action(&self, tool: &str, name: &str) -> Option<WriteAction> {
+        let Actions::Write(entries) = &self.tools.get(tool)?.actions else {
+            return None;
+        };
+        let index = entries
+            .binary_search_by_key(&name, |entry| entry.name)
+            .ok()?;
+        Some(entries[index])
     }
 
     pub(crate) fn resolve_write(&self, tool: &str, arguments: JsonObject) -> Option<Write> {
         let name = arguments.get("action")?.as_str()?;
-        let Actions::Write(entries) = &self.tools.get(tool)?.actions else {
-            return None;
-        };
-        let action = entries[entries
-            .binary_search_by_key(&name, |entry| entry.name)
-            .ok()?];
-        action.resolve(arguments)
+        self.write_action(tool, name)?.resolve(arguments)
     }
 
     pub(crate) fn resolve(&self, tool: &str, arguments: Option<&JsonObject>) -> Option<Read> {
@@ -647,8 +653,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn readonly_catalog_keeps_read_schemas_without_loading_write_tools() {
+        let ro = Catalog::new(false).expect("read catalog");
+        let rw = Catalog::new(true).expect("write catalog");
+        let read_tools = |catalog: &Catalog, writes| {
+            serde_json::to_value(catalog.tools_for(true, true, writes).collect::<Vec<_>>())
+                .expect("serialize catalog")
+        };
+        assert_eq!(read_tools(&ro, true), read_tools(&rw, false));
+        assert!(ro.write_action("obsr_source_write", "put_file").is_none());
+        assert!(rw.write_action("obsr_source_write", "put_file").is_some());
+    }
+
+    #[test]
     fn native_pagination_accepts_only_bounded_page_inputs_and_action_filters() {
-        let catalog = Catalog::new().expect("MCP catalog");
+        let catalog = Catalog::new(false).expect("MCP catalog");
         let resolve = |arguments: &Value| catalog.resolve(DIAG, arguments.as_object());
         let read = resolve(&json!({
             "action": "workers", "page_limit": 100, "cursor": "next",
@@ -675,7 +694,7 @@ mod tests {
 
     #[test]
     fn dev_actions_reject_missing_identity_and_fields_outside_the_action() {
-        let catalog = Catalog::new().expect("MCP catalog");
+        let catalog = Catalog::new(false).expect("MCP catalog");
         let resolve = |arguments: &Value| catalog.resolve(DEV_DIAG, arguments.as_object());
         let log = json!({
             "action": "container_log", "namespace": "builders", "pod": "build-123",

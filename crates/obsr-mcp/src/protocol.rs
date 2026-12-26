@@ -13,7 +13,10 @@ use serde::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::catalog::{Catalog, Read, Write};
+use crate::{
+    catalog::{Catalog, Read, Write, WriteAction},
+    upstream::Mode,
+};
 
 pub(crate) const VERSION: &str = "2026-07-28";
 pub(crate) const MAX_BODY: usize = 16 * 1024;
@@ -187,16 +190,23 @@ pub(crate) struct Request {
     pub(crate) rpc: Rpc,
     pub(crate) read: Option<Read>,
     pub(crate) write: Option<Write>,
+    pub(crate) hidden_write: Option<WriteAction>,
 }
 
-pub(crate) fn is_write_request(catalog: &Catalog, headers: &HeaderMap) -> bool {
-    header_value(headers, METHOD_HEADER) == Ok(Some("tools/call"))
-        && header_value(headers, NAME_HEADER)
-            .is_ok_and(|tool| tool.is_some_and(|tool| catalog.is_write_tool(tool)))
+pub(crate) fn body_limit(catalog: &Catalog, headers: &HeaderMap) -> usize {
+    if header_value(headers, METHOD_HEADER) == Ok(Some("tools/call"))
+        && !header_value(headers, NAME_HEADER)
+            .is_ok_and(|tool| tool.is_some_and(|tool| catalog.is_read_tool(tool)))
+    {
+        MAX_WRITE_BODY
+    } else {
+        MAX_BODY
+    }
 }
 
 pub(crate) fn validate(
     catalog: &Catalog,
+    mode: Mode,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Request, Rejection> {
@@ -359,15 +369,23 @@ pub(crate) fn validate(
     }
     let mut read = None;
     let mut write = None;
+    let mut hidden_write = None;
     if matches!(rpc, Rpc::Call)
         && let Some(Value::Object(mut params)) = body.remove("params")
         && let Some(Value::String(name)) = params.remove("name")
         && let Some(Value::Object(arguments)) = params.remove("arguments")
     {
-        if catalog.is_write_tool(&name) {
-            write = catalog.resolve_write(&name, arguments);
-        } else {
-            read = catalog.resolve(&name, Some(&arguments));
+        read = catalog.resolve(&name, Some(&arguments));
+        if read.is_none() {
+            match mode {
+                Mode::Rw => write = catalog.resolve_write(&name, arguments),
+                Mode::Ro => {
+                    hidden_write = arguments
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .and_then(|action| catalog.write_action(&name, action));
+                }
+            }
         }
     }
     Ok(Request {
@@ -375,6 +393,7 @@ pub(crate) fn validate(
         rpc,
         read,
         write,
+        hidden_write,
     })
 }
 
@@ -507,34 +526,41 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_inconsistent_ambiguous_or_legacy_requests() {
-        let catalog = Catalog::new().expect("read catalog");
+        let catalog = Catalog::new(false).expect("read catalog");
         let (mut headers, body) = input("tools/list", VERSION);
         let wire = body.to_string();
-        assert!(validate(&catalog, &headers, wire.as_bytes()).is_ok());
+        assert!(validate(&catalog, Mode::Ro, &headers, wire.as_bytes()).is_ok());
 
         headers.append(METHOD_HEADER, HeaderValue::from_static("tools/list"));
-        let duplicate =
-            validate(&catalog, &headers, wire.as_bytes()).expect_err("duplicate method header");
+        let duplicate = validate(&catalog, Mode::Ro, &headers, wire.as_bytes())
+            .expect_err("duplicate method header");
         assert_eq!(
             result(duplicate, StatusCode::BAD_REQUEST, -32020).await["id"],
             42
         );
 
         let (headers, unsupported) = input("tools/list", "2025-11-25");
-        let unsupported = validate(&catalog, &headers, unsupported.to_string().as_bytes())
-            .expect_err("legacy version");
+        let unsupported = validate(
+            &catalog,
+            Mode::Ro,
+            &headers,
+            unsupported.to_string().as_bytes(),
+        )
+        .expect_err("legacy version");
         let error = result(unsupported, StatusCode::BAD_REQUEST, -32022).await;
         assert_eq!(error["error"]["data"]["supported"], json!([VERSION]));
 
         let (headers, init) = input("initialize", VERSION);
-        let unsupported_method = validate(&catalog, &headers, init.to_string().as_bytes())
-            .expect_err("legacy initialization");
+        let unsupported_method =
+            validate(&catalog, Mode::Ro, &headers, init.to_string().as_bytes())
+                .expect_err("legacy initialization");
         result(unsupported_method, StatusCode::NOT_FOUND, -32601).await;
 
         let (headers, _) = input("tools/list", VERSION);
         let duplicate_key = wire.replace(r#""id":42"#, r#""id":42,"\u0069d":43"#);
         result(
-            validate(&catalog, &headers, duplicate_key.as_bytes()).expect_err("duplicate id"),
+            validate(&catalog, Mode::Ro, &headers, duplicate_key.as_bytes())
+                .expect_err("duplicate id"),
             StatusCode::BAD_REQUEST,
             -32600,
         )
@@ -542,7 +568,7 @@ mod tests {
         let duplicate_nested =
             wire.replace(r#""name":"fixture""#, r#""name":"fixture","name":"second""#);
         result(
-            validate(&catalog, &headers, duplicate_nested.as_bytes())
+            validate(&catalog, Mode::Ro, &headers, duplicate_nested.as_bytes())
                 .expect_err("duplicate client name"),
             StatusCode::BAD_REQUEST,
             -32600,
@@ -550,7 +576,7 @@ mod tests {
         .await;
         let batch = format!("[{wire}]");
         result(
-            validate(&catalog, &headers, batch.as_bytes()).expect_err("JSON-RPC batch"),
+            validate(&catalog, Mode::Ro, &headers, batch.as_bytes()).expect_err("JSON-RPC batch"),
             StatusCode::BAD_REQUEST,
             -32600,
         )
@@ -559,19 +585,20 @@ mod tests {
 
     #[tokio::test]
     async fn validates_canonical_name_and_blocks_extra_tool_arguments() {
-        let catalog = Catalog::new().expect("read catalog");
+        let catalog = Catalog::new(false).expect("read catalog");
         let (mut headers, mut body) = input("tools/call", VERSION);
         headers.insert(NAME_HEADER, HeaderValue::from_static(INSTANCE));
         body["params"]["name"] = json!(INSTANCE);
         body["params"]["arguments"] = json!({"action": "current_principal"});
-        let valid = validate(&catalog, &headers, body.to_string().as_bytes()).expect("valid call");
+        let valid = validate(&catalog, Mode::Ro, &headers, body.to_string().as_bytes())
+            .expect("valid call");
         assert_eq!(
             valid.read.expect("validated read").action().operation,
             Operation::Principal
         );
         body["params"]["arguments"]["subject_id"] = json!(12);
-        let rejected =
-            validate(&catalog, &headers, body.to_string().as_bytes()).expect("valid envelope");
+        let rejected = validate(&catalog, Mode::Ro, &headers, body.to_string().as_bytes())
+            .expect("valid envelope");
         assert!(rejected.read.is_none());
 
         let unnecessary = format!("=?base64?{}?=", BASE64_STANDARD.encode(INSTANCE));
@@ -579,7 +606,7 @@ mod tests {
             NAME_HEADER,
             HeaderValue::from_str(&unnecessary).expect("ASCII encoded name"),
         );
-        let mismatch = validate(&catalog, &headers, body.to_string().as_bytes())
+        let mismatch = validate(&catalog, Mode::Ro, &headers, body.to_string().as_bytes())
             .expect_err("noncanonical name header");
         result(mismatch, StatusCode::BAD_REQUEST, -32020).await;
 
@@ -590,9 +617,39 @@ mod tests {
             HeaderValue::from_str(&encoded).expect("ASCII encoded name"),
         );
         body["params"]["name"] = json!(unicode_name);
-        let unknown_tool = validate(&catalog, &headers, body.to_string().as_bytes())
+        let unknown_tool = validate(&catalog, Mode::Ro, &headers, body.to_string().as_bytes())
             .expect("valid canonical encoded name");
         assert!(unknown_tool.read.is_none());
+    }
+
+    #[test]
+    fn only_rw_validation_constructs_write_calls() {
+        let catalog = Catalog::new(true).expect("write catalog");
+        let tool = "obsr_source_write";
+        let (mut headers, mut body) = input("tools/call", VERSION);
+        headers.insert(NAME_HEADER, HeaderValue::from_static(tool));
+        body["params"]["name"] = json!(tool);
+        body["params"]["arguments"] = json!({
+            "action": "put_file", "project": "Project", "package": "Pkg",
+            "file": "spec", "if_match": "base", "body": "inline",
+        });
+        let wire = body.to_string();
+        let rw = validate(&catalog, Mode::Rw, &headers, wire.as_bytes()).expect("valid call");
+        assert!(rw.write.is_some());
+        assert!(rw.hidden_write.is_none());
+        let ro = validate(&catalog, Mode::Ro, &headers, wire.as_bytes()).expect("valid call");
+        assert!(ro.write.is_none());
+        let hidden = ro.hidden_write.expect("hidden action metadata");
+        assert_eq!((hidden.tool, hidden.name), (tool, "put_file"));
+
+        body["params"]["arguments"] = json!({"action": "put_file"});
+        let wire = body.to_string();
+        let ro = validate(&catalog, Mode::Ro, &headers, wire.as_bytes()).expect("valid envelope");
+        assert!(ro.write.is_none());
+        assert_eq!(
+            ro.hidden_write.expect("hidden action metadata").name,
+            "put_file"
+        );
     }
 
     #[test]
