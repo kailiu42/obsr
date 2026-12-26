@@ -41,6 +41,16 @@ pub struct ReadyPlan {
     pub blob_sha256: Option<Sha256>,
 }
 
+/// The currently installed plan artifact that can supply inputs to a fetch task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FetchSource {
+    /// ID of the installed plan.
+    pub plan_id: i64,
+    /// Digest of the installed plan artifact.
+    pub blob_sha256: Sha256,
+}
+
 /// The lightweight index from a verified cachestore artifact.
 #[derive(Debug, Clone, Copy)]
 pub struct PlanIndex<'a> {
@@ -69,7 +79,7 @@ pub enum PlanError {
     /// The artifact or requested outcome does not match the receipt or current plan.
     #[error("Yocto plan artifact or outcome conflicts with the completed task or current plan")]
     ArtifactMismatch,
-    /// Stored task receipt or target data could not be read.
+    /// Stored plan, task receipt, or target data could not be read.
     #[error("invalid stored Yocto plan value")]
     InvalidStoredValue,
     /// The target or planning task failed validation.
@@ -239,6 +249,40 @@ pub async fn ready_plan(
             blob_sha256: digest
                 .map(|digest| digest.try_into().map_err(|_| PlanError::InvalidStoredValue))
                 .transpose()?,
+        })
+    })
+    .transpose()
+}
+
+/// Reads the current plan artifact for the given context.
+///
+/// Returns `None` if the context is missing or the target has no current plan
+/// with an artifact for that exact context. This is an unlocked snapshot: the
+/// current plan can be replaced after the read.
+///
+/// # Errors
+///
+/// Returns an error on database failure or a malformed stored artifact digest.
+pub async fn fetch_source(
+    conn: &mut PgConnection,
+    context_id: i64,
+) -> Result<Option<FetchSource>, PlanError> {
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT p.id, p.blob_sha256
+         FROM yocto_contexts c
+         JOIN yocto_targets t USING (repository_id, arch)
+         JOIN yocto_plans p ON p.id = t.current_plan_id
+         WHERE c.id = $1 AND p.context_id = c.id AND p.blob_sha256 IS NOT NULL",
+    )
+    .bind(context_id)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|(plan_id, digest)| {
+        Ok(FetchSource {
+            plan_id,
+            blob_sha256: digest
+                .try_into()
+                .map_err(|_| PlanError::InvalidStoredValue)?,
         })
     })
     .transpose()

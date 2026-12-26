@@ -990,6 +990,93 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
 }
 
 #[tokio::test]
+async fn fetch_source_requires_the_current_plan_artifact_for_the_exact_context() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context_a = context(pool, &target).await;
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin second context registration");
+    let context_b = tasks::store_context(&mut tx, &target, &digest("e"), &json!({"config": 4}))
+        .await
+        .expect("register a different context for the same target");
+    tx.commit().await.expect("commit the second context");
+
+    let generation = request(pool, &target).await;
+    let mut conn = pool.acquire().await.expect("connect to read fetch sources");
+    assert_eq!(
+        plans::fetch_source(&mut conn, context_a).await.unwrap(),
+        None,
+        "a requested target has no fetch source before a plan is installed",
+    );
+
+    let task = start(pool, &epoch, &target, generation, context_a, 1).await;
+    let mut tx = pool.begin().await.expect("begin first plan installation");
+    let lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(lease.task_id, task);
+    let blob_a = digest("a");
+    finish(&mut tx, lease, &blob_a).await;
+    let plan_a = plans::ingest(
+        &mut tx,
+        &epoch,
+        &target,
+        task,
+        Some(PlanIndex {
+            blob_sha256: &blob_a,
+            units: &[unit("demo", "a")],
+        }),
+    )
+    .await
+    .expect("install the first context's plan");
+    tx.commit().await.expect("commit the first plan");
+
+    let source = plans::fetch_source(&mut conn, context_a)
+        .await
+        .unwrap()
+        .expect("current plan supplies a fetch source for the first context");
+    assert_eq!((source.plan_id, source.blob_sha256), (plan_a, blob_a));
+    assert_eq!(plans::fetch_source(&mut conn, -1).await.unwrap(), None);
+
+    let plan_b = install(pool, &epoch, &target, context_b, "b").await;
+    assert_eq!(
+        plans::fetch_source(&mut conn, context_a).await.unwrap(),
+        None
+    );
+    let source = plans::fetch_source(&mut conn, context_b)
+        .await
+        .unwrap()
+        .expect("current plan supplies a fetch source for the second context");
+    assert_eq!((source.plan_id, source.blob_sha256), (plan_b, digest("b")));
+
+    let generation = request(pool, &target).await;
+    let failed = start(pool, &epoch, &target, generation, context_b, 1).await;
+    let mut tx = pool.begin().await.expect("begin failed plan installation");
+    let lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(lease.task_id, failed);
+    tasks::complete(
+        &mut tx,
+        lease,
+        Completion::Failed(&json!({"error": "planning failed"})),
+    )
+    .await
+    .expect("record the failed task");
+    plans::ingest(&mut tx, &epoch, &target, failed, None)
+        .await
+        .expect("install the failed plan");
+    tx.commit().await.expect("commit the failed plan");
+
+    for context_id in [context_a, context_b] {
+        assert_eq!(
+            plans::fetch_source(&mut conn, context_id).await.unwrap(),
+            None
+        );
+    }
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn retained_blobs_pages_distinct_pairs_in_requested_domains() {
     let (fixture, root_target, epoch) = setup().await;
     let pool = fixture.db().pool();
