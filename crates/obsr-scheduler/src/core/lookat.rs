@@ -63,6 +63,12 @@ impl Lookat {
         self.delayed.insert(id, until);
     }
 
+    /// A fresh event takes precedence over periodic recovery for this target.
+    pub fn wake(&mut self, id: i64, priority: Priority) {
+        self.delayed.remove(&id);
+        self.push(id, priority);
+    }
+
     pub fn len(&self, priority: Priority) -> usize {
         self.queues[priority as usize].len()
     }

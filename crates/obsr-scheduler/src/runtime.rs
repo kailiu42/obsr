@@ -33,12 +33,14 @@ use crate::meta::read_job_format;
 use crate::sources::Sources;
 use crate::state::ArchState;
 use crate::status::{BuildAverage, LeaderStatus, SchedulerStatus};
+use crate::yocto::{self, YoctoOptions};
 use crate::{events, score};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const SCORE_INTERVAL: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const CHECK_RETRY: Duration = Duration::from_secs(15);
+const YOCTO_RECOVERY: Duration = Duration::from_secs(10);
 const EXHAUSTED_LIMIT: u32 = 64;
 const DIAGNOSTICS_PRUNE_BATCH: NonZeroU32 =
     NonZeroU32::new(1024).expect("diagnostics maintenance needs a nonzero batch");
@@ -52,6 +54,7 @@ pub struct Scheduler {
     arch: Arch,
     sources: Sources,
     pod: String,
+    yocto: Option<YoctoOptions>,
     status: watch::Sender<SchedulerStatus>,
 }
 
@@ -65,8 +68,16 @@ impl Scheduler {
             storage,
             arch,
             pod,
+            yocto: None,
             status: watch::Sender::new(SchedulerStatus::Standby),
         }
+    }
+
+    /// Enables Yocto composition planning with an authenticated artifact reader.
+    #[must_use]
+    pub fn with_yocto(mut self, options: YoctoOptions) -> Self {
+        self.yocto = Some(options);
+        self
     }
 
     /// Subscribes to leadership and statistics before [`Self::run`] takes ownership.
@@ -121,6 +132,7 @@ impl Scheduler {
         let consumer = events::consumer(pool, &self.arch).await?;
         let service_consumer = events::service_consumer(pool, &self.arch).await?;
         let transfer_consumer = events::transfer_consumer(pool, &self.arch).await?;
+        let yocto_consumer = events::yocto_consumer(pool, &self.arch).await?;
         let checker =
             Checker::with_sources(pool.clone(), self.storage.clone(), self.sources.clone());
         checker.invalidate_links();
@@ -144,6 +156,7 @@ impl Scheduler {
         let mut events_pending = true;
         let mut service_events_pending = true;
         let mut transfer_events_pending = true;
+        let mut yocto_events_pending = true;
         let mut exhausted_pending = settle_exhausted(pool, epoch, &mut state, &mut queue).await?;
         let mut checks_pending = true;
         score::refresh(pool, epoch)
@@ -157,6 +170,7 @@ impl Scheduler {
                     events_pending = true;
                     service_events_pending = true;
                     transfer_events_pending = true;
+                    yocto_events_pending = true;
                     exhausted_pending = true;
                     checks_pending = true;
                 }
@@ -179,6 +193,7 @@ impl Scheduler {
                         events_pending = true;
                         service_events_pending = true;
                         transfer_events_pending = true;
+                        yocto_events_pending = true;
                     }
                     Some(Wakeup::Hint { topic: Topic::Dispatch, hint }) if hint == exhausted_hint => {
                         exhausted_pending = true;
@@ -187,6 +202,7 @@ impl Scheduler {
                         events_pending = true;
                         service_events_pending = true;
                         transfer_events_pending = true;
+                        yocto_events_pending = true;
                         exhausted_pending = true;
                     }
                     None => anyhow::bail!("scheduler wakeup subscription closed"),
@@ -205,6 +221,10 @@ impl Scheduler {
                     transfer_events_pending = events::process_transfer_batch(&transfer_consumer, epoch, &mut state, &mut queue, &checker, &mut buildavg).await?;
                     checks_pending = true;
                 }
+                () = async {}, if yocto_events_pending => {
+                    yocto_events_pending = events::process_yocto_batch(&yocto_consumer, epoch, &state, &mut queue).await?;
+                    checks_pending = true;
+                }
                 () = async {}, if exhausted_pending => {
                     exhausted_pending = settle_exhausted(pool, epoch, &mut state, &mut queue).await?;
                     checks_pending = true;
@@ -219,6 +239,27 @@ impl Scheduler {
                     };
                     report.update(&queue, &state, &buildavg);
                     let started = Instant::now();
+                    match yocto::check(pool, &self.storage, self.yocto.as_ref(), epoch, target).await {
+                        Ok(yocto::Check::Traditional) => {}
+                        Ok(yocto::Check::SourceOnly) => continue,
+                        Ok(yocto::Check::Composition(update)) => {
+                            if let Some(update) = update {
+                                state.set_state(id, update);
+                            }
+                            // Recover terminal planner tasks even if no outbox hint arrives.
+                            queue.push(id, Priority::Low);
+                            queue.delay(id, origin.elapsed().as_secs() + YOCTO_RECOVERY.as_secs());
+                            continue;
+                        }
+                        Err(error) => {
+                            let Some(retry) = CheckRetry::for_error(&error) else {
+                                return Err(error);
+                            };
+                            tracing::warn!(repository_id = id, error = %error, "Yocto planning check failed");
+                            retry.enqueue(&mut queue, id, origin.elapsed().as_secs());
+                            continue;
+                        }
+                    }
                     let result = checker.check(epoch, id, &state.targets, state.states()).await;
                     metrics::histogram!("obsr_scheduler_check_seconds").record(started.elapsed());
                     let (project, repository, arch) =

@@ -24,10 +24,12 @@ pub mod solv;
 pub mod sources;
 mod state;
 pub mod status;
+mod yocto;
 
 pub use aggregate::check_aggregate_conditions;
 pub use ondemand::BuildInfoServer;
 pub use runtime::Scheduler;
+pub use yocto::{ExecutorImage, ExecutorImages, YoctoOptions};
 
 async fn clock(conn: &mut sqlx::PgConnection) -> anyhow::Result<time::OffsetDateTime> {
     Ok(obsr_db::build::scheduling::database_time(conn).await?)

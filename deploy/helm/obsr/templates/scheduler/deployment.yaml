@@ -4,7 +4,10 @@
 {{- range $arch := $scheduler.arches -}}
 {{- $suffix := include "obsr.scheduler.nameSuffix" $arch -}}
 {{- $context := dict "root" $ "component" "scheduler" "arch" $arch "nameSuffix" $suffix "imageName" "backend" "dependencies" (list "database" "redis") -}}
-{{- $_ := set $context "configData" (include "obsr.scheduler.configData" $context) }}
+{{- $configData := include "obsr.scheduler.configData" $context -}}
+{{- $_ := set $context "configData" $configData -}}
+{{- $yocto := ($configData | fromYaml).scheduler.yocto -}}
+{{- $cacheCA := and $.Values.cachestore.enabled $.Values.cachestore.tls.caSecret (kindIs "map" $yocto) (deepEqual $yocto.ca_file (include "obsr.cachestore.caPath" $context)) }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -69,6 +72,9 @@ spec:
           {{- include "obsr.adminProbes" $context | nindent 10 }}
           {{- include "obsr.volumeMounts" $context | nindent 10 }}
           {{- include "obsr.storageClientTokenMount" $context | nindent 12 }}
+          {{- if $cacheCA }}
+          {{- include "obsr.cachestore.caMount" $context | nindent 12 }}
+          {{- end }}
           {{- if $scheduler.buildinfo.enabled }}
           {{- include "obsr.tokenReviewMount" $context | nindent 12 }}
           {{- end }}
@@ -80,6 +86,9 @@ spec:
           {{- end }}
       {{- include "obsr.volumes" $context | nindent 6 }}
       {{- include "obsr.storageClientTokenVolume" $context | nindent 8 }}
+      {{- if $cacheCA }}
+      {{- include "obsr.cachestore.caVolume" $context | nindent 8 }}
+      {{- end }}
       {{- if $scheduler.buildinfo.enabled }}
       {{- include "obsr.tokenReviewVolume" $context | nindent 8 }}
       {{- end }}

@@ -236,6 +236,73 @@ tests:
           content: {name: buildinfo}
         template: templates/scheduler/deployment.yaml
 
+  - it: gives configured Yocto schedulers HTTPS access to the chart cachestore
+    values: [../ci/cachestore-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      cachestore.tls.caSecret: ci-cache-ca
+      scheduler.config.scheduler.yocto:
+        autorev_interval_secs: 0
+        kirkstone:
+          digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          core_project: OE:Kirkstone
+          core_snapshot_id: 1
+          core_commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        scarthgap:
+          digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+          core_project: OE:Scarthgap
+          core_snapshot_id: 2
+          core_commit: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    documentSelector:
+      path: metadata.labels["obsr.io/scheduler-arch"]
+      value: x86_64
+    asserts:
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.yocto.endpoint
+          value: https://check-cachestore.obsr.svc:8443/
+        template: templates/scheduler/configmap.yaml
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.yocto.ca_file
+          value: /etc/obsr/secrets/cachestore-ca/ca.crt
+        template: templates/scheduler/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: cache-ca
+            secret:
+              secretName: ci-cache-ca
+              items: [{key: ca.crt, path: ca.crt}]
+        template: templates/scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: cache-ca
+            mountPath: /etc/obsr/secrets/cachestore-ca
+            readOnly: true
+        template: templates/scheduler/deployment.yaml
+
+  - it: leaves Yocto disabled even when the chart cachestore is enabled
+    values: [../ci/cachestore-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      cachestore.tls.caSecret: ci-cache-ca
+    documentSelector:
+      path: metadata.labels["obsr.io/scheduler-arch"]
+      value: x86_64
+    asserts:
+      - notExists:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.yocto
+        template: templates/scheduler/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: cache-ca}
+        template: templates/scheduler/deployment.yaml
+
   - it: rejects buildinfo without an authorized caller
     values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
     set:

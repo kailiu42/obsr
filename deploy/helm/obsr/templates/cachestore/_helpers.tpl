@@ -13,6 +13,25 @@
 
 {{- define "obsr.cachestore.caDirectory" -}}/etc/obsr/secrets/cachestore-ca{{- end -}}
 
+{{- define "obsr.cachestore.caPath" -}}
+{{- printf "%s/ca.crt" (include "obsr.cachestore.caDirectory" .) -}}
+{{- end -}}
+
+{{- define "obsr.cachestore.caVolume" -}}
+- name: cache-ca
+  secret:
+    secretName: {{ .root.Values.cachestore.tls.caSecret }}
+    items:
+      - key: ca.crt
+        path: ca.crt
+{{- end -}}
+
+{{- define "obsr.cachestore.caMount" -}}
+- name: cache-ca
+  mountPath: {{ include "obsr.cachestore.caDirectory" . }}
+  readOnly: true
+{{- end -}}
+
 {{- define "obsr.cachestore.clients" -}}
 {{- toYaml (list "worker" "podWorker" "scheduler" "api" "repostore") -}}
 {{- end -}}
