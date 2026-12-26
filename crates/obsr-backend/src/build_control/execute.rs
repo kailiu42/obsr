@@ -45,30 +45,9 @@ pub(super) async fn execute(
                     repository_id: *repository_id,
                     arch: prpa.arch().clone(),
                 };
-                let mut tx = pool
-                    .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-                    .await
-                    .map_err(BuildError::from)?;
-                let result = execute_build(&mut tx, plan, &selection, prpa, &target, items).await;
-                match result {
-                    Ok(Pending::Rollback(outcomes)) => {
-                        tx.rollback().await.map_err(BuildError::from)?;
-                        outcomes
-                    }
-                    Ok(Pending::Commit(outcomes)) => match tx.commit().await {
-                        Ok(()) => outcomes,
-                        Err(err) => failed(prpa, items.len(), &BuildError::from(err).into()),
-                    },
-                    Ok(Pending::Wipe(packages, outcomes)) => {
-                        // Repostore obtains its own writer lock and compares both result versions.
-                        // Do not carry a database lock or connection across the shard request.
-                        tx.rollback().await.map_err(BuildError::from)?;
-                        wipe(backend, prpa, &target, packages, items, outcomes).await?
-                    }
-                    Err(error) => {
-                        tx.rollback().await.map_err(BuildError::from)?;
-                        failed(prpa, items.len(), &error)
-                    }
+                match execute_build_target(backend, plan, &selection, prpa, &target, items).await {
+                    Ok(outcomes) => outcomes,
+                    Err(error) => failed(prpa, items.len(), &error),
                 }
             }
             PlannedTarget::Publication {
@@ -103,6 +82,47 @@ pub(super) async fn execute(
 fn failed(target: impl std::fmt::Display, count: usize, error: &BackendError) -> Vec<ItemOutcome> {
     tracing::warn!(%target, %error, "confirmed build control failed");
     vec![ItemOutcome::Failed(error.kind()); count]
+}
+
+async fn execute_build_target(
+    backend: &Backend,
+    plan: &BuildControlPlan,
+    selection: &BuildControlQuery,
+    prpa: &Prpa,
+    target: &Target,
+    items: &[PlannedItem],
+) -> Result<Vec<ItemOutcome>, BackendError> {
+    let mut tx = backend
+        .db
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+        .map_err(BuildError::from)?;
+    match execute_build(&mut tx, plan, selection, prpa, target, items).await {
+        Ok(Pending::Commit(outcomes)) => {
+            tx.commit().await.map_err(BuildError::from)?;
+            Ok(outcomes)
+        }
+        Ok(Pending::Wipe(packages, outcomes)) => {
+            // Repostore takes its own writer lock. Release this transaction before the shard request.
+            tx.rollback().await.map_err(BuildError::from)?;
+            Ok(wipe(backend, prpa, target, packages, items, outcomes).await)
+        }
+        Ok(Pending::Rollback(outcomes)) => {
+            rollback_and_warn(tx, prpa).await;
+            Ok(outcomes)
+        }
+        Err(error) => {
+            rollback_and_warn(tx, prpa).await;
+            Err(error)
+        }
+    }
+}
+
+async fn rollback_and_warn(tx: PgTransaction<'_>, prpa: &Prpa) {
+    if let Err(error) = tx.rollback().await {
+        tracing::warn!(target = %prpa, %error, "confirmed build control rollback failed");
+    }
 }
 
 enum Pending {
@@ -259,7 +279,7 @@ async fn wipe(
     packages: Vec<GuardedWipePackage>,
     items: &[PlannedItem],
     mut outcomes: Vec<ItemOutcome>,
-) -> Result<Vec<ItemOutcome>, BackendError> {
+) -> Vec<ItemOutcome> {
     // Code is the scheduler snapshot observed by the backend; a subsequent code-only change
     // does not change the result versions checked atomically by repostore.
     let request = GuardedWipeRequest {
@@ -285,16 +305,16 @@ async fn wipe(
                     *outcome = ItemOutcome::Failed(kind);
                 }
             }
-            return Ok(outcomes);
+            return outcomes;
         }
     };
     if response.applied.is_empty() {
-        return Ok(outcomes);
+        return outcomes;
     }
-    let mut tx = backend.db.pool().begin().await.map_err(BuildError::from)?;
     let mut applied = response.applied;
     applied.sort_unstable();
     let announce = async {
+        let mut tx = backend.db.pool().begin().await.map_err(BuildError::from)?;
         for (item, outcome) in items.iter().zip(&mut outcomes) {
             let package = item.package();
             if applied.binary_search(package).is_ok() {
@@ -318,5 +338,5 @@ async fn wipe(
             }
         }
     }
-    Ok(outcomes)
+    outcomes
 }

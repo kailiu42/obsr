@@ -15,6 +15,7 @@ use obsr_db::build::prpa_state::{
 };
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository};
 use obsr_db::events::EventConsumer;
+use obsr_db::pool::{Db, DbOptions};
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
 use obsr_db::testing::expire_build_job_lease;
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus, notify};
@@ -427,6 +428,62 @@ async fn confirmed_wipe_fails_closed_on_an_old_shard() -> Result<()> {
         item_outcomes(fixture.backend.execute(&plan).await?),
         [[ItemOutcome::Failed(BackendErrorKind::Unavailable)]],
     );
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_wipe_reports_applied_items_when_notification_cannot_start() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let mut tx = fixture.db.db().pool().begin().await?;
+    let project = PgProjects
+        .get_by_name(&mut tx, fixture.prpa.project())
+        .await?
+        .context("fixture project")?;
+    let mut meta = PgProjects.load_meta(&mut tx, project.id).await?;
+    let mut other = meta.children.repositories[0].clone();
+    other.name = "unrelated".parse()?;
+    meta.children.repositories.push(other);
+    PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+    tx.commit().await?;
+
+    let db = Db::connect(&DbOptions::new(fixture.db.url())).await?;
+    let pool = db.pool().clone();
+    let token = fixture._token.as_ref().context("fixture service token")?;
+    let backend = Backend::connect(db, token.path())?;
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.packages = vec![fixture.package.clone()];
+    let plan = backend.preview(BuildControlAction::Wipe, &query).await?;
+
+    let shard_pool = pool.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/repo/Factory/standard/x86_64/_wipe-guarded"))
+        .respond_with(move |_: &wiremock::Request| {
+            // close marks the pool closed synchronously; draining it can wait until the test ends.
+            drop(shard_pool.close());
+            ResponseTemplate::new(200).set_body_json(json!({ "applied": [PACKAGE] }))
+        })
+        .expect(1)
+        .mount(&shard)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/repo/Factory/unrelated/x86_64/_wipe-guarded"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "applied": [PACKAGE] })))
+        .expect(0)
+        .mount(&shard)
+        .await;
+
+    let wipe_outbox = consumer::<RepoWipeV1>(&fixture).await?;
+    assert_eq!(
+        item_outcomes(backend.execute(&plan).await?),
+        [
+            [ItemOutcome::Failed(BackendErrorKind::Internal)],
+            [ItemOutcome::Failed(BackendErrorKind::Internal)],
+        ],
+    );
+    assert!(read_events(&wipe_outbox).await?.is_empty());
+    pool.close().await;
     fixture.db.close().await;
     Ok(())
 }
