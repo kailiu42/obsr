@@ -33,7 +33,7 @@ pub struct YoctoDomainCaps {
 }
 
 impl YoctoDomainCaps {
-    fn cap(&self, name: &str) -> i64 {
+    pub(super) fn cap(&self, name: &str) -> i64 {
         i64::from(
             self.overrides
                 .get(name)
@@ -209,13 +209,16 @@ async fn claim_in_tx(
     ))
 }
 
-struct DomainLoad {
-    id: i64,
-    name: String,
-    active: i64,
+pub(super) struct DomainLoad {
+    pub(super) id: i64,
+    pub(super) name: String,
+    pub(super) active: i64,
 }
 
-async fn domain_load(conn: &mut PgConnection, ids: &[i64]) -> Result<Vec<DomainLoad>, BuildError> {
+pub(super) async fn domain_load(
+    conn: &mut PgConnection,
+    ids: &[i64],
+) -> Result<Vec<DomainLoad>, BuildError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }

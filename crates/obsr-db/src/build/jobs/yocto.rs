@@ -3,10 +3,12 @@
 mod assignment;
 mod claim;
 mod commit;
+mod waiting;
 
 pub use assignment::YoctoAssignmentView;
 pub use claim::{YoctoClaim, YoctoDomainCaps, YoctoDomainRef, YoctoPricedCandidate};
 pub use commit::YoctoCommit;
+pub use waiting::WaitingYoctoJob;
 
 use futures_util::TryStreamExt as _;
 use obsr_model::types::{JobId, LeaseId, MultibuildName, Sha256};

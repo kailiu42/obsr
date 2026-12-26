@@ -49,7 +49,8 @@ pub use sysrq::{SysrqHint, notify_sysrq};
 pub use waiting::WaitingJob;
 pub use yocto::{FinishedYoctoImport, NewYoctoBuildJob, YoctoBuildJob, YoctoCommit};
 pub use yocto::{
-    YoctoAssignmentView, YoctoClaim, YoctoDomainCaps, YoctoDomainRef, YoctoPricedCandidate,
+    WaitingYoctoJob, YoctoAssignmentView, YoctoClaim, YoctoDomainCaps, YoctoDomainRef,
+    YoctoPricedCandidate,
 };
 
 const MATCH_BATCH: i64 = 64;
