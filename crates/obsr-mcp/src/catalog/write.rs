@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -12,8 +13,10 @@ use uuid::Uuid;
 use super::{
     Actions, Kind, ToolEntry, bounded, identifier, path_parameter, tool_input, valid_path,
 };
+use crate::upstream::CALL_BUDGET;
 
 const MANIFEST: &str = include_str!("../../contracts/v1/writes.tsv");
+const UPLOAD_BUDGET: Duration = Duration::from_secs(30);
 const MAX_UPLOAD: u64 = 32 * 1024 * 1024;
 const MAX_CHUNK_BASE64: usize = 64 * 1024;
 const MAX_CONDITION: usize = 256;
@@ -117,7 +120,7 @@ impl WriteAction {
             )
     }
 
-    pub(crate) fn is_upload(self) -> bool {
+    fn is_upload(self) -> bool {
         self.kind == "upload"
     }
 
@@ -220,26 +223,36 @@ impl WriteAction {
         }
         let body = arguments.get("body");
         let upload = arguments.get("upload");
-        let valid_payload = match (body, upload) {
-            (Some(body), None) => {
-                ((self.body != "none" && !self.is_upload()) || self.inline_upload())
-                    && body.as_str().is_some_and(|body| !body.contains('\0'))
+        let upload_stage = match (body, upload) {
+            (Some(body), None)
+                if ((self.body != "none" && !self.is_upload()) || self.inline_upload())
+                    && body.as_str().is_some_and(|body| !body.contains('\0')) =>
+            {
+                None
             }
-            (None, Some(upload)) => self.is_upload() && valid_upload(upload),
-            (None, None) => self.body == "none" && !self.is_upload(),
-            (Some(_), Some(_)) => false,
+            (None, Some(upload)) if self.is_upload() => Some(upload_stage(upload)?),
+            (None, None) if self.body == "none" && !self.is_upload() => None,
+            _ => return None,
         };
         recognized += usize::from(body.is_some()) + usize::from(upload.is_some());
-        (valid_payload && arguments.len() == recognized).then_some(Write {
+        (arguments.len() == recognized).then_some(Write {
             action: self,
             arguments,
+            upload_stage,
         })
     }
+}
+
+enum UploadStage {
+    Start,
+    Chunk,
+    Complete,
 }
 
 pub(crate) struct Write {
     action: WriteAction,
     arguments: JsonObject,
+    upload_stage: Option<UploadStage>,
 }
 
 impl Write {
@@ -251,11 +264,15 @@ impl Write {
         &self.arguments
     }
 
-    pub(crate) fn is_chunk(&self) -> bool {
-        self.arguments
-            .get("upload")
-            .and_then(Value::as_object)
-            .is_some_and(|upload| upload.contains_key("offset"))
+    pub(crate) const fn is_chunk(&self) -> bool {
+        matches!(self.upload_stage, Some(UploadStage::Chunk))
+    }
+
+    pub(crate) const fn budget(&self) -> Duration {
+        match self.upload_stage {
+            Some(UploadStage::Chunk | UploadStage::Complete) => UPLOAD_BUDGET,
+            None | Some(UploadStage::Start) => CALL_BUDGET,
+        }
     }
 }
 
@@ -288,33 +305,29 @@ fn upload_schema() -> Value {
     ]})
 }
 
-fn valid_upload(value: &Value) -> bool {
-    let Some(fields) = value.as_object() else {
-        return false;
-    };
+fn upload_stage(value: &Value) -> Option<UploadStage> {
+    let fields = value.as_object()?;
     match fields.len() {
-        2 if fields.contains_key("size") => {
-            fields["size"]
-                .as_u64()
-                .is_some_and(|n| (1..=MAX_UPLOAD).contains(&n))
-                && fields.get("sha256").is_some_and(sha256)
-        }
-        2 => {
-            fields.get("id").is_some_and(uuid) && fields.get("complete") == Some(&Value::Bool(true))
-        }
-        4 => {
-            fields.get("id").is_some_and(uuid)
-                && fields
-                    .get("offset")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|n| n < MAX_UPLOAD)
-                && fields
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .is_some_and(base64_chunk)
-                && fields.get("chunk_sha256").is_some_and(sha256)
-        }
-        _ => false,
+        2 if fields.contains_key("size") => (fields["size"]
+            .as_u64()
+            .is_some_and(|n| (1..=MAX_UPLOAD).contains(&n))
+            && fields.get("sha256").is_some_and(sha256))
+        .then_some(UploadStage::Start),
+        2 => (fields.get("id").is_some_and(uuid)
+            && fields.get("complete") == Some(&Value::Bool(true)))
+        .then_some(UploadStage::Complete),
+        4 => (fields.get("id").is_some_and(uuid)
+            && fields
+                .get("offset")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n < MAX_UPLOAD)
+            && fields
+                .get("data")
+                .and_then(Value::as_str)
+                .is_some_and(base64_chunk)
+            && fields.get("chunk_sha256").is_some_and(sha256))
+        .then_some(UploadStage::Chunk),
+        _ => None,
     }
 }
 
@@ -427,15 +440,18 @@ mod tests {
     use crate::catalog::Catalog;
 
     #[test]
-    fn upload_calls_accept_one_stage_and_only_valid_chunks_are_classified_as_chunks() {
-        let catalog = Catalog::new().expect("write catalog");
+    fn write_budgets_follow_the_validated_upload_stage() {
+        let catalog = Catalog::new(true).expect("write catalog");
         let id = Uuid::nil().to_string();
         let hash = "a".repeat(64);
-        let upload = |stage: Value, inline: Option<&str>| {
+        let put = |stage: Option<Value>, inline: Option<&str>| {
             let mut args = json!({
                 "action": "put_file", "project": "Project", "package": "Pkg",
-                "file": "spec", "if_match": "rev", "upload": stage,
+                "file": "spec", "if_match": "rev",
             });
+            if let Some(stage) = stage {
+                args["upload"] = stage;
+            }
             if let Some(body) = inline {
                 args["body"] = body.into();
             }
@@ -444,21 +460,34 @@ mod tests {
                 args.as_object_mut().map(std::mem::take).expect("args"),
             )
         };
-        for stage in [
-            json!({"size": MAX_UPLOAD, "sha256": hash}),
-            json!({"id": id, "complete": true}),
+        let ordinary = catalog
+            .resolve_write(
+                "obsr_project_write",
+                JsonObject::from_iter([
+                    ("action".into(), json!("delete_project")),
+                    ("project".into(), json!("Project")),
+                ]),
+            )
+            .expect("ordinary write");
+        assert_eq!(ordinary.budget(), Duration::from_secs(15));
+        let inline = put(None, Some("inline")).expect("inline put_file");
+        assert_eq!(inline.budget(), Duration::from_secs(15));
+        assert!(!inline.is_chunk());
+        for (stage, seconds) in [
+            (json!({"size": MAX_UPLOAD, "sha256": hash}), 15),
+            (json!({"id": id, "complete": true}), 30),
         ] {
-            assert!(
-                !upload(stage.clone(), None)
-                    .expect("non-chunk stage")
-                    .is_chunk()
-            );
-            assert!(upload(stage, Some("inline")).is_none());
+            let write = put(Some(stage.clone()), None).expect("non-chunk stage");
+            assert_eq!(write.budget(), Duration::from_secs(seconds));
+            assert!(!write.is_chunk());
+            assert!(put(Some(stage), Some("inline")).is_none());
         }
         let chunk = json!({
             "id": id, "offset": 0, "data": "AA==", "chunk_sha256": hash,
         });
-        assert!(upload(chunk.clone(), None).expect("valid chunk").is_chunk());
+        let write = put(Some(chunk.clone()), None).expect("valid chunk");
+        assert!(write.is_chunk());
+        assert_eq!(write.budget(), Duration::from_secs(30));
         for (field, value) in [
             ("offset", json!(MAX_UPLOAD)),
             ("data", json!("AB==")),
@@ -467,8 +496,8 @@ mod tests {
         ] {
             let mut invalid = chunk.clone();
             invalid[field] = value;
-            assert!(upload(invalid, None).is_none(), "invalid {field}");
+            assert!(put(Some(invalid), None).is_none(), "invalid {field}");
         }
-        assert!(upload(json!({"id": id, "complete": false}), None).is_none());
+        assert!(put(Some(json!({"id": id, "complete": false})), None).is_none());
     }
 }

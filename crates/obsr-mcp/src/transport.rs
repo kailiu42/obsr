@@ -44,7 +44,7 @@ use crate::{
     diag,
     limits::{CallClass, Limits, SubjectPermit},
     protocol,
-    upstream::{Api, CALL_BUDGET, Failure, Mode, Principal, ReadResult, UPLOAD_BUDGET, WriteReply},
+    upstream::{Api, CALL_BUDGET, Failure, Mode, Principal, ReadResult, WriteReply},
 };
 
 const DISCOVERY: &str = "/.well-known/oauth-protected-resource";
@@ -330,11 +330,7 @@ async fn post_request(
         audit.trace_id
     };
     let start = Instant::now();
-    let deadline = start
-        + match &request.write {
-            Some(write) if write.action().is_upload() => UPLOAD_BUDGET,
-            _ => CALL_BUDGET,
-        };
+    let deadline = start + request.write.as_ref().map_or(CALL_BUDGET, Write::budget);
     let (principal, principal_bytes) = match timeout_at(
         start + CALL_BUDGET,
         app.api.principal(mode, authorization.clone(), trace),

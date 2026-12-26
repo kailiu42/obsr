@@ -20,7 +20,6 @@ pub(crate) mod tests;
 const CONNECT: Duration = Duration::from_secs(2);
 const IO: Duration = Duration::from_secs(30);
 pub(crate) const CALL_BUDGET: Duration = Duration::from_secs(15);
-pub(crate) const UPLOAD_BUDGET: Duration = Duration::from_secs(30);
 const LEGACY_RESPONSE_LIMIT: usize = 64 * 1024;
 const BRIDGE_RESPONSE_LIMIT: usize = 68 * 1024;
 // JSON can double the size of a 64 KiB log by escaping quotes and backslashes.
@@ -358,11 +357,6 @@ impl Api {
         if payload.len() > protocol::MAX_WRITE_BODY {
             return WriteReply::rejected(Failure::new(StatusCode::PAYLOAD_TOO_LARGE));
         }
-        let budget = if action.is_upload() {
-            UPLOAD_BUDGET
-        } else {
-            CALL_BUDGET
-        };
         let request = self
             .client
             .post(url)
@@ -370,7 +364,7 @@ impl Api {
             .header(header::ACCEPT, "application/json")
             .header(header::CONTENT_TYPE, "application/json")
             .header("x-request-id", trace.to_string())
-            .timeout(budget)
+            .timeout(write.budget())
             .body(payload)
             .build();
         let Ok(request) = request else {
