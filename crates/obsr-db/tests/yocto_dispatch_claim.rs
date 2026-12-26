@@ -1,5 +1,8 @@
 #![cfg(feature = "testing")]
 
+#[path = "common/yocto_wait_reasons.rs"]
+mod yocto_wait_reasons;
+
 use std::num::NonZeroU32;
 use std::time::Duration;
 

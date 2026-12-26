@@ -112,6 +112,16 @@ async fn refresh_in_tx(
         attempts.push(row.attempt);
         reasons.push(classify(&job).map(WaitReason::as_str));
     }
+    store_reasons(tx, &ids, &attempts, &reasons).await?;
+    Ok(next)
+}
+
+pub(super) async fn store_reasons(
+    tx: &mut PgTransaction<'_>,
+    ids: &[i64],
+    attempts: &[i32],
+    reasons: &[Option<&str>],
+) -> Result<(), BuildError> {
     sqlx::query!(
         "WITH locked AS MATERIALIZED (
              SELECT j.id, reason.value
@@ -123,12 +133,12 @@ async fn refresh_in_tx(
          )
          UPDATE build_jobs j SET wait_reason = locked.value
          FROM locked WHERE j.id = locked.id",
-        &ids,
-        &attempts,
-        &reasons as _,
+        ids,
+        attempts,
+        reasons as _,
     )
     .execute(&mut **tx)
     .await
     .map_err(job_write)?;
-    Ok(next)
+    Ok(())
 }
