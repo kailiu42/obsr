@@ -687,6 +687,59 @@ mod tests {
     }
 
     #[test]
+    fn role_principal_search_accepts_only_declared_filters_on_both_endpoints() {
+        let tool = "obsr_meta_read";
+        for rw in [false, true] {
+            let catalog = Catalog::new(rw).expect("MCP catalog");
+            let advertised = catalog
+                .tools_for(false, false, rw)
+                .find(|entry| entry.name == tool)
+                .expect("advertised metadata tool");
+            let variants = advertised.input_schema["oneOf"]
+                .as_array()
+                .expect("action schemas");
+            for (action, package) in [
+                ("get_project_role_principals", false),
+                ("get_package_role_principals", true),
+            ] {
+                let schema = variants
+                    .iter()
+                    .find(|schema| schema["properties"]["action"]["const"] == action)
+                    .expect("advertised role principal search");
+                for key in ["kind", "q", "limit"] {
+                    assert_eq!(schema["properties"][key]["type"], "string");
+                }
+                assert_eq!(schema["additionalProperties"], false);
+                assert!(schema["properties"].get("unknown").is_none());
+
+                let mut args = json!({
+                    "action": action, "project": "Project",
+                    "kind": "user", "q": "admin", "limit": "2", "page_limit": 1,
+                });
+                if package {
+                    args["package"] = json!("Pkg");
+                }
+                let read = catalog
+                    .resolve(tool, args.as_object())
+                    .expect("search with a business limit and a page limit");
+                for pair in [
+                    ("kind", "user"),
+                    ("q", "admin"),
+                    ("limit", "2"),
+                    ("page_limit", "1"),
+                ] {
+                    assert!(
+                        read.query().any(|field| field == pair),
+                        "{action}: {pair:?}"
+                    );
+                }
+                args["unknown"] = json!("other");
+                assert!(catalog.resolve(tool, args.as_object()).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn native_pagination_accepts_only_bounded_page_inputs_and_action_filters() {
         let catalog = Catalog::new(false).expect("MCP catalog");
         let resolve = |arguments: &Value| catalog.resolve(DIAG, arguments.as_object());

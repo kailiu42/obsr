@@ -1,4 +1,4 @@
-"""Mutation regressions for the MCP adapter inventory gate."""
+"""Mutation regressions for the MCP dispatch inventory gate."""
 
 import contextlib
 import io
@@ -46,6 +46,25 @@ class DispatchGateTests(unittest.TestCase):
             1,
         )
         self.assert_rejected(self.registry, source, "MCP adapters: unclassified: unused")
+
+    def test_live_manifest_matches_dispatch_contract(self):
+        self.assertTrue(verify.verify_dispatch(self.contract))
+
+    def test_role_principal_reads_require_openapi_query_keys(self):
+        original = verify.read
+        lines = original(self.manifest).splitlines()
+        for action in ("get_project_role_principals", "get_package_role_principals"):
+            with self.subTest(action=action):
+                prefix = f"obsr_meta_read\t{action}\t"
+                source = "\n".join(
+                    line.rsplit("\t", 1)[0] + "\tlimit" if line.startswith(prefix) else line
+                    for line in lines
+                )
+                with (
+                    patch.object(verify, "read", side_effect=lambda path: source if path == self.manifest else original(path)),
+                    self.assertRaisesRegex(ValueError, rf"{action}.*missing required OpenAPI query keys: kind, q"),
+                ):
+                    verify.verify_dispatch(self.contract)
 
     def test_trigger_alias_cannot_drop_trusted_client_handoff(self):
         del self.contract["api"]["POST /trigger/rebuild"]["secret_delivery"]

@@ -71,12 +71,12 @@ obsr_meta_read	binary_attribute_history	page	/source/{project}/{package}/{binary
 obsr_meta_read	binary_attribute_history_named	page	/source/{project}/{package}/{binary}/_attribute/{attribute}?view=history	
 obsr_meta_read	get_package_flags	page	/ui-api/v1/projects/{project}/packages/{package}/flags	
 obsr_meta_read	get_package_meta	page	/source/{project}/{package}/_meta	
-obsr_meta_read	get_package_role_principals	page	/ui-api/v1/projects/{project}/packages/{package}/roles/principals	
+obsr_meta_read	get_package_role_principals	page	/ui-api/v1/projects/{project}/packages/{package}/roles/principals	kind,q,limit
 obsr_meta_read	get_package_roles	page	/ui-api/v1/projects/{project}/packages/{package}/roles	
 obsr_meta_read	get_prjconf	page	/source/{project}/_config	
 obsr_meta_read	get_project_flags	page	/ui-api/v1/projects/{project}/flags	
 obsr_meta_read	get_project_meta	page	/source/{project}/_meta	
-obsr_meta_read	get_project_role_principals	page	/ui-api/v1/projects/{project}/roles/principals	
+obsr_meta_read	get_project_role_principals	page	/ui-api/v1/projects/{project}/roles/principals	kind,q,limit
 obsr_meta_read	get_project_roles	page	/ui-api/v1/projects/{project}/roles	
 obsr_meta_read	list_definitions	page	/attribute/{namespace}	
 obsr_meta_read	list_namespaces	page	/attribute	
