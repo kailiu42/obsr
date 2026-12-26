@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_handoffs SET state = 'consumed', consumed_at = clock_timestamp()\n                     WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d50dfca4a9b2ec05018358d1c6b249d4650647f0fd6cc42b701334f6b7932e18"
+}

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_handoffs\n             (id, subject_id, purpose, tool, action, digest, summary, token_id, created_at, expires_at)\n         SELECT $1, $2, $3, $4, $5, $6, $7, $8, ts, ts + $9::bigint * interval '1 microsecond'\n         FROM (SELECT clock_timestamp() AS ts) AS creation",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Bytea",
+        "Jsonb",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b8c73a484d0f21c718fef84d315a0c7b2c6b21f78da02174bb96ef3f4a89e697"
+}

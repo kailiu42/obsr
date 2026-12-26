@@ -7,6 +7,10 @@ use obsr_db::{
     mcp::{
         self, AppendOutcome, ClaimOutcome, CompletionClaim, ConsumeOutcome, CreateError,
         McpStoreError, Sha256Digest, UploadSpec,
+        handoffs::{
+            self, Authorization, AuthorizeOutcome, ConsumeOutcome as HandoffConsumeOutcome,
+            CreateError as HandoffCreateError, HandoffPurpose, NewHandoff,
+        },
     },
     testing::TestDb,
 };
@@ -414,8 +418,14 @@ async fn purge_limits_each_table_and_cascades_chunks_but_skips_an_active_lease()
     let first_confirmation = confirmation(&mut conn, subject).await;
     let second_confirmation = confirmation(&mut conn, subject).await;
     expire_confirmations(&mut conn, &[first_confirmation, second_confirmation]).await;
+    let expired_handoffs = [
+        handoff(&mut conn, subject, None).await,
+        handoff(&mut conn, subject, None).await,
+    ];
+    let live_handoff = handoff(&mut conn, subject, None).await;
+    expire_handoffs(&mut conn, &expired_handoffs).await;
 
-    assert_eq!(mcp::purge_expired(&mut conn, 1).await.expect("purge"), 2);
+    assert_eq!(mcp::purge_expired(&mut conn, 1).await.expect("purge"), 3);
     assert_eq!(chunk_count(&mut conn, leased).await, 1);
     assert_eq!(
         chunk_count(&mut conn, first).await + chunk_count(&mut conn, second).await,
@@ -433,6 +443,7 @@ async fn purge_limits_each_table_and_cascades_chunks_but_skips_an_active_lease()
         }
     }
     assert_eq!(confirmations, 1);
+    assert_eq!(handoff_count(&mut conn, &expired_handoffs).await, 1);
     assert_eq!(chunks(&mut conn, &active).await, [(0, PAYLOAD.to_vec())]);
 
     expire_lease(&mut conn, leased).await;
@@ -440,11 +451,16 @@ async fn purge_limits_each_table_and_cascades_chunks_but_skips_an_active_lease()
         mcp::purge_expired(&mut conn, 10)
             .await
             .expect("purge after lease expiry"),
-        3
+        4
     );
     for id in [leased, first, second] {
         assert_eq!(chunk_count(&mut conn, id).await, 0);
     }
+    assert_eq!(handoff_count(&mut conn, &expired_handoffs).await, 0);
+    assert!(matches!(
+        handoffs::client_view(&mut conn, live_handoff, subject).await,
+        Ok(Some(_))
+    ));
 }
 
 #[tokio::test]
@@ -491,4 +507,403 @@ async fn confirmation_binds_subject_tool_action_and_digest_and_can_only_be_consu
         mcp::consume_confirmation(&mut b, expired, other, TOOL, ACTION, TARGET).await,
         Ok(ConsumeOutcome::NotFound)
     ));
+}
+
+async fn trigger_token(conn: &mut PgConnection, owner: i64, tag: u8) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO trigger_tokens
+            (owner_id, operation, description, digest, ciphertext, nonce, key_id)
+         VALUES ($1, 'rebuild', 'handoff fixture', $2, $3, $4, 'fixture-key')
+         RETURNING id",
+    )
+    .bind(owner)
+    .bind(&[tag; 32][..])
+    .bind(&b"sealed fixture"[..])
+    .bind(&[0_u8; 12][..])
+    .fetch_one(conn)
+    .await
+    .expect("seed trigger token")
+}
+
+fn handoff_spec(
+    subject_id: i64,
+    token_id: Option<i64>,
+    summary: &serde_json::Value,
+) -> NewHandoff<'_> {
+    NewHandoff {
+        id: Uuid::new_v4(),
+        subject_id,
+        purpose: if token_id.is_some() {
+            HandoffPurpose::Trigger
+        } else {
+            HandoffPurpose::TokenCreate
+        },
+        tool: TOOL,
+        action: ACTION,
+        digest: TARGET,
+        summary,
+        token_id,
+        ttl: TTL,
+    }
+}
+
+async fn handoff(conn: &mut PgConnection, subject: i64, token: Option<i64>) -> Uuid {
+    let summary = json!({"target": "fixture"});
+    let spec = handoff_spec(subject, token, &summary);
+    let id = spec.id;
+    handoffs::create_handoff(conn, spec, 100)
+        .await
+        .expect("create handoff");
+    id
+}
+
+async fn expire_handoffs(conn: &mut PgConnection, ids: &[Uuid]) {
+    sqlx::query(
+        "UPDATE mcp_handoffs
+         SET created_at = statement_timestamp() - interval '2 hours',
+             expires_at = statement_timestamp() - interval '1 hour'
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .execute(conn)
+    .await
+    .expect("expire handoffs without sleeping");
+}
+
+async fn handoff_count(conn: &mut PgConnection, ids: &[Uuid]) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mcp_handoffs WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_one(conn)
+        .await
+        .expect("count persisted handoffs")
+}
+
+async fn assert_handoff_invalid(conn: &mut PgConnection, id: Uuid, subject: i64, token: i64) {
+    assert!(matches!(
+        handoffs::client_view(conn, id, subject).await,
+        Ok(None)
+    ));
+    assert!(matches!(
+        handoffs::authorize(
+            conn,
+            id,
+            subject,
+            Authorization::Trigger {
+                expected_token_id: token,
+            },
+        )
+        .await,
+        Ok(AuthorizeOutcome::Invalid)
+    ));
+    for tool in [TOOL, "wrong-tool"] {
+        assert!(matches!(
+            handoffs::consume(conn, id, subject, tool, ACTION, TARGET).await,
+            Ok(HandoffConsumeOutcome::Invalid)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn handoff_quota_serializes_concurrent_creation_and_excludes_expired_rows() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut a = pool.acquire().await.expect("connect first client");
+    let mut b = pool.acquire().await.expect("connect second client");
+    let subject = user(&mut a, "owner").await;
+    let other = user(&mut a, "other").await;
+    let token = trigger_token(&mut a, subject, 1).await;
+    let summary = json!({});
+    let first = handoff_spec(subject, Some(token), &summary);
+    let second = handoff_spec(subject, None, &summary);
+    let (first_id, second_id) = (first.id, second.id);
+
+    let winner = match tokio::join!(
+        handoffs::create_handoff(&mut a, first, 1),
+        handoffs::create_handoff(&mut b, second, 1),
+    ) {
+        (Ok(_), Err(HandoffCreateError::TooMany)) => first_id,
+        (Err(HandoffCreateError::TooMany), Ok(_)) => second_id,
+        _ => panic!("expected exactly one handoff at the subject limit"),
+    };
+    assert!(matches!(
+        handoffs::create_handoff(&mut b, handoff_spec(subject, None, &summary), 1).await,
+        Err(HandoffCreateError::TooMany)
+    ));
+    handoffs::create_handoff(&mut b, handoff_spec(other, None, &summary), 1)
+        .await
+        .expect("one subject does not use another subject's quota");
+
+    expire_handoffs(&mut a, &[winner]).await;
+    handoffs::create_handoff(&mut b, handoff_spec(subject, None, &summary), 1)
+        .await
+        .expect("an expired handoff does not count toward quota");
+}
+
+#[tokio::test]
+async fn handoff_creation_rejects_invalid_summaries_and_purpose_token_pairs() {
+    let fixture = TestDb::start().await;
+    let mut conn = fixture.db().pool().acquire().await.expect("connect");
+    let subject = user(&mut conn, "owner").await;
+    let token = trigger_token(&mut conn, subject, 1).await;
+    let summary = json!({});
+
+    for invalid in [
+        json!(null),
+        json!([]),
+        json!({"value": "x".repeat(4096)}),
+        // The compact JSON fits, but JSONB inserts a space after the colon.
+        json!({"description": "x".repeat(4078)}),
+    ] {
+        assert!(matches!(
+            handoffs::create_handoff(&mut conn, handoff_spec(subject, None, &invalid), 1).await,
+            Err(HandoffCreateError::InvalidInput)
+        ));
+    }
+    for (purpose, token_id) in [
+        (HandoffPurpose::Trigger, None),
+        (HandoffPurpose::TokenCreate, Some(token)),
+    ] {
+        let spec = NewHandoff {
+            purpose,
+            ..handoff_spec(subject, token_id, &summary)
+        };
+        assert!(matches!(
+            handoffs::create_handoff(&mut conn, spec, 1).await,
+            Err(HandoffCreateError::InvalidInput)
+        ));
+    }
+    let largest = json!({"description": "x".repeat(4077)});
+    handoffs::create_handoff(&mut conn, handoff_spec(subject, Some(token), &largest), 1)
+        .await
+        .expect("a 4096-byte JSONB summary fits and invalid requests did not fill the quota");
+}
+
+#[tokio::test]
+async fn handoffs_do_not_disclose_foreign_expired_or_consumed_rows() {
+    let fixture = TestDb::start().await;
+    let mut conn = fixture.db().pool().acquire().await.expect("connect");
+    let subject = user(&mut conn, "owner").await;
+    let other = user(&mut conn, "other").await;
+    let token = trigger_token(&mut conn, subject, 1).await;
+    let id = handoff(&mut conn, subject, Some(token)).await;
+    let authorization = Authorization::Trigger {
+        expected_token_id: token,
+    };
+
+    assert_handoff_invalid(&mut conn, Uuid::new_v4(), subject, token).await;
+    assert_handoff_invalid(&mut conn, id, other, token).await;
+    let expired_pending = handoff(&mut conn, subject, Some(token)).await;
+    let expired_authorized = handoff(&mut conn, subject, Some(token)).await;
+    for current in [id, expired_authorized] {
+        assert!(matches!(
+            handoffs::authorize(&mut conn, current, subject, authorization).await,
+            Ok(AuthorizeOutcome::Authorized)
+        ));
+    }
+    expire_handoffs(&mut conn, &[expired_pending, expired_authorized]).await;
+    for expired in [expired_pending, expired_authorized] {
+        assert_handoff_invalid(&mut conn, expired, subject, token).await;
+    }
+    assert_handoff_invalid(&mut conn, id, other, token).await;
+    assert!(matches!(
+        handoffs::consume(&mut conn, id, subject, TOOL, ACTION, TARGET).await,
+        Ok(HandoffConsumeOutcome::Consumed { token_id }) if token_id == token
+    ));
+    assert_handoff_invalid(&mut conn, id, subject, token).await;
+}
+
+#[tokio::test]
+async fn trigger_handoff_binds_authorization_and_is_consumed_once_after_matching() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut a = pool.acquire().await.expect("connect first client");
+    let mut b = pool.acquire().await.expect("connect second client");
+    let subject = user(&mut a, "owner").await;
+    let token = trigger_token(&mut a, subject, 1).await;
+    let wrong_token = trigger_token(&mut a, subject, 2).await;
+    let id = handoff(&mut a, subject, Some(token)).await;
+    let view = handoffs::client_view(&mut a, id, subject)
+        .await
+        .expect("read pending handoff")
+        .expect("pending handoff is visible to its subject");
+    assert!(matches!(view.purpose, HandoffPurpose::Trigger));
+    assert_eq!(view.summary, json!({"target": "fixture"}));
+    assert_eq!(view.token_id, Some(token));
+
+    for authorization in [
+        Authorization::Trigger {
+            expected_token_id: wrong_token,
+        },
+        Authorization::TokenCreate {
+            result_token_id: token,
+        },
+    ] {
+        assert!(matches!(
+            handoffs::authorize(&mut b, id, subject, authorization).await,
+            Ok(AuthorizeOutcome::Invalid)
+        ));
+    }
+    assert!(matches!(
+        handoffs::consume(&mut b, id, subject, TOOL, ACTION, TARGET).await,
+        Ok(HandoffConsumeOutcome::Pending { expires_at }) if expires_at == view.expires_at
+    ));
+    assert!(matches!(
+        handoffs::authorize(
+            &mut a,
+            id,
+            subject,
+            Authorization::Trigger {
+                expected_token_id: token,
+            },
+        )
+        .await,
+        Ok(AuthorizeOutcome::Authorized)
+    ));
+    for (tool, action, digest) in [
+        ("wrong-tool", ACTION, TARGET),
+        (TOOL, "wrong-action", TARGET),
+        (TOOL, ACTION, OTHER_TARGET),
+    ] {
+        assert!(matches!(
+            handoffs::consume(&mut b, id, subject, tool, action, digest).await,
+            Ok(HandoffConsumeOutcome::Mismatch)
+        ));
+    }
+    let consumed = tokio::join!(
+        handoffs::consume(&mut a, id, subject, TOOL, ACTION, TARGET),
+        handoffs::consume(&mut b, id, subject, TOOL, ACTION, TARGET),
+    );
+    assert!(matches!(
+        consumed,
+        (Ok(HandoffConsumeOutcome::Consumed { token_id }), Ok(HandoffConsumeOutcome::Invalid))
+            | (Ok(HandoffConsumeOutcome::Invalid), Ok(HandoffConsumeOutcome::Consumed { token_id }))
+            if token_id == token
+    ));
+}
+
+#[tokio::test]
+async fn token_create_handoff_rejects_foreign_tokens_and_keeps_only_the_winning_authorization() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut a = pool.acquire().await.expect("connect first client");
+    let mut b = pool.acquire().await.expect("connect second client");
+    let subject = user(&mut a, "owner").await;
+    let other = user(&mut a, "other").await;
+    let foreign = trigger_token(&mut a, other, 1).await;
+    let first = trigger_token(&mut a, subject, 2).await;
+    let second = trigger_token(&mut a, subject, 3).await;
+    let id = handoff(&mut a, subject, None).await;
+    let view = handoffs::client_view(&mut b, id, subject)
+        .await
+        .expect("read pending token creation")
+        .expect("pending token creation is visible to its subject");
+    assert!(matches!(view.purpose, HandoffPurpose::TokenCreate));
+    assert_eq!(view.token_id, None);
+
+    for authorization in [
+        Authorization::TokenCreate {
+            result_token_id: foreign,
+        },
+        Authorization::Trigger {
+            expected_token_id: first,
+        },
+    ] {
+        assert!(matches!(
+            handoffs::authorize(&mut a, id, subject, authorization).await,
+            Ok(AuthorizeOutcome::Invalid)
+        ));
+    }
+    let winner = match tokio::join!(
+        handoffs::authorize(
+            &mut a,
+            id,
+            subject,
+            Authorization::TokenCreate {
+                result_token_id: first,
+            },
+        ),
+        handoffs::authorize(
+            &mut b,
+            id,
+            subject,
+            Authorization::TokenCreate {
+                result_token_id: second,
+            },
+        ),
+    ) {
+        (Ok(AuthorizeOutcome::Authorized), Ok(AuthorizeOutcome::Invalid)) => first,
+        (Ok(AuthorizeOutcome::Invalid), Ok(AuthorizeOutcome::Authorized)) => second,
+        _ => panic!("expected exactly one authorization"),
+    };
+    assert!(matches!(
+        handoffs::consume(&mut b, id, subject, TOOL, ACTION, TARGET).await,
+        Ok(HandoffConsumeOutcome::Consumed { token_id }) if token_id == winner
+    ));
+}
+
+#[tokio::test]
+async fn authorization_and_token_creation_roll_back_with_the_caller_transaction() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut conn = pool.acquire().await.expect("connect");
+    let subject = user(&mut conn, "owner").await;
+    let id = handoff(&mut conn, subject, None).await;
+
+    let mut tx = pool.begin().await.expect("begin token issuance");
+    let token = trigger_token(&mut tx, subject, 1).await;
+    assert!(matches!(
+        handoffs::authorize(
+            &mut tx,
+            id,
+            subject,
+            Authorization::TokenCreate {
+                result_token_id: token,
+            },
+        )
+        .await,
+        Ok(AuthorizeOutcome::Authorized)
+    ));
+    tx.rollback().await.expect("roll back token issuance");
+
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM trigger_tokens WHERE id = $1)")
+            .bind(token)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("check rolled-back token");
+    assert!(!exists);
+    assert!(matches!(
+        handoffs::client_view(&mut conn, id, subject).await,
+        Ok(Some(view)) if view.purpose == HandoffPurpose::TokenCreate && view.token_id.is_none()
+    ));
+    assert!(matches!(
+        handoffs::consume(&mut conn, id, subject, TOOL, ACTION, TARGET).await,
+        Ok(HandoffConsumeOutcome::Pending { .. })
+    ));
+}
+
+#[tokio::test]
+async fn handoffs_are_deleted_with_their_subject_or_token() {
+    let fixture = TestDb::start().await;
+    let mut conn = fixture.db().pool().acquire().await.expect("connect");
+    let subject = user(&mut conn, "subject").await;
+    let owner = user(&mut conn, "token-owner").await;
+    let token = trigger_token(&mut conn, owner, 1).await;
+    let subject_handoff = handoff(&mut conn, subject, None).await;
+    let token_handoff = handoff(&mut conn, owner, Some(token)).await;
+
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(subject)
+        .execute(&mut *conn)
+        .await
+        .expect("delete handoff subject");
+    assert_eq!(handoff_count(&mut conn, &[subject_handoff]).await, 0);
+    assert_eq!(handoff_count(&mut conn, &[token_handoff]).await, 1);
+
+    sqlx::query("DELETE FROM trigger_tokens WHERE id = $1")
+        .bind(token)
+        .execute(&mut *conn)
+        .await
+        .expect("delete referenced token");
+    assert_eq!(handoff_count(&mut conn, &[token_handoff]).await, 0);
 }

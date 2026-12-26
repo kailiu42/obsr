@@ -1,10 +1,12 @@
-//! Short-lived MCP upload and confirmation state (RFC-0007 §§4–4.1, OBSR-535).
+//! Short-lived MCP upload, confirmation, and handoff state (RFC-0007 §§4–4.1).
+//! See OBSR-535 and OBSR-544.
 
 use std::time::Duration;
 
 use sqlx::{Connection, PgConnection};
 
 mod confirmations;
+pub mod handoffs;
 mod uploads;
 
 pub use confirmations::{ConsumeOutcome, consume_confirmation, issue_confirmation};
@@ -83,6 +85,16 @@ pub async fn purge_expired(conn: &mut PgConnection, limit: u32) -> Result<u64, M
     )
     .execute(&mut *tx)
     .await?;
+    let handoffs = sqlx::query!(
+        "DELETE FROM mcp_handoffs WHERE id IN (
+             SELECT id FROM mcp_handoffs
+             WHERE expires_at <= statement_timestamp()
+             ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED
+         )",
+        limit,
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(uploads.rows_affected() + confirmations.rows_affected())
+    Ok(uploads.rows_affected() + confirmations.rows_affected() + handoffs.rows_affected())
 }

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH pending AS MATERIALIZED (\n             SELECT id, expires_at FROM mcp_handoffs\n             WHERE id = $1 AND subject_id = $2 AND state = 'pending' AND purpose = $3\n               AND CASE purpose WHEN 'trigger' THEN token_id = $4 ELSE EXISTS (\n                   SELECT 1 FROM trigger_tokens WHERE id = $4 AND owner_id = $2\n               ) END\n             FOR UPDATE\n         )\n         UPDATE mcp_handoffs AS handoff\n         SET state = 'authorized', authorized_at = clock_timestamp(), token_id = $4\n         FROM pending\n         WHERE handoff.id = pending.id AND pending.expires_at > clock_timestamp()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4b984c18431fa53d2ce3cb33b0b539c947ae37e3b0ee2bb57ab0525ec4d5cfe3"
+}

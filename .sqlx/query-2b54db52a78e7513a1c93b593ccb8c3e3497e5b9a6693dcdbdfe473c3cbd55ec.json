@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS MATERIALIZED (\n               SELECT tool, action, digest, state, token_id, expires_at FROM mcp_handoffs\n               WHERE id = $1 AND subject_id = $2 AND state <> 'consumed'\n               FOR UPDATE\n           )\n           SELECT (tool = $3 AND action = $4 AND digest = $5) AS \"matches!\",\n                  CASE WHEN state = 'authorized' THEN token_id END AS authorized_token_id,\n                  expires_at\n           FROM locked WHERE expires_at > clock_timestamp()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "matches!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "authorized_token_id",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "mcp_handoffs",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "2b54db52a78e7513a1c93b593ccb8c3e3497e5b9a6693dcdbdfe473c3cbd55ec"
+}
