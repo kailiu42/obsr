@@ -57,6 +57,69 @@ tests:
           path: spec.template.spec.containers[0].env
           content: {name: OBSR_PLANNER_DIFF_TOTAL_BYTES, value: "33554432"}
 
+  - it: accepts equal per-file and aggregate limits at 256 MiB
+    template: templates/planner/controller.yaml
+    values: *enabled
+    set:
+      planner.diffFileBytes: 268435456
+      planner.diffTotalBytes: 268435456
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_DIFF_FILE_BYTES, value: "268435456"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_DIFF_TOTAL_BYTES, value: "268435456"}
+
+  - it: rejects a per-file limit greater than the aggregate limit
+    template: templates/planner/controller.yaml
+    values: *enabled
+    set:
+      planner.diffFileBytes: 2
+      planner.diffTotalBytes: 1
+    asserts:
+      - failedTemplate:
+          errorPattern: 'planner\.diffFileBytes must not exceed planner\.diffTotalBytes'
+
+  - it: rejects a zero per-file limit
+    template: templates/planner/controller.yaml
+    values: *enabled
+    set:
+      planner.diffFileBytes: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: '(?s)values don''t meet the specifications of the schema.*planner.*diffFileBytes'
+
+  - it: rejects a zero aggregate limit
+    template: templates/planner/controller.yaml
+    values: *enabled
+    set:
+      planner.diffTotalBytes: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: '(?s)values don''t meet the specifications of the schema.*planner.*diffTotalBytes'
+
+  - it: rejects a per-file limit above 256 MiB
+    template: templates/planner/controller.yaml
+    values: *enabled
+    set:
+      planner.diffFileBytes: 268435457
+    asserts:
+      - failedTemplate:
+          errorPattern: '(?s)values don''t meet the specifications of the schema.*planner.*diffFileBytes'
+
+  - it: rejects an aggregate limit above 256 MiB
+    template: templates/planner/controller.yaml
+    values: *enabled
+    set:
+      planner.diffTotalBytes: 268435457
+    asserts:
+      - failedTemplate:
+          errorPattern: '(?s)values don''t meet the specifications of the schema.*planner.*diffTotalBytes'
+
   - it: stages pending uploads on a bounded scratch volume with a read-only root filesystem
     template: templates/planner/controller.yaml
     values: *enabled

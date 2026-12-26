@@ -21,6 +21,8 @@ mod output;
 mod preflight;
 mod pvc;
 mod sandbox;
+#[cfg(test)]
+mod testing;
 mod transfer;
 
 #[tokio::main]

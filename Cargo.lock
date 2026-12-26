@@ -4355,6 +4355,7 @@ dependencies = [
  "obsr-telemetry",
  "obsr-yocto",
  "percent-encoding",
+ "rcgen",
  "reqwest",
  "rustix",
  "rustls",

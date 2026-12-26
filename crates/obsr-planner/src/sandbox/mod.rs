@@ -85,18 +85,27 @@ impl TransferClient {
     }
 
     async fn request(&self, request: reqwest::RequestBuilder) -> Result<Response> {
-        let request = request
-            .header(header::AUTHORIZATION, self.authorization.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
-            .build()?;
+        self.request_replaying(|| {
+            request
+                .try_clone()
+                .context("planner transfer request must be replayable")
+        })
+        .await
+    }
+
+    async fn request_replaying(
+        &self,
+        mut request: impl FnMut() -> Result<reqwest::RequestBuilder>,
+    ) -> Result<Response> {
         let start = Instant::now();
         let deadline = start
             .checked_add(self.retry.max(Duration::from_secs(1)))
             .context("invalid planner transfer retry window")?;
         loop {
-            let attempt = request
-                .try_clone()
-                .context("planner transfer request must be replayable")?;
+            let attempt = request()?
+                .header(header::AUTHORIZATION, self.authorization.clone())
+                .header(header::ACCEPT_ENCODING, "identity")
+                .build()?;
             let outcome = timeout_at(deadline, self.client.execute(attempt)).await;
             let now = Instant::now();
             match outcome {

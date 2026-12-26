@@ -55,6 +55,15 @@ impl FromStr for CacheClass {
     }
 }
 
+/// The type of immutable evidence attached to a plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttributionKind {
+    /// BitBake task signature data.
+    Sigdata,
+    /// Differences against the previous task signatures.
+    Diff,
+}
+
 /// The identity of an object, without an endpoint or credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -82,6 +91,28 @@ impl CacheKey {
             class,
             path: path.parse().map_err(|_| InvalidCacheKey)?,
         })
+    }
+
+    /// Builds a content-addressed attribution key scoped to a domain and plan.
+    ///
+    /// # Errors
+    ///
+    /// Rejects nonpositive domains.
+    pub fn attribution(
+        domain: i64,
+        plan: &Sha256,
+        kind: AttributionKind,
+        sha: &Sha256,
+    ) -> Result<Self, InvalidCacheKey> {
+        let kind = match kind {
+            AttributionKind::Sigdata => "sigdata",
+            AttributionKind::Diff => "diff",
+        };
+        Self::new(
+            domain,
+            CacheClass::Attribution,
+            &format!("{plan}/{kind}-{sha}.tar.zst"),
+        )
     }
 
     /// The exact domain to authorize; clients do not infer ancestor grants.
@@ -190,5 +221,41 @@ impl CacheBody {
             return Err(CacheBodyError::Digest);
         }
         Ok(actual)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attribution_keys_include_plan_kind_and_content_digest() {
+        let plan: Sha256 = "a".repeat(64).parse().unwrap();
+        let evidence: Sha256 = "b".repeat(64).parse().unwrap();
+        for (kind, prefix) in [
+            (AttributionKind::Sigdata, "sigdata"),
+            (AttributionKind::Diff, "diff"),
+        ] {
+            let key = CacheKey::attribution(12, &plan, kind, &evidence).unwrap();
+            assert_eq!(key.domain(), 12);
+            assert_eq!(key.class(), CacheClass::Attribution);
+            assert_eq!(
+                key.path().as_str(),
+                format!("{plan}/{prefix}-{evidence}.tar.zst")
+            );
+            let other = CacheKey::attribution(12, &plan, kind, &plan).unwrap();
+            assert_ne!(key, other, "new evidence must not overwrite an old key");
+        }
+    }
+
+    #[test]
+    fn attribution_keys_require_a_positive_domain() {
+        let sha: Sha256 = "a".repeat(64).parse().unwrap();
+        for domain in [0, -1] {
+            assert_eq!(
+                CacheKey::attribution(domain, &sha, AttributionKind::Sigdata, &sha),
+                Err(InvalidCacheKey)
+            );
+        }
     }
 }

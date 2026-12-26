@@ -2,6 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write as _,
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -18,7 +20,7 @@ use obsr_db::yocto::{
 use obsr_model::types::Sha256;
 use obsr_storage_client::{
     ServiceToken, StorageClient,
-    cache::{CacheClass, CacheKey, CacheMetadata},
+    cache::{AttributionKind, CacheClass, CacheKey, CacheMetadata},
     worker::PlannerCacheClient,
 };
 use obsr_yocto::context::ContextInputs;
@@ -39,7 +41,7 @@ use crate::{
     output::{self, OutputError},
     pvc,
     sandbox::send,
-    transfer::{AttemptHandle, AttemptKey, Tickets, Transfer, Uploads},
+    transfer::{AttemptHandle, AttemptKey, Tickets, Transfer, Uploads, Upstream},
 };
 
 pub(crate) struct Services {
@@ -314,6 +316,7 @@ async fn execute(
         domain_id: inputs.domain_id,
     };
     let prepared = context::prepare(s, claim, inputs).await?;
+    let recovered = job.is_some();
     let tickets = match job {
         Some(job) => {
             anyhow::ensure!(
@@ -337,9 +340,12 @@ async fn execute(
         key,
         &tickets,
         inputs,
-        prepared.previous.as_ref().map(|p| p.sigdata.clone()),
-        prepared.previous.as_ref().map(|p| p.request.clone()),
+        prepared
+            .previous
+            .as_ref()
+            .map(|p| (p.sigdata.clone(), p.request.clone())),
         duration,
+        recovered,
     )?;
     let managed = match job {
         Some(job) => {
@@ -394,15 +400,21 @@ async fn execute(
     }
 }
 
-async fn store(s: &Services, key: &CacheKey, sha256: Sha256, bytes: &[u8]) -> Result<()> {
-    let file = tempfile::NamedTempFile::new()?;
-    tokio::fs::write(file.path(), bytes).await?;
-    let metadata = CacheMetadata {
-        sha256,
-        size: bytes.len() as u64,
-    };
+fn stage(bytes: Vec<u8>, sha256: Sha256) -> Result<(tempfile::NamedTempFile, CacheMetadata)> {
+    let mut file = tempfile::NamedTempFile::new()?;
+    file.write_all(&bytes)?;
+    Ok((
+        file,
+        CacheMetadata {
+            sha256,
+            size: bytes.len() as u64,
+        },
+    ))
+}
+
+async fn store(s: &Services, key: &CacheKey, metadata: &CacheMetadata, path: &Path) -> Result<()> {
     s.cache
-        .create(key, &metadata, &s.cache_credential, file.path())
+        .create(key, metadata, &s.cache_credential, path)
         .await?;
     Ok(())
 }
@@ -420,51 +432,75 @@ async fn publish(
     let targets = inputs.targets.clone();
     let limit = s.settings.plan_bytes;
     let diff_limits = s.jobs.config().diff_limits;
-    let output = match tokio::task::spawn_blocking(move || {
-        output::validate(uploads, &targets, limit, diff_limits)
+    let (plan, sigdata, diff, target_overrides) = match tokio::task::spawn_blocking(move || {
+        let output::ValidatedOutput {
+            plan_sha256,
+            plan,
+            sigdata,
+            diff,
+            target_overrides,
+        } = output::validate(uploads, &targets, limit, diff_limits)?;
+        let stage_attribution = |bytes: Vec<u8>| {
+            let sha256 = hex::encode(Hasher::digest(&bytes)).parse()?;
+            stage(bytes, sha256)
+        };
+        Ok::<_, anyhow::Error>((
+            stage(plan, plan_sha256.parse()?)?,
+            stage_attribution(sigdata)?,
+            diff.map(stage_attribution).transpose()?,
+            target_overrides,
+        ))
     })
     .await?
     {
         Ok(output) => output,
-        Err(OutputError::TooLarge) => {
-            return Ok(Outcome::failed("output_too_large", None));
-        }
-        Err(_) => return Ok(Outcome::failed("invalid_output", None)),
+        Err(error) => match error.downcast::<OutputError>() {
+            Ok(OutputError::TooLarge) => return Ok(Outcome::failed("output_too_large", None)),
+            Ok(OutputError::Invalid(_)) => return Ok(Outcome::failed("invalid_output", None)),
+            Err(error) => return Err(error),
+        },
     };
-    let digest: Sha256 = output.plan_sha256.parse()?;
-    let sigdata_sha256: Sha256 = hex::encode(Hasher::digest(&output.sigdata)).parse()?;
+    let (plan_file, plan_meta) = plan;
+    let digest = &plan_meta.sha256;
     let key = CacheKey::new(
         inputs.domain_id,
         CacheClass::Plan,
         &format!("{digest}.json.zst"),
     )?;
-    store(s, &key, digest.clone(), &output.plan).await?;
-    let key = CacheKey::new(
+    store(s, &key, &plan_meta, plan_file.path()).await?;
+    drop(plan_file);
+    let (sigdata_file, sigdata_meta) = sigdata;
+    let key = CacheKey::attribution(
         inputs.domain_id,
-        CacheClass::Attribution,
-        &format!("{digest}/sigdata.tar.zst"),
+        digest,
+        AttributionKind::Sigdata,
+        &sigdata_meta.sha256,
     )?;
-    store(s, &key, sigdata_sha256.clone(), &output.sigdata).await?;
-    let diff_sha256 = if let Some(diff) = output.diff {
-        let hash: Sha256 = hex::encode(Hasher::digest(&diff)).parse()?;
-        let key = CacheKey::new(
+    store(s, &key, &sigdata_meta, sigdata_file.path()).await?;
+    drop(sigdata_file);
+    let diff_sha256 = if let Some((file, metadata)) = diff {
+        let key = CacheKey::attribution(
             inputs.domain_id,
-            CacheClass::Attribution,
-            &format!("{digest}/diff.tar.zst"),
+            digest,
+            AttributionKind::Diff,
+            &metadata.sha256,
         )?;
-        store(s, &key, hash.clone(), &diff).await?;
-        Some(hash)
+        store(s, &key, &metadata, file.path()).await?;
+        Some(metadata.sha256)
     } else {
         None
     };
     let stats = plan_stats(
         claim.context_id,
         previous_id,
-        output.target_overrides,
-        &sigdata_sha256,
+        target_overrides,
+        &sigdata_meta.sha256,
         diff_sha256.as_ref(),
     );
-    Ok(Outcome::Planned { digest, stats })
+    Ok(Outcome::Planned {
+        digest: plan_meta.sha256,
+        stats,
+    })
 }
 
 fn plan_stats(
@@ -532,7 +568,7 @@ async fn wait_for_job(s: &Services, job: &ManagedJob, attempt: &AttemptHandle) -
         };
         anyhow::ensure!(live.uid == job.uid, "planner Job UID changed while running");
         let pod = s.jobs.pod(&live).await?;
-        if let Some(terminal) = classify(&live.object, pod.as_ref(), attempt.upstream_failed()) {
+        if let Some(terminal) = classify(&live.object, pod.as_ref(), attempt.upstream()) {
             return Ok(terminal);
         }
     }
@@ -549,7 +585,7 @@ fn prepared_init(pod: &Value) -> bool {
         })
 }
 
-fn classify(job: &Value, pod: Option<&Value>, upstream_failed: bool) -> Option<Terminal> {
+fn classify(job: &Value, pod: Option<&Value>, upstream: Upstream) -> Option<Terminal> {
     let mut job_failed = false;
     let failure = |code, pod: Option<&Value>| Terminal::Failed {
         code,
@@ -602,7 +638,10 @@ fn classify(job: &Value, pod: Option<&Value>, upstream_failed: bool) -> Option<T
                 container["name"].as_str(),
                 state["terminated"]["exitCode"].as_i64(),
             ) {
-                (Some("bitbake"), Some(1)) if upstream_failed => return Some(Terminal::Retry),
+                // An adopted attempt has no record of failures relayed before restart.
+                (Some("bitbake"), Some(1)) if upstream != Upstream::Clean => {
+                    return Some(Terminal::Retry);
+                }
                 (Some("bitbake"), Some(1)) => return Some(failure("plan_error", Some(pod))),
                 (Some("send"), Some(code)) if code == i64::from(send::OUTPUT_TOO_LARGE) => {
                     return Some(failure("output_too_large", Some(pod)));
@@ -665,49 +704,93 @@ mod tests {
 
     #[test]
     fn classifies_job_deadline_and_transient_failures() {
-        let failed = |reason| json!({"status":{"conditions":[{"type":"Failed","status":"True","reason": reason}]}});
-        assert_eq!(
-            classify(&failed("DeadlineExceeded"), None, false),
-            Some(Terminal::Failed {
-                code: "timeout",
-                pod: None
-            })
-        );
-        assert_eq!(
-            classify(&failed("BackoffLimitExceeded"), None, false),
-            Some(Terminal::Retry)
-        );
-        for (name, status, expected) in [
+        for (condition, reason, expected) in [
+            ("Complete", "", Terminal::Success),
+            (
+                "Failed",
+                "DeadlineExceeded",
+                Terminal::Failed {
+                    code: "timeout",
+                    pod: None,
+                },
+            ),
+            (
+                "FailureTarget",
+                "DeadlineExceeded",
+                Terminal::Failed {
+                    code: "timeout",
+                    pod: None,
+                },
+            ),
+            ("Failed", "BackoffLimitExceeded", Terminal::Retry),
+        ] {
+            let job = json!({"status":{"conditions":[{"type":condition,"status":"True","reason": reason}]}});
+            assert_eq!(
+                classify(&job, None, Upstream::Clean),
+                Some(expected),
+                "{condition}/{reason}"
+            );
+        }
+        for (name, status, upstream, expected) in [
             (
                 "bitbake",
                 json!({"terminated":{"reason":"OOMKilled","exitCode":137}}),
+                Upstream::Clean,
                 Some("oom"),
             ),
             (
                 "bitbake",
                 json!({"terminated":{"exitCode":1}}),
+                Upstream::Clean,
                 Some("plan_error"),
+            ),
+            (
+                "bitbake",
+                json!({"terminated":{"exitCode":1}}),
+                Upstream::Failed,
+                None,
+            ),
+            (
+                "bitbake",
+                json!({"terminated":{"exitCode":1}}),
+                Upstream::Unknown,
+                None,
             ),
             (
                 "send",
                 json!({"terminated":{"exitCode":send::OUTPUT_TOO_LARGE}}),
+                Upstream::Clean,
                 Some("output_too_large"),
             ),
             (
-                "prepare",
-                json!({"waiting":{"reason":"ImagePullBackOff"}}),
-                None,
+                "send",
+                json!({"terminated":{"exitCode":send::INVALID_OUTPUT}}),
+                Upstream::Clean,
+                Some("invalid_output"),
             ),
         ] {
             let pod = json!({"metadata":{"name":"test"},"status":{"initContainerStatuses":[{"name":name,"state":status}]}});
             assert_eq!(
-                classify(&Value::Null, Some(&pod), false),
+                classify(&Value::Null, Some(&pod), upstream),
                 Some(expected.map_or(Terminal::Retry, |code| Terminal::Failed {
                     code,
                     pod: Some("test".into())
                 }))
             );
         }
+        for reason in ["ErrImagePull", "ImagePullBackOff", "InvalidImageName"] {
+            let pod = json!({"status":{"initContainerStatuses":[{"name":"prepare","state":{"waiting":{"reason":reason}}}]}});
+            assert_eq!(
+                classify(&Value::Null, Some(&pod), Upstream::Clean),
+                Some(Terminal::Retry),
+                "{reason}"
+            );
+        }
+        let failed_pod = json!({"status":{"phase":"Failed"}});
+        assert_eq!(
+            classify(&Value::Null, Some(&failed_pod), Upstream::Clean),
+            Some(Terminal::Retry)
+        );
         let evicted = |message| json!({"status":{"reason":"Evicted","message":message}});
         for message in [
             "Usage of EmptyDir volume \"out\" exceeds the limit \"16Mi\". ",
@@ -715,7 +798,7 @@ mod tests {
             "Pod ephemeral local storage usage exceeds the total limit of containers 32Mi. ",
         ] {
             assert_eq!(
-                classify(&Value::Null, Some(&evicted(message)), false,),
+                classify(&Value::Null, Some(&evicted(message)), Upstream::Clean),
                 Some(Terminal::Failed {
                     code: "output_too_large",
                     pod: None
@@ -728,15 +811,8 @@ mod tests {
                 Some(&evicted(
                     "The node was low on resource: ephemeral-storage. Threshold quantity: 1Gi, available: 10Mi."
                 )),
-                false
+                Upstream::Clean
             ),
-            Some(Terminal::Retry)
-        );
-        let runner_error = json!({"status": {"initContainerStatuses": [
-            {"name": "bitbake", "state": {"terminated": {"exitCode": 1}}}
-        ]}});
-        assert_eq!(
-            classify(&Value::Null, Some(&runner_error), true),
             Some(Terminal::Retry)
         );
     }

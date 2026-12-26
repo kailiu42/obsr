@@ -16,8 +16,9 @@ use obsr_model::{
 };
 use obsr_storage_client::{
     StorageClient,
-    cache::{CacheClass, CacheKey},
+    cache::{AttributionKind, CacheClass, CacheKey},
     v1::layers::LayerManifest,
+    worker::{CacheError, DataPlaneError},
 };
 use obsr_yocto::{
     context::{ContextInputs, LayerInput, layer_mount},
@@ -285,6 +286,30 @@ async fn previous(
         }
     }
     drop(conn);
+    // Older receipts may refer to evidence published under a legacy key.
+    // A miss disables attribution for this run; never trust unverified bytes.
+    let key = CacheKey::attribution(
+        inputs.domain_id,
+        &digest,
+        AttributionKind::Sigdata,
+        &sigdata_digest,
+    )?;
+    let mut archive = Vec::new();
+    match s
+        .cache
+        .read_internal(
+            &key,
+            Some(&sigdata_digest),
+            &s.internal_credential,
+            output::PREVIOUS_COMPRESSED_LIMIT as u64,
+            &mut archive,
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(CacheError::Transfer(DataPlaneError::NotFound)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
     let key = CacheKey::new(
         inputs.domain_id,
         CacheClass::Plan,
@@ -299,21 +324,6 @@ async fn previous(
             &s.internal_credential,
             limit as u64 + (1 << 20),
             &mut compressed,
-        )
-        .await?;
-    let key = CacheKey::new(
-        inputs.domain_id,
-        CacheClass::Attribution,
-        &format!("{digest}/sigdata.tar.zst"),
-    )?;
-    let mut archive = Vec::new();
-    s.cache
-        .read_internal(
-            &key,
-            Some(&sigdata_digest),
-            &s.internal_credential,
-            output::PREVIOUS_COMPRESSED_LIMIT as u64,
-            &mut archive,
         )
         .await?;
     let (archive, units, sigdata) = tokio::task::spawn_blocking(move || -> Result<_> {
