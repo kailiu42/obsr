@@ -195,7 +195,12 @@ key rotation as a separate trust decision.
 
 ## GHCR publication
 
-PRs and manual workflow runs build and smoke-test without pushing. A push
+PRs and manual workflow runs build and smoke-test the service images without
+pushing. Same-repository PRs touching worker/container inputs, manual runs,
+and `main` pushes also publish the `linux/amd64` `worker` image to
+`ghcr.io/kailiu42/obsr-worker` (`:pr-<number>-sha-<commit>` or `:sha-<commit>`)
+and record both its OCI index digest and `linux/amd64` manifest digest for
+fixed-digest QA pulls. A push
 to `main` publishes `ghcr.io/kailiu42/obsr-<name>:sha-<40-character-commit>`.
 A `vX.Y.Z` Git tag publishes `:X.Y.Z` when the Cargo and chart application
 versions agree and none of the version tags already exists. There is no `latest`.

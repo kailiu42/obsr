@@ -164,7 +164,7 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
         worker.gateway.project_certificate(pem.to_vec());
     }
     worker.storage.require_lease(LEASE);
-    // The signed guest startup probe has its own 30-second deadline.
+    // The host-managed guest startup probe has its own 30-second deadline.
     let session = tokio::select! {
         session = worker.gateway.accept_within(Duration::from_secs(45)) => session,
         _ = worker.child.wait() => None,
@@ -480,7 +480,7 @@ fn check_shadow(
             && observation["outcome"] == Outcome::Success.as_str_name()
             && observation["composition_sha256"]
                 == hex::encode(bundle.identity().composition_sha256),
-        "shadow observation did not report success for this attempt and signed boot: {observation}\n{}",
+        "shadow observation did not report success for this attempt and host-managed boot: {observation}\n{}",
         log_tail(&log)
     );
     ensure!(
