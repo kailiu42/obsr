@@ -8,7 +8,7 @@ use obsr_db::build::Target;
 use obsr_db::build::binaries::BinaryFile;
 use obsr_filestore::{VolumePath, layout::RepoLayout};
 use obsr_model::types::{FileName, Producer};
-use sha2::{Digest, Sha256};
+use obsr_storage_client::v1::{RepositoryVersion, repository_upload_fingerprint};
 
 use crate::importer::journal::{read_small, write};
 use crate::{RepostoreState, full};
@@ -18,16 +18,24 @@ const PREPARED: &str = "prepared.json";
 const VIEW: &str = "view";
 const MARKER: &str = ".snapshot";
 
-/// A bounded marker for the ordered (filename, sha256) set. FileName cannot
-/// contain NUL and the hexadecimal digest is fixed width.
 pub(super) fn fingerprint<'a>(files: impl IntoIterator<Item = &'a BinaryFile>) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    for file in files {
-        hash.update(file.filename.as_str().as_bytes());
-        hash.update([0]);
-        hash.update(file.sha256.as_str().as_bytes());
+    repository_upload_fingerprint(files.into_iter().map(|file| (&file.filename, &file.sha256)))
+}
+
+pub(super) fn version(files: &super::Files) -> RepositoryVersion {
+    if files.is_empty() {
+        RepositoryVersion::EMPTY
+    } else {
+        RepositoryVersion::from_digest(fingerprint(files.values()))
     }
-    hash.finalize().into()
+}
+
+pub(super) fn version_from_digest(is_empty: bool, digest: [u8; 32]) -> RepositoryVersion {
+    if is_empty {
+        RepositoryVersion::EMPTY
+    } else {
+        RepositoryVersion::from_digest(digest)
+    }
 }
 
 pub(super) struct Intent {

@@ -11,8 +11,8 @@ use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::routing::put;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::routing::{get, put};
 use axum::{Json, Router};
 use obsr_db::build::binaries::{
     BinaryFile, BinaryKind, BinaryPackage, BinaryRepository, PgBinaries,
@@ -23,10 +23,14 @@ use obsr_filestore::{StoreError, VolumePath, layout::RepoLayout};
 use obsr_model::events::{EventPayload, RepoScanV1};
 use obsr_model::types::{Arch, FileName, Producer, ProjectName, Prpa, RepoName};
 use obsr_solv::Pool;
-use obsr_storage_client::routes::REPOSITORY_BINARY_PATH;
+use obsr_storage_client::routes::{
+    REPOSITORY_BINARY_PATH, REPOSITORY_UPLOAD_PATH, REPOSITORY_UPLOADS_PATH,
+};
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
-use obsr_storage_client::v1::RepositoryChange;
+use obsr_storage_client::v1::{
+    RepositoryChange, RepositoryUpload, RepositoryUploadSet, RepositoryVersion,
+};
 use serde::Deserialize;
 use sqlx::PgTransaction;
 
@@ -36,7 +40,12 @@ use crate::{RepostoreHandle, RepostoreState, download, full};
 pub(crate) use journal::{DIRECTORY, replay};
 
 type Route<T> = Result<Path<(ProjectName, RepoName, Arch, T)>, PathRejection>;
-type Response = axum::response::Result<Json<RepositoryChange>>;
+type Versioned<T> = ([(header::HeaderName, String); 1], Json<T>);
+type Response = axum::response::Result<Versioned<RepositoryChange>>;
+
+fn with_version<T>(value: T, version: RepositoryVersion) -> Versioned<T> {
+    ([(header::ETAG, version.to_string())], Json(value))
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -46,7 +55,56 @@ struct Options {
 }
 
 pub(crate) fn routes() -> Router<RepostoreHandle> {
-    Router::new().route(REPOSITORY_BINARY_PATH, put(upload).delete(delete))
+    Router::new()
+        .route(REPOSITORY_BINARY_PATH, put(upload).delete(delete))
+        .route(REPOSITORY_UPLOADS_PATH, get(uploads))
+        .route(REPOSITORY_UPLOAD_PATH, put(upload_if).delete(delete_if))
+}
+
+fn expected_version(headers: &HeaderMap) -> Result<RepositoryVersion, ApiError> {
+    let mut values = headers.get_all(header::IF_MATCH).iter();
+    let first = values.next().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::PRECONDITION_REQUIRED,
+            "precondition_required",
+            "If-Match is required for a conditional repository change",
+        )
+    })?;
+    first
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|_| values.next().is_none())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_precondition",
+                "If-Match must be a single strong repository version",
+            )
+        })
+}
+
+async fn uploads(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: Result<Path<(ProjectName, RepoName, Arch)>, PathRejection>,
+) -> axum::response::Result<Versioned<RepositoryUploadSet>> {
+    let Path((project, repository, arch)) = path.map_err(download::invalid_path)?;
+    let target = download::local_target(&state, &Prpa::new(project, repository, arch)).await?;
+    let files = current(&state, &target).await.map_err(internal)?;
+    let version = journal::version(&files);
+    let files = files
+        .into_values()
+        .map(|file| RepositoryUpload {
+            name: file.filename,
+            sha256: file.sha256,
+            size: file.size,
+        })
+        .collect();
+    Ok(with_version(
+        RepositoryUploadSet { version, files },
+        version,
+    ))
 }
 
 async fn upload(
@@ -55,6 +113,27 @@ async fn upload(
     path: Route<String>,
     query: Result<Query<Options>, QueryRejection>,
     body: Body,
+) -> Response {
+    receive_upload(state, path, query, body, None).await
+}
+
+async fn upload_if(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: Route<String>,
+    query: Result<Query<Options>, QueryRejection>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    receive_upload(state, path, query, body, Some(expected_version(&headers)?)).await
+}
+
+async fn receive_upload(
+    state: RepostoreHandle,
+    path: Route<String>,
+    query: Result<Query<Options>, QueryRejection>,
+    body: Body,
+    expected: Option<RepositoryVersion>,
 ) -> Response {
     let Path((project, repository, arch, name)) = path.map_err(download::invalid_path)?;
     let name = receive::upload_name(&name)?;
@@ -70,6 +149,12 @@ async fn upload(
         })?;
     let prpa = Prpa::new(project, repository, arch);
     let target = download::local_target(&state, &prpa).await?;
+    // Reject mismatches before receiving a potentially large body. The check
+    // inside change is authoritative across competing writes during reception.
+    if let Some(expected) = expected {
+        let files = current(&state, &target).await.map_err(internal)?;
+        check_version(Some(expected), journal::version(&files)).map_err(internal)?;
+    }
     let id = state.staging_id.fetch_add(1, Ordering::Relaxed);
     let guard = state.staging_lock(id).lock_owned().await;
     let stage = RepoLayout::repository_staging()
@@ -90,6 +175,7 @@ async fn upload(
             &state,
             &target,
             &prpa,
+            expected,
             Edit::Upload {
                 options,
                 files,
@@ -104,7 +190,7 @@ async fn upload(
     .map_err(internal)?
     .map_err(internal)?
     .context("upload returned no result")
-    .map(Json)
+    .map(|(change, version)| with_version(change, version))
     .map_err(|error| internal(error).into())
 }
 
@@ -119,14 +205,31 @@ async fn delete(
     State(state): State<RepostoreHandle>,
     path: Route<FileName>,
 ) -> Response {
+    remove_upload(state, path, None).await
+}
+
+async fn delete_if(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: Route<FileName>,
+    headers: HeaderMap,
+) -> Response {
+    remove_upload(state, path, Some(expected_version(&headers)?)).await
+}
+
+async fn remove_upload(
+    state: RepostoreHandle,
+    path: Route<FileName>,
+    expected: Option<RepositoryVersion>,
+) -> Response {
     let Path((project, repository, arch, name)) = path.map_err(download::invalid_path)?;
     let prpa = Prpa::new(project, repository, arch);
     let target = download::local_target(&state, &prpa).await?;
     tokio::spawn(async move {
-        change(&state, &target, &prpa, Edit::Delete(&name))
+        change(&state, &target, &prpa, expected, Edit::Delete(&name))
             .await
             .map_err(internal)?
-            .map(Json)
+            .map(|(change, version)| with_version(change, version))
             .ok_or_else(|| {
                 ApiError::new(
                     StatusCode::NOT_FOUND,
@@ -140,8 +243,27 @@ async fn delete(
     .map_err(Into::into)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("repository upload set changed")]
+struct Stale(RepositoryVersion);
+
+fn check_version(expected: Option<RepositoryVersion>, current: RepositoryVersion) -> Result<()> {
+    if expected.is_some_and(|expected| expected != current) {
+        return Err(Stale(current).into());
+    }
+    Ok(())
+}
+
 fn internal(error: impl Into<anyhow::Error>) -> ApiError {
     let error = error.into();
+    if let Some(Stale(current)) = error.downcast_ref::<Stale>() {
+        return ApiError::new(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_failed",
+            "repository upload set changed",
+        )
+        .with_etag(*current);
+    }
     if matches!(
         error.downcast_ref::<StoreError>(),
         Some(StoreError::InsufficientSpace)
@@ -247,12 +369,15 @@ async fn change(
     state: &RepostoreState,
     target: &Target,
     prpa: &Prpa,
+    expected: Option<RepositoryVersion>,
     edit: Edit<'_>,
-) -> Result<Option<RepositoryChange>> {
+) -> Result<Option<(RepositoryChange, RepositoryVersion)>> {
     let _import = state.import_lock(target).lock_owned().await;
     recovery::repair_target(state, target).await?;
     let mut files = current(state, target).await?;
     let before = journal::fingerprint(files.values());
+    let before_version = journal::version_from_digest(files.is_empty(), before);
+    check_version(expected, before_version)?;
     let source = match edit {
         Edit::Delete(name) => {
             if files.remove(name).is_none() {
@@ -276,11 +401,15 @@ async fn change(
             .full_generation(&mut conn, target)
             .await?
             .try_into()?;
-        return Ok(Some(RepositoryChange {
-            generation,
-            changed: false,
-        }));
+        return Ok(Some((
+            RepositoryChange {
+                generation,
+                changed: false,
+            },
+            before_version,
+        )));
     }
+    let version = journal::version_from_digest(files.is_empty(), after);
     let files: Vec<_> = files.into_values().collect();
     let intent = journal::prepare(state, target, &files, source, after).await?;
     let _view = state.view_lock(target).write_owned().await;
@@ -290,10 +419,13 @@ async fn change(
     let generation = full::apply(state, target, delta).await?;
     intent.retire(state).await?;
     state.mark_settled(target);
-    Ok(Some(RepositoryChange {
-        generation,
-        changed: true,
-    }))
+    Ok(Some((
+        RepositoryChange {
+            generation,
+            changed: true,
+        },
+        version,
+    )))
 }
 
 async fn write_change(

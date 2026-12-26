@@ -7,11 +7,11 @@ use std::time::SystemTime;
 
 use axum::body::Body;
 use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream;
@@ -22,17 +22,19 @@ use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
 use obsr_model::types::{
-    Arch, Attempt, FileName, JobId, MultibuildName, ProjectName, Prp, Prpa, RepoName,
+    Arch, Attempt, FileName, JobId, MultibuildName, ProjectName, Prp, Prpa, RepoName, Sha256,
 };
 use obsr_storage_client::routes::{
     JOB_LOG_PATH, PACKAGE_CPIO_PATH, PACKAGE_LOG_PATH, PUBLISHED_PATH, PUBLISHED_ROOT,
-    REPO_BINARY_PATH, REPOSITORY_BINARY_PATH, REPOSITORY_CPIO_PATH,
+    REPO_BINARY_PATH, REPOSITORY_BINARY_PATH, REPOSITORY_CPIO_PATH, REPOSITORY_UPLOAD_PATH,
+    REPOSITORY_UPLOADS_PATH,
 };
 use obsr_storage_client::server::auth::AuthError;
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
 use obsr_storage_client::v1::{
     CpioQuery, LogSelect as StorageLogSelect, OBSR_BINARY_NAME, PublishedListEntry,
-    encode_binary_name,
+    RepositoryChange, RepositoryUpload, RepositoryUploadSet, RepositoryVersion, encode_binary_name,
+    repository_upload_fingerprint,
 };
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -47,16 +49,67 @@ const TOKEN_FILE: &str = "token";
 
 type Files = HashMap<Key, Blob>;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ShardData {
+    db: Db,
     files: Mutex<Files>,
     archives: Mutex<HashMap<CpioKey, CpioFixture>>,
+    uploads: Mutex<HashMap<Prpa, UploadRepository>>,
+}
+
+#[derive(Debug)]
+struct UploadRepository {
+    files: BTreeMap<FileName, UploadFile>,
+    generation: u64,
+    version: RepositoryVersion,
+}
+
+impl Default for UploadRepository {
+    fn default() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            generation: 0,
+            version: RepositoryVersion::EMPTY,
+        }
+    }
+}
+
+impl UploadRepository {
+    fn finish_change(&mut self) -> Response {
+        let version = if self.files.is_empty() {
+            RepositoryVersion::EMPTY
+        } else {
+            RepositoryVersion::from_digest(repository_upload_fingerprint(
+                self.files.iter().map(|(name, file)| (name, &file.sha256)),
+            ))
+        };
+        let changed = version != self.version;
+        if changed {
+            self.generation += 1;
+            self.version = version;
+        }
+        versioned(
+            RepositoryChange {
+                generation: self.generation,
+                changed,
+            },
+            version,
+        )
+    }
+}
+
+#[derive(Debug)]
+struct UploadFile {
+    blob: Blob,
+    sha256: Sha256,
 }
 
 /// Serves preloaded build logs, binaries, cpio archives, and published files over loopback.
 ///
-/// This fixture serves bytes only: it does not check PostgreSQL job state or
-/// simulate misdirected requests (421) or unavailable repository views (503).
+/// Direct uploads are stored separately as opaque files. The fixture does not import cpio
+/// uploads, parse package headers or apply package version ordering (`ignoreolder`).
+/// It does not check PostgreSQL job state or simulate misdirected requests (421)
+/// or unavailable repository views (503).
 /// Populate the PostgreSQL binary index separately when testing listings.
 /// Dropping the fixture stops its server.
 #[derive(Debug)]
@@ -111,7 +164,12 @@ impl TestRepoShard {
             .await
             .expect("commit repository shard registration");
 
-        let data = Arc::new(ShardData::default());
+        let data = Arc::new(ShardData {
+            db: db.clone(),
+            files: Mutex::default(),
+            archives: Mutex::default(),
+            uploads: Mutex::default(),
+        });
         let app = Router::new()
             .route(PACKAGE_LOG_PATH, get(package_log).head(package_log))
             .route(JOB_LOG_PATH, get(job_log).head(job_log))
@@ -120,9 +178,17 @@ impl TestRepoShard {
             .route(REPO_BINARY_PATH, get(package_binary).head(package_binary))
             .route(
                 REPOSITORY_BINARY_PATH,
-                get(repository_binary).head(repository_binary),
+                get(repository_binary)
+                    .head(repository_binary)
+                    .put(repository_mutation::<false>)
+                    .delete(repository_mutation::<false>),
             )
             .route(REPOSITORY_CPIO_PATH, get(repository_cpio))
+            .route(REPOSITORY_UPLOADS_PATH, get(repository_uploads))
+            .route(
+                REPOSITORY_UPLOAD_PATH,
+                put(repository_mutation::<true>).delete(repository_mutation::<true>),
+            )
             .route(PACKAGE_CPIO_PATH, get(package_cpio))
             .route_layer(middleware::from_fn(authorize))
             .with_state(Arc::clone(&data));
@@ -216,12 +282,10 @@ impl TestRepoShard {
         resolved: &FileName,
         bytes: impl Into<Bytes>,
     ) {
-        let mut blob = Blob::new(bytes.into(), None);
-        blob.binary_name = Some(
-            HeaderValue::try_from(encode_binary_name(resolved))
-                .expect("encoded filenames are ASCII"),
+        self.put(
+            Key::RepositoryBinary(prpa.clone(), requested.clone()),
+            Blob::repository_binary(bytes.into(), resolved),
         );
-        self.put(Key::RepositoryBinary(prpa.clone(), requested.clone()), blob);
     }
 
     /// Sets the cpio bytes returned for a repository target, independent of requested filters.
@@ -350,6 +414,14 @@ impl Blob {
             binary_name: None,
         }
     }
+
+    fn repository_binary(bytes: Bytes, name: &FileName) -> Self {
+        let mut blob = Self::new(bytes, None);
+        blob.binary_name = Some(
+            HeaderValue::try_from(encode_binary_name(name)).expect("encoded filenames are ASCII"),
+        );
+        blob
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -383,6 +455,7 @@ async fn authorize(request: Request, next: Next) -> Result<Response, AuthError> 
 type CheckedPath<T> = Result<Path<T>, PathRejection>;
 type PackagePath = (ProjectName, RepoName, Arch, MultibuildName);
 type BinaryPath = (ProjectName, RepoName, Arch, MultibuildName, FileName);
+type RepositoryPath = (ProjectName, RepoName, Arch);
 type RepositoryBinaryPath = (ProjectName, RepoName, Arch, FileName);
 
 #[derive(Deserialize)]
@@ -411,7 +484,7 @@ async fn package_log(
         StorageLogSelect::LastSucceeded => LogSelect::LastSucceeded,
     };
     let key = Key::package_log(Prpa::new(project, repo, arch), package, which);
-    read(&data.files, &key, method, &headers)
+    read(&data, &key, method, &headers)
 }
 
 async fn job_log(
@@ -422,7 +495,7 @@ async fn job_log(
 ) -> Result<Response, ApiError> {
     let Path((id, attempt)) = path.map_err(invalid_path)?;
     read(
-        &data.files,
+        &data,
         &Key::JobLog(JobAttempt { id, attempt }),
         method,
         &headers,
@@ -437,7 +510,7 @@ async fn package_binary(
 ) -> Result<Response, ApiError> {
     let Path((project, repo, arch, package, name)) = path.map_err(invalid_path)?;
     let key = Key::PackageBinary(Prpa::new(project, repo, arch), package, name);
-    read(&data.files, &key, method, &headers)
+    read(&data, &key, method, &headers)
 }
 
 async fn repository_binary(
@@ -448,7 +521,166 @@ async fn repository_binary(
 ) -> Result<Response, ApiError> {
     let Path((project, repo, arch, name)) = path.map_err(invalid_path)?;
     let key = Key::RepositoryBinary(Prpa::new(project, repo, arch), name);
-    read(&data.files, &key, method, &headers)
+    read(&data, &key, method, &headers)
+}
+
+async fn repository_uploads(
+    State(data): State<Arc<ShardData>>,
+    path: CheckedPath<RepositoryPath>,
+) -> Result<Response, ApiError> {
+    let Path((project, repo, arch)) = path.map_err(invalid_path)?;
+    let prpa = Prpa::new(project, repo, arch);
+    let uploads = data
+        .uploads
+        .lock()
+        .expect("repository fixture uploads lock poisoned");
+    let (version, files) = uploads.get(&prpa).map_or_else(
+        || (RepositoryVersion::EMPTY, Vec::new()),
+        |repo| {
+            (
+                repo.version,
+                repo.files
+                    .iter()
+                    .map(|(name, file)| RepositoryUpload {
+                        name: name.clone(),
+                        sha256: file.sha256.clone(),
+                        size: file.blob.bytes.len() as u64,
+                    })
+                    .collect(),
+            )
+        },
+    );
+    drop(uploads);
+    Ok(versioned(RepositoryUploadSet { version, files }, version))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UploadQuery {
+    wipe: u8,
+    ignoreolder: u8,
+}
+
+async fn repository_mutation<const CONDITIONAL: bool>(
+    State(data): State<Arc<ShardData>>,
+    path: CheckedPath<RepositoryBinaryPath>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let Path((project, repo, arch, name)) = path.map_err(invalid_path)?;
+    let prpa = Prpa::new(project, repo, arch);
+    let expected = CONDITIONAL
+        .then(|| expected_version(request.headers()))
+        .transpose()?;
+    let replacement = if request.method() == Method::PUT {
+        let Query(query) = Query::<UploadQuery>::try_from_uri(request.uri())
+            .ok()
+            .filter(|Query(query)| query.wipe <= 1 && query.ignoreolder <= 1)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_query",
+                    "expected wipe and ignoreolder to be 0 or 1",
+                )
+            })?;
+        if name.as_str().ends_with(".cpio") {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "unsupported_upload",
+                "repository fixture does not import cpio uploads",
+            ));
+        }
+        if expected.is_some() {
+            let uploads = data
+                .uploads
+                .lock()
+                .expect("repository fixture uploads lock poisoned");
+            check_version(expected, uploads.get(&prpa))?;
+        }
+        let bytes = Bytes::from_request(request, &data)
+            .await
+            .map_err(|error| ApiError::new(error.status(), "invalid_body", error.body_text()))?;
+        // Use the existing fixture database to hash opaque bytes without another dependency.
+        let sha256: String = sqlx::query_scalar("SELECT encode(sha256($1), 'hex')")
+            .bind(bytes.as_ref())
+            .fetch_one(data.db.pool())
+            .await
+            .expect("hash repository fixture upload");
+        let sha256 = sha256
+            .parse()
+            .expect("PostgreSQL returns lowercase SHA-256 hex");
+        let blob = Blob::repository_binary(bytes, &name);
+        Some((query.wipe == 1, UploadFile { blob, sha256 }))
+    } else {
+        None
+    };
+
+    let mut uploads = data
+        .uploads
+        .lock()
+        .expect("repository fixture uploads lock poisoned");
+    check_version(expected, uploads.get(&prpa))?;
+    if let Some((wipe, file)) = replacement {
+        let repo = uploads.entry(prpa).or_default();
+        if wipe {
+            repo.files.clear();
+        }
+        repo.files.insert(name, file);
+        return Ok(repo.finish_change());
+    }
+
+    if let Some(repo) = uploads.get_mut(&prpa)
+        && repo.files.remove(&name).is_some()
+    {
+        return Ok(repo.finish_change());
+    }
+    Err(ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        format!("{prpa}/{name}: No such file or directory"),
+    ))
+}
+
+fn expected_version(headers: &HeaderMap) -> Result<RepositoryVersion, ApiError> {
+    let mut values = headers.get_all(header::IF_MATCH).iter();
+    let first = values.next().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::PRECONDITION_REQUIRED,
+            "precondition_required",
+            "If-Match is required for a conditional repository change",
+        )
+    })?;
+    first
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|_| values.next().is_none())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_precondition",
+                "If-Match must be a single strong repository version",
+            )
+        })
+}
+
+fn check_version(
+    expected: Option<RepositoryVersion>,
+    repo: Option<&UploadRepository>,
+) -> Result<(), ApiError> {
+    let current = repo.map_or(RepositoryVersion::EMPTY, |repo| repo.version);
+    if expected.is_some_and(|expected| expected != current) {
+        return Err(ApiError::new(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_failed",
+            "repository upload set changed",
+        )
+        .with_etag(current));
+    }
+    Ok(())
+}
+
+fn versioned<T: serde::Serialize>(body: T, version: RepositoryVersion) -> Response {
+    ([(header::ETAG, version.to_string())], Json(body)).into_response()
 }
 
 async fn repository_cpio(
@@ -518,7 +750,7 @@ async fn published(
         .collect::<Result<Vec<FileName>, _>>()
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_path", "invalid path"))?;
     let key = Key::Published(Prp::new(project, repo), path);
-    read(&data.files, &key, method, &headers)
+    read(&data, &key, method, &headers)
 }
 
 fn listing(files: &Files, prp: &Prp, path: &[FileName]) -> Option<Response> {
@@ -555,7 +787,7 @@ fn invalid_path(_: PathRejection) -> ApiError {
 }
 
 fn read(
-    files: &Mutex<Files>,
+    data: &ShardData,
     key: &Key,
     method: Method,
     headers: &HeaderMap,
@@ -565,60 +797,70 @@ fn read(
     } else {
         ReadMethod::Get
     };
-    let (read, body, last_modified, binary_name) = {
-        let files = files
+    {
+        let files = data
+            .files
             .lock()
             .expect("repository fixture files lock poisoned");
-        let Some(blob) = files.get(key) else {
-            if let Key::Published(prp, path) = key
-                && let Some(response) = listing(&files, prp, path)
+        if let Some(blob) = files.get(key) {
+            if matches!(key, Key::Published(..))
+                && headers.get(header::IF_NONE_MATCH) == Some(&blob.etag)
             {
-                return Ok(response);
+                return Ok((
+                    StatusCode::NOT_MODIFIED,
+                    [(header::ETAG, blob.etag.clone())],
+                )
+                    .into_response());
             }
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "repository download not found",
-            ));
-        };
-        if matches!(key, Key::Published(..))
-            && headers.get(header::IF_NONE_MATCH) == Some(&blob.etag)
-        {
-            return Ok((
-                StatusCode::NOT_MODIFIED,
-                [(header::ETAG, blob.etag.clone())],
-            )
-                .into_response());
+            return read_blob(blob, method, headers);
         }
-        let read = BlobRead::with_etag(
-            method,
-            headers,
-            blob.bytes.len() as u64,
-            blob.etag.clone(),
-            None,
-        )?;
-        let body = match read.selection() {
-            ReadSelection::Head => Body::empty(),
-            ReadSelection::Body { offset, length } => Body::from(
-                blob.bytes
-                    .slice(offset as usize..(offset + length) as usize),
-            ),
-        };
-        (
-            read,
-            body,
-            blob.last_modified.clone(),
-            blob.binary_name.clone(),
-        )
+        if let Key::Published(prp, path) = key
+            && let Some(response) = listing(&files, prp, path)
+        {
+            return Ok(response);
+        }
+    }
+    if let Key::RepositoryBinary(prpa, name) = key {
+        let uploads = data
+            .uploads
+            .lock()
+            .expect("repository fixture uploads lock poisoned");
+        if let Some(file) = uploads.get(prpa).and_then(|repo| repo.files.get(name)) {
+            return read_blob(&file.blob, method, headers);
+        }
+    }
+    Err(ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "repository download not found",
+    ))
+}
+
+fn read_blob(blob: &Blob, method: ReadMethod, headers: &HeaderMap) -> Result<Response, ApiError> {
+    let read = BlobRead::with_etag(
+        method,
+        headers,
+        blob.bytes.len() as u64,
+        blob.etag.clone(),
+        None,
+    )?;
+    let body = match read.selection() {
+        ReadSelection::Head => Body::empty(),
+        ReadSelection::Body { offset, length } => Body::from(
+            blob.bytes
+                .slice(offset as usize..(offset + length) as usize),
+        ),
     };
     let mut response = read.into_response(body);
-    if let Some(last_modified) = last_modified {
+    if let Some(last_modified) = &blob.last_modified {
         response
             .headers_mut()
-            .insert(header::LAST_MODIFIED, last_modified);
+            .insert(header::LAST_MODIFIED, last_modified.clone());
     }
-    if let Some(binary_name) = binary_name {
-        response.headers_mut().insert(OBSR_BINARY_NAME, binary_name);
+    if let Some(binary_name) = &blob.binary_name {
+        response
+            .headers_mut()
+            .insert(OBSR_BINARY_NAME, binary_name.clone());
     }
     Ok(response)
 }

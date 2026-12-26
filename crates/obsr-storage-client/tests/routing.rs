@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use obsr_model::types::{
-    Attempt, FileName, JobId, PackageName, Producer, ProjectName, Sha256, SrcMd5,
+    Attempt, FileName, JobId, MultibuildName, PackageName, Producer, ProjectName, Sha256, SrcMd5,
 };
 use obsr_storage_client::routes::{
-    commit_url, repository_binary_put_url, repository_binary_url, source_put_url,
-    source_tree_mtimes_url, worker_binary_url, worker_followup_metadata_url, worker_followup_url,
-    worker_layer_blob_url, worker_layer_manifest_url, worker_result_url, worker_source_url,
-    worker_upload_url,
+    commit_url, repository_binary_put_url, repository_binary_url, repository_upload_put_url,
+    repository_upload_url, repository_uploads_url, source_put_url, source_tree_mtimes_url,
+    worker_binary_url, worker_followup_metadata_url, worker_followup_url, worker_layer_blob_url,
+    worker_layer_manifest_url, worker_result_url, worker_source_url, worker_upload_url,
 };
 use obsr_storage_client::v1::{
     CpioQuery, RepositoryUploadOptions, decode_binary_name, encode_binary_name,
@@ -434,5 +434,41 @@ fn repository_binary_write_urls_keep_the_filename_literal_and_omit_disabled_flag
         )
         .expect("upload URL");
         assert_eq!(put.as_str(), format!("{expected}{suffix}"));
+    }
+}
+
+#[test]
+fn direct_repository_upload_routes_do_not_overlap_package_results() {
+    let base = Url::parse("http://repository.example:8080/test%20store").expect("base URL");
+    let target = "home:alice/standard/x86_64".parse().expect("target");
+    let name = "example#1.rpm".parse().expect("filename");
+    let snapshot = repository_uploads_url(&base, &target).expect("snapshot URL");
+    assert_eq!(
+        snapshot.as_str(),
+        "http://repository.example:8080/test%20store/v1/repo/home:alice/standard/x86_64/_repository-uploads"
+    );
+    let reserved = snapshot
+        .path()
+        .rsplit('/')
+        .next()
+        .expect("reserved segment");
+    assert!(reserved.parse::<MultibuildName>().is_err());
+
+    let delete = repository_upload_url(&base, &target, &name).expect("delete URL");
+    assert_eq!(delete.as_str(), format!("{snapshot}/example%231.rpm"));
+    for (wipe, ignore_older, suffix) in [
+        (false, false, ""),
+        (true, false, "?wipe=1"),
+        (false, true, "?ignoreolder=1"),
+        (true, true, "?wipe=1&ignoreolder=1"),
+    ] {
+        let put = repository_upload_put_url(
+            &base,
+            &target,
+            &name,
+            RepositoryUploadOptions { wipe, ignore_older },
+        )
+        .expect("upload URL");
+        assert_eq!(put.as_str(), format!("{delete}{suffix}"));
     }
 }
