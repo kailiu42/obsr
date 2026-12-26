@@ -224,7 +224,8 @@ runner or call `CommitResult`.
   `RejectJob(REJECT_REASON_INVALID_GRANT)` before `JobStarted`.
   Remove a trailing `/` and append `v1/layers/<project>/<snapshot_id>/…`,
   encoding each segment separately. Do not resolve it as a relative URL
-  reference or follow redirects. See “Yocto layer snapshots” in the
+  reference or follow redirects. See
+  [Yocto layer snapshots](#yocto-layer-snapshots) in the
   [Storage HTTP subset](#storage-http-subset) for routes and grants (OBSR-525).
 - `machine`, `distro`, `mount`, revision keys (BitBake PN), and each `subdir`
   segment match `[A-Za-z0-9_+][A-Za-z0-9_.+-]*`. There are at most 256 layers
@@ -441,14 +442,16 @@ or caching it, even if the transfer included a digest header.
 
 ### Yocto layer snapshots
 
-Use the shard's trusted HTTPS external URL as the base for
+Use `YoctoLayerSnapshot.storage_url` or `YoctoBitbakeSnapshot.storage_url`
+as the base for the corresponding snapshot. Follow
+[Yocto execution context](#yocto-execution-context) to validate that base
+and append the route. The worker-facing routes are
 `GET /v1/layers/{project}/{snapshot}/manifest` and
-`GET|HEAD /v1/layers/{project}/{snapshot}/blobs/{sha256}`. Preserve the
-base path and do not follow redirects. `LayerGrant` must exactly match
-both the project and the numeric snapshot ID in the path; neither a
-`current` alias nor a Git commit selects a snapshot. The same rules apply
-to Layer and BitBake snapshots. The tree, file and diff routes remain
-service-only.
+`GET|HEAD /v1/layers/{project}/{snapshot}/blobs/{sha256}`. `LayerGrant`
+must exactly match both the project and the numeric snapshot ID in the
+path; neither a `current` alias nor a Git commit selects a snapshot.
+The same rules apply to Layer and BitBake snapshots. The tree, file and
+diff routes remain service-only.
 
 A missing, invalid or expired capability returns `401`; a valid token
 without the exact grant returns `403` before lookup. After authorization,
