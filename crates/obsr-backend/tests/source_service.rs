@@ -33,6 +33,8 @@ use obsr_storage_client::v1::SOURCE_MTIME;
 use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
 use reqwest::Method;
 
+#[path = "source_service/archive_conditions.rs"]
+mod archive_conditions;
 #[path = "source_service/authorization.rs"]
 mod authorization;
 #[path = "source_service/collaboration.rs"]

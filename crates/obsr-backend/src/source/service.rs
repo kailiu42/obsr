@@ -23,6 +23,7 @@ use obsr_storage_client::{ClientError, StorageClient};
 use super::{
     BlobInfo, BlobRead, ByteRange, CommitAccess, CommitCandidate, CommitOptions, CommitTarget,
     DeleteOptions, FileDownload, FileListCommit, FileUpload, MetaRenderer, MetaUpdate,
+    PackageArchiveCondition, PackageArchivePreview, ProjectArchiveCondition, ProjectArchivePreview,
     PureDirectory, PureRead, ReadOptions, ServiceAccess, SourceErrorKind, SourceFuture, SourcePin,
     SourceService, SourceServiceError, SourceStream, UploadFile, UploadTarget, build_error,
     collaboration, deletion, listing, metadata, release, services,
@@ -574,6 +575,39 @@ impl SourceService for BackendSourceService {
         ))
     }
 
+    fn preview_project_archive<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ProjectArchivePreview> {
+        Box::pin(deletion::preview_project_archive(
+            &self.db, project, renderer,
+        ))
+    }
+
+    fn delete_project_if_unchanged<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        condition: &'a ProjectArchiveCondition,
+        options: DeleteOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(deletion::delete_project_if_unchanged(
+            &self.db, project, condition, options, renderer,
+        ))
+    }
+
+    fn delete_empty_project_if_unchanged<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        condition: &'a ProjectArchiveCondition,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(deletion::delete_empty_project_if_unchanged(
+            &self.db, project, condition, renderer,
+        ))
+    }
+
     fn undelete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()> {
         Box::pin(metadata::undelete_project(&self.db, project))
     }
@@ -631,6 +665,30 @@ impl SourceService for BackendSourceService {
     ) -> SourceFuture<'a, ()> {
         Box::pin(deletion::delete_package(
             &self.db, project, package, options, renderer,
+        ))
+    }
+
+    fn preview_package_archive<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, PackageArchivePreview> {
+        Box::pin(deletion::preview_package_archive(
+            &self.db, project, package, renderer,
+        ))
+    }
+
+    fn delete_package_if_unchanged<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        condition: &'a PackageArchiveCondition,
+        options: DeleteOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(deletion::delete_package_if_unchanged(
+            &self.db, project, package, condition, options, renderer,
         ))
     }
 

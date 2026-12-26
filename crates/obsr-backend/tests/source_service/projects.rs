@@ -839,7 +839,7 @@ fn package_devel(project: &ProjectName, package: &PackageName) -> PackageMetaSpe
     }
 }
 
-async fn setup() -> (TestDb, TestSrcstore, Arc<dyn SourceService>) {
+pub(super) async fn setup() -> (TestDb, TestSrcstore, Arc<dyn SourceService>) {
     let fixture = TestDb::start().await;
     let shard = TestSrcstore::start(fixture.db()).await;
     register_other_shards(fixture.db()).await;
@@ -847,7 +847,7 @@ async fn setup() -> (TestDb, TestSrcstore, Arc<dyn SourceService>) {
     (fixture, shard, service)
 }
 
-async fn create_project(
+pub(super) async fn create_project(
     service: &dyn SourceService,
     name: &ProjectName,
     spec: &ProjectMetaSpec,
@@ -860,7 +860,7 @@ async fn create_project(
         .id
 }
 
-async fn put_project(
+pub(super) async fn put_project(
     service: &dyn SourceService,
     name: &ProjectName,
     spec: &ProjectMetaSpec,
@@ -872,7 +872,7 @@ async fn put_project(
         .expect("replace project metadata");
 }
 
-async fn create_package(
+pub(super) async fn create_package(
     service: &dyn SourceService,
     project: &ProjectName,
     name: &PackageName,
@@ -896,7 +896,11 @@ pub(super) async fn checkpoint(db: &Db) -> (i64, i64) {
     .expect("checkpoint events and metadata history")
 }
 
-fn event(project: &str, package: Option<&str>, change: &str) -> (&'static str, i16, Value) {
+pub(super) fn event(
+    project: &str,
+    package: Option<&str>,
+    change: &str,
+) -> (&'static str, i16, Value) {
     match package {
         Some(package) => (
             "source.changed",

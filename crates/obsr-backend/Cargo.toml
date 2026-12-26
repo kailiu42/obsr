@@ -34,6 +34,7 @@ obsr-storage-client = { workspace = true, features = ["buildinfo", "sign"] }
 reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
