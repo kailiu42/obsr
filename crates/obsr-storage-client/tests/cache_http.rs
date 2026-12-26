@@ -19,13 +19,14 @@ use axum::{
     extract::{FromRef, Path, Request, State},
     http::{HeaderMap, StatusCode, Version, header},
     response::{IntoResponse, Response},
-    routing::{any, get, put},
+    routing::{any, get, head, put},
     serve::Listener as _,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hyper_util::rt::TokioIo;
 use obsr_proto::{
     capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken},
+    dataplane::REPR_DIGEST,
     worker::v1::{CacheGrant, CapabilityClaims},
 };
 use obsr_storage_client::{
@@ -33,16 +34,17 @@ use obsr_storage_client::{
     cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
     routes::{
         BBSERV_PATH, BBSERV_UPGRADE, CACHE_FETCH_PATH, CACHE_INTERNAL_PATH, CACHE_OBJECT_PATH,
+        CACHE_PLAN_PATH,
     },
     server::{
         auth::{
-            AuthError, CallerAuthenticator, FetchServiceCaller, ServiceCaller,
-            ServiceTokenVerifier, Verification, WorkerCaller,
+            AuthError, CallerAuthenticator, FetchServiceCaller, PlannerServiceCaller,
+            ServiceCaller, ServiceTokenVerifier, Verification, WorkerCaller,
         },
         cache::{CacheCreate, authorize_read, read_response},
         response::ApiError,
     },
-    worker::{BbservService, CacheClient, CacheError, DataPlaneError},
+    worker::{BbservService, CacheClient, CacheError, DataPlaneError, PlannerCacheClient},
 };
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -60,6 +62,7 @@ const ANCESTOR: i64 = 3;
 const MAX_SIZE: u64 = 1024 * 1024;
 const KEY_ID: &str = "cache-fixture";
 const FETCH_TOKEN: &str = "fetch-supervisor";
+const PLANNER_TOKEN: &str = "cache-planner";
 const PUBLIC_PEM: &str = "\
 -----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
@@ -110,6 +113,40 @@ async fn internal_read(State(store): State<Store>, _: ServiceCaller, key: CacheK
         return AuthError::Forbidden.into_response();
     }
     read_object(&store, &key)
+}
+
+async fn planner_head(
+    State(store): State<Store>,
+    _: PlannerServiceCaller,
+    key: CacheKey,
+    headers: HeaderMap,
+) -> Response {
+    assert_eq!(key.class(), CacheClass::Download);
+    assert_eq!(headers[header::ACCEPT_ENCODING], "identity");
+    let mut response = read_object(&store, &key);
+    let headers = response.headers_mut();
+    match key.path().as_str() {
+        "missing-digest" => {
+            headers.remove(REPR_DIGEST);
+        }
+        "invalid-digest" => {
+            headers.insert(
+                REPR_DIGEST,
+                header::HeaderValue::from_static("sha-256=:AAAA:"),
+            );
+        }
+        "duplicate-digest" => {
+            headers.append(REPR_DIGEST, headers[REPR_DIGEST].clone());
+        }
+        "compressed" => {
+            headers.insert(
+                header::CONTENT_ENCODING,
+                header::HeaderValue::from_static("gzip"),
+            );
+        }
+        _ => {}
+    }
+    response
 }
 
 fn read_object(store: &Store, key: &CacheKey) -> Response {
@@ -221,6 +258,7 @@ impl Store {
 struct Fixture {
     store: Store,
     origin: String,
+    pem: String,
     client: CacheClient,
     raw: reqwest::Client,
     temp: TempDir,
@@ -232,7 +270,8 @@ impl Fixture {
         let keys = CapabilityKeyring::from_pem_entries([(KEY_ID, PUBLIC_PEM)]).expect("keyring");
         let store = Store {
             auth: CallerAuthenticator::new(keys, Service("generic-storage-service"))
-                .with_fetch_service(Service(FETCH_TOKEN)),
+                .with_fetch_service(Service(FETCH_TOKEN))
+                .with_planner_service(Service(PLANNER_TOKEN)),
             objects: Arc::default(),
             race: Arc::new(Barrier::new(2)),
             followed_redirects: Arc::default(),
@@ -241,6 +280,7 @@ impl Fixture {
             .route(CACHE_OBJECT_PATH, get(read).put(worker_create))
             .route(CACHE_FETCH_PATH, put(fetch_create))
             .route(CACHE_INTERNAL_PATH, get(internal_read))
+            .route(CACHE_PLAN_PATH, head(planner_head))
             .route(BBSERV_PATH, get(bbserv))
             .route(
                 "/redirect-target",
@@ -270,6 +310,7 @@ impl Fixture {
         Self {
             store,
             origin,
+            pem,
             client,
             raw,
             temp: tempfile::tempdir().expect("temp dir"),
@@ -704,6 +745,85 @@ async fn only_trusted_fetch_credentials_can_ingest_downloads() {
         CacheCreation::Created,
     );
     assert_read(&fixture, &key, &meta, &worker, bytes).await;
+}
+
+#[tokio::test]
+async fn planner_download_head_returns_only_valid_metadata_and_never_follows_redirects() {
+    for protocol in Protocol::ALL {
+        let fixture = Fixture::start(protocol).await;
+        let planner = PlannerCacheClient::builder(&fixture.origin)
+            .expect("trusted origin")
+            .ca_pem(fixture.pem.as_bytes())
+            .create_timeout(Duration::from_secs(3))
+            .build_planner()
+            .expect("planner client");
+        let credential = ServiceToken::new(fixture.file("planner-token", PLANNER_TOKEN.as_bytes()));
+        let bytes = Bytes::from_static(b"download mirror object");
+        let meta = metadata(&bytes);
+        let archive = key(DOMAIN, CacheClass::Download, "sources/archive.tar");
+        let invalid = [
+            "missing-digest",
+            "invalid-digest",
+            "duplicate-digest",
+            "compressed",
+        ]
+        .map(|path| key(DOMAIN, CacheClass::Download, path));
+        fixture.store.objects.lock().expect("store lock").extend(
+            std::iter::once(&archive)
+                .chain(&invalid)
+                .map(|key| (key.clone(), (meta.clone(), bytes.clone()))),
+        );
+        assert_eq!(
+            planner
+                .head_download(&archive, &credential)
+                .await
+                .expect("mirrored download"),
+            Some(meta),
+        );
+        assert_eq!(
+            planner
+                .head_download(
+                    &key(ANCESTOR, CacheClass::Download, "sources/archive.tar"),
+                    &credential,
+                )
+                .await
+                .expect("absent download"),
+            None,
+        );
+        for key in invalid {
+            assert!(
+                matches!(
+                    planner.head_download(&key, &credential).await,
+                    Err(CacheError::Transfer(DataPlaneError::Protocol))
+                ),
+                "{key:?}"
+            );
+        }
+        assert!(matches!(
+            planner
+                .head_download(&key(DOMAIN, CacheClass::Download, "redirect"), &credential)
+                .await,
+            Err(CacheError::Transfer(DataPlaneError::Status {
+                status: StatusCode::TEMPORARY_REDIRECT,
+                ..
+            }))
+        ));
+        assert_eq!(fixture.store.followed_redirects.load(Ordering::SeqCst), 0);
+
+        let missing_credential = ServiceToken::new(fixture.temp.path().join("missing-token"));
+        for class in [
+            CacheClass::Sstate,
+            CacheClass::Plan,
+            CacheClass::Attribution,
+        ] {
+            assert!(matches!(
+                planner
+                    .head_download(&key(DOMAIN, class, "archive"), &missing_credential)
+                    .await,
+                Err(CacheError::Transfer(DataPlaneError::InvalidName))
+            ));
+        }
+    }
 }
 
 #[tokio::test]

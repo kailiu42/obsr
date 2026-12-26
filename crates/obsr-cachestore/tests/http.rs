@@ -212,6 +212,19 @@ async fn planner_writes_only_immutable_plan_artifacts() {
             StatusCode::FORBIDDEN
         );
     }
+    assert_eq!(
+        request(
+            &app,
+            Method::GET,
+            "/v1/cache-plan/2/download/item",
+            PLANNER,
+            b"",
+            b"",
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
     let upgrade = |deadline| {
         Request::get("/v1/planner-bbserv/2/hashequiv")
             .header(header::AUTHORIZATION, format!("Bearer {PLANNER}"))
@@ -247,9 +260,16 @@ async fn planner_inherits_sstate_and_read_only_hash_equivalence() {
         .await
         .expect("unrelated")
         .id;
+    let sibling = domains::create_domain(&mut tx, "planner-sibling", None)
+        .await
+        .expect("sibling")
+        .id;
     domains::set_parent(&mut tx, child, Some(parent))
         .await
         .expect("lineage");
+    domains::set_parent(&mut tx, sibling, Some(parent))
+        .await
+        .expect("sibling lineage");
     hashequiv::report_equiv(&mut tx, parent, "oe.hash", "task", "inherited")
         .await
         .expect("seed parent equivalence");
@@ -271,6 +291,20 @@ async fn planner_inherits_sstate_and_read_only_hash_equivalence() {
         let path = format!("/v1/cache/{domain}/sstate/{name}");
         assert_eq!(
             request(&app, Method::PUT, &path, cap.as_str(), bytes, bytes)
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+    for (domain, name, bytes) in [
+        (parent, "inherited", &b"parent download"[..]),
+        (parent, "near", &b"shadowed download"[..]),
+        (child, "near", &b"child download"[..]),
+        (sibling, "sibling", &b"sibling download"[..]),
+    ] {
+        let path = format!("/v1/cache-fetch/{domain}/download/{name}");
+        assert_eq!(
+            request(&app, Method::PUT, &path, FETCH, bytes, bytes)
                 .await
                 .status(),
             StatusCode::CREATED
@@ -359,6 +393,33 @@ async fn planner_inherits_sstate_and_read_only_hash_equivalence() {
             .status(),
         StatusCode::NOT_FOUND
     );
+    assert!(matches!(
+        client.head_download(&key, &credential).await,
+        Err(CacheError::Transfer(DataPlaneError::InvalidName))
+    ));
+
+    for (name, contents) in [
+        ("near", Some(&b"child download"[..])),
+        ("inherited", Some(&b"parent download"[..])),
+        ("sibling", None),
+        ("missing", None),
+    ] {
+        let key = CacheKey::new(child, CacheClass::Download, name).expect("download key");
+        let expected = contents.map(|bytes| CacheMetadata {
+            sha256: hex::encode(Sha256::digest(bytes))
+                .try_into()
+                .expect("digest"),
+            size: bytes.len() as u64,
+        });
+        assert_eq!(
+            client
+                .head_download(&key, &credential)
+                .await
+                .expect("download HEAD"),
+            expected,
+            "download {name}"
+        );
+    }
 
     let mut io = BufReader::new(
         client

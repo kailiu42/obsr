@@ -11,8 +11,8 @@ use obsr_proto::dataplane::REPR_DIGEST;
 use reqwest::{
     Body, Client, Method, RequestBuilder, Response, StatusCode, Upgraded, Version,
     header::{
-        ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue,
-        IF_NONE_MATCH, UPGRADE,
+        ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap,
+        HeaderValue, IF_NONE_MATCH, UPGRADE,
     },
 };
 use tokio::{
@@ -488,6 +488,42 @@ impl PlannerCacheClient {
         }
     }
 
+    /// Looks up an inherited download's size and digest without fetching its bytes.
+    ///
+    /// Returns `None` when the download is not in the mirror.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-download keys, invalid credentials or response metadata, and
+    /// failed requests or unexpected statuses.
+    pub async fn head_download(
+        &self,
+        key: &CacheKey,
+        credential: &ServiceToken,
+    ) -> Result<Option<CacheMetadata>, CacheError> {
+        if key.class() != CacheClass::Download {
+            return Err(DataPlaneError::InvalidName.into());
+        }
+        let response = self
+            .0
+            .http
+            .client
+            .head(self.0.url(key, "cache-plan")?)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(AUTHORIZATION, credential.authorization().await?)
+            .timeout(self.0.http.request_timeout)
+            .send()
+            .await?;
+        match response.status() {
+            StatusCode::OK => {
+                let (size, digest) = parse_read_headers(response.headers(), u64::MAX)?;
+                Ok(Some(metadata_from_digest(size, &digest)?))
+            }
+            StatusCode::NOT_FOUND => Ok(None),
+            _ => Err(DataPlaneError::response(response).await.into()),
+        }
+    }
+
     /// Opens a read-only, ancestry-aware hash equivalence stream, bounded by `deadline`.
     ///
     /// # Errors
@@ -544,20 +580,7 @@ async fn verify_read(
     if response.status() != StatusCode::OK {
         return Err(DataPlaneError::response(response).await.into());
     }
-    let headers = response.headers();
-    if !identity_encoding(headers) {
-        return Err(DataPlaneError::Protocol.into());
-    }
-    let size = single_header(headers, CONTENT_LENGTH)
-        .and_then(decimal)
-        .ok_or(DataPlaneError::Protocol)?;
-    if size > max_bytes {
-        return Err(DataPlaneError::TooLarge.into());
-    }
-    let digest = single_header(headers, REPR_DIGEST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| decode_repr_digest(value).ok())
-        .ok_or(DataPlaneError::Protocol)?;
+    let (size, digest) = parse_read_headers(response.headers(), max_bytes)?;
     if expected.is_some_and(|expected| !matches_sha256(&digest, expected)) {
         return Err(DataPlaneError::DigestMismatch.into());
     }
@@ -566,14 +589,41 @@ async fn verify_read(
         body.update(&chunk)?;
         sink.write_all(&chunk).await?;
     }
-    let actual = body.finish()?;
+    body.finish()?;
     sink.flush().await?;
-    let sha256 = match expected {
-        Some(expected) => expected.clone(),
-        None => lower_hex(&actual)
-            .try_into()
-            .map_err(|_| DataPlaneError::Protocol)?,
-    };
+    match expected {
+        Some(expected) => Ok(CacheMetadata {
+            sha256: expected.clone(),
+            size,
+        }),
+        None => metadata_from_digest(size, &digest),
+    }
+}
+
+fn parse_read_headers(
+    headers: &HeaderMap,
+    max_bytes: u64,
+) -> Result<(u64, [u8; 32]), DataPlaneError> {
+    if !identity_encoding(headers) {
+        return Err(DataPlaneError::Protocol);
+    }
+    let size = single_header(headers, CONTENT_LENGTH)
+        .and_then(decimal)
+        .ok_or(DataPlaneError::Protocol)?;
+    if size > max_bytes {
+        return Err(DataPlaneError::TooLarge);
+    }
+    let digest = single_header(headers, REPR_DIGEST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| decode_repr_digest(value).ok())
+        .ok_or(DataPlaneError::Protocol)?;
+    Ok((size, digest))
+}
+
+fn metadata_from_digest(size: u64, digest: &[u8; 32]) -> Result<CacheMetadata, CacheError> {
+    let sha256 = lower_hex(digest)
+        .try_into()
+        .map_err(|_| DataPlaneError::Protocol)?;
     Ok(CacheMetadata { sha256, size })
 }
 
@@ -630,7 +680,7 @@ impl<'a> CacheClientBuilder<'a> {
         self
     }
 
-    /// Deadline for an individual conditional PUT.
+    /// Deadline for an individual conditional PUT or bounded service request.
     pub fn create_timeout(mut self, timeout: Duration) -> Self {
         self.http = self.http.request_timeout(timeout);
         self

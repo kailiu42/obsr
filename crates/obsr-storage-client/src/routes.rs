@@ -16,11 +16,11 @@ use crate::v1::{BuildMetaKind, CpioQuery, LogSelect, RepositoryUploadOptions};
 pub const SHARD_PATH: &str = "/v1/shard";
 /// Worker access to an immutable cache object.
 pub const CACHE_OBJECT_PATH: &str = "/v1/cache/{domain}/{class}/{*path}";
-/// Trusted fetch service ingestion into the download mirror.
+/// Trusted fetch service ingestion, the only download mirror write route.
 pub const CACHE_FETCH_PATH: &str = "/v1/cache-fetch/{domain}/{class}/{*path}";
 /// Service-only reads of immutable plans and attribution.
 pub const CACHE_INTERNAL_PATH: &str = "/v1/cache-internal/{domain}/{class}/{*path}";
-/// Planner writes of plan artifacts and reads of inherited sstate.
+/// Planner writes of plan artifacts, `GET`/`HEAD` for inherited sstate, and `HEAD` only for downloads.
 pub const CACHE_PLAN_PATH: &str = "/v1/cache-plan/{domain}/{class}/{*path}";
 /// Worker access to BitBake hash equivalence and PR services.
 pub const BBSERV_PATH: &str = "/v1/bbserv/{domain}/{service}";
