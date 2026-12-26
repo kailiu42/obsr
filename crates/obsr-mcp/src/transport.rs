@@ -170,15 +170,19 @@ pub fn router(config: Config) -> Result<Router> {
 }
 
 fn router_with_dev_debug(config: Config, dev_debug: bool) -> Result<Router> {
+    let api = Api::new(&config)?;
+    router_with_api(config, dev_debug, api)
+}
+
+fn router_with_api(config: Config, dev_debug: bool, api: Api) -> Result<Router> {
     let edges = Edges::new(&config)?;
-    let api = Arc::new(Api::new(&config)?);
     let catalog = Arc::new(Catalog::new(!config.read_only)?);
     let sdk = edges.sdk(Arc::new(Server {
         catalog: catalog.clone(),
         cursors: Mutex::default(),
     }));
     let app = Arc::new(App {
-        api,
+        api: Arc::new(api),
         catalog,
         edges,
         limits: Limits::new(),
@@ -753,18 +757,38 @@ impl ServerHandler for Server {
 #[cfg(test)]
 mod tests {
     use std::{
+        future::pending,
         io,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use serde_json::Value;
     use tokio::sync::mpsc;
+    use tracing::instrument::WithSubscriber as _;
 
     use super::*;
-    use crate::upstream::tests::serve;
+    use crate::upstream::tests::{api_with_timeouts, serve, serve_with_tls_gate};
 
     const HOST: &str = "mcp.example.test";
     const ORIGIN: &str = "https://mcp.example.test";
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>, Arc<tokio::sync::Notify>);
+
+    impl io::Write for LogCapture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .expect("capture writer")
+                .extend_from_slice(bytes);
+            self.1.notify_one();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[tokio::test]
     async fn readonly_deployment_removes_rw_transport_and_discovery() {
@@ -1518,6 +1542,152 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), 4);
     }
 
+    #[tokio::test]
+    async fn principal_distinguishes_connect_timeout_from_response_timeout_on_both_endpoints() {
+        let stall_tls = Arc::new(AtomicBool::new(true));
+        let stall_response = Arc::new(AtomicBool::new(true));
+        let (hits, mut observed) = mpsc::unbounded_channel();
+        let principal = {
+            let stall_response = stall_response.clone();
+            move |request: Request| async move {
+                if stall_response.load(Ordering::Relaxed) {
+                    hits.send(request.uri().path().to_owned())
+                        .expect("observe principal request");
+                    pending::<()>().await;
+                }
+                principal_fixture().await
+            }
+        };
+        let about =
+            || async { Json(json!({"title": "test", "description": "test", "revision": "1"})) };
+        let fixture = serve_with_tls_gate(
+            Router::new()
+                .route("/internal/mcp/v1/rw/principal", get(principal.clone()))
+                .route("/internal/mcp/v1/ro/principal", get(principal))
+                .route("/internal/mcp/v1/rw/instance/about", get(about))
+                .route("/internal/mcp/v1/ro/instance/about", get(about)),
+            stall_tls.clone(),
+        )
+        .await;
+        let config = fixture.config();
+        let api = api_with_timeouts(&config);
+        let app = router_with_api(config, false, api).expect("MCP fixture");
+        let capture = LogCapture::default();
+        let logs = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_env_filter("off,obsr_mcp=info")
+            .with_writer(move || logs.clone())
+            .finish();
+        async {
+            for expected in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::GATEWAY_TIMEOUT] {
+                for (uri, mode) in [("/", "rw"), ("/readonly", "ro")] {
+                    let mut request = tool_request("about", false);
+                    *request.uri_mut() = uri.parse().expect("MCP endpoint");
+                    let response = app.clone().oneshot(request).await.expect("MCP response");
+                    assert_eq!(response.status(), expected, "{uri}");
+                    if expected == StatusCode::GATEWAY_TIMEOUT {
+                        assert_eq!(
+                            observed.try_recv().expect("API received principal request"),
+                            format!("/internal/mcp/v1/{mode}/principal")
+                        );
+                    } else {
+                        assert!(matches!(
+                            observed.try_recv(),
+                            Err(mpsc::error::TryRecvError::Empty)
+                        ));
+                    }
+                    let trace = response.headers()["x-request-id"].to_str().expect("trace");
+                    let buffer = capture.0.lock().expect("captured audit logs");
+                    let fields = std::str::from_utf8(&buffer)
+                        .expect("audit UTF-8")
+                        .lines()
+                        .map(|line| serde_json::from_str::<Value>(line).expect("audit JSON"))
+                        .map(|mut event| event["fields"].take())
+                        .find(|fields| fields["trace_id"] == trace)
+                        .expect("audit for MCP response");
+                    assert_eq!(fields["mode"], mode);
+                    assert_eq!(fields["upstream_status"], expected.as_u16());
+                }
+                if expected == StatusCode::SERVICE_UNAVAILABLE {
+                    stall_tls.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+        stall_response.store(false, Ordering::Relaxed);
+        for uri in ["/", "/readonly"] {
+            let mut request = tool_request("about", false);
+            *request.uri_mut() = uri.parse().expect("MCP endpoint");
+            let reply = json_rpc(&app, request).await;
+            assert_eq!(
+                reply["result"]["structuredContent"]["data"]["revision"],
+                "1"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_connect_timeout_is_unavailable_without_an_unknown_outcome() {
+        let stall_tls = Arc::new(AtomicBool::new(false));
+        let (hits, mut observed) = mpsc::unbounded_channel();
+        let fixture = serve_with_tls_gate(
+            Router::new()
+                .route(
+                    "/internal/mcp/v1/rw/principal",
+                    get({
+                        let stall_tls = stall_tls.clone();
+                        move || async move {
+                            stall_tls.store(true, Ordering::Relaxed);
+                            (
+                                [(header::CONNECTION, "close")],
+                                Json(
+                                    json!({"subject_id": 1, "admin": false, "dev_allowed": false}),
+                                ),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/internal/mcp/v1/rw/write/obsr_project_write/delete_project",
+                    post(move || async move {
+                        hits.send(()).expect("observe write");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }),
+                ),
+            stall_tls,
+        )
+        .await;
+        let config = fixture.config();
+        let api = api_with_timeouts(&config);
+        let app = router_with_api(config, false, api).expect("MCP fixture");
+        let mut request = authenticated(
+            sdk_request(
+                "tools/call",
+                json!({
+                    "name": "obsr_project_write",
+                    "arguments": {
+                        "action": "delete_project", "project": "Project", "if_match": "rev",
+                        "comment": "fixture",
+                    },
+                }),
+            ),
+            "Bearer fixture-token",
+        );
+        *request.uri_mut() = "/".parse().expect("rw entrypoint");
+        let reply = json_rpc(&app, request).await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(
+            reply["result"]["structuredContent"]["data"],
+            json!({"code": "unavailable"})
+        );
+        assert!(matches!(
+            observed.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
     fn diagnostic_request(component: Option<&str>) -> Request {
         let mut arguments = json!({"action": "metrics"});
         if let Some(component) = component {
@@ -1971,22 +2141,6 @@ mod tests {
 
     #[tokio::test]
     async fn denials_are_audited_and_streamed_errors_are_sanitized() {
-        #[derive(Clone, Default)]
-        struct LogCapture(Arc<Mutex<Vec<u8>>>, Arc<tokio::sync::Notify>);
-        impl io::Write for LogCapture {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0
-                    .lock()
-                    .expect("capture writer")
-                    .extend_from_slice(bytes);
-                self.1.notify_one();
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         let capture = LogCapture::default();
         let logs = capture.clone();
         let subscriber = tracing_subscriber::fmt()

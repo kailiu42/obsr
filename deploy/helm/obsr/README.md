@@ -765,6 +765,18 @@ Start with `mcp.endpoints=readonly` (the default), which serves `/readonly` and
 to add `/` and `/.well-known/oauth-protected-resource`. To withdraw write
 access, upgrade to `readonly`, wait for the rollout and edge reconciliation,
 and confirm both read-write paths return 404 while read-only still works.
+
+For both MCP endpoints, `/` and `/readonly`, an unavailable API endpoint,
+connection refusal or timeout, TLS failure, or unavailable required
+authentication dependency returns HTTP 503. If a connected API request is
+not answered within the request budget, it returns HTTP 504.
+
+During an identity provider outage, a valid, already-issued JWT can continue
+to authenticate using cached signing keys; identity and permissions are
+recomputed. If signing keys must be fetched, such as with a cold cache, an
+unknown `kid`, or an expired signing-key cache, authentication fails closed
+with HTTP 503. Invalid tokens remain rejected.
+
 To roll back entirely, set `mcp.enabled=false`; the chart removes the MCP
 route, workload and private API listener. The public API and Web UI keep their
 existing endpoints.

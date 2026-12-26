@@ -25,7 +25,16 @@ mod uploads;
 #[path = "mcp/writes.rs"]
 mod writes;
 
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use aws_lc_rs::{
     rand::SystemRandom,
@@ -68,7 +77,7 @@ use tempfile::TempDir;
 use tokio::task::JoinHandle;
 use tower::ServiceExt as _;
 use wiremock::{
-    Mock, MockServer, ResponseTemplate,
+    Mock, MockServer, Request as MockRequest, ResponseTemplate,
     matchers::{method, path},
 };
 
@@ -90,7 +99,7 @@ struct Fixture {
     db: TestDb,
     issuer: String,
     key: EcdsaKeyPair,
-    _idp: MockServer,
+    idp: FakeIdp,
     listener: JoinHandle<anyhow::Result<()>>,
     store: Option<TestSourceStore>,
 }
@@ -129,7 +138,7 @@ impl Fixture {
         configure: impl FnOnce(Api, &TestDb) -> Api,
     ) -> Self {
         let key = signing_key();
-        let (idp, issuer) = idp(&key).await;
+        let (idp, issuer) = FakeIdp::start(&key).await;
         let tls = TlsFiles::new();
         let pool = db.db().pool();
         let mut tx = pool.begin().await.expect("begin identity fixture");
@@ -198,7 +207,7 @@ impl Fixture {
             db,
             issuer,
             key,
-            _idp: idp,
+            idp,
             listener: tokio::spawn(listener.serve(tokio_util::sync::CancellationToken::new())),
             store,
         }
@@ -249,11 +258,15 @@ impl Fixture {
     }
 
     async fn suspend_alice(&self) {
+        self.set_alice_suspension(Suspension::Suspend).await;
+    }
+
+    async fn set_alice_suspension(&self, suspension: Suspension) {
         let mut tx = self.db.db().pool().begin().await.expect("begin suspension");
         PgUsers
-            .set_suspended(&mut tx, self.alice_id, Suspension::Suspend)
+            .set_suspended(&mut tx, self.alice_id, suspension)
             .await
-            .expect("suspend Alice");
+            .expect("change Alice's suspension");
         tx.commit().await.expect("commit suspension");
     }
 
@@ -1000,6 +1013,12 @@ mcp:
     }
 
     fn client(&self, identity: Option<Identity>) -> Client {
+        self.client_builder(identity)
+            .build()
+            .expect("build HTTPS fixture client")
+    }
+
+    fn client_builder(&self, identity: Option<Identity>) -> reqwest::ClientBuilder {
         let ca = fs::read(&self.ca).expect("read fixture root");
         let mut client = Client::builder()
             .tls_certs_only([Certificate::from_pem(&ca).expect("parse fixture root")])
@@ -1008,7 +1027,7 @@ mcp:
         if let Some(identity) = identity {
             client = client.identity(identity);
         }
-        client.build().expect("build HTTPS fixture client")
+        client
     }
 }
 
@@ -1030,21 +1049,25 @@ fn leaf(issuer: &Issuer<'_, KeyPair>, usage: ExtendedKeyUsagePurpose) -> (String
     (cert.pem(), key.serialize_pem())
 }
 
-async fn idp(key: &EcdsaKeyPair) -> (MockServer, String) {
-    let server = MockServer::start().await;
-    let issuer = format!("{}/realm", server.uri());
-    Mock::given(method("GET"))
-        .and(path("/realm/.well-known/openid-configuration"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "issuer": issuer,
-            "jwks_uri": format!("{}/jwks", server.uri()),
-        })))
-        .mount(&server)
-        .await;
-    let point = key.public_key().as_ref();
-    Mock::given(method("GET"))
-        .and(path("/jwks"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+struct FakeIdp {
+    _server: MockServer,
+    jwks_unavailable: Arc<AtomicBool>,
+}
+
+impl FakeIdp {
+    async fn start(key: &EcdsaKeyPair) -> (Self, String) {
+        let server = MockServer::start().await;
+        let issuer = format!("{}/realm", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/realm/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": issuer,
+                "jwks_uri": format!("{}/jwks", server.uri()),
+            })))
+            .mount(&server)
+            .await;
+        let point = key.public_key().as_ref();
+        let jwks = ResponseTemplate::new(200).set_body_json(json!({
             "keys": [{
                 "kid": KID,
                 "kty": "EC",
@@ -1054,10 +1077,34 @@ async fn idp(key: &EcdsaKeyPair) -> (MockServer, String) {
                 "x": BASE64_URL_SAFE_NO_PAD.encode(&point[1..33]),
                 "y": BASE64_URL_SAFE_NO_PAD.encode(&point[33..]),
             }],
-        })))
-        .mount(&server)
-        .await;
-    (server, issuer)
+        }));
+        let jwks_unavailable = Arc::new(AtomicBool::new(false));
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with({
+                let jwks_unavailable = Arc::clone(&jwks_unavailable);
+                move |_: &MockRequest| {
+                    if jwks_unavailable.load(Ordering::Relaxed) {
+                        ResponseTemplate::new(503)
+                    } else {
+                        jwks.clone()
+                    }
+                }
+            })
+            .mount(&server)
+            .await;
+        (
+            Self {
+                _server: server,
+                jwks_unavailable,
+            },
+            issuer,
+        )
+    }
+
+    fn jwks_available(&self, available: bool) {
+        self.jwks_unavailable.store(!available, Ordering::Relaxed);
+    }
 }
 
 fn signing_key() -> EcdsaKeyPair {
@@ -1065,10 +1112,14 @@ fn signing_key() -> EcdsaKeyPair {
 }
 
 fn sign(key: &EcdsaKeyPair, claims: &Value) -> String {
+    sign_with_kid(key, KID, claims)
+}
+
+fn sign_with_kid(key: &EcdsaKeyPair, kid: &str, claims: &Value) -> String {
     let input = format!(
         "{}.{}",
         BASE64_URL_SAFE_NO_PAD
-            .encode(json!({"alg": "ES256", "kid": KID, "typ": "JWT"}).to_string()),
+            .encode(json!({"alg": "ES256", "kid": kid, "typ": "JWT"}).to_string()),
         BASE64_URL_SAFE_NO_PAD.encode(claims.to_string())
     );
     let signature = key
@@ -1309,6 +1360,92 @@ async fn signed_access_tokens_are_bound_to_one_resource() {
             .expect("public response");
         assert_eq!(response.status(), status);
     }
+}
+
+#[tokio::test]
+async fn rw_principal_during_jwks_outage() {
+    assert_principal_during_jwks_outage(RW_PRINCIPAL, RW_AUDIENCE, RO_AUDIENCE).await;
+}
+
+#[tokio::test]
+async fn ro_principal_during_jwks_outage() {
+    assert_principal_during_jwks_outage(RO_PRINCIPAL, RO_AUDIENCE, RW_AUDIENCE).await;
+}
+
+async fn assert_principal_during_jwks_outage(route: &str, audience: &str, other_audience: &str) {
+    let fixture = Fixture::start().await;
+    // Advancing the JWKS cooldown also advances the listener's header timeout.
+    let client = fixture
+        .tls
+        .client_builder(Some(fixture.tls.identity()))
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("build HTTPS fixture client without idle connections");
+    let claims = fixture.claims(json!(audience));
+    let valid = sign(&fixture.key, &claims);
+    let unknown = sign_with_kid(&fixture.key, "unpublished-fixture-key", &claims);
+    let status = async |token: &str| fixture.read(&client, route, token).await.status();
+
+    fixture.idp.jwks_available(false);
+    assert_eq!(
+        status(&valid).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "cold verifier has no JWKS"
+    );
+
+    fixture.idp.jwks_available(true);
+    advance_jwks_backoff().await;
+    assert_eq!(status(&valid).await, StatusCode::OK, "warm the verifier");
+    fixture.idp.jwks_available(false);
+    assert_eq!(
+        status(&valid).await,
+        StatusCode::OK,
+        "a warm verifier can use a cached key"
+    );
+    fixture.suspend_alice().await;
+    assert_eq!(
+        status(&valid).await,
+        StatusCode::FORBIDDEN,
+        "account suspension applies immediately during the outage"
+    );
+    fixture.set_alice_suspension(Suspension::Lift).await;
+
+    advance_jwks_backoff().await;
+    assert_eq!(
+        status(&unknown).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an unknown kid requires a JWKS refresh that fails"
+    );
+    assert_eq!(
+        status(&valid).await,
+        StatusCode::OK,
+        "the failed refresh does not discard cached keys"
+    );
+    let mut expired = claims.clone();
+    expired["exp"] = json!(1);
+    for (case, invalid) in [
+        ("incorrect signature", sign(&signing_key(), &claims)),
+        ("wrong audience", fixture.token(json!(other_audience))),
+        ("expired token", sign(&fixture.key, &expired)),
+    ] {
+        assert_eq!(status(&invalid).await, StatusCode::UNAUTHORIZED, "{case}");
+    }
+
+    fixture.idp.jwks_available(true);
+    advance_jwks_backoff().await;
+    assert_eq!(
+        status(&unknown).await,
+        StatusCode::UNAUTHORIZED,
+        "the recovered JWKS still does not contain the unknown key"
+    );
+    assert_eq!(status(&valid).await, StatusCode::OK, "recovered verifier");
+}
+
+async fn advance_jwks_backoff() {
+    // Advance the verifier's 30-second cooldown without pausing during HTTP or DB I/O.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::resume();
 }
 
 #[tokio::test]
