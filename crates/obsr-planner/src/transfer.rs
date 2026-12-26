@@ -36,7 +36,7 @@ use hyper_util::{
 };
 use obsr_model::{
     types::{ProjectName, Sha256},
-    yocto::LayerPath,
+    yocto::{LayerPath, SCM_MIRROR_PREFIX},
 };
 use obsr_storage_client::{
     ClientError, ServiceToken, StorageClient,
@@ -1272,6 +1272,18 @@ impl Drop for FetchReportReservation<'_> {
 #[derive(Clone)]
 struct StreamingUpload(CancellationToken);
 
+/// Filters BitBake scratch paths and cache-only names from native downloads.
+pub(crate) fn is_native_download_path(name: &LayerPath) -> bool {
+    name.as_str().split('/').enumerate().all(|(index, part)| {
+        (index != 0 || part != SCM_MIRROR_PREFIX)
+            && part != "git2"
+            && !part.contains("_bad-checksum_")
+            && ![".done", ".lock", ".tmp", ".temp", ".part", ".partial"]
+                .iter()
+                .any(|suffix| part.ends_with(suffix))
+    })
+}
+
 async fn put_download(
     State(transfer): State<Arc<Transfer>>,
     Path(name): Path<String>,
@@ -1281,13 +1293,15 @@ async fn put_download(
 ) -> HttpResult<impl IntoResponse> {
     let (_, attempt) = transfer.authorize(&headers, Some(Role::Send))?;
     let fetch = attempt.fetch.as_ref().ok_or(StatusCode::FORBIDDEN)?;
-    let key = CacheKey::new(attempt.key.domain_id, CacheClass::Download, &name)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let name = LayerPath::try_from(name).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !is_native_download_path(&name) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let (size, expected) = download_headers(&headers)?;
     let sha256 =
         Sha256::try_from(hex::encode(expected)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let _permit = attempt.throttle(&attempt.transfers)?;
-    let reservation = DownloadReservation::start(fetch, key.path(), size, &sha256)?;
+    let reservation = DownloadReservation::start(fetch, &name, size, &sha256)?;
     if let Some(Extension(streaming)) = streaming {
         streaming.0.cancel();
     }
@@ -2019,7 +2033,14 @@ mod tests {
 
         let digest = encode_repr_digest(&Hasher::digest(b"abc").into());
         let other_digest = encode_repr_digest(&Hasher::digest(b"xyz").into());
+        let git_digest = encode_repr_digest(&Hasher::digest(b"gi").into());
         let nested = "/v1/downloads/uninative/archive%252f.tar";
+        let git = "/v1/downloads/git2_example.org.repo.tar.gz";
+        let versioned = concat!(
+            "/v1/downloads/obsr-scm/",
+            "0000000000000000000000000000000000000000000000000000000000000000/",
+            "git2_example.org.repo.tar.gz",
+        );
         let other = "/v1/downloads/other.tar";
         let put = |path: &str,
                    ticket: &str,
@@ -2074,6 +2095,14 @@ mod tests {
                 &b"abc"[..],
                 Some(3),
                 Some(digest.as_str()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                versioned,
+                &tickets.send,
+                &b"gi"[..],
+                Some(2),
+                Some(git_digest.as_str()),
                 StatusCode::BAD_REQUEST,
             ),
             (
@@ -2164,6 +2193,14 @@ mod tests {
                 Some(digest.as_str()),
                 StatusCode::PAYLOAD_TOO_LARGE,
             ),
+            (
+                git,
+                &tickets.send,
+                &b"gi"[..],
+                Some(2),
+                Some(git_digest.as_str()),
+                StatusCode::NO_CONTENT,
+            ),
         ] {
             let request = put(path, ticket, body, length, declared)?;
             assert_eq!(
@@ -2200,12 +2237,18 @@ mod tests {
         assert_eq!(file.size, 3);
         assert_eq!(file.sha256.as_str(), hex::encode(Hasher::digest(b"abc")));
         assert_eq!(tokio::fs::read(&file.path).await?, b"abc");
+        let git_name: LayerPath = "git2_example.org.repo.tar.gz".parse()?;
+        let git_file = uploads
+            .downloads
+            .get(&git_name)
+            .context("missing native Git archive")?;
+        assert_eq!(tokio::fs::read(&git_file.path).await?, b"gi");
         let directory = file
             .path
             .parent()
             .context("missing staging directory")?
             .to_owned();
-        assert_eq!(std::fs::read_dir(&directory)?.count(), 1);
+        assert_eq!(std::fs::read_dir(&directory)?.count(), 2);
         drop(uploads);
         assert!(!directory.exists());
         Ok(())

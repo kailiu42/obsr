@@ -387,7 +387,7 @@ async fn execute(
         let Some(downloads) = fetch::prepare(s, claim.context_id, inputs.domain_id).await? else {
             return Ok(Some(Outcome::failed("no_current_plan", None)));
         };
-        if downloads.is_empty() {
+        if downloads.manifest.is_empty() {
             return Ok(Some(Outcome::Fetched {
                 domain: inputs.domain_id,
                 receipt: fetch::Receipt::default(),
@@ -428,7 +428,7 @@ async fn execute(
         prepared.config_map["request"]["proxy_ca"] = json!(opened.origin_ca.is_some());
         let egress = proxy.bootstrap(opened);
         let mode = if let Some(downloads) = &downloads {
-            let manifest = serde_json::to_vec(downloads)?;
+            let manifest = serde_json::to_vec(&downloads.manifest)?;
             let base_size = serde_json::to_vec(&prepared.config_map["request"])?.len();
             if base_size + manifest.len() + r#","downloads":"#.len() > context::MAX_RUNNER_REQUEST {
                 return Ok(Some(Outcome::failed("request_too_large", None)));

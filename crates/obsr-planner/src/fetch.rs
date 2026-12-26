@@ -24,13 +24,13 @@ use obsr_model::{
     scm::{CredentialScope, ScmUrl},
     types::Sha256,
     yocto::{
-        LayerPath, YoctoDownloadRequirement, YoctoFetchOutput, YoctoFetchedDownload,
-        YoctoPlanOutput,
+        LayerPath, PlannedDownload, YoctoDownloadRequirement, YoctoFetchOutput,
+        YoctoFetchedDownload, YoctoPlanOutput,
     },
 };
 use obsr_storage_client::{
     ServiceToken,
-    cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
+    cache::{CacheClass, CacheKey, CacheMetadata},
     worker::CacheError,
 };
 use obsr_yocto::plan::{PlanLimits, parse_installed_graph};
@@ -44,13 +44,18 @@ use crate::{
 };
 
 /// BitBake PNs with missing files. The empty key names the uninative archive.
-pub(crate) type Manifest = BTreeMap<String, Vec<YoctoDownloadRequirement>>;
+type Manifest = BTreeMap<String, Vec<YoctoDownloadRequirement>>;
+
+pub(crate) struct FetchPlan {
+    pub(crate) manifest: Manifest,
+    objects: BTreeMap<LayerPath, PlannedDownload>,
+}
 
 pub(crate) async fn prepare(
     s: &Services,
     context_id: i64,
     domain: i64,
-) -> Result<Option<Manifest>> {
+) -> Result<Option<FetchPlan>> {
     let source = {
         let mut conn = s.pool.acquire().await?;
         plans::fetch_source(&mut conn, context_id).await?
@@ -92,7 +97,7 @@ async fn missing_manifest<F>(
     plan: &YoctoPlanOutput,
     domain: i64,
     head: impl Fn(CacheKey) -> F,
-) -> Result<Manifest>
+) -> Result<FetchPlan>
 where
     F: Future<Output = Result<Option<CacheMetadata>>>,
 {
@@ -106,39 +111,37 @@ where
                     .map(move |download| (&unit.pn, download))
             })
     };
-    let filenames: BTreeSet<_> = entries()
-        .filter(|(_, item)| !requires_git_revision_check(item))
-        .map(|(_, item)| &item.filename)
-        .collect();
-    let mut names = filenames.into_iter();
-    let pending = |filename: &LayerPath| -> Result<_> {
-        let key = CacheKey::new(domain, CacheClass::Download, filename.as_str())?;
-        Ok(head(key))
-    };
+    let mut objects = plan.download_objects()?;
+    let mut names = objects.iter();
     let mut in_flight = FuturesUnordered::new();
-    for filename in names.by_ref().take(16) {
-        let response = pending(filename)?;
-        in_flight.push(cache_digest(filename, response));
+    for (filename, object) in names.by_ref().take(16) {
+        in_flight.push(cache_digest(
+            filename,
+            head(CacheKey::planned_download(domain, object)?),
+        ));
     }
-    let mut present = BTreeMap::new();
+    let mut present = BTreeSet::new();
     while let Some((filename, result)) = in_flight.next().await {
-        if let Some(metadata) = result? {
-            present.insert(filename, metadata.sha256);
+        if result?.is_some_and(|metadata| {
+            objects[filename]
+                .sha256
+                .as_ref()
+                .is_none_or(|sha| sha == &metadata.sha256)
+        }) {
+            present.insert(filename.clone());
         }
-        if let Some(filename) = names.next() {
-            let response = pending(filename)?;
-            in_flight.push(cache_digest(filename, response));
+        if let Some((filename, object)) = names.next() {
+            in_flight.push(cache_digest(
+                filename,
+                head(CacheKey::planned_download(domain, object)?),
+            ));
         }
     }
+    drop(in_flight);
+    objects.retain(|name, _| !present.contains(name));
     let mut manifest = Manifest::new();
     for (pn, item) in entries() {
-        if !requires_git_revision_check(item)
-            && present.get(&item.filename).is_some_and(|cached| {
-                item.sha256
-                    .as_ref()
-                    .is_none_or(|expected| expected == cached)
-            })
-        {
+        if !objects.contains_key(&item.filename) {
             continue;
         }
         // The planner embeds uninative in each affected target's downloads;
@@ -149,13 +152,7 @@ where
             downloads.push(item.clone());
         }
     }
-    Ok(manifest)
-}
-
-// BitBake's full Git mirror has the same filename for every SRCREV. A
-// name-only cache hit cannot override BitBake's missing-download report.
-fn requires_git_revision_check(item: &YoctoDownloadRequirement) -> bool {
-    item.sha256.is_none() && item.source_uri.starts_with("git://")
+    Ok(FetchPlan { manifest, objects })
 }
 
 async fn cache_digest(
@@ -249,7 +246,7 @@ pub(crate) async fn verify_and_upload(
     s: &Services,
     fetch_credential: &ServiceToken,
     domain: i64,
-    manifest: &Manifest,
+    plan: &FetchPlan,
     uploads: FetchUploads,
     observations: &[Observation],
     scopes: &[CredentialScope],
@@ -258,21 +255,51 @@ pub(crate) async fn verify_and_upload(
         .map_err(|_| anyhow::anyhow!("invalid fetch report"))?;
     publish_report(
         domain,
-        manifest,
+        plan,
         (report, &uploads.downloads),
         observations,
         scopes,
-        &(&s.download_cache, fetch_credential),
-        |(cache, token), key, metadata, path| {
-            Box::pin(async move { cache.create_download(key, metadata, token, path).await })
+        &(s, fetch_credential),
+        |(s, token), key, metadata, path, versioned| {
+            Box::pin(async move {
+                let result = s
+                    .download_cache
+                    .create_download(key, metadata, token, path)
+                    .await;
+                publication_result(result.map(|_| ()), versioned, || async {
+                    Ok(s.cache
+                        .head_download(key, &s.cache_credential)
+                        .await?
+                        .is_some())
+                })
+                .await
+            })
         },
     )
     .await
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Publication {
+    Audited,
+    Existing,
+}
+
+async fn publication_result(
+    result: Result<(), CacheError>,
+    versioned: bool,
+    head: impl AsyncFnOnce() -> Result<bool, CacheError>,
+) -> Result<Publication, CacheError> {
+    match result {
+        Ok(()) => Ok(Publication::Audited),
+        Err(CacheError::Conflict) if versioned && head().await? => Ok(Publication::Existing),
+        Err(error) => Err(error),
+    }
+}
+
 async fn publish_report<U>(
     domain: i64,
-    manifest: &Manifest,
+    plan: &FetchPlan,
     (report, staged_files): (YoctoFetchOutput, &HashMap<LayerPath, StagedDownload>),
     observations: &[Observation],
     scopes: &[CredentialScope],
@@ -282,8 +309,10 @@ async fn publish_report<U>(
         &'a CacheKey,
         &'a CacheMetadata,
         &'a Path,
-    ) -> BoxFuture<'a, Result<CacheCreation, CacheError>>,
+        bool,
+    ) -> BoxFuture<'a, Result<Publication, CacheError>>,
 ) -> Result<Receipt> {
+    let FetchPlan { manifest, objects } = plan;
     let mut receipt = Receipt::default();
     for (pn, message) in report.failures {
         if manifest.contains_key(&pn) {
@@ -325,28 +354,53 @@ async fn publish_report<U>(
                 continue;
             }
         };
-        let eligible = matching_recipes(&mut receipt, entries, &source, &verified.sha256);
+        let object = &objects[filename];
+        let versioned = object.object_path != *filename;
+        // A versioned object represents all requirements for this filename,
+        // not a subset. Ordinary files also honor the combined checksum.
+        if (versioned && !scm_sources_match(&entries, &source))
+            || object
+                .sha256
+                .as_ref()
+                .is_some_and(|sha| sha != &verified.sha256)
+        {
+            let message = if versioned {
+                "reported source does not match all SCM mirror requirements"
+            } else {
+                "download SHA-256 does not match plan"
+            };
+            for (pn, _) in entries {
+                record_failure(&mut receipt, pn, message);
+            }
+            continue;
+        }
+        let eligible = if versioned {
+            entries
+        } else {
+            matching_recipes(&mut receipt, entries, &source, &verified.sha256)
+        };
         if eligible.is_empty() {
             continue;
         }
-        let key = CacheKey::new(domain, CacheClass::Download, filename.as_str())?;
+        let key = CacheKey::planned_download(domain, object)?;
         let metadata = CacheMetadata {
             sha256: verified.sha256,
             size: staged.size,
         };
-        match upload(uploader, &key, &metadata, &staged.path).await {
-            Ok(_) => receipt.downloads.push(Verified {
+        match upload(uploader, &key, &metadata, &staged.path, versioned).await {
+            Ok(Publication::Audited) => receipt.downloads.push(Verified {
+                filename: object.object_path.clone(),
                 sha256: metadata.sha256,
                 ..verified
             }),
+            Ok(Publication::Existing) => {}
             Err(CacheError::Conflict) => {
-                for (pn, requirement) in eligible {
-                    let message = if requires_git_revision_check(requirement) {
-                        "immutable Git mirror differs from the archive for the requested revision"
-                    } else {
-                        "download mirror contains different content"
-                    };
-                    record_failure(&mut receipt, pn, message);
+                for (pn, _) in eligible {
+                    record_failure(
+                        &mut receipt,
+                        pn,
+                        "download mirror contains different content",
+                    );
                 }
             }
             Err(error) => {
@@ -362,6 +416,16 @@ async fn publish_report<U>(
         }
     }
     Ok(receipt)
+}
+
+fn scm_sources_match(entries: &[(&str, &YoctoDownloadRequirement)], reported: &str) -> bool {
+    fn base(uri: &str) -> &str {
+        uri.split_once(';').map_or(uri, |(base, _)| base)
+    }
+    entries.iter().any(|(_, item)| item.source_uri == reported)
+        && entries
+            .iter()
+            .all(|(_, item)| base(&item.source_uri) == base(reported))
 }
 
 fn matching_recipes<'a, 'b>(
@@ -506,9 +570,17 @@ pub(crate) async fn complete(
 mod tests {
     use std::{cell::RefCell, future};
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
+
+    fn unit(pn: &str, downloads: Vec<&Value>, skip_reason: Option<Value>) -> Value {
+        json!({
+            "unit": pn, "pn": pn, "kind": "recipe", "layer": "Layer",
+            "recipe_path": "a.bb", "signature": "a".repeat(64),
+            "downloads": downloads, "skip_reason": skip_reason,
+        })
+    }
 
     #[tokio::test]
     async fn cache_heads_are_deduplicated_and_uninative_is_requested_separately() -> Result<()> {
@@ -517,7 +589,7 @@ mod tests {
             "sha256": "a".repeat(64),
         });
         let wrong_cached = json!({
-            "filename": "cached.tar", "source_uri": "https://cdn.example/cached.tar",
+            "filename": "wrong.tar", "source_uri": "https://cdn.example/wrong.tar",
             "sha256": "b".repeat(64),
         });
         let native = json!({
@@ -528,25 +600,14 @@ mod tests {
         let missing = json!({
             "filename": "missing.tar", "source_uri": "https://cdn.example/missing.tar",
         });
-        let git = json!({
-            "filename": "git2_git.example.project.tar.gz",
-            "source_uri": "git://git.example/project;branch=main",
-        });
         let skipped = json!({
             "filename": "skipped.tar", "source_uri": "https://cdn.example/skipped.tar",
         });
-        let unit = |pn: &str, downloads, skip_reason| {
-            json!({
-                "unit": pn, "pn": pn, "kind": "recipe", "layer": "Layer",
-                "recipe_path": "a.bb", "signature": "a".repeat(64),
-                "downloads": downloads, "skip_reason": skip_reason,
-            })
-        };
         let plan = serde_json::from_value(json!({
             "schema_version": 1,
             "units": [
                 unit("one", vec![&shared, &native, &missing], None),
-                unit("two", vec![&wrong_cached, &native, &git], None),
+                unit("two", vec![&shared, &wrong_cached, &native], None),
                 unit("three", vec![&skipped],
                     Some(json!({"kind":"excluded", "details":"disabled"}))),
             ],
@@ -556,22 +617,135 @@ mod tests {
             sha256: "a".repeat(64).parse()?,
             size: 128,
         };
-        let manifest = missing_manifest(&plan, 12, |key| {
+        let result = missing_manifest(&plan, 12, |key| {
             assert_eq!(key.domain(), 12);
             assert!(heads.borrow_mut().insert(key.path().as_str().to_owned()));
             future::ready(Ok(matches!(
                 key.path().as_str(),
-                "cached.tar" | "git2_git.example.project.tar.gz"
+                "cached.tar" | "wrong.tar"
             )
             .then(|| cached.clone())))
         })
         .await?;
-        assert_eq!(heads.into_inner().len(), 3);
+        assert_eq!(heads.into_inner().len(), 4);
         assert_eq!(
-            serde_json::to_value(manifest)?,
-            json!({"": [native], "one": [missing], "two": [wrong_cached, git]})
+            serde_json::to_value(result.manifest)?,
+            json!({"": [native], "one": [missing], "two": [wrong_cached]})
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn newer_revision_publishes_a_new_object_without_replacing_the_old_one() -> Result<()> {
+        use obsr_model::yocto::{YoctoSchemaVersion, download_mirror_path};
+
+        let name: LayerPath = "git2_git.example.project.tar.gz".parse()?;
+        let source_uri = "git://git.example/project;branch=main";
+        let branch_uri = "git://git.example/project;branch=stable";
+        let graph = |rev: &str| -> Result<YoctoPlanOutput> {
+            let requirement = json!({
+                "filename": name, "source_uri": source_uri,
+                "revisions": [{"revision": rev.repeat(40), "branch": "main"}],
+            });
+            let shared = json!({
+                "filename": name, "source_uri": branch_uri,
+                "revisions": [{"revision": "c".repeat(40), "branch": "stable"}],
+            });
+            Ok(serde_json::from_value(json!({"schema_version":1,"units":[
+                unit("main",vec![&requirement],None),
+                unit("stable",vec![&shared],None),
+            ]}))?)
+        };
+        let old = graph("a")?;
+        let next = graph("b")?;
+        let objects = RefCell::new(BTreeMap::new());
+        let lookup = |key: CacheKey| future::ready(Ok(objects.borrow().get(key.path()).cloned()));
+        let mut written = Vec::new();
+        for (graph, content) in [(&old, "d"), (&next, "e")] {
+            let planned = missing_manifest(graph, 9, lookup).await?;
+            assert_eq!(planned.manifest.len(), 2);
+            let sha256: Sha256 = content.repeat(64).parse()?;
+            let staged = HashMap::from([(
+                name.clone(),
+                StagedDownload {
+                    path: name.as_str().into(),
+                    sha256: sha256.clone(),
+                    size: 7,
+                },
+            )]);
+            let report = YoctoFetchOutput {
+                schema_version: YoctoSchemaVersion::V1,
+                downloads: vec![YoctoFetchedDownload {
+                    filename: name.clone(),
+                    source_uri: source_uri.into(),
+                    sha256: sha256.clone(),
+                    size: 7,
+                }],
+                failures: BTreeMap::new(),
+            };
+            let receipt = publish_report(
+                9,
+                &planned,
+                (report, &staged),
+                &[Observation {
+                    host: "git.example".into(),
+                    port: 443,
+                    credentialed: false,
+                }],
+                &[],
+                &(),
+                |_, key, metadata, path, versioned| {
+                    assert!(versioned);
+                    assert_eq!(path, Path::new(name.as_str()));
+                    assert_eq!(download_mirror_path(key.path()).ok(), Some(name.as_str()));
+                    assert!(
+                        objects
+                            .borrow_mut()
+                            .insert(key.path().clone(), metadata.clone())
+                            .is_none()
+                    );
+                    Box::pin(future::ready(Ok(Publication::Audited)))
+                },
+            )
+            .await?;
+            assert!(receipt.failures.is_empty());
+            assert_eq!(receipt.downloads[0].sha256, sha256);
+            written.push((receipt.downloads[0].filename.clone(), sha256));
+        }
+        assert_ne!(written[0].0, written[1].0);
+        for (object, digest) in written {
+            assert_eq!(objects.borrow()[&object].sha256, digest);
+        }
+        assert!(missing_manifest(&old, 9, lookup).await?.manifest.is_empty());
+        assert!(
+            missing_manifest(&next, 9, lookup)
+                .await?
+                .manifest
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_confirmed_versioned_conflict_avoids_a_duplicate_audit() {
+        let conflict = || Err(CacheError::Conflict);
+        assert_eq!(
+            publication_result(conflict(), true, async || Ok(true))
+                .await
+                .ok(),
+            Some(Publication::Existing)
+        );
+        assert!(matches!(
+            publication_result(conflict(), true, async || Ok(false)).await,
+            Err(CacheError::Conflict)
+        ));
+        assert!(matches!(
+            publication_result(conflict(), false, async || panic!(
+                "ordinary conflict rechecked"
+            ))
+            .await,
+            Err(CacheError::Conflict)
+        ));
     }
 
     #[tokio::test]
@@ -583,20 +757,24 @@ mod tests {
         let mut staged = HashMap::new();
         let mut files = Vec::new();
         let sha256: Sha256 = "a".repeat(64).parse()?;
-        for pn in ["first", "git", "middle", "third"] {
+        let mut objects = BTreeMap::new();
+        for pn in ["first", "conflict", "middle", "third"] {
             let filename: LayerPath = format!("{pn}.tar.gz").parse()?;
-            let source_uri = if pn == "git" {
-                "git://cdn.example/project"
-            } else {
-                "https://cdn.example/source"
-            }
-            .to_owned();
+            let source_uri = "https://cdn.example/source".to_owned();
+            objects.insert(
+                filename.clone(),
+                PlannedDownload {
+                    object_path: filename.clone(),
+                    sha256: Some(sha256.clone()),
+                },
+            );
             manifest.insert(
                 pn.to_owned(),
                 vec![YoctoDownloadRequirement {
                     filename: filename.clone(),
                     source_uri: source_uri.clone(),
-                    sha256: (pn != "git").then(|| sha256.clone()),
+                    sha256: Some(sha256.clone()),
+                    revisions: Vec::new(),
                 }],
             );
             staged.insert(
@@ -621,7 +799,7 @@ mod tests {
         };
         let receipt = publish_report(
             2,
-            &manifest,
+            &FetchPlan { manifest, objects },
             (report, &staged),
             &[Observation {
                 host: "cdn.example".into(),
@@ -630,11 +808,11 @@ mod tests {
             }],
             &[],
             &(),
-            |_, key, _, _| {
+            |_, key, _, _, _| {
                 Box::pin(future::ready(match key.path().as_str() {
                     "middle.tar.gz" => Err(DataPlaneError::Protocol.into()),
-                    "git.tar.gz" => Err(CacheError::Conflict),
-                    _ => Ok(CacheCreation::Created),
+                    "conflict.tar.gz" => Err(CacheError::Conflict),
+                    _ => Ok(Publication::Audited),
                 }))
             },
         )
@@ -651,9 +829,8 @@ mod tests {
             receipt.failures,
             BTreeMap::from([
                 (
-                    "git".into(),
-                    "immutable Git mirror differs from the archive for the requested revision"
-                        .into()
+                    "conflict".into(),
+                    "download mirror contains different content".into()
                 ),
                 (
                     "middle".into(),
@@ -722,6 +899,7 @@ mod tests {
             filename: "source.tar".parse()?,
             source_uri: source.to_owned(),
             sha256: Some(sha256.clone()),
+            revisions: Vec::new(),
         };
         let other_source = YoctoDownloadRequirement {
             source_uri: "https://other.example/source.tar".to_owned(),

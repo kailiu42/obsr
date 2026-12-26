@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -241,6 +242,120 @@ class DownloadTests(unittest.TestCase):
                 self.assertIn(message, report["failures"][pn])
         self.assertNotIn("access_token", report["failures"]["a-command-failed"])
         self.assertNotIn("z-good", report["failures"])
+
+    def test_fetch_publishes_only_archives_satisfying_all_requested_git_revisions(self):
+        repo = self.session.top / "union-repo"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+        def snapshot(label):
+            path = self.session.top / f"{label}.tar.gz"
+            with tarfile.open(path, "w:gz") as archive:
+                archive.add(repo / ".git", arcname=".")
+            return path
+
+        commit = ("-c", "user.name=Contract", "-c", "user.email=contract@invalid",
+                  "commit", "--allow-empty", "-qm")
+        git("init", "-q", "-b", "main")
+        git(*commit, "first")
+        first = git("rev-parse", "HEAD")
+        old_archive = snapshot("old")
+        git("checkout", "-qb", "other")
+        git(*commit, "second")
+        second = git("rev-parse", "HEAD")
+        both_archive = snapshot("both")
+        git("branch", "-D", "main")
+        # This still contains both commits, but no longer has main.
+        new_archive = snapshot("new")
+
+        filename = "git2_example.invalid.repo.tar.gz"
+        content = b"independent benign download"
+        records, candidates = {}, {}
+        for pn, branch, revision in (("a-old", "main", first), ("b-new", "other", second)):
+            uri = f"git://example.invalid/repo;branch={branch}"
+            data = SimpleNamespace(
+                type="git", names=["default"], mirrortarballs=[filename], shallow=False,
+                revisions={"default": revision}, branches={"default": branch}, nobranch=False,
+                method=SimpleNamespace(supports_srcrev=lambda: True),
+            )
+            with patch("sources._sources", return_value=[(uri, data)]):
+                candidates[pn] = source_descriptors(self.session, None)
+            records[pn] = candidates[pn][filename][1]
+        good = {
+            "filename": "ordinary.tar.gz",
+            "source_uri": "https://example.invalid/ordinary.tar.gz",
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
+        candidates["z-good"] = {good["filename"]: (good["source_uri"], good, ())}
+        self.session.tinfoil = lambda **kwargs: nullcontext(SimpleNamespace(
+            get_recipe_file=lambda pn: pn,
+            parse_recipe_file=lambda pn: SimpleNamespace(getVar={"PN": pn}.get),
+        ))
+        modules = {name: ModuleType(name) for name in ("bb.fetch2", "bb.providers", "bb.tinfoil")}
+        modules["bb.fetch2"].BBFetchException = type("FetchError", (Exception,), {})
+        modules["bb.providers"].NoProvider = type("NoProvider", (Exception,), {})
+        modules["bb.tinfoil"].TinfoilCommandFailed = type("TinfoilCommandFailed", (Exception,), {})
+        invalid = {**records["b-new"], "source_uri": "https://example.invalid/?secret=private"}
+        conflict = {**records["b-new"], "source_uri": "git://example.invalid/elsewhere;branch=other"}
+        _, _, archives = candidates["b-new"][filename]
+        candidates["b-conflict"] = {filename: (conflict["source_uri"], conflict, archives)}
+        records["b-conflict"] = conflict
+        cases = (
+            ("old", ("a-old",), {"a-old": old_archive}, old_archive, set(), None),
+            ("new", ("b-new",), {"b-new": new_archive}, new_archive, set(), old_archive),
+            ("stale", ("b-new",), {"b-new": old_archive}, None, {"b-new"}, None),
+            ("union", ("a-old", "b-new"), {"a-old": old_archive, "b-new": both_archive},
+             both_archive, set(), None),
+            ("inherited union", ("a-old", "b-new"), {}, both_archive, set(), both_archive),
+            ("overwrite loses branch", ("a-old", "b-new"), {"a-old": old_archive, "b-new": new_archive},
+             None, {"a-old", "b-new"}, None),
+            ("failed fetch", ("a-old", "b-new"), {"a-old": old_archive, "b-new": None},
+             None, {"a-old", "b-new"}, None),
+            ("failed selection", ("a-old", "b-new"), {}, None, {"a-old", "b-new"}, None),
+            ("conflicting origin", ("a-old", "b-conflict"), {}, None, {"a-old", "b-conflict"}, None),
+        )
+        with patch.dict(sys.modules, modules), patch(
+            "sources.source_descriptors", side_effect=lambda s, d: candidates[d.getVar("PN")]
+        ):
+            for label, pns, stages, expected, failed, inherited in cases:
+                with self.subTest(label=label):
+                    path = self.session.dl / filename
+                    mirror = self.session.mirror / filename
+                    path.unlink(missing_ok=True)
+                    mirror.unlink(missing_ok=True)
+                    if inherited is not None:
+                        shutil.copyfile(inherited, mirror)
+                    self.session.request = {"downloads": {
+                        pn: [invalid if label == "failed selection" and pn == "b-new" else records[pn]]
+                        for pn in pns
+                    } | {"z-good": [good]}}
+
+                    def run(*args, on_output):
+                        pn = args[args.index("-b") + 1]
+                        if pn == "z-good":
+                            (self.session.dl / good["filename"]).write_bytes(content)
+                        elif stages[pn] is None:
+                            return SimpleNamespace(returncode=1)
+                        else:
+                            shutil.copyfile(stages[pn], path)
+                        return SimpleNamespace(returncode=0)
+
+                    self.session.run = run
+                    report = fetch(self.session)
+                    self.assertEqual(report["schema_version"], 1)
+                    self.assertEqual(set(report["failures"]), failed)
+                    self.assertNotIn("secret", str(report["failures"]))
+                    outputs = [{**good, "size": len(content)}]
+                    if expected is not None:
+                        outputs.insert(0, {
+                            "filename": filename,
+                            "source_uri": records[pns[0]]["source_uri"],
+                            "sha256": hashlib.sha256(expected.read_bytes()).hexdigest(),
+                            "size": expected.stat().st_size,
+                        })
+                    self.assertEqual(report["downloads"], outputs)
 
     def test_git_mirror_checks_every_revision_and_its_branch(self):
         repo = self.session.top / "repo"
