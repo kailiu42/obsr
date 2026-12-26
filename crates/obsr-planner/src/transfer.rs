@@ -6,7 +6,12 @@ use std::{
     future::Future,
     io,
     path::Path as FsPath,
-    sync::{Arc, Mutex},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context as TaskContext, Poll},
     time::{Duration, SystemTime},
 };
 
@@ -32,7 +37,7 @@ use obsr_storage_client::{
     ClientError, ServiceToken, StorageClient,
     cache::{CacheClass, CacheKey},
     routes::BBSERV_UPGRADE,
-    worker::PlannerCacheClient,
+    worker::{CacheError, DataPlaneError, PlannerCacheClient},
 };
 use obsr_yocto::context::ContextInputs;
 use rustls::{
@@ -41,6 +46,7 @@ use rustls::{
 };
 use sha2::{Digest as _, Sha256 as Hasher};
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
@@ -51,7 +57,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     job::RoleTickets,
-    output::{SIGDATA_TAR_LIMIT, TARGET_LIMIT},
+    output::{DiffLimits, SIGDATA_TAR_LIMIT, TARGET_LIMIT},
 };
 
 const MAX_CONNECTIONS: usize = 128;
@@ -103,6 +109,7 @@ pub(crate) struct Uploads {
     pub(crate) output: Bytes,
     pub(crate) targets: Bytes,
     pub(crate) sigdata: Bytes,
+    pub(crate) diff: Option<Bytes>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,6 +129,7 @@ pub(crate) struct Transfer {
     cache: PlannerCacheClient,
     cache_token: ServiceToken,
     plan_limit: usize,
+    diff_limits: DiffLimits,
     active: Mutex<HashMap<TicketDigest, Grant>>,
     shutdown: CancellationToken,
 }
@@ -138,6 +146,7 @@ struct Attempt {
     transfers: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
     rate: Mutex<Rate>,
+    upstream_failed: AtomicBool,
     uploads: Mutex<UploadState>,
 }
 
@@ -158,12 +167,14 @@ impl Transfer {
         cache: PlannerCacheClient,
         cache_token: ServiceToken,
         plan_limit: usize,
+        diff_limits: DiffLimits,
     ) -> Self {
         Self {
             storage,
             cache,
             cache_token,
             plan_limit,
+            diff_limits,
             active: Mutex::default(),
             shutdown: CancellationToken::new(),
         }
@@ -227,6 +238,7 @@ impl Transfer {
                 last: now,
                 available: REQUEST_COST * REQUEST_BURST,
             }),
+            upstream_failed: AtomicBool::new(false),
             uploads: Mutex::default(),
         });
         let mut active = self.active.lock().expect("transfer registry lock poisoned");
@@ -295,6 +307,7 @@ impl Transfer {
             .route("/v1/output", put(put_output))
             .route("/v1/targets", put(put_targets))
             .route("/v1/sigdata", put(put_sigdata))
+            .route("/v1/diff", put(put_diff))
             .with_state(self)
     }
 
@@ -339,6 +352,7 @@ impl AttemptHandle {
             output: state.complete(Slot::Output)?.clone(),
             targets: state.complete(Slot::Targets)?.clone(),
             sigdata: state.complete(Slot::Sigdata)?.clone(),
+            diff: state.complete(Slot::Diff).cloned(),
         })
     }
 
@@ -348,6 +362,10 @@ impl AttemptHandle {
             .lock()
             .expect("upload state lock poisoned")
             .too_large
+    }
+
+    pub(crate) fn upstream_failed(&self) -> bool {
+        self.attempt.upstream_failed.load(Ordering::Relaxed)
     }
 
     pub(crate) fn revoke_prepare(&self) {
@@ -381,6 +399,19 @@ impl Drop for AttemptHandle {
 const REQUEST_COST: Duration = Duration::from_nanos(1_000_000_000 / REQUESTS_PER_SECOND as u64);
 
 impl Attempt {
+    fn proxy_failure(&self, error: CacheError) -> StatusCode {
+        if matches!(
+            error,
+            CacheError::Transfer(DataPlaneError::Transport | DataPlaneError::Timeout)
+        ) || matches!(
+            error,
+            CacheError::Transfer(DataPlaneError::Status { status, .. }) if status.is_server_error()
+        ) {
+            self.upstream_failed.store(true, Ordering::Relaxed);
+        }
+        StatusCode::BAD_GATEWAY
+    }
+
     fn cancellation(&self, role: Role) -> &CancellationToken {
         match role {
             Role::Prepare => &self.prepare_cancel,
@@ -549,7 +580,7 @@ async fn sstate(
                 .read_sstate(&key, method, &transfer.cache_token),
         )
         .await?
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|error| attempt.proxy_failure(error))?;
     Ok(relay(response, attempt, Role::Proxy, permit, head))
 }
 
@@ -578,7 +609,12 @@ fn relay(
                     .bounded(role, upstream.chunk())
                     .await
                     .map_err(|_| io::Error::other("transfer expired"))?
-                    .map_err(|_| io::Error::other("storage response interrupted"))?;
+                    .map_err(|_| {
+                        if role == Role::Proxy {
+                            attempt.upstream_failed.store(true, Ordering::Relaxed);
+                        }
+                        io::Error::other("storage response interrupted")
+                    })?;
                 Ok::<_, io::Error>(chunk.map(|chunk| (chunk, (upstream, attempt, permit))))
             },
         ));
@@ -595,7 +631,7 @@ async fn hashserv(
         return Err(StatusCode::UPGRADE_REQUIRED);
     }
     let permit = attempt.throttle(&attempt.sessions)?;
-    let mut upstream = attempt
+    let upstream = attempt
         .bounded(
             Role::Proxy,
             transfer.cache.connect_hashserv(
@@ -605,13 +641,17 @@ async fn hashserv(
             ),
         )
         .await?
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|error| attempt.proxy_failure(error))?;
     let upgrade = hyper::upgrade::on(&mut request);
     tokio::spawn(async move {
         let _permit = permit;
         let _ = attempt
             .bounded(Role::Proxy, async {
                 if let Ok(stream) = upgrade.await {
+                    let mut upstream = HashservUpstream {
+                        stream: upstream,
+                        failed: &attempt.upstream_failed,
+                    };
                     let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(stream), &mut upstream)
                         .await;
                 }
@@ -625,6 +665,53 @@ async fn hashserv(
             (header::UPGRADE, BBSERV_UPGRADE),
         ],
     ))
+}
+
+/// Mark I/O errors on the cache stream, not errors on the runner's connection.
+struct HashservUpstream<'a> {
+    stream: reqwest::Upgraded,
+    failed: &'a AtomicBool,
+}
+
+impl HashservUpstream<'_> {
+    fn record<T>(&self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if let Poll::Ready(Err(_)) = &result {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl AsyncRead for HashservUpstream<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
+        self.record(result)
+    }
+}
+
+impl AsyncWrite for HashservUpstream<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.record(result)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        self.record(result)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.record(result)
+    }
 }
 
 fn valid_upgrade(version: Version, headers: &HeaderMap) -> bool {
@@ -645,6 +732,7 @@ enum Slot {
     Output = 0,
     Targets = 1,
     Sigdata = 2,
+    Diff = 3,
 }
 
 #[derive(Default)]
@@ -657,7 +745,7 @@ enum Upload {
 
 #[derive(Default)]
 struct UploadState {
-    slots: [Upload; 3],
+    slots: [Upload; 4],
     too_large: bool,
 }
 
@@ -736,6 +824,21 @@ async fn put_sigdata(
     body: Body,
 ) -> HttpResult<StatusCode> {
     upload(&transfer, &headers, body, Slot::Sigdata, SIGDATA_TAR_LIMIT).await
+}
+
+async fn put_diff(
+    State(transfer): State<Arc<Transfer>>,
+    headers: HeaderMap,
+    body: Body,
+) -> HttpResult<StatusCode> {
+    upload(
+        &transfer,
+        &headers,
+        body,
+        Slot::Diff,
+        transfer.diff_limits.total_bytes,
+    )
+    .await
 }
 
 async fn upload(
@@ -866,7 +969,13 @@ mod tests {
             config_rev: 1,
         };
         Ok((
-            Arc::new(Transfer::new(storage, cache, token, 4)),
+            Arc::new(Transfer::new(
+                storage,
+                cache,
+                token,
+                4,
+                DiffLimits::default(),
+            )),
             inputs,
             Tickets::generate()?,
         ))
@@ -1008,6 +1117,94 @@ mod tests {
         assert_eq!(result.output, "plan");
         assert_eq!(result.targets, "targets");
         assert_eq!(result.sigdata, "sigdata");
+        assert!(result.diff.is_none());
+        for (ticket, body, expected) in [
+            (&tickets.proxy, "blocked", StatusCode::UNAUTHORIZED),
+            (&tickets.send, "first", StatusCode::NO_CONTENT),
+            (&tickets.send, "blocked", StatusCode::CONFLICT),
+        ] {
+            let response = call(
+                &router,
+                Method::PUT,
+                "/v1/diff",
+                Some(ticket),
+                Body::from(body),
+            )
+            .await?;
+            assert_eq!(response.status(), expected);
+        }
+        assert_eq!(
+            attempt.results().and_then(|result| result.diff),
+            Some(Bytes::from_static(b"first"))
+        );
+        assert!(other.results().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn diff_upload_uses_its_own_configured_wire_limit() -> Result<()> {
+        let (mut transfer, inputs, tickets) = setup()?;
+        Arc::get_mut(&mut transfer)
+            .context("test transfer is shared")?
+            .diff_limits
+            .total_bytes = 2;
+        let attempt = transfer.register(
+            ATTEMPT,
+            &tickets,
+            &inputs,
+            None,
+            None,
+            Duration::from_secs(30),
+        )?;
+        let router = transfer.router();
+        let response = call(
+            &router,
+            Method::PUT,
+            "/v1/diff",
+            Some(&tickets.send),
+            Body::from("123"),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(attempt.output_too_large());
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_records_server_and_transport_failures_but_not_cache_misses() -> Result<()> {
+        let (transfer, inputs, _) = setup()?;
+        for failure in [
+            DataPlaneError::Transport,
+            DataPlaneError::Timeout,
+            DataPlaneError::Status {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                retry_after: None,
+            },
+            DataPlaneError::Status {
+                status: StatusCode::INSUFFICIENT_STORAGE,
+                retry_after: None,
+            },
+        ] {
+            let attempt = transfer.register(
+                ATTEMPT,
+                &Tickets::generate()?,
+                &inputs,
+                None,
+                None,
+                Duration::from_secs(30),
+            )?;
+            // The cache client reports a missing hashserv endpoint as an error;
+            // an sstate 404 is relayed directly as a normal cache miss.
+            attempt
+                .attempt
+                .proxy_failure(DataPlaneError::NotFound.into());
+            assert!(!attempt.upstream_failed());
+            assert_eq!(
+                attempt.attempt.proxy_failure(failure.into()),
+                StatusCode::BAD_GATEWAY
+            );
+            assert!(attempt.upstream_failed());
+        }
         Ok(())
     }
 

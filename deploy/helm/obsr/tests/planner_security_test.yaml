@@ -118,7 +118,10 @@ tests:
           value: [pods, pods/ephemeralcontainers]
       - matchRegex:
           path: spec.validations[0].expression
-          pattern: '(?s)request.subResource == .*system:serviceaccount:kube-system:job-controller'
+          pattern: "(?s)\\(!has\\(request\\.subResource\\) \\|\\| request\\.subResource == ''\\).*system:serviceaccount:kube-system:job-controller"
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: "(?s)topology\\.kubernetes\\.io/zone.*topology\\.kubernetes\\.io/region.*request.operation == 'CREATE'.*oldObject.metadata.labels"
 
   - it: applies fail-closed volume admission in the sandbox namespace
     template: templates/planner/admission.yaml

@@ -31,6 +31,8 @@
     "MEMORY" $planner.memory
     "SLOTS" $planner.slots
     "DEADLINE_SECONDS" $planner.deadlineSeconds
+    "DIFF_FILE_BYTES" (int64 $planner.diffFileBytes)
+    "DIFF_TOTAL_BYTES" (int64 $planner.diffTotalBytes)
     "TRANSFER_SERVICE" $name
     "TRANSFER_IP" $planner.transfer.clusterIP
     "TRANSFER_URL" (printf "https://%s.%s.svc:8443/" $name .Release.Namespace)

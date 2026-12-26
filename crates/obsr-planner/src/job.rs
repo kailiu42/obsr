@@ -1,6 +1,10 @@
 //! Fixed sandbox templates and UID-fenced Kubernetes Job lifecycle.
 
-use std::{collections::BTreeMap, net::IpAddr, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::IpAddr,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -11,6 +15,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::{
     config::{number, required},
+    output::DiffLimits,
     pvc,
 };
 
@@ -30,6 +35,10 @@ pub(crate) const PORT: u16 = 8443;
 const TASK: &str = "obsr.io/yocto-task";
 const ATTEMPT: &str = "obsr.io/attempt";
 const LEASE: &str = "obsr.io/lease-id";
+const TOPOLOGY_LABELS: [&str; 2] = [
+    "topology.kubernetes.io/zone",
+    "topology.kubernetes.io/region",
+];
 const PLANNER: &str = "/usr/bin/obsr-planner";
 const ROLES: [&str; 3] = ["prepare", "proxy", "send"];
 const POLL: Duration = Duration::from_secs(1);
@@ -56,6 +65,7 @@ pub(crate) struct JobConfig {
     pub(crate) deadline_seconds: u32,
     pub(crate) pids_limit: u16,
     pub(crate) plan_limit: usize,
+    pub(crate) diff_limits: DiffLimits,
     pub(crate) retry_seconds: u32,
 }
 
@@ -91,6 +101,7 @@ impl JobConfig {
             deadline_seconds: number("DEADLINE_SECONDS", 3600)?,
             pids_limit: number("PID_LIMIT", 128)?,
             plan_limit: number("PLAN_LIMIT", 16 * 1024 * 1024)?,
+            diff_limits: DiffLimits::from_env()?,
             retry_seconds: number("RETRY_SECONDS", 90)?,
         };
         config.validate()?;
@@ -330,11 +341,7 @@ impl JobClient {
         let mut proxy =
             self.trusted_container("proxy", vec![mount("sockets", "/obsr/sockets", false)]);
         proxy["restartPolicy"] = json!("Always");
-        proxy["startupProbe"] = json!({
-            "exec": {"command": ["/bin/sh", "-ec", "test -S /obsr/sockets/sstate.sock && test -S /obsr/sockets/hashserv.sock"]},
-            "failureThreshold": self.config.retry_seconds,
-            "initialDelaySeconds": 0, "periodSeconds": 1, "timeoutSeconds": 1, "successThreshold": 1,
-        });
+        proxy["startupProbe"] = proxy_startup_probe(self.config.retry_seconds);
         let bitbake = container(
             "bitbake",
             &plan.executor_image,
@@ -357,10 +364,20 @@ impl JobClient {
         send["env"]
             .as_array_mut()
             .context("missing send environment")?
-            .push(env(
-                "OBSR_PLANNER_PLAN_LIMIT",
-                &self.config.plan_limit.to_string(),
-            ));
+            .extend([
+                env(
+                    "OBSR_PLANNER_PLAN_LIMIT",
+                    &self.config.plan_limit.to_string(),
+                ),
+                env(
+                    "OBSR_PLANNER_DIFF_FILE_BYTES",
+                    &self.config.diff_limits.file_bytes.to_string(),
+                ),
+                env(
+                    "OBSR_PLANNER_DIFF_TOTAL_BYTES",
+                    &self.config.diff_limits.total_bytes.to_string(),
+                ),
+            ]);
         let mut pod = self.pod_spec(json!([send]), json!(volumes), None);
         pod["initContainers"] = json!([prepare, proxy, bitbake]);
         Ok(json!({
@@ -657,7 +674,7 @@ impl JobClient {
             );
             let template = &job.object["spec"]["template"];
             ensure!(
-                pod["metadata"]["labels"] == template["metadata"]["labels"]
+                pod_labels_match(&template["metadata"]["labels"], &pod)
                     && pod["metadata"]["annotations"][PID]
                         == template["metadata"]["annotations"][PID],
                 "unexpected planner Pod labels or PID attestation"
@@ -682,33 +699,18 @@ impl JobClient {
         limit: usize,
     ) -> Result<String> {
         ensure!(dns_name(pod), "invalid planner Pod name");
-        // Request a bounded tail from the API and enforce that bound locally too.
+        // The API's limitBytes keeps the beginning of its selected logs, not the end.
         let path = self.core(&format!("pods/{pod}/log"));
-        let count = limit.to_string();
-        let response = self
+        let mut response = self
             .client
-            .request(
-                Method::GET,
-                &path,
-                &[
-                    ("container", container),
-                    ("limitBytes", &count),
-                    ("tailLines", "1024"),
-                ],
-                None,
-                None,
-            )
+            .request(Method::GET, &path, &[("container", container)], None, None)
             .await?;
-        let mut body = Vec::new();
-        let mut response = response;
+        let mut body = VecDeque::new();
         while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                chunk.len() <= limit - body.len(),
-                "planner Pod log exceeds limit"
-            );
-            body.extend_from_slice(&chunk);
+            append_log_tail(&mut body, &chunk, limit);
         }
-        Ok(String::from_utf8_lossy(&body).into_owned())
+        Ok(String::from_utf8(Vec::from(body))
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
     }
 
     fn identity(&self, object: Value) -> Result<ManagedJob> {
@@ -832,6 +834,24 @@ fn safe_relative(value: &str) -> bool {
 
 pub(crate) fn toleration() -> Value {
     json!({"key": "obsr.io/planner", "operator": "Equal", "value": "true", "effect": "NoSchedule"})
+}
+
+fn proxy_startup_probe(retry_seconds: u32) -> Value {
+    // The default initial delay is zero and the API omits it on round-trip.
+    json!({
+        "exec": {"command": ["/bin/sh", "-ec", "test -S /obsr/sockets/sstate.sock && test -S /obsr/sockets/hashserv.sock"]},
+        "failureThreshold": retry_seconds,
+        "periodSeconds": 1, "timeoutSeconds": 1, "successThreshold": 1,
+    })
+}
+
+fn append_log_tail(tail: &mut VecDeque<u8>, chunk: &[u8], limit: usize) {
+    let chunk = &chunk[chunk.len().saturating_sub(limit)..];
+    let discard = tail.len().saturating_sub(limit - chunk.len());
+    if discard != 0 {
+        drop(tail.drain(..discard));
+    }
+    tail.extend(chunk);
 }
 
 pub(crate) fn container(
@@ -1005,6 +1025,27 @@ fn fields_match_except(actual: &Value, expected: &Value, except: &str) -> bool {
         })
 }
 
+pub(crate) fn pod_labels_match(expected: &Value, pod: &Value) -> bool {
+    let actual = &pod["metadata"]["labels"];
+    // PodTopologyLabels copies these two labels from the node during binding.
+    actual == expected
+        || (pod["spec"]["nodeName"]
+            .as_str()
+            .is_some_and(|node| !node.is_empty())
+            && expected
+                .as_object()
+                .zip(actual.as_object())
+                .is_some_and(|(expected, actual)| {
+                    expected
+                        .iter()
+                        .all(|(key, value)| actual.get(key) == Some(value))
+                        && actual.iter().all(|(key, value)| {
+                            expected.contains_key(key)
+                                || (TOPOLOGY_LABELS.contains(&key.as_str()) && value.is_string())
+                        })
+                }))
+}
+
 pub(crate) fn verify_pod_spec(expected: &Value, admitted: &Value) -> Result<()> {
     let mut actual = admitted.clone();
     let mut expected = expected.clone();
@@ -1126,5 +1167,81 @@ mod tests {
             "name": "send-ticket", "mountPath": "/injected", "readOnly": true
         }]);
         assert!(verify_pod_spec(&expected, &admitted).is_err());
+    }
+
+    #[test]
+    fn job_verification_accepts_defaulted_api_round_trip() -> Result<()> {
+        let expected = json!({
+            "metadata": {"name": "obsr-plan-1-1"},
+            "spec": {
+                "suspend": true, "backoffLimit": 0,
+                "template": {
+                    "metadata": {"labels": {(TASK): "1"}},
+                    "spec": {
+                        "hostNetwork": false, "hostPID": false, "hostIPC": false,
+                        "initContainers": [{
+                            "name": "proxy", "restartPolicy": "Always",
+                            "startupProbe": proxy_startup_probe(90),
+                            "volumeMounts": [{"name": "sockets", "mountPath": "/obsr/sockets", "readOnly": false}],
+                        }],
+                    },
+                },
+            },
+        });
+        let mut admitted = expected.clone();
+        admitted["metadata"]["uid"] = json!("job-uid");
+        admitted["spec"]["selector"] =
+            json!({"matchLabels": {"batch.kubernetes.io/controller-uid": "job-uid"}});
+        admitted["spec"]["manualSelector"] = json!(false);
+        admitted["spec"]["completionMode"] = json!("NonIndexed");
+        let template = &mut admitted["spec"]["template"];
+        template["metadata"]["labels"] = json!({
+            (TASK): "1",
+            "batch.kubernetes.io/controller-uid": "job-uid", "controller-uid": "job-uid",
+            "batch.kubernetes.io/job-name": "obsr-plan-1-1", "job-name": "obsr-plan-1-1",
+        });
+        let pod = object(&mut template["spec"])?;
+        for key in ["hostNetwork", "hostPID", "hostIPC"] {
+            pod.remove(key);
+        }
+        pod.insert("schedulerName".into(), json!("default-scheduler"));
+        let proxy = &mut template["spec"]["initContainers"][0];
+        object(&mut proxy["volumeMounts"][0])?.remove("readOnly");
+        object(&mut proxy["startupProbe"])?.remove("initialDelaySeconds");
+        verify_job(&expected, &admitted)?;
+
+        admitted["spec"]["template"]["spec"]["initContainers"][0]["startupProbe"]["initialDelaySeconds"] =
+            json!(10);
+        assert!(verify_job(&expected, &admitted).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pod_labels_accept_only_binding_topology_additions() {
+        let expected = json!({(TASK): "1"});
+        let mut pod = json!({"metadata": {"labels": expected}, "spec": {}});
+        pod["metadata"]["labels"][TOPOLOGY_LABELS[0]] = json!("zone-a");
+        assert!(!pod_labels_match(&expected, &pod));
+
+        pod["spec"]["nodeName"] = json!("planner-node");
+        pod["metadata"]["labels"][TOPOLOGY_LABELS[1]] = json!("region-a");
+        assert!(pod_labels_match(&expected, &pod));
+
+        pod["metadata"]["labels"][TASK] = json!("2");
+        assert!(!pod_labels_match(&expected, &pod));
+        pod["metadata"]["labels"][TASK] = json!("1");
+        pod["metadata"]["labels"]["topology.kubernetes.io/rack"] = json!("rack-a");
+        assert!(!pod_labels_match(&expected, &pod));
+    }
+
+    #[test]
+    fn log_tail_keeps_final_bytes_across_and_within_chunks() {
+        let mut body = VecDeque::new();
+        append_log_tail(&mut body, b"old output", 8);
+        append_log_tail(&mut body, b" last", 8);
+        append_log_tail(&mut body, b" line\n", 8);
+        assert_eq!(body.make_contiguous(), b"st line\n");
+        append_log_tail(&mut body, b"another long line\n", 8);
+        assert_eq!(body.make_contiguous(), b"ng line\n");
     }
 }

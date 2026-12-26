@@ -226,37 +226,77 @@ async fn supervise(
     job: &mut Option<ManagedJob>,
     creating: &mut Option<JobIdentity>,
 ) -> Result<()> {
-    let mut renew = time::interval(s.settings.renewal);
-    renew.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    renew.tick().await;
+    // Do not restore tickets for a Job whose lease is about to expire.
+    if job.is_some() {
+        renew(&s.pool, claim.lease, s.settings.lease).await?;
+    }
     let work = async {
         let inputs = match inputs? {
             Ok(inputs) => inputs,
-            Err(code) => return failed(s, claim.lease, code, None).await,
+            Err(code) => return Ok(Some(Outcome::failed(code, None))),
         };
         if let Some(previous) = turn.previous.take() {
             previous.await;
             // The task may have waited on this domain for an entire prior Job.
             let mut conn = s.pool.acquire().await?;
             if let Some(code) = context::authorization_failure(&mut conn, claim, &inputs).await? {
-                drop(conn);
-                return failed(s, claim.lease, code, None).await;
+                return Ok(Some(Outcome::failed(code, None)));
             }
         }
         execute(s, claim, &inputs, job, creating).await
     };
-    tokio::pin!(work);
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut work => return result,
-            _ = renew.tick() => {
-                let mut tx = s.pool.begin().await?;
-                tasks::renew(&mut tx, claim.lease, s.settings.lease).await?;
-                tx.commit().await?;
+    finish_with_renewal(
+        &s.pool,
+        claim.lease,
+        s.settings.lease,
+        s.settings.renewal,
+        work,
+    )
+    .await
+}
+
+async fn renew(pool: &PgPool, lease: TaskLease, duration: Duration) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    tasks::renew(&mut tx, lease, duration).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn finish_with_renewal(
+    pool: &PgPool,
+    lease: TaskLease,
+    duration: Duration,
+    interval: Duration,
+    work: impl Future<Output = Result<Option<Outcome>>>,
+) -> Result<()> {
+    let renewal = async {
+        let mut ticks = time::interval_at(time::Instant::now() + interval, interval);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = renew(pool, lease, duration).await {
+                return error;
             }
         }
+    };
+    // Drop the renewal future before opening the terminal write transaction.
+    // In particular, no local renewal can wait for a row held by our own commit.
+    let outcome = tokio::select! {
+        biased;
+        error = renewal => return Err(error),
+        result = work => result?,
+    };
+    if let Some(outcome) = outcome {
+        let completion = match &outcome {
+            Outcome::Planned { digest, stats } => Completion::Planned {
+                blob_sha256: digest,
+                stats,
+            },
+            Outcome::Failed(failure) => Completion::Failed(failure),
+        };
+        commit(pool, lease, completion).await?;
     }
+    Ok(())
 }
 
 async fn execute(
@@ -265,7 +305,7 @@ async fn execute(
     inputs: &ContextInputs,
     job: &mut Option<ManagedJob>,
     creating: &mut Option<JobIdentity>,
-) -> Result<()> {
+) -> Result<Option<Outcome>> {
     let lease = claim.lease;
     let identity = JobIdentity {
         task_id: lease.task_id,
@@ -319,7 +359,7 @@ async fn execute(
         }
     };
     match wait_for_job(s, managed, &attempt).await? {
-        Terminal::Retry => Ok(()),
+        Terminal::Retry => Ok(None),
         Terminal::Failed { code, pod } => {
             let message = if let Some(pod) = pod.as_deref().filter(|_| code == "plan_error") {
                 match s.jobs.runner_log(pod).await {
@@ -332,23 +372,24 @@ async fn execute(
             } else {
                 None
             };
-            failed(s, lease, code, message.as_deref()).await
+            Ok(Some(Outcome::failed(code, message.as_deref())))
         }
         Terminal::Success => {
             let Some(uploads) = attempt.results() else {
                 // A restart can lose uploads acknowledged to a finished Pod. Do
                 // not invent a successful receipt; let the queue retry the lease.
-                return Ok(());
+                return Ok(None);
             };
             attempt.revoke();
-            complete(
+            let outcome = publish(
                 s,
                 claim,
                 inputs,
                 prepared.previous.map(|p| p.context_id),
                 uploads,
             )
-            .await
+            .await?;
+            Ok(Some(outcome))
         }
     }
 }
@@ -366,25 +407,30 @@ async fn store(s: &Services, key: &CacheKey, sha256: Sha256, bytes: &[u8]) -> Re
     Ok(())
 }
 
-async fn complete(
+async fn publish(
     s: &Services,
     claim: &LeasedTask,
     inputs: &ContextInputs,
     previous_id: Option<i64>,
     uploads: Uploads,
-) -> Result<()> {
+) -> Result<Outcome> {
+    if uploads.diff.is_some() && previous_id.is_none() {
+        return Ok(Outcome::failed("invalid_output", None));
+    }
     let targets = inputs.targets.clone();
     let limit = s.settings.plan_bytes;
-    let output =
-        match tokio::task::spawn_blocking(move || output::validate(uploads, &targets, limit))
-            .await?
-        {
-            Ok(output) => output,
-            Err(OutputError::TooLarge) => {
-                return failed(s, claim.lease, "output_too_large", None).await;
-            }
-            Err(_) => return failed(s, claim.lease, "invalid_output", None).await,
-        };
+    let diff_limits = s.jobs.config().diff_limits;
+    let output = match tokio::task::spawn_blocking(move || {
+        output::validate(uploads, &targets, limit, diff_limits)
+    })
+    .await?
+    {
+        Ok(output) => output,
+        Err(OutputError::TooLarge) => {
+            return Ok(Outcome::failed("output_too_large", None));
+        }
+        Err(_) => return Ok(Outcome::failed("invalid_output", None)),
+    };
     let digest: Sha256 = output.plan_sha256.parse()?;
     let sigdata_sha256: Sha256 = hex::encode(Hasher::digest(&output.sigdata)).parse()?;
     let key = CacheKey::new(
@@ -399,21 +445,47 @@ async fn complete(
         &format!("{digest}/sigdata.tar.zst"),
     )?;
     store(s, &key, sigdata_sha256.clone(), &output.sigdata).await?;
+    let diff_sha256 = if let Some(diff) = output.diff {
+        let hash: Sha256 = hex::encode(Hasher::digest(&diff)).parse()?;
+        let key = CacheKey::new(
+            inputs.domain_id,
+            CacheClass::Attribution,
+            &format!("{digest}/diff.tar.zst"),
+        )?;
+        store(s, &key, hash.clone(), &diff).await?;
+        Some(hash)
+    } else {
+        None
+    };
+    let stats = plan_stats(
+        claim.context_id,
+        previous_id,
+        output.target_overrides,
+        &sigdata_sha256,
+        diff_sha256.as_ref(),
+    );
+    Ok(Outcome::Planned { digest, stats })
+}
+
+fn plan_stats(
+    context_id: i64,
+    previous_id: Option<i64>,
+    target_overrides: BTreeMap<String, String>,
+    sigdata: &Sha256,
+    diff: Option<&Sha256>,
+) -> Value {
     let mut stats = json!({
-        "target_overrides": output.target_overrides, "context_id": claim.context_id, "sigdata_sha256": sigdata_sha256,
+        "target_overrides": target_overrides,
+        "context_id": context_id,
+        "attribution": {"sigdata_sha256": sigdata},
     });
     if let Some(previous_id) = previous_id {
         stats["previous_context_id"] = json!(previous_id);
     }
-    commit(
-        &s.pool,
-        claim.lease,
-        Completion::Planned {
-            blob_sha256: &digest,
-            stats: &stats,
-        },
-    )
-    .await
+    if let Some(diff) = diff {
+        stats["attribution"]["diff_sha256"] = json!(diff);
+    }
+    stats
 }
 
 async fn commit(pool: &PgPool, lease: TaskLease, completion: Completion<'_>) -> Result<()> {
@@ -423,14 +495,15 @@ async fn commit(pool: &PgPool, lease: TaskLease, completion: Completion<'_>) -> 
     Ok(())
 }
 
-async fn failed(
-    s: &Services,
-    lease: TaskLease,
-    code: &'static str,
-    message: Option<&str>,
-) -> Result<()> {
-    let failure = json!({"code": code, "message": message.unwrap_or(code)});
-    commit(&s.pool, lease, Completion::Failed(&failure)).await
+enum Outcome {
+    Planned { digest: Sha256, stats: Value },
+    Failed(Value),
+}
+
+impl Outcome {
+    fn failed(code: &'static str, message: Option<&str>) -> Self {
+        Self::Failed(json!({"code": code, "message": message.unwrap_or(code)}))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -459,7 +532,7 @@ async fn wait_for_job(s: &Services, job: &ManagedJob, attempt: &AttemptHandle) -
         };
         anyhow::ensure!(live.uid == job.uid, "planner Job UID changed while running");
         let pod = s.jobs.pod(&live).await?;
-        if let Some(terminal) = classify(&live.object, pod.as_ref()) {
+        if let Some(terminal) = classify(&live.object, pod.as_ref(), attempt.upstream_failed()) {
             return Ok(terminal);
         }
     }
@@ -476,7 +549,7 @@ fn prepared_init(pod: &Value) -> bool {
         })
 }
 
-fn classify(job: &Value, pod: Option<&Value>) -> Option<Terminal> {
+fn classify(job: &Value, pod: Option<&Value>, upstream_failed: bool) -> Option<Terminal> {
     let mut job_failed = false;
     let failure = |code, pod: Option<&Value>| Terminal::Failed {
         code,
@@ -503,7 +576,13 @@ fn classify(job: &Value, pod: Option<&Value>) -> Option<Terminal> {
         let status = &pod["status"];
         if status["reason"] == "Evicted" {
             let storage = status["message"].as_str().is_some_and(|text| {
-                text.contains("emptyDir") || text.contains("ephemeral-storage")
+                (text.starts_with("Usage of EmptyDir volume ")
+                    && text.contains(" exceeds the limit "))
+                    || (text.starts_with("Container ")
+                        && text.contains(" exceeded its local ephemeral storage limit "))
+                    || text.starts_with(
+                        "Pod ephemeral local storage usage exceeds the total limit of containers ",
+                    )
             });
             return Some(if storage {
                 failure("output_too_large", Some(pod))
@@ -523,6 +602,7 @@ fn classify(job: &Value, pod: Option<&Value>) -> Option<Terminal> {
                 container["name"].as_str(),
                 state["terminated"]["exitCode"].as_i64(),
             ) {
+                (Some("bitbake"), Some(1)) if upstream_failed => return Some(Terminal::Retry),
                 (Some("bitbake"), Some(1)) => return Some(failure("plan_error", Some(pod))),
                 (Some("send"), Some(code)) if code == i64::from(send::OUTPUT_TOO_LARGE) => {
                     return Some(failure("output_too_large", Some(pod)));
@@ -587,14 +667,14 @@ mod tests {
     fn classifies_job_deadline_and_transient_failures() {
         let failed = |reason| json!({"status":{"conditions":[{"type":"Failed","status":"True","reason": reason}]}});
         assert_eq!(
-            classify(&failed("DeadlineExceeded"), None),
+            classify(&failed("DeadlineExceeded"), None, false),
             Some(Terminal::Failed {
                 code: "timeout",
                 pod: None
             })
         );
         assert_eq!(
-            classify(&failed("BackoffLimitExceeded"), None),
+            classify(&failed("BackoffLimitExceeded"), None, false),
             Some(Terminal::Retry)
         );
         for (name, status, expected) in [
@@ -621,7 +701,7 @@ mod tests {
         ] {
             let pod = json!({"metadata":{"name":"test"},"status":{"initContainerStatuses":[{"name":name,"state":status}]}});
             assert_eq!(
-                classify(&Value::Null, Some(&pod)),
+                classify(&Value::Null, Some(&pod), false),
                 Some(expected.map_or(Terminal::Retry, |code| Terminal::Failed {
                     code,
                     pod: Some("test".into())
@@ -629,18 +709,34 @@ mod tests {
             );
         }
         let evicted = |message| json!({"status":{"reason":"Evicted","message":message}});
+        for message in [
+            "Usage of EmptyDir volume \"out\" exceeds the limit \"16Mi\". ",
+            "Container bitbake exceeded its local ephemeral storage limit \"32Mi\". ",
+            "Pod ephemeral local storage usage exceeds the total limit of containers 32Mi. ",
+        ] {
+            assert_eq!(
+                classify(&Value::Null, Some(&evicted(message)), false,),
+                Some(Terminal::Failed {
+                    code: "output_too_large",
+                    pod: None
+                }),
+            );
+        }
         assert_eq!(
             classify(
                 &Value::Null,
-                Some(&evicted("emptyDir volume limit exceeded"))
+                Some(&evicted(
+                    "The node was low on resource: ephemeral-storage. Threshold quantity: 1Gi, available: 10Mi."
+                )),
+                false
             ),
-            Some(Terminal::Failed {
-                code: "output_too_large",
-                pod: None
-            }),
+            Some(Terminal::Retry)
         );
+        let runner_error = json!({"status": {"initContainerStatuses": [
+            {"name": "bitbake", "state": {"terminated": {"exitCode": 1}}}
+        ]}});
         assert_eq!(
-            classify(&Value::Null, Some(&evicted("node was low on memory"))),
+            classify(&Value::Null, Some(&runner_error), true),
             Some(Terminal::Retry)
         );
     }

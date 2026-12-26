@@ -661,7 +661,14 @@ struct Stats {
     context_id: i64,
     previous_context_id: Option<i64>,
     target_overrides: BTreeMap<String, MultibuildName>,
+    attribution: Attribution,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attribution {
     sigdata_sha256: Sha256,
+    diff_sha256: Option<Sha256>,
 }
 
 async fn receipt(pool: &PgPool, ctx: &Context, task_id: i64, generation: i64) -> Result<Receipt> {
@@ -752,7 +759,7 @@ async fn validate(
         .cache
         .read_internal(
             &key,
-            &receipt.stats.sigdata_sha256,
+            &receipt.stats.attribution.sigdata_sha256,
             &storage.token,
             TAR_LIMIT + OVERHEAD,
             &mut sigdata,
@@ -782,6 +789,59 @@ async fn validate(
         evidence,
         "persisted sigdata does not describe edited recipe unit {unit}"
     );
+    if receipt.stats.previous_context_id.is_some() {
+        let diff = receipt
+            .stats
+            .attribution
+            .diff_sha256
+            .as_ref()
+            .context("warm plan lacks native signature differences")?;
+        let key = CacheKey::new(
+            domain,
+            CacheClass::Attribution,
+            &format!("{digest}/diff.tar.zst"),
+        )?;
+        let mut compressed = Vec::new();
+        storage
+            .cache
+            .read_internal(
+                &key,
+                diff,
+                &storage.token,
+                TAR_LIMIT + OVERHEAD,
+                &mut compressed,
+            )
+            .await?;
+        let decoder = StreamingDecoder::new_with_max_window_size(compressed.as_slice(), TAR_LIMIT)?;
+        let mut archive = tar::Archive::new(decoder.take(TAR_LIMIT + 1));
+        let mut edited_unit_diff = false;
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let path = entry.path()?;
+            let (name, task) = path
+                .to_str()
+                .and_then(|path| path.split_once('/'))
+                .context("diff is not indexed by unit and task")?;
+            ensure!(
+                entry.header().entry_type().is_file()
+                    && entry.size() > 0
+                    && task.starts_with("do_")
+                    && task.ends_with(".diff")
+                    && !task.contains('/'),
+                "unexpected persisted diff entry"
+            );
+            edited_unit_diff |= name == unit.as_str();
+        }
+        ensure!(
+            edited_unit_diff,
+            "persisted diffs do not describe edited recipe unit {unit}"
+        );
+    } else {
+        ensure!(
+            receipt.stats.attribution.diff_sha256.is_none(),
+            "cold plan has unexpected signature differences"
+        );
+    }
     Ok(plan)
 }
 
