@@ -683,6 +683,9 @@ impl ContainerLauncher for Podman {
             "--cap-drop=ALL",
             "--cap-add=CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETUID,SYS_CHROOT,KILL,SYS_ADMIN,SETPCAP",
         ]);
+        if request.setfcap {
+            command.arg("--cap-add=SETFCAP");
+        }
         bind(
             &mut command,
             request.root,

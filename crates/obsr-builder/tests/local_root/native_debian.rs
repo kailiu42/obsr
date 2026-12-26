@@ -161,7 +161,6 @@ fn setup() -> Result<TestSetup> {
     let harness = Harness::Oci(Podman {
         runner: runner_path,
         image,
-        arch_install: false,
     });
     Ok(TestSetup {
         fixture,

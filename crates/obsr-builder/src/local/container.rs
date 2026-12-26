@@ -36,6 +36,9 @@ pub struct ContainerLaunch<'a> {
     pub root: &'a Path,
     /// Bind read-only at `/objects` when present. Enter must not mount any objects.
     pub objects: Option<&'a Path>,
+    /// Grant `CAP_SETFCAP` in permitted, effective and bounding sets iff true.
+    /// Only Arch install sets this. Never grant it in inheritable or ambient sets.
+    pub setfcap: bool,
     /// Hard cgroup and root-disk ceilings.
     pub budget: LocalBudget,
     /// Run identifier for naming the isolated container.
@@ -51,6 +54,12 @@ pub trait ContainerLauncher {
     /// Recreate private `/buildroot/proc`, `/buildroot/dev`, `/buildroot/dev/pts`,
     /// `/buildroot/dev/shm` and `/buildroot/run` mounts. Do not inherit host home,
     /// credentials, agent sockets, or host environment.
+    ///
+    /// At runner exec, the permitted, effective and bounding sets may contain
+    /// only `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `KILL`, `SETGID`, `SETUID` and
+    /// `SYS_CHROOT`, plus `SETFCAP` as specified by [`ContainerLaunch::setfcap`].
+    /// Leave inheritable and ambient sets empty. Runner preflight checks
+    /// capability bounds and the required grant for Arch install.
     ///
     /// # Errors
     /// On failure, reclaim any partial launch or return a [`ReapError`] before
@@ -167,6 +176,7 @@ pub(super) fn launch(
     run_id: &str,
     root: &Path,
     objects: Option<&Path>,
+    setfcap: bool,
     cancellation: &Cancellation,
 ) -> Result<ContainerConnection> {
     let deadline = Instant::now() + budget.handshake_timeout.min(budget.wall_timeout);
@@ -180,6 +190,7 @@ pub(super) fn launch(
         ],
         root,
         objects,
+        setfcap,
         budget,
         run_id,
     })?;

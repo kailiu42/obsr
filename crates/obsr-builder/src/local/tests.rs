@@ -258,6 +258,89 @@ fn source_changes_reuse_install_key_but_configuration_changes_do_not() -> Result
     Ok(())
 }
 
+#[derive(Default)]
+struct RecordCapabilities(Option<bool>);
+
+impl ContainerLauncher for RecordCapabilities {
+    fn launch(&mut self, request: ContainerLaunch<'_>) -> Result<ContainerConnection> {
+        assert!(self.0.replace(request.setfcap).is_none());
+        anyhow::bail!("stop at launch")
+    }
+}
+
+struct UnusedTerminal;
+
+impl PtyIo for UnusedTerminal {
+    fn try_read(&mut self, _: &mut [u8]) -> std::io::Result<PtyInput> {
+        panic!("launch must stop before terminal input");
+    }
+
+    fn try_write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        panic!("launch must stop before terminal output");
+    }
+}
+
+#[test]
+fn container_requests_setfcap_only_for_arch_install() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let source = staging.path().join("recipe");
+    fs::write(&source, b"fixture")?;
+    let profile = profile(1);
+    let budget = budget();
+    let cancellation = LocalCancellation::default();
+    let mut launcher = RecordCapabilities::default();
+
+    for (recipe, expected) in [("PKGBUILD", true), ("patch.dsc", false)] {
+        let baseline = tempfile::tempdir()?;
+        let work = tempfile::tempdir()?;
+        let mut inputs = public_inputs(&source, b"fixture")?;
+        inputs.recipe = recipe.into();
+        inputs.sources[0].name = recipe.into();
+        let run = LocalRun::new(inputs, profile.clone(), budget)?;
+        run.install(
+            FreshRoot::directory(baseline.path()),
+            Session {
+                backend: Backend::Container(&mut launcher),
+                cancellation: &cancellation,
+                events: &mut |_| {},
+                staging: staging.path(),
+            },
+        )
+        .expect_err("recording launcher stops install");
+        assert_eq!(launcher.0.take(), Some(expected), "{recipe} install");
+
+        let identity =
+            FreshRoot::directory(baseline.path()).prepare(&profile, budget, run.install_key())?;
+        run.build(
+            WorkRoot::directory(work.path(), identity),
+            Session {
+                backend: Backend::Container(&mut launcher),
+                cancellation: &cancellation,
+                events: &mut |_| {},
+                staging: staging.path(),
+            },
+        )
+        .expect_err("recording launcher stops build");
+        assert_eq!(launcher.0.take(), Some(false), "{recipe} build");
+
+        enter(
+            WorkRoot::directory(work.path(), identity),
+            profile.clone(),
+            budget,
+            Session {
+                backend: Backend::Container(&mut launcher),
+                cancellation: &cancellation,
+                events: &mut |_| {},
+                staging: staging.path(),
+            },
+            &mut UnusedTerminal,
+        )
+        .expect_err("recording launcher stops enter");
+        assert_eq!(launcher.0.take(), Some(false), "{recipe} enter");
+    }
+    Ok(())
+}
+
 struct DisconnectedRunner(Rc<Cell<bool>>);
 
 impl ContainerLauncher for DisconnectedRunner {

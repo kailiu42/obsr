@@ -242,9 +242,8 @@ fn prepare(runtime: PodRuntime, grant: u64, launch: Launch) -> Result<Option<Str
     mount_root()?;
     guest::restrict_vsock()?;
     check_file_capability()?;
-    if launch == Launch::Preflight {
-        drop_setup_capabilities(false)?;
-    }
+    // Keep SETFCAP for builds only until Start determines whether Arch needs it.
+    drop_setup_capabilities(launch == Launch::Build)?;
     Ok(cgroup)
 }
 
