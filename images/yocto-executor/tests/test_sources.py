@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -8,9 +9,12 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
-from sources import _report, download_requirements, uninative_requirement, verify_uninative
+from sources import (
+    _report, download_requirements, source_descriptors, uninative_requirement, verify_uninative,
+)
 
 
 class DownloadTests(unittest.TestCase):
@@ -21,6 +25,70 @@ class DownloadTests(unittest.TestCase):
         self.session = SimpleNamespace(top=root, mirror=root / "mirror", dl=root / "downloads")
         self.session.mirror.mkdir()
         self.session.dl.mkdir()
+
+    def planned_download(self, url, **fetchdata):
+        fetchdata["method"] = SimpleNamespace(supports_srcrev=lambda: "revisions" in fetchdata)
+        with patch("sources._sources", return_value=[(url, SimpleNamespace(**fetchdata))]):
+            descriptors = source_descriptors(self.session, None)
+        [requirement] = json.loads(json.dumps(download_requirements(self.session, descriptors)))
+        return requirement
+
+    def test_full_git_requirements_match_shared_scm_fixture(self):
+        fixture_path = (
+            Path(__file__).resolve().parents[3]
+            / "crates/obsr-yocto/tests/fixtures/scm-mirror-v1.json"
+        )
+        fixture = json.loads(fixture_path.read_text())
+        filename = "git2_example.org.repo.tar.gz"
+        git = dict(type="git", names=["src"], mirrortarballs=[filename], shallow=False)
+        main = self.planned_download(
+            "git://example.org/repo;name=src;branch=main",
+            **git, revisions={"src": "b" * 40}, branches={"src": "main"}, nobranch=False,
+        )
+        detached = self.planned_download(
+            "git://example.org/repo;name=src;nobranch=1",
+            **git, revisions={"src": "a" * 40}, branches={"src": ""}, nobranch=True,
+        )
+        for requirement in (main, detached):
+            self.assertEqual(requirement["filename"], fixture["filename"])
+        self.assertEqual(main["revisions"] + detached["revisions"], fixture["revisions"])
+
+    def test_revision_metadata_follows_primary_git_archive_not_shallow_availability(self):
+        url = "git://example.org/repo;branch=main,stable;name=src,aux"
+        shallow, full = "native-shallow.tar.gz", "git2_example.org.repo.tar.gz"
+        git = dict(
+            type="git", mirrortarballs=[shallow, full], shallow=True, shallowtarball=shallow,
+            bareclone=True, names=["src", "aux"], nobranch=False,
+            revisions={"aux": "a" * 40, "src": "b" * 40},
+            branches={"src": "main", "aux": "stable"},
+        )
+        self.assertEqual(self.planned_download(url, **git, write_shallow_tarballs=True), {
+            "filename": shallow, "source_uri": url,
+        })
+        self.assertEqual(self.planned_download(url, **git, write_shallow_tarballs=False), {
+            "filename": full, "source_uri": url, "revisions": [
+                {"revision": "b" * 40, "branch": "main"},
+                {"revision": "a" * 40, "branch": "stable"},
+            ],
+        })
+
+    def test_other_scm_mirror_requirements_preserve_native_revision(self):
+        hg_archive = "hg_src_example.org_.repo.tar.gz"
+        hg_url = "hg://example.org/repo;module=src;name=source"
+        self.assertEqual(self.planned_download(
+            hg_url, type="hg", mirrortarballs=[hg_archive],
+            names=["source"], revisions={"source": "deadbeef"},
+        ), {
+            "filename": hg_archive, "source_uri": hg_url, "revisions": [{"revision": "deadbeef"}],
+        })
+
+    def test_scm_local_archive_with_native_revision_does_not_need_versioning(self):
+        svn_archive = "src_example.org_.repo_123_1.tar.gz"
+        svn_url = "svn://example.org/repo;module=src;name=source"
+        self.assertEqual(self.planned_download(
+            svn_url, type="svn", mirrortarballs=[], localpath=self.session.dl / svn_archive,
+            sha256_expected=None, names=["source"], revisions={"source": "123"},
+        ), {"filename": svn_archive, "source_uri": svn_url})
 
     def test_uninative_uses_nested_https_requirement_and_verifies_seed(self):
         data = b"native shim"
@@ -76,7 +144,9 @@ class DownloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _report(self.session, {**requirement, "filename": f"linked/{filename}"})
         artifact.write_bytes(content)
-        self.assertEqual(_report(self.session, requirement), {
+        self.assertEqual(_report(self.session, {
+            **requirement, "revisions": [{"revision": "a" * 40, "branch": "main"}],
+        }), {
             **requirement,
             "sha256": hashlib.sha256(content).hexdigest(),
             "size": len(content),

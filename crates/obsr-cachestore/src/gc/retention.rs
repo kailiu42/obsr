@@ -140,12 +140,36 @@ impl<'a> Retention<'a> {
                 }
                 if include_downloads {
                     let plan = self.read_plan(owner, &digest).await?;
-                    references.downloads.extend(
-                        plan.units
-                            .into_iter()
-                            .flat_map(|unit| unit.downloads)
-                            .map(|download| download.filename),
-                    );
+                    match plan.download_objects() {
+                        Ok(objects) => references
+                            .downloads
+                            .extend(objects.into_values().map(|download| download.object_path)),
+                        Err(_)
+                            if plan.units.iter().all(|unit| {
+                                unit.downloads
+                                    .iter()
+                                    .all(|download| download.revisions.is_empty())
+                            }) =>
+                        {
+                            // Old plans predate the revision metadata. Preserve their
+                            // filename references, but do not serve bare SCM keys.
+                            references.downloads.extend(
+                                plan.units
+                                    .into_iter()
+                                    .flat_map(|unit| unit.downloads)
+                                    .map(|download| download.filename),
+                            );
+                        }
+                        Err(source) => {
+                            // A malformed versioned plan may still reference versioned
+                            // downloads. Their absence from the set is not proof of disuse.
+                            return Err(RetentionError::Plan {
+                                domain: owner,
+                                digest,
+                                source: Box::new(source),
+                            });
+                        }
+                    }
                 }
                 if owner == domain {
                     references.plans.insert(digest);

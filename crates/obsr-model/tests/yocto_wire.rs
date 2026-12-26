@@ -1,7 +1,7 @@
 use obsr_model::yocto::{
     YoctoBuildOutput, YoctoChangeOrigin, YoctoDirectCause, YoctoFetchOutput, YoctoJobMode,
     YoctoJobSpec, YoctoJobSpecError, YoctoPlanOutput, YoctoResolveOutput, YoctoSkipReason,
-    YoctoUnitStatus,
+    YoctoUnitStatus, download_mirror_path, download_object_path_is_valid,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value, json, to_value};
@@ -107,6 +107,112 @@ fn validates_yocto_dispatch_boundaries() {
             .validate(),
         Err(YoctoJobSpecError::Input)
     );
+}
+
+#[test]
+fn allows_only_one_pinned_download_per_native_destination() {
+    let fixture = scm_fixture();
+    let first = fixture["object_path"].as_str().expect("object path");
+    let second = format!(
+        "obsr-scm/{}/{}",
+        "f".repeat(64),
+        fixture["filename"].as_str().expect("filename")
+    );
+    let download = |domain, path: &str| json!({"domain": domain, "kind": "download", "path": path, "sha256": SIGNATURE});
+    let mut wire = dispatch_spec_wire();
+    wire["inputs"] = json!([
+        download(1, first),
+        download(4, "uninative/checksum/xz.tar.xz")
+    ]);
+    from_value::<YoctoJobSpec>(wire.clone())
+        .expect("decode distinct objects")
+        .validate()
+        .expect("distinct mirror paths");
+    for path in [
+        second.as_str(),
+        "obsr-scm/not-a-digest/x.tar.gz",
+        "git2_other.tar.gz",
+    ] {
+        wire["inputs"][1] = download(4, path);
+        assert_eq!(
+            from_value::<YoctoJobSpec>(wire.clone())
+                .expect("decode job")
+                .validate(),
+            Err(YoctoJobSpecError::DownloadInput)
+        );
+    }
+}
+
+fn scm_fixture() -> Value {
+    serde_json::from_str(include_str!(
+        "../../obsr-yocto/tests/fixtures/scm-mirror-v1.json"
+    ))
+    .expect("SCM mirror vector")
+}
+
+#[test]
+fn derives_the_scm_key_from_the_active_plan_union() {
+    let fixture = scm_fixture();
+    let filename = fixture["filename"].as_str().expect("filename");
+    let revision = &fixture["revisions"];
+    let unit = |name, revisions: Value| {
+        json!({
+            "unit": name, "pn": name, "kind": "recipe", "layer": "Acme:meta",
+            "recipe_path": "recipes/test.bb", "signature": SIGNATURE,
+            "downloads": [{
+                "filename": filename, "source_uri": "git://example.org/repo",
+                "revisions": revisions
+            }]
+        })
+    };
+    let mut skipped = unit("skipped", json!([{"revision": "ignored"}]));
+    skipped["skip_reason"] = json!({"kind": "excluded", "details": "Skipped"});
+    let wire = json!({"schema_version": 1, "units": [
+        unit("first", json!([revision[0]])),
+        unit("second", json!([revision[1], revision[0]])),
+        skipped
+    ]});
+    let mut plan: YoctoPlanOutput = from_value(wire.clone()).expect("decode plan");
+    assert_eq!(
+        to_value(&plan).expect("encode plan")["units"][1]["downloads"],
+        wire["units"][1]["downloads"]
+    );
+    let objects = plan.download_objects().expect("derive key");
+    let native_path = filename.parse().expect("native path");
+    let object = &objects[&native_path];
+    assert_eq!(
+        object.object_path.as_str(),
+        fixture["object_path"].as_str().expect("object path")
+    );
+    assert_eq!(object.sha256, None);
+    assert_eq!(download_mirror_path(&object.object_path), Ok(filename));
+    plan.units.reverse();
+    plan.units[1].downloads[0].revisions.reverse();
+    assert_eq!(plan.download_objects().expect("reordered plan"), objects);
+    plan.units[1].downloads[0].revisions[0].branch = Some("next".to_owned());
+    assert_ne!(
+        plan.download_objects().expect("new branch constraint"),
+        objects
+    );
+}
+
+#[test]
+fn download_paths_keep_legacy_non_scm_names_and_reserve_the_scm_namespace() {
+    let path = "uninative/checksum/archive.tar.xz";
+    assert_eq!(
+        download_mirror_path(&path.parse().expect("native path")),
+        Ok(path)
+    );
+    for path in [
+        "git2_example.org.repo.tar.gz".to_owned(),
+        "obsr-scm".to_owned(),
+        "obsr-scm/short/filename".to_owned(),
+        format!("obsr-scm/{}/filename", "A".repeat(64)),
+        format!("obsr-scm/{}/sub/filename", "a".repeat(64)),
+        format!("obsr-scm/{}/../filename", "a".repeat(64)),
+    ] {
+        assert!(!download_object_path_is_valid(&path), "{path}");
+    }
 }
 
 #[test]

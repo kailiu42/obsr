@@ -502,6 +502,18 @@ fn paths_and_origin_are_validated_separately() {
         "artifact.done",
         "artifact.lock",
         "dir/artifact.tmp",
+        "git2_example.invalid.demo.tar.gz",
+        "obsr-scm",
+        "obsr-scm/abc/git2_example.invalid.demo.tar.gz",
+        &format!(
+            "obsr-scm/{}/git2_example.invalid.demo.tar.gz",
+            "A".repeat(64)
+        ),
+        &format!("obsr-scm/{}/artifact.done", "a".repeat(64)),
+        &format!(
+            "obsr-scm/{}/nested/git2_example.invalid.demo.tar.gz",
+            "a".repeat(64)
+        ),
     ] {
         assert!(
             CacheKey::new(DOMAIN, CacheClass::Download, path).is_err(),
@@ -711,17 +723,40 @@ async fn only_trusted_fetch_credentials_can_ingest_downloads() {
             .expect("policy response");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
-    let unsafe_stamp = fixture
-        .raw
-        .put(format!(
-            "{}/v1/cache-fetch/{DOMAIN}/download/archive.done",
-            fixture.origin
-        ))
-        .bearer_auth(FETCH_TOKEN)
-        .send()
-        .await
-        .expect("stamp response");
-    assert_eq!(unsafe_stamp.status(), StatusCode::BAD_REQUEST);
+    for path in [
+        "archive.done",
+        "git2_example.invalid.demo.tar.gz",
+        "obsr-scm/abc/git2_example.invalid.demo.tar.gz",
+    ] {
+        let upload = fixture
+            .raw
+            .put(format!(
+                "{}/v1/cache-fetch/{DOMAIN}/download/{path}",
+                fixture.origin
+            ))
+            .bearer_auth(FETCH_TOKEN)
+            .header(header::IF_NONE_MATCH, "*")
+            .header(
+                "content-digest",
+                format!("sha-256=:{}:", STANDARD.encode(Sha256::digest(bytes))),
+            )
+            .body(bytes.as_slice())
+            .send()
+            .await
+            .expect("upload rejection");
+        assert_eq!(upload.status(), StatusCode::BAD_REQUEST, "{path}");
+        let lookup = fixture
+            .raw
+            .head(format!(
+                "{}/v1/cache-plan/{DOMAIN}/download/{path}",
+                fixture.origin
+            ))
+            .bearer_auth(PLANNER_TOKEN)
+            .send()
+            .await
+            .expect("HEAD rejection");
+        assert_eq!(lookup.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
     let token_file = fixture.file("token", b"revoked-token\n");
     let credential = ServiceToken::new(&token_file);
     assert!(matches!(

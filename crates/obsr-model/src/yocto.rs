@@ -1,5 +1,6 @@
 //! Yocto composition configuration and versioned planning and build contracts.
 
+mod download;
 mod job;
 mod plan;
 
@@ -16,6 +17,10 @@ use thiserror::Error;
 use crate::scm::CommitSha;
 use crate::types::{ProjectName, RepoName};
 
+pub use self::download::{
+    DownloadObjectError, PlannedDownload, SCM_MIRROR_PREFIX, download_mirror_path,
+    download_object_path_is_valid, is_scm_mirror_name,
+};
 pub use self::job::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution, YoctoInputKind, YoctoInputRef,
     YoctoJobMode, YoctoJobSpec, YoctoJobSpecError, YoctoLayerRef, YoctoSnapshotRef,
@@ -24,7 +29,7 @@ pub use self::job::{
 pub use self::plan::{
     YoctoAppend, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoDownloadRequirement,
     YoctoFetchOutput, YoctoFetchedDownload, YoctoPlanOutput, YoctoPlanUnit, YoctoResolveOutput,
-    YoctoSkipReason,
+    YoctoSkipReason, YoctoSourceRevision,
 };
 
 const MAX_DOCUMENT_BYTES: usize = 256 * 1024;

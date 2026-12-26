@@ -1,10 +1,14 @@
 //! Stored Yocto job specifications and untrusted build result reports.
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::download::mirror_path;
 use super::{
     LayerPath, MAX_CONF_BYTES, MAX_TARGETS, YoctoRelease, YoctoSchemaVersion, is_layer_path,
 };
@@ -69,10 +73,20 @@ impl YoctoJobSpec {
         {
             return Err(YoctoJobSpecError::Snapshot);
         }
-        if self.inputs.iter().any(|input| {
-            !execution.domain_chain.contains(&input.domain) || !is_layer_path(&input.path)
-        }) {
-            return Err(YoctoJobSpecError::Input);
+        let mut mirror_paths = BTreeSet::new();
+        for input in &self.inputs {
+            if !execution.domain_chain.contains(&input.domain) {
+                return Err(YoctoJobSpecError::Input);
+            }
+            if input.kind == YoctoInputKind::Download {
+                let path =
+                    mirror_path(&input.path).map_err(|_| YoctoJobSpecError::DownloadInput)?;
+                if !mirror_paths.insert(path) {
+                    return Err(YoctoJobSpecError::DownloadInput);
+                }
+            } else if !is_layer_path(&input.path) {
+                return Err(YoctoJobSpecError::Input);
+            }
         }
         Ok(())
     }
@@ -103,6 +117,9 @@ pub enum YoctoJobSpecError {
     /// A cache reference is outside the chain or not relative to its cache root.
     #[error("invalid Yocto cache input reference")]
     Input,
+    /// A download object path is malformed or maps to a repeated mirror path.
+    #[error("invalid or duplicate Yocto download input")]
+    DownloadInput,
 }
 
 /// Pinned execution data. Source shard addresses are resolved at dispatch time.

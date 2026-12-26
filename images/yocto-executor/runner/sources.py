@@ -353,21 +353,21 @@ def source_descriptors(s, d):
     for url, ud in _sources(s, d):
         if ud.type == "gitsm":
             raise ValueError(f"{d.getVar('PN')}: gitsm:// has implicit sources not declared in SRC_URI")
-        if ud.type == "git":
-            primary = (
-                ud.shallowtarball
-                if ud.shallow and ud.write_shallow_tarballs
-                else ud.mirrortarballs[-1]
-            )
+        is_git = ud.type == "git"
+        primary_shallow = is_git and ud.shallow and ud.write_shallow_tarballs
+        if ud.mirrortarballs:
+            primary = ud.shallowtarball if primary_shallow else ud.mirrortarballs[-1]
             requirement = _requirement(primary, url)
-            archives = _git_archives(ud)
-        elif ud.mirrortarballs:
-            requirement = _requirement(ud.mirrortarballs[-1], url)
-            archives = ()
+            if not primary_shallow and ud.method.supports_srcrev():
+                requirement["revisions"] = [
+                    {"revision": ud.revisions[name], "branch": ud.branches[name]}
+                    if is_git and not ud.nobranch else {"revision": ud.revisions[name]}
+                    for name in ud.names
+                ]
         else:
             filename = _filename(s.dl, ud.localpath)
             requirement = _requirement(filename, url, ud.sha256_expected)
-            archives = ()
+        archives = _git_archives(ud) if is_git else ()
         candidate = url, requirement, archives
         if candidates.setdefault(requirement["filename"], candidate) != candidate:
             raise ValueError(f'conflicting SRC_URI entries for {requirement["filename"]}')
@@ -558,7 +558,10 @@ def _report(s, requirement):
     sha256, size = actual
     if "sha256" in requirement and sha256 != requirement["sha256"]:
         raise ValueError(f"fetched download SHA256 mismatch: {filename}")
-    return {**requirement, "sha256": sha256, "size": size}
+    return {
+        "filename": filename, "source_uri": requirement["source_uri"],
+        "sha256": sha256, "size": size,
+    }
 
 
 def fetch(s):

@@ -32,7 +32,7 @@ class PlanInputs:
 class PlanRecipeInfo(bb.cache.RecipeInfoCommon):
     # Bump when changing cached metadata or policy. BitBake checks that this
     # cache and its core cache both exist before using either for a recipe.
-    cachefile = "bb_cache_obsr_plan_3.dat"
+    cachefile = "bb_cache_obsr_plan_4.dat"
     inputs = None
 
     def __init__(self, filename, d):

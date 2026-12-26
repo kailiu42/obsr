@@ -72,6 +72,7 @@ def source_contract(contract, stock):
     [old_shallow] = plan_downloads("source-old-shallow-plan", conf=generate_shallow)
     old_shallow_name = old_shallow["filename"]
     assert old_shallow_name.startswith("gitshallow_"), old_shallow
+    assert "revisions" not in old_shallow, old_shallow
     invoke("source-old-shallow-fetch", "fetch", conf=generate_shallow, proxy=proxy,
            downloads={pn: [old_shallow]})
     mirror = contract.scratch / "source-mirror"
@@ -83,6 +84,7 @@ def source_contract(contract, stock):
     [required] = plan_downloads("source-old-plan")
     filename = required["filename"]
     assert filename.startswith("git2_"), required
+    assert required["revisions"] == [{"revision": old, "branch": "main"}], required
     selection = {pn: [required]}
     invoke("source-old-fetch", "fetch", proxy=proxy, downloads=selection)
     shutil.copyfile(contract.scratch / "source-old-fetch/downloads" / filename, mirror / filename)
@@ -100,9 +102,10 @@ def source_contract(contract, stock):
     stale_shallow = mirror / new_shallow_name
     shutil.copyfile(mirror / old_shallow_name, stale_shallow)
     stale_digest = hashlib.sha256(stale_shallow.read_bytes()).hexdigest()
-    assert plan_downloads("source-new-plan", conf=consume_shallow, **pinned) == [required]
+    refreshed = {**required, "revisions": [{"revision": new, "branch": "main"}]}
+    assert plan_downloads("source-new-plan", conf=consume_shallow, **pinned) == [refreshed]
     fetched, _ = invoke("source-refetch", "fetch", conf=consume_shallow, proxy=proxy,
-                        downloads=selection, **pinned)
+                        downloads={pn: [refreshed]}, **pinned)
     [replacement] = fetched["downloads"]
     assert replacement["filename"] == filename and replacement["sha256"] != before, fetched
     assert hashlib.sha256((mirror / filename).read_bytes()).hexdigest() == before

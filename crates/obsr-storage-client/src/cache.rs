@@ -8,7 +8,10 @@
 
 use std::str::FromStr;
 
-use obsr_model::{types::Sha256, yocto::LayerPath};
+use obsr_model::{
+    types::Sha256,
+    yocto::{LayerPath, PlannedDownload, download_object_path_is_valid},
+};
 use reqwest::header::{CONTENT_ENCODING, HeaderMap, HeaderValue};
 use sha2::{Digest as _, Sha256 as Hasher};
 
@@ -75,15 +78,20 @@ pub struct CacheKey {
 impl CacheKey {
     /// Builds a key from an explicit positive domain and a relative logical path.
     ///
-    /// For downloads, BitBake stamps, locks, temporary files, and `git2/` are
-    /// excluded. In particular `.done` files contain executable Python pickles
-    /// and must never enter the mirror.
+    /// Downloads use canonical object paths, including versioned paths for SCM
+    /// mirrors. BitBake stamps, locks, temporary files, and `git2/` are excluded.
+    /// In particular `.done` files contain executable Python pickles and must
+    /// never enter the mirror.
     ///
     /// # Errors
     ///
-    /// Rejects nonpositive domains, invalid paths, and reserved download paths.
+    /// Rejects nonpositive domains, invalid paths, and noncanonical or reserved
+    /// download paths.
     pub fn new(domain: i64, class: CacheClass, path: &str) -> Result<Self, InvalidCacheKey> {
-        if domain <= 0 || (class == CacheClass::Download && reserved_download_path(path)) {
+        if domain <= 0
+            || (class == CacheClass::Download
+                && (!download_object_path_is_valid(path) || reserved_download_path(path)))
+        {
             return Err(InvalidCacheKey);
         }
         Ok(Self {
@@ -91,6 +99,18 @@ impl CacheKey {
             class,
             path: path.parse().map_err(|_| InvalidCacheKey)?,
         })
+    }
+
+    /// Builds a download key from the plan's object path, not its local filename.
+    ///
+    /// # Errors
+    ///
+    /// Rejects nonpositive domains and noncanonical or reserved download paths.
+    pub fn planned_download(
+        domain: i64,
+        download: &PlannedDownload,
+    ) -> Result<Self, InvalidCacheKey> {
+        Self::new(domain, CacheClass::Download, download.object_path.as_str())
     }
 
     /// Builds a content-addressed attribution key scoped to a domain and plan.

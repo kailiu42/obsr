@@ -65,6 +65,68 @@ fn parse(report: &Value, context: &PlanContext) -> Result<ValidatedPlan, PlanErr
 }
 
 #[test]
+fn rejects_invalid_download_constraints_without_echoing_runner_fields() {
+    let requirement = |filename: &str, revisions: Value| json!({"filename": filename, "source_uri": "git://runner-secret", "revisions": revisions});
+    let git = "git2_runner-secret.tar.gz";
+    let rev = json!([{"revision": COMMIT}]);
+    let mut with_checksum = requirement(git, rev.clone());
+    with_checksum["sha256"] = json!(SIGNATURE);
+    for invalid in [
+        requirement(git, json!([])),
+        with_checksum,
+        requirement("nested/archive.tar.gz", rev.clone()),
+        requirement("obsr-scm/runner-secret", json!([])),
+        requirement(git, json!([{"revision": "runner-secret\n"}])),
+        requirement(git, json!([{"revision": "a".repeat(129)}])),
+        requirement(
+            git,
+            json!([{"revision": COMMIT, "branch": "bad..runner-secret"}]),
+        ),
+        requirement(git, json!([{"revision": COMMIT, "branch": "bad\tbranch"}])),
+        requirement(git, json!([{"revision": COMMIT, "branch": "/bad"}])),
+        requirement(git, json!([{"revision": COMMIT, "branch": "bad/"}])),
+        requirement(
+            git,
+            json!([{"revision": COMMIT, "branch": "é".repeat(128)}]),
+        ),
+        requirement(git, json!(vec![json!({"revision": COMMIT}); 65])),
+    ] {
+        let mut app = unit("app", "app", &[]);
+        app["downloads"] = json!([invalid]);
+        let report = report(vec![app]);
+        let error = parse(&report, &context(&["app"])).unwrap_err();
+        assert_eq!(error, PlanError::Downloads);
+        assert_eq!(
+            error.to_string(),
+            "plan contains invalid or incompatible download requirements"
+        );
+        assert_eq!(
+            parse_installed_graph(
+                &serde_json::to_vec(&report).expect("encode plan"),
+                &PlanLimits::default()
+            )
+            .unwrap_err(),
+            PlanError::Downloads
+        );
+    }
+}
+
+#[test]
+fn rejects_mixed_revisioned_and_plain_downloads_for_one_native_path() {
+    let mut app = unit("app", "app", &["lib"]);
+    let mut lib = unit("lib", "lib", &[]);
+    app["downloads"] = json!([{
+        "filename": "repo.tar.gz", "source_uri": "hg://example.org/repo",
+        "revisions": [{"revision": COMMIT}]
+    }]);
+    lib["downloads"] = json!([{"filename": "repo.tar.gz", "source_uri": "hg://example.org/repo"}]);
+    assert_eq!(
+        parse(&report(vec![app, lib]), &context(&["app"])).unwrap_err(),
+        PlanError::Downloads
+    );
+}
+
+#[test]
 fn installed_plan_rebuilds_edges_without_forging_source_context() {
     let mut dependent = unit("app", "app", &["lib"]);
     dependent["reason"] = json!({

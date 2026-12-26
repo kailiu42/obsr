@@ -178,6 +178,7 @@ pub enum PlanError {
     InvalidRecipe,
     InvalidAppend,
     InvalidSkipReason,
+    Downloads,
     UnknownDependency,
     DuplicateDependency,
     DependencyCycle,
@@ -209,6 +210,7 @@ impl fmt::Display for PlanError {
                 "plan append is not a .bbappend regular file in its layer snapshot"
             }
             Self::InvalidSkipReason => "plan contains an invalid skip reason",
+            Self::Downloads => "plan contains invalid or incompatible download requirements",
             Self::UnknownDependency => "plan dependency does not identify a reported unit",
             Self::DuplicateDependency => "plan contains a duplicate dependency edge",
             Self::DependencyCycle => "plan dependencies contain a cycle",
@@ -278,6 +280,9 @@ fn index_graph(
         }
         validate_unit(unit, context)?;
     }
+    output
+        .download_objects()
+        .map_err(|_| PlanError::Downloads)?;
     let graph = Graph::new(units, &by_name)?;
     let order = graph.topological(units)?;
     graph.validate_roots(units, &by_name, &order)?;
