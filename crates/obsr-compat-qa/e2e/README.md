@@ -616,13 +616,24 @@ exception must name an exact permitted metadata field and the old and new
 values, with a reason and expiry date in UTC. Missing, altered, or repeated
 evidence is not another valid sample.
 
-## RFC-0008 native KVM: regression and authorized pool acceptance
+## RFC-0008/0009 native KVM: regression and authorized pool acceptance
 
-These are separate checks: offline fixture and evidence-parser tests, real
-dispatcher protocol replay, and native KVM acceptance. Passing either of the
-first two does not authorize project boot. Keep deployments `pinned-only`
-until the complete pool matrix passes on **both** x86_64 and aarch64.
-Multi-tenant pools remain `pinned-only` even after acceptance.
+Keep the three evidence classes distinct—each proves a different layer and
+cannot substitute for another:
+
+1. **Offline fixtures & verifier** (`cargo test --locked -p obsr-compat-qa --test e2e_native_kvm`):
+   checks public XML contracts, independent six-archive release verification
+   (`SHA256SUMS`, manifests, ELF/newc architecture, SLSA v1 provenance), and
+   v2 pool evidence schemas.
+2. **Protocol replay** (`bash crates/obsr-compat-qa/e2e/native-kvm.sh protocol`):
+   runs the real dispatcher against disposable PostgreSQL 17 and Valkey 8.1.
+   Proves revision 2/3 negotiation, lease scoping, multi-slot fencing, and
+   badhost controls, but uses a wire test client rather than a running KVM guest.
+3. **Authorized native pool matrix** (`native-kvm.sh release` + `pool ...` + `pool verify`):
+   runs real release packages on isolated, authorized `x86_64` and `aarch64`
+   KVM hosts. Required on **both** architectures before enabling project-first
+   in production; protocol replay cannot replace it. Multi-tenant pools remain
+   `pinned-only` even after acceptance.
 
 ```sh
 cargo test --locked -p obsr-compat-qa --test e2e_native_kvm
@@ -637,6 +648,59 @@ negotiation and revision 3 scoping, multi-slot failure fencing, cross-replica
 duplicates, expired leases, cancellation, injected OOM telemetry and the
 badhost control. The wire test client is not a running KVM guest.
 
+### Verify the release set and install clean
+
+Obtain all six archives (`x86_64` and `aarch64` × `obsr-worker`, `obsr-osc`,
+`obsr-native-runner`), `SHA256SUMS`, and `obsr-<version>.sigstore.json` from
+the same protected release tag and commit SHA. Verify all seven provenance
+subjects offline with a pre-provisioned Sigstore trusted root and write
+`$WORK/release.json`:
+
+```sh
+export OBSR_QA_KVM_TRUSTED_ROOT=/secure/path/trusted_root.jsonl
+bash crates/obsr-compat-qa/e2e/native-kvm.sh release "$WORK" "$release_dir" "$tag" "$commit"
+```
+
+Follow [`deploy/release/README.md`](../../../deploy/release/README.md) to
+clean-install the matching architecture into root-owned, non-group/world-writable
+paths (`/usr/bin/obsr-worker` `0755`, `/usr/lib/obsr/native-runner.cpio` `0644`,
+`/usr/local/bin/osc` `0755`, and the separately provisioned dedicated pair
+`/boot/kernel.obs.guest` + `/boot/initrd.obs.guest` `0644`). Do not create
+local Ed25519 keys, `public_key_file`, `manifest.ed25519`, or manual
+`TOOL_ROOT` directories.
+
+Use one of the two minimal YAML blocks under `build:` (default budgets
+`4096`/`2048`/`1024`/`512` MiB and `4096` output files apply automatically)
+and validate with `obsr-worker config validate --config /etc/obsr/worker.yaml`:
+
+Minimal multi-tenant configuration (`pinned-only`):
+
+```yaml
+build:
+  obs_build: /usr/bin/build
+  root_dir: /var/lib/obsr-worker/roots
+  vm_type: kvm
+  native_kvm:
+    policy: pinned-only
+```
+
+Minimal dedicated authorized test-pool configuration (`project-first` when
+`trusted_pool` matches `worker.pool` verbatim):
+
+```yaml
+build:
+  obs_build: /usr/bin/build
+  root_dir: /var/lib/obsr-worker/roots
+  vm_type: kvm
+  native_kvm:
+    trusted_pool: staging-primary
+```
+
+Auto-discovery checks only `/boot/kernel.obs.guest` and `/boot/initrd.obs.guest`.
+A host with only generic `/boot/vmlinuz` (or `Image`) + `initrd` must fail
+readiness unless paired `fallback_kernel` and `fallback_initrd` paths are
+explicitly configured.
+
 ### Prepare one isolated run per architecture
 
 Use dedicated Linux hosts with native QEMU, `/dev/kvm`, `/dev/vhost-vsock`,
@@ -645,20 +709,24 @@ least two dispatchable KVM slots in the **same trusted test pool**. Set up an
 independent pinned-only pool. Run the current API, scheduler, dispatcher,
 storage and workers with real PostgreSQL and Redis/Valkey. Establish routing
 for the whole dependency chain before enabling project-first in the test pool.
-Use no shared builds, credentials, database, signing keys or production pools.
+Use no shared builds, credentials, database, or production pools.
 
-Before booting anything, create a new, private `WORK` directory per run and
-write `expected.json` from the architecture's independently prepared inputs.
-Lock the OBSR commit, QEMU version, build root RPM inventory, test package
-revisions, worker config, installation image ID, signed runner/profile and
-two independently signed fixed pairs, plus each project RPM and its expected
-boot identity. Keep the unambiguous v1 field names and types in sync with
-[`tests/native_kvm/evidence.rs`](../tests/native_kvm/evidence.rs). Derive the
-kernel and raw initrd SHA-256 from the input files, not from a worker's
-selection log. The composed initrd is the raw initrd, zero padding to a
-4-byte boundary, then the runner overlay. The separate composition identity
-is the digest defined by `obsr-builder/src/kvm/boot.rs::identity`, not the
-digest of the combined initrd file. Lock the full NEVRA in
+Before booting anything, create a new, private `WORK` directory per run,
+produce `$WORK/release.json` via `native-kvm.sh release`, and write a v2
+`expected.json` from the architecture's independently prepared inputs.
+Lock the release identity and archive/binary digests, QEMU version, build root
+RPM inventory, test package revisions, worker config, installation image ID,
+host-managed runner/profile and dedicated fixed boot pairs (initial, explicit,
+and rotated), plus each project RPM and its expected boot identity. Keep the
+unambiguous v2 field names and types in sync with
+[`tests/native_kvm/evidence.rs`](../tests/native_kvm/evidence.rs) and
+[`tests/native_kvm/install.rs`](../tests/native_kvm/install.rs) (v1 locks are
+rejected). Derive the kernel and raw initrd SHA-256 from the input files, not
+from a worker's selection log. The composed initrd is the raw initrd, zero
+padding to a 4-byte boundary, then the runner overlay (`overlay_sha256` equals
+the installed `/usr/lib/obsr/native-runner.cpio` digest). The separate
+composition identity is the digest defined by `obsr-builder/src/kvm/boot.rs::identity`,
+not the digest of the combined initrd file. Lock the full NEVRA in
 `NAME-EPOCH:VERSION-RELEASE.ARCH` format, origin as `project/repository`,
 and the expected `uname -r` values before running the matrix. A/B must have
 the same NEVRA and different RPM and kernel hashes and releases. Keep the
@@ -746,12 +814,15 @@ inputs outside the driver through the same test repository upload API.
 
 | Label | Input or injection | Required observation |
 | --- | --- | --- |
-| `fallback` | No candidate, trusted test pool | Signed fixed pair; RPM succeeds. |
+| `discovery` | Generic host kernel only, half pair, symlink, writable ancestor, legacy `public_key_file`/`manifest.ed25519` config, and explicit `fallback_kernel`/`fallback_initrd` pair | All five negative cases fail closed (`ready=false`, nonzero exit, no auto-discovery fallback, legacy config emits migration error without echoing values); explicit pair launches fixed boot with the locked hashes. |
+| `fallback` | No candidate, trusted test pool | Host-managed fixed snapshot; RPM succeeds. |
 | `pinned` | Valid project candidate, pinned-only pool | Same fixed boot identity as fallback; RPM succeeds. |
-| `bad_package` | Extractor rejects boot members | `Failed + Input`, no QEMU boot. |
-| `missing_vsock` | Project kernel lacks vsock transport or a loadable matching module | `Failed + Handshake`; no fallback. |
-| `incomplete_handshake` | Test-only project boot stops after connecting fewer than three lanes | `Failed + Handshake`; no Start or fallback. |
-| `early_exit` | Test-only kernel exits before ready without host fault | `Failed + Handshake`; no fallback. |
+| `bad_package` | Extractor rejects boot members | `Failed + Input`, no QEMU boot; recovery succeeds on the same worker and slot. |
+| `missing_vsock` | Project kernel lacks vsock transport or a loadable matching module | `Failed + Handshake`; no fallback; recovery succeeds on the same worker and slot. |
+| `incomplete_handshake` | Test-only project boot stops after connecting fewer than three lanes | `Failed + Handshake`; no Start or fallback; recovery succeeds on the same worker and slot. |
+| `early_exit` | Test-only kernel exits before ready without host fault | `Failed + Handshake`; no fallback; recovery succeeds on the same worker and slot. |
+| `fixed_rotation` | Replace `/boot/kernel.obs.guest` + `/boot/initrd.obs.guest`, drain and restart worker | Fixed selection `composition_sha256` rotates to `expected.root_rotation.boot`, old composition never reappears, next job on the same worker succeeds. |
+| `reconnect` | Disconnect and reconnect project-first worker | Dispatcher renegotiates revision 3 before restoring project-first; prior lease is never reused; post-reconnect project job succeeds on the new lease. |
 | `host_fault` | Independently verified KVM/vhost/exec failure on a dedicated disposable slot | Badhost, bounded retry and healthy-slot recovery; not ProjectBoot. |
 | `recipe_failure` | Recipe exits nonzero after Start | Recipe failure, not ProjectBoot or badhost. |
 | `oom` | In the pinned-only control, use a page-touch workload; capture guest memory pressure and run a separate scoped host job-cgroup OOM control | Independent `memory.events` delta for the accepted host OOM telemetry; never classify by a guest's claim alone. Lock the control to a terminal failure with sizing retry disabled. This is not a memory admission test. |
@@ -840,16 +911,21 @@ actually advertises, and the job's requested memory; the advert must equal
 
 ### Local fixed boot
 
-Run local `osc build` from a checkout of the tracked probe recipe. Supply
-`OBSR_NATIVE_KVM_BUNDLE` (the directory with `runner/` and `fallback/`) and
-`OBSR_NATIVE_KVM_PUBLIC_KEY` (the trusted **public key**, 64 hex digits).
-With a fresh private root, run
+Run local `osc build` from a checkout of the tracked probe recipe. By default
+`osc` uses `/usr/lib/obsr/native-runner.cpio` and the dedicated
+`/boot/kernel.obs.guest` + `/boot/initrd.obs.guest` pair; override with
+`OBSR_NATIVE_KVM_RUNNER` and paired `OBSR_NATIVE_KVM_FALLBACK_KERNEL` /
+`OBSR_NATIVE_KVM_FALLBACK_INITRD` (all root-owned, non-writable by group/others,
+no symlinks; never set legacy `OBSR_NATIVE_KVM_BUNDLE` or
+`OBSR_NATIVE_KVM_PUBLIC_KEY`). With a fresh private root, run
 `osc build --backend kvm --root "$root" "$repository" "$arch"` online; use
 the same command with `--offline` on the same root. Record root identity,
 QEMU boot inputs and recipe release. Switch to the second pre-locked fixed
-pair with the same runner: stale offline root reuse must fail. Reinitialize
-online, and confirm the new fixed release and a new root identity. This run
-must have a candidate in public buildinfo but never boot its project kernel.
+pair with the same runner: stale `--offline` root reuse must fail. Reinitialize
+online with `osc build --backend kvm --clean --root "$root" "$repository" "$arch"`,
+confirm the new fixed release and new root identity, and verify `--offline`
+re-entry succeeds on that updated root. This run must have a candidate in
+public buildinfo but never boot its project kernel.
 
 ### Review evidence and clean up
 

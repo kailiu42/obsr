@@ -1,8 +1,8 @@
-//! Offline checker for one authorized RFC-0008 pool run. `expected.json` is
-//! the operator's pre-run lock; `observed.json` is a projection of the saved
-//! captures. A `proof` path is relative to the case directory and must name a
-//! distinct, nonempty capture. The checker does not authenticate the collector,
-//! parse the raw captures, or attest the project guest.
+//! Offline checker for one authorized RFC-0008/0009 pool run. `expected.json`
+//! is the operator's pre-run v2 lock; `observed.json` is a projection of the
+//! saved captures. A `proof` path is relative to the case directory and must
+//! name a distinct, nonempty capture. The checker does not authenticate the
+//! collector, parse the raw captures, or attest the project guest.
 
 use std::{
     collections::HashSet,
@@ -15,14 +15,27 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 
+use super::install::{
+    Discovery, FixedRotation, Install, Reconnect, ReleaseLock, validate_discovery,
+    validate_fixed_rotation, validate_install, validate_reconnect,
+};
+use super::release::ReleaseSummary;
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Arch {
+pub(super) enum Arch {
     X86_64,
     Aarch64,
 }
 
 impl Arch {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
     fn qemu(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::X86_64 => ("qemu-system-x86_64", "q35", "ttyS0"),
@@ -33,7 +46,7 @@ impl Arch {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Rpm {
+pub(super) struct Rpm {
     nevra: String,
     repository: String,
     sha256: String,
@@ -57,14 +70,14 @@ impl Rpm {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Boot {
-    kernel_sha256: String,
-    initrd_sha256: String,
+pub(super) struct Boot {
+    pub(super) kernel_sha256: String,
+    pub(super) initrd_sha256: String,
     // SHA-256 of raw initrd, zero-padded to 4 bytes, followed by runner overlay.
-    combined_initrd_sha256: String,
-    overlay_sha256: String,
-    profile_sha256: String,
-    composition_sha256: String,
+    pub(super) combined_initrd_sha256: String,
+    pub(super) overlay_sha256: String,
+    pub(super) profile_sha256: String,
+    pub(super) composition_sha256: String,
 }
 
 impl Boot {
@@ -85,17 +98,17 @@ impl Boot {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FixedLock {
-    boot: Boot,
-    guest_release: String,
+pub(super) struct FixedLock {
+    pub(super) boot: Boot,
+    pub(super) guest_release: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProjectLock {
-    rpm: Rpm,
-    boot: Boot,
-    guest_release: String,
+pub(super) struct ProjectLock {
+    pub(super) rpm: Rpm,
+    pub(super) boot: Boot,
+    pub(super) guest_release: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,9 +129,11 @@ struct InputLock {
 struct Expected {
     version: u32,
     arch: Arch,
+    release: ReleaseLock,
     project_a: ProjectLock,
     project_b: ProjectLock,
     fixed: FixedLock,
+    explicit_pair: Boot,
     bad_package: InputLock,
     missing_vsock: FailureLock,
     incomplete_handshake: FailureLock,
@@ -161,7 +176,7 @@ impl MemoryLimit {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-enum Policy {
+pub(super) enum Policy {
     ProjectFirst,
     PinnedOnly,
     LocalFixed,
@@ -169,21 +184,21 @@ enum Policy {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Source {
+pub(super) enum Source {
     Project,
     Fixed,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selection {
+pub(super) struct Selection {
     run: String,
-    source: Source,
+    pub(super) source: Source,
     // RPM from the selected-boot trace, not copied from the resolved inputs.
     rpm: Option<Rpm>,
     boot: Boot,
     transport: String,
-    argv: Vec<String>,
+    pub(super) argv: Vec<String>,
     // Hashes from the FDs referenced by argv, independent of the boot trace.
     descriptor_hashes: Option<Descriptors>,
     proof: PathBuf,
@@ -235,10 +250,10 @@ struct Guest {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
-struct AttemptId {
-    job_id: u64,
-    attempt: u32,
-    lease_id: u64,
+pub(super) struct AttemptId {
+    pub(super) job_id: u64,
+    pub(super) attempt: u32,
+    pub(super) lease_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -299,10 +314,10 @@ struct Cleanup {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ServerAttempt {
-    id: AttemptId,
-    worker: String,
-    slot: u32,
+pub(super) struct ServerAttempt {
+    pub(super) id: AttemptId,
+    pub(super) worker: String,
+    pub(super) slot: u32,
     policy: Policy,
     // The boot-eligible resolved candidate, not the repository's latest RPM.
     resolved: Option<Rpm>,
@@ -318,8 +333,8 @@ struct ServerAttempt {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Success {
-    attempt: ServerAttempt,
+pub(super) struct Success {
+    pub(super) attempt: ServerAttempt,
     guest: Guest,
 }
 
@@ -504,6 +519,8 @@ struct Observed {
     arch: Arch,
     worker_slots: u32,
     pool_proof: PathBuf,
+    install: Install,
+    discovery: Discovery,
     project_a: Success,
     project_rpm_replaced: Replacement,
     project_b: Success,
@@ -516,6 +533,8 @@ struct Observed {
     incomplete_handshake: Failure,
     early_exit: Failure,
     recovery: Recoveries,
+    fixed_rotation: FixedRotation,
+    reconnect: Reconnect,
     host_fault: HostFault,
     recipe_failure: Recipe,
     oom: Oom,
@@ -524,7 +543,7 @@ struct Observed {
     root_rotation: RootRotation,
 }
 
-fn sha256(text: &str) -> Result<()> {
+pub(super) fn sha256(text: &str) -> Result<()> {
     ensure!(
         text.len() == 64
             && text
@@ -635,7 +654,7 @@ fn check_argv(arch: Arch, run: &str, argv: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn selected<'a>(
+pub(super) fn selected<'a>(
     selections: &'a [Selection],
     rpm: Option<&Rpm>,
     boot: &Boot,
@@ -725,7 +744,7 @@ fn candidate(attempt: &ServerAttempt, policy: Policy, rpm: Option<&Rpm>) -> Resu
     Ok(())
 }
 
-struct Validator<'a> {
+pub(super) struct Validator<'a> {
     root: &'a Path,
     arch: Arch,
     proofs: HashSet<PathBuf>,
@@ -734,7 +753,7 @@ struct Validator<'a> {
 }
 
 impl Validator<'_> {
-    fn proof(&mut self, path: &Path) -> Result<()> {
+    pub(super) fn proof(&mut self, path: &Path) -> Result<()> {
         ensure!(
             path.components().next().is_some()
                 && path
@@ -805,7 +824,7 @@ impl Validator<'_> {
         Ok(())
     }
 
-    fn selection(&mut self, selection: &Selection) -> Result<()> {
+    pub(super) fn selection(&mut self, selection: &Selection) -> Result<()> {
         ensure!(
             !selection.run.trim().is_empty() && self.runs.insert(selection.run.clone()),
             "missing or reused selected run: {:?}",
@@ -854,7 +873,7 @@ impl Validator<'_> {
         Ok(())
     }
 
-    fn success(
+    pub(super) fn success(
         &mut self,
         success: &Success,
         policy: Policy,
@@ -1265,15 +1284,27 @@ fn check_a_marker(
     Ok(())
 }
 
-fn validate(root: &Path, expected: &Expected, observed: &Observed) -> Result<()> {
+fn validate(
+    root: &Path,
+    expected: &Expected,
+    observed: &Observed,
+    release_summary: Option<&ReleaseSummary>,
+) -> Result<()> {
     ensure!(
-        expected.version == 1 && observed.version == 1,
-        "expected evidence version 1"
+        expected.version != 1 && observed.version != 1,
+        "evidence version 1 (RFC-0008) is no longer supported; migrate to RFC-0009 version 2"
+    );
+    ensure!(
+        expected.version == 2 && observed.version == 2,
+        "expected evidence version 2, got expected={} observed={}",
+        expected.version,
+        observed.version
     );
     ensure!(
         expected.arch == observed.arch,
         "lock and observed architecture disagree"
     );
+    expected.release.validate(expected.arch, release_summary)?;
     ensure!(
         observed.worker_slots >= 2,
         "multi-slot pool was not observed"
@@ -1325,6 +1356,7 @@ fn validate(root: &Path, expected: &Expected, observed: &Observed) -> Result<()>
         &a.boot,
         &b.boot,
         &fixed.boot,
+        &expected.explicit_pair,
         &rotated.boot,
         &expected.missing_vsock.boot,
         &expected.incomplete_handshake.boot,
@@ -1340,6 +1372,20 @@ fn validate(root: &Path, expected: &Expected, observed: &Observed) -> Result<()>
         runs: HashSet::new(),
     };
     verifier.proof(&observed.pool_proof)?;
+    validate_install(
+        &mut verifier,
+        &observed.install,
+        &expected.release,
+        &fixed.boot,
+    )
+    .context("install")?;
+    ensure!(
+        a.boot.overlay_sha256 == observed.install.runner.sha256
+            && b.boot.overlay_sha256 == observed.install.runner.sha256,
+        "project_a and project_b overlay_sha256 must match installed runner"
+    );
+    validate_discovery(&mut verifier, &observed.discovery, &expected.explicit_pair)
+        .context("discovery")?;
     for (name, case, lock) in [
         ("project_a", &observed.project_a, a),
         ("project_b", &observed.project_b, b),
@@ -1437,8 +1483,9 @@ fn validate(root: &Path, expected: &Expected, observed: &Observed) -> Result<()>
             .with_context(|| name.to_owned())?;
         ensure!(
             case.attempt.ledger.finishes[0].sequence < recovery.guest.sequence
-                && &recovery.attempt.worker == worker,
-            "recovery must run on the same worker after {name} settled"
+                && &recovery.attempt.worker == worker
+                && recovery.attempt.slot == case.attempt.slot,
+            "recovery must run on the same worker and slot after {name} settled"
         );
         verifier
             .success(
@@ -1475,6 +1522,16 @@ fn validate(root: &Path, expected: &Expected, observed: &Observed) -> Result<()>
         "no evidence of both built-in and module driver paths"
     );
 
+    validate_fixed_rotation(
+        &mut verifier,
+        &observed.fixed_rotation,
+        worker,
+        &fixed.boot,
+        rotated,
+    )
+    .context("fixed_rotation")?;
+    validate_reconnect(&mut verifier, &observed.reconnect, worker, b).context("reconnect")?;
+
     verifier.controls(expected, observed)?;
     let rotation = &observed.root_rotation;
     verifier.proof(&rotation.proof)?;
@@ -1506,12 +1563,13 @@ fn read_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<T> {
 #[ignore = "requires captured evidence from an authorized native KVM pool"]
 fn live_pool_evidence() -> Result<()> {
     let root = PathBuf::from(env::var_os("OBSR_QA_KVM_EVIDENCE").context(
-        "set OBSR_QA_KVM_EVIDENCE to the case directory containing expected.json and observed.json",
+        "set OBSR_QA_KVM_EVIDENCE to the case directory containing expected.json, observed.json, and release.json",
     )?);
     let root = root.canonicalize().context("open the KVM case directory")?;
     let expected = read_json(&root, "expected.json")?;
     let observed = read_json(&root, "observed.json")?;
-    validate(&root, &expected, &observed)
+    let release_summary: ReleaseSummary = read_json(&root, "release.json")?;
+    validate(&root, &expected, &observed, Some(&release_summary))
 }
 
 #[cfg(test)]
@@ -1732,7 +1790,7 @@ mod tests {
         );
         fs::write(
             root.join("observed.json"),
-            r#"{"version":1,"arch":"aarch64"}"#,
+            r#"{"version":2,"arch":"aarch64"}"#,
         )?;
         let error = read_json::<super::Observed>(&root, "observed.json")
             .expect_err("incomplete observation");
@@ -1792,5 +1850,332 @@ mod tests {
             );
             argv.truncate(argv.len() - 2);
         }
+    }
+
+    fn installed_file(path: &str, digest: &str, mode: u32) -> Value {
+        json!({
+            "path": path,
+            "sha256": digest,
+            "uid": 0,
+            "gid": 0,
+            "mode": mode,
+            "ancestors_root_only_writable": true,
+        })
+    }
+
+    fn valid_release_lock() -> super::ReleaseLock {
+        super::ReleaseLock {
+            version: "0.1.0".into(),
+            tag: "v0.1.0".into(),
+            commit: "a".repeat(40),
+            repo: "kailiu42/obsr".into(),
+            worker_archive_sha256: "1".repeat(64),
+            osc_archive_sha256: "2".repeat(64),
+            runner_archive_sha256: "3".repeat(64),
+            worker_binary_sha256: "4".repeat(64),
+            osc_binary_sha256: "5".repeat(64),
+            runner_cpio_sha256: "c".repeat(64),
+        }
+    }
+
+    #[test]
+    fn install_validation_enforces_paths_permissions_minimal_yaml_and_defaults()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        fs::write(root.join("install.log"), "ok")?;
+        let release = valid_release_lock();
+        let fixed = boot('a', 'b');
+        let base_install = json!({
+            "worker_binary": installed_file("/usr/bin/obsr-worker", &"4".repeat(64), 0o755),
+            "runner": installed_file("/usr/lib/obsr/native-runner.cpio", &"c".repeat(64), 0o644),
+            "osc_binary": installed_file("/usr/local/bin/osc", &"5".repeat(64), 0o755),
+            "boot_kernel": installed_file("/boot/kernel.obs.guest", &"a".repeat(64), 0o644),
+            "boot_initrd": installed_file("/boot/initrd.obs.guest", &"b".repeat(64), 0o644),
+            "worker_pool": "staging-primary",
+            "native_kvm_keys": ["trusted_pool"],
+            "policy_value": null,
+            "trusted_pool_value": "staging-primary",
+            "legacy_signing_paths_present": false,
+            "forbidden_env_vars_present": [],
+            "advertised_default_budgets": {
+                "input_mib": 4096,
+                "output_mib": 2048,
+                "filesystem_mib": 1024,
+                "guest_reserved_mib": 512,
+                "max_output_files": 4096
+            },
+            "proof": "install.log"
+        });
+
+        let parsed: super::Install = serde_json::from_value(base_install.clone())?;
+        let mut verifier = Validator {
+            root: &root,
+            arch: Arch::Aarch64,
+            proofs: HashSet::new(),
+            jobs: HashSet::new(),
+            runs: HashSet::new(),
+        };
+        super::validate_install(&mut verifier, &parsed, &release, &fixed)?;
+
+        // Group-writable runner must be rejected.
+        let mut bad = base_install.clone();
+        bad["runner"]["mode"] = json!(0o664);
+        let parsed: super::Install = serde_json::from_value(bad)?;
+        let mut v = Validator {
+            root: &root,
+            arch: Arch::Aarch64,
+            proofs: HashSet::new(),
+            jobs: HashSet::new(),
+            runs: HashSet::new(),
+        };
+        assert!(super::validate_install(&mut v, &parsed, &release, &fixed).is_err());
+
+        // Non-minimal YAML keys or forbidden env vars or wrong budgets must be rejected.
+        for (label, mutate) in [
+            (
+                "extra key",
+                Box::new(|v: &mut Value| v["native_kvm_keys"] = json!(["trusted_pool", "runner"]))
+                    as Box<dyn Fn(&mut Value)>,
+            ),
+            (
+                "legacy paths",
+                Box::new(|v: &mut Value| v["legacy_signing_paths_present"] = json!(true)),
+            ),
+            (
+                "forbidden env",
+                Box::new(|v: &mut Value| v["forbidden_env_vars_present"] = json!(["TOOL_ROOT"])),
+            ),
+            (
+                "wrong default budget",
+                Box::new(|v: &mut Value| {
+                    v["advertised_default_budgets"]["input_mib"] = json!(1024)
+                }),
+            ),
+        ] {
+            let mut bad = base_install.clone();
+            mutate(&mut bad);
+            let parsed: super::Install = serde_json::from_value(bad)?;
+            let mut v = Validator {
+                root: &root,
+                arch: Arch::Aarch64,
+                proofs: HashSet::new(),
+                jobs: HashSet::new(),
+                runs: HashSet::new(),
+            };
+            assert!(
+                super::validate_install(&mut v, &parsed, &release, &fixed).is_err(),
+                "expected install rejection for {label}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_validation_rejects_generic_fallback_and_secret_echo() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        for p in ["g", "h", "s", "w", "l", "e", "e-sel"] {
+            fs::write(root.join(p), "capture")?;
+        }
+        let explicit_boot = boot('1', '2');
+        let rej = |proof: &str| {
+            json!({
+                "ready": false,
+                "exit_code": 1,
+                "fallback_attempted": false,
+                "error_excerpt": "dedicated boot pair missing",
+                "proof": proof,
+            })
+        };
+        let base = json!({
+            "generic_only": rej("g"),
+            "half_pair": rej("h"),
+            "symlink": rej("s"),
+            "writable_ancestor": rej("w"),
+            "legacy_signing_config": {
+                "ready": false,
+                "exit_code": 2,
+                "migration_error": true,
+                "echoed_secret_value": false,
+                "error_excerpt": "public_key_file is removed in RFC-0009",
+                "proof": "l"
+            },
+            "explicit_pair": {
+                "fallback_kernel": "/boot/vmlinuz-custom",
+                "fallback_initrd": "/boot/initrd-custom",
+                "selection": {
+                    "run": "100.1.200",
+                    "source": "fixed",
+                    "rpm": null,
+                    "boot": {
+                        "kernel_sha256": explicit_boot.kernel_sha256,
+                        "initrd_sha256": explicit_boot.initrd_sha256,
+                        "combined_initrd_sha256": explicit_boot.combined_initrd_sha256,
+                        "overlay_sha256": explicit_boot.overlay_sha256,
+                        "profile_sha256": explicit_boot.profile_sha256,
+                        "composition_sha256": explicit_boot.composition_sha256,
+                    },
+                    "transport": "af-vsock-3lane-v1",
+                    "argv": native_argv("100.1.200"),
+                    "descriptor_hashes": {
+                        "kernel_sha256": explicit_boot.kernel_sha256,
+                        "initrd_sha256": explicit_boot.combined_initrd_sha256,
+                    },
+                    "proof": "e-sel"
+                },
+                "proof": "e"
+            }
+        });
+
+        let parsed: super::Discovery = serde_json::from_value(base.clone())?;
+        let mut verifier = Validator {
+            root: &root,
+            arch: Arch::Aarch64,
+            proofs: HashSet::new(),
+            jobs: HashSet::new(),
+            runs: HashSet::new(),
+        };
+        super::validate_discovery(&mut verifier, &parsed, &explicit_boot)?;
+
+        let mut bad_generic = base.clone();
+        bad_generic["generic_only"]["ready"] = json!(true);
+        let parsed: super::Discovery = serde_json::from_value(bad_generic)?;
+        let mut v = Validator {
+            root: &root,
+            arch: Arch::Aarch64,
+            proofs: HashSet::new(),
+            jobs: HashSet::new(),
+            runs: HashSet::new(),
+        };
+        assert!(super::validate_discovery(&mut v, &parsed, &explicit_boot).is_err());
+
+        let mut echoed = base;
+        echoed["legacy_signing_config"]["echoed_secret_value"] = json!(true);
+        let parsed: super::Discovery = serde_json::from_value(echoed)?;
+        let mut v = Validator {
+            root: &root,
+            arch: Arch::Aarch64,
+            proofs: HashSet::new(),
+            jobs: HashSet::new(),
+            runs: HashSet::new(),
+        };
+        assert!(super::validate_discovery(&mut v, &parsed, &explicit_boot).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_validation_requires_revision_three_and_new_lease() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        for p in ["rec", "pg", "cleanup", "argv", "guest"] {
+            fs::write(root.join(p), "capture")?;
+        }
+        let b_boot = boot('7', '8');
+        let project_b = super::ProjectLock {
+            rpm: super::Rpm {
+                nevra: "kernel-obs-build-0:1-1.aarch64".into(),
+                repository: "obsr-qa-kvm-test/standard".into(),
+                sha256: "9".repeat(64),
+            },
+            boot: boot('7', '8'),
+            guest_release: "6.4.0-qa-b".into(),
+        };
+        let base = json!({
+            "worker": "worker-a",
+            "previous_lease_id": 41,
+            "reconnected_lease_id": 42,
+            "negotiated_revision": 3,
+            "previous_lease_reused": false,
+            "project_first_restored_after_negotiation": true,
+            "post_reconnect_job": {
+                "attempt": {
+                    "id": {"job_id": 50, "attempt": 1, "lease_id": 42},
+                    "worker": "worker-a", "slot": 0, "policy": "project-first",
+                    "resolved": {
+                        "nevra": "kernel-obs-build-0:1-1.aarch64",
+                        "repository": "obsr-qa-kvm-test/standard",
+                        "sha256": "9".repeat(64)
+                    },
+                    "selections": [{
+                        "run": "50.1.42",
+                        "source": "project",
+                        "rpm": {
+                            "nevra": "kernel-obs-build-0:1-1.aarch64",
+                            "repository": "obsr-qa-kvm-test/standard",
+                            "sha256": "9".repeat(64)
+                        },
+                        "boot": {
+                            "kernel_sha256": b_boot.kernel_sha256,
+                            "initrd_sha256": b_boot.initrd_sha256,
+                            "combined_initrd_sha256": b_boot.combined_initrd_sha256,
+                            "overlay_sha256": b_boot.overlay_sha256,
+                            "profile_sha256": b_boot.profile_sha256,
+                            "composition_sha256": b_boot.composition_sha256,
+                        },
+                        "transport": "af-vsock-3lane-v1",
+                        "argv": native_argv("50.1.42"),
+                        "descriptor_hashes": {
+                            "kernel_sha256": b_boot.kernel_sha256,
+                            "initrd_sha256": b_boot.combined_initrd_sha256,
+                        },
+                        "proof": "argv"
+                    }],
+                    "authenticated_lanes": ["control", "log", "artifact"],
+                    "ready": true, "started": true, "log_bytes": 128,
+                    "packages": [{"name": "qa-kvm-b-1-1.noarch.rpm", "sha256": "a".repeat(64)}],
+                    "ledger": {
+                        "assignments": [{"job_id": 50, "attempt": 1, "lease_id": 42}],
+                        "finishes": [{"id": {"job_id": 50, "attempt": 1, "lease_id": 42}, "outcome": "succeeded", "boot_failure": null, "sequence": 10}],
+                        "requeues": 0, "badhost_records": 0, "sizing_retries": 0, "training_samples": 0, "proof": "pg"
+                    },
+                    "cleanup": {
+                        "qemu_processes": 0, "helper_processes": 0, "open_boot_fds": 0,
+                        "transient_paths": 0, "slot_released": true, "proof": "cleanup"
+                    }
+                },
+                "guest": {
+                    "run": "50.1.42", "release": "6.4.0-qa-b", "sequence": 5, "root_assembled": true,
+                    "telemetry_samples": 1, "proof": "guest",
+                    "drivers": {"virtio_pci": "builtin", "virtio_blk": "builtin", "vsock": "builtin", "ext4": "builtin"}
+                }
+            },
+            "proof": "rec"
+        });
+
+        let parsed: super::Reconnect = serde_json::from_value(base.clone())?;
+        let mut verifier = Validator {
+            root: &root,
+            arch: Arch::Aarch64,
+            proofs: HashSet::new(),
+            jobs: HashSet::new(),
+            runs: HashSet::new(),
+        };
+        super::validate_reconnect(&mut verifier, &parsed, "worker-a", &project_b)?;
+
+        let mut bad_rev = base.clone();
+        bad_rev["negotiated_revision"] = json!(2);
+        let parsed: super::Reconnect = serde_json::from_value(bad_rev)?;
+        let mut v = Validator {
+            root: &root,
+            arch: Arch::Aarch64,
+            proofs: HashSet::new(),
+            jobs: HashSet::new(),
+            runs: HashSet::new(),
+        };
+        assert!(super::validate_reconnect(&mut v, &parsed, "worker-a", &project_b).is_err());
+
+        let mut reused = base;
+        reused["previous_lease_reused"] = json!(true);
+        let parsed: super::Reconnect = serde_json::from_value(reused)?;
+        let mut v = Validator {
+            root: &root,
+            arch: Arch::Aarch64,
+            proofs: HashSet::new(),
+            jobs: HashSet::new(),
+            runs: HashSet::new(),
+        };
+        assert!(super::validate_reconnect(&mut v, &parsed, "worker-a", &project_b).is_err());
+        Ok(())
     }
 }

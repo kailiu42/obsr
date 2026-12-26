@@ -24,7 +24,7 @@ mkdir -p -- "$1"
 root=$(cd -- "$1" && pwd)
 report=$(mktemp -d -- "$root/protocol.XXXXXXXX")
 results=$report/results.txt
-printf '%s\n' 'RFC-0008 ProjectBoot protocol replay (not authorized KVM pool evidence)' \
+printf '%s\n' 'RFC-0008/0009 ProjectBoot protocol replay (not authorized KVM pool evidence)' \
     "Services: $services" \
     'SQLx: offline compilation; dispatcher integration tests connect to real test services' >"$results"
 printf 'Protocol report: %s\n' "$results"
