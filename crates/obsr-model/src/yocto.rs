@@ -18,8 +18,8 @@ use crate::types::{ProjectName, RepoName};
 
 pub use self::job::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution, YoctoInputKind, YoctoInputRef,
-    YoctoJobMode, YoctoJobSpec, YoctoJobSpecError, YoctoLayerRef, YoctoSnapshotRef,
-    YoctoUnitResult, YoctoUnitStatus,
+    YoctoJobMode, YoctoJobSpec, YoctoJobSpecError, YoctoLayerRef, YoctoModeReason,
+    YoctoSnapshotRef, YoctoUnitResult, YoctoUnitStatus,
 };
 pub use self::plan::{
     YoctoAppend, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoDownloadRequirement,

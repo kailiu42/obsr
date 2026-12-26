@@ -225,6 +225,8 @@ message YoctoTask {
   repeated YoctoInputRef inputs = 6;
   // Required for schema version 1. An assignment without it is incomplete.
   YoctoExecution execution = 7;
+  // BitBake PNs for which the worker's sstate relay must report cache misses.
+  repeated string ignore_sstate = 8;
 }
 
 enum YoctoMode {

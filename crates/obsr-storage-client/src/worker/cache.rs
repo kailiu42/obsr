@@ -185,6 +185,36 @@ impl CacheClient {
             .await
     }
 
+    /// Looks up metadata in exactly the requested domain without fetching the body
+    /// or refreshing the object's cache lease.
+    ///
+    /// Returns `None` only for a missing object. To check ancestors, probe their
+    /// keys in lookup order.
+    ///
+    /// # Errors
+    ///
+    /// Rejects sstate keys, invalid credentials or metadata, and unexpected
+    /// statuses, including redirects.
+    pub async fn head_internal(
+        &self,
+        key: &CacheKey,
+        credential: &ServiceToken,
+    ) -> Result<Option<CacheMetadata>, CacheError> {
+        if key.class() == CacheClass::Sstate {
+            return Err(DataPlaneError::InvalidName.into());
+        }
+        let response = self
+            .http
+            .client
+            .head(self.url(key, "cache-internal")?)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(AUTHORIZATION, credential.authorization().await?)
+            .timeout(self.http.request_timeout)
+            .send()
+            .await?;
+        head_metadata(response).await
+    }
+
     async fn read_internal_object(
         &self,
         key: &CacheKey,
@@ -514,14 +544,7 @@ impl PlannerCacheClient {
             .timeout(self.0.http.request_timeout)
             .send()
             .await?;
-        match response.status() {
-            StatusCode::OK => {
-                let (size, digest) = parse_read_headers(response.headers(), u64::MAX)?;
-                Ok(Some(metadata_from_digest(size, &digest)?))
-            }
-            StatusCode::NOT_FOUND => Ok(None),
-            _ => Err(DataPlaneError::response(response).await.into()),
-        }
+        head_metadata(response).await
     }
 
     /// Opens a read-only, ancestry-aware hash equivalence stream, bounded by `deadline`.
@@ -569,6 +592,17 @@ async fn upgrade_response(response: Response) -> Result<Upgraded, CacheError> {
         return Err(DataPlaneError::Protocol.into());
     }
     Ok(response.upgrade().await?)
+}
+
+async fn head_metadata(response: Response) -> Result<Option<CacheMetadata>, CacheError> {
+    match response.status() {
+        StatusCode::OK => {
+            let (size, digest) = parse_read_headers(response.headers(), u64::MAX)?;
+            Ok(Some(metadata_from_digest(size, &digest)?))
+        }
+        StatusCode::NOT_FOUND => Ok(None),
+        _ => Err(DataPlaneError::response(response).await.into()),
+    }
 }
 
 async fn verify_read(

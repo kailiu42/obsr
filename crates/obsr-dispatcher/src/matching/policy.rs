@@ -1,7 +1,42 @@
-use obsr_db::build::{jobs::WaitingJob, workers::WorkerHello};
-use obsr_model::types::{EffectivePolicy, ExecutionClass, ResourceVector, SizingMode, WaitReason};
+use obsr_db::build::{
+    jobs::{WaitingJob, WaitingYoctoJob},
+    workers::WorkerHello,
+};
+use obsr_model::types::{
+    Arch, EffectivePolicy, ExecutionClass, ResourceVector, SizingMode, WaitReason,
+};
+use obsr_proto::YOCTO_CAPABILITY;
 
 use crate::{Gateway, lease};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum JobLane {
+    Package,
+    Yocto,
+}
+
+impl JobLane {
+    pub(crate) fn for_worker(worker: &WorkerHello) -> Self {
+        if worker.capabilities.contains(YOCTO_CAPABILITY) {
+            Self::Yocto
+        } else {
+            Self::Package
+        }
+    }
+
+    pub(crate) fn admit(
+        self,
+        policy: &EffectivePolicy,
+        worker: &WorkerHello,
+    ) -> Result<(), WaitReason> {
+        if self != Self::for_worker(worker)
+            || (self == Self::Yocto && !super::supports_yocto(worker))
+        {
+            return Err(WaitReason::Capabilities);
+        }
+        admit(policy, worker)
+    }
+}
 
 pub(crate) fn execution_class(worker: &WorkerHello) -> ExecutionClass {
     if worker.protocol_revision == 1 && worker.sandbox == "kvm" {
@@ -22,7 +57,7 @@ fn checks(policy: &EffectivePolicy, worker: &WorkerHello) -> (bool, bool, bool) 
     )
 }
 
-pub(crate) fn admit(policy: &EffectivePolicy, worker: &WorkerHello) -> Result<(), WaitReason> {
+pub(super) fn admit(policy: &EffectivePolicy, worker: &WorkerHello) -> Result<(), WaitReason> {
     match checks(policy, worker) {
         (false, _, _) => Err(WaitReason::Isolation),
         (_, false, _) => Err(WaitReason::WorkerPool),
@@ -53,21 +88,64 @@ pub(crate) fn wait_reason(
     workers: &[WorkerHello],
     g: &Gateway,
 ) -> Option<WaitReason> {
+    classify_wait(
+        JobLane::Package,
+        &job.arch,
+        &job.policy,
+        job.resource_floor,
+        false,
+        workers,
+        g,
+    )
+}
+
+pub(crate) fn yocto_wait_reason(
+    job: &WaitingYoctoJob,
+    workers: &[WorkerHello],
+    g: &Gateway,
+) -> Option<WaitReason> {
+    job.domain.as_ref()?;
+    classify_wait(
+        JobLane::Yocto,
+        &job.arch,
+        &job.policy,
+        job.resource_floor,
+        job.domain_full,
+        workers,
+        g,
+    )
+}
+
+fn classify_wait(
+    lane: JobLane,
+    target: &Arch,
+    policy: &EffectivePolicy,
+    floor: Option<ResourceVector>,
+    domain_full: bool,
+    workers: &[WorkerHello],
+    g: &Gateway,
+) -> Option<WaitReason> {
     let mut arch = false;
     let mut isolation = false;
     let mut pool = false;
     let mut capabilities = false;
     let mut capacity_blocked = false;
-    let floor = job
-        .resource_floor
-        .map(|floor| retry_floor(&job.policy, floor));
+    let floor = floor.map(|floor| retry_floor(policy, floor));
     for worker in workers
         .iter()
-        .filter(|worker| worker.build_arches.contains(&job.arch))
+        .filter(|worker| worker.build_arches.contains(target))
     {
         arch = true;
-        let (i, p, c) = checks(&job.policy, worker);
+        let (i, p, c) = checks(policy, worker);
+        let c = c
+            && match lane {
+                JobLane::Package => JobLane::for_worker(worker) == JobLane::Package,
+                JobLane::Yocto => super::supports_yocto(worker),
+            };
         if i && p && c {
+            if domain_full {
+                return Some(WaitReason::Capacity);
+            }
             if floor.is_none_or(|floor| {
                 if worker.protocol_revision == 1 {
                     g.0.sizing.legacy_retry_fits(worker, floor)

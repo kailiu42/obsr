@@ -4131,6 +4131,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "sqlx",
  "tempfile",
  "time",
  "tokio",
@@ -4382,6 +4383,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
+ "obsr-model",
  "prost",
  "protox",
  "thiserror",
@@ -4494,6 +4496,7 @@ dependencies = [
  "obsr-config",
  "obsr-db",
  "obsr-model",
+ "obsr-proto",
  "obsr-sizing",
  "obsr-solv",
  "obsr-storage-client",

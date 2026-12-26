@@ -1,5 +1,6 @@
 module yocto_test {
   import yocto_test_paths as Good
+  import yocto_test_batch_limit as Limit
   import yocto_test_modes.*
   import yocto_test_mutants.*
 
@@ -31,7 +32,25 @@ module yocto_test {
   run yS8DoneIsTerminalTest = Good::doneIsTerminal
   run yS9FailureHeldTest = Good::failureHeld
   run yS9RetryTest = Good::retryFailed
+  run typedRetryDoesNotSettleTest = Good::typedRetryDoesNotSettle
+  run nonconvergingBatchStopsTest = Limit::nonconvergingBatchStops
   run unihashCutTest = Good::unihashCut
+}
+
+module yocto_test_batch_limit {
+  import yocto_bounds.SIM from "./yocto"
+  pure val LIMITED = SIM.with("maxRounds", 1).with("modes", Set("batch"))
+  import yocto_model(C = LIMITED, BUG = "none") as M from "./yocto"
+
+  action plan = M::StartPlanAt.then(M::CommitPlanAt(M::s.planner.attempt))
+    .then(M::IngestPlanAt(M::s.epoch))
+  action nonconvergingBatchStops = M::InitAt(Set(), Set(1), 0).then(M::NewCommitAt)
+    .then(plan).then(M::EnqueueBatchAt).then(M::ClaimAt(1))
+    .then(M::BuildUnitAt(1, 1)).then(M::BuildUnitAt(1, 2)).then(M::BuildUnitAt(1, 3))
+    .then(M::UnihashChangeAt(1)).then(M::CommitAt(1, 1)).then(M::ImportAt(1, 1))
+    .then(plan)
+    .expect(M::s.batchRounds.get(2) == 1 and M::quiet and M::classify(2) == "failed" and M::safety)
+    .then(M::EnqueueBatchAt.fail())
 }
 
 module yocto_test_paths {
@@ -71,6 +90,18 @@ module yocto_test_paths {
     .then(M::WorkerCrashAt(1)).then(M::ReapAt(1)).then(claimRoot(1))
     .expect(job(1).attempt == 2 and job(1).status == "building" and result(1).job == 0)
   action workerAttempt = workerReassigned.then(M::CommitAt(1, 1).fail())
+  action typedRetryDoesNotSettle = fresh.then(M::EnqueueBatchAt).then(claimRoot(1))
+    .then(M::BadHostAt(1, 1))
+    .expect(job(1).status == "scheduled" and M::s.settleSeq == 0
+      and M::s.batchRounds.get(1) == 1 and units.forall(p => result(p).job == 0))
+    .then(claimRoot(1)).then(M::BadHostAt(1, 2))
+    .expect(job(1).status == "scheduled" and M::s.settleSeq == 0)
+    .then(M::SettleLostAt(1))
+    .expect(M::s.settleSeq == 1 and M::s.lastSettled.status == "failed" and M::safety)
+    .then(fresh).then(M::EnqueueBatchAt).then(claimRoot(1)).then(M::ResourceRetryAt(1, 1))
+    .expect(job(1).status == "scheduled" and M::s.settleSeq == 0
+      and M::s.batchRounds.get(1) == 1 and units.forall(p => result(p).job == 0)
+      and M::safety)
   action currentCommit = workerReassigned.then(M::CommitAt(1, 2))
   action staleImport = currentCommit.then(M::ImportAt(1, 1).fail())
   action currentWorker = currentCommit.then(M::ImportAt(1, 2))

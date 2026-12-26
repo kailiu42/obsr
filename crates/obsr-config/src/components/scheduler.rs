@@ -112,6 +112,30 @@ pub struct SchedulerYoctoConfig {
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, u64>")]
     pub autorev_overrides: BTreeMap<Prp, u64>,
+    /// Maximum number of batch waves before a context is considered nonconvergent.
+    #[serde(default = "default_batch_rounds")]
+    #[schemars(range(min = 1))]
+    pub max_batch_rounds: u32,
+    /// Maximum number of independent download lookups in flight per check.
+    #[serde(default = "default_download_probe_concurrency")]
+    #[schemars(range(min = 1))]
+    pub download_probe_concurrency: usize,
+    /// Maximum lease attempts of the single Fetch task for a plan.
+    #[serde(default = "default_fetch_attempts")]
+    #[schemars(range(min = 1, max = 65535))]
+    pub fetch_attempts: u32,
+}
+
+const fn default_batch_rounds() -> u32 {
+    3
+}
+
+const fn default_download_probe_concurrency() -> usize {
+    16
+}
+
+const fn default_fetch_attempts() -> u32 {
+    3
 }
 
 impl Validate for SchedulerYoctoConfig {
@@ -120,6 +144,18 @@ impl Validate for SchedulerYoctoConfig {
         validate_base_url(&self.endpoint, ENDPOINT, true, issues);
         if self.endpoint.path() != "/" {
             issues.add(ENDPOINT, "must use the root path");
+        }
+        if self.max_batch_rounds == 0 {
+            issues.add("scheduler.yocto.max_batch_rounds", "must be positive");
+        }
+        if self.download_probe_concurrency == 0 {
+            issues.add(
+                "scheduler.yocto.download_probe_concurrency",
+                "must be positive",
+            );
+        }
+        if !(1..=u32::from(u16::MAX)).contains(&self.fetch_attempts) {
+            issues.add("scheduler.yocto.fetch_attempts", "must be in 1..=65535");
         }
         for (path, file) in [
             ("scheduler.yocto.ca_file", &self.ca_file),

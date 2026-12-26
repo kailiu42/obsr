@@ -14,7 +14,10 @@ use obsr_storage_client::v1::ResultVersion;
 use serde::{Serialize, Serializer};
 use sqlx::PgConnection;
 
-use super::{BuildControlQuery, dedup_packages, job_packages, result_selection, targets};
+use super::{
+    BuildControlQuery, composition_jobs, composition_selection, dedup_packages, is_composition,
+    job_packages, result_selection, targets,
+};
 use crate::{Backend, BackendError, BackendErrorKind};
 
 const MAX_ITEMS: usize = 5_000;
@@ -62,6 +65,8 @@ pub struct BuildControlPlan {
     project_id: i64,
     code: Option<PackageCode>,
     lastbuild: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    composition: bool,
     targets: Vec<PlannedTarget>,
 }
 
@@ -89,6 +94,10 @@ impl BuildControlPlan {
         query.code.clone_from(&self.code);
         query.lastbuild = self.lastbuild;
         query
+    }
+
+    pub(super) fn is_composition(&self) -> bool {
+        self.composition
     }
 }
 
@@ -236,6 +245,10 @@ pub(super) async fn preview(
         .await?
         .ok_or_else(BackendError::not_found)?
         .id;
+    let composition = matches!(
+        action,
+        BuildControlAction::Rebuild | BuildControlAction::Abort
+    ) && is_composition(&mut tx, project_id).await?;
     let mut resolved = targets(&mut tx, query).await?;
     resolved.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
     resolved.dedup_by(|(left, _), (right, _)| left == right);
@@ -245,11 +258,15 @@ pub(super) async fn preview(
         let mut targets = Vec::new();
         let mut remaining = MAX_ITEMS;
         for (prpa, target) in resolved {
-            let items = match action {
-                BuildControlAction::Rebuild | BuildControlAction::Wipe => {
-                    results(&mut tx, &prpa, &target, query, action, remaining).await?
+            let items = if composition {
+                composition_items(&mut tx, &target, query, action, remaining).await?
+            } else {
+                match action {
+                    BuildControlAction::Rebuild | BuildControlAction::Wipe => {
+                        results(&mut tx, &prpa, &target, query, action, remaining).await?
+                    }
+                    _ => jobs(&mut tx, &prpa, &target, query, action, remaining).await?,
                 }
-                _ => jobs(&mut tx, &prpa, &target, query, action, remaining).await?,
             };
             remaining = check_limit(remaining, items.len())?;
             if !items.is_empty() {
@@ -268,7 +285,8 @@ pub(super) async fn preview(
         project: query.project.clone(),
         project_id,
         code: query.code.clone(),
-        lastbuild: query.code.is_some() && query.lastbuild,
+        lastbuild: !composition && query.code.is_some() && query.lastbuild,
+        composition,
         targets,
     })
 }
@@ -277,6 +295,41 @@ fn check_limit(remaining: usize, selected: usize) -> Result<usize, BackendError>
     remaining
         .checked_sub(selected)
         .ok_or_else(BackendError::build_control_too_large)
+}
+
+async fn composition_items(
+    conn: &mut PgConnection,
+    target: &Target,
+    query: &BuildControlQuery,
+    action: BuildControlAction,
+    remaining: usize,
+) -> Result<Vec<PlannedItem>, BackendError> {
+    let units = composition_selection(conn, target, query).await?;
+    if action == BuildControlAction::Rebuild {
+        check_limit(remaining, units.len())?;
+        return Ok(units
+            .into_iter()
+            .map(|(package, status)| PlannedItem::Result {
+                package,
+                code: status.code,
+                last: None,
+                success: None,
+            })
+            .collect());
+    }
+    let selected = composition_jobs(conn, target, &units).await?;
+    check_limit(remaining, selected.len())?;
+    selected
+        .into_iter()
+        .map(|(package, job)| {
+            Ok(PlannedItem::Job {
+                package,
+                job_id: job.job.id,
+                attempt: job.job.attempt,
+                state: PlannedJobState::from_db(job.state)?,
+            })
+        })
+        .collect()
 }
 
 async fn results(

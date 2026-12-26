@@ -76,6 +76,9 @@ pub struct DispatcherSettings {
     /// Rollout, parameters, and telemetry retention settings for resource sizing.
     #[serde(default)]
     pub sizing: SizingSettings,
+    /// Concurrent Yocto jobs per trust domain.
+    #[serde(default)]
+    pub yocto: DispatcherYoctoConfig,
     /// Signing and verification keys for worker capability tokens.
     pub capability: CapabilityIssuerConfig,
     /// TLS settings for the worker listener, if it terminates TLS.
@@ -83,6 +86,35 @@ pub struct DispatcherSettings {
     /// Allowlist for dispatching pesign repackage jobs.
     #[serde(default)]
     pub pesign: PesignPolicy,
+}
+
+/// Dispatcher limits for the dedicated Yocto lane.
+#[derive(Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct DispatcherYoctoConfig {
+    /// Concurrent live Yocto jobs per write domain.
+    pub domain_concurrency: YoctoDomainConcurrency,
+}
+
+/// Positive concurrency caps, selected by exact write-domain name.
+#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct YoctoDomainConcurrency {
+    /// Concurrent jobs in a domain without an override.
+    pub default: NonZeroU32,
+    /// Concurrent jobs permitted in each named trust domain.
+    pub overrides: BTreeMap<String, NonZeroU32>,
+}
+
+impl Default for YoctoDomainConcurrency {
+    fn default() -> Self {
+        Self {
+            default: NonZeroU32::MIN,
+            overrides: BTreeMap::new(),
+        }
+    }
 }
 
 impl DispatcherSettings {

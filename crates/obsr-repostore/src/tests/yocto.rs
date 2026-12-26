@@ -13,7 +13,7 @@ use obsr_db::yocto::results::{
 };
 use obsr_db::yocto::tasks::{self, Completion, TaskKind};
 use obsr_filestore::VolumePath;
-use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName};
+use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName, ResourceTelemetry};
 use obsr_model::yocto::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoPackageKind,
     YoctoPlanOutput, YoctoPlanUnit, YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
@@ -160,6 +160,7 @@ impl Composition {
                 version: YoctoSchemaVersion::V1,
                 plan_id,
                 mode: YoctoJobMode::Batch,
+                mode_reason: None,
                 execution: Some(obsr_db::testing::yocto_execution()),
                 inputs: Vec::new(),
                 ignore_sstate: Vec::new(),
@@ -185,7 +186,9 @@ impl Composition {
                  lease_id = nextval('build_job_lease_seq'),
                  lease_expires_at = clock_timestamp() + interval '5 minutes',
                  session_id = 'session', worker_id = 'worker', host_arch = arch,
-                 dispatched_at = clock_timestamp()
+                 dispatched_at = clock_timestamp(), started_at = NULL, finished_at = NULL,
+                 manifest = NULL, manifest_digest = NULL, committed_lease_id = NULL,
+                 committed_at = NULL
              WHERE id = $1 AND kind = 'yocto_build' AND state = 'scheduled'
                  AND attempt < max_attempts RETURNING attempt, lease_id",
         )
@@ -659,6 +662,82 @@ async fn mixed_batch_publishes_only_confirmed_artifacts_without_touching_full() 
     assert!(!fixture.seal(lease)?.try_exists()?);
     assert_eq!(fixture.results().await?, results);
     assert_eq!(fixture.counts().await?, (3, 1, 3, 1));
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn typed_commit_without_runner_output_handles_badhost_and_terminal_failure()
+-> anyhow::Result<()> {
+    let mut fixture = Composition::start().await?;
+    let plan = fixture.install(vec![planned("foo", A, &[])]).await?;
+    let first = fixture.schedule(plan, &["foo".parse()?]).await?;
+    let mut request = fixture
+        .stage(
+            first,
+            BuildOutcome::BadHost,
+            Vec::new(),
+            &[],
+            &[("logfile", b"host failed")],
+        )
+        .await;
+    request.yocto_output = None;
+    assert_eq!(
+        settlement(fixture.commit(first, &request).await).await,
+        CommitResponse::Accepted,
+    );
+    assert_eq!(fixture.job_state(first).await?, BuildJobState::Scheduled);
+    assert!(!fixture.import().await?);
+    assert!(!fixture.seal(first)?.try_exists()?);
+
+    let next = fixture.dispatch(first.job.id).await?;
+    assert_eq!(
+        fixture.commit(first, &request).await.status(),
+        StatusCode::CONFLICT
+    );
+    let mut request = fixture
+        .stage(
+            next,
+            BuildOutcome::Succeeded,
+            Vec::new(),
+            &[],
+            &[("logfile", b"executor failed")],
+        )
+        .await;
+    request.yocto_output = None;
+    assert_eq!(
+        fixture.commit(next, &request).await.status(),
+        StatusCode::BAD_REQUEST,
+    );
+    request.outcome = BuildOutcome::Failed;
+    request.files.push(file(ARTIFACT, b"unproven artifact"));
+    assert_eq!(
+        fixture.commit(next, &request).await.status(),
+        StatusCode::BAD_REQUEST,
+    );
+    request.files.retain(|file| file.name == "logfile");
+    request.telemetry = Some(ResourceTelemetry {
+        main_wall_ms: Some(75),
+        ..ResourceTelemetry::default()
+    });
+    assert_eq!(
+        settlement(fixture.commit(next, &request).await).await,
+        CommitResponse::Accepted,
+    );
+    assert_eq!(fixture.job_state(next).await?, BuildJobState::Failed);
+    assert!(!fixture.import().await?);
+    assert_eq!(
+        std::fs::read(fixture.seal(next)?.join("files/logfile"))?,
+        b"executor failed",
+    );
+    let observation: Option<i64> = sqlx::query_scalar(
+        "SELECT main_wall_ms FROM build_resource_telemetry WHERE job_id = $1 AND attempt = $2",
+    )
+    .bind(next.job.id.get())
+    .bind(i32::try_from(next.job.attempt.get())?)
+    .fetch_one(fixture.repo.db().pool())
+    .await?;
+    assert_eq!(observation, Some(75));
     fixture.repo.close().await;
     Ok(())
 }

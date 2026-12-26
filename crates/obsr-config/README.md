@@ -470,6 +470,18 @@ defaults; the ranges are inclusive.
 
 `max_lifetime` must be at least `idle_timeout`.
 
+## Yocto batch limits
+
+When `scheduler.yocto` is configured, `max_batch_rounds` (default `3`)
+limits automatic batch waves for an unchanged context. `download_probe_concurrency`
+(default `16`) limits concurrent download lookups per target check. `fetch_attempts`
+(default `3`) limits lease attempts for a plan's single Fetch task.
+
+`dispatcher.yocto.domain_concurrency.default` limits concurrently leased Yocto
+jobs to `1` per write domain by default. Set positive overrides in
+`dispatcher.yocto.domain_concurrency.overrides`, keyed by exact domain name.
+Workers advertising `yocto` do not receive ordinary package jobs.
+
 ## Validation and schemas
 
 ```sh

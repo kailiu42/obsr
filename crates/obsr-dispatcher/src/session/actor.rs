@@ -5,7 +5,7 @@ use std::time::Duration;
 use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease,
-    PgBuildJobs,
+    PgBuildJobs, YoctoClaim,
 };
 use obsr_db::build::reservations;
 use obsr_db::build::workers::{
@@ -13,13 +13,14 @@ use obsr_db::build::workers::{
 };
 use obsr_db::lease::Claim;
 use obsr_db::wakeup::{Topic, WakeupBus};
-use obsr_model::types::{ExecutionClass, JobId, ResourceVector, SizingMode};
+use obsr_db::yocto::results;
+use obsr_model::types::{ExecutionClass, JobId, ResourceGrant, ResourceVector, SizingMode};
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Response;
 use obsr_proto::worker::v1::{
     self as wire, AssignJob, CancelJob, Drain, Heartbeat, JobFinished, JobProgress, JobStarted,
     LeaseRenewed, Ready, RejectJob, RejectReason, SessionRequest, SessionResponse, SlotState,
-    Sysrq, UpgradeRequired, Welcome, YoctoTask,
+    Sysrq, UpgradeRequired, Welcome,
 };
 use obsr_proto::{
     PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION,
@@ -33,11 +34,12 @@ use tonic::{Status, Streaming};
 use uuid::Uuid;
 
 use crate::auth::Identity;
-use crate::dispatch::{Admission, ClaimResult, Scan, SessionClaims};
+use crate::dispatch::{Admission, ClaimResult, Offer, Scan, SessionClaims};
 use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
+use crate::matching::JobLane;
 use crate::wakeup::{self, Hint};
-use crate::{Gateway, capability, logs, matching, pesign, unavailable};
+use crate::{Gateway, capability, logs, matching, pesign, unavailable, yocto};
 
 use super::worker_build;
 
@@ -297,9 +299,9 @@ struct YoctoProgress {
 }
 
 impl YoctoProgress {
-    fn new(task: &YoctoTask) -> Self {
+    fn new(units: impl IntoIterator<Item = String>) -> Self {
         Self {
-            units: task.units.iter().cloned().collect(),
+            units: units.into_iter().collect(),
             latest: None,
         }
     }
@@ -368,9 +370,14 @@ impl Actor<'_> {
                                 || !lease::fits(required, self.free)
                         })
                     {
-                        self.release(claim.item.lease, None).await?;
+                        self.release(claim.lease(), None).await?;
                     } else {
-                        self.assign(claim, admission).await?;
+                        match claim {
+                            Offer::Package(claim) => self.assign(claim, admission).await?,
+                            Offer::Yocto(claim, grant) => {
+                                self.assign_yocto(claim, admission, grant).await?;
+                            }
+                        }
                     }
                 }
             }
@@ -615,8 +622,6 @@ impl Actor<'_> {
         if resumes.len() == 0 {
             return Ok(());
         }
-        // This repository read only returns package leases. A Yocto lease,
-        // even on the same worker, must not reach the XML handover path.
         let owned: HashSet<_> = {
             let mut conn = self
                 .gateway
@@ -668,6 +673,9 @@ impl Actor<'_> {
         &self,
         previous: JobLease,
     ) -> Result<Result<Assignment, CancelMode>, Status> {
+        if JobLane::for_worker(&self.profile) == JobLane::Yocto {
+            return self.hand_over_yocto(previous).await;
+        }
         let followup = pesign::for_attempt(self.gateway, previous.job)
             .await?
             .is_some();
@@ -783,6 +791,102 @@ impl Actor<'_> {
         }))
     }
 
+    async fn hand_over_yocto(
+        &self,
+        previous: JobLease,
+    ) -> Result<Result<Assignment, CancelMode>, Status> {
+        if !self.supports_yocto() {
+            return Ok(Err(CancelMode::Discard));
+        }
+        let mut tx = self
+            .gateway
+            .0
+            .db
+            .pool()
+            .begin()
+            .await
+            .map_err(unavailable)?;
+        let current = |job: &obsr_db::build::jobs::YoctoBuildJob| {
+            job.job == previous.job && job.lease_id == Some(previous.lease_id)
+        };
+        let Some(job) = PgBuildJobs
+            .yocto_job(&mut tx, previous.job.id)
+            .await
+            .map_err(unavailable)?
+            .filter(current)
+        else {
+            return Ok(Err(CancelMode::Discard));
+        };
+        if let Some(mode) = job.cancel_mode {
+            return Ok(Err(mode));
+        }
+        let (Some(phase), Some(execution)) = (
+            Phase::from_active_state(job.state),
+            job.task_spec.execution.as_ref(),
+        ) else {
+            return Ok(Err(CancelMode::Discard));
+        };
+        let Some(context) = PgBuildJobs
+            .retry_context(&mut tx, previous.job)
+            .await
+            .map_err(unavailable)?
+            .filter(|context| {
+                JobLane::Yocto.admit(&context.policy, &self.profile).is_ok()
+                    && self.profile.build_arches.contains(&context.arch)
+            })
+        else {
+            return Ok(Err(CancelMode::Discard));
+        };
+        if context.grant.execution_class != matching::execution_class(&self.profile) {
+            return Ok(Err(CancelMode::Discard));
+        }
+        let handed = match PgBuildJobs
+            .hand_over(
+                &mut tx,
+                previous,
+                &self.session_id,
+                self.gateway.0.settings.lease_duration.as_std(),
+            )
+            .await
+        {
+            Ok(handed) => handed,
+            Err(BuildError::Fenced) => {
+                let mode = PgBuildJobs
+                    .yocto_job(&mut tx, previous.job.id)
+                    .await
+                    .map_err(unavailable)?
+                    .filter(current)
+                    .and_then(|job| job.cancel_mode)
+                    .unwrap_or(CancelMode::Discard);
+                return Ok(Err(mode));
+            }
+            Err(error) => return Err(unavailable(error)),
+        };
+        let grants = capability::Grants::yocto(
+            self.gateway,
+            &self.profile.worker_id,
+            handed.lease,
+            handed.lease_expires_at,
+            execution,
+        )?;
+        let units = results::job_units(&mut tx, previous.job.id)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(Ok(Assignment {
+            lease: handed.lease,
+            deadline: handed.lease_expires_at,
+            grants,
+            phase,
+            sent_assign: false,
+            cancel: None,
+            last_seen: None,
+            progress: Some(Box::new(YoctoProgress::new(
+                units.into_iter().map(|member| member.unit.into()),
+            ))),
+        }))
+    }
+
     fn supports_project_boot(&self) -> bool {
         self.profile.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION
             && self.profile.execution_class == Some(ExecutionClass::Kvm)
@@ -849,7 +953,6 @@ impl Actor<'_> {
             return Ok(());
         };
         let capability_token = grants.issue(self.gateway)?;
-        let resource_grant = admission.grant();
         let message = AssignJob {
             job_id: wire_id(lease.job.id),
             attempt: lease.job.attempt.get(),
@@ -858,15 +961,7 @@ impl Actor<'_> {
             job_name,
             buildinfo: buildinfo.into_bytes(),
             capability_token,
-            grant: resource_grant.map(|grant| wire::ResourceGrant {
-                jobs: grant.jobs,
-                cpu_limit_millis: grant.cpu_limit_millis,
-                charged: Some(wire::ResourceVector {
-                    cpu_millis: grant.charged.cpu_millis,
-                    memory_bytes: grant.charged.memory_bytes,
-                    disk_bytes: grant.charged.disk_bytes,
-                }),
-            }),
+            grant: admission.grant().map(wire_grant),
             yocto_task: None,
         };
         self.offer(
@@ -886,21 +981,84 @@ impl Actor<'_> {
         .await
     }
 
+    async fn assign_yocto(
+        &mut self,
+        claim: Claim<YoctoClaim>,
+        admission: Admission,
+        grant: ResourceGrant,
+    ) -> Result<(), Status> {
+        let lease = claim.item.lease;
+        let deadline = claim.lease_expires_at;
+        let view = {
+            let mut conn = self
+                .gateway
+                .0
+                .db
+                .pool()
+                .acquire()
+                .await
+                .map_err(unavailable)?;
+            PgBuildJobs.yocto_assignment(&mut conn, lease).await
+        };
+        let prepared = match view {
+            Ok(Some(view)) => (|| {
+                let grants = capability::Grants::yocto(
+                    self.gateway,
+                    &self.profile.worker_id,
+                    lease,
+                    deadline,
+                    view.task_spec.execution.as_ref()?,
+                )
+                .ok()?;
+                let token = grants.issue(self.gateway).ok()?;
+                let task = yocto::assemble(view).ok()?;
+                Some((task, grants, token))
+            })(),
+            Ok(None) => return Ok(()),
+            Err(BuildError::InvalidInput) => None,
+            Err(error) => return Err(unavailable(error)),
+        };
+        let Some((task, grants, capability_token)) = prepared else {
+            tracing::warn!(job = ?lease.job, "invalid Yocto assignment data");
+            self.release(lease, Some(RejectReason::InvalidGrant))
+                .await?;
+            return Ok(());
+        };
+        let progress = Some(Box::new(YoctoProgress::new(task.units.iter().cloned())));
+        self.offer(
+            AssignJob {
+                job_id: wire_id(lease.job.id),
+                attempt: lease.job.attempt.get(),
+                lease_id: lease.lease_id.get(),
+                lease_expires_at: wire_time(deadline)?,
+                job_name: claim.item.job_name,
+                capability_token,
+                grant: Some(wire_grant(grant)),
+                yocto_task: Some(task),
+                buildinfo: Vec::new(),
+            },
+            Assignment {
+                lease,
+                deadline,
+                grants,
+                phase: Phase::Assigned,
+                sent_assign: true,
+                cancel: None,
+                last_seen: None,
+                progress,
+            },
+            admission,
+        )
+        .await
+    }
+
     async fn offer(
         &mut self,
         message: AssignJob,
-        mut assignment: Assignment,
+        assignment: Assignment,
         admission: Admission,
     ) -> Result<(), Status> {
         let lease = assignment.lease;
-        if let Some(task) = &message.yocto_task {
-            if !self.supports_yocto() || !message.buildinfo.is_empty() {
-                self.release(lease, Some(RejectReason::InvalidGrant))
-                    .await?;
-                return Ok(());
-            }
-            assignment.progress = Some(Box::new(YoctoProgress::new(task)));
-        }
         self.assignments.insert(lease.job.id, assignment);
         self.free = admission
             .grant()
@@ -1222,21 +1380,32 @@ impl Actor<'_> {
             .acquire()
             .await
             .map_err(BuildError::from)?;
-        let location = PgBuildJobs.locate(&mut conn, id).await?;
+        let location = if assignment.progress.is_some() {
+            PgBuildJobs
+                .yocto_job(&mut conn, id)
+                .await?
+                .filter(|location| {
+                    location.job == job && location.lease_id == Some(assignment.lease.lease_id)
+                })
+                .map(|location| (location.state, location.cancel_mode))
+        } else {
+            PgBuildJobs
+                .locate(&mut conn, id)
+                .await?
+                .filter(|location| location.job == job)
+                .map(|location| (location.state, location.cancel_mode))
+        };
         drop(conn);
         self.claims.db_succeeded();
-        let Some(location) = location.filter(|location| location.job == job) else {
+        let Some((state, cancel)) = location else {
             return Ok(false);
         };
-        if let Some(mode) = location.cancel_mode {
+        if let Some(mode) = cancel {
             self.notify_cancel(job, mode).await?;
             return Ok(false);
         }
         Ok(assignment.cancel.is_none()
-            && matches!(
-                location.state,
-                BuildJobState::Dispatched | BuildJobState::Building
-            ))
+            && matches!(state, BuildJobState::Dispatched | BuildJobState::Building))
     }
 }
 
@@ -1261,6 +1430,18 @@ fn wire_id(id: JobId) -> u64 {
 
 fn wire_time(time: OffsetDateTime) -> Result<u64, Status> {
     u64::try_from(time.unix_timestamp()).map_err(unavailable)
+}
+
+fn wire_grant(grant: ResourceGrant) -> wire::ResourceGrant {
+    wire::ResourceGrant {
+        jobs: grant.jobs,
+        cpu_limit_millis: grant.cpu_limit_millis,
+        charged: Some(wire::ResourceVector {
+            cpu_millis: grant.charged.cpu_millis,
+            memory_bytes: grant.charged.memory_bytes,
+            disk_bytes: grant.charged.disk_bytes,
+        }),
+    }
 }
 
 async fn send(outbox: &Outbox, message: Response) -> Result<(), Status> {
@@ -1296,10 +1477,7 @@ mod tests {
     #[test]
     fn yocto_protocol_progress_only_keeps_new_samples_for_assigned_units_and_lease() {
         let lease = lease::from_wire(1, 2, 3).unwrap();
-        let mut progress = YoctoProgress::new(&YoctoTask {
-            units: vec!["root".into(), "dependency".into()],
-            ..YoctoTask::default()
-        });
+        let mut progress = YoctoProgress::new(["root".to_owned(), "dependency".to_owned()]);
         let first = JobProgress {
             job_id: 1,
             attempt: 2,

@@ -126,6 +126,7 @@ allowed-dependencies = [
     "obsr-db",
     "obsr-solv",
     "obsr-buildrecipe",
+    "obsr-proto",
     "obsr-sizing",
     "obsr-storage-client",
     "obsr-yocto",

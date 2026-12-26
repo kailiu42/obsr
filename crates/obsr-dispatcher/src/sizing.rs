@@ -112,6 +112,14 @@ impl Snapshot {
         candidates: &[PricedCandidate],
         params: &SizingParams,
     ) -> PageSnapshot<'_> {
+        self.for_candidates(candidates.iter(), params)
+    }
+
+    pub(crate) fn for_candidates<'a, P: 'a>(
+        &self,
+        candidates: impl ExactSizeIterator<Item = &'a PricedCandidate<P>>,
+        params: &SizingParams,
+    ) -> PageSnapshot<'_> {
         if self.mode == SizingMode::Off {
             return PageSnapshot {
                 medians: self.medians.as_deref(),
@@ -123,7 +131,6 @@ impl Snapshot {
                 .load
                 .and_then(|load| load.cluster(candidates.len() as u64, params.static_defaults().0)),
             max_tail: candidates
-                .iter()
                 .filter_map(|candidate| candidate.tail_seconds)
                 .max()
                 .unwrap_or(0),
@@ -205,9 +212,9 @@ impl Sizing {
         }
     }
 
-    pub(crate) fn quote(
+    pub(crate) fn quote<P>(
         &self,
-        candidate: &PricedCandidate,
+        candidate: &PricedCandidate<P>,
         worker: &WorkerHello,
         mode: SizingMode,
         dimensions: RetryDimensions,
@@ -351,9 +358,9 @@ impl Sizing {
         Some((record, duration_ms))
     }
 
-    fn legacy_fits(
+    fn legacy_fits<P>(
         &self,
-        candidate: &PricedCandidate,
+        candidate: &PricedCandidate<P>,
         worker: &WorkerHello,
         actual: ResourceGrant,
         input: &PriceInput<'_>,

@@ -254,6 +254,16 @@
             }
           ],
           "description": "TLS settings for the worker listener, if it terminates TLS."
+        },
+        "yocto": {
+          "$ref": "#/$defs/DispatcherYoctoConfig",
+          "default": {
+            "domain_concurrency": {
+              "default": 1,
+              "overrides": {}
+            }
+          },
+          "description": "Concurrent Yocto jobs per trust domain."
         }
       },
       "required": [
@@ -286,6 +296,21 @@
         "cert_file",
         "key_file"
       ],
+      "type": "object"
+    },
+    "DispatcherYoctoConfig": {
+      "additionalProperties": false,
+      "description": "Dispatcher limits for the dedicated Yocto lane.",
+      "properties": {
+        "domain_concurrency": {
+          "$ref": "#/$defs/YoctoDomainConcurrency",
+          "default": {
+            "default": 1,
+            "overrides": {}
+          },
+          "description": "Concurrent live Yocto jobs per write domain."
+        }
+      },
       "type": "object"
     },
     "Duration": {
@@ -528,6 +553,30 @@
           "maximum": 2147483647,
           "minimum": 1,
           "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "YoctoDomainConcurrency": {
+      "additionalProperties": false,
+      "description": "Positive concurrency caps, selected by exact write-domain name.",
+      "properties": {
+        "default": {
+          "default": 1,
+          "description": "Concurrent jobs in a domain without an override.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "overrides": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "default": {},
+          "description": "Concurrent jobs permitted in each named trust domain.",
+          "type": "object"
         }
       },
       "type": "object"

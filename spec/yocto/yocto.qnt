@@ -1,7 +1,7 @@
 module yocto_bounds {
-  type Config = { packages: int, contexts: int, faults: int, attempts: int, modes: Set[str] }
-  pure val TLC: Config = { packages: 2, contexts: 2, faults: 2, attempts: 2, modes: Set("batch", "precise") }
-  pure val SIM: Config = { packages: 3, contexts: 3, faults: 4, attempts: 2, modes: Set("batch", "precise") }
+  type Config = { packages: int, contexts: int, faults: int, attempts: int, maxRounds: int, modes: Set[str] }
+  pure val TLC: Config = { packages: 2, contexts: 2, faults: 2, attempts: 2, maxRounds: 3, modes: Set("batch", "precise") }
+  pure val SIM: Config = { packages: 3, contexts: 3, faults: 4, attempts: 2, maxRounds: 3, modes: Set("batch", "precise") }
 }
 
 module yocto_core {
@@ -28,6 +28,7 @@ module yocto_core {
   type State = {
     context: int, pending: bool, epoch: int, planner: Planner, nextPlanner: int, plan: Plan, previousPlan: Plan,
     jobs: int -> Job, lastSettled: Job, nextJob: int, settleSeq: int, results: int -> Result,
+    batchRounds: int -> int,
     failures: Set[int], equivalent: Set[int], broken: int, merged: Set[(int, int)], faults: int,
     audit: Audit, blockedBefore: Set[int], observed: Set[str],
   }
@@ -62,7 +63,8 @@ module yocto_core {
   pure def initial(c: Config, failures: Set[int], equivalent: Set[int], broken: int): State = {
     context: 1, pending: true, epoch: 1, planner: noPlanner, nextPlanner: 1, plan: noPlan, previousPlan: noPlan,
     jobs: Map(), lastSettled: noJob, nextJob: 1, settleSeq: 0,
-    results: units(c).mapBy(_ => noResult), failures: failures, equivalent: equivalent,
+    results: units(c).mapBy(_ => noResult), batchRounds: 1.to(c.contexts).mapBy(_ => 0),
+    failures: failures, equivalent: equivalent,
     broken: broken, merged: Set(), faults: 0,
     audit: { fenced: true, monotone: true, successProven: true, once: true, completeImport: true, edges: true, held: true },
     blockedBefore: Set(), observed: Set(),
@@ -120,12 +122,17 @@ module yocto_core {
     })
   pure def readyUnits(x: State, c: Config, bug: str): Set[int] =
     actionables(x, c, bug).filter(p => deps(p).forall(d => ownStatus(x, d, bug) == "succeeded"))
+  pure def batchLimit(x: State, c: Config): bool =
+    if (x.plan.context == 0) false else x.batchRounds.get(x.plan.context) >= c.maxRounds
+  pure def nonconverging(x: State, c: Config, bug: str, p: int): bool =
+    c.modes == Set("batch") and batchLimit(x, c) and actionables(x, c, bug).contains(p)
   pure def plannerActive(x: State): bool = x.planner.attempt != 0
   pure def queueReady(x: State): bool =
     x.plan.generation > 0 and x.plan.settledAt == x.settleSeq and not(x.plan.dispatched)
   pure def quietIn(x: State, c: Config, bug: str): bool =
     not(x.pending or plannerActive(x)) and x.jobs.keys().size() == 0 and
-      (not(queueReady(x)) or actionables(x, c, bug).size() == 0)
+      (not(queueReady(x)) or actionables(x, c, bug).size() == 0 or
+        (c.modes == Set("batch") and batchLimit(x, c)))
 
   pure def request(x: State, bug: str): State =
     if (bug == "coalesce_into_running" and x.planner.status == "running") x
@@ -190,11 +197,13 @@ module yocto_core {
     val noHeld = members.forall(p => ownStatus(x, p, "none") != "failed")
     observe({ ...x, jobs: created,
       nextJob: nextId + (if (mode == "batch") 1 else members.size()),
+      batchRounds: if (mode == "batch") x.batchRounds.set(x.plan.context, x.batchRounds.get(x.plan.context) + 1)
+        else x.batchRounds,
       plan: x.plan.with("dispatched", true), audit: x.audit.with("held", x.audit.held and noHeld),
     }, "switch", x.lastSettled.mode == "precise" and mode == "batch")
   }
   pure def canEnqueue(x: State, mode: str, c: Config, bug: str): bool =
-    c.modes.contains(mode) and queueReady(x) and (
+    c.modes.contains(mode) and (mode != "batch" or not(batchLimit(x, c))) and queueReady(x) and (
       x.jobs.keys().size() == 0 or
       (bug == "runnable_key_only" and mode == "batch" and x.jobs.keys().forall(i =>
         x.jobs.get(i).mode == "batch" and not(runnableStates.contains(x.jobs.get(i).status)))) or
@@ -298,7 +307,7 @@ module yocto_core {
     else if (e.kind == "ReplayPlan") x.plan.generation > 1 and a == x.epoch
     else if (e.kind == "EnqueueBatch") epoch and canEnqueue(x, "batch", c, bug) and actionables(x, c, bug).size() > 0
     else if (e.kind == "EnqueueWave") epoch and canEnqueue(x, "precise", c, bug) and readyUnits(x, c, bug).size() > 0
-    else if (e.kind == "Claim") live and j.status == "scheduled"
+    else if (e.kind == "Claim") live and j.status == "scheduled" and j.attempt < c.attempts
     else if (e.kind == "BuildUnit") canBuild
     else if (e.kind == "BeginSigning") building and j.built.keys() == j.units
     else if (e.kind == "Commit") live and Set("building", "signing").contains(j.status) and not(j.crashed) and
@@ -306,9 +315,12 @@ module yocto_core {
     else if (e.kind == "DuplicateCommit") j.id != 0 and Set("finished", "done").contains(j.status) and a == j.attempt
     else if (e.kind == "Import") j.id != 0 and Set("finished", "done").contains(j.status) and a == j.attempt
     else if (e.kind == "ImportInvalid") fault and live and j.status == "finished" and a == j.attempt
-    else if (e.kind == "SettleLost") live and epoch and Set("cancelled", "failed").contains(j.status)
+    else if (e.kind == "SettleLost") live and epoch and (Set("cancelled", "failed").contains(j.status)
+      or (j.status == "scheduled" and j.attempt == c.attempts))
     else if (e.kind == "WorkerCrash") fault and live and Set("dispatched", "building", "signing").contains(j.status) and not(j.crashed)
     else if (e.kind == "Reap") live and j.crashed and Set("dispatched", "building").contains(j.status) and j.attempt < c.attempts
+    else if (e.kind == "BadHost") fault and building and j.attempt == a
+    else if (e.kind == "ResourceRetry") fault and building and j.attempt < c.attempts and j.attempt == a
     else if (e.kind == "GiveUp") live and j.crashed and (j.status == "signing" or j.attempt == c.attempts)
     else if (e.kind == "Cancel") fault and live and activeStates.contains(j.status)
     else if (e.kind == "TransientFail") fault and canBuild
@@ -364,11 +376,17 @@ module yocto_core {
     else if (e.kind == "ImportInvalid") spend(move(x, j, j.with("status", "failed")))
     else if (e.kind == "SettleLost") {
       if (bug == "lost_job_unsettled") x.with("jobs", retainJobs(x, j))
-      else fenced(settlement(x, j, j.units.mapBy(i =>
-        { actual: j.expected.get(i), outcome: "failed", exceptional: true }), j.units, false, bug), a == x.epoch)
+      else {
+        val terminal = if (j.status == "scheduled") j.with("status", "failed") else j
+        val lost = settlement(move(x, j, terminal), terminal, j.units.mapBy(i =>
+          { actual: j.expected.get(i), outcome: "failed", exceptional: true }), j.units, false, bug)
+        fenced(lost, a == x.epoch)
+      }
     }
     else if (e.kind == "WorkerCrash") spend(move(x, j, j.with("crashed", true)))
     else if (e.kind == "Reap") move(x, j, { ...j, status: "scheduled", crashed: false, built: Map() })
+    else if (e.kind == "BadHost" or e.kind == "ResourceRetry")
+      spend(move(x, j, { ...j, status: "scheduled", built: Map() }))
     else if (e.kind == "GiveUp") move(x, j, { ...j, status: "cancelled", crashed: false })
     else if (e.kind == "Cancel") spend(move(x, j, { ...j, status: "cancelled", crashed: false }))
     else if (e.kind == "TransientFail") spend(build(x, j, a, true))
@@ -379,7 +397,8 @@ module yocto_core {
     else if (e.kind == "Retry") {
       val r = x.results.get(a)
       val reset = { ...r, actual: noSignature, outcome: "none", exceptional: false, lastSuccess: noSignature }
-      spend(request(x.with("results", x.results.set(a, reset)), bug))
+      val rounds = if (x.plan.context == 0) x.batchRounds else x.batchRounds.set(x.plan.context, 0)
+      spend(request({ ...x, results: x.results.set(a, reset), batchRounds: rounds }, bug))
     }
     else if (e.kind == "Reopen" and bug == "reopen_done_job") {
       val reopened = { ...j, status: "scheduled", settled: false, built: Map(), applied: Set() }
@@ -407,7 +426,8 @@ module yocto_core {
   pure def s7(x: State, c: Config, bug: str): bool = not(quietIn(x, c, bug)) or (
     x.plan.context == x.context and units(c).forall(p => {
       val exceptional = x.results.get(p).exceptional or deps(p).exists(d => x.results.get(d).exceptional)
-      exceptional or (expected(x, p) == signatureOf(x, x.context, p) and classifyIn(x, p, bug) == referenceIn(x, p))
+      exceptional or nonconverging(x, c, bug, p) or
+        (expected(x, p) == signatureOf(x, x.context, p) and classifyIn(x, p, bug) == referenceIn(x, p))
     }))
   pure def s8(x: State): bool = x.audit.edges
   pure def s9(x: State): bool = x.audit.held
@@ -451,6 +471,8 @@ module yocto_model {
   action SettleLostBy(j: int, epoch: int): bool = takeEvent(ev("SettleLost", j, epoch))
   action SettleLostAt(j: int): bool = SettleLostBy(j, s.epoch)
   action ReapAt(j: int): bool = takeEvent(jobEv("Reap", j))
+  action BadHostAt(j: int, a: int): bool = takeEvent(ev("BadHost", j, a))
+  action ResourceRetryAt(j: int, a: int): bool = takeEvent(ev("ResourceRetry", j, a))
   action GiveUpAt(j: int): bool = takeEvent(jobEv("GiveUp", j))
   action NewCommitAt = takeEvent(act("NewCommit"))
   action UnihashChangeAt(p: int): bool = takeEvent(at("UnihashChange", p))
@@ -481,6 +503,8 @@ module yocto_model {
   action ImportInvalid = { nondet j = s.jobs.keys().oneOf() ImportInvalidAt(j, s.jobs.get(j).attempt) }
   action SettleLost = { nondet j = s.jobs.keys().oneOf() SettleLostAt(j) }
   action Reap = { nondet j = s.jobs.keys().oneOf() ReapAt(j) }
+  action BadHost = { nondet j = s.jobs.keys().oneOf() BadHostAt(j, s.jobs.get(j).attempt) }
+  action ResourceRetry = { nondet j = s.jobs.keys().oneOf() ResourceRetryAt(j, s.jobs.get(j).attempt) }
   action GiveUp = { nondet j = s.jobs.keys().oneOf() GiveUpAt(j) }
   action WorkerCrash = { nondet j = s.jobs.keys().oneOf() WorkerCrashAt(j) }
   action TransientFail = {
@@ -497,9 +521,10 @@ module yocto_model {
     StartPlan, CommitPlan, ReapPlan, IngestPlan, EnqueueBatch, EnqueueWave,
     Claim, BuildUnit, BeginSigning, Commit, Import, ImportInvalid, SettleLost, Reap, GiveUp,
     NewCommitAt, UnihashChangeAt(1), WorkerCrash, PlannerCrashAt, LeaderFailoverAt,
-    TransientFail, Cancel, Retry, Idle,
+    TransientFail, Cancel, Retry, BadHost, ResourceRetry, Idle,
   }
-  def classify(p: int): str = classifyIn(s, p, BUG)
+  def classify(p: int): str =
+    if (quietIn(s, C, BUG) and nonconverging(s, C, BUG, p)) "failed" else classifyIn(s, p, BUG)
   def reference(p: int): str = referenceIn(s, p)
   def signature(context: int, p: int): int = signatureOf(s, context, p)
   val quiet = quietIn(s, C, BUG)
@@ -517,7 +542,8 @@ module yocto_model {
   invariant yS7 = s7(s, C, BUG)
   invariant yS8 = s8(s)
   invariant yS9 = s9(s)
-  invariant safety = all { yS1, yS2, yS3, yS4, yS5, yS6, yS7, yS8, yS9 }
+  invariant yS10 = s.batchRounds.keys().forall(ctx => s.batchRounds.get(ctx) <= C.maxRounds)
+  invariant safety = all { yS1, yS2, yS3, yS4, yS5, yS6, yS7, yS8, yS9, yS10 }
 
   temporal fairAfterStart = all {
     weakFair(CommitPlan, s), weakFair(ReapPlan, s), weakFair(IngestPlan, s),
@@ -541,7 +567,9 @@ module yocto_model {
   temporal yL3 = (fair and workersEventuallyAvailable) implies eventually(always(
     s.plan.context == s.context and units(C).forall(p =>
       planBroken(s) or finalPackages.contains(classify(p)))))
-  temporal liveness = all { yL1, yL2, yL3 }
+  temporal yL4 = (fair and workersEventuallyAvailable) implies eventually(always(
+    not(canEnqueue(s, "batch", C, BUG) and actionables(s, C, BUG).size() > 0)))
+  temporal liveness = all { yL1, yL2, yL3, yL4 }
 }
 
 module yocto_tlc {

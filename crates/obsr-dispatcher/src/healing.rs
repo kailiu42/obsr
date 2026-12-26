@@ -13,7 +13,8 @@ use obsr_model::types::{
 };
 use obsr_sizing::{ClassifyInput, RetryGrant, RetryInput, RetryStop, classify, retry};
 
-use crate::{Gateway, maintenance, matching, sizing};
+use crate::matching::JobLane;
+use crate::{Gateway, maintenance, sizing};
 
 pub(crate) fn attribute(
     grant: &GrantRecord,
@@ -47,6 +48,7 @@ pub(crate) fn attribute(
 pub(crate) async fn resolution(
     g: &Gateway,
     job: JobAttempt,
+    lane: JobLane,
     grant: &GrantRecord,
     sample: &ResourceTelemetry,
 ) -> Result<Option<FailureResolution>, BuildError> {
@@ -92,7 +94,7 @@ pub(crate) async fn resolution(
     let allowed = |worker: &WorkerHello| {
         worker.build_arches.contains(&context.arch)
             && !context.badhosts.contains(&worker.worker_id)
-            && matching::admit(&context.policy, worker).is_ok()
+            && lane.admit(&context.policy, worker).is_ok()
     };
     // A worker may register after the last load sample. In that case, read
     // liveness once instead of using a snapshot that predates this attempt.

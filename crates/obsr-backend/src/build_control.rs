@@ -9,15 +9,23 @@ pub use plan::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
-use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs, notify_sysrq};
+use obsr_db::build::jobs::{
+    BuildJobRepository, ControlJob, PgBuildJobs, notify_sysrq, yocto_control_jobs,
+};
 use obsr_db::build::meta::{BuildMetaRepository, PgBuildMeta};
-use obsr_db::build::prpa_state::{PackStatusSnapshot, PgPrpaState, PrpaStateRepository};
+use obsr_db::build::prpa_state::{
+    PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository,
+};
 use obsr_db::build::{BuildError, Target};
 use obsr_db::events::{self, NewEvent};
+use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_db::yocto::{projects, results};
 use obsr_model::events::{
-    AbortMode, EventPayload, RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoWipeV1,
+    AbortMode, EventPayload, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1,
+    RepoWipeV1,
 };
 use obsr_model::types::{Arch, MultibuildName, PackageCode, ProjectName, Prpa, RepoName, SysrqKey};
+use obsr_model::yocto::YoctoRole;
 use sqlx::PgConnection;
 
 use crate::build_results::last_outcomes;
@@ -93,7 +101,8 @@ pub trait BuildControl: Send + Sync {
         plan: &BuildControlPlan,
     ) -> impl Future<Output = Result<ControlExecution, BackendError>> + Send;
 
-    /// Clears selected last-build metadata and requests a new scheduler check atomically.
+    /// Requests a scheduler rebuild. On ordinary targets this also clears selected
+    /// last-build metadata atomically. Composition units rebuild without using their sstate.
     ///
     /// # Errors
     ///
@@ -172,7 +181,29 @@ impl BuildControl for Backend {
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(BuildError::from)?;
-        for (prpa, target) in targets(&mut tx, query).await? {
+        let targets = targets(&mut tx, query).await?;
+        let composition = !targets.is_empty() && project_is_composition(&mut tx, query).await?;
+        for (prpa, target) in targets {
+            if composition {
+                let units = composition_selection(&mut tx, &target, query).await?;
+                if !units.is_empty() {
+                    if query.packages.is_empty() && query.code.is_none() {
+                        append_composition_rebuild(&mut tx, &prpa, &target, None, None).await?;
+                    } else {
+                        for unit in units.into_keys() {
+                            append_composition_rebuild(
+                                &mut tx,
+                                &prpa,
+                                &target,
+                                Some(unit),
+                                query.code.clone(),
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                continue;
+            }
             let packages = result_packages(&mut tx, &prpa, &target, query).await?;
             PgBuildMeta.delete_many(&mut tx, &target, &packages).await?;
             for package in event_packages(query, &packages) {
@@ -233,7 +264,22 @@ impl BuildControl for Backend {
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
             .await
             .map_err(BuildError::from)?;
-        for (prpa, target) in targets(&mut tx, query).await? {
+        let targets = targets(&mut tx, query).await?;
+        let composition = !targets.is_empty() && project_is_composition(&mut tx, query).await?;
+        for (prpa, target) in targets {
+            if composition {
+                let units = composition_selection(&mut tx, &target, query).await?;
+                let jobs = composition_jobs(&mut tx, &target, &units)
+                    .await?
+                    .into_iter()
+                    .map(|(package, job)| RepoAbortJob {
+                        package,
+                        job_id: job.job.id,
+                    })
+                    .collect::<Vec<_>>();
+                append_bound_abort(&mut tx, &prpa, &target, AbortMode::Kill, &jobs).await?;
+                continue;
+            }
             let packages = job_packages(&mut tx, &prpa, &target, query).await?;
             for package in event_packages(query, &packages) {
                 let mut event = RepoAbortV1::new(prpa.project().clone());
@@ -312,6 +358,102 @@ fn dedup_packages(packages: &[MultibuildName]) -> Vec<MultibuildName> {
         .into_iter()
         .cloned()
         .collect()
+}
+
+async fn project_is_composition(
+    conn: &mut PgConnection,
+    query: &BuildControlQuery,
+) -> Result<bool, BackendError> {
+    let project = PgProjects
+        .get_by_name(conn, &query.project)
+        .await?
+        .ok_or_else(BackendError::not_found)?;
+    is_composition(conn, project.id).await
+}
+
+async fn is_composition(conn: &mut PgConnection, project_id: i64) -> Result<bool, BackendError> {
+    let role = projects::by_project(conn, project_id)
+        .await
+        .map_err(|error| match error {
+            projects::YoctoProjectError::Database(error) => BuildError::Database(error),
+            error => BuildError::Database(sqlx::Error::Decode(Box::new(error))),
+        })?;
+    Ok(role.is_some_and(|project| project.role == YoctoRole::Composition))
+}
+
+async fn composition_selection(
+    conn: &mut PgConnection,
+    target: &Target,
+    query: &BuildControlQuery,
+) -> Result<BTreeMap<MultibuildName, PackageStatus>, BuildError> {
+    // Composition packstatus is the scheduler's projection of the installed
+    // plan, not a list of locally owned source packages or past build outcomes.
+    let Some(snapshot) = result_snapshot(conn, target).await? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut units = snapshot.packages;
+    let packages: BTreeSet<_> = query.packages.iter().collect();
+    units.retain(|unit, status| {
+        (packages.is_empty() || packages.contains(unit))
+            && query.code.as_ref().is_none_or(|code| code == &status.code)
+    });
+    Ok(units)
+}
+
+async fn composition_jobs(
+    conn: &mut PgConnection,
+    target: &Target,
+    units: &BTreeMap<MultibuildName, PackageStatus>,
+) -> Result<Vec<(MultibuildName, ControlJob<String>)>, BuildError> {
+    if units.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut selected = Vec::new();
+    for job in yocto_control_jobs(conn, target, None, i64::MAX).await? {
+        // A batch is cancelled once even when the query matches several of its units.
+        // Bind the event to one selected member; the internal job name is not a package.
+        let member = results::job_units(conn, job.job.id)
+            .await?
+            .into_iter()
+            .find(|member| units.contains_key(&member.unit));
+        if let Some(member) = member {
+            selected.push((member.unit, job));
+        }
+    }
+    selected
+        .sort_unstable_by(|(left, a), (right, b)| left.cmp(right).then(a.job.id.cmp(&b.job.id)));
+    Ok(selected)
+}
+
+async fn append_composition_rebuild(
+    conn: &mut PgConnection,
+    prpa: &Prpa,
+    target: &Target,
+    unit: Option<MultibuildName>,
+    code: Option<PackageCode>,
+) -> Result<(), BuildError> {
+    let mut event = RepoRebuildV1::new(prpa.project().clone());
+    event.repository = Some(prpa.repository().clone());
+    event.arch = Some(prpa.arch().clone());
+    event.repository_id = Some(target.repository_id);
+    event.package = unit;
+    event.code = code;
+    append(conn, &event).await
+}
+
+async fn append_bound_abort(
+    conn: &mut PgConnection,
+    prpa: &Prpa,
+    target: &Target,
+    mode: AbortMode,
+    jobs: &[RepoAbortJob],
+) -> Result<(), BuildError> {
+    // Keep each event bounded independently of the preview selection limit.
+    for chunk in jobs.chunks(256) {
+        let event = RepoAbortV3::new(prpa.clone(), target.repository_id, mode, chunk.to_vec());
+        append(conn, &event).await?;
+    }
+    Ok(())
 }
 
 // Returns sorted, unique package names for events and SysRq membership checks.

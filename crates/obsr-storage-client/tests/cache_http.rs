@@ -122,8 +122,21 @@ async fn planner_head(
     headers: HeaderMap,
 ) -> Response {
     assert_eq!(key.class(), CacheClass::Download);
+    head_response(&store, &key, &headers)
+}
+
+async fn internal_head(
+    State(store): State<Store>,
+    _: ServiceCaller,
+    key: CacheKey,
+    headers: HeaderMap,
+) -> Response {
+    head_response(&store, &key, &headers)
+}
+
+fn head_response(store: &Store, key: &CacheKey, headers: &HeaderMap) -> Response {
     assert_eq!(headers[header::ACCEPT_ENCODING], "identity");
-    let mut response = read_object(&store, &key);
+    let mut response = read_object(store, key);
     let headers = response.headers_mut();
     match key.path().as_str() {
         "missing-digest" => {
@@ -279,7 +292,7 @@ impl Fixture {
         let router = Router::new()
             .route(CACHE_OBJECT_PATH, get(read).put(worker_create))
             .route(CACHE_FETCH_PATH, put(fetch_create))
-            .route(CACHE_INTERNAL_PATH, get(internal_read))
+            .route(CACHE_INTERNAL_PATH, get(internal_read).head(internal_head))
             .route(CACHE_PLAN_PATH, head(planner_head))
             .route(BBSERV_PATH, get(bbserv))
             .route(
@@ -748,7 +761,7 @@ async fn only_trusted_fetch_credentials_can_ingest_downloads() {
 }
 
 #[tokio::test]
-async fn planner_download_head_returns_only_valid_metadata_and_never_follows_redirects() {
+async fn download_head_returns_only_valid_metadata_and_never_follows_redirects() {
     for protocol in Protocol::ALL {
         let fixture = Fixture::start(protocol).await;
         let planner = PlannerCacheClient::builder(&fixture.origin)
@@ -758,6 +771,7 @@ async fn planner_download_head_returns_only_valid_metadata_and_never_follows_red
             .build_planner()
             .expect("planner client");
         let credential = ServiceToken::new(fixture.file("planner-token", PLANNER_TOKEN.as_bytes()));
+        let service = ServiceToken::new(fixture.file("service", b"generic-storage-service"));
         let bytes = Bytes::from_static(b"download mirror object");
         let meta = metadata(&bytes);
         let archive = key(DOMAIN, CacheClass::Download, "sources/archive.tar");
@@ -772,6 +786,14 @@ async fn planner_download_head_returns_only_valid_metadata_and_never_follows_red
             std::iter::once(&archive)
                 .chain(&invalid)
                 .map(|key| (key.clone(), (meta.clone(), bytes.clone()))),
+        );
+        assert_eq!(
+            fixture
+                .client
+                .head_internal(&archive, &service)
+                .await
+                .expect("download in exact domain"),
+            Some(meta.clone()),
         );
         assert_eq!(
             planner
@@ -798,10 +820,24 @@ async fn planner_download_head_returns_only_valid_metadata_and_never_follows_red
                 ),
                 "{key:?}"
             );
+            assert!(matches!(
+                fixture.client.head_internal(&key, &service).await,
+                Err(CacheError::Transfer(DataPlaneError::Protocol))
+            ));
         }
         assert!(matches!(
             planner
                 .head_download(&key(DOMAIN, CacheClass::Download, "redirect"), &credential)
+                .await,
+            Err(CacheError::Transfer(DataPlaneError::Status {
+                status: StatusCode::TEMPORARY_REDIRECT,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            fixture
+                .client
+                .head_internal(&key(DOMAIN, CacheClass::Download, "redirect"), &service)
                 .await,
             Err(CacheError::Transfer(DataPlaneError::Status {
                 status: StatusCode::TEMPORARY_REDIRECT,

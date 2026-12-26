@@ -197,6 +197,25 @@ fn dispatcher_schema_checks_sizing_settings() {
 }
 
 #[test]
+fn yocto_concurrency_caps_require_positive_values() {
+    let validator = jsonschema::validator_for(&schema(Component::Dispatcher))
+        .expect("compile dispatcher schema");
+    let mut sample: Value = serde_saphyr::from_str_with_options(
+        include_str!("../samples/dispatcher.yaml"),
+        serde_saphyr::options! { strict_booleans: true },
+    )
+    .expect("parse dispatcher sample");
+    for (caps, valid) in [
+        (json!({ "overrides": { "sdk": 2 } }), true),
+        (json!({ "default": 0 }), false),
+        (json!({ "overrides": { "sdk": 0 } }), false),
+    ] {
+        sample["dispatcher"]["yocto"]["domain_concurrency"] = caps;
+        assert_eq!(validator.is_valid(&sample), valid);
+    }
+}
+
+#[test]
 fn publisher_schema_requires_positive_concurrency() {
     let publisher = schema(Component::Publisher);
     let concurrency = &publisher["$defs"]["PublisherSettings"]["properties"]["max_concurrency"];

@@ -1240,6 +1240,14 @@ Do not downgrade the dispatcher to a version that ignores isolation
 policies, or downgrade repostore while a newer dispatcher can send
 telemetry. Do not use an automatic rollback that would mix those versions.
 
+### Configure Yocto batch limits
+
+Use `scheduler.config.scheduler.yocto` to set `max_batch_rounds`,
+`download_probe_concurrency`, or `fetch_attempts` when enabling Yocto
+scheduling. Use `dispatcher.config.dispatcher.yocto.domain_concurrency`
+to adjust the default cap of one concurrently leased job per write
+domain, or set an override under `overrides` for a named domain.
+
 ### Roll out adaptive build quotas
 
 Upgrade in this order before enabling `enforce`: database migrations,

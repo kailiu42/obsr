@@ -13,6 +13,9 @@ pub mod yocto;
 /// Maximum encoded size of a worker gateway message, including large buildinfo XML.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum worker ID byte length accepted by registration and storage.
+pub const MAX_WORKER_ID_BYTES: usize = 128;
+
 /// Maximum size of the public PEM returned by `ProjectCertificate.Get`.
 pub const MAX_PROJECT_CERTIFICATE_PEM_BYTES: usize = 16 * 1024;
 

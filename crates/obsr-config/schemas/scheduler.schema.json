@@ -315,14 +315,36 @@
             "null"
           ]
         },
+        "download_probe_concurrency": {
+          "default": 16,
+          "description": "Maximum number of independent download lookups in flight per check.",
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
         "endpoint": {
           "description": "Dedicated cachestore HTTPS origin.",
           "format": "uri",
           "type": "string"
         },
+        "fetch_attempts": {
+          "default": 3,
+          "description": "Maximum lease attempts of the single Fetch task for a plan.",
+          "format": "uint32",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
         "kirkstone": {
           "$ref": "#/$defs/YoctoExecutorConfig",
           "description": "Trusted Kirkstone executor and OE-Core source snapshot."
+        },
+        "max_batch_rounds": {
+          "default": 3,
+          "description": "Maximum number of batch waves before a context is considered nonconvergent.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
         },
         "scarthgap": {
           "$ref": "#/$defs/YoctoExecutorConfig",

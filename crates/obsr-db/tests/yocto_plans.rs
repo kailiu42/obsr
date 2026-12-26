@@ -1483,6 +1483,7 @@ async fn reference_job(
                     version: YoctoSchemaVersion::V1,
                     plan_id,
                     mode: YoctoJobMode::Precise,
+                    mode_reason: None,
                     execution: Some(obsr_db::testing::yocto_execution()),
                     inputs: Vec::new(),
                     ignore_sstate: Vec::new(),

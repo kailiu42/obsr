@@ -111,6 +111,7 @@ message CommitResultRequest {
   optional BootFailure boot_failure = 7;
   // Only sent for a Yocto assignment at revision 3 or later. Mutually
   // exclusive with boot_failure; artifact claims refer to files above.
+  // Required for SUCCEEDED, optional for FAILED, forbidden for BADHOST.
   YoctoBuildOutput yocto_output = 8;
 }
 

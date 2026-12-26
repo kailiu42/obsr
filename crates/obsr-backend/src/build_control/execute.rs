@@ -1,8 +1,8 @@
-use obsr_db::build::jobs::{BuildJobState, lock_control_job, notify_sysrq};
+use obsr_db::build::jobs::{BuildJobState, lock_control_job, notify_sysrq, yocto_control_jobs};
 use obsr_db::build::meta::delete_if;
 use obsr_db::build::{BuildError, Target, lock_repository_writer, resolve_target};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
-use obsr_model::events::{AbortMode, RepoAbortJob, RepoAbortV3, RepoRebuildV1, RepoWipeV1};
+use obsr_model::events::{AbortMode, RepoAbortJob, RepoRebuildV1, RepoWipeV1};
 use obsr_model::types::Prpa;
 use obsr_storage_client::v1::{GuardedWipePackage, GuardedWipeRequest};
 use sqlx::{PgConnection, PgTransaction};
@@ -11,11 +11,11 @@ use super::plan::{
     BuildControlAction, BuildControlPlan, ControlExecution, ControlReport, ItemOutcome,
     PlannedItem, PlannedTarget,
 };
-use super::{BuildControlQuery, ResultCodes, append, result_outcomes, result_snapshot};
+use super::{
+    BuildControlQuery, ResultCodes, append, append_bound_abort, append_composition_rebuild,
+    composition_selection, is_composition, result_outcomes, result_snapshot,
+};
 use crate::{Backend, BackendError, BackendErrorKind};
-
-/// Keep each event bounded independently of the selection limit.
-const JOBS_PER_EVENT: usize = 256;
 
 pub(super) async fn execute(
     backend: &Backend,
@@ -140,7 +140,7 @@ async fn execute_build(
     items: &[PlannedItem],
 ) -> Result<Pending, BackendError> {
     let action = plan.action();
-    if action == BuildControlAction::Rebuild {
+    if action == BuildControlAction::Rebuild && !plan.is_composition() {
         lock_repository_writer(tx, target).await?;
     }
     // Project meta changes serialize on this row; hold it through the guarded DB write.
@@ -153,6 +153,17 @@ async fn execute_build(
     }
     if resolve_target(tx, prpa).await?.as_ref() != Some(target) {
         return Ok(Pending::Rollback(vec![ItemOutcome::Stale; items.len()]));
+    }
+    if matches!(
+        action,
+        BuildControlAction::Rebuild | BuildControlAction::Abort
+    ) {
+        if plan.is_composition() != is_composition(tx, plan.project_id()).await? {
+            return Ok(Pending::Rollback(vec![ItemOutcome::Stale; items.len()]));
+        }
+        if plan.is_composition() {
+            return execute_composition(tx, selection, prpa, target, items).await;
+        }
     }
     let codes = if selection.code.is_some()
         || matches!(
@@ -243,15 +254,56 @@ async fn execute_build(
     } else {
         AbortMode::Kill
     };
-    for chunk in cancel.chunks(JOBS_PER_EVENT) {
-        let event = RepoAbortV3::new(prpa.clone(), target.repository_id, mode, chunk.to_vec());
-        append(tx, &event).await?;
-    }
+    append_bound_abort(tx, prpa, target, mode, &cancel).await?;
     if wipe.is_empty() {
         Ok(Pending::Commit(outcomes))
     } else {
         Ok(Pending::Wipe(wipe, outcomes))
     }
+}
+
+async fn execute_composition(
+    tx: &mut PgTransaction<'_>,
+    selection: &BuildControlQuery,
+    prpa: &Prpa,
+    target: &Target,
+    items: &[PlannedItem],
+) -> Result<Pending, BackendError> {
+    let units = composition_selection(tx, target, selection).await?;
+    let mut outcomes = vec![ItemOutcome::Stale; items.len()];
+    let mut cancel = Vec::new();
+    for (item, outcome) in items.iter().zip(&mut outcomes) {
+        let unit = item.package();
+        let Some(status) = units.get(unit) else {
+            continue;
+        };
+        match item {
+            PlannedItem::Result { code, .. } if code == &status.code => {
+                append_composition_rebuild(
+                    tx,
+                    prpa,
+                    target,
+                    Some(unit.clone()),
+                    selection.code.clone(),
+                )
+                .await?;
+            }
+            PlannedItem::Job { job_id, .. } => {
+                let live = yocto_control_jobs(tx, target, Some(unit), i64::MAX).await?;
+                if !live.iter().any(|current| current.job.id == *job_id) {
+                    continue;
+                }
+                cancel.push(RepoAbortJob {
+                    package: unit.clone(),
+                    job_id: *job_id,
+                });
+            }
+            PlannedItem::Result { .. } => continue,
+        }
+        *outcome = ItemOutcome::Accepted;
+    }
+    append_bound_abort(tx, prpa, target, AbortMode::Kill, &cancel).await?;
+    Ok(Pending::Commit(outcomes))
 }
 
 async fn current_codes(
