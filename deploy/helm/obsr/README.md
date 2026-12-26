@@ -375,6 +375,63 @@ runtime probe Pods and their owned work claims before running fresh probes.
 Review the reported preflight error rather than widening sandbox access or
 switching to an unrestricted runtime.
 
+### Optional Yocto resolve and fetch
+
+Without `planner.egress.enabled`, the planner runs offline plan tasks only.
+To enable resolve and fetch, enable `planner.egress.enabled`,
+`serviceRunner.enabled`, `serviceRunner.proxy.enabled`, and
+`serviceRunner.layerSync.enabled` in the same release. Reuse the existing
+session proxy and its `serviceRunner.transfer.caBundle`. The certificate in
+`serviceRunner.proxy.tlsSecret` must cover both the proxy and proxy-control
+Service DNS names. Reserve distinct IPs for the planner transfer and proxy
+Services.
+
+If the shared proxy control Secret has not been provisioned, create it in
+the release namespace before installing the chart:
+
+```sh
+openssl rand -hex 32 | tr -d '\n' |
+  kubectl -n <release-namespace> create secret generic <proxy-control-secret> \
+    --from-file=token=/dev/stdin
+```
+
+Set `serviceRunner.proxy.controlSecret` to the Secret name, not the token.
+Only the proxy and trusted controllers mount this token. The planner
+controller's fetch token is a projected ServiceAccount token for
+`cachestore.fetchSupervisor.audience`; no static cachestore token is needed.
+BitBake gets the public origin CA and a credential-free loopback proxy URL.
+The trusted sidecar obtains the short-lived session token separately.
+The proxy applies the configured origins and the trust domain's credential
+grants; no upstream credentials are mounted in the Job.
+
+The CNI must enforce Service-to-Pod policy for all three proxy listeners.
+Only `obsr.dev/planner-egress: "true"` resolve and fetch Pods can reach the
+session listener on TCP 8446. The planner controller can reach the separate
+control listener on TCP 8445. The planner sandbox cannot reach control,
+the legacy listener on TCP 8444, or external endpoints directly. Preflight
+checks the exact sandbox policies, proxy ingress and Service selectors,
+and probes from both ordinary and egress-labeled Kata Pods. A labeled probe
+must reach the session listener over verified TLS but be refused a tunnel
+without a session token. If release-wide controller egress isolation is
+enabled, the chart supplies the proxy control rule; keep the existing
+controller-only DNS, PostgreSQL, and Kubernetes API rules.
+
+- `planner.egress.lifetimeSeconds` defaults to 7200 and must exceed
+  `planner.deadlineSeconds`. It bounds the whole session, not one tunnel.
+  The proxy's limits of 2 GiB per direction and 300 seconds per connection
+  still apply to opaque tunnels. Large downloads must fit those limits or
+  use a source/client combination that can resume across connections.
+- `planner.fetch.workStorageSize` defaults to `200Gi` for each fetch Job's
+  block-backed work claim. Allow room for unpacked Git repositories and
+  archives at the same time. `planner.memory` still controls executor memory;
+  size it for the recipes rather than counting work storage as memory.
+- `planner.fetch.fileLimit` and `planner.fetch.totalLimit` are byte counts
+  (defaults: 16 GiB per file and 200 GiB per task). The trusted controller
+  streams uploads to a separate disk-backed `emptyDir`, bounded by
+  `planner.fetch.totalLimit × planner.slots`. Reserve that ephemeral disk
+  capacity on the controller node; the controller staging directory is
+  mounted writable and does not use RAM-backed storage.
+
 ## Server-side source services
 
 Set `serviceRunner.enabled: true` only on Kubernetes 1.34 or newer with
@@ -454,9 +511,10 @@ existing unlocked packages excluded by the selector are removed on sync.
 
 - The sandbox uses the proxy **data** Service (`<release>-service-runner-proxy`)
   through its fixed IPv4 hosts entry, not DNS. Only `download_files` Jobs
-  can reach the legacy download listener on TCP 8444. Only Git sync Jobs
-  can reach the session-authenticated listener on TCP 8446, which is present
-  when Git synchronization is enabled. The controller resolves the separate **control** Service
+  can reach the legacy download listener on TCP 8444. Git sync Jobs and
+  optionally egress-labeled Yocto planner Pods can reach the session-authenticated
+  listener on TCP 8446, which is present when Git synchronization is enabled.
+  The controller resolves the separate **control** Service
   (`<release>-service-runner-proxy-control` on TCP 8445) via cluster DNS.
   Neither Service is exposed outside the cluster. Both forward to the same
   proxy Pod. Verify that the CNI applies selectors after Service translation
@@ -469,7 +527,7 @@ existing unlocked packages excluded by the selector are removed on sync.
   to `transfer.caBundle`. Provision `proxy.controlSecret` in the release
   namespace with a `token` key containing a high-entropy URL-safe bearer token
   (for example, generated with `openssl rand -hex 32`). The chart mounts only
-  that key, only in the controller and proxy. Do not put the token in Helm
+  that key in the trusted controllers and proxy. Do not put the token in Helm
   values. The proxy replaces its Pod rather than overlapping instances; an
   in-flight transfer can retry after proxy restart.
 - For authenticated Git, create a `kubernetes.io/basic-auth` Secret in the

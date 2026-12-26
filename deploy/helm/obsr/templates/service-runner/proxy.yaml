@@ -16,6 +16,9 @@
   {{- end -}}
   {{- $_ := set $settings "control" (dict "bind" "0.0.0.0:8445" "token" "/var/run/obsr/proxy-control/token"
       "credentials" $credentials "private_origins" $private) -}}
+  {{- if and .Values.planner.enabled .Values.planner.egress.enabled -}}
+    {{- $_ := set $settings.control "max_fetch_lifetime_secs" .Values.planner.egress.lifetimeSeconds -}}
+  {{- end -}}
   {{- $_ := set $settings "session_bind" (printf "0.0.0.0:%d" $scmPort) -}}
 {{- end -}}
 {{- $config := mustToJson $settings -}}

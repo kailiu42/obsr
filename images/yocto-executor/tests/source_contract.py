@@ -138,3 +138,43 @@ def source_contract(contract, stock):
     dynamic.write_text(two_sources + f'SRCREV_aux = "{old}"\n')
     resolved, _ = invoke("source-compatible-versions", "resolve", proxy=proxy)
     assert resolved["revisions"] == {"obsr-mixed": new}, resolved
+    dynamic.unlink()
+    fixed.unlink()
+
+    # Exercise BitBake's native PREMIRRORS rule without an external network.
+    # The FETCHCMD transport fixture only serves the exact HTTPS path.
+    wget = layer / "fetch-fixture.sh"
+    wget.write_text(
+        'out=""\n'
+        'url=""\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '    case "$1" in\n'
+        '        -O) shift; out="$1" ;;\n'
+        '        http://*|https://*) url="$1" ;;\n'
+        '    esac\n'
+        '    shift\n'
+        'done\n'
+        '[ "$url" = "https://source.invalid/releases/fixture.tar.gz" ] || exit 1\n'
+        'printf "fixture" > "$out"\n'
+    )
+    checksums = hashlib.sha256(b"fixture").hexdigest()
+    urls = {"obsr-a-unavailable": "missing.tar.gz", "obsr-z-archive": "fixture.tar.gz"}
+    for recipe, filename in urls.items():
+        (recipes / f"{recipe}.bb").write_text(
+            common + f'SRC_URI = "http://source.invalid/releases/{filename}"\n'
+            f'SRC_URI[sha256sum] = "{checksums}"\n'
+        )
+    targets = [f"{recipe}:fetch" for recipe in urls]
+    plan, _ = invoke("archive-plan", targets=targets)
+    selection = {unit["pn"]: unit["downloads"] for unit in plan["units"] if unit["pn"] in urls}
+    stale_archive = mirror / urls["obsr-z-archive"]
+    stale_archive.write_bytes(b"wrong inherited bytes")
+    fetched, log = invoke(
+        "archive-fetch", "fetch", targets=targets, proxy=proxy, downloads=selection,
+        mirror=mirror,
+        conf='FETCHCMD_wget = "/bin/sh /obsr/layers/test/fetch-fixture.sh"\nMIRRORS = ""\n',
+    )
+    assert set(fetched["failures"]) == {"obsr-a-unavailable"}, (fetched, log)
+    [archive] = fetched["downloads"]
+    assert archive == {**selection["obsr-z-archive"][0], "size": len(b"fixture")}, (fetched, log)
+    assert stale_archive.read_bytes() == b"wrong inherited bytes"

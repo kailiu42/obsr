@@ -253,6 +253,7 @@ expect_planner_render_error() {
 }
 expect_planner_render_error 'planner.namespace must be a dedicated sandbox namespace' --set planner.namespace=obsr
 expect_planner_render_error 'planner requires networkPolicy.enabled and rbac.create' --set rbac.create=false
+expect_planner_render_error 'planner.egress.enabled requires serviceRunner.layerSync' --set planner.egress.enabled=true
 expect_schema_error_args /serviceRunner/image --set serviceRunner.enabled=true
 expect_schema_error_args /serviceRunner/sandbox/runtimeClass "${service_runner_values[@]}" \
   --set-string serviceRunner.sandbox.runtimeClass=

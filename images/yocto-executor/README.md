@@ -67,8 +67,13 @@ the runner's numeric exit status on the serial console before shutting down.
   it. BitBake still uses the complete task graph for signatures and execution.
 - `fetch` accepts `downloads`, a map from BitBake `PN` to the requested
   `downloads` records from the plan. An empty-string key selects the global
-  uninative archive. Only the regular files listed in the result can be
-  collected from `/obsr/work/downloads`. The runner rejects `gitsm://`: its
+  uninative archive. Its v1 report contains `downloads` (each with `filename`,
+  `source_uri`, `sha256`, and `size`) and `failures` (a map from BitBake `PN`
+  to an error message, using the empty key for uninative). Files are listed
+  once even if multiple recipes share them. A recipe failure does not stop
+  other recipes or change the report's exit code. Only the regular files listed
+  in the result can be collected from `/obsr/work/downloads`.
+  The runner rejects `gitsm://`: its
   implicit submodules are not declared in `SRC_URI` and cannot be enumerated
   from metadata in the offline planner.
   When shallow Git reads are enabled but shallow archive generation is
@@ -79,8 +84,8 @@ the runner's numeric exit status on the serial console before shutting down.
   running if one fails. Optional `units` restricts which OBSR units the job
   may report. Artifact paths are relative to `/obsr/work/artifacts`.
 
-Exit zero means a complete report is available, not that every build unit
-succeeded. All four modes emit a single v1 JSON report on stdout; diagnostic
+Exit zero means a complete report is available, not that every recipe or
+build unit succeeded. All four modes emit a single v1 JSON report on stdout; diagnostic
 output uses stderr. If `/obsr/out` is mounted as a directory, `plan` also writes
 `/obsr/out/targets.json` as `{"schema_version":1,"targets":{"virtual/kernel":"linux-yocto"}}`.
 It maps resolved configured targets to report units using BitBake's native
@@ -95,9 +100,22 @@ the sandbox, and never expose a host socket or credentials to the job.
 `plan` and `build` must run without external routes and must not receive an
 egress proxy. `resolve` and `fetch` require `proxy`, a job-specific HTTP(S) proxy
 URL without credentials. If `proxy_ca` is true, mount `/obsr/proxy/ca.pem`
-read-only with the system roots and the task CA. The proxy and network boundary
-enforce the source allowlist; a BitBake configuration variable is not a network
-boundary.
+read-only with the task CA. The runner adds it to the image's system roots so
+intercepted and opaque TLS connections can both be verified. The proxy and
+network boundary enforce the source allowlist; a BitBake configuration
+variable is not a network boundary.
+
+For planner deployments, run `resolve` and `fetch` with the trusted loopback
+CONNECT sidecar and allow only the configured egress proxy endpoint from the
+Pod. Keep the session token in the sidecar; the executor receives only the
+credential-free loopback URL and, for intercepted HTTPS, the session CA.
+Fetch uses strict checksums and generates Git mirror tarballs. In both networked
+modes, a native BitBake `PREMIRRORS` rule first tries HTTP archive sources on
+the same host over HTTPS. If an origin does not support HTTPS, configure a
+working HTTPS `PREMIRRORS` entry in the composition's `_yocto` `local_conf`
+and ask the administrator to ensure the necessary origins are allowlisted.
+The exit proxy does not relay plain HTTP, and the controller checks attempted
+origins against the proxy's session observations before importing downloads.
 
 `cache` optionally specifies `sstate`, `hashserv` or `prserv`. Each entry is
 either `{"unix":"example.sock"}` (beneath `/obsr/sockets`) or

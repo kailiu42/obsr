@@ -100,6 +100,108 @@ tests:
                       app.kubernetes.io/instance: check
               ports: [{protocol: TCP, port: 8443}]
 
+  - it: adds no proxy policy to offline installations
+    template: templates/planner/networkpolicy.yaml
+    values: *enabled
+    asserts:
+      - hasDocuments:
+          count: 3
+
+  - it: permits only the session port for labeled sandbox pods
+    template: templates/planner/networkpolicy.yaml
+    values: &online [../ci/storage-values.yaml, ../ci/cachestore-values.yaml, ../ci/planner-values.yaml, ../ci/service-runner-values.yaml]
+    set: &onlineSettings
+      planner.egress.enabled: true
+      serviceRunner.proxy.enabled: true
+      serviceRunner.layerSync.enabled: true
+    documentSelector:
+      path: metadata.name
+      value: planner-egress
+    asserts:
+      - equal:
+          path: spec
+          value:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: obsr-planner-task
+                app.kubernetes.io/instance: check
+                obsr.dev/planner-egress: "true"
+            policyTypes: [Egress]
+            egress:
+              - to:
+                  - namespaceSelector:
+                      matchLabels: {kubernetes.io/metadata.name: obsr}
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/instance: check
+                        app.kubernetes.io/part-of: obsr
+                        app.kubernetes.io/component: service-runner-proxy
+                ports: [{protocol: TCP, port: 8446}]
+
+  - it: keeps proxy control ingress restricted to the trusted planner controller
+    template: templates/planner/networkpolicy.yaml
+    values: *online
+    set: *onlineSettings
+    documentSelector:
+      path: metadata.name
+      value: check-planner.egress
+    asserts:
+      - equal:
+          path: spec
+          value:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/instance: check
+                app.kubernetes.io/part-of: obsr
+                app.kubernetes.io/component: service-runner-proxy
+            policyTypes: [Ingress]
+            ingress:
+              - from:
+                  - namespaceSelector:
+                      matchLabels: {kubernetes.io/metadata.name: ci-planner-sandbox}
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: obsr-planner-task
+                        app.kubernetes.io/instance: check
+                        obsr.dev/planner-egress: "true"
+                ports: [{protocol: TCP, port: 8446}]
+              - from:
+                  - namespaceSelector:
+                      matchLabels: {kubernetes.io/metadata.name: obsr}
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/instance: check
+                        app.kubernetes.io/part-of: obsr
+                        app.kubernetes.io/component: planner
+                ports: [{protocol: TCP, port: 8445}]
+
+  - it: authorizes proxy control from the planner when controller egress is restricted
+    template: templates/planner/networkpolicy.yaml
+    values: *online
+    set:
+      <<: *onlineSettings
+      networkPolicy.egress.enabled: true
+      planner.controllerEgress: &controllerEgress
+        - to: [{ipBlock: {cidr: 192.0.2.1/32}}]
+          ports: [{protocol: TCP, port: 5432}]
+      serviceRunner.controllerEgress: *controllerEgress
+    documentSelector:
+      path: metadata.name
+      value: check-planner
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - namespaceSelector:
+                  matchLabels: {kubernetes.io/metadata.name: obsr}
+                podSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: check
+                    app.kubernetes.io/part-of: obsr
+                    app.kubernetes.io/component: service-runner-proxy
+            ports: [{protocol: TCP, port: 8445}]
+
   - it: fails closed and checks both actual Pod admission and ephemeral-container updates
     template: templates/planner/admission.yaml
     values: *enabled

@@ -49,6 +49,20 @@
 {{- if .Values.cachestore.tls.caSecret }}
   {{- $_ := set $env "CACHESTORE_CA" (include "obsr.cachestore.caPath" $context) }}
 {{- end }}
+{{- if $planner.egress.enabled }}
+  {{- $_ := merge $env (dict
+      "EGRESS_ADDRESS" .Values.serviceRunner.proxy.clusterIP
+      "EGRESS_SERVICE" (include "obsr.componentFullname" (dict "root" . "component" "service-runner-proxy"))
+      "EGRESS_CONTROL_URL" (include "obsr.serviceRunner.controlURL" .)
+      "EGRESS_CONTROL_TOKEN" "/var/run/obsr/egress-control/token"
+      "EGRESS_CA_PATH" "/var/run/obsr/transfer-ca/egress-ca.crt"
+      "EGRESS_LIFETIME_SECONDS" $planner.egress.lifetimeSeconds
+      "FETCH_CACHESTORE_TOKEN" "/var/run/obsr/storage-auth/fetch-token"
+      "FETCH_STAGE_DIR" "/var/lib/obsr/planner-downloads"
+      "FETCH_WORK_STORAGE_SIZE" $planner.fetch.workStorageSize
+      "DOWNLOAD_FILE_LIMIT" (int64 $planner.fetch.fileLimit)
+      "DOWNLOAD_TOTAL_LIMIT" (int64 $planner.fetch.totalLimit)) }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -57,6 +71,10 @@ metadata:
 data:
   ca.crt: |
     {{- $planner.transfer.caBundle | nindent 4 }}
+  {{- if $planner.egress.enabled }}
+  egress-ca.crt: |
+    {{- .Values.serviceRunner.transfer.caBundle | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -78,6 +96,9 @@ spec:
         {{- include "obsr.labels" $context | nindent 8 }}
       annotations:
         checksum/transfer-ca: {{ sha256sum $planner.transfer.caBundle }}
+        {{- if $planner.egress.enabled }}
+        checksum/egress-ca: {{ sha256sum .Values.serviceRunner.transfer.caBundle }}
+        {{- end }}
     spec:
       {{- include "obsr.podSecurity" $context | nindent 6 }}
       serviceAccountName: {{ $name }}
@@ -112,6 +133,13 @@ spec:
           volumeMounts:
             - name: staging
               mountPath: /tmp
+          {{- if $planner.egress.enabled }}
+            - name: download-staging
+              mountPath: /var/lib/obsr/planner-downloads
+            - name: egress-control
+              mountPath: /var/run/obsr/egress-control
+              readOnly: true
+          {{- end }}
             - name: transfer-tls
               mountPath: /var/run/obsr/transfer-tls
               readOnly: true
@@ -140,6 +168,18 @@ spec:
         - name: staging
           emptyDir:
             sizeLimit: 5Gi
+        {{- if $planner.egress.enabled }}
+        - name: download-staging
+          emptyDir:
+            sizeLimit: {{ mul (int64 $planner.fetch.totalLimit) $planner.slots | quote }}
+        - name: egress-control
+          secret:
+            secretName: {{ .Values.serviceRunner.proxy.controlSecret | quote }}
+            defaultMode: 288
+            items:
+              - key: token
+                path: token
+        {{- end }}
         - name: transfer-tls
           secret:
             secretName: {{ $planner.transfer.tlsSecret | quote }}
@@ -164,6 +204,12 @@ spec:
                   audience: {{ include "obsr.planner.audience" . | quote }}
                   path: planner-token
                   expirationSeconds: 3600
+              {{- if $planner.egress.enabled }}
+              - serviceAccountToken:
+                  audience: {{ .Values.cachestore.fetchSupervisor.audience | quote }}
+                  path: fetch-token
+                  expirationSeconds: 3600
+              {{- end }}
         - name: kube-api
           projected:
             defaultMode: 288

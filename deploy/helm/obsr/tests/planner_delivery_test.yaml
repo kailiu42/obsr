@@ -4,6 +4,7 @@ templates:
   - templates/planner/service.yaml
   - templates/cachestore/config.yaml
   - templates/storage/shards.yaml
+  - templates/service-runner/proxy.yaml
 release:
   name: check
   namespace: obsr
@@ -181,6 +182,59 @@ tests:
       - equal:
           path: spec.ports
           value: [{name: transfer, protocol: TCP, port: 8443, targetPort: transfer}]
+
+  - it: mounts the existing proxy control Secret and uses a projected fetch-audience token
+    template: templates/planner/controller.yaml
+    values: &online [../ci/storage-values.yaml, ../ci/cachestore-values.yaml, ../ci/planner-values.yaml, ../ci/service-runner-values.yaml]
+    set: &onlineSettings
+      planner.egress.enabled: true
+      serviceRunner.proxy.enabled: true
+      serviceRunner.layerSync.enabled: true
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_EGRESS_CONTROL_URL, value: "https://check-service-runner-proxy-control.obsr.svc:8445"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_FETCH_CACHESTORE_TOKEN, value: /var/run/obsr/storage-auth/fetch-token}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: egress-control
+            secret: {secretName: ci-service-proxy-control, defaultMode: 288, items: [{key: token, path: token}]}
+      - contains:
+          path: spec.template.spec.volumes[?(@.name == "storage-auth")].projected.sources
+          content:
+            serviceAccountToken: {audience: ci-cache-fetch, path: fetch-token, expirationSeconds: 3600}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: download-staging, emptyDir: {sizeLimit: "214748364800"}}
+
+  - it: authorizes only the trusted planner rather than the sandbox for download writes
+    template: templates/cachestore/config.yaml
+    values: *online
+    set: *onlineSettings
+    asserts:
+      - matchRegex:
+          path: data["cachestore.yaml"]
+          pattern: '(?s)fetch_auth:\s+allowed_service_accounts:\s+- system:serviceaccount:fetch-system:ci-fetch-supervisor\s+- system:serviceaccount:obsr:check-planner\s+audience: ci-cache-fetch'
+
+  - it: applies the configured session lifetime to the proxy control endpoint
+    template: templates/service-runner/proxy.yaml
+    values: *online
+    set:
+      <<: *onlineSettings
+      planner.egress.lifetimeSeconds: 10800
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["egress.json"]
+          pattern: '"max_fetch_lifetime_secs":10800'
 
   - it: gives cachestore a dedicated planner audience and authorizes internal plan reads
     template: templates/cachestore/config.yaml

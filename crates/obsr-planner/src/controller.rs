@@ -17,11 +17,11 @@ use obsr_db::yocto::{
     domains,
     tasks::{self, Completion, LeasedTask, TaskError, TaskKind, TaskLease},
 };
-use obsr_model::types::Sha256;
+use obsr_model::{types::Sha256, yocto::YoctoResolveOutput};
 use obsr_storage_client::{
     ServiceToken, StorageClient,
     cache::{AttributionKind, CacheClass, CacheKey, CacheMetadata},
-    worker::PlannerCacheClient,
+    worker::{CacheClient, PlannerCacheClient},
 };
 use obsr_yocto::context::ContextInputs;
 use serde_json::{Value, json};
@@ -36,18 +36,20 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::Settings,
-    context,
+    context, egress, fetch,
     job::{JobClient, JobIdentity, ManagedJob},
     output::{self, OutputError},
     pvc,
     sandbox::send,
-    transfer::{AttemptHandle, AttemptKey, Tickets, Transfer, Uploads, Upstream},
+    transfer::{AttemptHandle, AttemptKey, AttemptMode, Tickets, Transfer, Uploads, Upstream},
 };
 
 pub(crate) struct Services {
     pub pool: PgPool,
     pub source: StorageClient,
     pub cache: PlannerCacheClient,
+    pub download_cache: CacheClient,
+    pub egress: Option<egress::Egress>,
     pub internal_credential: ServiceToken,
     pub cache_credential: ServiceToken,
     pub jobs: JobClient,
@@ -99,7 +101,15 @@ pub(crate) async fn run(s: Arc<Services>, shutdown: CancellationToken) -> Result
             if !claimed.insert((lease.task_id, lease.lease_id)) {
                 anyhow::bail!("multiple managed Jobs identify the same live planner claim");
             }
-            spawn(&mut work, s.clone(), &mut queue, claim, Some(job)).await;
+            spawn(
+                &mut work,
+                s.clone(),
+                &mut queue,
+                claim,
+                Some(job),
+                shutdown.clone(),
+            )
+            .await;
         } else {
             s.jobs.delete(&job).await?;
         }
@@ -110,7 +120,12 @@ pub(crate) async fn run(s: Arc<Services>, shutdown: CancellationToken) -> Result
     sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
+            _ = shutdown.cancelled() => {
+                while let Some(result) = work.join_next().await {
+                    result.context("planner task supervisor failed during shutdown")?;
+                }
+                return Ok(());
+            }
             Some(result) = work.join_next(), if !work.is_empty() => {
                 match result {
                     Ok(lease) => { claimed.remove(&(lease.task_id, lease.lease_id)); }
@@ -119,11 +134,22 @@ pub(crate) async fn run(s: Arc<Services>, shutdown: CancellationToken) -> Result
             }
             _ = poll.tick(), if work.len() < s.settings.slots => {
                 let mut tx = s.pool.begin().await?;
-                let claims = tasks::claim(&mut tx, TaskKind::Plan, 1, s.settings.lease).await?;
+                let kinds: &[TaskKind] = if s.egress.is_some() {
+                    &[TaskKind::Resolve, TaskKind::Plan, TaskKind::Fetch]
+                } else {
+                    &[TaskKind::Plan]
+                };
+                let mut claim = None;
+                for &kind in kinds {
+                    claim = tasks::claim(&mut tx, kind, 1, s.settings.lease).await?.into_iter().next();
+                    if claim.is_some() {
+                        break;
+                    }
+                }
                 tx.commit().await?;
-                if let Some(claim) = claims.into_iter().next() {
+                if let Some(claim) = claim {
                     claimed.insert((claim.lease.task_id, claim.lease.lease_id));
-                    spawn(&mut work, s.clone(), &mut queue, claim, None).await;
+                    spawn(&mut work, s.clone(), &mut queue, claim, None, shutdown.clone()).await;
                 }
             }
             _ = sweep.tick() => {
@@ -149,8 +175,8 @@ async fn live(pool: &PgPool, lease: TaskLease) -> Result<Option<LeasedTask>> {
     // Even an expired lease can leave the row locked until rollback completes.
     tx.rollback().await?;
     match result {
-        Ok(claim) if claim.kind == TaskKind::Plan => Ok(Some(claim)),
-        Ok(_) | Err(TaskError::LeaseLost) => Ok(None),
+        Ok(claim) => Ok(Some(claim)),
+        Err(TaskError::LeaseLost) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -191,6 +217,7 @@ async fn spawn(
     queue: &mut DomainQueue,
     claim: LeasedTask,
     job: Option<ManagedJob>,
+    shutdown: CancellationToken,
 ) {
     let context = context::load(&s.pool, &claim, &s.settings).await;
     let goal = context
@@ -203,7 +230,24 @@ async fn spawn(
         let mut job = job;
         let mut turn = turn;
         let mut creating = None;
-        let result = supervise(&s, &claim, context, &mut turn, &mut job, &mut creating).await;
+        let mut session = None;
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                if claim.kind == TaskKind::Plan {
+                    // A replacement can resume these without recovering a
+                    // credential or staging data from disk.
+                    return lease;
+                }
+                Ok(())
+            }
+            result = supervise(&s, &claim, context, &mut turn, &mut job, &mut creating, &mut session) => result,
+        };
+        if let (Some(proxy), Some(session)) = (&s.egress, session)
+            && let Err(error) = proxy.revoke(&session).await
+        {
+            tracing::warn!(task = lease.task_id, %error, "planner egress session will expire by its deadline");
+        }
         if job.is_none() && let Some(identity) = creating {
             match s.jobs.get(&identity.name()).await {
                 Ok(Some(created)) if created.identity == identity => job = Some(created),
@@ -230,6 +274,7 @@ async fn supervise(
     turn: &mut Turn,
     job: &mut Option<ManagedJob>,
     creating: &mut Option<JobIdentity>,
+    session: &mut Option<egress::Session>,
 ) -> Result<()> {
     // Do not restore tickets for a Job whose lease is about to expire.
     if job.is_some() {
@@ -248,7 +293,7 @@ async fn supervise(
                 return Ok(Some(Outcome::failed(code, None)));
             }
         }
-        execute(s, claim, &inputs, job, creating).await
+        execute(s, claim, &inputs, job, creating, session).await
     };
     finish_with_renewal(
         &s.pool,
@@ -274,7 +319,7 @@ async fn finish_with_renewal(
     interval: Duration,
     work: impl Future<Output = Result<Option<Outcome>>>,
 ) -> Result<()> {
-    let renewal = async {
+    let renewal = async move {
         let mut ticks = time::interval_at(time::Instant::now() + interval, interval);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -297,6 +342,10 @@ async fn finish_with_renewal(
                 blob_sha256: digest,
                 stats,
             },
+            Outcome::Resolved(output) => Completion::Succeeded(output),
+            Outcome::Fetched { domain, receipt } => {
+                return fetch::complete(pool, lease, *domain, receipt).await;
+            }
             Outcome::Failed(failure) => Completion::Failed(failure),
         };
         commit(pool, lease, completion).await?;
@@ -310,6 +359,7 @@ async fn execute(
     inputs: &ContextInputs,
     job: &mut Option<ManagedJob>,
     creating: &mut Option<JobIdentity>,
+    session: &mut Option<egress::Session>,
 ) -> Result<Option<Outcome>> {
     let lease = claim.lease;
     let identity = JobIdentity {
@@ -318,7 +368,36 @@ async fn execute(
         lease_id: lease.lease_id,
         domain_id: inputs.domain_id,
     };
-    let prepared = context::prepare(s, claim, inputs).await?;
+    // Session tokens, staging and observations are attempt-local and are not
+    // recoverable from Kubernetes. Start a fresh Pod for recovered online work.
+    let online = claim.kind != TaskKind::Plan;
+    let proxy = if online {
+        if let Some(prior) = job.as_ref() {
+            s.jobs.delete(prior).await?;
+            *job = None;
+        }
+        let Some(proxy) = &s.egress else {
+            return Ok(None);
+        };
+        Some(proxy)
+    } else {
+        None
+    };
+    let downloads = if claim.kind == TaskKind::Fetch {
+        let Some(downloads) = fetch::prepare(s, claim.context_id, inputs.domain_id).await? else {
+            return Ok(Some(Outcome::failed("no_current_plan", None)));
+        };
+        if downloads.is_empty() {
+            return Ok(Some(Outcome::Fetched {
+                domain: inputs.domain_id,
+                receipt: fetch::Receipt::default(),
+            }));
+        }
+        Some(downloads)
+    } else {
+        None
+    };
+    let mut prepared = context::prepare(s, claim, inputs).await?;
     let recovered = job.is_some();
     let tickets = match job {
         Some(job) => {
@@ -339,17 +418,45 @@ async fn execute(
         domain_id: inputs.domain_id,
     };
     let duration = Duration::from_secs(u64::from(s.jobs.config().deadline_seconds));
-    let attempt = s.transfer.register(
-        key,
-        &tickets,
-        inputs,
-        prepared
-            .previous
-            .as_ref()
-            .map(|p| (p.sigdata.clone(), p.request.clone())),
-        duration,
-        recovered,
-    )?;
+    let mut policy = None;
+    let attempt = if let Some(proxy) = proxy {
+        let selected = fetch::session_policy(&s.pool, inputs.domain_id).await?;
+        let Some(opened) = proxy.open(&selected).await? else {
+            return Ok(Some(Outcome::failed("egress_policy_denied", None)));
+        };
+        let opened = session.insert(opened);
+        prepared.config_map["request"]["proxy_ca"] = json!(opened.origin_ca.is_some());
+        let egress = proxy.bootstrap(opened);
+        let mode = if let Some(downloads) = &downloads {
+            let manifest = serde_json::to_vec(downloads)?;
+            let base_size = serde_json::to_vec(&prepared.config_map["request"])?.len();
+            if base_size + manifest.len() + r#","downloads":"#.len() > context::MAX_RUNNER_REQUEST {
+                return Ok(Some(Outcome::failed("request_too_large", None)));
+            }
+            AttemptMode::Fetch {
+                egress,
+                staging: proxy.staging(),
+                manifest: manifest.into(),
+            }
+        } else {
+            AttemptMode::Resolve { egress }
+        };
+        policy = Some(selected);
+        s.transfer
+            .register_with_mode(key, &tickets, inputs, duration, mode)?
+    } else {
+        s.transfer.register(
+            key,
+            &tickets,
+            inputs,
+            prepared
+                .previous
+                .as_ref()
+                .map(|p| (p.sigdata.clone(), p.request.clone())),
+            duration,
+            recovered,
+        )?
+    };
     let managed = match job {
         Some(job) => {
             if s.jobs.pod(job).await?.as_ref().is_some_and(prepared_init) {
@@ -362,34 +469,79 @@ async fn execute(
             *creating = Some(identity);
             none.insert(
                 s.jobs
-                    .create(&identity, &prepared.mounts, &prepared.config_map, &tickets)
+                    .create(
+                        &identity,
+                        &prepared.mounts,
+                        &prepared.config_map,
+                        &tickets,
+                        session
+                            .as_ref()
+                            .map(|grant| grant.origin_ca.as_deref().unwrap_or("")),
+                    )
                     .await?,
             )
         }
     };
-    match wait_for_job(s, managed, &attempt).await? {
+    let terminal = wait_for_job(s, managed, &attempt, claim.kind).await?;
+    attempt.revoke();
+    let observations = if let (Some(proxy), Some(grant)) = (proxy, session.as_ref()) {
+        let observations = proxy.revoke(grant).await?;
+        *session = None;
+        observations
+    } else {
+        Vec::new()
+    };
+    match terminal {
         Terminal::Retry => Ok(None),
         Terminal::Failed { code, pod } => {
-            let message = if let Some(pod) = pod.as_deref().filter(|_| code == "plan_error") {
-                match s.jobs.runner_log(pod).await {
-                    Ok(logs) => runner_message(&logs),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not read planner runner failure message");
-                        None
+            let message =
+                if let Some(pod) = pod.as_deref().filter(|_| code == runner_error(claim.kind)) {
+                    match s.jobs.runner_log(pod).await {
+                        Ok(logs) if online => runner_error_line(&logs).map(fetch::failure_message),
+                        Ok(logs) => runner_message(&logs),
+                        Err(error) => {
+                            tracing::warn!(%error, "could not read planner runner failure message");
+                            None
+                        }
                     }
-                }
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
             Ok(Some(Outcome::failed(code, message.as_deref())))
         }
         Terminal::Success => {
+            if claim.kind == TaskKind::Resolve {
+                return Ok(attempt.resolve_output().map(|output| {
+                    resolve_output(&output).map_or_else(
+                        || Outcome::failed("invalid_output", None),
+                        Outcome::Resolved,
+                    )
+                }));
+            }
+            if let (Some(proxy), Some(downloads), Some(policy)) = (proxy, downloads, policy) {
+                let Some(uploads) = attempt.fetch_results() else {
+                    return Ok(None);
+                };
+                let receipt = fetch::verify_and_upload(
+                    s,
+                    &proxy.fetch_credential,
+                    inputs.domain_id,
+                    &downloads,
+                    uploads,
+                    &observations,
+                    &policy.scopes,
+                )
+                .await?;
+                return Ok(Some(Outcome::Fetched {
+                    domain: inputs.domain_id,
+                    receipt,
+                }));
+            }
             let Some(uploads) = attempt.results() else {
                 // A restart can lose uploads acknowledged to a finished Pod. Do
                 // not invent a successful receipt; let the queue retry the lease.
                 return Ok(None);
             };
-            attempt.revoke();
             let outcome = publish(
                 s,
                 claim,
@@ -413,6 +565,25 @@ fn stage(bytes: Vec<u8>, sha256: Sha256) -> Result<(tempfile::NamedTempFile, Cac
             size: bytes.len() as u64,
         },
     ))
+}
+
+fn resolve_output(bytes: &[u8]) -> Option<Value> {
+    let output: YoctoResolveOutput = serde_json::from_slice(bytes).ok()?;
+    if output.revisions.len() > 16_384
+        || output.revisions.keys().any(|pn| {
+            pn.len() > 255
+                || !pn
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+'))
+                || !pn
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+        })
+    {
+        return None;
+    }
+    serde_json::to_value(output).ok()
 }
 
 async fn store(s: &Services, key: &CacheKey, metadata: &CacheMetadata, path: &Path) -> Result<()> {
@@ -535,7 +706,15 @@ async fn commit(pool: &PgPool, lease: TaskLease, completion: Completion<'_>) -> 
 }
 
 enum Outcome {
-    Planned { digest: Sha256, stats: Value },
+    Planned {
+        digest: Sha256,
+        stats: Value,
+    },
+    Resolved(Value),
+    Fetched {
+        domain: i64,
+        receipt: fetch::Receipt,
+    },
     Failed(Value),
 }
 
@@ -555,7 +734,12 @@ enum Terminal {
     Retry,
 }
 
-async fn wait_for_job(s: &Services, job: &ManagedJob, attempt: &AttemptHandle) -> Result<Terminal> {
+async fn wait_for_job(
+    s: &Services,
+    job: &ManagedJob,
+    attempt: &AttemptHandle,
+    kind: TaskKind,
+) -> Result<Terminal> {
     let mut poll = time::interval(Duration::from_secs(1));
     poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -571,7 +755,8 @@ async fn wait_for_job(s: &Services, job: &ManagedJob, attempt: &AttemptHandle) -
         };
         anyhow::ensure!(live.uid == job.uid, "planner Job UID changed while running");
         let pod = s.jobs.pod(&live).await?;
-        if let Some(terminal) = classify(&live.object, pod.as_ref(), attempt.upstream()) {
+        if let Some(terminal) = classify_kind(&live.object, pod.as_ref(), attempt.upstream(), kind)
+        {
             return Ok(terminal);
         }
     }
@@ -588,7 +773,20 @@ fn prepared_init(pod: &Value) -> bool {
         })
 }
 
-fn classify(job: &Value, pod: Option<&Value>, upstream: Upstream) -> Option<Terminal> {
+fn runner_error(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Resolve => "resolve_error",
+        TaskKind::Plan => "plan_error",
+        TaskKind::Fetch => "fetch_error",
+    }
+}
+
+fn classify_kind(
+    job: &Value,
+    pod: Option<&Value>,
+    upstream: Upstream,
+    kind: TaskKind,
+) -> Option<Terminal> {
     let mut job_failed = false;
     let failure = |code, pod: Option<&Value>| Terminal::Failed {
         code,
@@ -645,7 +843,7 @@ fn classify(job: &Value, pod: Option<&Value>, upstream: Upstream) -> Option<Term
                 (Some("bitbake"), Some(1)) if upstream != Upstream::Clean => {
                     return Some(Terminal::Retry);
                 }
-                (Some("bitbake"), Some(1)) => return Some(failure("plan_error", Some(pod))),
+                (Some("bitbake"), Some(1)) => return Some(failure(runner_error(kind), Some(pod))),
                 (Some("send"), Some(code)) if code == i64::from(send::OUTPUT_TOO_LARGE) => {
                     return Some(failure("output_too_large", Some(pod)));
                 }
@@ -669,25 +867,66 @@ fn classify(job: &Value, pod: Option<&Value>, upstream: Upstream) -> Option<Term
 }
 
 fn runner_message(logs: &str) -> Option<String> {
+    runner_error_line(logs).map(|line| {
+        let mut message = String::new();
+        for ch in line.chars().filter(|c| !c.is_control()) {
+            if message.len() + ch.len_utf8() > 1024 {
+                break;
+            }
+            message.push(ch);
+        }
+        message
+    })
+}
+
+fn runner_error_line(logs: &str) -> Option<&str> {
     logs.lines()
         .rev()
         .find_map(|line| line.strip_prefix("yocto-runner: "))
-        .map(|line| {
-            let mut message = String::new();
-            for ch in line.chars().filter(|c| !c.is_control()) {
-                if message.len() + ch.len_utf8() > 1024 {
-                    break;
-                }
-                message.push(ch);
-            }
-            message
-        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn classify(job: &Value, pod: Option<&Value>, upstream: Upstream) -> Option<Terminal> {
+        classify_kind(job, pod, upstream, TaskKind::Plan)
+    }
+
+    #[test]
+    fn accepts_only_fixed_revisions_for_valid_recipe_names() {
+        let hash = "ab".repeat(20);
+        let valid = json!({"schema_version": 1, "revisions": {"foo-native": hash}});
+        assert_eq!(
+            resolve_output(&serde_json::to_vec(&valid).expect("fixture")),
+            Some(valid)
+        );
+        for revisions in [
+            json!({"-foo": hash}),
+            json!({"foo": "${AUTOREV}"}),
+            json!({"foo/bar": hash}),
+        ] {
+            let output = json!({"schema_version": 1, "revisions": revisions});
+            assert!(resolve_output(&serde_json::to_vec(&output).expect("fixture")).is_none());
+        }
+        let too_many: BTreeMap<_, _> = (0..=16_384).map(|i| (format!("foo-{i}"), &hash)).collect();
+        let output = json!({"schema_version": 1, "revisions": too_many});
+        assert!(resolve_output(&serde_json::to_vec(&output).expect("fixture")).is_none());
+    }
+
+    #[test]
+    fn classifies_networked_runner_errors_by_task_kind() {
+        let pod = json!({"status":{"initContainerStatuses":[{"name":"bitbake","state":{"terminated":{"exitCode":1}}}]}});
+        for (kind, code) in [
+            (TaskKind::Resolve, "resolve_error"),
+            (TaskKind::Fetch, "fetch_error"),
+        ] {
+            assert_eq!(
+                classify_kind(&Value::Null, Some(&pod), Upstream::Clean, kind),
+                Some(Terminal::Failed { code, pod: None })
+            );
+        }
+    }
     #[tokio::test]
     async fn cancelled_waiter_does_not_release_a_busy_domain() {
         let mut domains = DomainQueue::default();

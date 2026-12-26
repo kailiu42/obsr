@@ -488,7 +488,13 @@ async fn adopted_job_with_bitbake_exit_one_is_retried() -> Result<()> {
     pvc::ensure(&services.jobs, domain).await?;
     services
         .jobs
-        .create(&identity, &prepared.mounts, &prepared.config_map, &tickets)
+        .create(
+            &identity,
+            &prepared.mounts,
+            &prepared.config_map,
+            &tickets,
+            None,
+        )
         .await?;
     let name = identity.name();
     let prepare_status = json!({"name": "prepare", "state": {"terminated": {"exitCode": 0}}});
@@ -581,6 +587,7 @@ async fn startup_and_sweep_remove_orphans_and_only_retired_domain_pvcs() -> Resu
     domains::delete(&mut *pool.acquire().await?, retired).await?;
 
     let plan = MountPlan {
+        kind: TaskKind::Plan,
         layers: Vec::new(),
         bitbake_tree: "a".repeat(64),
         bitbake_subdir: String::new(),

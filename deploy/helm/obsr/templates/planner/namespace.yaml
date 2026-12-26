@@ -26,4 +26,15 @@ metadata:
 data:
   ca.crt: |
     {{- .Values.planner.transfer.caBundle | nindent 4 }}
+{{- if .Values.planner.egress.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: planner-egress-ca
+  namespace: {{ .Values.planner.namespace | quote }}
+data:
+  ca.crt: |
+    {{- .Values.serviceRunner.transfer.caBundle | nindent 4 }}
+{{- end }}
 {{- end }}

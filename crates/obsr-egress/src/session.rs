@@ -17,7 +17,7 @@ use rustls::{
     crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::time::Instant;
@@ -95,6 +95,17 @@ pub struct SessionGrant {
     pub ca_pem: Option<String>,
 }
 
+/// An origin authorized on CONNECT during this session.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ObservedOrigin {
+    /// Canonical DNS hostname.
+    pub host: String,
+    /// Effective HTTPS port.
+    pub port: u16,
+    /// Whether the proxy injected authorization in an upstream request.
+    pub credentialed: bool,
+}
+
 /// Shared registry of independently authorized and revocable proxy sessions.
 #[derive(Clone, Default)]
 pub struct Sessions {
@@ -129,7 +140,24 @@ impl Sessions {
     /// the session's token or TLS configuration cannot be generated.
     pub fn create(&self, spec: SessionSpec) -> Result<SessionGrant, Error> {
         self.create_with(spec.lifetime, |provider, id| {
-            layer_routes(spec, provider, id)
+            scoped_routes(spec, None, provider, id)
+        })
+    }
+
+    /// Create a read-only fetch session. Interception takes precedence over
+    /// opaque tunnels for all scoped or explicitly intercepted origins.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the policy is invalid, there is insufficient capacity, or
+    /// the session's token or TLS configuration cannot be generated.
+    pub fn create_fetch(
+        &self,
+        spec: SessionSpec,
+        anonymous_intercepts: Vec<Url>,
+    ) -> Result<SessionGrant, Error> {
+        self.create_with(spec.lifetime, |provider, id| {
+            scoped_routes(spec, Some(anonymous_intercepts), provider, id)
         })
     }
 
@@ -176,24 +204,44 @@ impl Sessions {
             id: id.clone(),
             deadline,
             revoked: CancellationToken::new(),
+            observations: Mutex::new(vec![None; routes.len()]),
             routes: routes.into_iter().collect(),
         }));
         Ok(SessionGrant { id, token, ca_pem })
     }
 
-    /// End a session immediately, closing active connections and rejecting new ones.
-    pub fn revoke(&self, id: &str) {
-        self.entries
+    /// End a session immediately, returning its observations and closing its connections.
+    pub fn revoke(&self, id: &str) -> Vec<ObservedOrigin> {
+        let session = self
+            .entries
             .lock()
             .expect("session registry lock poisoned")
-            .retain(|_, session| {
-                if session.id == id {
-                    session.revoked.cancel();
-                    false
-                } else {
-                    true
-                }
-            });
+            .extract_if(|_, session| session.id == id)
+            .next();
+        let Some((_, session)) = session else {
+            return Vec::new();
+        };
+        session.revoked.cancel();
+        let observations = std::mem::take(
+            &mut *session
+                .observations
+                .lock()
+                .expect("session observations lock poisoned"),
+        );
+        let mut origins: Vec<_> = session
+            .routes
+            .iter()
+            .zip(observations)
+            .filter_map(|((origin, _), observed)| {
+                observed.map(|credentialed| ObservedOrigin {
+                    host: origin.host.clone(),
+                    port: origin.port,
+                    credentialed,
+                })
+            })
+            .collect();
+        origins.sort_unstable_by(|a, b| (&a.host, a.port).cmp(&(&b.host, b.port)));
+        origins
     }
 
     pub(crate) fn lookup(&self, header: &str) -> Option<Arc<Session>> {
@@ -228,16 +276,33 @@ pub(crate) struct Session {
     id: String,
     deadline: Instant,
     revoked: CancellationToken,
+    observations: Mutex<Vec<Option<bool>>>,
     routes: Vec<(Origin, Route)>,
 }
 
 impl Session {
-    pub(crate) fn route(&self, authority: Authority<'_>) -> Option<&Route> {
-        self.routes.iter().find_map(|(origin, route)| {
-            authority
-                .matches(&origin.host, origin.port)
-                .then_some(route)
-        })
+    pub(crate) fn route(&self, authority: Authority<'_>) -> Option<(usize, &Route)> {
+        self.routes
+            .iter()
+            .enumerate()
+            .find_map(|(index, (origin, route))| {
+                authority
+                    .matches(&origin.host, origin.port)
+                    .then_some((index, route))
+            })
+    }
+
+    pub(crate) fn observe(&self, index: usize, credentialed: bool) -> bool {
+        let mut observations = self
+            .observations
+            .lock()
+            .expect("session observations lock poisoned");
+        if self.revoked.is_cancelled() || Instant::now() >= self.deadline {
+            return false;
+        }
+        let observed = &mut observations[index];
+        *observed = Some(observed.unwrap_or_default() || credentialed);
+        true
     }
 
     pub(crate) async fn ended(&self) {
@@ -291,8 +356,9 @@ pub(crate) struct Interception {
 
 type SessionRoutes = (HashMap<Origin, Route>, Option<String>);
 
-fn layer_routes(
+fn scoped_routes(
     spec: SessionSpec,
+    fetch: Option<Vec<Url>>,
     provider: &Arc<CryptoProvider>,
     id: &str,
 ) -> Result<SessionRoutes, Error> {
@@ -304,7 +370,9 @@ fn layer_routes(
     let mut intercepts = HashMap::<Origin, Vec<Scope>>::new();
     for rule in spec.intercepts {
         let origin = Origin::new(&rule.origin)?;
-        if routes.contains_key(&origin) {
+        if fetch.is_some() {
+            routes.remove(&origin);
+        } else if routes.contains_key(&origin) {
             return Err(Error::InvalidSession);
         }
         let mut authorization =
@@ -317,11 +385,27 @@ fn layer_routes(
         }
         scopes.push(scope);
     }
+    let is_fetch = fetch.is_some();
+    for url in fetch.into_iter().flatten() {
+        let origin = Origin::new(&url)?;
+        routes.remove(&origin);
+        intercepts.entry(origin).or_default();
+    }
+    // Resolve can determine that a context has no moving revisions without
+    // connecting anywhere. A fetch lease with no routes denies every CONNECT.
+    if is_fetch && routes.is_empty() && intercepts.is_empty() && spec.private_origins.is_empty() {
+        return Ok((routes, None));
+    }
     let intercepts = intercepts
         .into_iter()
         .map(|(origin, mut scopes)| {
             scopes.sort_unstable_by_key(|scope| std::cmp::Reverse(scope.prefix.len()));
-            (origin, RequestPolicy::Layer(scopes))
+            let policy = if is_fetch {
+                RequestPolicy::Fetch(scopes)
+            } else {
+                RequestPolicy::Layer(scopes)
+            };
+            (origin, policy)
         })
         .collect();
     finish_routes(

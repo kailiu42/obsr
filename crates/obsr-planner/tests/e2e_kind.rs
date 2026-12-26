@@ -10,9 +10,9 @@
 //! `runtime_class`, `srcstore_url`, `cachestore_url`, `cachestore_ca`, `kirkstone`,
 //! `scarthgap`, and `isolation`. The two release objects each have `cold_context_id` and
 //! `edited_context_id` (preseeded `yocto_contexts` on one composition target per
-//! release, each in a separate unused trust domain), and `edited_unit` (for
-//! example `obsr-leaf` from the runner fixtures). Publish the matched, benign
-//! layer/tool snapshots to the single srcstore shard reachable from this runner.
+//! release, with each release in its own unused trust domain), and `edited_unit`
+//! (for example `obsr-leaf` from the runner fixtures). Publish the matched,
+//! benign layer/tool snapshots to the single srcstore shard reachable from this runner.
 //! The edited context must change exactly one regular `.bb` file's contents;
 //! both contexts must include the edited recipe in the target closure and
 //! successfully resolve `virtual/kernel`. Use the production, digest-pinned
@@ -41,6 +41,55 @@
 //! Run `cargo test -p obsr-planner --test e2e_kind -- --ignored --nocapture`.
 //! The suite retains its real requests, receipts, and domain caches for review;
 //! re-seed fresh fixture domains and targets before repeating it.
+//!
+//! To also exercise online work, add an `online` object to **both** release
+//! fixtures. Omit both objects for the original cold/hot-only acceptance.
+//! Each `online` object contains:
+//! - `resolve_context_id`: an unresolved context whose `core-image-minimal`
+//!   closure includes a demo recipe using `AUTOREV` on a private Git repo,
+//!   a public HTTPS tarball and a private HTTPS tarball that rejects anonymous
+//!   HTTPS reads. Also include `virtual/kernel` as an explicit target and enable
+//!   uninative.
+//! - `revision`: the expected commit at the private repo's fixture branch.
+//! - `public_tarball`, `private_git`, `private_tarball`: each an object
+//!   `{ "pn": "...", "filename": "..." }` naming the actual plan entry
+//!   (for Git, the primary mirror tarball, not the unpacked `git2/` directory).
+//!   The Git recipe's unit name must equal its PN.
+//! - `partial_context_id`: a separately seeded fixed context, with the same
+//!   explicit targets and a closure containing three additional recipes:
+//!   `checksum` (a public archive served with bytes different from the
+//!   declared `SRC_URI` checksum), `not_found` (a checksummed URL serving a
+//!   genuine HTTP 404), and `partial_success` (a valid public archive). These fields use the same
+//!   `{ "pn", "filename" }` shape. Use distinct PNs with `partial_success`
+//!   sorting after the failed PNs, and a success unit name equal to its PN.
+//! - `private_repository` and `unauthorized_repository`: distinct HTTPS Git
+//!   repository root URLs (without userinfo, query or fragment) on the same
+//!   disposable, operator-owned Gitea origin. Both repos must deny anonymous
+//!   upload-pack discovery. The proxy credential must be valid for both at the
+//!   origin, with a proxy path scope covering only the first. On this
+//!   disposable repo, Gitea must advertise receive-pack for the credential
+//!   without the proxy so that the test distinguishes proxy refusal from an
+//!   origin denial. The test sends no pack, creates no refs, and never probes
+//!   public services.
+//!
+//! Use fresh composition targets and independent trust domains for all
+//! online contexts, separate from the cold/hot domains. No expected fixture
+//! download (or uninative in the resolve context) may already be in its
+//! domain chain. Seed unrelated downloads or make them fetchable through the
+//! test proxy. Disable fallback mirrors for the deliberately broken URLs and
+//! serve checksum/404 responses locally; do not simulate these by changing
+//! public sources. Keep the successful and mixed origins reachable throughout.
+//! In the mixed context, a benign `do_fetch` prefunc that waits about 60 seconds
+//! (or a delayed fixture download) must keep BitBake running for `kubectl exec`.
+//! If necessary delay Git discovery in the resolve fixture enough for the Pod
+//! observer to sample it. Use authorized hosts only.
+//!
+//! Enable planner egress and the service-runner proxy in Helm, provision TLS
+//! trust, allowlist the fixture origins, and grant the private credential
+//! directly to both online domains. Give this kubeconfig Pod exec access.
+//! Set `OBSR_PLANNER_E2E_CACHESTORE_PLAN_TOKEN` to a readable credential file
+//! for the disposable cluster's planner route; the test uses it only for
+//! download HEAD requests and does not need the separate fetch writer token.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -89,11 +138,15 @@ use sqlx::PgPool;
 use tokio::{process::Command, time};
 use url::Url;
 
+#[path = "e2e_kind/online.rs"]
+mod online;
+
 const PLAN_TIMEOUT: Duration = Duration::from_secs(75 * 60);
 const POLL: Duration = Duration::from_millis(500);
 const TAR_LIMIT: u64 = 64 << 20;
 const OVERHEAD: u64 = 1 << 20;
 const APP: &str = "obsr-planner-task";
+const EGRESS_LABEL: &str = "obsr.dev/planner-egress";
 const CANARIES: [&str; 2] = ["planner-canary-a", "planner-canary-b"];
 const CANARY_SERVICE: &str = "planner-canary";
 const CANARY_PORT: u16 = 18080;
@@ -169,6 +222,8 @@ struct ReleaseFixture {
     cold_context_id: i64,
     edited_context_id: i64,
     edited_unit: MultibuildName,
+    #[serde(default)]
+    online: Option<online::Release>,
 }
 
 #[derive(Deserialize)]
@@ -215,7 +270,7 @@ impl Cluster<'_> {
         Ok(serde_json::from_slice(&out)?)
     }
 
-    async fn verify(&self) -> Result<()> {
+    async fn verify(&self, online: bool) -> Result<()> {
         let f = self.fixture;
         let names = checked(
             Command::new("kind").kill_on_drop(true).args([
@@ -273,8 +328,8 @@ impl Cluster<'_> {
             .await?;
         let policies = items(&policies)?;
         ensure!(
-            policies.len() == 2,
-            "planner namespace must have exactly two NetworkPolicies"
+            matches!(policies.len(), 2 | 3) && (!online || policies.len() == 3),
+            "planner namespace must have only the default-deny, transfer and optional planner-egress policies"
         );
         let policy = |name| -> Result<&Value> {
             Ok(&policies
@@ -305,6 +360,30 @@ impl Cluster<'_> {
                     }]),
             "planner sandbox has unexpected egress"
         );
+        if policies.len() == 3 {
+            let egress = policy("planner-egress")?;
+            ensure!(
+                egress["policyTypes"] == json!(["Egress"])
+                    && egress["podSelector"]
+                        == json!({"matchLabels": {
+                            "app.kubernetes.io/name": APP, "app.kubernetes.io/instance": instance,
+                            (EGRESS_LABEL): "true",
+                        }})
+                    && egress["egress"]
+                        == json!([{
+                            "to": [{
+                                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": f.controller_namespace}},
+                                "podSelector": {"matchLabels": {
+                                    "app.kubernetes.io/instance": instance,
+                                    "app.kubernetes.io/part-of": "obsr",
+                                    "app.kubernetes.io/component": "service-runner-proxy",
+                                }},
+                            }],
+                            "ports": [{"protocol": "TCP", "port": 8446}],
+                        }]),
+                "online planner sandbox can reach something other than the session proxy"
+            );
+        }
         for kind in ["job", "pod", "pvc"] {
             let name = format!("obsr-planner-{}-{kind}", f.sandbox_namespace);
             let binding = self
@@ -454,7 +533,9 @@ impl Cluster<'_> {
         task_id: i64,
         domain: i64,
         executor_digest: &str,
-    ) -> Result<ParseCounts> {
+        mode: &str,
+        probe: Option<&online::Release>,
+    ) -> Result<Vec<u8>> {
         let selector = format!("app.kubernetes.io/name={APP},obsr.io/yocto-task={task_id}");
         let ns = &self.fixture.sandbox_namespace;
         let list = loop {
@@ -470,7 +551,7 @@ impl Cluster<'_> {
                         containers.iter().any(|c| {
                             c["name"] == "bitbake"
                                 && (c["state"]["running"].is_object()
-                                    || c["state"]["terminated"].is_object())
+                                    || (probe.is_none() && c["state"]["terminated"].is_object()))
                         })
                     })
             {
@@ -491,6 +572,8 @@ impl Cluster<'_> {
             .as_str()
             .context("planner Pod owner has no name")?;
         let labels = &metadata["labels"];
+        let online = mode != "plan";
+        let egress_label = if online { json!("true") } else { Value::Null };
         ensure!(
             metadata["namespace"] == *ns
                 && owner["kind"] == "Job"
@@ -499,7 +582,8 @@ impl Cluster<'_> {
                     .as_str()
                     .and_then(|value| value.parse().ok())
                     == Some(domain)
-                && labels["obsr.io/attempt"] == "1",
+                && labels["obsr.io/attempt"] == "1"
+                && labels[EGRESS_LABEL] == egress_label,
             "unexpected planner Pod identity for task {task_id}"
         );
         sandbox_pod(
@@ -507,23 +591,36 @@ impl Cluster<'_> {
             &self.fixture.runtime_class,
             domain,
             executor_digest,
+            mode,
         )?;
 
-        // Open the live log before the controller deletes the finished Job and Pod.
-        let mut kubectl = self.kubectl();
-        let logs = checked(
-            kubectl.args([
-                "--namespace",
-                ns,
-                "logs",
-                name,
-                "--container=bitbake",
-                "--follow",
-            ]),
-            "kubectl logs planner bitbake",
-        );
+        let evidence = async {
+            if let Some(probe) = probe {
+                probe.probe(self, name).await?;
+            }
+            if online {
+                return Ok(Vec::new());
+            }
+            // Open the live log before the controller deletes the finished Job and Pod.
+            checked(
+                self.kubectl().args([
+                    "--namespace",
+                    ns,
+                    "logs",
+                    name,
+                    "--container=bitbake",
+                    "--follow",
+                ]),
+                "kubectl logs planner bitbake",
+            )
+            .await
+        };
         let get_job = ["job", job];
-        let (logs, job) = tokio::try_join!(logs, self.get(Some(ns), &get_job))?;
+        let (logs, job) = tokio::try_join!(evidence, self.get(Some(ns), &get_job))?;
+        ensure!(
+            job["spec"]["template"]["metadata"]["labels"][EGRESS_LABEL] == labels[EGRESS_LABEL],
+            "planner Job template and Pod disagree on egress for task {task_id}"
+        );
         let job = &job["metadata"];
         ensure!(
             job["uid"].as_str().is_some_and(|uid| !uid.is_empty())
@@ -531,14 +628,15 @@ impl Cluster<'_> {
                 && job["labels"]["obsr.io/yocto-task"]
                     .as_str()
                     .and_then(|value| value.parse().ok())
-                    == Some(task_id),
+                    == Some(task_id)
+                && job["labels"][EGRESS_LABEL] == labels[EGRESS_LABEL],
             "planner Job owner did not match task {task_id}"
         );
-        parse_counts(&logs)
+        Ok(logs)
     }
 }
 
-fn sandbox_pod(spec: &Value, runtime: &str, domain: i64, digest: &str) -> Result<()> {
+fn sandbox_pod(spec: &Value, runtime: &str, domain: i64, digest: &str, mode: &str) -> Result<()> {
     ensure!(
         spec["runtimeClassName"] == runtime
             && spec["serviceAccountName"] == "planner-sandbox"
@@ -578,6 +676,7 @@ fn sandbox_pod(spec: &Value, runtime: &str, domain: i64, digest: &str) -> Result
             && security["privileged"].as_bool() != Some(true)
             && security["capabilities"]["drop"] == json!(["ALL"])
             && empty(&security["capabilities"]["add"])
+            && empty(&bitbake["env"])
             && empty(&bitbake["envFrom"]),
         "BitBake container has elevated privileges"
     );
@@ -598,17 +697,67 @@ fn sandbox_pod(spec: &Value, runtime: &str, domain: i64, digest: &str) -> Result
     for mount in mounts {
         let name = mount["name"].as_str().context("unnamed BitBake mount")?;
         ensure!(
-            volumes
-                .iter()
-                .any(|v| v["name"] == name && v["secret"].is_null()),
+            volumes.iter().any(|v| {
+                v["name"] == name
+                    && v["secret"].is_null()
+                    && (v["configMap"].is_null()
+                        || (name == "origin-ca"
+                            && v["configMap"]["items"]
+                                == json!([{"key": "ca.pem", "path": "ca.pem"}])))
+            }),
             "BitBake can mount a ticket or an unexpected volume"
         );
     }
-    ensure!(
-        mounts.iter().any(|m| m["name"] == "domain"
+    let offline = mode == "plan";
+    let parse_cache = mounts.iter().any(|m| {
+        m["name"] == "domain"
             && m["mountPath"] == "/obsr/parse-cache"
-            && m["subPath"] == "parse-cache"),
-        "BitBake did not mount its domain's parse cache"
+            && m["subPath"] == "parse-cache"
+    });
+    let proxy_ca = mounts.iter().any(|m| {
+        m["name"] == "origin-ca" && m["mountPath"] == "/obsr/proxy" && m["readOnly"] == true
+    });
+    ensure!(
+        parse_cache == offline
+            && proxy_ca != offline
+            && bitbake["command"]
+                == json!([
+                    "/bin/sh",
+                    "-ec",
+                    format!(
+                        "exec python3 /opt/obsr/runner/main.py {mode} < /obsr/in/request.json > /obsr/out/{mode}.json"
+                    ),
+                ]),
+        "BitBake has unexpected mode, parse cache or proxy CA mount"
+    );
+    let send = &spec["containers"][0];
+    let send_mounts = send["volumeMounts"]
+        .as_array()
+        .context("missing sender volume mounts")?;
+    let pack = volumes.iter().find(|v| v["name"] == "pack");
+    let pack_mount = send_mounts.iter().find(|m| m["name"] == "pack");
+    ensure!(
+        send["name"] == "send"
+            && (if offline {
+                pack.is_some_and(|v| v["emptyDir"]["sizeLimit"].is_string())
+                    && pack_mount
+                        .is_some_and(|m| m["mountPath"] == "/obsr/pack" && m["readOnly"] != true)
+            } else {
+                pack.is_none() && pack_mount.is_none()
+            })
+            && !init.iter().any(|c| {
+                c["volumeMounts"]
+                    .as_array()
+                    .is_some_and(|mounts| mounts.iter().any(|m| m["name"] == "pack"))
+            }),
+        "only the offline plan sender may mount bounded attribution staging"
+    );
+    ensure!(
+        mode != "fetch"
+            || send_mounts.iter().any(|m| {
+                m["name"] == "work" && m["mountPath"] == "/obsr/work" && m["readOnly"] == true
+            }),
+        "fetch sender does not mount downloads from the read-only work volume"
     );
     Ok(())
 }
@@ -871,6 +1020,12 @@ struct Attribution {
     diff_sha256: Option<Sha256>,
 }
 
+struct PlanRun {
+    task_id: i64,
+    generation: i64,
+    previous: Option<i64>,
+}
+
 async fn receipt(pool: &PgPool, ctx: &Context, task_id: i64, generation: i64) -> Result<Receipt> {
     loop {
         let mut conn = pool.acquire().await?;
@@ -1047,7 +1202,7 @@ async fn exercise(
     previous: Option<i64>,
     edited_unit: &MultibuildName,
 ) -> Result<(ValidatedPlan, ParseCounts)> {
-    let (ctx, inputs) = seed;
+    let (ctx, _) = seed;
     let mut tx = pool.begin().await?;
     let generation = plans::request(&mut tx, &ctx.target).await?;
     let task_id = plans::start_plan(
@@ -1061,20 +1216,52 @@ async fn exercise(
     .await?
     .context("new generation did not enqueue a planner task")?;
     tx.commit().await?;
+    install_plan(
+        cluster,
+        storage,
+        pool,
+        epoch,
+        seed,
+        PlanRun {
+            task_id,
+            generation,
+            previous,
+        },
+        edited_unit,
+    )
+    .await
+}
+
+async fn install_plan(
+    cluster: &Cluster<'_>,
+    storage: &Storage,
+    pool: &PgPool,
+    epoch: &SchedulerEpoch,
+    seed: &(Context, ContextInputs),
+    run: PlanRun,
+    unit: &MultibuildName,
+) -> Result<(ValidatedPlan, ParseCounts)> {
+    let (ctx, inputs) = seed;
+    let PlanRun {
+        task_id,
+        generation,
+        previous,
+    } = run;
     let domain = inputs.domain_id;
-    let (receipt, counts) = time::timeout(PLAN_TIMEOUT, async {
+    let (receipt, logs) = time::timeout(PLAN_TIMEOUT, async {
         tokio::try_join!(
             receipt(pool, ctx, task_id, generation),
-            cluster.observe(task_id, domain, &inputs.executor_image)
+            cluster.observe(task_id, domain, &inputs.executor_image, "plan", None)
         )
     })
     .await
     .with_context(|| format!("timed out observing planner task {task_id}"))??;
+    let counts = parse_counts(&logs)?;
     ensure!(
         receipt.stats.previous_context_id == previous,
         "task {task_id} did not use the expected prior installed context"
     );
-    let plan = validate(storage, inputs, &receipt, edited_unit).await?;
+    let plan = validate(storage, inputs, &receipt, unit).await?;
     let mut tx = pool.begin().await?;
     let plan_id = plans::ingest(
         &mut tx,
@@ -1106,42 +1293,55 @@ async fn exercise(
     Ok((plan, counts))
 }
 
-async fn unused_target(db: &Db, ctx: &Context) -> Result<(Leadership, SchedulerEpoch)> {
-    let target = &ctx.target;
-    let leadership = LeaderElector::new(db)
-        .acquire(
-            &SchedulerEpoch::election_name(&target.arch),
-            "planner-kind-e2e",
-        )
-        .await?
-        .context(
-            "disable the scheduler for the seed target's architecture before running acceptance",
-        )?;
-    let epoch = SchedulerEpoch {
-        arch: target.arch.clone(),
-        epoch: leadership.epoch(),
+async fn scheduler_epoch(
+    db: &Db,
+    elections: &mut BTreeMap<String, Leadership>,
+    ctx: &Context,
+) -> Result<SchedulerEpoch> {
+    let arch = &ctx.target.arch;
+    let name = SchedulerEpoch::election_name(arch);
+    let leadership = match elections.entry(name) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let leadership = LeaderElector::new(db)
+                .acquire(entry.key(), "planner-kind-e2e")
+                .await?
+                .context("disable the scheduler for the fixture target's architecture")?;
+            entry.insert(leadership)
+        }
     };
-    let initial = planning::snapshot(&mut *db.pool().acquire().await?, target).await?;
+    Ok(SchedulerEpoch {
+        arch: arch.clone(),
+        epoch: leadership.epoch(),
+    })
+}
+
+async fn unused_plan_target(pool: &PgPool, ctx: &Context) -> Result<()> {
+    let initial = planning::snapshot(&mut *pool.acquire().await?, &ctx.target).await?;
     ensure!(
-        initial.is_none_or(|s| s.current_plan.is_none() && s.ready_plan.is_none()),
-        "fixture target already has a completed plan"
+        initial.is_none_or(|state| {
+            state.current_plan.is_none() && state.ready_plan.is_none() && !state.plan_active
+        }),
+        "fixture context {} already has an active or completed plan",
+        ctx.id
     );
-    Ok((leadership, epoch))
+    Ok(())
 }
 
 async fn release(
     cluster: &Cluster<'_>,
     storage: &Storage,
-    db: &Db,
-    name: &str,
+    pool: &PgPool,
+    epoch: &SchedulerEpoch,
     cold: (Context, ContextInputs),
     edited: (Context, ContextInputs),
     unit: &MultibuildName,
 ) -> Result<()> {
-    let pool = db.pool();
+    let name = &cold.1.release;
+    let target = &cold.0.target;
     let domain = cold.1.domain_id;
     ensure!(
-        cold.0.target == edited.0.target,
+        *target == edited.0.target,
         "release contexts address different targets"
     );
     let (project, recipe) = edited_recipe(&storage.source, &cold.1, &edited.1).await?;
@@ -1149,8 +1349,8 @@ async fn release(
         cluster.claim(domain).await?.is_null(),
         "release {name} must start with an unused trust domain PVC"
     );
-    let (_leadership, epoch) = unused_target(db, &cold.0).await?;
-    let (first, counts) = exercise(cluster, storage, pool, &epoch, &cold, None, unit).await?;
+    unused_plan_target(pool, &cold.0).await?;
+    let (first, counts) = exercise(cluster, storage, pool, epoch, &cold, None, unit).await?;
     ensure!(
         counts.cached == 0 && counts.parsed > 1,
         "release {name} did not start from a cold parse cache"
@@ -1168,7 +1368,7 @@ async fn release(
         cluster,
         storage,
         pool,
-        &epoch,
+        epoch,
         &edited,
         Some(cold.0.id),
         unit,
@@ -1253,6 +1453,7 @@ async fn isolation(
     storage: &Storage,
     db: &Db,
     domains: &mut BTreeSet<i64>,
+    elections: &mut BTreeMap<String, Leadership>,
 ) -> Result<()> {
     let fixture = &cluster.fixture.isolation;
     let marker = load(db.pool(), fixture.marker_context_id, "scarthgap").await?;
@@ -1286,7 +1487,8 @@ async fn isolation(
                 "canary endpoints changed before the isolation check"
             );
         }
-        let (_leadership, epoch) = unused_target(db, &seed.0).await?;
+        let epoch = scheduler_epoch(db, elections, &seed.0).await?;
+        unused_plan_target(db.pool(), &seed.0).await?;
         let (plan, counts) =
             exercise(cluster, storage, db.pool(), &epoch, seed, None, &unit).await?;
         ensure!(
@@ -1323,12 +1525,17 @@ async fn isolation(
 #[ignore = "needs a disposable kind + Kata cluster and preseeded source fixtures"]
 async fn kind_kata_planner_cold_and_hot() -> Result<()> {
     let fixture: Fixture = serde_json::from_slice(&fs::read(required("FIXTURE")?)?)?;
+    let online = fixture.kirkstone.online.is_some();
+    ensure!(
+        online == fixture.scarthgap.online.is_some(),
+        "provide online fixtures for both releases or neither"
+    );
     let cluster = Cluster {
         kubeconfig: required("KUBECONFIG")?.into(),
         context: format!("kind-{}", fixture.kind_cluster),
         fixture: &fixture,
     };
-    cluster.verify().await?;
+    cluster.verify(online).await?;
     let db = Db::connect(
         &DbOptions::new(required("DATABASE_URL")?).application_name("planner-kind-e2e"),
     )
@@ -1339,6 +1546,9 @@ async fn kind_kata_planner_cold_and_hot() -> Result<()> {
     )
     .map_err(reqwest::Error::without_url)?;
     let ca = fs::read(&fixture.cachestore_ca)?;
+    let mirror = online
+        .then(|| online::Mirror::new(&fixture.cachestore_url, &ca))
+        .transpose()?;
     let storage = Storage {
         source,
         cache: CacheClient::builder(&fixture.cachestore_url)?
@@ -1347,6 +1557,7 @@ async fn kind_kata_planner_cold_and_hot() -> Result<()> {
         token: ServiceToken::new(required("CACHESTORE_TOKEN")?),
     };
     let mut domains = BTreeSet::new();
+    let mut elections = BTreeMap::new();
     for (name, fixture) in [
         ("kirkstone", &fixture.kirkstone),
         ("scarthgap", &fixture.scarthgap),
@@ -1357,21 +1568,31 @@ async fn kind_kata_planner_cold_and_hot() -> Result<()> {
             domains.insert(cold.1.domain_id),
             "release fixtures must use independent trust domains"
         );
+        let epoch = scheduler_epoch(&db, &mut elections, &cold.0).await?;
         // The deployed controller cannot handle these leases until its built-in
         // admission and inert Kata runtime preflight has succeeded.
         release(
             &cluster,
             &storage,
-            &db,
-            name,
+            db.pool(),
+            &epoch,
             cold,
             edited,
             &fixture.edited_unit,
         )
         .await
         .with_context(|| format!("planner acceptance for {name}"))?;
+        if let (Some(fixture), Some(mirror)) = (&fixture.online, &mirror) {
+            online::Acceptance::new(&cluster, &storage, &db, mirror)
+                .release(name, fixture, &mut domains, &mut elections)
+                .await
+                .with_context(|| format!("online planner acceptance for {name}"))?;
+        }
     }
-    isolation(&cluster, &storage, &db, &mut domains)
+    if !online {
+        eprintln!("online acceptance omitted: no online fixtures");
+    }
+    isolation(&cluster, &storage, &db, &mut domains, &mut elections)
         .await
         .context("planner trust-boundary acceptance")
 }

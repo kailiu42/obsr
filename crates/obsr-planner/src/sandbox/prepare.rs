@@ -73,13 +73,25 @@ pub(crate) async fn run() -> Result<()> {
         spec.previous_context_id.is_some(),
     )
     .await?;
+    if spec.fetch_manifest {
+        let response = client.get(&["v1", "fetch-manifest"]).await?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "missing fetch manifest for this attempt"
+        );
+        let body = bounded_body(response, REQUEST_LIMIT).await?;
+        spec.request["downloads"] =
+            serde_json::from_slice(&body).context("decode frozen fetch manifest")?;
+    }
     let commit = spec.inputs.bitbake.commit;
     tokio::task::spawn_blocking(move || -> Result<()> {
-        prepare_cache(
-            &Path::new(DOMAIN).join("parse-cache"),
-            commit.as_str(),
-            spec.parse_cache_max_bytes,
-        )?;
+        if spec.request["cache"]["parse"] == true {
+            prepare_cache(
+                &Path::new(DOMAIN).join("parse-cache"),
+                commit.as_str(),
+                spec.parse_cache_max_bytes,
+            )?;
+        }
         if let Some(bytes) = previous {
             extract_previous(&bytes, Path::new("/obsr/previous"))?;
         }

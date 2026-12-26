@@ -27,6 +27,14 @@ fn spec(storage_class: &str, size: &str, mode: &str) -> Value {
 }
 
 pub(crate) fn work_volume(kube: &JobClient) -> Value {
+    work_volume_with_size(kube, &kube.config().work_size)
+}
+
+pub(crate) fn fetch_work_volume(kube: &JobClient) -> Value {
+    work_volume_with_size(kube, &kube.config().fetch_work_size)
+}
+
+fn work_volume_with_size(kube: &JobClient, size: &str) -> Value {
     let config = kube.config();
     let mut labels = kube.labels();
     labels[EPHEMERAL] = json!("true");
@@ -34,7 +42,7 @@ pub(crate) fn work_volume(kube: &JobClient) -> Value {
         "name": "work",
         "ephemeral": {"volumeClaimTemplate": {
             "metadata": {"labels": labels},
-            "spec": spec(&config.work_storage_class, &config.work_size, "ReadWriteOnce"),
+            "spec": spec(&config.work_storage_class, size, "ReadWriteOnce"),
         }},
     })
 }

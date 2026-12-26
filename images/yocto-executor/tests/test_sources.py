@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -7,13 +8,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
 from sources import (
-    _report, download_requirements, source_descriptors, uninative_requirement, verify_uninative,
+    _report, download_requirements, fetch, source_descriptors, uninative_requirement, verify_uninative,
 )
 
 
@@ -154,6 +155,92 @@ class DownloadTests(unittest.TestCase):
         for disallowed in ("archive.done", "archive.lock", "archive.tmp", "git2/archive"):
             with self.subTest(disallowed=disallowed), self.assertRaisesRegex(ValueError, "path"):
                 _report(self.session, {**requirement, "filename": disallowed})
+
+    def test_fetch_preserves_good_outputs_and_reports_each_failure_by_pn(self):
+        content = b"valid download"
+        checksum = hashlib.sha256(content).hexdigest()
+        requests = {}
+        cases = {}
+        for pn in ("a-command-failed", "b-no-output", "c-bad-checksum", "d-bad-git", "z-good"):
+            filename = "git2_broken.tar.gz" if pn == "d-bad-git" else pn
+            uri = f"https://example.invalid/{filename}"
+            if pn == "d-bad-git":
+                uri = "git://example.invalid/broken;protocol=https;branch=main"
+            record = {"filename": filename, "source_uri": uri}
+            if pn not in ("d-bad-git", "b-no-output"):
+                record["sha256"] = checksum
+            requests[pn] = [record]
+            archives = ((filename, False, (("a" * 40, "refs/heads/main"),)),) if pn == "d-bad-git" else ()
+            cases[pn] = {filename: (uri, record, archives)}
+
+        tarball = "native.tar.xz"
+        requests[""] = [{
+            "filename": f"uninative/{checksum}/{tarball}",
+            "source_uri": f"https://example.invalid/uninative/{tarball}",
+            "sha256": checksum,
+        }]
+        for requirement in (requests[""][0], requests["z-good"][0]):
+            stale = self.session.mirror / requirement["filename"]
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_bytes(b"wrong inherited bytes")
+        values = {
+            "BUILD_ARCH": "x86_64",
+            "UNINATIVE_TARBALL": tarball,
+            "UNINATIVE_URL": "https://example.invalid/uninative/",
+            "UNINATIVE_DLDIR": str(self.session.dl / "uninative"),
+            "uninative_event_fetchloader": "handler",
+        }
+        config = SimpleNamespace(
+            getVar=lambda key, expand=True: values.get(key),
+            getVarFlag=lambda key, flag: checksum,
+            createCopy=lambda: SimpleNamespace(setVar=lambda key, value: None),
+        )
+        self.session.request = {"downloads": requests}
+        self.session.tinfoil = lambda **kwargs: nullcontext(SimpleNamespace(
+            config_data=config,
+            get_recipe_file=lambda pn: pn,
+            parse_recipe_file=lambda pn: SimpleNamespace(getVar={"PN": pn}.get),
+        ))
+
+        def run(*args, on_output):
+            pn = args[args.index("-b") + 1]
+            filename = requests[pn][0]["filename"]
+            if pn != "b-no-output":
+                (self.session.dl / filename).write_bytes(content if pn.endswith("good") else b"bad")
+            if pn == "a-command-failed":
+                on_output(b"ERROR: Fetcher failure using https://example.invalid/?access_token=secret: 404 Not Found")
+            return SimpleNamespace(returncode=int(pn == "a-command-failed"))
+
+        self.session.run = run
+        modules = {name: ModuleType(name) for name in ("bb.fetch2", "bb.providers", "bb.tinfoil")}
+
+        class FetchError(Exception):
+            pass
+
+        def offline_download():
+            raise FetchError("origin unavailable")
+
+        modules["bb.fetch2"].BBFetchException = FetchError
+        modules["bb.fetch2"].Fetch = lambda *args, **kwargs: SimpleNamespace(download=offline_download)
+        modules["bb.providers"].NoProvider = type("NoProvider", (Exception,), {})
+        modules["bb.tinfoil"].TinfoilCommandFailed = type("TinfoilCommandFailed", (Exception,), {})
+        with patch.dict(sys.modules, modules), patch(
+            "sources.source_descriptors", side_effect=lambda s, d: cases[d.getVar("PN")]
+        ):
+            report = fetch(self.session)
+
+        self.assertEqual(report["downloads"], [{**requests["z-good"][0], "size": len(content)}])
+        for pn, message in {
+            "": "uninative fetch failed: origin unavailable",
+            "a-command-failed": "source not found (HTTP 404)",
+            "b-no-output": "did not produce the required download",
+            "c-bad-checksum": "SHA256 mismatch",
+            "d-bad-git": "missing required revisions",
+        }.items():
+            with self.subTest(pn=pn):
+                self.assertIn(message, report["failures"][pn])
+        self.assertNotIn("access_token", report["failures"]["a-command-failed"])
+        self.assertNotIn("z-good", report["failures"])
 
     def test_git_mirror_checks_every_revision_and_its_branch(self):
         repo = self.session.top / "repo"

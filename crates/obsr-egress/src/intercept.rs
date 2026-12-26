@@ -7,7 +7,7 @@ use std::{
 
 use http_body_util::{BodyExt, Collected, Full, Limited, combinators::UnsyncBoxBody};
 use hyper::{
-    HeaderMap, Method, Request, Response, StatusCode, Version,
+    HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
     body::{Body, Bytes, Frame, Incoming},
     client::conn::http1,
     header::{self, HeaderName, HeaderValue},
@@ -42,6 +42,7 @@ type ResponseBody = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync
 
 pub(crate) enum RequestPolicy {
     Layer(Vec<Scope>),
+    Fetch(Vec<Scope>),
     Bridge(BridgeRoute),
 }
 
@@ -72,6 +73,7 @@ pub(crate) async fn serve(
     policy: AddressPolicy<'_>,
     resolver: &Resolver,
     dns: &Arc<Semaphore>,
+    record_credential: impl Fn() -> bool,
 ) -> io::Result<()> {
     let tls = timeout(PHASE_TIMEOUT, async {
         let start = LazyConfigAcceptor::new(Acceptor::default(), client).await?;
@@ -102,7 +104,10 @@ pub(crate) async fn serve(
         .serve_connection(
             TokioIo::new(tls),
             service_fn(|request| async {
-                let response = match upstream.forward(request, intercept).await {
+                let response = match upstream
+                    .forward(request, intercept, &record_credential)
+                    .await
+                {
                     Ok(response) => response,
                     Err(status) => Response::builder()
                         .status(status)
@@ -135,12 +140,18 @@ impl Upstream<'_> {
         &self,
         request: Request<Incoming>,
         intercept: &Interception,
+        record_credential: &impl Fn() -> bool,
     ) -> Result<Response<ResponseBody>, StatusCode> {
         validate_request(&request, self.authority)?;
         let (bridge, authorization) = match &intercept.requests {
             RequestPolicy::Layer(scopes) => {
                 let scope = authorize_layer(&request, scopes)?;
                 (None, Some(&scope.authorization))
+            }
+            RequestPolicy::Fetch(scopes) => {
+                let (git, authorization) =
+                    authorize_fetch(request.method(), request.uri(), scopes)?;
+                (git.then_some(BridgeRequest::Git), authorization)
             }
             RequestPolicy::Bridge(route) => {
                 let (kind, authorization) = route
@@ -245,6 +256,11 @@ impl Upstream<'_> {
             .spawn(async move {
                 let _ = connection.await;
             });
+        // Record dispatch only after establishing a verified upstream connection and
+        // validating the complete request. Revocation closes the observation window.
+        if authorization.is_some() && !record_credential() {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let response = sender
             .send_request(request)
             .await
@@ -325,6 +341,33 @@ fn authorize_layer<'a>(
         }
     }
     Ok(scope)
+}
+
+fn authorize_fetch<'a>(
+    method: &Method,
+    uri: &Uri,
+    scopes: &'a [Scope],
+) -> Result<(bool, Option<&'a HeaderValue>), StatusCode> {
+    // Use the same unambiguous path interpretation for method checks and
+    // credential selection, including anonymous requests on the same host.
+    let path = canonical_path(uri.path()).ok_or(StatusCode::FORBIDDEN)?;
+    let query = uri.query();
+    let discovery = path.ends_with("/info/refs");
+    let upload = path.ends_with("/git-upload-pack") && !uri.path().ends_with('/');
+    if path
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case("git-receive-pack"))
+        || query.is_some_and(is_receive_pack)
+        || (discovery && query.is_some_and(|query| query != "service=git-upload-pack"))
+        || (*method == Method::POST && (!upload || query.is_some()))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let authorization = scopes
+        .iter()
+        .find(|scope| within(&scope.prefix, &path))
+        .map(|scope| &scope.authorization);
+    Ok((upload || (discovery && query.is_some()), authorization))
 }
 
 fn is_receive_pack(query: &str) -> bool {

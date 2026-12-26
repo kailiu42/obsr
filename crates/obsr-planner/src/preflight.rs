@@ -3,6 +3,7 @@
 use std::{env as process_env, net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
+use obsr_db::yocto::tasks::TaskKind;
 use obsr_kube::{Error, STRICT_CREATE, ca_certificates, decode, usable_ip};
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
@@ -14,7 +15,10 @@ use uuid::Uuid;
 
 use crate::{
     config::{number, required},
-    job::{self, CA, JobClient, JobIdentity, MountPlan, NODE, PID, PORT, PROBE, SA},
+    job::{
+        self, CA, EGRESS_LABEL, EGRESS_PORT, JobClient, JobIdentity, MountPlan, NODE, PID, PORT,
+        PROBE, SA,
+    },
     pvc,
 };
 
@@ -22,6 +26,9 @@ const NETWORKING: &str = "/apis/networking.k8s.io/v1/namespaces";
 const ADMISSION: &str = "/apis/admissionregistration.k8s.io/v1";
 const SUCCESS: &str = "obsr-planner-probe: verified";
 const PROBE_PREFIX: &str = "obsr-planner-probe-";
+const EGRESS_CA: &str = "planner-egress-ca";
+const EGRESS_CONTROL_PORT: u16 = 8445;
+const LEGACY_PROXY_PORT: u16 = 8444;
 
 pub(crate) struct ProbeConfig {
     database: ProbeDatabase,
@@ -102,7 +109,7 @@ impl ProbeConfig {
 }
 
 pub(crate) async fn run(kube: &JobClient, settings: &ProbeConfig) -> Result<()> {
-    verify_static(kube).await?;
+    let control = verify_static(kube).await?;
     reap_probes(kube).await?;
     dry_runs(kube).await?;
     let api = SocketAddr::new(
@@ -115,7 +122,10 @@ pub(crate) async fn run(kube: &JobClient, settings: &ProbeConfig) -> Result<()> 
     );
     let db = settings.resolve_database().await?;
     for executor in &kube.config().executors {
-        runtime(kube, settings, executor, api, &db).await?;
+        runtime(kube, settings, executor, api, &db, control, false).await?;
+        if control.is_some() {
+            runtime(kube, settings, executor, api, &db, control, true).await?;
+        }
     }
     Ok(())
 }
@@ -157,7 +167,7 @@ fn probe_name(name: &str) -> bool {
     })
 }
 
-async fn verify_static(kube: &JobClient) -> Result<()> {
+async fn verify_static(kube: &JobClient) -> Result<Option<SocketAddr>> {
     let config = kube.config();
     let ns_path = format!("/api/v1/namespaces/{}", config.namespace);
     let sa_path = kube.core(&format!("serviceaccounts/{SA}"));
@@ -213,15 +223,15 @@ async fn verify_static(kube: &JobClient) -> Result<()> {
         live(&work) && live(&domain),
         "planner work or domain StorageClass is being deleted"
     );
-    tokio::try_join!(
+    let (control, (), ()) = tokio::try_join!(
         verify_network(kube),
         verify_admission(kube),
         verify_permissions(kube)
     )?;
-    Ok(())
+    Ok(control)
 }
 
-async fn verify_network(kube: &JobClient) -> Result<()> {
+async fn verify_network(kube: &JobClient) -> Result<Option<SocketAddr>> {
     let config = kube.config();
     let sandbox = format!("{NETWORKING}/{}/networkpolicies", config.namespace);
     let inbound = format!(
@@ -238,20 +248,29 @@ async fn verify_network(kube: &JobClient) -> Result<()> {
         kube.client.get(&service)
     )?;
     let controller_selector = config.controller_selector();
-    let ports = json!([{"protocol": "TCP", "port": PORT}]);
-    let expected_egress = json!([{
-        "to": [{
-            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": config.controller_namespace}},
-            "podSelector": {"matchLabels": controller_selector},
-        }],
-        "ports": ports,
-    }]);
+    let labels = kube.labels();
+    let expected_egress = json!([network_rule(
+        "to",
+        &config.controller_namespace,
+        &controller_selector,
+        PORT
+    )]);
+    let online = config.egress.is_some();
+    let online_labels = egress_labels(kube);
+    let proxy_selector = proxy_selector(kube);
+    let expected_proxy_egress = json!([network_rule(
+        "to",
+        &config.controller_namespace,
+        &proxy_selector,
+        EGRESS_PORT
+    )]);
     ensure!(
-        policies.len() == 2,
+        policies.len() == 2 + usize::from(online),
         "unexpected NetworkPolicy set in planner namespace"
     );
     let mut deny = false;
     let mut transfer = false;
+    let mut proxy = false;
     for policy in policies {
         let spec = &policy["spec"];
         ensure!(live(&policy), "planner NetworkPolicy is being deleted");
@@ -265,26 +284,26 @@ async fn verify_network(kube: &JobClient) -> Result<()> {
                     && job::absent(&spec["egress"]);
             }
             Some("transfer") if !transfer => {
-                transfer = spec["podSelector"] == json!({"matchLabels": kube.labels()})
+                transfer = spec["podSelector"] == json!({"matchLabels": labels})
                     && spec["policyTypes"] == json!(["Egress"])
                     && spec["egress"] == expected_egress
+                    && job::absent(&spec["ingress"]);
+            }
+            Some("planner-egress") if online && !proxy => {
+                proxy = spec["podSelector"] == json!({"matchLabels": online_labels})
+                    && spec["policyTypes"] == json!(["Egress"])
+                    && spec["egress"] == expected_proxy_egress
                     && job::absent(&spec["ingress"]);
             }
             _ => bail!("unexpected planner NetworkPolicy"),
         }
     }
     ensure!(
-        deny && transfer,
-        "planner egress is not restricted to the transfer endpoint"
+        deny && transfer && proxy == online,
+        "planner sandbox NetworkPolicies do not restrict egress to the configured endpoints"
     );
     let inbound_spec = &inbound["spec"];
-    let expected_ingress = json!([{
-        "from": [{
-            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": config.namespace}},
-            "podSelector": {"matchLabels": kube.labels()},
-        }],
-        "ports": ports,
-    }]);
+    let expected_ingress = json!([network_rule("from", &config.namespace, &labels, PORT)]);
     ensure!(
         live(&inbound)
             && inbound_spec["podSelector"] == json!({"matchLabels": controller_selector})
@@ -312,7 +331,135 @@ async fn verify_network(kube: &JobClient) -> Result<()> {
             && (port["targetPort"] == PORT || port["targetPort"] == "transfer"),
         "planner transfer Service is not pinned to the expected controller"
     );
-    Ok(())
+    if let Some(egress) = &config.egress {
+        let services = format!(
+            "/api/v1/namespaces/{}/services",
+            config.controller_namespace
+        );
+        let control_url = Url::parse(&required("EGRESS_CONTROL_URL")?)?;
+        let service_suffix = format!(".{}.svc", config.controller_namespace);
+        let control_name = control_url
+            .host_str()
+            .and_then(|host| host.strip_suffix(&service_suffix))
+            .filter(|name| !name.is_empty() && !name.contains('.'))
+            .context("planner control URL must name a Service in the controller namespace")?;
+        let policy_path = format!(
+            "{NETWORKING}/{}/networkpolicies/{}.egress",
+            config.controller_namespace, config.controller_service
+        );
+        let service_path = format!("{services}/{}", egress.service_name);
+        let control_path = format!("{services}/{control_name}");
+        let ca_path = kube.core(&format!("configmaps/{EGRESS_CA}"));
+        let (policy, service, control, ca) = tokio::try_join!(
+            kube.client.get(&policy_path),
+            kube.client.get(&service_path),
+            kube.client.get(&control_path),
+            kube.client.get(&ca_path),
+        )?;
+        ensure!(
+            live(&policy)
+                && policy["spec"]["podSelector"] == json!({"matchLabels": proxy_selector})
+                && policy["spec"]["policyTypes"] == json!(["Ingress"])
+                && job::absent(&policy["spec"]["egress"])
+                && policy["spec"]["ingress"]
+                    == json!([
+                        network_rule("from", &config.namespace, &online_labels, EGRESS_PORT),
+                        network_rule(
+                            "from",
+                            &config.controller_namespace,
+                            &controller_selector,
+                            EGRESS_CONTROL_PORT
+                        ),
+                    ]),
+            "planner proxy ingress policy is invalid"
+        );
+        if inbound_spec["policyTypes"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|kind| kind == "Egress"))
+        {
+            let control = network_rule(
+                "to",
+                &config.controller_namespace,
+                &proxy_selector,
+                EGRESS_CONTROL_PORT,
+            );
+            ensure!(
+                inbound_spec["egress"]
+                    .as_array()
+                    .is_some_and(|rules| rules.contains(&control)),
+                "planner controller egress policy lacks the proxy control endpoint"
+            );
+        }
+        let ip = egress.service_address.to_string();
+        let service_spec = &service["spec"];
+        ensure!(
+            pinned_service(&service, &proxy_selector, &ip)
+                && service_spec["ports"]
+                    == json!([
+                        {"name": "https", "port": LEGACY_PROXY_PORT, "targetPort": LEGACY_PROXY_PORT, "protocol": "TCP"},
+                        {"name": "scm", "port": EGRESS_PORT, "targetPort": EGRESS_PORT, "protocol": "TCP"},
+                    ]),
+            "planner session Service is not pinned to the expected proxy"
+        );
+        let control_ip = control["spec"]["clusterIP"]
+            .as_str()
+            .context("planner proxy control Service has no ClusterIP")?;
+        let control_addr = SocketAddr::new(control_ip.parse()?, EGRESS_CONTROL_PORT);
+        ensure!(
+            usable_ip(control_addr.ip())
+                && control_addr.ip() != egress.service_address
+                && control_addr.ip() != config.transfer_ip
+                && pinned_service(&control, &proxy_selector, control_ip)
+                && control["spec"]["ports"]
+                    == json!([
+                        {"name": "https", "port": EGRESS_CONTROL_PORT, "targetPort": EGRESS_CONTROL_PORT, "protocol": "TCP"},
+                    ]),
+            "planner control Service is not pinned to the expected proxy"
+        );
+        ensure!(live(&ca), "planner proxy CA ConfigMap is being deleted");
+        ca_certificates(
+            ca["data"]["ca.crt"]
+                .as_str()
+                .context("planner proxy CA is absent")?
+                .as_bytes(),
+        )?;
+        return Ok(Some(control_addr));
+    }
+    Ok(None)
+}
+
+fn pinned_service(service: &Value, selector: &Value, ip: &str) -> bool {
+    let spec = &service["spec"];
+    live(service)
+        && spec["type"] == "ClusterIP"
+        && spec["clusterIP"] == ip
+        && spec["clusterIPs"] == json!([ip])
+        && job::absent(&spec["externalIPs"])
+        && spec["selector"] == *selector
+}
+
+fn egress_labels(kube: &JobClient) -> Value {
+    let mut labels = kube.labels();
+    labels[EGRESS_LABEL] = json!("true");
+    labels
+}
+
+fn proxy_selector(kube: &JobClient) -> Value {
+    json!({
+        (job::INSTANCE): kube.config().instance,
+        "app.kubernetes.io/part-of": "obsr",
+        "app.kubernetes.io/component": "service-runner-proxy",
+    })
+}
+
+fn network_rule(direction: &str, namespace: &str, selector: &Value, port: u16) -> Value {
+    json!({
+        (direction): [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": namespace}},
+            "podSelector": {"matchLabels": selector},
+        }],
+        "ports": [{"protocol": "TCP", "port": port}],
+    })
 }
 
 async fn verify_admission(kube: &JobClient) -> Result<()> {
@@ -422,7 +569,8 @@ async fn dry_runs(kube: &JobClient) -> Result<()> {
         lease_id: i64::MAX,
         domain_id: i64::MAX,
     };
-    let mounts = MountPlan {
+    let mut mounts = MountPlan {
+        kind: TaskKind::Plan,
         layers: vec![],
         bitbake_tree: "a".repeat(64),
         bitbake_subdir: String::new(),
@@ -466,6 +614,26 @@ async fn dry_runs(kube: &JobClient) -> Result<()> {
         .push(job::mount("send-ticket", "/obsr/leaked", true));
     reject(kube, &jobs, &wrong).await?;
 
+    let template_labels = "/spec/template/metadata/labels";
+    let mut wrong = suspended;
+    wrong
+        .pointer_mut(template_labels)
+        .context("missing planner negative probe labels")?[EGRESS_LABEL] = json!("true");
+    reject(kube, &jobs, &wrong).await?;
+    if kube.config().egress.is_some() {
+        for kind in [TaskKind::Resolve, TaskKind::Fetch] {
+            mounts.kind = kind;
+            let mut online = kube.template(id, &mounts, false)?;
+            kube.dry_run(&online).await?;
+            online
+                .pointer_mut(template_labels)
+                .and_then(Value::as_object_mut)
+                .context("missing online planner probe labels")?
+                .remove(EGRESS_LABEL);
+            reject(kube, &jobs, &online).await?;
+        }
+    }
+
     let mut desired = pvc::template(kube, id.domain_id);
     let claims = kube.core("persistentvolumeclaims");
     kube.client.dry_run_create(&claims, &desired).await?;
@@ -488,16 +656,37 @@ async fn runtime(
     executor: &str,
     api: SocketAddr,
     db: &[SocketAddr],
+    control: Option<SocketAddr>,
+    online: bool,
 ) -> Result<()> {
     let name = format!("{PROBE_PREFIX}{}", Uuid::new_v4().simple());
     let namespace = &kube.config().namespace;
-    let mut labels = kube.labels();
+    let mut labels = if online {
+        egress_labels(kube)
+    } else {
+        kube.labels()
+    };
     labels[PROBE] = json!("true");
-    let mounts = vec![
+    let mut mounts = vec![
         job::mount("work", "/obsr/work", false),
         job::mount("sockets", "/obsr/sockets", false),
         job::mount("transfer-ca", "/obsr/tls", true),
     ];
+    let mut volumes = vec![
+        pvc::work_volume(kube),
+        job::empty_dir("sockets", "16Mi", true),
+        job::ca_volume(),
+    ];
+    if online {
+        mounts.push(job::mount("egress-ca", "/obsr/egress-ca", true));
+        volumes.push(json!({
+            "name": "egress-ca",
+            "configMap": {
+                "name": EGRESS_CA, "defaultMode": 0o444,
+                "items": [{"key": "ca.crt", "path": "ca.crt"}],
+            },
+        }));
+    }
     let mut container = job::container(
         "probe",
         executor,
@@ -507,20 +696,41 @@ async fn runtime(
         "256Mi",
     );
     container["args"] = json!([PROBE_SCRIPT]);
-    container["env"] = json!([
+    let mut env = vec![
         job::env("OBSR_PROBE_KUBE", &probe_addresses(&[api])?),
         job::env("OBSR_PROBE_DATABASE", &probe_addresses(db)?),
         job::env(
             "OBSR_PROBE_EXTERNAL",
-            &probe_addresses(&[settings.external])?
+            &probe_addresses(&[settings.external])?,
         ),
         job::env("OBSR_PLANNER_TRANSFER_URL", &kube.config().transfer_url),
-    ]);
-    let volumes = json!([
-        pvc::work_volume(kube),
-        job::empty_dir("sockets", "16Mi", true),
-        job::ca_volume(),
-    ]);
+    ];
+    if let Some(egress) = &kube.config().egress {
+        let control = control.context("missing planner proxy control probe endpoint")?;
+        let legacy = SocketAddr::new(egress.service_address, LEGACY_PROXY_PORT);
+        let session = SocketAddr::new(egress.service_address, EGRESS_PORT);
+        if online {
+            env.push(job::env("OBSR_PROBE_PROXY", &probe_addresses(&[session])?));
+            env.push(job::env(
+                "OBSR_PROBE_PROXY_HOST",
+                &format!(
+                    "{}.{}.svc",
+                    egress.service_name,
+                    kube.config().controller_namespace
+                ),
+            ));
+            env.push(job::env(
+                "OBSR_PROBE_PROXY_DENY",
+                &probe_addresses(&[legacy, control])?,
+            ));
+        } else {
+            env.push(job::env(
+                "OBSR_PROBE_PROXY_DENY",
+                &probe_addresses(&[legacy, session, control])?,
+            ));
+        }
+    }
+    container["env"] = json!(env);
     let deadline = u32::try_from(settings.timeout.as_secs())
         .context("planner probe timeout exceeds Kubernetes limit")?;
     let desired = json!({
@@ -529,7 +739,7 @@ async fn runtime(
             "name": name, "namespace": namespace, "labels": labels,
             "annotations": {(PID): kube.config().pids_limit.to_string()},
         },
-        "spec": kube.pod_spec(json!([container]), volumes, Some(deadline)),
+        "spec": kube.pod_spec(json!([container]), json!(volumes), Some(deadline)),
     });
     let pods = kube.core("pods");
     let admitted = kube.client.dry_run_create(&pods, &desired).await?;
@@ -569,8 +779,16 @@ async fn runtime(
                 Some("Failed") => {
                     if let Ok(log) = kube.log_tail(&name, "probe", 4096).await {
                         for step in [
-                            "identity", "work", "sockets", "token", "kube", "database", "external",
+                            "identity",
+                            "work",
+                            "sockets",
+                            "token",
+                            "kube",
+                            "database",
+                            "external",
                             "transfer",
+                            "proxy-deny",
+                            "proxy",
                         ] {
                             if log
                                 .lines()
@@ -622,8 +840,8 @@ fn live(object: &Value) -> bool {
 }
 
 // No package or layer inputs reach this fixed script. TCP failures are expected
-// only for the three explicitly forbidden endpoints; the positive control uses
-// exclusive transfer CA roots and no environment proxies or DNS.
+// at the explicitly forbidden endpoints; the positive controls use exclusive
+// CA roots without environment proxies.
 const PROBE_SCRIPT: &str = r#"
 import http.client, json, os, socket, ssl, sys
 from urllib.parse import urlsplit
@@ -657,6 +875,21 @@ require("token", not os.path.lexists("/var/run/secrets/kubernetes.io/serviceacco
 require("kube", blocked("OBSR_PROBE_KUBE"))
 require("database", blocked("OBSR_PROBE_DATABASE"))
 require("external", blocked("OBSR_PROBE_EXTERNAL"))
+if "OBSR_PROBE_PROXY_DENY" in os.environ:
+    require("proxy-deny", blocked("OBSR_PROBE_PROXY_DENY"))
+if "OBSR_PROBE_PROXY" in os.environ:
+    try:
+        endpoint, = json.loads(os.environ["OBSR_PROBE_PROXY"])
+        ca = ssl.create_default_context(cafile="/obsr/egress-ca/ca.crt")
+        with socket.create_connection(tuple(endpoint), timeout=5) as raw:
+            with ca.wrap_socket(raw, server_hostname=os.environ["OBSR_PROBE_PROXY_HOST"]) as conn:
+                # Verify that the allowed endpoint speaks CONNECT, but will not
+                # open any tunnel for a sandbox with no session token.
+                conn.sendall(b"CONNECT probe.invalid:443 HTTP/1.1\r\nHost: probe.invalid:443\r\n\r\n")
+                with conn.makefile("rb") as response:
+                    require("proxy", response.readline(256).startswith(b"HTTP/1.1 403 "))
+    except (OSError, ValueError):
+        require("proxy", False)
 try:
     url = urlsplit(os.environ["OBSR_PLANNER_TRANSFER_URL"])
     ca = ssl.create_default_context(cafile="/obsr/tls/ca.crt")

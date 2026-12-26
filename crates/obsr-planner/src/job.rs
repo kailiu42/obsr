@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use obsr_db::yocto::tasks::TaskKind;
 use obsr_kube::{Client, Error, STRICT_CREATE, decode, job_owner_reference, usable_ip};
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
@@ -32,6 +33,8 @@ pub(crate) const PID: &str = "obsr.io/pod-pids-limit";
 pub(crate) const SA: &str = "planner-sandbox";
 pub(crate) const CA: &str = "planner-transfer-ca";
 pub(crate) const PORT: u16 = 8443;
+pub(crate) const EGRESS_PORT: u16 = 8446;
+pub(crate) const EGRESS_LABEL: &str = "obsr.dev/planner-egress";
 const TASK: &str = "obsr.io/yocto-task";
 const ATTEMPT: &str = "obsr.io/attempt";
 const LEASE: &str = "obsr.io/lease-id";
@@ -61,6 +64,10 @@ pub(crate) struct JobConfig {
     pub(crate) work_storage_class: String,
     pub(crate) domain_storage_class: String,
     pub(crate) work_size: String,
+    pub(crate) fetch_work_size: String,
+    pub(crate) download_file_limit: u64,
+    pub(crate) download_total_limit: u64,
+    pub(crate) egress: Option<EgressNetwork>,
     pub(crate) domain_size: String,
     pub(crate) cpu: String,
     pub(crate) memory: String,
@@ -69,6 +76,19 @@ pub(crate) struct JobConfig {
     pub(crate) plan_limit: usize,
     pub(crate) diff_limits: DiffLimits,
     pub(crate) retry_seconds: u32,
+}
+
+pub(crate) struct EgressNetwork {
+    pub(crate) service_address: IpAddr,
+    pub(crate) service_name: String,
+}
+
+pub(crate) fn mode(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Resolve => "resolve",
+        TaskKind::Plan => "plan",
+        TaskKind::Fetch => "fetch",
+    }
 }
 
 impl JobConfig {
@@ -97,6 +117,17 @@ impl JobConfig {
             work_storage_class: required("WORK_STORAGE_CLASS")?,
             domain_storage_class: required("DOMAIN_STORAGE_CLASS")?,
             work_size: required("WORK_STORAGE_SIZE")?,
+            fetch_work_size: number("FETCH_WORK_STORAGE_SIZE", "200Gi".to_owned())?,
+            download_file_limit: number("DOWNLOAD_FILE_LIMIT", 16_u64 << 30)?,
+            download_total_limit: number("DOWNLOAD_TOTAL_LIMIT", 200_u64 << 30)?,
+            egress: std::env::var_os("OBSR_PLANNER_EGRESS_ADDRESS")
+                .map(|_| -> Result<_> {
+                    Ok(EgressNetwork {
+                        service_address: required("EGRESS_ADDRESS")?.parse()?,
+                        service_name: required("EGRESS_SERVICE")?,
+                    })
+                })
+                .transpose()?,
             domain_size: required("DOMAIN_STORAGE_SIZE")?,
             cpu: number("CPU", 16_u32)?.to_string(),
             memory: number("MEMORY", "16Gi".to_owned())?,
@@ -143,6 +174,14 @@ impl JobConfig {
                 && self.retry_seconds > 0
                 && (1..=128).contains(&self.pids_limit),
             "invalid planner sandbox limits"
+        );
+        ensure!(
+            self.download_file_limit > 0
+                && self.download_file_limit <= self.download_total_limit
+                && self.egress.as_ref().is_none_or(|egress| {
+                    dns_name(&egress.service_name) && usable_ip(egress.service_address)
+                }),
+            "invalid planner fetch limits or egress service"
         );
         let expected_host = format!(
             "{}.{}.svc",
@@ -204,6 +243,7 @@ pub(crate) struct LayerMount {
 }
 
 pub(crate) struct MountPlan {
+    pub(crate) kind: TaskKind,
     pub(crate) layers: Vec<LayerMount>,
     pub(crate) bitbake_tree: String,
     pub(crate) bitbake_subdir: String,
@@ -302,16 +342,28 @@ impl JobClient {
             "invalid planner mount path"
         );
         let name = id.name();
+        let online = plan.kind != TaskKind::Plan;
+        ensure!(
+            !online || self.config.egress.is_some(),
+            "planner egress is disabled"
+        );
         let labels = {
             let mut value = self.labels();
             value[TASK] = json!(id.task_id.to_string());
             value[ATTEMPT] = json!(id.attempt.to_string());
             value[DOMAIN] = json!(id.domain_id.to_string());
+            if online {
+                value[EGRESS_LABEL] = json!("true");
+            }
             value
         };
         let mut volumes = vec![
             json!({"name": "domain", "persistentVolumeClaim": {"claimName": pvc::name(id.domain_id)}}),
-            pvc::work_volume(self),
+            if plan.kind == TaskKind::Fetch {
+                pvc::fetch_work_volume(self)
+            } else {
+                pvc::work_volume(self)
+            },
             empty_dir("in", "16Mi", false),
             empty_dir(
                 "out",
@@ -319,7 +371,6 @@ impl JobClient {
                 false,
             ),
             empty_dir("previous", "1Gi", false),
-            pack_volume(self.config.diff_limits.total_bytes),
             empty_dir("bitbake-meta", "1Mi", true),
             empty_dir("sockets", "16Mi", true),
             empty_dir("downloads", "1Mi", false),
@@ -329,6 +380,14 @@ impl JobClient {
                 "items": [{"key": "request.json", "path": "request.json"}],
             }}),
         ];
+        if online {
+            volumes.push(json!({"name": "origin-ca", "configMap": {
+                "name": format!("{name}-request"), "defaultMode": 0o444,
+                "items": [{"key": "ca.pem", "path": "ca.pem"}],
+            }}));
+        } else {
+            volumes.push(pack_volume(self.config.diff_limits.total_bytes));
+        }
         volumes.extend(ROLES.map(|role| ticket_volume(&name, role)));
         let mut prepare = self.trusted_container(
             "prepare",
@@ -344,27 +403,38 @@ impl JobClient {
         let mut proxy =
             self.trusted_container("proxy", vec![mount("sockets", "/obsr/sockets", false)]);
         proxy["restartPolicy"] = json!("Always");
-        proxy["startupProbe"] = proxy_startup_probe(self.config.retry_seconds);
+        proxy["startupProbe"] = proxy_startup_probe(self.config.retry_seconds, online);
+        let mode = mode(plan.kind);
+        let mut mounts = bitbake_mounts(plan);
+        if online {
+            mounts.push(mount("origin-ca", "/obsr/proxy", true));
+            proxy["env"]
+                .as_array_mut()
+                .context("missing proxy environment")?
+                .push(env("OBSR_PLANNER_TASK_KIND", mode));
+        }
         let bitbake = container(
             "bitbake",
             &plan.executor_image,
             json!([
                 "/bin/sh",
                 "-ec",
-                "exec python3 /opt/obsr/runner/main.py plan < /obsr/in/request.json > /obsr/out/plan.json"
+                format!(
+                    "exec python3 /opt/obsr/runner/main.py {mode} < /obsr/in/request.json > /obsr/out/{mode}.json"
+                )
             ]),
-            bitbake_mounts(plan),
+            mounts,
             &self.config.cpu,
             &self.config.memory,
         );
-        let mut send = self.trusted_container(
-            "send",
-            vec![
-                mount("out", "/obsr/out", true),
-                mount("work", "/obsr/work", true),
-                mount("pack", PACK_PATH, false),
-            ],
-        );
+        let mut send_mounts = vec![
+            mount("out", "/obsr/out", true),
+            mount("work", "/obsr/work", true),
+        ];
+        if !online {
+            send_mounts.push(mount("pack", PACK_PATH, false));
+        }
+        let mut send = self.trusted_container("send", send_mounts);
         send["env"]
             .as_array_mut()
             .context("missing send environment")?
@@ -382,6 +452,24 @@ impl JobClient {
                     &self.config.diff_limits.total_bytes.to_string(),
                 ),
             ]);
+        if online {
+            let envs = send["env"]
+                .as_array_mut()
+                .context("missing send environment")?;
+            envs.push(env("OBSR_PLANNER_TASK_KIND", mode));
+            if plan.kind == TaskKind::Fetch {
+                envs.extend([
+                    env(
+                        "OBSR_PLANNER_DOWNLOAD_FILE_LIMIT",
+                        &self.config.download_file_limit.to_string(),
+                    ),
+                    env(
+                        "OBSR_PLANNER_DOWNLOAD_TOTAL_LIMIT",
+                        &self.config.download_total_limit.to_string(),
+                    ),
+                ]);
+            }
+        }
         let mut pod = self.pod_spec(json!([send]), json!(volumes), None);
         pod["initContainers"] = json!([prepare, proxy, bitbake]);
         Ok(json!({
@@ -429,6 +517,7 @@ impl JobClient {
         plan: &MountPlan,
         request: &Value,
         tickets: &RoleTickets,
+        origin_ca: Option<&str>,
     ) -> Result<ManagedJob> {
         let suspended = self.template(*id, plan, true)?;
         // Dry run and then create suspended: no process can use a template changed
@@ -449,7 +538,9 @@ impl JobClient {
                 return Err(error);
             }
         };
-        let result = self.start(&job, suspended, request, tickets).await;
+        let result = self
+            .start(&job, suspended, request, tickets, origin_ca)
+            .await;
         if result.is_err() {
             self.delete(&job)
                 .await
@@ -474,10 +565,14 @@ impl JobClient {
         mut expected: Value,
         request: &Value,
         tickets: &RoleTickets,
+        origin_ca: Option<&str>,
     ) -> Result<ManagedJob> {
         verify_job(&expected, &job.object)?;
         let config_name = format!("{}-request", job.name);
-        let data = json!({"request.json": serde_json::to_string(request)?});
+        let mut data = json!({"request.json": serde_json::to_string(request)?});
+        if let Some(ca) = origin_ca {
+            data["ca.pem"] = json!(ca);
+        }
         let configmap = json!({
             "apiVersion": "v1", "kind": "ConfigMap", "immutable": true,
             "metadata": {
@@ -840,10 +935,14 @@ pub(crate) fn toleration() -> Value {
     json!({"key": "obsr.io/planner", "operator": "Equal", "value": "true", "effect": "NoSchedule"})
 }
 
-fn proxy_startup_probe(retry_seconds: u32) -> Value {
+fn proxy_startup_probe(retry_seconds: u32, online: bool) -> Value {
     // The default initial delay is zero and the API omits it on round-trip.
     json!({
-        "exec": {"command": ["/bin/sh", "-ec", "test -S /obsr/sockets/sstate.sock && test -S /obsr/sockets/hashserv.sock"]},
+        "exec": {"command": ["/bin/sh", "-ec", if online {
+            "test -S /obsr/sockets/sstate.sock && test -S /obsr/sockets/hashserv.sock && test -f /obsr/sockets/egress-ready"
+        } else {
+            "test -S /obsr/sockets/sstate.sock && test -S /obsr/sockets/hashserv.sock"
+        }]},
         "failureThreshold": retry_seconds,
         "periodSeconds": 1, "timeoutSeconds": 1, "successThreshold": 1,
     })
@@ -1138,6 +1237,7 @@ mod tests {
     #[test]
     fn bitbake_gets_only_the_fixed_mounts_and_the_context_trees() {
         let mut plan = MountPlan {
+            kind: TaskKind::Plan,
             layers: vec![LayerMount {
                 mount: "a".repeat(64),
                 tree: "b".repeat(64),
@@ -1200,7 +1300,7 @@ mod tests {
                         "hostNetwork": false, "hostPID": false, "hostIPC": false,
                         "initContainers": [{
                             "name": "proxy", "restartPolicy": "Always",
-                            "startupProbe": proxy_startup_probe(90),
+                            "startupProbe": proxy_startup_probe(90, false),
                             "volumeMounts": [{"name": "sockets", "mountPath": "/obsr/sockets", "readOnly": false}],
                         }],
                     },

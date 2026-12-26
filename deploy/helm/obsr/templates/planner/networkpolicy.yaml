@@ -1,6 +1,7 @@
 {{- if .Values.planner.enabled }}
 {{- $planner := .Values.planner }}
 {{- $controller := dict "root" . "component" "planner" }}
+{{- $proxy := dict "root" . "component" "service-runner-proxy" }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -35,6 +36,52 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+{{- if $planner.egress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: planner-egress
+  namespace: {{ $planner.namespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "obsr.planner.egressLabels" . | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - {{ include "obsr.serviceRunner.trustedPeer" $proxy | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: 8446
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "obsr.planner.account" . }}.egress
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $proxy | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $planner.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- include "obsr.planner.egressLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8446
+    - from:
+        - {{ include "obsr.serviceRunner.trustedPeer" $controller | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: 8445
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -71,6 +118,13 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $port }}
+    {{- end }}
+    {{- if $planner.egress.enabled }}
+    - to:
+        - {{ include "obsr.serviceRunner.trustedPeer" $proxy | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: 8445
     {{- end }}
     {{- toYaml $planner.controllerEgress | nindent 4 }}
   {{- end }}

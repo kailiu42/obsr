@@ -882,7 +882,7 @@
       "required": ["enabled", "image", "namespace", "runtimeClassName", "runtimeHandler", "pidLimit",
                    "executors", "cpu", "memory", "slots", "deadlineSeconds", "workStorageClass",
                    "workStorageSize", "domainStorageClass", "domainStorageSize", "diffFileBytes",
-                   "diffTotalBytes", "transfer", "controllerEgress"],
+                   "diffTotalBytes", "transfer", "egress", "fetch", "controllerEgress"],
       "properties": {
         "enabled": { "type": "boolean" },
         "image": { "$ref": "#/$defs/image", "not": { "required": ["tag"] } },
@@ -915,6 +915,25 @@
             "clusterIP": { "$ref": "#/$defs/optionalIpv4" },
             "tlsSecret": { "$ref": "#/$defs/optionalReference" },
             "caBundle": { "type": "string" }
+          }
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "lifetimeSeconds"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "lifetimeSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 }
+          }
+        },
+        "fetch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["workStorageSize", "fileLimit", "totalLimit"],
+          "properties": {
+            "workStorageSize": { "type": "string", "pattern": "^[1-9][0-9]{0,5}(Mi|Gi|Ti)$" },
+            "fileLimit": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+            "totalLimit": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
           }
         },
         "controllerEgress": { "type": "array", "items": { "type": "object", "required": ["to", "ports"] } }
