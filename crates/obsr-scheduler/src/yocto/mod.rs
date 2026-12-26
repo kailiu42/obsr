@@ -1,7 +1,9 @@
-//! Composition-only planning. Dispatch and artifact publication are separate.
+//! Composition planning, batch scheduling, and recovery.
 
 mod context;
+mod dispatch;
 mod ingest;
+pub(crate) mod settle;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -10,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use obsr_db::build::SchedulerEpoch;
+use obsr_db::build::jobs::{BuildJobState, PgBuildJobs, yocto_control_jobs};
 use obsr_db::build::prpa_state::{
     PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
 };
@@ -21,13 +24,15 @@ use obsr_db::yocto::{
     projects, results,
 };
 use obsr_model::scm::CommitSha;
-use obsr_model::types::{MultibuildName, PackageCode, ProjectName, Prp, RepoStateCode, Sha256};
+use obsr_model::types::{
+    JobId, MultibuildName, PackageCode, ProjectName, Prp, RepoStateCode, Sha256,
+};
 use obsr_model::yocto::{YoctoResolveOutput, YoctoRole, YoctoSkipReason};
 use obsr_storage_client::{ServiceToken, StorageClient, worker::CacheClient};
 use obsr_yocto::context::ContextInputs;
 use obsr_yocto::impact::History;
 use obsr_yocto::plan::{TargetResolution, ValidatedPlan};
-use obsr_yocto::result::classify;
+use obsr_yocto::result::{Activity, classify};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sqlx::{PgPool, PgTransaction};
@@ -69,6 +74,12 @@ pub struct YoctoOptions {
     pub autorev_interval: Duration,
     /// Optional per-repository polling interval.
     pub autorev_overrides: BTreeMap<Prp, Duration>,
+    /// Maximum automatic batch rounds in one immutable context.
+    pub max_batch_rounds: u32,
+    /// Maximum concurrent download lookups against cachestore.
+    pub download_probe_concurrency: usize,
+    /// Retry budget for the single fetch task per plan.
+    pub fetch_attempts: u32,
 }
 
 impl fmt::Debug for YoctoOptions {
@@ -93,6 +104,13 @@ pub(crate) enum Recheck {
     Recover,
     PollAfter(Duration),
     Idle,
+}
+
+fn recover() -> Check {
+    Check::Composition {
+        update: None,
+        next: Recheck::Recover,
+    }
 }
 
 pub(crate) async fn check(
@@ -124,6 +142,7 @@ pub(crate) async fn check(
     // Context loading verifies the durable identities of their live referents.
     let input = context::load(&mut read, target, domain, &options.images).await?;
     let observed = planning::snapshot(&mut read, &target.target).await?;
+    let busy = observed.is_some() && results::unsettled_job(&mut read, &target.target).await?;
     let now = crate::clock(&mut read).await?;
     read.commit().await?;
     let mut input = match input {
@@ -158,7 +177,13 @@ pub(crate) async fn check(
             .await;
         }
     };
-    if let Some(ready) = &view.ready_plan {
+    let dispatch = dispatch::Dispatch {
+        pool,
+        options,
+        epoch,
+        target,
+    };
+    if !busy && let Some(ready) = &view.ready_plan {
         // A changed domain must never allow an older-domain result to become visible.
         let old = ContextInputs::deserialize(&ready.input.inputs)
             .map_err(|_| anyhow::anyhow!("invalid immutable Yocto plan context"))?;
@@ -194,12 +219,37 @@ pub(crate) async fn check(
                         next: Recheck::Recover,
                     });
                 }
-                install(tx, epoch, target, ready.task_id, blob, &plan).await
+                let installed = install(tx, epoch, target, ready.task_id, blob, &plan).await?;
+                let mut conn = pool.acquire().await?;
+                let latest = planning::snapshot(&mut conn, &target.target).await?;
+                drop(conn);
+                let Some(latest) = latest.filter(|latest| {
+                    latest
+                        .current_plan
+                        .as_ref()
+                        .is_some_and(|current| current.task_id == ready.task_id)
+                }) else {
+                    return Ok(installed);
+                };
+                let dispatched = dispatch
+                    .run(
+                        &latest,
+                        old,
+                        &plan,
+                        Recheck::Recover,
+                        dispatch::probe_downloads,
+                    )
+                    .await?;
+                match dispatched {
+                    Check::Composition { update: None, .. } => Ok(installed),
+                    _ => Ok(dispatched),
+                }
             }
         };
     }
 
-    if view.resolve_consumable
+    if !busy
+        && view.resolve_consumable
         && let Some(receipt) = &view.completed_resolve
         && receipt.input.digest == desired_digest
     {
@@ -268,7 +318,91 @@ pub(crate) async fn check(
         Some(remaining) if remaining.is_zero() => (InputAction::Poll, None),
         remaining => (InputAction::Resume, remaining),
     };
+    if busy {
+        // A new unresolved context can still queue resolve above. Periodic
+        // AUTOREV refresh can also queue resolve, but consuming it (or resuming
+        // fixed inputs) might start a plan before the running wave settles.
+        if matches!(action, InputAction::Poll)
+            && view.active_resolve.is_none()
+            && !view.resolve_consumable
+        {
+            return reconcile(pool, epoch, target, Some(view), action, None, None).await;
+        }
+        return project_active_job(pool, epoch, target).await;
+    }
+    if matches!(action, InputAction::Resume)
+        && let Some(dispatched) = dispatch
+            .resume(
+                storage,
+                &view,
+                domain,
+                future_poll.map_or(Recheck::Idle, Recheck::PollAfter),
+            )
+            .await?
+    {
+        return Ok(dispatched);
+    }
     reconcile(pool, epoch, target, Some(view), action, None, future_poll).await
+}
+
+async fn project_active_job(
+    pool: &PgPool,
+    epoch: &SchedulerEpoch,
+    target: &SchedulingTarget,
+) -> Result<Check> {
+    let mut tx = pool.begin().await?;
+    let Some(mut state) = PgPrpaState
+        .load(&mut tx, &target.target)
+        .await?
+        .map(|row| row.content)
+    else {
+        return Ok(recover());
+    };
+    let projected_job = state
+        .lastcheck
+        .as_ref()
+        .and_then(|lastcheck| lastcheck["yocto_job_id"].as_i64())
+        .map(JobId::new);
+    let jobs = if let Some(id) = projected_job {
+        PgBuildJobs
+            .yocto_job(&mut tx, id)
+            .await?
+            .into_iter()
+            .map(|job| (job.job.id, job.state))
+            .collect()
+    } else {
+        yocto_control_jobs(&mut tx, &target.target, None, i64::MAX)
+            .await?
+            .into_iter()
+            .map(|job| (job.job.id, job.state))
+            .collect::<Vec<_>>()
+    };
+    let mut changed = false;
+    for (job, job_state) in jobs {
+        let code = match job_state {
+            BuildJobState::Scheduled | BuildJobState::Dispatched => PackageCode::Scheduled,
+            BuildJobState::Building => PackageCode::Building,
+            BuildJobState::Signing | BuildJobState::Finished => PackageCode::Finished,
+            _ => continue,
+        };
+        for unit in results::job_units(&mut tx, job).await? {
+            if let Some(status) = state.packstatus.packages.get_mut(&unit.unit)
+                && (status.code != code || status.details.is_some())
+            {
+                status.code = code.clone();
+                status.details = None;
+                changed = true;
+            }
+        }
+    }
+    publish(
+        tx,
+        epoch,
+        target,
+        changed.then_some(state),
+        Recheck::Recover,
+    )
+    .await
 }
 
 fn poll_remaining(completed: i64, now: OffsetDateTime, interval: Duration) -> Duration {
@@ -412,12 +546,12 @@ async fn install(
         }),
     )
     .await?;
-    let history = results::unit_results(&mut tx, &target.target).await?;
+    let history = history(results::unit_results(&mut tx, &target.target).await?);
     publish(
         tx,
         epoch,
         target,
-        Some(plan_state(plan, plan_id, history)),
+        Some(plan_state(plan, plan_id, &history, &BTreeMap::new())),
         Recheck::Recover,
     )
     .await
@@ -508,13 +642,8 @@ fn package_status(reason: Option<&YoctoSkipReason>) -> PackageStatus {
     }
 }
 
-fn plan_state(
-    plan: &ValidatedPlan,
-    plan_id: i64,
-    history: Vec<results::YoctoStoredUnit>,
-) -> PrpaStateUpdate {
-    let history = history
-        .into_iter()
+fn history(rows: Vec<results::YoctoStoredUnit>) -> BTreeMap<MultibuildName, History> {
+    rows.into_iter()
         .map(|row| {
             let actual = row.result.actual_signature;
             let state = row.result.state;
@@ -532,8 +661,16 @@ fn plan_state(
                 },
             )
         })
-        .collect();
-    let mut packages: BTreeMap<_, _> = classify(plan, &history, &BTreeMap::new())
+        .collect()
+}
+
+fn plan_state(
+    plan: &ValidatedPlan,
+    plan_id: i64,
+    history: &BTreeMap<MultibuildName, History>,
+    activity: &BTreeMap<MultibuildName, Activity<'_>>,
+) -> PrpaStateUpdate {
+    let mut packages: BTreeMap<_, _> = classify(plan, history, activity)
         .into_iter()
         .map(|(name, status)| {
             let projected = match plan.unit(&name).and_then(|unit| unit.skip_reason.as_ref()) {
@@ -556,23 +693,33 @@ fn plan_state(
             }
         }
     }
-    let state = if unresolvable {
-        RepoStateCode::from("unresolvable")
-    } else if packages
-        .values()
-        .any(|status| matches!(status.code, PackageCode::Scheduled | PackageCode::Blocked))
-    {
-        RepoStateCode::Scheduling
-    } else {
-        RepoStateCode::Finished
-    };
     let mut projection = projection(
-        state,
+        if unresolvable {
+            RepoStateCode::from("unresolvable")
+        } else {
+            RepoStateCode::Finished
+        },
         unresolvable.then_some("BitBake could not resolve a target"),
         packages,
     );
+    refresh_plan_state(&mut projection);
     projection.lastcheck = Some(json!({"yocto_plan_id": plan_id}));
     projection
+}
+
+fn refresh_plan_state(update: &mut PrpaStateUpdate) {
+    if update.state != RepoStateCode::from("unresolvable") {
+        update.state = if update.packstatus.packages.values().any(|status| {
+            matches!(
+                status.code,
+                PackageCode::Scheduled | PackageCode::Building | PackageCode::Blocked
+            )
+        }) {
+            RepoStateCode::Scheduling
+        } else {
+            RepoStateCode::Finished
+        };
+    }
 }
 
 #[cfg(test)]

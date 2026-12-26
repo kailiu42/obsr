@@ -156,11 +156,13 @@ impl Scheduler {
         let mut rescore = interval(SCORE_INTERVAL);
         let mut sweep = interval(SWEEP_INTERVAL);
         let exhausted_hint = format!("exhausted:{}", self.arch);
+        let job_hint = format!("job:{}", self.arch);
         let mut events_pending = true;
         let mut service_events_pending = true;
         let mut transfer_events_pending = true;
         let mut yocto_events_pending = true;
         let mut exhausted_pending = settle_exhausted(pool, epoch, &mut state, &mut queue).await?;
+        let mut yocto_settlement_pending = true;
         let mut checks_pending = true;
         score::refresh(pool, epoch)
             .await
@@ -176,6 +178,7 @@ impl Scheduler {
                     transfer_events_pending = true;
                     yocto_events_pending = true;
                     exhausted_pending = true;
+                    yocto_settlement_pending = true;
                     checks_pending = true;
                 }
                 _ = sweep.tick() => {
@@ -203,6 +206,8 @@ impl Scheduler {
                     Some(Wakeup::Hint { topic: Topic::Dispatch, hint }) => {
                         if hint == exhausted_hint {
                             exhausted_pending = true;
+                        } else if hint == job_hint {
+                            yocto_settlement_pending = true;
                         } else if wake_yocto_hint(&state, &mut queue, &self.arch, &hint) {
                             checks_pending = true;
                         }
@@ -213,6 +218,7 @@ impl Scheduler {
                         transfer_events_pending = true;
                         yocto_events_pending = true;
                         exhausted_pending = true;
+                        yocto_settlement_pending = true;
                         wake_yocto_after_resync(&state, &mut queue);
                         checks_pending = true;
                     }
@@ -239,6 +245,14 @@ impl Scheduler {
                 }
                 () = async {}, if exhausted_pending => {
                     exhausted_pending = settle_exhausted(pool, epoch, &mut state, &mut queue).await?;
+                    checks_pending = true;
+                }
+                () = async {}, if yocto_settlement_pending => {
+                    yocto_settlement_pending = yocto::settle::sweep(pool, epoch, |id| {
+                        if is_composition(&state, id) {
+                            queue.wake(id, Priority::High);
+                        }
+                    }).await?;
                     checks_pending = true;
                 }
                 () = async {}, if checks_pending => {
@@ -368,6 +382,7 @@ impl Scheduler {
             None => Ok(yocto::Check::Traditional),
             Some(YoctoRole::Layer | YoctoRole::Bitbake) => Ok(yocto::Check::SourceOnly),
             Some(YoctoRole::Composition) => {
+                yocto::settle::preflight(self.db.pool(), epoch, &target.target).await?;
                 yocto::check(
                     self.db.pool(),
                     &self.storage,

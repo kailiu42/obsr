@@ -6,7 +6,7 @@ use obsr_backend::{
     BuildControl, BuildControlAction, BuildControlQuery, ControlExecution, ItemOutcome, ResultQuery,
 };
 use obsr_db::build::ReaperEpoch;
-use obsr_db::build::jobs::{BuildJobState, JobLease};
+use obsr_db::build::jobs::{BuildJobState, JobLease, NewYoctoBuildJob};
 use obsr_db::build::meta::{
     BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5,
 };
@@ -17,15 +17,17 @@ use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaReposi
 use obsr_db::events::EventConsumer;
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
-use obsr_db::testing::expire_build_job_lease;
+use obsr_db::testing::{expire_build_job_lease, yocto_execution};
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus, notify};
+use obsr_db::yocto::projects::install_role;
 use obsr_model::events::{
     AbortMode, Event, EventPayload, RepoAbortV1, RepoAbortV3, RepoRebuildV1, RepoWipeV1,
 };
-use obsr_model::types::{PackageCode, RepoStateCode, WaitReason};
+use obsr_model::types::{PackageCode, RepoStateCode, Sha256, WaitReason};
 use obsr_model::xml::result::{
     BuildRepoStatus, BuildStatus, RepositoryResult, ResultEntry, ResultList,
 };
+use obsr_model::yocto::{YoctoJobMode, YoctoJobSpec, YoctoRole, YoctoSchemaVersion};
 use serde_json::json;
 use wiremock::matchers::body_json;
 
@@ -33,6 +35,167 @@ use super::*;
 
 const SOURCE: &str = "0123456789abcdef0123456789abcdef";
 const WIPE_PATH: &str = "/v1/repo/Factory/standard/x86_64/_wipe";
+
+#[tokio::test]
+async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    let pool = fixture.db.db().pool();
+    let first: MultibuildName = "first:machine".parse()?;
+    let second: MultibuildName = "second:machine".parse()?;
+    let outside_job: MultibuildName = "other:machine".parse()?;
+    let unknown: MultibuildName = "unknown:machine".parse()?;
+    let digest: Sha256 = "a".repeat(64).parse()?;
+    let mut tx = pool.begin().await?;
+    let project = PgProjects
+        .get_by_name(&mut tx, fixture.prpa.project())
+        .await?
+        .context("fixture project")?;
+    install_role(&mut tx, project.id, YoctoRole::Composition).await?;
+    obsr_db::yocto::plans::request(&mut tx, &fixture.target).await?;
+    let plan_id = sqlx::query_scalar::<_, i64>(
+        "WITH context AS (
+             INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
+             VALUES ($1, $2, $3, '{}') RETURNING id
+         ), task AS (
+             INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
+                                      max_attempts, attempt, generation, settled_at, output)
+             SELECT 'plan', id, $1, $2, 'succeeded', 2, 1, 1, 0, '{}' FROM context
+             RETURNING id, context_id
+         ), plan AS (
+             INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
+                                      settled_at, task_id, blob_sha256)
+             SELECT context_id, $1, $2, $4, 1, 0, id, $3 FROM task RETURNING id
+         )
+         UPDATE yocto_targets AS target SET current_plan_id = plan.id FROM plan
+         WHERE target.repository_id = $1 AND target.arch = $2 RETURNING plan.id",
+    )
+    .bind(fixture.target.repository_id)
+    .bind(fixture.prpa.arch().as_str())
+    .bind(digest.as_str())
+    .bind(leader.epoch.epoch)
+    .fetch_one(&mut *tx)
+    .await?;
+    let batch = PgBuildJobs
+        .create_yocto(
+            &mut tx,
+            &leader.epoch,
+            NewYoctoBuildJob {
+                target: &fixture.target,
+                slot: 0,
+                job_name: "yocto-batch",
+                plan_digest: &digest,
+                task_spec: &YoctoJobSpec {
+                    version: YoctoSchemaVersion::V1,
+                    plan_id,
+                    mode: YoctoJobMode::Batch,
+                    mode_reason: None,
+                    execution: Some(yocto_execution()),
+                    inputs: Vec::new(),
+                    ignore_sstate: Vec::new(),
+                },
+                dispatch_score: 0.0,
+            },
+        )
+        .await?;
+    sqlx::query(
+        "WITH units AS (
+             INSERT INTO yocto_plan_units (plan_id, unit, pn, layer, recipe_path, appends, signature)
+             SELECT $1, unit, split_part(unit, ':', 1), 'layer', 'recipe.bb', '[]', $3
+             FROM unnest($4::text[]) AS unit RETURNING plan_id, unit, signature
+         )
+         INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
+         SELECT $2, plan_id, unit, signature FROM units WHERE unit <> $5",
+    )
+    .bind(plan_id)
+    .bind(batch.get())
+    .bind(digest.as_str())
+    .bind([first.as_str(), second.as_str(), outside_job.as_str()].as_slice())
+    .bind(outside_job.as_str())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Scheduling,
+            None,
+            false,
+            [
+                (&first, PackageCode::Failed, None),
+                (&second, PackageCode::Scheduled, None),
+                (&outside_job, PackageCode::Failed, None),
+            ],
+        )
+        .await?;
+
+    let rebuild_outbox = consumer::<RepoRebuildV1>(&fixture).await?;
+    let abort_outbox = consumer::<RepoAbortV3>(&fixture).await?;
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.packages = vec![first.clone(), second.clone(), unknown.clone()];
+    query.code = Some(PackageCode::Failed);
+    let rebuild = fixture
+        .backend
+        .preview(BuildControlAction::Rebuild, &query)
+        .await?;
+    assert_eq!(
+        item_outcomes(fixture.backend.execute(&rebuild).await?),
+        [vec![ItemOutcome::Accepted]],
+    );
+    let events = wait_for_events(&rebuild_outbox).await?;
+    let [Event::RepoRebuildV1(event)] = events.as_slice() else {
+        anyhow::bail!("expected one rebuild event, got {events:?}");
+    };
+    assert_eq!(event.package.as_ref(), Some(&first));
+    assert_eq!(event.code, Some(PackageCode::Failed));
+    assert_eq!(event.repository_id, Some(fixture.target.repository_id));
+    fixture.backend.rebuild(&query).await?;
+    assert_eq!(
+        wait_for_events(&rebuild_outbox).await?,
+        [Event::RepoRebuildV1(event.clone())],
+    );
+
+    query.packages = vec![outside_job];
+    assert!(
+        fixture
+            .backend
+            .preview(BuildControlAction::Abort, &query)
+            .await?
+            .targets()
+            .is_empty(),
+        "a current unit outside the active batch cannot cancel it"
+    );
+    query.packages = vec![second, first.clone(), first.clone(), unknown];
+    query.code = None;
+    let abort = fixture
+        .backend
+        .preview(BuildControlAction::Abort, &query)
+        .await?;
+    assert_eq!(
+        item_outcomes(fixture.backend.execute(&abort).await?),
+        [vec![ItemOutcome::Accepted]],
+    );
+    let events = wait_for_events(&abort_outbox).await?;
+    let [Event::RepoAbortV3(event)] = events.as_slice() else {
+        anyhow::bail!("expected one bound abort event, got {events:?}");
+    };
+    assert_eq!(event.target, fixture.prpa);
+    assert_eq!(event.repository_id, fixture.target.repository_id);
+    assert_eq!(event.mode, AbortMode::Kill);
+    assert_eq!(event.jobs.len(), 1);
+    assert_eq!(event.jobs[0].job_id, batch);
+    assert_eq!(event.jobs[0].package, first);
+    fixture.backend.abort(&query).await?;
+    assert_eq!(
+        wait_for_events(&abort_outbox).await?,
+        [Event::RepoAbortV3(event.clone())],
+    );
+
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn confirmed_job_control_never_adopts_a_replacement_job() -> Result<()> {

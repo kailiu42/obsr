@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use obsr_db::build::jobs::{JobAttempt, PgBuildJobs};
 use obsr_db::storage::ShardKind;
-use obsr_model::types::{BuildOutcome, FailureResolution, FileName, LeaseId, Md5, MultibuildName};
+use obsr_model::types::{
+    Arch, BuildOutcome, FailureResolution, FileName, GrantRecord, LeaseId, Md5, MultibuildName,
+};
 use obsr_model::yocto::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
 };
@@ -23,6 +25,7 @@ use tonic::Status;
 use crate::capability::Authorized;
 use crate::inputs::{external_url, shards};
 use crate::lease::model_outcome;
+use crate::matching::JobLane;
 use crate::{Gateway, healing, pesign, telemetry, unavailable};
 
 /// Submits results to the attempt's storage shard, which verifies staging and fences publication.
@@ -125,31 +128,15 @@ pub(crate) async fn commit(
     let grant = if boot_failure.is_some() {
         None
     } else {
-        match async {
-            let mut connection = g.0.db.pool().acquire().await?;
-            PgBuildJobs
-                .resource_grant(&mut connection, a.inputs.job)
-                .await
-        }
+        apply_telemetry(
+            g,
+            a.inputs.job,
+            JobLane::Package,
+            &mut result,
+            disk_evictions,
+        )
         .await
-        {
-            Ok(grant) => grant,
-            Err(_) => {
-                tracing::warn!(job = ?a.inputs.job, "could not read attempt grant for telemetry");
-                None
-            }
-        }
     };
-    if let (Some(grant), Some(sample)) = (&grant, &mut result.telemetry) {
-        healing::attribute(grant, &result.outcome, sample, disk_evictions);
-        result.resolution = match healing::resolution(g, a.inputs.job, grant, sample).await {
-            Ok(resolution) => resolution,
-            Err(error) => {
-                tracing::warn!(job = ?a.inputs.job, %error, "failed to evaluate build retry");
-                None
-            }
-        };
-    }
     // Repostore compares the lease atomically with publication and recognizes
     // identical retries, including after an attempt no longer has a live lease.
     let response =
@@ -172,10 +159,59 @@ pub(crate) async fn commit(
         metrics::counter!("obsr_dispatcher_project_boot_failed_total", "stage" => stage.as_str_name())
             .increment(1);
     }
+    record_settlement(
+        a.inputs.job,
+        a.inputs.prpa.arch(),
+        &response,
+        &result,
+        grant,
+    );
+    commit_response(response)
+}
+
+async fn apply_telemetry(
+    g: &Gateway,
+    job: JobAttempt,
+    lane: JobLane,
+    result: &mut CommitRequest,
+    disk_evictions: Option<u32>,
+) -> Option<GrantRecord> {
+    let grant = match async {
+        let mut connection = g.0.db.pool().acquire().await?;
+        PgBuildJobs.resource_grant(&mut connection, job).await
+    }
+    .await
+    {
+        Ok(grant) => grant?,
+        Err(_) => {
+            tracing::warn!(?job, "could not read attempt grant for telemetry");
+            return None;
+        }
+    };
+    if let Some(sample) = &mut result.telemetry {
+        healing::attribute(&grant, &result.outcome, sample, disk_evictions);
+        result.resolution = match healing::resolution(g, job, lane, &grant, sample).await {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                tracing::warn!(?job, %error, "failed to evaluate build retry");
+                None
+            }
+        };
+    }
+    Some(grant)
+}
+
+fn record_settlement(
+    job: JobAttempt,
+    arch: &Arch,
+    response: &CommitResponse,
+    result: &CommitRequest,
+    grant: Option<GrantRecord>,
+) {
     if matches!(response, CommitResponse::Accepted)
         && matches!(result.resolution, Some(FailureResolution::Retry { .. }))
     {
-        tracing::info!(job = ?a.inputs.job, "build retry was not applied at settlement");
+        tracing::info!(?job, "build retry was not applied at settlement");
         metrics::counter!("obsr_dispatcher_sizing_retry_denied_total").increment(1);
     }
     if matches!(
@@ -183,9 +219,8 @@ pub(crate) async fn commit(
         CommitResponse::Accepted | CommitResponse::Requeued
     ) && let Some(grant) = grant
     {
-        telemetry::record_accepted(a.inputs.prpa.arch(), grant, result.telemetry.as_ref());
+        telemetry::record_accepted(arch, grant, result.telemetry.as_ref());
     }
-    commit_response(response)
 }
 
 fn project_boot(a: &Authorized, req: &CommitResultRequest) -> Result<Option<BootFailure>, Status> {
@@ -250,14 +285,21 @@ pub(crate) async fn commit_yocto<'a>(
     g: &Gateway,
     job: JobAttempt,
     shard: i64,
+    arch: &Arch,
     req: CommitResultRequest,
     members: impl IntoIterator<Item = &'a MultibuildName>,
 ) -> Result<CommitResultResponse, Status> {
-    let result = yocto_manifest(req, members)?;
+    let disk_evictions = req
+        .telemetry
+        .as_ref()
+        .and_then(|sample| sample.disk_evictions);
+    let mut result = yocto_manifest(req, members)?;
+    let grant = apply_telemetry(g, job, JobLane::Yocto, &mut result, disk_evictions).await;
     let response =
         g.0.committer
             .commit_result(ShardId(shard), job, &result)
             .await?;
+    record_settlement(job, arch, &response, &result, grant);
     commit_response(response)
 }
 
@@ -271,18 +313,35 @@ fn yocto_manifest<'a>(
             "Yocto output cannot report ProjectBoot failure",
         ));
     }
-    let output = req
-        .yocto_output
-        .take()
-        .ok_or_else(|| Status::invalid_argument("missing Yocto output"))?;
+    let output = req.yocto_output.take();
+    let mut request = manifest(req)?;
+    let Some(output) = output else {
+        let files = request.files.as_slice();
+        let valid = match request.outcome {
+            BuildOutcome::Failed => match files {
+                [log] => log.name == "logfile",
+                [a, b] => matches!(
+                    (a.name.as_str(), b.name.as_str()),
+                    ("logfile", "meta") | ("meta", "logfile")
+                ),
+                _ => false,
+            },
+            BuildOutcome::BadHost => matches!(files, [log] if log.name == "logfile"),
+            _ => false,
+        };
+        return if valid {
+            Ok(request)
+        } else {
+            Err(Status::invalid_argument(
+                "invalid Yocto result without output",
+            ))
+        };
+    };
     let schema_version = YoctoSchemaVersion::try_from(output.schema_version)
         .map_err(|_| Status::invalid_argument("unsupported Yocto output schema"))?;
-    if output.artifacts.len() > req.files.len() {
+    if output.artifacts.len() > request.files.len() {
         return Err(Status::invalid_argument("invalid Yocto result file count"));
     }
-    // Resource sizing and advisory retries are only available to package jobs.
-    req.telemetry = None;
-    let mut request = manifest(req)?;
     if !matches!(
         request.outcome,
         BuildOutcome::Succeeded | BuildOutcome::Failed
@@ -612,6 +671,40 @@ mod tests {
                 Code::InvalidArgument
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn yocto_failure_without_runner_output_rejects_artifacts_and_preserves_telemetry()
+    -> anyhow::Result<()> {
+        let mut failed = request();
+        failed.telemetry = Some(obsr_proto::worker::v1::ResourceTelemetry {
+            main_wall_ms: Some(180),
+            ..Default::default()
+        });
+        let verified = yocto_manifest(failed.clone(), [])?;
+        assert_eq!(
+            verified.telemetry.and_then(|sample| sample.main_wall_ms),
+            Some(180)
+        );
+        assert!(verified.yocto_output.is_none());
+
+        failed.files.push(ResultFile {
+            name: "deploy/image.wic.zst".into(),
+            ..failed.files[0].clone()
+        });
+        assert_eq!(
+            yocto_manifest(failed, []).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        let mut badhost = request();
+        badhost.outcome = JobOutcome::Badhost.into();
+        badhost.yocto_output = Some(Default::default());
+        assert_eq!(
+            yocto_manifest(badhost, []).unwrap_err().code(),
+            Code::InvalidArgument
+        );
         Ok(())
     }
 

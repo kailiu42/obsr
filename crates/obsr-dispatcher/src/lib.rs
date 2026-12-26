@@ -29,10 +29,12 @@ mod telemetry;
 pub mod testing;
 pub mod upload;
 mod wakeup;
+mod yocto;
 
 use std::{fmt::Display, sync::Arc};
 
 use obsr_config::components::{DispatcherConfig, DispatcherSettings};
+use obsr_db::build::jobs::YoctoDomainCaps;
 use obsr_db::{pool::Db, redis::Redis, wakeup::PgWakeupBus};
 use obsr_proto::capability::{CapabilityKeyring, CapabilitySigner};
 use obsr_storage_client::StorageClient;
@@ -63,6 +65,7 @@ struct Inner {
     registry: session::Registry,
     claims: dispatch::Coordinator,
     sizing: sizing::Sizing,
+    yocto_caps: YoctoDomainCaps,
 }
 
 /// External services and key material used by a dispatcher replica.
@@ -114,6 +117,11 @@ impl Gateway {
     ) -> anyhow::Result<Self> {
         let sizing = sizing::Sizing::new(&mut settings.sizing)?;
         let bus = PgWakeupBus::connect(&db).await?;
+        let caps = &mut settings.yocto.domain_concurrency;
+        let yocto_caps = YoctoDomainCaps {
+            default: caps.default,
+            overrides: std::mem::take(&mut caps.overrides),
+        };
         let gateway = Self(Arc::new(Inner {
             db,
             redis,
@@ -129,6 +137,7 @@ impl Gateway {
             registry: session::Registry::default(),
             claims: dispatch::Coordinator::default(),
             sizing,
+            yocto_caps,
         }));
         wakeup::start(&gateway).await?;
         if let Err(error) = sizing::refresh_pools(&gateway).await {

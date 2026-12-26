@@ -271,6 +271,9 @@ async fn open_yocto(
             .into_iter()
             .map(|(prp, secs)| (prp, Duration::from_secs(secs)))
             .collect(),
+        max_batch_rounds: config.max_batch_rounds,
+        download_probe_concurrency: config.download_probe_concurrency,
+        fetch_attempts: config.fetch_attempts,
     })
 }
 

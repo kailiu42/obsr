@@ -148,41 +148,43 @@ impl ResultCommitter for PgDirectCommitter {
             job,
             lease_id: result.lease_id,
         };
-        let status = match &result.yocto_output {
-            Some(output) => {
-                PgBuildJobs
-                    .commit_yocto_result(
-                        &mut tx,
-                        shard.0,
-                        lease,
-                        YoctoCommit {
-                            outcome: &result.outcome,
-                            manifest: &manifest,
-                            output: Some(output),
-                            telemetry: None,
-                            resolution: None,
-                        },
-                    )
-                    .await
-            }
-            None => {
-                PgBuildJobs
-                    .commit_result_with_telemetry(
-                        &mut tx,
-                        lease,
-                        &result.outcome,
-                        &manifest,
-                        result.telemetry.clone(),
-                        result.resolution.clone(),
-                    )
-                    .await
-            }
+        let typed = PgBuildJobs
+            .yocto_job(&mut tx, job.id)
+            .await
+            .map_err(unavailable)?
+            .is_some();
+        let status = if typed {
+            PgBuildJobs
+                .commit_yocto_result(
+                    &mut tx,
+                    shard.0,
+                    lease,
+                    YoctoCommit {
+                        outcome: &result.outcome,
+                        manifest: &manifest,
+                        output: result.yocto_output.as_ref(),
+                        telemetry: result.telemetry.clone(),
+                        resolution: result.resolution.clone(),
+                    },
+                )
+                .await
+        } else {
+            PgBuildJobs
+                .commit_result_with_telemetry(
+                    &mut tx,
+                    lease,
+                    &result.outcome,
+                    &manifest,
+                    result.telemetry.clone(),
+                    result.resolution.clone(),
+                )
+                .await
         }
         .map_err(|error| match error {
             BuildError::Fenced | BuildError::Conflict => {
                 Status::failed_precondition("attempt or lease no longer accepts this result")
             }
-            BuildError::InvalidInput if result.yocto_output.is_some() => {
+            BuildError::InvalidInput if typed => {
                 Status::invalid_argument("invalid Yocto result manifest")
             }
             error => unavailable(error),

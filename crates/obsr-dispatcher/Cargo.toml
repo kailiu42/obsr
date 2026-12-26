@@ -47,6 +47,7 @@ proptest.workspace = true
 proptest-state-machine.workspace = true
 quint-connect.workspace = true
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
+sqlx.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tonic = { workspace = true, features = ["transport"] }

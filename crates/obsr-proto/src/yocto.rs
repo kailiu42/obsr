@@ -2,10 +2,14 @@
 
 use std::collections::HashSet;
 
+use obsr_model::yocto::YoctoExecution as FrozenExecution;
 use thiserror::Error;
 
+use crate::MAX_WORKER_ID_BYTES;
+use crate::capability::{IssueError, encoded_claims_len, valid_claims};
 use crate::worker::v1::{
-    YoctoExecution, YoctoInputKind, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoTask,
+    CacheGrant, CapabilityClaims, LayerGrant, YoctoExecution, YoctoInputKind, YoctoLayerSnapshot,
+    YoctoMode, YoctoRelease, YoctoTask,
 };
 
 const DEFAULT_CORE_PROJECT: &str = "obsr:oe-core";
@@ -17,6 +21,80 @@ const MAX_TARGETS: usize = 256;
 const MAX_LAYERS: usize = 256;
 const MAX_REVISIONS: usize = 4096;
 const MAX_DOMAINS: usize = 16;
+
+/// Builds the scoped worker claims for a frozen Yocto execution.
+///
+/// The lease identity grants access to its incoming upload staging. Each
+/// pinned snapshot is readable; cache access is read-only except in the first
+/// domain. There are no ordinary package, binary, or ProjectBoot grants.
+#[must_use]
+pub fn grant_claims(
+    execution: &FrozenExecution,
+    job_id: u64,
+    attempt: u32,
+    lease_id: u64,
+    worker_id: String,
+    issued_at: u64,
+    not_after: u64,
+) -> CapabilityClaims {
+    let layers = std::iter::once((&execution.bitbake.project, execution.bitbake.snapshot_id))
+        .chain(
+            execution
+                .layers
+                .iter()
+                .map(|layer| (&layer.project, layer.snapshot_id)),
+        )
+        .map(|(project, snapshot_id)| LayerGrant {
+            project: project.as_str().to_owned(),
+            snapshot_id,
+        })
+        .collect();
+    let caches = execution
+        .domain_chain
+        .iter()
+        .enumerate()
+        .map(|(index, &domain)| CacheGrant {
+            domain,
+            read: true,
+            write: index == 0,
+        })
+        .collect();
+    CapabilityClaims {
+        job_id,
+        attempt,
+        lease_id,
+        worker_id,
+        issued_at,
+        not_after,
+        layers,
+        caches,
+        ..CapabilityClaims::default()
+    }
+}
+
+/// Checks that the longest supported lease identity can fit in a v1 token.
+///
+/// Uses the issuance encoding, maximum protobuf field widths, and the
+/// dispatcher's configured signing key ID limit (64 ASCII bytes).
+///
+/// # Errors
+///
+/// Returns [`IssueError`] if the grants or encoded envelope exceed v1 limits.
+pub fn grant_budget(execution: &FrozenExecution) -> Result<(), IssueError> {
+    let claims = grant_claims(
+        execution,
+        u64::MAX,
+        u32::MAX,
+        u64::MAX,
+        "a".repeat(MAX_WORKER_ID_BYTES),
+        u64::MAX - 1,
+        u64::MAX,
+    );
+    if !valid_claims(&claims) {
+        return Err(IssueError::InvalidClaims);
+    }
+    encoded_claims_len(&claims, 64).map(|_| ())
+}
 
 /// A Yocto assignment did not satisfy the worker wire contract.
 ///
@@ -39,6 +117,12 @@ pub enum YoctoTaskError {
     /// A build unit occurs more than once.
     #[error("duplicate Yocto build unit")]
     DuplicateUnit,
+    /// An sstate exclusion is not a valid recipe PN.
+    #[error("invalid Yocto sstate exclusion")]
+    IgnoreSstatePn,
+    /// An sstate exclusion was listed more than once.
+    #[error("duplicate Yocto sstate exclusion")]
+    DuplicateIgnoreSstate,
     /// The execution context is absent.
     #[error("missing Yocto execution context")]
     MissingExecution,
@@ -178,6 +262,15 @@ pub fn validate_task(task: &YoctoTask) -> Result<(), YoctoTaskError> {
         return Err(E::Mode);
     }
     validate_units(&task.units)?;
+    let mut ignored = HashSet::new();
+    for pn in &task.ignore_sstate {
+        if !is_token(pn) {
+            return Err(E::IgnoreSstatePn);
+        }
+        if !ignored.insert(pn.as_str()) {
+            return Err(E::DuplicateIgnoreSstate);
+        }
+    }
 
     let execution = task.execution.as_ref().ok_or(E::MissingExecution)?;
     let core_project = validate_execution(execution)?;
@@ -488,6 +581,7 @@ mod tests {
                 core_project: None,
                 domain_chain: vec![21, 5],
             }),
+            ignore_sstate: vec!["linux-yocto".into()],
         }
     }
 
@@ -495,6 +589,58 @@ mod tests {
         let mut assignment = task();
         change(&mut assignment);
         assert_eq!(validate_task(&assignment), Err(expected));
+    }
+
+    #[test]
+    fn sstate_exclusions_use_unique_recipe_names() {
+        reject(E::IgnoreSstatePn, |task| {
+            task.ignore_sstate = vec!["pkg:flavor".to_owned()];
+        });
+        reject(E::DuplicateIgnoreSstate, |task| {
+            task.ignore_sstate.push("linux-yocto".to_owned());
+        });
+    }
+
+    #[test]
+    fn grant_budget_enforces_independent_count_and_wire_limits() {
+        use obsr_model::yocto::{YoctoLayerRef, YoctoRelease as ModelRelease, YoctoSnapshotRef};
+
+        let wire = task().execution.expect("fixture execution");
+        let bitbake = wire.bitbake.expect("fixture BitBake snapshot");
+        let mut execution = FrozenExecution {
+            release: ModelRelease::Scarthgap,
+            executor_image: wire.executor_image,
+            context_digest: wire.context_digest.parse().expect("digest"),
+            bitbake: YoctoSnapshotRef {
+                project: bitbake.project.parse().expect("project"),
+                snapshot_id: bitbake.snapshot_id,
+                commit: bitbake.commit.parse().expect("commit"),
+            },
+            core_project: None,
+            layers: Vec::new(),
+            machine: wire.machine,
+            distro: wire.distro,
+            local_conf: wire.local_conf,
+            targets: wire.targets,
+            revisions: Default::default(),
+            domain_chain: wire.domain_chain,
+        };
+        let layer = |name: String| YoctoLayerRef {
+            project: name.parse().expect("project"),
+            snapshot_id: 2,
+            commit: execution.bitbake.commit.clone(),
+            subdir: None,
+            mount: name,
+        };
+        execution.layers = (0..253).map(|i| layer(format!("layer-{i}"))).collect();
+        assert_eq!(grant_budget(&execution), Ok(()));
+        execution.layers.push(layer("last-layer".into()));
+        assert_eq!(grant_budget(&execution), Err(IssueError::InvalidClaims));
+
+        execution.layers = (0..35)
+            .map(|i| layer(format!("layer-{i}-{}", "x".repeat(185))))
+            .collect();
+        assert_eq!(grant_budget(&execution), Err(IssueError::TokenTooLong));
     }
 
     fn execution(task: &mut YoctoTask) -> &mut YoctoExecution {

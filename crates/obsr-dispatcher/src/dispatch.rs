@@ -1,4 +1,4 @@
-//! Serial claim coordinators, with one active database scan per architecture.
+//! Serial claim coordinators, with one active database scan per architecture and job lane.
 
 use std::collections::{HashMap, HashSet};
 use std::future;
@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{
-    BuildAssignment, BuildJobSelector, MatchCursor, PgBuildJobQueue, PricedCandidate, ReservedClaim,
+    BuildAssignment, BuildJobSelector, JobLease, MatchCursor, PgBuildJobQueue, PricedCandidate,
+    ReservedClaim, YoctoClaim,
 };
 use obsr_db::build::reservations::{self as stored_reservations, WorkerReservation};
 use obsr_db::build::workers::WorkerHello;
@@ -24,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::matching::JobLane;
 use crate::{Gateway, lease, matching, pesign, reservations, sizing};
 
 const DB_BACKOFF_BASE_MS: u64 = 1_000;
@@ -76,10 +78,12 @@ impl MatchSkip {
     }
 }
 
-/// Routes claims to the single local coordinator for their build architecture.
+type Lanes = HashMap<(Arch, JobLane), Weak<Lane>>;
+
+/// Routes claims to the local coordinator for their build architecture and job kind.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Coordinator {
-    lanes: Arc<Mutex<HashMap<Arch, Weak<Lane>>>>,
+    lanes: Arc<Mutex<Lanes>>,
     #[cfg(feature = "testing")]
     suppress_cancel_hints: Arc<AtomicBool>,
     #[cfg(feature = "testing")]
@@ -112,10 +116,24 @@ pub(crate) enum ClaimResult {
 }
 
 pub(crate) enum Scan {
-    Assigned(Claim<BuildAssignment>, Admission),
+    Assigned(Offer, Admission),
     Empty,
     /// Rows are scheduled, but may be locked or ineligible for this worker.
     CandidatesRemain,
+}
+
+pub(crate) enum Offer {
+    Package(Claim<BuildAssignment>),
+    Yocto(Claim<YoctoClaim>, ResourceGrant),
+}
+
+impl Offer {
+    pub(crate) fn lease(&self) -> JobLease {
+        match self {
+            Self::Package(claim) => claim.item.lease,
+            Self::Yocto(claim, _) => claim.item.lease,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -148,21 +166,23 @@ struct Answer {
 }
 
 impl Coordinator {
-    fn lane(&self, gateway: &Gateway, arch: &Arch) -> Arc<Lane> {
+    fn lane(&self, gateway: &Gateway, arch: &Arch, kind: JobLane) -> Arc<Lane> {
         let mut lanes = self
             .lanes
             .lock()
             .expect("claim coordinator registry poisoned");
-        if let Some(lane) = lanes.get(arch).and_then(Weak::upgrade) {
+        let key = (arch.clone(), kind);
+        if let Some(lane) = lanes.get(&key).and_then(Weak::upgrade) {
             return lane;
         }
         lanes.retain(|_, lane| lane.strong_count() != 0);
         let (send, receive) = mpsc::unbounded_channel();
         let lane = Arc::new(Lane(send));
         let registered = Arc::downgrade(&lane);
-        lanes.insert(arch.clone(), registered.clone());
+        lanes.insert(key, registered.clone());
         tokio::spawn(run_lane(
             PgBuildJobQueue::new(&gateway.0.db),
+            kind,
             gateway.0.shutdown.clone(),
             registered,
             receive,
@@ -191,6 +211,7 @@ impl Coordinator {
 
 async fn run_lane(
     queue: PgBuildJobQueue,
+    kind: JobLane,
     shutdown: CancellationToken,
     lane: Weak<Lane>,
     mut receive: mpsc::UnboundedReceiver<Request>,
@@ -231,7 +252,7 @@ async fn run_lane(
             if request.reply.is_closed() {
                 continue;
             }
-            let capable = pesign::capable(&request.profile);
+            let capable = kind == JobLane::Package && pesign::capable(&request.profile);
             let skipped = if request.withdrawn.is_cancelled() {
                 Some(ClaimResult::Skipped)
             } else if deferred {
@@ -272,6 +293,7 @@ async fn run_lane(
                 profile: &request.profile,
                 selector: &request.selector,
                 rejections: &request.rejections,
+                kind,
                 free: request.free,
                 mode,
                 dimensions: sizing::dimensions(&settings.sizing, &request.profile.pool),
@@ -287,7 +309,11 @@ async fn run_lane(
                 result = async {
                     #[cfg(feature = "testing")]
                     test_hooks.record_scan();
-                    if let Some((claim, admission)) = claim(queue, &round, cursor).await? {
+                    let claim = match kind {
+                        JobLane::Package => claim_package(queue, &round, cursor).await?,
+                        JobLane::Yocto => claim_yocto(queue, &round, cursor).await?,
+                    };
+                    if let Some((claim, admission)) = claim {
                         #[cfg(feature = "testing")]
                         test_hooks.after_claim().await;
                         return Ok(Scan::Assigned(claim, admission));
@@ -296,11 +322,15 @@ async fn run_lane(
                     // establish that the next worker will find nothing.
                     #[cfg(feature = "testing")]
                     test_hooks.record_has_claimable();
-                    if queue.has_claimable(&request.selector.arch).await? {
+                    let remaining = match kind {
+                        JobLane::Package => queue.has_claimable(&request.selector.arch).await?,
+                        JobLane::Yocto => queue.has_claimable_yocto(&request.selector.arch).await?,
+                    };
+                    if remaining {
                         Ok(Scan::CandidatesRemain)
                     } else {
-                        exhausted = capable;
-                        ordinary_exhausted = true;
+                        exhausted = kind == JobLane::Yocto || capable;
+                        ordinary_exhausted = kind == JobLane::Package;
                         Ok(Scan::Empty)
                     }
                 } => result,
@@ -318,22 +348,23 @@ async fn run_lane(
     }
 }
 
-type Assignment = (Claim<BuildAssignment>, Admission);
+type Assignment = (Offer, Admission);
 
 struct Round<'a> {
     gateway: &'a Gateway,
     profile: &'a WorkerHello,
     selector: &'a BuildJobSelector,
     rejections: &'a Mutex<Rejections>,
+    kind: JobLane,
     free: ResourceVector,
     mode: SizingMode,
     dimensions: RetryDimensions,
 }
 
 impl Round<'_> {
-    fn quote(
+    fn quote<P>(
         &self,
-        candidate: &PricedCandidate,
+        candidate: &PricedCandidate<P>,
         snapshot: &sizing::PageSnapshot<'_>,
     ) -> Option<(GrantRecord, Option<u64>)> {
         if self
@@ -345,7 +376,7 @@ impl Round<'_> {
             MatchSkip::SessionRejected.record();
             return None;
         }
-        if let Err(reason) = matching::admit(&candidate.policy, self.profile) {
+        if let Err(reason) = self.kind.admit(&candidate.policy, self.profile) {
             MatchSkip::Policy(reason).record();
             return None;
         }
@@ -433,7 +464,7 @@ impl Round<'_> {
     }
 }
 
-async fn claim(
+async fn claim_package(
     queue: &PgBuildJobQueue,
     round: &Round<'_>,
     cursor: &mut MatchCursor,
@@ -469,7 +500,7 @@ async fn claim(
                 ReservedClaim::Claimed(claim) => {
                     reservations::record(&round.profile.pool, "dispatched");
                     *cursor = MatchCursor::default();
-                    return Ok(Some((claim, admission)));
+                    return Ok(Some((Offer::Package(claim), admission)));
                 }
             }
         } else {
@@ -534,7 +565,7 @@ async fn claim(
             if let Some(hold) = holds.iter().find(|hold| hold.job_id.get() == claim.id) {
                 reservations::record(&hold.pool, "dispatched");
             }
-            return Ok(Some((claim, admission)));
+            return Ok(Some((Offer::Package(claim), admission)));
         }
         let (Some(capacity), Some((id, demand))) = (capacity, requested) else {
             return Ok(None);
@@ -552,6 +583,45 @@ async fn claim(
         *cursor = MatchCursor::default();
         allow_create = false;
     }
+}
+
+async fn claim_yocto(
+    queue: &PgBuildJobQueue,
+    round: &Round<'_>,
+    cursor: &mut MatchCursor,
+) -> Result<Option<Assignment>, BuildError> {
+    let sizing = &round.gateway.0.sizing;
+    let snapshot = sizing.snapshot(
+        round.mode,
+        &round.selector.arch,
+        round.profile.protocol_revision,
+    );
+    let mut selected = None;
+    let claim = queue
+        .claim_yocto_priced(
+            round.selector,
+            round.gateway.0.settings.lease_duration.as_std(),
+            &round.profile.worker_id,
+            cursor,
+            &round.gateway.0.yocto_caps,
+            |page| {
+                let snapshot =
+                    snapshot.for_candidates(page.iter().map(|row| &row.candidate), &sizing.params);
+                page.iter().find_map(|row| {
+                    row.domain.as_ref()?;
+                    let (record, _) = round.quote(&row.candidate, &snapshot)?;
+                    if !round.fits_now(&record) {
+                        return None;
+                    }
+                    selected = Some((record.actual, round.admission(&record)));
+                    Some((row.candidate.id, record))
+                })
+            },
+        )
+        .await?;
+    Ok(claim
+        .zip(selected)
+        .map(|(claim, (grant, admission))| (Offer::Yocto(claim, grant), admission)))
 }
 
 #[derive(Default)]
@@ -710,11 +780,12 @@ impl SessionClaims {
         claim_until: Instant,
     ) -> Self {
         let now = Instant::now();
+        let kind = JobLane::for_worker(&profile);
         let slots = profile
             .build_arches
             .iter()
             .map(|arch| Slot {
-                lane: gateway.0.claims.lane(gateway, arch),
+                lane: gateway.0.claims.lane(gateway, arch, kind),
                 selector: Arc::new(BuildJobSelector {
                     arch: arch.clone(),
                     host_arch: profile.host_arch.clone(),

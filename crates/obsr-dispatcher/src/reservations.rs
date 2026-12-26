@@ -204,7 +204,9 @@ async fn eligible(g: &Gateway, hold: &WorkerReservation) -> Result<bool, BuildEr
     let policies =
         policies::load_effective_batch(&mut conn, &[(job.target.repository_id, &job.package_name)])
             .await?;
-    Ok(matching::admit(&policies[0], &worker.hello).is_ok())
+    Ok(matching::JobLane::Package
+        .admit(&policies[0], &worker.hello)
+        .is_ok())
 }
 
 fn renewal_expiry(

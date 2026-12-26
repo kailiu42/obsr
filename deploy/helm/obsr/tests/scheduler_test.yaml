@@ -242,6 +242,9 @@ tests:
       cachestore.tls.caSecret: ci-cache-ca
       scheduler.config.scheduler.yocto:
         autorev_interval_secs: 0
+        max_batch_rounds: 4
+        download_probe_concurrency: 8
+        fetch_attempts: 2
         kirkstone:
           digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
           core_project: OE:Kirkstone
@@ -256,6 +259,24 @@ tests:
       path: metadata.labels["obsr.io/scheduler-arch"]
       value: x86_64
     asserts:
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.yocto.max_batch_rounds
+          value: 4
+        template: templates/scheduler/configmap.yaml
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.yocto.download_probe_concurrency
+          value: 8
+        template: templates/scheduler/configmap.yaml
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.yocto.fetch_attempts
+          value: 2
+        template: templates/scheduler/configmap.yaml
       - equal:
           path: data["scheduler.yaml"]
           parse: yaml

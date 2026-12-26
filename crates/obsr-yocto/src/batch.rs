@@ -56,6 +56,7 @@ pub fn schedule<'a>(plan_id: i64, impact: &Impact<'a>) -> Option<Batch<'a>> {
             version: YoctoSchemaVersion::V1,
             plan_id,
             mode: YoctoJobMode::Batch,
+            mode_reason: None,
             execution: None,
             inputs: Vec::new(),
             ignore_sstate: Vec::new(),

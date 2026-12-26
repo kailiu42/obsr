@@ -114,7 +114,7 @@ pub fn router(
     Router::new()
         .route(CACHE_OBJECT_PATH, get(worker_read).put(worker_put))
         .route(CACHE_FETCH_PATH, put(fetch_put))
-        .route(CACHE_INTERNAL_PATH, get(internal_read))
+        .route(CACHE_INTERNAL_PATH, get(internal_read).head(internal_head))
         .route(CACHE_PLAN_PATH, get(planner_read).put(planner_put))
         .route(BBSERV_PATH, get(bbserv))
         .route(PLANNER_BBSERV_PATH, get(planner_bbserv))
@@ -151,14 +151,32 @@ async fn internal_read(
     State(state): State<CacheState>,
     _: ServiceCaller,
     key: CacheKey,
-    method: Method,
 ) -> Result<Response, Response> {
     if !matches!(key.class(), CacheClass::Plan | CacheClass::Attribution) {
         return Err(AuthError::Forbidden.into_response());
     }
-    read(&state.store, &key, &method, None)
+    read(&state.store, &key, &Method::GET, None)
         .await
         .map_err(IntoResponse::into_response)
+}
+
+async fn internal_head(
+    State(state): State<CacheState>,
+    _: ServiceCaller,
+    key: CacheKey,
+) -> Result<Response, Response> {
+    if !matches!(
+        key.class(),
+        CacheClass::Plan | CacheClass::Attribution | CacheClass::Download
+    ) {
+        return Err(AuthError::Forbidden.into_response());
+    }
+    let object = state
+        .store
+        .get_untouched(&key)
+        .await
+        .map_err(|error| store_error(error).into_response())?;
+    Ok(read_response(&object.metadata, Body::empty()))
 }
 
 async fn read(

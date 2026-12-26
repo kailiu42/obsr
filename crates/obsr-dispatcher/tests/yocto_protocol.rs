@@ -2,61 +2,465 @@
 
 mod common;
 
-use common::{DEADLINE, Fixture, assign, failed_result, heartbeat, reply, resume};
-use obsr_db::build::jobs::{BuildJobState, NewYoctoBuildJob, PgBuildJobs};
-use obsr_dispatcher::testing::{WORKER_BEARER, hello, rpc_request};
-use obsr_model::yocto::{YoctoJobMode, YoctoJobSpec, YoctoSchemaVersion};
+use std::num::{NonZeroU16, NonZeroU32};
+use std::time::Duration;
+
+use common::{
+    DEADLINE, Fixture, Replica, assign, assigned, failed_result, heartbeat, reply, resume,
+};
+use obsr_db::build::jobs::{BuildJobState, JobLease, PgBuildJobs, YoctoBuildJob};
+use obsr_db::build::{Target, policies, resolve_target, sizing_pools, telemetry};
+use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
+use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
+use obsr_db::storage::{
+    NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
+};
+use obsr_db::testing::TestRedis;
+use obsr_db::yocto::plans::{self, PlanIndex};
+use obsr_db::yocto::results::{YoctoWaveJob, enqueue_wave};
+use obsr_db::yocto::tasks::{self, Completion, TaskKind};
+use obsr_db::yocto::{domains, projects};
+use obsr_dispatcher::Clock;
+use obsr_dispatcher::capability::test_keys;
+use obsr_dispatcher::testing::{
+    FakeWorker, WORKER_BEARER, hello, lane_hooks, rpc_request, settings,
+};
+use obsr_model::types::{IsolationPolicy, JobId, Prpa, RepoName, ResourcePolicy, SizingMode};
+use obsr_model::yocto::{
+    YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef,
+    YoctoPackageKind, YoctoPlanUnit, YoctoRole, YoctoSchemaVersion,
+};
+use obsr_proto::capability::{StorageAccess, VerifiedCapability};
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Reply;
 use obsr_proto::worker::v1::{
-    AssignJob, CancelMode, ExecutionClass, JobProgress, JobStarted, ResumeJob, YoctoBuildOutput,
+    AssignJob, BeginUploadRequest, CancelMode, CommitResultRequest, CommitResultStatus,
+    ExecutionClass, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress, JobStarted, Ready,
+    ResourceTelemetry, ResourceVector, YoctoBuildOutput,
 };
+use obsr_proto::yocto::validate_task;
 use obsr_proto::{RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
-use tokio::time::timeout;
+use serde_json::json;
+use time::OffsetDateTime;
+use tokio::time::{sleep, timeout};
 use tonic::Code;
 
+const FREE: ResourceVector = ResourceVector {
+    cpu_millis: 16_000,
+    memory_bytes: 64 << 30,
+    disk_bytes: 128 << 30,
+};
+const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+struct Composition {
+    target: Target,
+    domain: i64,
+    ancestor: i64,
+    project: i64,
+}
+
+impl Composition {
+    async fn create(fixture: &Fixture) -> anyhow::Result<Self> {
+        let mut tx = fixture.db().pool().begin().await?;
+        let name = "Yocto:Composition".parse()?;
+        let project = PgProjects.create(&mut tx, &name).await?;
+        PgProjects.create(&mut tx, &"obsr:bitbake".parse()?).await?;
+        PgStorageShards
+            .register_shard(
+                &mut tx,
+                NewStorageShard {
+                    kind: ShardKind::Src,
+                    name: "layers",
+                    internal_url: "http://layers.test",
+                    external_url: "https://layers.test/sources",
+                    default: ShardDefault::Promote,
+                },
+            )
+            .await?;
+        PgProjects.create(&mut tx, &"obsr:layer".parse()?).await?;
+        let repo: RepoName = "standard".parse()?;
+        let arch = fixture.jobs.epoch.arch.clone();
+        PgProjects
+            .replace_meta(
+                &mut tx,
+                project.id,
+                &ProjectMetaSpec {
+                    children: ProjectMetaChildren {
+                        repositories: vec![RepositorySpec {
+                            name: repo.clone(),
+                            rebuild: None,
+                            block: None,
+                            linked_build: None,
+                            paths: Vec::new(),
+                            architectures: vec![arch.clone()],
+                        }],
+                        ..ProjectMetaChildren::default()
+                    },
+                    ..ProjectMetaSpec::default()
+                },
+            )
+            .await?;
+        projects::install_role(&mut tx, project.id, YoctoRole::Composition).await?;
+        let domain = domains::create_domain(&mut tx, "fixture-domain", None)
+            .await?
+            .id;
+        let ancestor = domains::create_domain(&mut tx, "fixture-ancestor", None)
+            .await?
+            .id;
+        domains::set_parent(&mut tx, domain, Some(ancestor)).await?;
+        projects::set_domain(&mut tx, project.id, Some(domain)).await?;
+        let target = resolve_target(&mut tx, &Prpa::new(name, repo, arch))
+            .await?
+            .expect("fixture composition target");
+        tx.commit().await?;
+        Ok(Self {
+            target,
+            domain,
+            ancestor,
+            project: project.id,
+        })
+    }
+
+    async fn set_policy(&self, fixture: &Fixture, policy: &ResourcePolicy) -> anyhow::Result<()> {
+        use obsr_db::auth::users::{OidcIdentity, PgUsers, UserProfile, UserRepository};
+
+        let mut tx = fixture.db().pool().begin().await?;
+        let editor = PgUsers
+            .login_upsert(
+                &mut tx,
+                OidcIdentity {
+                    issuer: "https://dispatcher-fixture.test",
+                    subject: "yocto-editor",
+                },
+                &"yocto-editor".parse()?,
+                UserProfile::default(),
+            )
+            .await?;
+        for capability in &policy.capabilities {
+            policies::register_capability(&mut tx, capability).await?;
+        }
+        policies::write(&mut tx, self.project, None, policy, editor.id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn schedule(&self, fixture: &Fixture, count: usize) -> anyhow::Result<Vec<JobId>> {
+        self.schedule_with(fixture, count, |_| {}).await
+    }
+
+    async fn schedule_with(
+        &self,
+        fixture: &Fixture,
+        count: usize,
+        edit: impl FnOnce(&mut YoctoExecution),
+    ) -> anyhow::Result<Vec<JobId>> {
+        let mut tx = fixture.db().pool().begin().await?;
+        let digest = A.parse()?;
+        let arch_epoch = &fixture.jobs.epoch;
+        let generation = plans::request(&mut tx, &self.target).await?;
+        let context = tasks::store_context(&mut tx, &self.target, &digest, &json!({})).await?;
+        let task_id = plans::start_plan(
+            &mut tx,
+            arch_epoch,
+            &self.target,
+            generation,
+            context,
+            NonZeroU16::MIN,
+        )
+        .await?
+        .expect("schedule fixture plan");
+        let claims = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(60)).await?;
+        let [claim] = claims.as_slice() else {
+            anyhow::bail!("expected one fixture plan task")
+        };
+        tasks::complete(
+            &mut tx,
+            claim.lease,
+            Completion::Planned {
+                blob_sha256: &digest,
+                stats: &json!({}),
+            },
+        )
+        .await?;
+        let units = (0..count)
+            .map(|index| {
+                Ok(YoctoPlanUnit {
+                    unit: format!("recipe:slot-{index}").try_into()?,
+                    pn: format!("recipe-{index}"),
+                    kind: YoctoPackageKind::Recipe,
+                    layer: "obsr:layer".parse()?,
+                    recipe_path: "recipes/recipe.bb".parse()?,
+                    appends: Vec::new(),
+                    signature: digest.clone(),
+                    dependencies: Vec::new(),
+                    missing_sstate: Vec::new(),
+                    downloads: Vec::new(),
+                    skip_reason: None,
+                    reason: None,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let plan_id = plans::ingest(
+            &mut tx,
+            arch_epoch,
+            &self.target,
+            task_id,
+            Some(PlanIndex {
+                blob_sha256: &digest,
+                units: &units,
+            }),
+        )
+        .await?;
+        let mut execution = obsr_db::testing::yocto_execution();
+        execution.domain_chain = vec![self.domain, self.ancestor];
+        execution.layers.push(YoctoLayerRef {
+            project: "obsr:layer".parse()?,
+            snapshot_id: 42,
+            commit: execution.bitbake.commit.clone(),
+            subdir: Some("layers/meta-fixture".parse()?),
+            mount: "fixture".into(),
+        });
+        execution.local_conf = "MACHINE = \"qemux86-64\"\n".into();
+        execution
+            .revisions
+            .insert("recipe-0".into(), execution.bitbake.commit.clone());
+        edit(&mut execution);
+        let members: Vec<_> = units.iter().map(|unit| unit.unit.clone()).collect();
+        let jobs: Vec<_> = members
+            .iter()
+            .map(|unit| YoctoWaveJob {
+                job_name: unit.as_str(),
+                units: std::slice::from_ref(unit),
+                dispatch_score: 100.0,
+            })
+            .collect();
+        let jobs = enqueue_wave(
+            &mut tx,
+            arch_epoch,
+            &self.target,
+            &YoctoJobSpec {
+                version: YoctoSchemaVersion::V1,
+                plan_id,
+                mode: if count == 1 {
+                    YoctoJobMode::Batch
+                } else {
+                    YoctoJobMode::Precise
+                },
+                mode_reason: None,
+                execution: Some(execution),
+                inputs: vec![YoctoInputRef {
+                    domain: self.ancestor,
+                    kind: YoctoInputKind::Download,
+                    path: "foo.tar.gz".into(),
+                    sha256: B.parse()?,
+                }],
+                ignore_sstate: vec!["recipe-0".into()],
+            },
+            &jobs,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(jobs)
+    }
+}
+
+fn yocto_worker(id: &str, class: ExecutionClass) -> Hello {
+    Hello {
+        execution_class: class.into(),
+        protocol_revision: YOCTO_PROTOCOL_REVISION,
+        capabilities: vec![YOCTO_CAPABILITY.into()],
+        capacity: Some(FREE),
+        ..hello(id, 1)
+    }
+}
+
+async fn ready(worker: &FakeWorker) -> anyhow::Result<()> {
+    worker
+        .send(Request::Ready(Ready {
+            free_slots: 1,
+            free: Some(FREE),
+        }))
+        .await?;
+    Ok(())
+}
+
+async fn started(worker: &FakeWorker, job: &AssignJob) -> anyhow::Result<()> {
+    worker
+        .send(Request::JobStarted(JobStarted {
+            job_id: job.job_id,
+            attempt: job.attempt,
+            slot: 0,
+        }))
+        .await?;
+    Ok(())
+}
+
+async fn yocto_job(fixture: &Fixture, id: JobId) -> anyhow::Result<YoctoBuildJob> {
+    let mut conn = fixture.db().pool().acquire().await?;
+    Ok(PgBuildJobs
+        .yocto_job(&mut conn, id)
+        .await?
+        .expect("fixture Yocto job"))
+}
+
+async fn scan(replica: &Replica, worker: &FakeWorker) -> anyhow::Result<()> {
+    let hooks = lane_hooks(&replica.gateway);
+    let (_, batches) = hooks.batch_counts();
+    ready(worker).await?;
+    timeout(DEADLINE, hooks.wait_for_batches(batches + 1)).await?;
+    Ok(())
+}
+
+async fn enable_enforce(fixture: &Fixture) -> anyhow::Result<()> {
+    let (_leader, epoch) = fixture.elect_reaper("yocto-enforce").await;
+    let mut tx = fixture.db().pool().begin().await?;
+    sizing_pools::reconcile(&mut tx, &epoch, &["fixture".into()]).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn progress_requires_both_negotiated_revision_three_and_the_exact_capability()
--> anyhow::Result<()> {
+async fn typed_lane_enforces_negotiation_pool_capabilities_and_isolation() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    composition
+        .set_policy(
+            &fixture,
+            &ResourcePolicy {
+                worker_pool: Some("fixture".into()),
+                capabilities: ["a-feature".to_owned()].into(),
+                ..ResourcePolicy::default()
+            },
+        )
+        .await?;
+    let typed = composition.schedule(&fixture, 1).await?[0];
+    let package = fixture.enqueue("ordinary").await;
+    let mut config = settings();
+    config.sizing.pools.insert(
+        "fixture".into(),
+        serde_json::from_value(json!({"mode": "shadow"}))?,
+    );
+    let shadow = fixture.replica_with(fixture.db().clone(), config).await;
+    enable_enforce(&fixture).await?;
+    let mut config = settings();
+    config.sizing.pools.insert(
+        "fixture".into(),
+        serde_json::from_value(json!({"mode": "enforce", "enforce": ["disk"]}))?,
+    );
+    let enforce = fixture.replica_with(fixture.db().clone(), config).await;
+
+    for (index, replica) in [&shadow, &enforce].into_iter().enumerate() {
+        for (case, mut profile) in [
+            (
+                "old",
+                Hello {
+                    protocol_revision: RESOURCE_PROTOCOL_REVISION,
+                    ..yocto_worker("old", ExecutionClass::Kvm)
+                },
+            ),
+            (
+                "class",
+                yocto_worker("container", ExecutionClass::Container),
+            ),
+            (
+                "pool",
+                Hello {
+                    pool: "other".into(),
+                    ..yocto_worker("other-pool", ExecutionClass::Kvm)
+                },
+            ),
+            (
+                "capability",
+                yocto_worker("missing-cap", ExecutionClass::Kvm),
+            ),
+        ] {
+            profile.worker_id.push_str(&index.to_string());
+            if case != "capability" {
+                profile.capabilities.push("a-feature".into());
+            }
+            let (worker, _) = replica.connect(WORKER_BEARER, profile).await;
+            scan(replica, &worker).await?;
+            assert_eq!(
+                yocto_job(&fixture, typed).await?.state,
+                BuildJobState::Scheduled,
+                "{case}"
+            );
+            assert_eq!(
+                fixture.location(package).await.state,
+                BuildJobState::Scheduled,
+                "{case}"
+            );
+        }
+    }
+
+    let mut ordinary = yocto_worker("ordinary", ExecutionClass::Kvm);
+    ordinary.capabilities = vec!["Yocto".into(), "a-feature".into()];
+    let (mut ordinary, _) = shadow.connect(WORKER_BEARER, ordinary).await;
+    let assignment = assign(&mut ordinary).await;
+    assert_eq!(assignment.job_id, package.get().cast_unsigned());
+    assert!(assignment.yocto_task.is_none());
+    assert!(!assignment.buildinfo.is_empty());
+    let forged = CommitResultRequest {
+        yocto_output: Some(YoctoBuildOutput {
+            schema_version: 1,
+            ..Default::default()
+        }),
+        ..failed_result(&assignment)
+    };
+    assert_eq!(
+        submit(&shadow, &assignment, forged)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    let mut dedicated = yocto_worker("dedicated", ExecutionClass::Kvm);
+    dedicated.protocol_revision += 1;
+    dedicated.capabilities.push("a-feature".into());
+    let (mut dedicated, welcome) = enforce.connect(WORKER_BEARER, dedicated).await;
+    assert_eq!(welcome.protocol_revision, YOCTO_PROTOCOL_REVISION);
+    ready(&dedicated).await?;
+    let assignment = assigned(&mut dedicated).await;
+    assert_eq!(assignment.job_id, typed.get().cast_unsigned());
+    let lease = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)?;
+    let mut conn = fixture.db().pool().acquire().await?;
+    let record = PgBuildJobs
+        .resource_grant(&mut conn, lease.job)
+        .await?
+        .expect("stored grant");
+    assert_eq!(record.mode, SizingMode::Enforce);
+    drop((conn, ordinary, dedicated, shadow, enforce));
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn progress_requires_revision_three_and_the_exact_capability() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let replica = fixture.replica(None).await;
-    fixture.enqueue("package").await;
-    for revision in [1, RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION] {
-        for (index, capability) in [None, Some("Yocto"), Some(YOCTO_CAPABILITY)]
-            .into_iter()
-            .enumerate()
-        {
-            let mut profile = hello(&format!("yocto-negotiation-{revision}-{index}"), 1);
-            profile.protocol_revision = revision;
-            profile.execution_class = ExecutionClass::Kvm.into();
-            profile.capabilities = capability.into_iter().map(str::to_owned).collect();
-            let (mut worker, welcome) = replica.connect(WORKER_BEARER, profile).await;
-            assert_eq!(welcome.protocol_revision, revision);
-            worker
-                .send(Request::JobProgress(JobProgress {
-                    job_id: 123,
-                    attempt: 1,
-                    lease_id: 2,
-                    unit: "unassigned".into(),
-                    sequence: 1,
-                    completed: 1,
-                    total: 2,
-                }))
-                .await?;
-            if revision == YOCTO_PROTOCOL_REVISION && capability == Some(YOCTO_CAPABILITY) {
-                // This frame is understood, but has no live assignment to update.
-                assert_eq!(assign(&mut worker).await.job_name, "package");
-            } else {
-                assert_eq!(
-                    timeout(DEADLINE, worker.recv())
-                        .await?
-                        .expect_err("worker must not send JobProgress without negotiation")
-                        .code(),
-                    Code::InvalidArgument,
-                    "revision {revision}, capability {capability:?}"
-                );
-            }
-        }
+    for (index, (revision, capability)) in [
+        (1, None),
+        (RESOURCE_PROTOCOL_REVISION, Some(YOCTO_CAPABILITY)),
+        (YOCTO_PROTOCOL_REVISION, None),
+        (YOCTO_PROTOCOL_REVISION, Some("Yocto")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut profile = yocto_worker(&format!("progress-{index}"), ExecutionClass::Kvm);
+        profile.protocol_revision = revision;
+        profile.capabilities = capability.into_iter().map(str::to_owned).collect();
+        let (mut worker, welcome) = replica.connect(WORKER_BEARER, profile).await;
+        assert_eq!(welcome.protocol_revision, revision);
+        worker
+            .send(Request::JobProgress(JobProgress::default()))
+            .await?;
+        assert_eq!(
+            timeout(DEADLINE, worker.recv()).await?.unwrap_err().code(),
+            Code::InvalidArgument
+        );
     }
     drop(replica);
     fixture.close().await;
@@ -64,136 +468,491 @@ async fn progress_requires_both_negotiated_revision_three_and_the_exact_capabili
 }
 
 #[tokio::test]
-async fn typed_jobs_cannot_enter_package_dispatch_or_resume_and_progress_cannot_renew()
--> anyhow::Result<()> {
+async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() -> anyhow::Result<()>
+{
     let fixture = Fixture::start().await;
-    let mut tx = fixture.db().pool().begin().await?;
-    let plan_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".parse()?;
-    let typed_id = PgBuildJobs
-        .create_yocto(
-            &mut tx,
-            &fixture.jobs.epoch,
-            NewYoctoBuildJob {
-                target: &fixture.jobs.target,
-                slot: 0,
-                job_name: "yocto-batch",
-                plan_digest: &plan_digest,
-                task_spec: &YoctoJobSpec {
-                    version: YoctoSchemaVersion::V1,
-                    plan_id: 1,
-                    mode: YoctoJobMode::Batch,
-                    execution: Some(obsr_db::testing::yocto_execution()),
-                    inputs: Vec::new(),
-                    ignore_sstate: Vec::new(),
-                },
-                dispatch_score: 100.0,
+    let composition = Composition::create(&fixture).await?;
+    let typed = composition.schedule(&fixture, 1).await?[0];
+    let replica = fixture.replica(None).await;
+    let successor = fixture.replica(None).await;
+    let mut profile = yocto_worker("dedicated", ExecutionClass::Kvm);
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
+    let assignment = assign(&mut worker).await;
+    assert_eq!(assignment.job_id, typed.get().cast_unsigned());
+    assert!(assignment.buildinfo.is_empty());
+    assert!(assignment.grant.is_some());
+    let task = assignment.yocto_task.as_ref().expect("typed assignment");
+    validate_task(task)?;
+    assert_eq!(task.units, ["recipe:slot-0"]);
+    assert_eq!(task.ignore_sstate, ["recipe-0"]);
+    assert_eq!(task.layers[0].storage_url, "https://layers.test/sources");
+    assert_eq!(task.layers[0].subdir, "layers/meta-fixture");
+    assert_eq!(task.inputs[0].sha256, B);
+    assert_eq!(task.inputs[0].domain, composition.ancestor);
+    let execution = task.execution.as_ref().expect("frozen execution");
+    assert_eq!(
+        execution.bitbake.as_ref().unwrap().storage_url,
+        "https://storage.test"
+    );
+    assert_eq!(execution.local_conf, "MACHINE = \"qemux86-64\"\n");
+    assert_eq!(
+        execution.domain_chain,
+        [composition.domain, composition.ancestor]
+    );
+    assert_eq!(execution.revisions["recipe-0"], "a".repeat(40));
+    scoped(&fixture, &composition, &assignment)?;
+    let begin = rpc_request(
+        BeginUploadRequest {
+            job_id: assignment.job_id,
+            attempt: assignment.attempt,
+        },
+        WORKER_BEARER,
+        Some(&assignment.capability_token),
+    )?;
+    assert!(
+        replica
+            .rpc()
+            .begin_upload(begin)
+            .await?
+            .get_ref()
+            .upload_url
+            .starts_with("https://storage.test/")
+    );
+
+    started(&worker, &assignment).await?;
+    fixture.advance_to_renewal(&assignment);
+    worker
+        .send(Request::JobProgress(JobProgress {
+            job_id: assignment.job_id,
+            attempt: assignment.attempt,
+            lease_id: assignment.lease_id,
+            unit: "recipe:slot-0".into(),
+            sequence: 1,
+            completed: 1,
+            total: 2,
+        }))
+        .await?;
+    assert!(
+        timeout(Duration::from_millis(50), worker.recv())
+            .await
+            .is_err()
+    );
+    worker.send(heartbeat(&assignment)).await?;
+    let Reply::LeaseRenewed(renewed) = reply(&mut worker).await else {
+        panic!("heartbeat must renew the active Yocto lease");
+    };
+    assert_eq!(renewed.lease_id, assignment.lease_id);
+    scoped(
+        &fixture,
+        &composition,
+        &AssignJob {
+            capability_token: renewed.capability_token,
+            ..assignment.clone()
+        },
+    )?;
+
+    profile.resume = vec![resume(&assignment)];
+    let (mut worker2, _) = successor.connect(WORKER_BEARER, profile).await;
+    let Reply::LeaseRenewed(handed) = reply(&mut worker2).await else {
+        panic!("handover must renew without resending the assignment");
+    };
+    assert_ne!(handed.lease_id, assignment.lease_id);
+    let current = AssignJob {
+        lease_id: handed.lease_id,
+        capability_token: handed.capability_token,
+        ..assignment.clone()
+    };
+    scoped(&fixture, &composition, &current)?;
+    assert_eq!(
+        submit(&successor, &assignment, failed_result(&assignment))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    fixture
+        .cancel(&current, obsr_db::build::jobs::CancelMode::Discard)
+        .await;
+    let Reply::CancelJob(cancelled) = reply(&mut worker2).await else {
+        panic!("Yocto worker must receive cancellation");
+    };
+    assert_eq!(cancelled.mode(), CancelMode::Discard);
+    worker2
+        .send(Request::JobFinished(JobFinished {
+            job_id: current.job_id,
+            attempt: current.attempt,
+            outcome: JobOutcome::Unspecified.into(),
+            committed: false,
+        }))
+        .await?;
+    timeout(DEADLINE, async {
+        loop {
+            let job = yocto_job(&fixture, typed).await?;
+            if job.state == BuildJobState::Cancelled {
+                assert!(job.committed_lease_id.is_none());
+                break Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    drop((worker, worker2, replica, successor));
+    fixture.close().await;
+    Ok(())
+}
+
+fn scoped(fixture: &Fixture, composition: &Composition, job: &AssignJob) -> anyhow::Result<()> {
+    let (_, keys) = test_keys();
+    let cap: VerifiedCapability = keys.verify(
+        &job.capability_token,
+        fixture.clock.now().unix_timestamp().try_into()?,
+    )?;
+    cap.ensure_lease(job.job_id, job.attempt, job.lease_id)?;
+    assert!(!cap.project_boot_capable());
+    for access in [
+        StorageAccess::ReadLayer {
+            project: "obsr:bitbake",
+            snapshot_id: 1,
+        },
+        StorageAccess::ReadLayer {
+            project: "obsr:layer",
+            snapshot_id: 42,
+        },
+        StorageAccess::ReadCache {
+            domain: composition.domain,
+        },
+        StorageAccess::ReadCache {
+            domain: composition.ancestor,
+        },
+        StorageAccess::WriteCache {
+            domain: composition.domain,
+        },
+        StorageAccess::WriteIncoming {
+            job_id: job.job_id,
+            attempt: job.attempt,
+        },
+    ] {
+        cap.authorize(&access)?;
+    }
+    for access in [
+        StorageAccess::ReadLayer {
+            project: "obsr:layer",
+            snapshot_id: 1,
+        },
+        StorageAccess::WriteCache {
+            domain: composition.ancestor,
+        },
+        StorageAccess::ReadCache {
+            domain: composition.ancestor + 1,
+        },
+        StorageAccess::WriteIncoming {
+            job_id: job.job_id,
+            attempt: job.attempt + 1,
+        },
+        StorageAccess::ReadBinary {
+            project: "Yocto:Composition",
+            repository: "standard",
+            arch: "x86_64",
+        },
+    ] {
+        assert!(cap.authorize(&access).is_err(), "{access:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_source_route_releases_the_lease_without_offering_the_job() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    let missing = "obsr:missing-source".parse()?;
+    let id = composition
+        .schedule_with(&fixture, 1, |execution| {
+            execution.bitbake.project = missing;
+        })
+        .await?[0];
+    let replica = fixture.replica(None).await;
+    let (mut worker, _) = replica
+        .connect(
+            WORKER_BEARER,
+            yocto_worker("dedicated", ExecutionClass::Kvm),
+        )
+        .await;
+    let mut claimed = lane_hooks(&replica.gateway).hold_next_claim();
+    ready(&worker).await?;
+    timeout(DEADLINE, claimed.entered()).await?;
+    let active = yocto_job(&fixture, id).await?;
+    assert_eq!(active.state, BuildJobState::Dispatched);
+    claimed.release();
+    timeout(DEADLINE, async {
+        loop {
+            let released = yocto_job(&fixture, id).await?;
+            if released.state == BuildJobState::Scheduled {
+                assert_eq!(released.job, active.job);
+                assert!(released.lease_id.is_none());
+                break Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    assert!(
+        timeout(Duration::from_millis(50), worker.recv())
+            .await
+            .is_err()
+    );
+    drop((worker, replica));
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn domain_cap_applies_across_replicas_and_accepts_a_named_override() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let redis = TestRedis::start().await;
+    let redis_client = redis.redis();
+    let composition = Composition::create(&fixture).await?;
+    let jobs = composition.schedule(&fixture, 2).await?;
+    let a = fixture.replica(Some(redis_client.clone())).await;
+    let b = fixture.replica(Some(redis_client.clone())).await;
+    let (worker_a, _) = a
+        .connect(WORKER_BEARER, yocto_worker("a", ExecutionClass::Kvm))
+        .await;
+    let (worker_b, _) = b
+        .connect(WORKER_BEARER, yocto_worker("b", ExecutionClass::Kvm))
+        .await;
+    let (left, right) = tokio::join!(scan(&a, &worker_a), scan(&b, &worker_b));
+    left?;
+    right?;
+    let rows = [
+        yocto_job(&fixture, jobs[0]).await?,
+        yocto_job(&fixture, jobs[1]).await?,
+    ];
+    assert_eq!(
+        rows.iter()
+            .filter(|job| job.state == BuildJobState::Dispatched)
+            .count(),
+        1
+    );
+    let queued = rows
+        .iter()
+        .find(|job| job.state == BuildJobState::Scheduled)
+        .unwrap();
+    worker_b
+        .send(Request::Heartbeat(Heartbeat::default()))
+        .await?;
+    timeout(DEADLINE, async {
+        while redis_client.heartbeat("b").await?.is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let reaper = tokio::spawn(obsr_dispatcher::reaper::run(a.gateway.clone()));
+    let wait_reason = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT wait_reason FROM build_jobs WHERE id = $1")
+            .bind(queued.job.id.get())
+            .fetch_one(fixture.db().pool())
+            .await
+    };
+    let classified = timeout(DEADLINE, async {
+        loop {
+            if wait_reason().await?.as_deref() == Some("capacity") {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    reaper.abort();
+    let _ = reaper.await;
+    classified??;
+    let mut config = settings();
+    config
+        .yocto
+        .domain_concurrency
+        .overrides
+        .insert("fixture-domain".into(), NonZeroU32::new(2).unwrap());
+    let other = fixture.replica_with(fixture.db().clone(), config).await;
+    let (mut worker, _) = other
+        .connect(WORKER_BEARER, yocto_worker("override", ExecutionClass::Kvm))
+        .await;
+    assert_eq!(
+        assign(&mut worker).await.job_id,
+        queued.job.id.get().cast_unsigned()
+    );
+    assert_eq!(wait_reason().await?, None);
+    drop((worker_a, worker_b, worker, a, b, other));
+    redis.close().await;
+    fixture.close().await;
+    Ok(())
+}
+
+fn diagnostics(job: &AssignJob, outcome: JobOutcome) -> CommitResultRequest {
+    CommitResultRequest {
+        outcome: outcome.into(),
+        files: vec![obsr_proto::worker::v1::ResultFile {
+            name: "logfile".into(),
+            sha256: A.into(),
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            size: 7,
+        }],
+        ..failed_result(job)
+    }
+}
+
+async fn submit(
+    replica: &Replica,
+    job: &AssignJob,
+    result: CommitResultRequest,
+) -> Result<CommitResultStatus, tonic::Status> {
+    let request = rpc_request(result, WORKER_BEARER, Some(&job.capability_token))
+        .expect("valid RPC metadata");
+    timeout(DEADLINE, replica.rpc().commit_result(request))
+        .await
+        .expect("commit replied in time")
+        .map(|response| response.into_inner().status())
+}
+
+#[tokio::test]
+async fn badhost_requeues_without_output_and_excludes_the_reporting_worker() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    let id = composition.schedule(&fixture, 1).await?[0];
+    let replica = fixture.replica(None).await;
+    let (mut worker, _) = replica
+        .connect(WORKER_BEARER, yocto_worker("bad", ExecutionClass::Kvm))
+        .await;
+    let first = assign(&mut worker).await;
+    started(&worker, &first).await?;
+    for outcome in [JobOutcome::Succeeded, JobOutcome::Unchanged] {
+        assert_eq!(
+            submit(&replica, &first, diagnostics(&first, outcome))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+    }
+    let badhost = diagnostics(&first, JobOutcome::Badhost);
+    let mut with_meta = badhost.clone();
+    with_meta.files.push(obsr_proto::worker::v1::ResultFile {
+        name: "meta".into(),
+        ..badhost.files[0].clone()
+    });
+    assert_eq!(
+        submit(&replica, &first, with_meta)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        submit(&replica, &first, badhost.clone()).await?,
+        CommitResultStatus::Accepted
+    );
+    assert_eq!(
+        submit(&replica, &first, badhost).await?,
+        CommitResultStatus::AlreadyCommitted
+    );
+    worker
+        .send(Request::JobFinished(JobFinished {
+            job_id: first.job_id,
+            attempt: first.attempt,
+            outcome: JobOutcome::Badhost.into(),
+            committed: true,
+        }))
+        .await?;
+    scan(&replica, &worker).await?;
+    assert_eq!(
+        yocto_job(&fixture, id).await?.state,
+        BuildJobState::Scheduled
+    );
+    let (mut replacement, _) = replica
+        .connect(WORKER_BEARER, yocto_worker("healthy", ExecutionClass::Kvm))
+        .await;
+    let next = assign(&mut replacement).await;
+    assert_eq!(next.job_id, first.job_id);
+    assert_eq!(next.attempt, first.attempt + 1);
+    let mut failed = diagnostics(&next, JobOutcome::Failed);
+    failed.files.push(obsr_proto::worker::v1::ResultFile {
+        name: "meta".into(),
+        ..failed.files[0].clone()
+    });
+    assert_eq!(
+        submit(&replica, &next, failed).await?,
+        CommitResultStatus::Accepted
+    );
+    assert_eq!(yocto_job(&fixture, id).await?.state, BuildJobState::Failed);
+    drop((worker, replacement, replica));
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn disk_eviction_retries_a_no_output_failure_and_records_telemetry() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    composition
+        .set_policy(
+            &fixture,
+            &ResourcePolicy {
+                isolation_policy: Some(IsolationPolicy::Any),
+                ..ResourcePolicy::default()
             },
         )
         .await?;
-    tx.commit().await?;
-    let typed_id_wire = u64::try_from(typed_id.get())?;
-    let package = fixture.enqueue("package").await;
-    let replica = fixture.replica(None).await;
-    let mut profile = hello("yocto", 2);
-    profile.protocol_revision = YOCTO_PROTOCOL_REVISION + 1;
-    profile.capabilities.push(YOCTO_CAPABILITY.into());
-    profile.execution_class = ExecutionClass::Kvm.into();
-    let (mut worker, welcome) = replica.connect(WORKER_BEARER, profile.clone()).await;
-    assert_eq!(welcome.protocol_revision, YOCTO_PROTOCOL_REVISION);
-    let original = assign(&mut worker).await;
-    assert_eq!(original.job_id, u64::try_from(package.get())?);
-    assert!(original.yocto_task.is_none());
-    assert!(!original.buildinfo.is_empty());
-    let forged_result = rpc_request(
-        obsr_proto::worker::v1::CommitResultRequest {
-            yocto_output: Some(YoctoBuildOutput {
-                schema_version: 1,
-                ..Default::default()
-            }),
-            ..failed_result(&original)
-        },
-        WORKER_BEARER,
-        Some(&original.capability_token),
-    )?;
-    assert_eq!(
-        timeout(DEADLINE, replica.rpc().commit_result(forged_result))
-            .await?
-            .expect_err("a package commit must not ignore a Yocto manifest")
-            .code(),
-        Code::PermissionDenied
+    let id = composition.schedule(&fixture, 1).await?[0];
+    enable_enforce(&fixture).await?;
+    let mut config = settings();
+    config.sizing.pools.insert(
+        "fixture".into(),
+        serde_json::from_value(json!({"mode": "enforce", "enforce": ["disk", "jobs"]}))?,
     );
-    // Even a capable worker cannot present a typed job with another live
-    // lease and turn it into a resume.
-    profile.resume = vec![
-        ResumeJob {
-            job_id: typed_id_wire,
-            attempt: original.attempt,
-            lease_id: original.lease_id,
-        },
-        resume(&original),
-    ];
-    let (mut successor, _) = replica.connect(WORKER_BEARER, profile).await;
-    let Reply::CancelJob(discarded) = reply(&mut successor).await else {
-        panic!("the gateway must discard the typed resume");
-    };
-    assert_eq!(discarded.job_id, typed_id_wire);
-    assert_eq!(discarded.mode, i32::from(CancelMode::Discard));
-    let Reply::LeaseRenewed(replaced) = reply(&mut successor).await else {
-        panic!("the gateway must hand over the ordinary lease");
-    };
-    assert_eq!(replaced.job_id, original.job_id);
-    assert_ne!(replaced.lease_id, original.lease_id);
-    let current = AssignJob {
-        lease_id: replaced.lease_id,
-        lease_expires_at: replaced.lease_expires_at,
-        ..original.clone()
-    };
-    successor
-        .send(Request::JobStarted(JobStarted {
-            job_id: current.job_id,
-            attempt: current.attempt,
-            slot: 0,
+    let replica = fixture.replica_with(fixture.db().clone(), config).await;
+    let mut profile = yocto_worker("evicted", ExecutionClass::Container);
+    profile.hardware.as_mut().unwrap().jobs = 4;
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
+    ready(&worker).await?;
+    let first = assigned(&mut worker).await;
+    let mut result = diagnostics(&first, JobOutcome::Failed);
+    result.telemetry = Some(ResourceTelemetry {
+        disk_evictions: Some(1),
+        main_wall_ms: Some(200),
+        ..Default::default()
+    });
+    assert_eq!(
+        submit(&replica, &first, result).await?,
+        CommitResultStatus::Accepted
+    );
+    assert_eq!(
+        yocto_job(&fixture, id).await?.state,
+        BuildJobState::Scheduled
+    );
+    worker
+        .send(Request::JobFinished(JobFinished {
+            job_id: first.job_id,
+            attempt: first.attempt,
+            outcome: JobOutcome::Failed.into(),
+            committed: true,
         }))
         .await?;
-    fixture.advance_to_renewal(&current);
-    for (job_id, lease_id) in [
-        (typed_id_wire, original.lease_id),
-        (original.job_id, original.lease_id),
-        (current.job_id, current.lease_id),
-    ] {
-        successor
-            .send(Request::JobProgress(JobProgress {
-                job_id,
-                attempt: current.attempt,
-                lease_id,
-                unit: "package".into(),
-                sequence: 1,
-                completed: 1,
-                total: 2,
-            }))
-            .await?;
-    }
-    let next = fixture.enqueue("next-package").await;
-    // Ready is processed after all progress frames. A progress-triggered
-    // renewal or cancel would arrive ahead of this next assignment.
-    assert_eq!(
-        assign(&mut successor).await.job_id,
-        u64::try_from(next.get())?
-    );
-    successor.send(heartbeat(&current)).await?;
-    let Reply::LeaseRenewed(renewed) = reply(&mut successor).await else {
-        panic!("the heartbeat, not the progress, must renew the live lease");
-    };
-    assert_eq!(renewed.lease_id, current.lease_id);
-
+    ready(&worker).await?;
+    let next = assigned(&mut worker).await;
+    assert_eq!(next.job_id, first.job_id);
+    assert_eq!(next.attempt, first.attempt + 1);
+    let bytes = |job: &AssignJob| job.grant.as_ref().unwrap().charged.unwrap().disk_bytes;
+    assert!(bytes(&next) > bytes(&first));
+    let now = OffsetDateTime::now_utc();
     let mut conn = fixture.db().pool().acquire().await?;
-    let typed = PgBuildJobs
-        .yocto_job(&mut conn, typed_id)
-        .await?
-        .expect("scheduled typed job still exists");
-    assert_eq!(typed.state, BuildJobState::Scheduled);
-    assert!(typed.lease_id.is_none());
-    drop((conn, worker, successor, replica));
+    let stats = telemetry::pool_stats(
+        &mut conn,
+        now - time::Duration::minutes(1)..now + time::Duration::minutes(1),
+    )
+    .await?;
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].samples, 1);
+    assert_eq!(stats[0].mode, SizingMode::Enforce);
+    drop((conn, worker, replica));
     fixture.close().await;
     Ok(())
 }

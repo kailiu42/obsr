@@ -73,6 +73,7 @@ async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
         version: YoctoSchemaVersion::V1,
         plan_id: 1,
         mode: YoctoJobMode::Batch,
+        mode_reason: None,
         execution: Some(obsr_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),

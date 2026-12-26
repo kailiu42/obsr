@@ -159,7 +159,8 @@ Yocto additionally requires an exact `obsr_proto::YOCTO_CAPABILITY` (`yocto`)
 entry in `Hello.capabilities` and a negotiated revision of at least
 `obsr_proto::YOCTO_PROTOCOL_REVISION`. ProjectBoot-only revision 3 peers do
 not imply Yocto support. The dispatcher must not send a Yocto assignment
-to a peer that does not meet both requirements, including on resume.
+to a peer that does not meet both requirements, including on resume. Workers
+advertising `yocto` do not receive ordinary package assignments.
 
 - `AssignJob.yocto_task` replaces, and must not accompany, ordinary `buildinfo`.
   It identifies the schema version, positive plan ID, execution mode, OBS
@@ -170,9 +171,12 @@ to a peer that does not meet both requirements, including on resume.
   commit alone. Cache inputs identify a trust domain, object kind, relative
   path, and SHA-256; they are not arbitrary URLs or grants. Verify retrieved
   bytes before use. The ordinary resource grant and lease rules still apply.
+  The sstate relay reports cache misses for objects belonging to BitBake PNs
+  in `ignore_sstate`, equivalent to rebuilding after `cleansstate` without
+  changing signatures.
 - `SessionRequest.job_progress` is optional and may be coalesced or dropped.
-  Report progress only for a Yocto task the session actually received, with
-  its current job, attempt, lease, and an assigned unit. Advance the sequence
+  Report progress only for an assignment received or resumed by the session,
+  with its current job, attempt, lease, and an assigned unit. Advance the sequence
   across all units for that lease; gaps are allowed and a new lease starts a
   new sequence. Stale or out-of-order reports do not affect the job. Progress
   does not renew the lease, commit results, or block heartbeats and terminal
@@ -191,9 +195,13 @@ to a peer that does not meet both requirements, including on resume.
   artifact ownership, mismatched reports, and unknown required schema
   versions or statuses. The usual message and manifest limits still apply.
 
-Never fall back to an ordinary single-package commit for a Yocto job or
-silently ignore a Yocto result on a non-Yocto job. Until Yocto import is
-available, reject the commit rather than publish ordinary results.
+A Yocto `SUCCEEDED` requires a report. A `FAILED` without a report must
+contain only `logfile` and optional `meta`; resource failures may be retried.
+`BADHOST` must omit the report and include only `logfile`; it requeues the
+job and temporarily excludes that worker. `DISCARD` releases the lease
+without committing any result. The gateway uses the durable job kind, not
+the presence of a report, to select the commit path. It never falls back to
+ordinary single-package publication for a Yocto job.
 
 ### Yocto execution context
 

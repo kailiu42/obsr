@@ -29,16 +29,8 @@ pub async fn stream(
         .ok_or_else(|| Status::invalid_argument("empty log stream"))?;
     let job_id = chunk.job_id;
     let attempt = chunk.attempt;
-    let capability = capability::authorize(
-        g,
-        identity,
-        &metadata,
-        job_id,
-        attempt,
-        capability::Use::Live,
-    )
-    .await?
-    .capability;
+    let (capability, _, _) =
+        capability::authorize_active_attempt(g, identity, &metadata, job_id, attempt).await?;
     drop(metadata);
 
     let redis =

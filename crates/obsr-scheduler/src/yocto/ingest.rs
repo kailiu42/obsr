@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use obsr_db::yocto::{
-    planning::{CompletedPlan, PlanReceipt, Snapshot},
+    planning::{CompletedPlan, InstalledPlan, PlanReceipt, Snapshot},
     tasks,
 };
 use obsr_model::{
@@ -59,13 +59,68 @@ pub(super) async fn prepare(
         anyhow::bail!("Yocto plan task has no successful artifact receipt");
     };
     let input = decode_context(&receipt.input.inputs)?;
-    let targets = input.targets.iter().cloned().collect();
-    let (overrides, previous) =
-        match bindings(pool, snapshot, receipt, digest, &input, &targets).await? {
-            Ok(bindings) => bindings,
-            Err(code) => return Ok(Err(code)),
-        };
+    load(
+        options,
+        storage,
+        pool,
+        Artifact {
+            task_id: receipt.task_id,
+            context_id: receipt.input.context_id,
+            digest,
+            input: &input,
+            pending: Some((snapshot.current_plan.as_ref(), receipt.generation)),
+        },
+    )
+    .await
+}
 
+/// The artifact and receipt were validated at install. Reuse their original
+/// bindings, not the current plan's predecessor (which may have been collected).
+pub(super) async fn installed(
+    options: &YoctoOptions,
+    storage: &StorageClient,
+    pool: &PgPool,
+    plan: &InstalledPlan,
+    context: &tasks::Context,
+    digest: &Sha256,
+    input: &ContextInputs,
+) -> Result<ValidatedPlan> {
+    load(
+        options,
+        storage,
+        pool,
+        Artifact {
+            task_id: plan.task_id,
+            context_id: context.id,
+            digest,
+            input,
+            pending: None,
+        },
+    )
+    .await?
+    .map_err(|code| anyhow::anyhow!("cannot reload installed Yocto plan: {code}"))
+}
+
+struct Artifact<'a> {
+    task_id: i64,
+    context_id: i64,
+    digest: &'a Sha256,
+    input: &'a ContextInputs,
+    pending: Option<(Option<&'a InstalledPlan>, i64)>,
+}
+
+async fn load(
+    options: &YoctoOptions,
+    storage: &StorageClient,
+    pool: &PgPool,
+    artifact: Artifact<'_>,
+) -> Result<Checked<ValidatedPlan>> {
+    let Artifact { input, digest, .. } = artifact;
+    let targets = input.targets.iter().cloned().collect();
+    let (overrides, previous) = match bindings(pool, &artifact, &targets).await? {
+        Ok(bindings) => bindings,
+        Err(code) => return Ok(Err(code)),
+    };
     let key = CacheKey::new(
         input.domain_id,
         CacheClass::Plan,
@@ -91,7 +146,7 @@ pub(super) async fn prepare(
                 Ok(Err("plan_artifact_digest_mismatch"))
             }
             CacheError::Transfer(DataPlaneError::TooLarge) => Ok(Err(LIMIT_EXCEEDED)),
-            error => Err(error).context("read completed Yocto plan artifact"),
+            error => Err(error).context("read Yocto plan artifact"),
         };
     }
 
@@ -107,11 +162,11 @@ pub(super) async fn prepare(
         Err(code) => return Ok(Err(code)),
     };
     let (layers, removed_files) =
-        source_membership(storage, &input, previous.as_ref(), claims).await?;
+        source_membership(storage, input, previous.as_ref(), claims).await?;
     let context = PlanContext {
         layers,
         removed_files,
-        resolved_autorev: input.revisions,
+        resolved_autorev: input.revisions.clone(),
         targets,
         target_overrides,
         limits,
@@ -128,22 +183,19 @@ fn decode_context(inputs: &Value) -> Result<ContextInputs> {
 
 async fn bindings(
     pool: &PgPool,
-    snapshot: &Snapshot,
-    receipt: &CompletedPlan,
-    digest: &Sha256,
-    input: &ContextInputs,
+    artifact: &Artifact<'_>,
     targets: &BTreeSet<String>,
 ) -> Result<Checked<(TargetOverrides, Option<ContextInputs>)>> {
     let mut conn = pool.acquire().await?;
     // Task completion writes this output under the exact lease and successful
     // terminal rows are not reclaimed. The artifact itself cannot select bindings.
-    let Some(output) = tasks::output(&mut conn, receipt.task_id).await? else {
+    let Some(output) = tasks::output(&mut conn, artifact.task_id).await? else {
         return Ok(Err(INVALID_RECEIPT));
     };
     let Some(stats) = output["stats"].as_object() else {
         return Ok(Err(INVALID_RECEIPT));
     };
-    if output["blob_sha256"].as_str() != Some(digest.as_str()) {
+    if output["blob_sha256"].as_str() != Some(artifact.digest.as_str()) {
         return Ok(Err(INVALID_RECEIPT));
     }
     let overrides = match target_overrides(stats.get("target_overrides"), targets) {
@@ -153,23 +205,29 @@ async fn bindings(
     let Some(previous) = stats.get("previous_context_id") else {
         return Ok(Ok((overrides, None)));
     };
-    let (Some(previous_id), Some(installed)) = (previous.as_i64(), &snapshot.current_plan) else {
+    let Some(previous_id) = previous.as_i64() else {
         return Ok(Err(INVALID_RECEIPT));
     };
-    if installed.blob_sha256.is_none() || installed.generation >= receipt.generation {
+    if artifact.pending.is_some_and(|(installed, generation)| {
+        installed.is_none_or(|plan| plan.blob_sha256.is_none() || plan.generation >= generation)
+    }) {
         return Ok(Err(INVALID_RECEIPT));
     }
-    let current = tasks::context(&mut conn, receipt.input.context_id)
+    let current = tasks::context(&mut conn, artifact.context_id)
         .await?
         .context("completed Yocto plan context disappeared")?;
     let Some(previous) = tasks::context(&mut conn, previous_id).await? else {
         return Ok(Err(INVALID_RECEIPT));
     };
-    if current.target != previous.target || installed.context_digest != previous.digest {
+    if current.target != previous.target
+        || artifact.pending.is_some_and(|(plan, _)| {
+            plan.is_some_and(|plan| plan.context_digest != previous.digest)
+        })
+    {
         return Ok(Err(INVALID_RECEIPT));
     }
     let previous = decode_context(&previous.inputs)?;
-    if input.domain_id != previous.domain_id {
+    if artifact.input.domain_id != previous.domain_id {
         return Ok(Err(INVALID_RECEIPT));
     }
     Ok(Ok((overrides, Some(previous))))

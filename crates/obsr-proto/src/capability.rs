@@ -146,9 +146,7 @@ impl CapabilitySigner {
         }
 
         let overhead = FRAMING_LEN + self.kid.len();
-        let claims_len = base64::encoded_len(claims.encoded_len(), false)
-            .filter(|&len| len <= MAX_TOKEN_BYTES - overhead)
-            .ok_or(IssueError::TokenTooLong)?;
+        let claims_len = encoded_claims_len(claims, self.kid.len())?;
 
         let mut token = String::with_capacity(overhead + claims_len);
         token.push_str(PREFIX);
@@ -299,7 +297,16 @@ fn valid_kid(kid: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn valid_claims(claims: &CapabilityClaims) -> bool {
+pub(crate) fn encoded_claims_len(
+    claims: &CapabilityClaims,
+    kid_len: usize,
+) -> Result<usize, IssueError> {
+    base64::encoded_len(claims.encoded_len(), false)
+        .filter(|&len| len <= MAX_TOKEN_BYTES - (FRAMING_LEN + kid_len))
+        .ok_or(IssueError::TokenTooLong)
+}
+
+pub(crate) fn valid_claims(claims: &CapabilityClaims) -> bool {
     claims.job_id != 0
         && claims.attempt != 0
         && claims.lease_id != 0

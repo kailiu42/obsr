@@ -15,12 +15,14 @@ use obsr_model::{
         self, BuildInfo,
         buildinfo::{BuildDependency, BuildPath},
     },
+    yocto::YoctoExecution,
 };
 use obsr_proto::{
     capability::{
         CAPABILITY_METADATA_KEY, CapabilityKeyring, CapabilitySigner, VerifiedCapability,
     },
-    worker::v1::{BinaryGrant, CapabilityClaims, SourceGrant},
+    worker::v1::{BinaryGrant, CapabilityClaims, CommitResultRequest, SourceGrant},
+    yocto::grant_claims,
 };
 use time::OffsetDateTime;
 use tonic::{Status, metadata::MetadataMap};
@@ -121,6 +123,26 @@ impl Grants {
         Ok(Self(claims))
     }
 
+    pub(crate) fn yocto(
+        g: &Gateway,
+        worker: &str,
+        lease: JobLease,
+        deadline: OffsetDateTime,
+        execution: &YoctoExecution,
+    ) -> Result<Self, Status> {
+        let issued_at = unix_seconds(g.0.clock.now())?;
+        Ok(Self(grant_claims(
+            execution,
+            u64::try_from(lease.job.id.get())
+                .map_err(|_| Status::internal("job ID is out of range"))?,
+            lease.job.attempt.get(),
+            lease.lease_id.get(),
+            worker.to_owned(),
+            issued_at,
+            lease::not_after(issued_at, unix_seconds(deadline)?),
+        )))
+    }
+
     pub(crate) fn renew(
         &mut self,
         now: OffsetDateTime,
@@ -167,21 +189,12 @@ pub(crate) fn followup_metadata_token(
         .map_err(|_| Status::internal("could not issue pesign read capability"))
 }
 
-/// Selects which durable assignment checks the RPC needs.
-pub(crate) enum Use {
-    /// Inputs, project certificates, staging URLs, and live logs require the active lease.
-    Live,
-    /// Result publication fences the lease atomically and allows idempotent retries.
-    Commit,
-}
-
 pub(crate) async fn authorize(
     g: &Gateway,
     identity: &auth::Identity,
     metadata: &MetadataMap,
     job: u64,
     attempt: u32,
-    usage: Use,
 ) -> Result<Authorized, Status> {
     let capability = verified_job(g, metadata, job, attempt)?;
     let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
@@ -200,9 +213,7 @@ pub(crate) async fn authorize(
         .map_err(unavailable)?
         .filter(|inputs| inputs.job.attempt.get() == attempt)
         .ok_or_else(stale)?;
-    if matches!(usage, Use::Live) {
-        ensure_live_lease(&capability, job, attempt, inputs.state, inputs.lease_id)?;
-    }
+    ensure_live_lease(&capability, job, attempt, inputs.state, inputs.lease_id)?;
     Ok(Authorized { inputs, capability })
 }
 
@@ -214,10 +225,22 @@ pub(crate) async fn authorize_upload(
     attempt: u32,
 ) -> Result<(JobAttempt, i64, u64), Status> {
     let identity = g.0.auth.authenticate(metadata).await?;
+    let (capability, job, shard) =
+        authorize_active_attempt(g, &identity, metadata, job, attempt).await?;
+    Ok((job, shard, capability.not_after()))
+}
+
+pub(crate) async fn authorize_active_attempt(
+    g: &Gateway,
+    identity: &auth::Identity,
+    metadata: &MetadataMap,
+    job: u64,
+    attempt: u32,
+) -> Result<(VerifiedCapability, JobAttempt, i64), Status> {
     let capability = verified_job(g, metadata, job, attempt)?;
     let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
     ensure_worker(
-        &identity,
+        identity,
         PgWorkers
             .get(&mut conn, capability.worker_id())
             .await
@@ -253,23 +276,29 @@ pub(crate) async fn authorize_upload(
         return Err(stale());
     }
     ensure_live_lease(&capability, job, attempt, state, lease_id)?;
-    Ok((current, shard, capability.not_after()))
+    Ok((capability, current, shard))
 }
 
-/// Authorizes submission or an exact replay, never a typed result from a package lease.
-pub(crate) async fn authorize_yocto_result(
+pub(crate) enum CommitTarget {
+    Package(DispatchInputs),
+    Yocto {
+        job: JobAttempt,
+        shard: i64,
+        arch: Arch,
+        units: Vec<YoctoJobUnit>,
+    },
+}
+
+/// Selects the result path by durable job kind, even if the runner reported no output.
+pub(crate) async fn authorize_commit(
     g: &Gateway,
     metadata: &MetadataMap,
-    job: u64,
-    attempt: u32,
-    lease_id: u64,
-) -> Result<(JobAttempt, i64, Vec<YoctoJobUnit>), Status> {
+    request: &CommitResultRequest,
+) -> Result<(VerifiedCapability, CommitTarget), Status> {
+    let (job, attempt, lease_id) = (request.job_id, request.attempt, request.lease_id);
     let identity = g.0.auth.authenticate(metadata).await?;
     let capability = verified_job(g, metadata, job, attempt)?;
-    let stale = || Status::failed_precondition("Yocto result lease is not current");
-    capability
-        .ensure_lease(job, attempt, lease_id)
-        .map_err(|_| stale())?;
+    let stale = || Status::failed_precondition("job attempt is no longer current");
 
     let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
     ensure_worker(
@@ -280,22 +309,50 @@ pub(crate) async fn authorize_yocto_result(
             .map_err(unavailable)?,
     )?;
     let id = JobId::new(i64::try_from(job).map_err(|_| stale())?);
-    // The regular assignment issuer only sees package jobs. A signed lease for
-    // this typed job can only come from the Yocto assignment path.
+    if let Some(inputs) = PgBuildJobs
+        .dispatch_inputs(&mut conn, id)
+        .await
+        .map_err(unavailable)?
+    {
+        if request.yocto_output.is_some() {
+            return Err(Status::permission_denied(
+                "result lease does not grant Yocto submission",
+            ));
+        }
+        if inputs.job.attempt.get() != attempt {
+            return Err(stale());
+        }
+        return Ok((capability, CommitTarget::Package(inputs)));
+    }
     let assignment = PgBuildJobs
         .yocto_job(&mut conn, id)
         .await
         .map_err(unavailable)?
-        .ok_or_else(|| Status::permission_denied("result lease does not grant Yocto submission"))?;
+        .ok_or_else(stale)?;
+    capability
+        .ensure_lease(job, attempt, lease_id)
+        .map_err(|_| stale())?;
     let live = is_live(assignment.state) && assignment.lease_id == Some(LeaseId::new(lease_id));
     let committed = assignment.committed_lease_id == Some(LeaseId::new(lease_id));
     if assignment.job.attempt.get() != attempt || !(live || committed) {
         return Err(stale());
     }
-    let units = results::job_units(&mut conn, id)
-        .await
-        .map_err(unavailable)?;
-    Ok((assignment.job, assignment.repo_shard_id, units))
+    let units = if request.yocto_output.is_some() {
+        results::job_units(&mut conn, id)
+            .await
+            .map_err(unavailable)?
+    } else {
+        Vec::new()
+    };
+    Ok((
+        capability,
+        CommitTarget::Yocto {
+            job: assignment.job,
+            shard: assignment.repo_shard_id,
+            arch: assignment.target.arch,
+            units,
+        },
+    ))
 }
 
 fn is_live(state: BuildJobState) -> bool {

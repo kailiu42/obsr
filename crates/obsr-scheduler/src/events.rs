@@ -15,6 +15,7 @@ use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::events::{Event as OutboxEvent, EventConsumer};
 use obsr_db::source::meta::RepositoryPathKind;
 use obsr_db::yocto::config;
+use obsr_db::yocto::rebuilds::request_rebuild;
 use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
     LayerSyncedV1, ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1,
@@ -31,6 +32,7 @@ use crate::state::ArchState;
 use crate::status::BuildAverage;
 
 const BATCH_SIZE: NonZeroU32 = NonZeroU32::new(64).expect("event batch size is nonzero");
+const REBUILD_UNITS_PER_BATCH: usize = 256;
 // A kind skipped by this group cannot be recovered by changing this filter.
 const KINDS: [&str; 8] = [
     SourceChangedV1::TYPE,
@@ -541,8 +543,9 @@ async fn apply(
                 let target = &state.targets[&id];
                 match target.yocto_role {
                     Some(YoctoRole::Composition) => {
-                        obsr_db::yocto::plans::request(tx, &target.target).await?;
-                        queue.wake(id, Priority::High);
+                        if rebuild_composition(tx, epoch, &target.target, &event).await? {
+                            queue.wake(id, Priority::High);
+                        }
                         continue;
                     }
                     Some(YoctoRole::Layer | YoctoRole::Bitbake) => continue,
@@ -643,6 +646,35 @@ async fn apply(
 
 fn matches_arch(filter: Option<&Arch>, arch: &Arch) -> bool {
     filter.is_none_or(|filter| filter == arch)
+}
+
+async fn rebuild_composition(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    event: &RepoRebuildV1,
+) -> Result<bool> {
+    let Some(state) = PgPrpaState.load(tx, target).await? else {
+        return Ok(false);
+    };
+    let units: Vec<_> = state
+        .content
+        .packstatus
+        .packages
+        .into_iter()
+        .filter_map(|(unit, status)| {
+            (event.package.as_ref().is_none_or(|filter| filter == &unit)
+                && event
+                    .code
+                    .as_ref()
+                    .is_none_or(|filter| filter == &status.code))
+            .then_some(unit)
+        })
+        .collect();
+    for chunk in units.chunks(REBUILD_UNITS_PER_BATCH) {
+        request_rebuild(tx, epoch, target, chunk).await?;
+    }
+    Ok(!units.is_empty())
 }
 
 fn rebuild_release(state: &mut PrpaStateUpdate, scope: &RepoRebuildV1) -> bool {
@@ -758,7 +790,7 @@ async fn cancel(
     Ok(())
 }
 
-async fn abort_selected(
+pub(crate) async fn abort_selected(
     event: &RepoAbortV3,
     epoch: &SchedulerEpoch,
     state: &ArchState,
@@ -781,18 +813,37 @@ async fn abort_selected(
     let mut changed = false;
     let mut stale = 0;
     for job in &event.jobs {
-        if cancel_package_job(
-            tx,
-            epoch,
-            &target.target,
-            &job.package,
-            job.job_id,
-            scope,
-            mode,
-        )
-        .await?
-        .is_some()
-        {
+        let cancelled = match target.yocto_role {
+            Some(YoctoRole::Composition) if mode == CancelMode::Kill => {
+                match PgBuildJobs.yocto_job(tx, job.job_id).await? {
+                    Some(observed) => PgBuildJobs
+                        .cancel_yocto(
+                            tx,
+                            epoch,
+                            &target.target,
+                            observed.job,
+                            Some(&job.package),
+                            mode,
+                        )
+                        .await?
+                        .is_some(),
+                    None => false,
+                }
+            }
+            Some(_) => false,
+            None => cancel_package_job(
+                tx,
+                epoch,
+                &target.target,
+                &job.package,
+                job.job_id,
+                scope,
+                mode,
+            )
+            .await?
+            .is_some(),
+        };
+        if cancelled {
             changed = true;
         } else {
             tracing::debug!(repository_id = id, job_id = %job.job_id, "skipping stale abort job");
@@ -803,7 +854,11 @@ async fn abort_selected(
         metrics::counter!("obsr_scheduler_stale_abort_jobs_total").increment(stale);
     }
     if changed {
-        queue.push(id, Priority::Med);
+        if target.yocto_role == Some(YoctoRole::Composition) {
+            queue.wake(id, Priority::Med);
+        } else {
+            queue.push(id, Priority::Med);
+        }
     }
     Ok(())
 }
@@ -840,6 +895,7 @@ mod tests {
     use obsr_db::testing::TestDb;
     use obsr_db::yocto::config::{self, NewYoctoConfig};
     use obsr_db::yocto::projects::install_role;
+    use obsr_db::yocto::rebuilds::pending_rebuilds;
     use obsr_model::events::{
         AbortMode, BuildFinishedV1, Event, EventPayload, LayerSyncedV1, ProjectChange,
         ProjectChangedV1, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1,
@@ -1850,6 +1906,97 @@ mod tests {
             .context("replacement job")?;
         assert_eq!(job.state, BuildJobState::Scheduled);
         assert_eq!(job.cancel_mode, None);
+        tx.commit().await?;
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn composition_rebuild_filters_units_and_batches_a_whole_repository() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let mut tx = test.db().pool().begin().await?;
+        let project = PgProjects
+            .get_by_name(&mut tx, &"Project".parse()?)
+            .await?
+            .context("fixture project")?;
+        install_role(&mut tx, project.id, YoctoRole::Composition).await?;
+        let units = (0..257)
+            .map(|index| {
+                Ok((
+                    format!("recipe-{index:03}:machine").parse::<MultibuildName>()?,
+                    PackageStatus {
+                        code: if index == 0 {
+                            PackageCode::Failed
+                        } else {
+                            PackageCode::Succeeded
+                        },
+                        details: None,
+                    },
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let selected = units.first_key_value().context("fixture units")?.0.clone();
+        PgPrpaState
+            .store_if_changed(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                &PrpaStateUpdate {
+                    state: RepoStateCode::Finished,
+                    details: None,
+                    dirty: false,
+                    packstatus: PackStatusSnapshot {
+                        format: 1,
+                        packages: units,
+                    },
+                    lastcheck: None,
+                },
+            )
+            .await?;
+
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        let mut queue = Lookat::default();
+        let mut dirty = BTreeSet::new();
+        let mut rebuild = RepoRebuildV1::new(project.name);
+        rebuild.repository_id = Some(fixture.target.repository_id);
+        rebuild.arch = Some(fixture.epoch.arch.clone());
+        for (package, code, expected) in [
+            (Some(selected.clone()), Some(PackageCode::Succeeded), 0),
+            (None, Some(PackageCode::Failed), 1),
+            (None, None, 257),
+        ] {
+            rebuild.package = package;
+            rebuild.code = code;
+            apply(
+                (
+                    Event::RepoRebuildV1(rebuild.clone()),
+                    OffsetDateTime::UNIX_EPOCH,
+                ),
+                &fixture.epoch,
+                &mut state,
+                &mut queue,
+                &mut dirty,
+                &mut tx,
+            )
+            .await?;
+            let pending = pending_rebuilds(&mut tx, &fixture.target).await?;
+            assert_eq!(pending.len(), expected);
+            assert_eq!(
+                pending.first().map(|(unit, _)| unit),
+                (expected > 0).then_some(&selected)
+            );
+            assert_eq!(
+                queue.pop(0),
+                (expected > 0).then_some(fixture.target.repository_id)
+            );
+            assert!(
+                dirty.is_empty(),
+                "rebuilds do not invalidate ordinary build metadata"
+            );
+        }
         tx.commit().await?;
         drop(fixture);
         test.close().await;

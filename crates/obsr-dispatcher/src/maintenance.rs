@@ -183,23 +183,40 @@ async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
                 continue;
             }
         };
-        let mut after = None;
-        loop {
-            let result = queue
-                .refresh_wait_reasons(fence, after, WAIT_LIMIT, |job| {
-                    matching::wait_reason(job, &workers, g)
-                })
-                .await;
-            match result {
-                Ok(Some(next)) => {
-                    after = Some(next);
-                    tokio::task::yield_now().await;
-                }
-                Ok(None) => break,
-                Err(BuildError::Fenced) => return,
-                Err(error) => {
-                    tracing::warn!(%error, "scheduled job wait reason refresh failed");
-                    break;
+        for lane in [matching::JobLane::Package, matching::JobLane::Yocto] {
+            let mut after = None;
+            loop {
+                let result = match lane {
+                    matching::JobLane::Package => {
+                        queue
+                            .refresh_wait_reasons(fence, after, WAIT_LIMIT, |job| {
+                                matching::wait_reason(job, &workers, g)
+                            })
+                            .await
+                    }
+                    matching::JobLane::Yocto => {
+                        queue
+                            .refresh_yocto_wait_reasons(
+                                fence,
+                                after,
+                                WAIT_LIMIT,
+                                &g.0.yocto_caps,
+                                |job| matching::yocto_wait_reason(job, &workers, g),
+                            )
+                            .await
+                    }
+                };
+                match result {
+                    Ok(Some(next)) => {
+                        after = Some(next);
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(None) => break,
+                    Err(BuildError::Fenced) => return,
+                    Err(error) => {
+                        tracing::warn!(%error, ?lane, "scheduled job wait reason refresh failed");
+                        break;
+                    }
                 }
             }
         }

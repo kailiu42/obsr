@@ -2570,6 +2570,7 @@ fn spec(plan_id: i64, mode: YoctoJobMode) -> YoctoJobSpec {
         version: YoctoSchemaVersion::V1,
         plan_id,
         mode,
+        mode_reason: None,
         execution: Some(obsr_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),

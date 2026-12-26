@@ -560,6 +560,7 @@ impl Fixture {
             version: YoctoSchemaVersion::V1,
             plan_id: plan.max(1),
             mode: YoctoJobMode::Precise,
+            mode_reason: None,
             execution: Some(execution),
             inputs: vec![],
             ignore_sstate: vec![],

@@ -465,6 +465,7 @@ fn yocto_task_is_an_additive_assign_job_field() {
                 sha256: SHA256.into(),
             }],
             execution: None,
+            ignore_sstate: Vec::new(),
         }),
     };
     let fields = [
@@ -497,6 +498,11 @@ fn yocto_execution_is_additive() {
     let execution = b"\x3a\x02\x08\x01";
     assert_additive_wire_fields::<_, legacy::YoctoTask>(&task, old, execution);
     assert_eq!(task.encode_to_vec(), [old.as_slice(), execution].concat());
+    task.ignore_sstate = vec!["zlib".into()];
+    assert_eq!(
+        task.encode_to_vec(),
+        [old.as_slice(), execution, b"\x42\x04zlib"].concat()
+    );
 
     let layer = &mut task.layers[0];
     layer.mount = "m".into();
@@ -582,6 +588,7 @@ fn yocto_execution_round_trips() {
             core_project: Some("Yocto:Core".into()),
             domain_chain: vec![8, 7],
         }),
+        ignore_sstate: vec!["core-image-minimal".into()],
     };
     validate_task(&task).expect("complete task is valid");
     let mut old = task.clone();

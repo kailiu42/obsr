@@ -7,6 +7,8 @@ mod tests;
 #[cfg(kani)]
 mod verification;
 
-pub(crate) use policy::{admit, execution_class, has_retry_capacity, retry_floor, wait_reason};
+pub(crate) use policy::{
+    JobLane, execution_class, has_retry_capacity, retry_floor, wait_reason, yocto_wait_reason,
+};
 pub use profile::profile;
 pub(crate) use profile::supports_yocto;

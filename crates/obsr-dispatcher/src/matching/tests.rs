@@ -6,7 +6,8 @@ use obsr_proto::worker::v1::{self as wire, Hello};
 use obsr_proto::{RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
 use proptest::prelude::*;
 
-use super::{admit, execution_class, profile, supports_yocto};
+use super::policy::admit;
+use super::{JobLane, execution_class, profile, supports_yocto};
 
 fn worker() -> Hello {
     Hello {
@@ -21,7 +22,7 @@ fn worker() -> Hello {
 }
 
 #[test]
-fn yocto_label_matches_ordinary_jobs_even_without_yocto_protocol() {
+fn yocto_label_selects_exclusive_lane_but_dispatch_requires_revision_three() {
     let policy = EffectivePolicy {
         capabilities: [YOCTO_CAPABILITY.into()].into(),
         ..EffectivePolicy::default()
@@ -37,7 +38,14 @@ fn yocto_label_matches_ordinary_jobs_even_without_yocto_protocol() {
             ..worker()
         })
         .expect("valid worker");
-        assert_eq!(admit(&policy, &worker), Ok(()));
+        assert_eq!(
+            JobLane::Package.admit(&policy, &worker),
+            Err(WaitReason::Capabilities)
+        );
+        assert_eq!(
+            JobLane::Yocto.admit(&policy, &worker).is_ok(),
+            typed_supported
+        );
         assert_eq!(supports_yocto(&worker), typed_supported);
     }
 }

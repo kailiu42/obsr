@@ -14,10 +14,9 @@ impl Gateway {
         metadata: &MetadataMap,
         job: u64,
         attempt: u32,
-        usage: capability::Use,
     ) -> Result<capability::Authorized, Status> {
         let identity = self.0.auth.authenticate(metadata).await?;
-        capability::authorize(self, &identity, metadata, job, attempt, usage).await
+        capability::authorize(self, &identity, metadata, job, attempt).await
     }
 }
 
@@ -29,12 +28,7 @@ impl ProjectCertificate for Gateway {
     ) -> Result<Response<v1::ProjectCertificateGetResponse>, Status> {
         let req = request.get_ref();
         let grant = self
-            .authorize(
-                request.metadata(),
-                req.job_id,
-                req.attempt,
-                capability::Use::Live,
-            )
+            .authorize(request.metadata(), req.job_id, req.attempt)
             .await?;
         let certificate_pem = project_certificate::get(self, &grant).await?;
         Ok(Response::new(v1::ProjectCertificateGetResponse {
@@ -76,12 +70,7 @@ impl WorkerGateway for Gateway {
     ) -> Result<Response<v1::ResolveInputsResponse>, Status> {
         let req = request.get_ref();
         let grant = self
-            .authorize(
-                request.metadata(),
-                req.job_id,
-                req.attempt,
-                capability::Use::Live,
-            )
+            .authorize(request.metadata(), req.job_id, req.attempt)
             .await?;
         inputs::resolve(self, &grant).await.map(Response::new)
     }
@@ -103,32 +92,7 @@ impl WorkerGateway for Gateway {
         request: Request<v1::CommitResultRequest>,
     ) -> Result<Response<v1::CommitResultResponse>, Status> {
         let req = request.get_ref();
-        if req.yocto_output.is_some() {
-            let (job, shard, units) = capability::authorize_yocto_result(
-                self,
-                request.metadata(),
-                req.job_id,
-                req.attempt,
-                req.lease_id,
-            )
-            .await?;
-            return upload::commit_yocto(
-                self,
-                job,
-                shard,
-                request.into_inner(),
-                units.iter().map(|member| &member.unit),
-            )
-            .await
-            .map(Response::new);
-        }
-        let grant = self
-            .authorize(
-                request.metadata(),
-                req.job_id,
-                req.attempt,
-                capability::Use::Commit,
-            )
+        let (capability, target) = capability::authorize_commit(self, request.metadata(), req)
             .await
             .inspect_err(|status| {
                 if status.code() == tonic::Code::FailedPrecondition {
@@ -140,8 +104,29 @@ impl WorkerGateway for Gateway {
                     );
                 }
             })?;
-        upload::commit(self, &grant, request.into_inner())
-            .await
-            .map(Response::new)
+        let req = request.into_inner();
+        match target {
+            capability::CommitTarget::Package(inputs) => {
+                let grant = capability::Authorized { inputs, capability };
+                upload::commit(self, &grant, req).await
+            }
+            capability::CommitTarget::Yocto {
+                job,
+                shard,
+                arch,
+                units,
+            } => {
+                upload::commit_yocto(
+                    self,
+                    job,
+                    shard,
+                    &arch,
+                    req,
+                    units.iter().map(|unit| &unit.unit),
+                )
+                .await
+            }
+        }
+        .map(Response::new)
     }
 }

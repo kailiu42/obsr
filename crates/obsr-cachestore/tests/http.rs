@@ -418,6 +418,34 @@ async fn planner_inherits_sstate_and_read_only_hash_equivalence() {
         .await
         .expect("internal reader credential");
     let reader = ServiceToken::new(reader_path);
+    let scheduler = CacheClient::builder(&origin)
+        .expect("client")
+        .ca_pem(ca.as_bytes())
+        .read_timeout(LIMIT)
+        .build()
+        .expect("scheduler TLS client");
+    let inherited = CacheKey::new(child, CacheClass::Download, "inherited").expect("child key");
+    assert_eq!(
+        scheduler
+            .head_internal(&inherited, &reader)
+            .await
+            .expect("no exact hit"),
+        None,
+    );
+    let inherited = CacheKey::new(parent, CacheClass::Download, "inherited").expect("parent key");
+    let parent_bytes = b"parent download";
+    assert_eq!(
+        scheduler
+            .head_internal(&inherited, &reader)
+            .await
+            .expect("exact hit"),
+        Some(CacheMetadata {
+            sha256: hex::encode(Sha256::digest(parent_bytes))
+                .try_into()
+                .expect("digest"),
+            size: parent_bytes.len() as u64,
+        }),
+    );
     let artifact = b"verified attribution";
     let metadata = CacheMetadata {
         sha256: hex::encode(Sha256::digest(artifact))
@@ -681,7 +709,7 @@ async fn fetch_and_control_plane_use_separate_credentials() {
         .publish(writer, &plan, None)
         .await
         .expect("publish plan");
-    let app = app(store, lazy_pool());
+    let app = app(store.clone(), lazy_pool());
     let acl = token(&[(2, true, true)]);
     for (caller, path, status) in [
         (
@@ -738,6 +766,45 @@ async fn fetch_and_control_plane_use_separate_credentials() {
             status
         );
     }
+    let path = "/v1/cache-internal/2/download/a.tar";
+    let key = CacheKey::new(2, CacheClass::Download, "a.tar").expect("download key");
+    let before = UNIX_EPOCH + Duration::from_secs(1);
+    store
+        .get_untouched(&key)
+        .await
+        .expect("download")
+        .file
+        .into_std()
+        .await
+        .set_modified(before)
+        .expect("age download before probing");
+    let response = request(&app, Method::HEAD, path, SERVICE, b"", b"").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "3");
+    assert_eq!(response.headers()[REPR_DIGEST], digest(b"tar"));
+    assert!(
+        to_bytes(response.into_body(), 0)
+            .await
+            .expect("HEAD body")
+            .is_empty()
+    );
+    let after = store
+        .get_untouched(&key)
+        .await
+        .expect("download")
+        .file
+        .metadata()
+        .await
+        .expect("download stat")
+        .modified()
+        .expect("mtime");
+    assert_eq!(after, before);
+    assert_eq!(
+        request(&app, Method::HEAD, path, FETCH, b"", b"")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]

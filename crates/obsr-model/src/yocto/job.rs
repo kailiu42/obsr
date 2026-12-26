@@ -25,6 +25,9 @@ pub struct YoctoJobSpec {
     pub plan_id: i64,
     /// How the scheduler grouped the plan's units for execution.
     pub mode: YoctoJobMode,
+    /// The scheduler's reason for selecting the execution mode, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_reason: Option<YoctoModeReason>,
     /// Pinned context required for dispatch; absent on older persisted jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<YoctoExecution>,
@@ -229,6 +232,23 @@ pub enum YoctoJobMode {
     Batch,
     /// Run a single root or follow-up unit in a precise wave.
     Precise,
+}
+
+/// The condition that made the scheduler select batch mode.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum YoctoModeReason {
+    /// Precise execution is disabled.
+    PreciseDisabled,
+    /// No successful build is available.
+    ColdStart,
+    /// Too many roots require rebuilding.
+    RootsOverThreshold,
+    /// Global build configuration changed.
+    GlobalConfigChanged,
+    /// A precise wave did not converge.
+    PreciseNotConverged,
 }
 
 /// Worker-reported results for one attempt, before import validation.

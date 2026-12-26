@@ -23,6 +23,20 @@ tests:
       - hasDocuments:
           count: 0
 
+  - it: renders the default and named Yocto concurrency caps
+    templates: [templates/dispatcher/configmap.yaml]
+    values: [../ci/gateway-values.yaml]
+    set:
+      dispatcher.config.dispatcher.yocto.domain_concurrency:
+        default: 2
+        overrides: {trusted-sdk: 4}
+    asserts:
+      - equal:
+          path: data["dispatcher.yaml"]
+          parse: yaml
+          innerPath: dispatcher.yocto.domain_concurrency
+          value: {default: 2, overrides: {trusted-sdk: 4}}
+
   - it: keeps existing replicas available during an upgrade and spreads new replicas when possible
     templates: [templates/dispatcher/deployment.yaml]
     values: [../ci/gateway-values.yaml]

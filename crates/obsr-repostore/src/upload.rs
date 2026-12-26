@@ -19,7 +19,6 @@ use obsr_filestore::{AppendOutcome, ObjectInfo, StoreError, Volume, VolumePath};
 use obsr_model::types::{
     Attempt, BuildOutcome, FailureResolution, JobId, LeaseId, ResourceTelemetry,
 };
-use obsr_model::yocto::YoctoBuildOutput;
 use obsr_proto::capability::{StorageAccess, VerifiedCapability};
 use obsr_proto::dataplane::{UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET, validate_result_name};
 use obsr_storage_client::routes::{COMMIT_PATH, WORKER_UPLOAD_PATH};
@@ -378,9 +377,7 @@ fn validate_manifest(request: &mut CommitRequest) -> Result<(), ApiError> {
         if !matches!(
             request.outcome,
             BuildOutcome::Succeeded | BuildOutcome::Failed
-        ) || request.telemetry.is_some()
-            || request.resolution.is_some()
-            || output.units.is_empty()
+        ) || output.units.is_empty()
             || output.artifacts.len() > request.files.len()
         {
             return Err(invalid_yocto_manifest());
@@ -424,19 +421,30 @@ async fn commit_locked(
     // the advisory resolution may differ when a seal survives a failed transaction.
     let telemetry = request.telemetry.take();
     let resolution = request.resolution.take();
-    let typed = request.yocto_output.is_some();
     let job = lease.job;
     let lock = state.attempt_lock(job.id, job.attempt);
     let _guard = lock.write().await;
     let volume = &state.volume;
     let sealed = RepoLayout::job_attempt(job.id, job.attempt).map_err(store_error)?;
     let temporary = temporary_attempt(job).map_err(store_error)?;
-    let Some(location) = locate_attempt(&state, job, typed).await? else {
+    let Some(location) = locate_attempt(&state, job, request.yocto_output.is_some()).await? else {
         return discard_fenced_seal(volume, &sealed, &temporary, lease, "stale_attempt").await;
     };
 
+    let typed = location.typed;
     if typed && location.committed_lease_id.or(location.live_lease_id) != Some(lease.lease_id) {
         return Err(fenced());
+    }
+    if typed && request.yocto_output.is_none() {
+        let meta_allowed = request.outcome == BuildOutcome::Failed;
+        if !(meta_allowed || request.outcome == BuildOutcome::BadHost)
+            || request
+                .files
+                .iter()
+                .any(|file| file.name != "logfile" && !(meta_allowed && file.name == "meta"))
+        {
+            return Err(invalid_yocto_manifest());
+        }
     }
     if location.committed_lease_id.is_none() {
         if !is_active(location.state) {
@@ -496,22 +504,8 @@ async fn commit_locked(
     } else {
         None
     };
-    let CommitRequest {
-        outcome,
-        files,
-        yocto_output,
-        ..
-    } = request;
-    let settlement = settle(
-        &state,
-        lease,
-        &outcome,
-        files,
-        telemetry,
-        resolution,
-        yocto_output.as_ref(),
-    )
-    .await;
+    let badhost = request.outcome == BuildOutcome::BadHost;
+    let settlement = settle(&state, lease, request, telemetry, resolution, typed).await;
     if let Some(pending) = evidence
         && let Err(error) = pending
             .finish(matches!(settlement, Ok(CommitStatus::Accepted)))
@@ -531,7 +525,7 @@ async fn commit_locked(
                         BuildJobState::Scheduled | BuildJobState::Cancelled
                     )
             );
-            if outcome == BuildOutcome::BadHost || requeued {
+            if badhost || requeued {
                 discard_seal(volume, &sealed, &temporary).await?;
             }
             Ok(match status {
@@ -562,6 +556,7 @@ async fn commit_locked(
 }
 
 struct AttemptLocation {
+    typed: bool,
     state: BuildJobState,
     committed_lease_id: Option<LeaseId>,
     live_lease_id: Option<LeaseId>,
@@ -570,10 +565,10 @@ struct AttemptLocation {
 async fn locate_attempt(
     state: &RepostoreState,
     job: JobAttempt,
-    typed: bool,
+    require_yocto: bool,
 ) -> Result<Option<AttemptLocation>, ApiError> {
     let mut connection = state.db.pool().acquire().await.map_err(db_error)?;
-    if !typed
+    if !require_yocto
         && let Some(location) = PgBuildJobs
             .locate(&mut connection, job.id)
             .await
@@ -581,6 +576,7 @@ async fn locate_attempt(
     {
         check_shard(state, location.repo_shard_id)?;
         return Ok((location.job == job).then_some(AttemptLocation {
+            typed: false,
             state: location.state,
             committed_lease_id: location.committed_lease_id,
             live_lease_id: None,
@@ -591,17 +587,18 @@ async fn locate_attempt(
         .await
         .map_err(db_error)?
     {
-        Some(location) if typed => {
+        Some(location) => {
             check_shard(state, location.repo_shard_id)?;
             Ok((location.job == job).then_some(AttemptLocation {
+                typed: true,
                 state: location.state,
                 committed_lease_id: location.committed_lease_id,
                 live_lease_id: location.lease_id,
             }))
         }
-        None if !typed => Ok(None),
-        // A cross-kind request must not touch another build's seal.
-        _ => Err(fenced()),
+        // A report on a package job must not touch its seal.
+        None if require_yocto => Err(fenced()),
+        None => Ok(None),
     }
 }
 
@@ -671,12 +668,17 @@ fn log_commit_fence(lease: JobLease, reason: &'static str, seal_action: &'static
 async fn settle(
     state: &RepostoreState,
     lease: JobLease,
-    outcome: &BuildOutcome,
-    files: Vec<CommitFile>,
+    request: CommitRequest,
     telemetry: Option<ResourceTelemetry>,
     resolution: Option<FailureResolution>,
-    yocto_output: Option<&YoctoBuildOutput>,
+    typed: bool,
 ) -> Result<CommitStatus, BuildError> {
+    let CommitRequest {
+        outcome,
+        files,
+        yocto_output,
+        ..
+    } = request;
     let manifest = files
         .into_iter()
         .map(
@@ -694,30 +696,27 @@ async fn settle(
         )
         .collect::<Vec<_>>();
     let mut tx = state.db.pool().begin().await?;
-    let status = match yocto_output {
-        Some(output) => {
-            PgBuildJobs
-                .commit_yocto_result(
-                    &mut tx,
-                    state.shard.id.0,
-                    lease,
-                    YoctoCommit {
-                        outcome,
-                        manifest: &manifest,
-                        output: Some(output),
-                        telemetry: None,
-                        resolution: None,
-                    },
-                )
-                .await?
-        }
-        None => {
-            PgBuildJobs
-                .commit_result_with_telemetry(
-                    &mut tx, lease, outcome, &manifest, telemetry, resolution,
-                )
-                .await?
-        }
+    let status = if typed {
+        PgBuildJobs
+            .commit_yocto_result(
+                &mut tx,
+                state.shard.id.0,
+                lease,
+                YoctoCommit {
+                    outcome: &outcome,
+                    manifest: &manifest,
+                    output: yocto_output.as_ref(),
+                    telemetry,
+                    resolution,
+                },
+            )
+            .await?
+    } else {
+        PgBuildJobs
+            .commit_result_with_telemetry(
+                &mut tx, lease, &outcome, &manifest, telemetry, resolution,
+            )
+            .await?
     };
     tx.commit().await?;
     Ok(status)
