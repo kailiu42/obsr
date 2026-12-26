@@ -1,9 +1,18 @@
 //! Audit of verified fetch artifacts, without persisting source credentials.
 
+use std::collections::BTreeMap;
+
 use obsr_model::{egress::EgressOrigin, types::Sha256, yocto::LayerPath};
 use sqlx::{Acquire, PgTransaction};
 
 use super::tasks::{self, Completion, TaskError, TaskKind, TaskLease};
+
+/// Maximum number of per-recipe failures recorded for one fetch.
+pub const MAX_FETCH_FAILURES: usize = 4096;
+/// Maximum UTF-8 byte length of a BitBake recipe name (`PN`) in a failure.
+pub const MAX_FAILURE_PN_BYTES: usize = 255;
+/// Maximum UTF-8 byte length of a per-recipe failure message.
+pub const MAX_FAILURE_MESSAGE_BYTES: usize = 1024;
 
 /// An artifact verified by the trusted fetch supervisor.
 #[derive(Debug, Clone, Copy)]
@@ -29,6 +38,9 @@ pub enum DownloadError {
     /// The task kind or current composition domain differs from the authorized fetch.
     #[error("fetch task does not belong to the authorized domain")]
     Scope,
+    /// The per-recipe failures exceed the bounds or contain invalid text.
+    #[error("invalid per-recipe fetch failures")]
+    InvalidFailure,
     /// PostgreSQL rejected the audit or the enclosing savepoint.
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -41,16 +53,35 @@ pub enum DownloadError {
 /// the project row lock. Only the trusted HTTPS origin, not the request path,
 /// userinfo, query, or fragment, is written to the audit.
 ///
+/// The caller must redact credentials and other sensitive content from
+/// `failures`, which maps BitBake recipe names (`PN`) to diagnostic messages.
+/// Nonempty failures are recorded in the output without failing the fetch task.
+/// Missing files are left to native BitBake at build time (RFC-0005 §7.5 #15).
+///
 /// # Errors
 ///
 /// Rejects non-fetch tasks, stale leases, domain changes and invalid or
-/// duplicate audit entries.
+/// duplicate audit entries. Returns [`DownloadError::InvalidFailure`] for too
+/// many failures, empty recipe names, overlong fields, or NUL in either field.
 pub async fn complete_fetch(
     tx: &mut PgTransaction<'_>,
     lease: TaskLease,
     authorized_domain: i64,
     downloads: &[VerifiedDownload<'_>],
+    failures: &BTreeMap<String, String>,
 ) -> Result<(), DownloadError> {
+    if failures.len() > MAX_FETCH_FAILURES
+        || failures.iter().any(|(pn, message)| {
+            pn.is_empty()
+                || pn.len() > MAX_FAILURE_PN_BYTES
+                || message.len() > MAX_FAILURE_MESSAGE_BYTES
+                || pn.contains('\0')
+                || message.contains('\0')
+        })
+    {
+        return Err(DownloadError::InvalidFailure);
+    }
+
     let mut savepoint = tx.begin().await?;
     let task = tasks::lock_lease(&mut savepoint, lease).await?;
     if task.kind != TaskKind::Fetch {
@@ -99,7 +130,11 @@ pub async fn complete_fetch(
     .bind(flags)
     .execute(&mut *savepoint)
     .await?;
-    let output = serde_json::json!({ "downloads": downloads.len() });
+    let output = if failures.is_empty() {
+        serde_json::json!({ "downloads": downloads.len() })
+    } else {
+        serde_json::json!({ "downloads": downloads.len(), "failures": failures })
+    };
     tasks::complete(&mut savepoint, lease, Completion::Succeeded(&output)).await?;
     savepoint.commit().await?;
     Ok(())
