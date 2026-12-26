@@ -185,6 +185,10 @@ impl Api {
                 work_storage_class: "work".into(),
                 domain_storage_class: "domain".into(),
                 work_size: "1Gi".into(),
+                fetch_work_size: "1Gi".into(),
+                download_file_limit: 1 << 20,
+                download_total_limit: 1 << 20,
+                egress: None,
                 domain_size: "1Gi".into(),
                 cpu: "1".into(),
                 memory: "1Gi".into(),
@@ -204,6 +208,9 @@ impl Api {
         let cache = PlannerCacheClient::builder(&format!("https://{}", self.address))?
             .ca_pem(&self.ca)
             .build_planner()?;
+        let download_cache = PlannerCacheClient::builder(&format!("https://{}", self.address))?
+            .ca_pem(&self.ca)
+            .build()?;
         let transfer = Arc::new(Transfer::new(
             source.clone(),
             cache.clone(),
@@ -215,6 +222,8 @@ impl Api {
             pool: db.pool().clone(),
             source,
             cache,
+            download_cache,
+            egress: None,
             internal_credential,
             cache_credential,
             jobs,

@@ -1,4 +1,4 @@
-//! Expose only the read-only sstate and hash-equivalence relays to BitBake.
+//! Expose the read-only cache relays, and CONNECT for online planner tasks.
 
 use std::{
     convert::Infallible, fs, io, os::unix::fs::PermissionsExt as _, sync::Arc, time::Duration,
@@ -28,17 +28,38 @@ use tokio::{
 
 use super::{TransferClient, stream_error};
 
+mod egress;
+
 const SSTATE_CONNECTIONS: usize = 32;
 const HASHSERV_CONNECTIONS: usize = 8;
 type LocalBody = UnsyncBoxBody<Bytes, io::Error>;
 
 pub(crate) async fn run() -> Result<()> {
+    let online = match std::env::var("OBSR_PLANNER_TASK_KIND").as_deref() {
+        Ok("plan") | Err(std::env::VarError::NotPresent) => false,
+        Ok("resolve" | "fetch") => true,
+        _ => anyhow::bail!("invalid planner proxy task kind"),
+    };
+    if online {
+        egress::remove_readiness()?;
+    }
     let client = Arc::new(TransferClient::load().await?);
     let sstate = socket("/obsr/sockets/sstate.sock")?;
     let hashserv = socket("/obsr/sockets/hashserv.sock")?;
+    let egress = if online {
+        Some(egress::Relay::bind(&client).await?)
+    } else {
+        None
+    };
     tokio::try_join!(
         serve(sstate, client.clone(), SSTATE_CONNECTIONS, serve_sstate),
         serve(hashserv, client, HASHSERV_CONNECTIONS, serve_hashserv),
+        async move {
+            match egress {
+                Some(egress) => egress.run().await,
+                None => Ok(()),
+            }
+        },
     )?;
     Ok(())
 }

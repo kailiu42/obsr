@@ -19,6 +19,8 @@ pub(crate) struct PrepareSpec {
     pub(crate) request: serde_json::Value,
     pub(crate) parse_cache_max_bytes: u64,
     pub(crate) previous_context_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fetch_manifest: bool,
 }
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);

@@ -58,6 +58,8 @@ spec:
       expression: {{ ternary "object.spec.template.spec" "object.spec" $job }}
     - name: meta
       expression: {{ ternary "object.spec.template.metadata" "object.metadata" $job }}
+    - name: egress
+      expression: "'obsr.dev/planner-egress' in variables.meta.labels"
     - name: probe
       {{- if $job }}
       expression: "false"
@@ -181,6 +183,14 @@ spec:
               !has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef) :
            v.name == 'sockets' ? has(v.emptyDir) && v.emptyDir.medium == 'Memory' :
            v.name == 'transfer-ca' ? has(v.configMap) && v.configMap.name == 'planner-transfer-ca' :
+           {{- if $planner.egress.enabled }}
+           v.name == 'egress-ca' ? variables.probe && variables.egress &&
+             has(v.configMap) && v.configMap.name == 'planner-egress-ca' :
+           v.name == 'origin-ca' ? !variables.probe && variables.egress &&
+             has(v.configMap) && v.configMap.name == variables.ownerName + '-request' &&
+             v.configMap.defaultMode == 292 && size(v.configMap.items) == 1 &&
+             v.configMap.items[0].key == 'ca.pem' && v.configMap.items[0].path == 'ca.pem' :
+           {{- end }}
            !variables.probe && (
              v.name == 'domain' ? has(v.persistentVolumeClaim) &&
                v.persistentVolumeClaim.claimName == 'obsr-planner-d' + variables.meta.labels['obsr.io/domain'] :
@@ -189,6 +199,8 @@ spec:
              v.name == 'proxy-ticket' ? has(v.secret) && v.secret.secretName == variables.ownerName + '-proxy' :
              v.name == 'send-ticket' ? has(v.secret) && v.secret.secretName == variables.ownerName + '-send' :
              v.name == 'bitbake-meta' ? has(v.emptyDir) && v.emptyDir.medium == 'Memory' :
+             v.name == 'pack' ? !variables.egress && has(v.emptyDir) && has(v.emptyDir.sizeLimit) &&
+               (!has(v.emptyDir.medium) || v.emptyDir.medium == '') :
              v.name in ['in', 'out', 'previous', 'downloads'] && has(v.emptyDir) && has(v.emptyDir.sizeLimit))))
       message: Only the task's own labeled storage and narrowly scoped transfer volumes are allowed.
     - expression: >-
@@ -199,7 +211,7 @@ spec:
           variables.pod.containers[0].image in {{ $planner.executors | mustToJson }} &&
           variables.pod.containers[0].command == ['python3', '-c'] &&
           size(variables.pod.containers[0].args) == 1 &&
-          size(variables.pod.volumes) == 3 &&
+          size(variables.pod.volumes) == (variables.egress ? 4 : 3) &&
           has(variables.pod.activeDeadlineSeconds) && variables.pod.activeDeadlineSeconds > 0 :
           size(variables.pod.initContainers) == 3 &&
           variables.pod.initContainers[0].name == 'prepare' &&
@@ -209,8 +221,15 @@ spec:
           variables.pod.initContainers[2].name == 'bitbake' &&
           !has(variables.pod.initContainers[2].restartPolicy) &&
           variables.pod.initContainers[2].image in {{ $planner.executors | mustToJson }} &&
-          variables.pod.initContainers[2].command == ['/bin/sh', '-ec',
-            'exec python3 /opt/obsr/runner/main.py plan < /obsr/in/request.json > /obsr/out/plan.json'] &&
+          variables.pod.initContainers[2].command.size() == 3 &&
+          variables.pod.initContainers[2].command[0] == '/bin/sh' &&
+          variables.pod.initContainers[2].command[1] == '-ec' &&
+          (variables.egress ?
+            variables.pod.initContainers[2].command[2] in [
+              'exec python3 /opt/obsr/runner/main.py resolve < /obsr/in/request.json > /obsr/out/resolve.json',
+              'exec python3 /opt/obsr/runner/main.py fetch < /obsr/in/request.json > /obsr/out/fetch.json'] :
+            variables.pod.initContainers[2].command[2] ==
+              'exec python3 /opt/obsr/runner/main.py plan < /obsr/in/request.json > /obsr/out/plan.json') &&
           (!has(variables.pod.initContainers[2].args) || size(variables.pod.initContainers[2].args) == 0) &&
           variables.pod.containers[0].name == 'send' &&
           variables.pod.containers[0].image == {{ include "obsr.planner.image" $root | mustToJson }} &&
@@ -222,17 +241,39 @@ spec:
       message: Only the approved immutable images and planner container sequence are allowed.
     - expression: >-
         variables.probe ||
-        (variables.pod.initContainers[0].volumeMounts.all(m, m.name != 'proxy-ticket' && m.name != 'send-ticket') &&
-         variables.pod.initContainers[1].volumeMounts.all(m, m.name != 'prepare-ticket' && m.name != 'send-ticket') &&
-         variables.pod.containers[0].volumeMounts.all(m, m.name != 'prepare-ticket' && m.name != 'proxy-ticket') &&
+        (variables.pod.initContainers[0].volumeMounts.all(m, !(m.name in ['proxy-ticket', 'send-ticket', 'pack'])) &&
+         variables.pod.initContainers[1].volumeMounts.all(m, !(m.name in ['prepare-ticket', 'send-ticket', 'pack'])) &&
+         variables.pod.containers[0].volumeMounts.all(m, m.name != 'prepare-ticket' && m.name != 'proxy-ticket' &&
+           (m.name != 'pack' || (m.mountPath == '/obsr/pack' && !has(m.subPath) &&
+             (!has(m.readOnly) || !m.readOnly)))) &&
          variables.pod.initContainers[2].volumeMounts.all(m,
            m.name in ['work', 'out'] ||
            (m.name in ['in', 'previous', 'bitbake-meta', 'sockets', 'downloads'] && has(m.readOnly) && m.readOnly) ||
+           {{- if $planner.egress.enabled }}
+           (m.name == 'origin-ca' && variables.egress && m.mountPath == '/obsr/proxy' &&
+             has(m.readOnly) && m.readOnly && !has(m.subPath)) ||
+           {{- end }}
            (m.name == 'domain' && has(m.subPath) &&
              ((m.subPath.matches('^layers/trees/[a-f0-9]{64}(/[^/]+)*$') && has(m.readOnly) && m.readOnly) ||
               (m.subPath == 'parse-cache' && m.mountPath == '/obsr/parse-cache')))) &&
          (!has(variables.pod.initContainers[2].env) || size(variables.pod.initContainers[2].env) == 0))
-      message: BitBake may not mount tickets, request or CA volumes; only the approved storage paths are accessible.
+      message: BitBake may access only approved storage paths and the public origin CA, never tickets or the request ConfigMap.
+    - expression: >-
+        {{- if $planner.egress.enabled }}
+        (!variables.egress || (
+          variables.meta.labels['obsr.dev/planner-egress'] == 'true' &&
+          (variables.probe ?
+            variables.pod.volumes.exists(v, v.name == 'egress-ca') :
+            variables.pod.volumes.exists(v, v.name == 'origin-ca') &&
+            variables.pod.initContainers[2].volumeMounts.exists(m, m.name == 'origin-ca'))))
+        {{- if not $job }}
+        && (request.operation == 'CREATE' ||
+          (('obsr.dev/planner-egress' in oldObject.metadata.labels) == variables.egress))
+        {{- end }}
+        {{- else }}
+        !variables.egress
+        {{- end }}
+      message: Egress is limited to the enabled online planner workloads and immutable probe identities.
   {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1

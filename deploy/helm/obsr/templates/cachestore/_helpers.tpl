@@ -49,6 +49,7 @@
 {{- end -}}
 {{- $fetch := $role.fetchSupervisor -}}
 {{- $fetchAccount := printf "system:serviceaccount:%s:%s" $fetch.namespace $fetch.serviceAccountName -}}
+{{- $fetchAccounts := list $fetchAccount -}}
 {{- $serviceAccounts := list -}}
 {{- range $component := list "scheduler" "api" -}}
   {{- $account := include "obsr.componentFullname" (dict "root" $root "component" $component) -}}
@@ -87,13 +88,16 @@
   {{- $serviceAccounts = append $serviceAccounts $plannerAccount -}}
   {{- $_ := set $storage "planner_auth" (dict "allowed_service_accounts" (list $plannerAccount)
       "audience" $plannerAudience "token_review" $tokenReview) -}}
+  {{- if $root.Values.planner.egress.enabled -}}
+    {{- $fetchAccounts = append $fetchAccounts $plannerAccount -}}
+  {{- end -}}
 {{- end -}}
 {{- $serviceAuth := $storage.service_auth | default dict -}}
 {{- $_ := set $serviceAuth "allowed_service_accounts" $serviceAccounts -}}
 {{- $_ := set $serviceAuth "audience" $root.Values.storageAuth.audience -}}
 {{- $_ := set $serviceAuth "token_review" $tokenReview -}}
 {{- $fetchAuth := $storage.fetch_auth | default dict -}}
-{{- $_ := set $fetchAuth "allowed_service_accounts" (list $fetchAccount) -}}
+{{- $_ := set $fetchAuth "allowed_service_accounts" $fetchAccounts -}}
 {{- $_ := set $fetchAuth "audience" $fetch.audience -}}
 {{- $_ := set $fetchAuth "token_review" $tokenReview -}}
 {{- $port := include "obsr.cachestore.port" . -}}

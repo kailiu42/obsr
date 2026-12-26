@@ -1,4 +1,4 @@
-//! Offline planning controller and its trusted sandbox helpers.
+//! Yocto planning controller and its trusted sandbox helpers.
 
 use std::{path::Path, process::ExitCode, sync::Arc};
 
@@ -16,6 +16,8 @@ mod catalog;
 mod config;
 mod context;
 mod controller;
+mod egress;
+mod fetch;
 mod job;
 mod output;
 mod preflight;
@@ -51,7 +53,12 @@ async fn entry() -> Result<()> {
         Some("run") => run().await,
         Some("prepare") => sandbox::prepare::run().await,
         Some("proxy") => sandbox::proxy::run().await,
-        Some("send") => sandbox::send::run().await,
+        Some("send") => match config::number("TASK_KIND", "plan".to_owned())?.as_str() {
+            "plan" => sandbox::send::run().await,
+            "resolve" => sandbox::send::run_resolve().await,
+            "fetch" => sandbox::send::run_fetch().await,
+            _ => bail!("unknown planner send mode"),
+        },
         Some("--help" | "-h") => {
             println!("Usage: obsr-planner <run|prepare|proxy|send>");
             Ok(())
@@ -91,16 +98,21 @@ async fn run() -> Result<()> {
         planner_credential.clone(),
     )
     .map_err(reqwest::Error::without_url)?;
-    let cache_builder = PlannerCacheClient::builder(&required("CACHESTORE_URL")?)?;
+    let cache_url = required("CACHESTORE_URL")?;
     let cache_ca = match std::env::var_os("OBSR_PLANNER_CACHESTORE_CA") {
         Some(path) => Some(tokio::fs::read(path).await.context("read cachestore CA")?),
         None => None,
     };
-    let cache = match &cache_ca {
-        Some(ca) => cache_builder.ca_pem(ca),
-        None => cache_builder,
-    }
-    .build_planner()?;
+    let cache_builder = || -> Result<_> {
+        let builder = PlannerCacheClient::builder(&cache_url)?;
+        Ok(match &cache_ca {
+            Some(ca) => builder.ca_pem(ca),
+            None => builder,
+        })
+    };
+    let cache = cache_builder()?.build_planner()?;
+    let download_cache = cache_builder()?.build()?;
+    let egress = egress::Egress::load(jobs.config()).await?;
     let transfer = Arc::new(transfer::Transfer::new(
         source.clone(),
         cache.clone(),
@@ -119,6 +131,8 @@ async fn run() -> Result<()> {
         pool: db.pool().clone(),
         source,
         cache,
+        download_cache,
+        egress,
         internal_credential: cache_read_credential,
         cache_credential: planner_credential,
         jobs,
@@ -129,9 +143,11 @@ async fn run() -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let server = transfer.serve(listener, tls, shutdown.clone());
     let work = async {
-        preflight::run(&services.jobs, &probe_config)
-            .await
-            .context("planner isolation preflight refused startup")?;
+        tokio::select! {
+            result = preflight::run(&services.jobs, &probe_config) =>
+                result.context("planner isolation preflight refused startup")?,
+            _ = shutdown.cancelled() => return Ok(()),
+        }
         controller::run(services, shutdown.clone()).await
     };
     tokio::pin!(server, work);
@@ -140,13 +156,12 @@ async fn run() -> Result<()> {
         result = &mut work => result,
         _ = term.recv() => {
             shutdown.cancel();
-            // Stop renewing, but preserve Jobs so a healthy replacement can adopt them.
-            Ok(())
+            work.await
         }
         result = tokio::signal::ctrl_c() => {
             result?;
             shutdown.cancel();
-            Ok(())
+            work.await
         }
     }
 }

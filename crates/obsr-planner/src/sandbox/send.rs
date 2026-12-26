@@ -1,29 +1,43 @@
-//! Read bounded runner artifacts from read-only mounts and upload them once.
+//! Send bounded runner artifacts from read-only mounts.
 
 use std::{
+    collections::HashSet,
     fs::File,
-    io,
+    io::{self, Read as _, Seek as _},
     os::fd::AsFd,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt as _, stream};
+use obsr_model::{
+    types::Sha256,
+    yocto::{LayerPath, YoctoFetchOutput},
+};
+use obsr_storage_client::{
+    cache::{CacheClass, CacheKey},
+    v1::repr_digest_header,
+};
 use reqwest::{StatusCode, header};
 use rustix::{
     fs::{self, Mode, OFlags, ResolveFlags},
     path::DecInt,
 };
+use sha2::{Digest as _, Sha256 as Hasher};
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _},
+    time::{Instant, sleep_until},
+};
 use tokio_util::io::ReaderStream;
 
-use super::TransferClient;
+use super::{RETRY_DELAY, TransferClient, retry_status};
 use crate::{
     job::PACK_PATH,
     output::{DiffLimits, OutputError, TARGET_LIMIT, pack_attribution},
@@ -61,9 +75,8 @@ pub(crate) async fn run() -> Result<()> {
     let client = TransferClient::load().await?;
     let (proc_fds, plan, targets, sigdata, diff) =
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let out = fs::open("/obsr/out", flags, Mode::empty())?;
-            let proc_fds = fs::open("/proc/self/fd", flags, Mode::empty())?;
+            let out = open_dir("/obsr/out")?;
+            let proc_fds = open_dir("/proc/self/fd")?;
             let plan = open_output(&out, "plan.json", plan_limit)?;
             let targets = open_output(&out, "targets.json", TARGET_LIMIT)?;
             let mut sigdata = NamedTempFile::new_in(PACK_PATH).context("create sigdata spool")?;
@@ -197,10 +210,162 @@ fn exact_body(
 }
 
 fn open_output(dir: &impl AsFd, name: &str, limit: usize) -> Result<Upload> {
+    let (file, size) = open_regular(dir, name)?;
+    ensure!(size <= limit as u64, SendOutputError::TooLarge);
+    ensure!(size != 0, SendOutputError::InvalidLength);
+    Ok(Upload {
+        file,
+        size,
+        _spool: None,
+    })
+}
+
+pub(crate) async fn run_resolve() -> Result<()> {
+    let limit = std::env::var("OBSR_PLANNER_PLAN_LIMIT")?.parse()?;
+    let client = TransferClient::load().await?;
+    let report = tokio::task::spawn_blocking(move || {
+        read_output(&open_dir("/obsr/out")?, "resolve.json", limit)
+    })
+    .await??;
+    put_output(&client, "output", report).await
+}
+
+pub(crate) async fn run_fetch() -> Result<()> {
+    let report_limit = std::env::var("OBSR_PLANNER_PLAN_LIMIT")?.parse()?;
+    let file_limit: u64 = std::env::var("OBSR_PLANNER_DOWNLOAD_FILE_LIMIT")?.parse()?;
+    let total_limit: u64 = std::env::var("OBSR_PLANNER_DOWNLOAD_TOTAL_LIMIT")?.parse()?;
+    let client = TransferClient::load().await?;
+    let (report, downloads) = tokio::task::spawn_blocking(move || -> Result<_> {
+        Ok((
+            read_output(&open_dir("/obsr/out")?, "fetch.json", report_limit)?,
+            open_dir("/obsr/work/downloads")?,
+        ))
+    })
+    .await??;
+    let output: YoctoFetchOutput =
+        serde_json::from_slice(&report).map_err(|_| SendOutputError::Invalid)?;
+    let mut seen = HashSet::new();
+    let mut remaining = total_limit;
+    for item in &output.downloads {
+        ensure!(seen.insert(&item.filename), SendOutputError::Invalid);
+        let name = item.filename.clone();
+        let dir = downloads.try_clone()?;
+        let (file, size, sha256) = tokio::task::spawn_blocking(move || {
+            let (mut file, size) = open_download(&dir, &name, file_limit.min(remaining))?;
+            let digest = hash_download(&mut file, size)?;
+            Ok::<_, anyhow::Error>((file, size, digest))
+        })
+        .await??;
+        remaining -= size;
+        put_download(&client, &downloads, &item.filename, file, size, &sha256).await?;
+    }
+    put_output(&client, "fetch-report", report).await
+}
+
+async fn put_output(client: &TransferClient, name: &str, body: Vec<u8>) -> Result<()> {
+    let request = client
+        .client
+        .put(client.url(&["v1", name])?)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Bytes::from(body));
+    let status = client.request(request).await?.status();
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        return Err(SendOutputError::TooLarge.into());
+    }
+    // A lost acknowledgement can be replayed against a one-use report slot.
+    ensure!(
+        matches!(status, StatusCode::NO_CONTENT | StatusCode::CONFLICT),
+        "planner {name} upload returned {status}"
+    );
+    Ok(())
+}
+
+async fn put_download(
+    client: &TransferClient,
+    dir: &File,
+    name: &LayerPath,
+    mut file: File,
+    size: u64,
+    sha256: &Sha256,
+) -> Result<()> {
+    let segments: Vec<_> = ["v1", "downloads"]
+        .into_iter()
+        .chain(name.as_str().split('/'))
+        .collect();
+    let url = client.url(&segments)?;
+    let digest = repr_digest_header(sha256);
+    // Unlike request_replaying, the retry window must not time out an active,
+    // multi-GiB upload.
+    let mut deadline = None;
+    loop {
+        let reader = tokio::fs::File::from_std(file).take(size);
+        let response = client
+            .client
+            .put(url.clone())
+            .header(header::AUTHORIZATION, client.authorization.clone())
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, size)
+            .header("repr-digest", &digest)
+            .body(reqwest::Body::wrap_stream(ReaderStream::new(reader)))
+            .send()
+            .await;
+        match &response {
+            Ok(response) if response.status() == StatusCode::NO_CONTENT => return Ok(()),
+            Ok(response) if response.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return Err(SendOutputError::TooLarge.into());
+            }
+            Ok(response)
+                if matches!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST
+                        | StatusCode::CONFLICT
+                        | StatusCode::UNPROCESSABLE_ENTITY
+                ) =>
+            {
+                return Err(SendOutputError::Invalid.into());
+            }
+            Ok(response) if !retry_status(response.status()) => {
+                bail!("planner download upload returned {}", response.status());
+            }
+            _ => {}
+        }
+        let now = Instant::now();
+        let until = *deadline.get_or_insert(
+            now.checked_add(client.retry.max(Duration::from_secs(1)))
+                .context("invalid planner transfer retry window")?,
+        );
+        if now >= until {
+            return match response {
+                Ok(response) => bail!("planner download upload returned {}", response.status()),
+                Err(error) => Err(error.without_url()).context("planner download upload failed"),
+            };
+        }
+        drop(response);
+        sleep_until(until.min(now + RETRY_DELAY)).await;
+        let dir = dir.try_clone()?;
+        let name = name.clone();
+        file = tokio::task::spawn_blocking(move || {
+            let (file, actual) = open_download(&dir, &name, size)?;
+            ensure!(actual == size, SendOutputError::Invalid);
+            Ok::<_, anyhow::Error>(file)
+        })
+        .await??;
+    }
+}
+
+fn open_dir(path: &str) -> Result<File> {
+    Ok(File::from(fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?))
+}
+
+fn open_regular(dir: &impl AsFd, name: &str) -> Result<(File, u64)> {
     let fd = fs::openat2(
         dir,
         name,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NOFOLLOW,
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
     )
@@ -208,6 +373,7 @@ fn open_output(dir: &impl AsFd, name: &str, limit: usize) -> Result<Upload> {
         rustix::io::Errno::NOENT
         | rustix::io::Errno::ACCESS
         | rustix::io::Errno::LOOP
+        | rustix::io::Errno::NOTDIR
         | rustix::io::Errno::XDEV
         | rustix::io::Errno::NXIO => SendOutputError::Invalid.into(),
         _ => anyhow::Error::from(io::Error::from(error)),
@@ -216,14 +382,40 @@ fn open_output(dir: &impl AsFd, name: &str, limit: usize) -> Result<Upload> {
     let file = File::from(fd);
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), SendOutputError::Invalid);
-    let size = metadata.len();
+    Ok((file, metadata.len()))
+}
+
+fn read_output(dir: &impl AsFd, name: &str, limit: usize) -> Result<Vec<u8>> {
+    let (file, size) = open_regular(dir, name)?;
     ensure!(size <= limit as u64, SendOutputError::TooLarge);
-    ensure!(size != 0, SendOutputError::InvalidLength);
-    Ok(Upload {
-        file,
-        size,
-        _spool: None,
-    })
+    let mut bytes = Vec::new();
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, SendOutputError::TooLarge);
+    Ok(bytes)
+}
+
+fn open_download(dir: &File, name: &LayerPath, limit: u64) -> Result<(File, u64)> {
+    CacheKey::new(1, CacheClass::Download, name.as_str()).map_err(|_| SendOutputError::Invalid)?;
+    let (file, size) = open_regular(dir, name.as_str())?;
+    ensure!(size <= limit, SendOutputError::TooLarge);
+    Ok((file, size))
+}
+
+fn hash_download(file: &mut File, size: u64) -> Result<Sha256> {
+    let mut hasher = Hasher::new();
+    let mut bytes = file.take(size.saturating_add(1));
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = bytes.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    ensure!(bytes.limit() == 1, SendOutputError::Invalid);
+    file.rewind()?;
+    Ok(hex::encode(hasher.finalize()).parse()?)
 }
 
 #[cfg(test)]
@@ -291,6 +483,46 @@ mod tests {
         assert_eq!(&replay, b"first");
         first.read_exact(&mut middle)?;
         assert_eq!(&middle, b"rs");
+        Ok(())
+    }
+
+    #[test]
+    fn download_sender_only_opens_regular_non_reserved_paths_beneath_the_mount() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path();
+        std::fs::create_dir(path.join("nested"))?;
+        std::fs::create_dir(path.join("git2"))?;
+        std::fs::write(path.join("nested/source.tar"), b"abc")?;
+        std::fs::write(path.join("git2/source.tar"), b"abc")?;
+        std::fs::write(path.join("source.tar.done"), b"abc")?;
+        std::fs::write(path.join("source.tar.lock"), b"abc")?;
+        std::fs::write(path.join("source.tar.tmp"), b"abc")?;
+        std::os::unix::fs::symlink("nested", path.join("dirlink"))?;
+        std::os::unix::fs::symlink("nested/source.tar", path.join("filelink"))?;
+        let dir = File::open(path)?;
+        for path in [
+            "git2/source.tar",
+            "source.tar.done",
+            "source.tar.lock",
+            "source.tar.tmp",
+            "dirlink/source.tar",
+            "filelink",
+            "nested",
+        ] {
+            let error = open_download(&dir, &path.parse()?, 10).unwrap_err();
+            assert_eq!(exit_code(&error), Some(INVALID_OUTPUT), "{path}");
+        }
+        assert!("../source.tar".parse::<LayerPath>().is_err());
+        let name: LayerPath = "nested/source.tar".parse()?;
+        let error = open_download(&dir, &name, 2).unwrap_err();
+        assert_eq!(exit_code(&error), Some(OUTPUT_TOO_LARGE));
+        let (mut file, size) = open_download(&dir, &name, 3)?;
+        let digest = hash_download(&mut file, size)?;
+        assert_eq!(
+            digest.as_str(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(file.stream_position()?, 0);
         Ok(())
     }
 }

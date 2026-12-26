@@ -7,7 +7,7 @@ use obsr_db::{
     source::projects::{PgProjects, ProjectRepository},
     yocto::{
         planning, projects,
-        tasks::{self, LeasedTask},
+        tasks::{self, LeasedTask, TaskKind},
     },
 };
 use obsr_model::{
@@ -39,7 +39,7 @@ use crate::{
 
 const MAX_CHANGE_PATHS: usize = 2048;
 const MAX_PREPARE_BYTES: usize = 900 * 1024;
-const MAX_RUNNER_REQUEST: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_RUNNER_REQUEST: usize = 8 * 1024 * 1024;
 
 pub(crate) async fn load(
     pool: &PgPool,
@@ -147,7 +147,12 @@ pub(crate) async fn prepare(
     .await?
     .tree_key()?
     .to_string();
-    let prior_input = previous(s, claim, inputs).await?;
+    let offline = claim.kind == TaskKind::Plan;
+    let prior_input = if offline {
+        previous(s, claim, inputs).await?
+    } else {
+        None
+    };
     let mut layers = Vec::with_capacity(inputs.layers.len());
     let mut layer_paths = BTreeMap::new();
     for layer in &inputs.layers {
@@ -169,6 +174,7 @@ pub(crate) async fn prepare(
         }
     }
     let mounts = MountPlan {
+        kind: claim.kind,
         layers,
         bitbake_tree,
         bitbake_subdir: inputs
@@ -178,21 +184,27 @@ pub(crate) async fn prepare(
             .map_or("", |path| path.as_str())
             .to_owned(),
         executor_image,
-        parse_cache: true,
+        parse_cache: offline,
     };
     let mut request = json!({
         "schema_version": 1, "machine": inputs.machine, "distro": inputs.distro,
-        "targets": inputs.targets, "revisions": inputs.revisions, "local_conf": inputs.local_conf,
+        "targets": inputs.targets, "local_conf": inputs.local_conf,
         "layers": inputs.layers.iter().map(|layer| json!({
             "project": layer.project, "mount": layer.mount, "commit": layer.commit,
             "subdir": layer.subdir.as_ref().map_or(".", |path| path.as_str()),
         })).collect::<Vec<_>>(),
         "bitbake_commit": inputs.bitbake.commit,
         "jobs": s.settings.jobs,
-        "cache": {"parse": true, "sstate": {"unix": "sstate.sock"}, "hashserv": {"unix": "hashserv.sock"}},
+        "cache": {"parse": offline, "sstate": {"unix": "sstate.sock"}, "hashserv": {"unix": "hashserv.sock"}},
     });
     if let Some(core) = &inputs.core_project {
         request["core_project"] = json!(core);
+    }
+    if claim.kind != TaskKind::Resolve {
+        request["revisions"] = json!(inputs.revisions);
+    }
+    if !offline {
+        request["proxy"] = json!("http://127.0.0.1:3128");
     }
     let request_bytes = serde_json::to_vec(&request)?.len();
     let previous = if let Some(mut prior) = prior_input {
@@ -211,6 +223,7 @@ pub(crate) async fn prepare(
         request,
         parse_cache_max_bytes: s.settings.parse_cache_bytes,
         previous_context_id: previous.as_ref().map(|prior| prior.context_id),
+        fetch_manifest: claim.kind == TaskKind::Fetch,
     })?;
     ensure!(
         serde_json::to_vec(&config_map)?.len() <= MAX_PREPARE_BYTES,

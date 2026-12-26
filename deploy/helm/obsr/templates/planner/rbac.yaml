@@ -1,6 +1,13 @@
 {{- if .Values.planner.enabled }}
 {{- $planner := .Values.planner }}
 {{- $account := include "obsr.planner.account" . }}
+{{- $checkedServices := list $account }}
+{{- $checkedPolicies := list $account }}
+{{- if $planner.egress.enabled }}
+  {{- $checkedServices = append $checkedServices (include "obsr.componentFullname" (dict "root" . "component" "service-runner-proxy")) }}
+  {{- $checkedServices = append $checkedServices (include "obsr.componentFullname" (dict "root" . "component" "service-runner-proxy-control")) }}
+  {{- $checkedPolicies = append $checkedPolicies (printf "%s.egress" $account) }}
+{{- end }}
 {{- $rbacName := printf "obsr-planner-%s" $planner.namespace }}
 {{- $subject := list (dict "kind" "ServiceAccount" "name" $account "namespace" .Release.Namespace) }}
 apiVersion: v1
@@ -64,11 +71,11 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [services]
-    resourceNames: [{{ $account | quote }}]
+    resourceNames: {{ $checkedServices | mustToJson }}
     verbs: [get]
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
-    resourceNames: [{{ $account | quote }}]
+    resourceNames: {{ $checkedPolicies | mustToJson }}
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

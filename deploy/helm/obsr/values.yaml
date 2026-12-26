@@ -464,6 +464,15 @@ planner:
     clusterIP: ""
     tlsSecret: ""
     caBundle: ""
+  # Reuse serviceRunner's layer-sync proxy and its public TLS trust bundle.
+  # With egress disabled, the planner continues to run offline plan tasks only.
+  egress:
+    enabled: false
+    lifetimeSeconds: 7200
+  fetch:
+    workStorageSize: 200Gi
+    fileLimit: 17179869184 # 16 GiB per file
+    totalLimit: 214748364800 # 200 GiB per task
   # Controller only, when the release's egress isolation is enabled. Add
   # rules for the Kubernetes API, database and DNS. Storage rules are built in.
   controllerEgress: []
@@ -527,7 +536,8 @@ serviceRunner:
     resources: {}
     clusterIP: ""
     # Existing Secret with tls.crt and tls.key. The cert needs the
-    # <release>-service-runner-proxy.<release-namespace>.svc DNS SAN, trusted
+    # <release>-service-runner-proxy.<release-namespace>.svc DNS SAN and,
+    # for session control, the -proxy-control Service's DNS SAN, trusted
     # by transfer.caBundle.
     tlsSecret: ""
     # Exact HTTPS origins for download_files, optionally including a port.

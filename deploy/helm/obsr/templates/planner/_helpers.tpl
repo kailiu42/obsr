@@ -22,6 +22,11 @@ app.kubernetes.io/name: obsr-planner-task
 app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 
+{{- define "obsr.planner.egressLabels" -}}
+{{ include "obsr.planner.sandboxLabels" . }}
+obsr.dev/planner-egress: "true"
+{{- end -}}
+
 {{- define "obsr.planner.containerSecurity" -}}
 c.securityContext.allowPrivilegeEscalation == false &&
 c.securityContext.readOnlyRootFilesystem &&
@@ -58,5 +63,20 @@ c.securityContext.capabilities.drop == ['ALL'] &&
 {{- end -}}
 {{- if and .Values.networkPolicy.egress.enabled (not $planner.controllerEgress) -}}
   {{- fail "planner.controllerEgress must allow PostgreSQL, the Kubernetes API, and DNS when controller egress is restricted" -}}
+{{- end -}}
+{{- if $planner.egress.enabled -}}
+  {{- $runner := .Values.serviceRunner -}}
+  {{- if not (and $runner.enabled $runner.proxy.enabled $runner.layerSync.enabled) -}}
+    {{- fail "planner.egress.enabled requires serviceRunner.layerSync with its enabled egress proxy" -}}
+  {{- end -}}
+  {{- if eq $planner.transfer.clusterIP $runner.proxy.clusterIP -}}
+    {{- fail "planner transfer and egress proxy Service IPs must be distinct" -}}
+  {{- end -}}
+  {{- if le (int64 $planner.egress.lifetimeSeconds) (int64 $planner.deadlineSeconds) -}}
+    {{- fail "planner.egress.lifetimeSeconds must exceed planner.deadlineSeconds" -}}
+  {{- end -}}
+  {{- if gt (int64 $planner.fetch.fileLimit) (int64 $planner.fetch.totalLimit) -}}
+    {{- fail "planner.fetch.fileLimit must not exceed planner.fetch.totalLimit" -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}

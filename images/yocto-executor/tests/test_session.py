@@ -2,11 +2,13 @@
 
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
 from main import unique_object
-from session import Session, layer_subdir, proxy_settings, relay_address
+from session import Session, _proxy_ca_bundle, layer_subdir, proxy_settings, relay_address
 
 
 def request(**fields):
@@ -44,6 +46,31 @@ class RequestTests(unittest.TestCase):
         for variable in ["BB_NO_NETWORK", "TMPDIR:append", "SRCREV:pn-obsr-leaf"]:
             with self.subTest(variable=variable), self.assertRaisesRegex(ValueError, variable):
                 Session("kirkstone", "plan", request(local_conf=f'{variable} = "bad"'))
+
+    def test_proxy_ca_bundle_retains_system_roots_and_separates_pem_entries(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            system = home / "system.pem"
+            system.write_bytes(b"system certificate without trailing newline")
+            proxy = home / "proxy.pem"
+            proxy.write_bytes(b"session certificate")
+            with patch("session.SYSTEM_CA", system), patch("session.PROXY_CA", proxy):
+                bundle = _proxy_ca_bundle(home)
+            self.assertEqual(bundle.read_bytes(), system.read_bytes() + b"\n" + proxy.read_bytes() + b"\n")
+
+    def test_http_premirror_is_only_configured_online_and_keeps_user_mirrors(self):
+        fallback = 'PREMIRRORS:append = " http://.*/.* https://mirror.example/PATH "'
+        for mode in ("plan", "build", "resolve", "fetch"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                online = mode in ("resolve", "fetch")
+                proxy = {"proxy": "http://127.0.0.1:9"} if online else {}
+                session = Session("kirkstone", mode, request(local_conf=fallback, **proxy))
+                session.conf = Path(temp) / "conf/obsr-managed.conf"
+                session.write_configuration()
+                managed = session.conf.read_text(encoding="utf-8")
+                self.assertEqual('PREMIRRORS:prepend = "http://.*/.* https://HOST/PATH "' in managed,
+                                 online)
+                self.assertIn(fallback, session.conf.with_name("local.conf").read_text(encoding="utf-8"))
 
     def test_checks_every_effective_managed_setting(self):
         session = Session("scarthgap", "plan", request())

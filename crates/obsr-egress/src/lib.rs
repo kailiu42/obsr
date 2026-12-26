@@ -22,7 +22,8 @@ use tokio_rustls::TlsAcceptor;
 use url::Url;
 
 pub use session::{
-    BridgeSessionSpec, InterceptRule, PrivateOrigin, SessionGrant, SessionSpec, Sessions,
+    BridgeSessionSpec, InterceptRule, ObservedOrigin, PrivateOrigin, SessionGrant, SessionSpec,
+    Sessions,
 };
 
 const MAX_CONNECTIONS: usize = 32;
@@ -253,7 +254,7 @@ async fn handle_connection(
     let Some(session) = sessions.lookup(auth) else {
         return reject(&mut client, Rejection::Forbidden).await;
     };
-    let Some(route) = session.route(authority) else {
+    let Some((index, route)) = session.route(authority) else {
         return reject(&mut client, Rejection::Forbidden).await;
     };
     let policy = route
@@ -264,9 +265,14 @@ async fn handle_connection(
         biased;
         () = session.ended() => Ok(()),
         result = async {
+            if !session.observe(index, false) {
+                return Ok(());
+            }
             if let Some(intercept) = &route.intercept {
                 timeout(PHASE_TIMEOUT, established(&mut client)).await??;
-                intercept::serve(client, authority, intercept, policy, resolver, dns).await
+                intercept::serve(client, authority, intercept, policy, resolver, dns, || {
+                    session.observe(index, true)
+                }).await
             } else {
                 tunnel(client, authority, policy, resolver, dns).await
             }

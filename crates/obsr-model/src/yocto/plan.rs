@@ -191,6 +191,9 @@ pub struct YoctoFetchOutput {
     pub schema_version: YoctoSchemaVersion,
     /// Downloads produced by the task.
     pub downloads: Vec<YoctoFetchedDownload>,
+    /// Fetch failures by BitBake PN; an empty key denotes uninative.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failures: BTreeMap<String, String>,
 }
 
 /// An uploaded download to verify against trusted storage and proxy metadata.

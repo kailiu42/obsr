@@ -241,12 +241,18 @@ def _resolve_candidates(s, t, candidates):
 
 
 def _recipe_revisions(s, d, pn):
+    from bb.fetch2 import BBFetchException
+
     # Git requires this context marker for symbolic refs even when PV has no SRCPV.
     d.setVar("__BBSEENSRCREV" if s.release == "kirkstone" else "__BBSRCREV_SEEN", "1")
     revisions, selectors = {}, {}
     for url in _source_urls(d):
         inputs = _revision_inputs(d, pn, url, selectors)
-        ud = _fetchdata(d, pn, url, inputs, resolving=True)
+        try:
+            ud = _fetchdata(d, pn, url, inputs, resolving=True)
+        except BBFetchException as exc:
+            variables = ", ".join(sorted({var for var, _ in inputs.values()}))
+            raise ValueError(f"{pn}: cannot resolve {variables}: {exc}") from None
         if ud.method.supports_srcrev():
             for name, (var, selector) in inputs.items():
                 revisions[url, name] = var, selector, ud.revisions[name]
@@ -393,6 +399,15 @@ def _mirror_has_download(s, filename, archives):
     return _file(s.mirror, filename)
 
 
+def _fetch_mirror_has_download(s, filename, requirement, archives):
+    # The controller can request a replacement for a corrupt inherited file.
+    # A known SHA256 must match before an existing mirror file satisfies it.
+    if sha256 := requirement.get("sha256"):
+        actual = _file(s.mirror, filename, digest=True)
+        return actual is not None and actual[0] == sha256
+    return _mirror_has_download(s, filename, archives)
+
+
 def download_requirements(s, descriptors):
     """Describe downloads missing from the immutable mirror, in filename order."""
     return [
@@ -486,7 +501,7 @@ def _prepare_full_git_mirrors(d, mirror, scratch):
 
 
 def _fetch_uninative(s, d, expected):
-    from bb.fetch2 import Fetch
+    from bb.fetch2 import BBFetchException, Fetch
 
     filename = expected["filename"]
     target = s.dl / filename
@@ -499,6 +514,8 @@ def _fetch_uninative(s, d, expected):
     cwd = Path.cwd()
     try:
         Fetch([url], local, cache=False).download()
+    except BBFetchException as exc:
+        raise ValueError(f"uninative fetch failed: {exc}") from None
     finally:
         os.chdir(cwd)
 
@@ -512,7 +529,7 @@ def _temporary_class(root, name, body, conf):
     return config
 
 
-def _fetch_recipe(s, recipe, pn, urls, skip_git_premirror, config_dir):
+def _fetch_recipe(s, recipe, urls, skip_git_premirror, config_dir):
     selection = config_dir / "selected.json"
     selection.write_text(json.dumps(sorted(urls)), encoding="utf-8")
     config = _temporary_class(
@@ -545,9 +562,24 @@ def _fetch_recipe(s, recipe, pn, urls, skip_git_premirror, config_dir):
         '}\n',
         'INHERIT:remove = "uninative"\n',
     )
-    result = s.run("-R", str(config), "-b", recipe, "-f", "-c", "fetch")
+    causes = set()
+
+    def diagnose(line):
+        # Preserve native diagnostics on stderr, but don't put arbitrary
+        # fetch commands, URLs or arguments into the report.
+        for pattern, cause in (
+            (b"Missing SRC_URI checksum", "missing SRC_URI checksum"),
+            (b"Checksum failure", "source checksum mismatch"),
+            (b"Checksum mismatch", "source checksum mismatch"),
+            (b"404 Not Found", "source not found (HTTP 404)"),
+        ):
+            if pattern in line:
+                causes.add(cause)
+
+    result = s.run("-R", str(config), "-b", recipe, "-f", "-c", "fetch", on_output=diagnose)
     if result.returncode != 0:
-        raise RuntimeError(f"{pn}: BitBake do_fetch failed ({result.returncode})")
+        details = ", ".join(sorted(causes)) or "see BitBake log"
+        raise ValueError(f"BitBake do_fetch failed (exit {result.returncode}): {details}")
 
 
 def _report(s, requirement):
@@ -564,69 +596,96 @@ def _report(s, requirement):
     }
 
 
+def _fetch_selection(s, t, pn, requirements, requested):
+    if pn:
+        recipe = t.get_recipe_file(pn)
+        d = t.parse_recipe_file(recipe)
+        if d is None or d.getVar("PN") != pn:
+            raise ValueError("fetch selection must use the recipe PN")
+        candidates = source_descriptors(s, d)
+    else:
+        recipe = None
+        expected = _uninative(s, t.config_data)
+        candidates = {expected["filename"]: (None, expected, ())} if expected else {}
+    matched = {}
+    for requirement in requirements:
+        filename = requirement.get("filename") if isinstance(requirement, dict) else None
+        candidate = candidates.get(filename) if isinstance(filename, str) else None
+        if candidate is None or candidate[1] != requirement:
+            raise ValueError(f"requested download does not match {'the recipe' if pn else 'uninative'}: {filename!r}")
+        if filename in requested and requested[filename] != requirement:
+            raise ValueError(f"conflicting requests for {filename}")
+        matched[filename] = candidate
+    pending = {}
+    skip_git_premirror = False
+    for filename, candidate in matched.items():
+        _, requirement, archives = candidate
+        if not _fetch_mirror_has_download(s, filename, requirement, archives):
+            pending[filename] = candidate
+            if len(archives) > 1 and _file(s.mirror, archives[0][0]):
+                skip_git_premirror = True
+    requested.update((filename, record) for filename, (_, record, _) in matched.items())
+    return recipe, pending, skip_git_premirror
+
+
 def fetch(s):
     """Fetch only the plan records requested by PN (empty PN means uninative)."""
+    from bb.fetch2 import BBFetchException
+    from bb.providers import NoProvider
+    from bb.tinfoil import TinfoilCommandFailed
+
     selection = s.request.get("downloads")
     if not isinstance(selection, dict):
         raise ValueError("fetch requires a downloads object grouped by PN")
     if any(not isinstance(requirements, list) for requirements in selection.values()):
         raise ValueError("downloads for each PN must be an array")
-    outputs = {}
-    jobs = []
-    requested = {}
-    git_outputs = {}
+    failures, requested, jobs, completed = {}, {}, {}, {}
     with s.tinfoil(config_only=not any(pn and items for pn, items in selection.items())) as t:
-        uninative = None
         for pn, requirements in sorted(selection.items()):
             if not requirements:
                 continue
-            if pn:
-                recipe = t.get_recipe_file(pn)
-                d = t.parse_recipe_file(recipe)
-                if d.getVar("PN") != pn:
-                    raise ValueError(f"{pn}: fetch selection must use the recipe PN")
-                candidates = source_descriptors(s, d)
-            else:
-                expected = _uninative(s, t.config_data)
-                candidates = (
-                    {expected["filename"]: (None, expected, ())}
-                    if expected else {}
-                )
-            urls = set()
-            skip_git_premirror = False
-            for requirement in requirements:
-                filename = requirement.get("filename") if isinstance(requirement, dict) else None
-                candidate = candidates.get(filename) if isinstance(filename, str) else None
-                if candidate is None or candidate[1] != requirement:
-                    raise ValueError(f"{pn}: requested download does not match the recipe: {filename!r}")
-                if requested.setdefault(filename, requirement) != requirement:
-                    raise ValueError(f"conflicting requests for {filename}")
-                url, _, archives = candidate
-                if _mirror_has_download(s, filename, archives):
-                    continue
-                outputs[filename] = requirement
-                if archives:
-                    git_outputs.setdefault(filename, set()).update(
-                        archive for archive in archives if archive[0] == filename
-                    )
-                    if len(archives) > 1 and _file(s.mirror, archives[0][0]):
-                        skip_git_premirror = True
-                if pn:
-                    urls.add(url)
-                else:
-                    uninative = requirement
-            if urls:
-                jobs.append((pn, recipe, urls, skip_git_premirror))
-        if uninative:
-            _fetch_uninative(s, t.config_data, uninative)
+            try:
+                recipe, pending, skip_git = _fetch_selection(s, t, pn, requirements, requested)
+                if pending:
+                    if pn:
+                        jobs[pn] = recipe, pending, skip_git
+                    else:
+                        [(_, requirement, _)] = pending.values()
+                        _fetch_uninative(s, t.config_data, requirement)
+                        completed[pn] = pending
+            except (ValueError, OSError, BBFetchException, NoProvider, TinfoilCommandFailed) as exc:
+                failures[pn] = str(exc)
 
     if jobs:
         with tempfile.TemporaryDirectory(dir=s.top) as config_dir:
-            for pn, recipe, urls, skip_git_premirror in jobs:
-                _fetch_recipe(s, recipe, pn, urls, skip_git_premirror, Path(config_dir))
-    for filename, archives in git_outputs.items():
-        if not _file(s.dl, filename) or not all(
-            _git_archive_has_revisions(s.dl, archive, s.top) for archive in archives
-        ):
-            raise ValueError(f"fetched Git archive is missing required revisions: {filename}")
-    return {"schema_version": 1, "downloads": [_report(s, outputs[name]) for name in sorted(outputs)]}
+            for pn, (recipe, pending, skip_git) in jobs.items():
+                try:
+                    _fetch_recipe(s, recipe, {url for url, _, _ in pending.values()},
+                                  skip_git, Path(config_dir))
+                    completed[pn] = pending
+                except (ValueError, OSError) as exc:
+                    failures[pn] = str(exc)
+
+    # Recipes can share a DL_DIR filename. Check final bytes once, but verify
+    # that each recipe's Git revisions are present before crediting that file.
+    reports, outputs, checked_archives = {}, {}, {}
+    for pn, pending in completed.items():
+        for filename, (_, requirement, archives) in sorted(pending.items()):
+            try:
+                if filename not in reports:
+                    reports[filename] = _report(s, requirement)
+                for archive in archives:
+                    if archive[0] != filename:
+                        continue
+                    if archive not in checked_archives:
+                        checked_archives[archive] = _git_archive_has_revisions(s.dl, archive, s.top)
+                    if not checked_archives[archive]:
+                        raise ValueError(f"fetched Git archive is missing required revisions: {filename}")
+                outputs[filename] = reports[filename]
+            except (ValueError, OSError) as exc:
+                failures.setdefault(pn, str(exc))
+    return {
+        "schema_version": 1,
+        "downloads": [outputs[name] for name in sorted(outputs)],
+        "failures": failures,
+    }

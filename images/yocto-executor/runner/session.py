@@ -6,6 +6,7 @@ import importlib
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,6 +23,7 @@ RELEASES = {"kirkstone": ("2", "0"), "scarthgap": ("2", "8")}
 PORTS = {"sstate": 18080, "hashserv": 18686, "prserv": 18585}
 ASSIGNMENT = re.compile(r"^\s*([\w:+.${}-]+)(?:\[[^]]+\])?\s*(?:[:+?.]?=|=\+|=\.)", re.M)
 PROXY_CA = OBS / "proxy/ca.pem"
+SYSTEM_CA = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
 def token(value, pattern, label):
@@ -74,13 +76,20 @@ def proxy_settings(request, mode):
     env = {f"{scheme}_proxy": proxy for scheme in ("http", "https")}
     env.update({name.upper(): value for name, value in env.items()})
     env.update({"no_proxy": "127.0.0.1,localhost", "NO_PROXY": "127.0.0.1,localhost"})
-    if use_ca:
-        if not PROXY_CA.is_file():
-            raise ValueError("proxy CA is missing")
-        # The mount contains the system CA bundle plus the job's temporary CA.
-        env.update({name: str(PROXY_CA) for name in
-                    ("SSL_CERT_FILE", "GIT_SSL_CAINFO", "CURL_CA_BUNDLE")})
+    if use_ca and not PROXY_CA.is_file():
+        raise ValueError("proxy CA is missing")
     return env
+
+
+def _proxy_ca_bundle(home):
+    # Some origins are opaque TLS tunnels and still need public trust roots.
+    bundle = home / "ca-bundle.pem"
+    with bundle.open("wb") as combined:
+        for cert in (SYSTEM_CA, PROXY_CA):
+            with cert.open("rb") as stream:
+                shutil.copyfileobj(stream, combined)
+            combined.write(b"\n")
+    return bundle
 
 
 def mount_type(path):
@@ -280,6 +289,8 @@ class Session:
         )
         managed = ['require conf/distro/include/yocto-uninative.inc',
                    'INHERIT += "own-mirrors uninative create-spdx"']
+        if self.mode in ("resolve", "fetch"):
+            managed += ['PREMIRRORS:prepend = "http://.*/.* https://HOST/PATH "']
         managed += [f'{k} = "{v}"' for k, v in self.expected.items()]
         managed += ['BB_HASHSERVE_UPSTREAM = ""', 'BB_HASHSERVE_USERNAME = ""',
                     'BB_HASHSERVE_PASSWORD = ""']
@@ -316,7 +327,7 @@ class Session:
                "HOME": str(home), "USER": "obsr", "LOGNAME": "obsr",
                "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "TZ": "UTC",
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
-        env.update(self.proxy)
+        fetch_env = dict(self.proxy)
         if self.proxy:
             # Rewrite Git's direct network transports before it selects the
             # helper. `file` is still needed for local clones and mirror tarballs.
@@ -327,10 +338,14 @@ class Session:
                          '[protocol "https"]\n\tallow = always\n'
                          '[protocol "file"]\n\tallow = always\n')
             if self.request.get("proxy_ca"):
-                (home / ".wgetrc").write_text(f"ca_certificate = {PROXY_CA}\n", encoding="utf-8")
-                gitconfig += f"[http]\n\tsslCAInfo = {PROXY_CA}\n\tproxySSLCAInfo = {PROXY_CA}\n"
+                bundle = _proxy_ca_bundle(home)
+                (home / ".wgetrc").write_text(f"ca_certificate = {bundle}\n", encoding="utf-8")
+                gitconfig += f"[http]\n\tsslCAInfo = {bundle}\n\tproxySSLCAInfo = {bundle}\n"
+                fetch_env.update({name: str(bundle) for name in
+                                  ("SSL_CERT_FILE", "GIT_SSL_CAINFO", "CURL_CA_BUNDLE")})
             (home / ".gitconfig").write_text(gitconfig, encoding="utf-8")
-        env["BB_ENV_PASSTHROUGH_ADDITIONS"] = " ".join(self.proxy)
+        env.update(fetch_env)
+        env["BB_ENV_PASSTHROUGH_ADDITIONS"] = " ".join(fetch_env)
         os.environ.clear()
         os.environ.update(env)
         os.chdir(self.top)
@@ -365,15 +380,18 @@ class Session:
             self.validate(handle.config_data)
             yield handle
 
-    def run(self, *args, check=False, capture=False, extra_conf=()):
+    def run(self, *args, extra_conf=(), on_output=None):
         config = [arg for path in (self.conf, *extra_conf) for arg in ("-R", str(path))]
-        return subprocess.run(
-            [str(self.bindir / "bitbake"), *config, *args],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture else sys.stderr,
-            stderr=subprocess.STDOUT,
-            check=check,
-        )
+        command = [str(self.bindir / "bitbake"), *config, *args]
+        if on_output is None:
+            return subprocess.run(command, stdin=subprocess.DEVNULL,
+                                  stdout=sys.stderr, stderr=subprocess.STDOUT)
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as process:
+            while line := process.stdout.readline(65536):
+                sys.stderr.buffer.write(line)
+                on_output(line)
+            return subprocess.CompletedProcess(command, process.wait())
 
 
 def stop_relay(process):

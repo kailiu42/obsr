@@ -5,7 +5,9 @@ use std::{
     error::Error as _,
     future::Future,
     io,
-    path::Path as FsPath,
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path as FsPath, PathBuf},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -17,7 +19,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Router,
+    Extension, Router,
     body::{Body, to_bytes},
     extract::{Path, Request, State},
     http::{HeaderMap, Method, StatusCode, Version, header},
@@ -25,18 +27,22 @@ use axum::{
     routing::{get, post, put},
 };
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{StreamExt as _, stream};
 use http_body_util::LengthLimitError;
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use obsr_model::types::{ProjectName, Sha256};
+use obsr_model::{
+    types::{ProjectName, Sha256},
+    yocto::LayerPath,
+};
 use obsr_storage_client::{
     ClientError, ServiceToken, StorageClient,
     cache::{CacheClass, CacheKey},
     routes::BBSERV_UPGRADE,
+    v1::decode_repr_digest,
     worker::{CacheError, DataPlaneError, PlannerCacheClient},
 };
 use obsr_yocto::context::ContextInputs;
@@ -44,9 +50,10 @@ use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256 as Hasher};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
@@ -69,6 +76,9 @@ const HASH_CONCURRENCY: usize = 8;
 const REQUEST_BURST: u32 = 256;
 const REQUESTS_PER_SECOND: u32 = 256;
 const PREVIOUS_REQUEST_LIMIT: usize = 8 * 1024 * 1024;
+const FETCH_MANIFEST_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_STAGED_DOWNLOADS: usize = 65_536;
+pub(crate) const EGRESS_BOOTSTRAP_LIMIT: usize = 128 * 1024;
 
 type TicketDigest = [u8; 32];
 type HttpResult<T> = Result<T, StatusCode>;
@@ -119,6 +129,57 @@ pub(crate) enum Upstream {
     Unknown,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EgressBootstrap {
+    pub(crate) endpoint: SocketAddr,
+    pub(crate) server_name: String,
+    pub(crate) ca_pem: String,
+    pub(crate) token: String,
+}
+
+pub(crate) enum AttemptMode {
+    Plan {
+        previous: Option<Bytes>,
+        previous_request: Option<Bytes>,
+    },
+    Resolve {
+        egress: EgressBootstrap,
+    },
+    Fetch {
+        egress: EgressBootstrap,
+        staging: DownloadStaging,
+        /// Frozen runner request downloads, carried outside the Pod's ConfigMap.
+        manifest: Bytes,
+    },
+}
+
+pub(crate) struct DownloadStaging {
+    pub(crate) directory: PathBuf,
+    pub(crate) file_limit: u64,
+    pub(crate) total_limit: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct StagedDownload {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: Sha256,
+    pub(crate) size: u64,
+}
+
+pub(crate) struct FetchUploads {
+    pub(crate) report: Bytes,
+    pub(crate) downloads: HashMap<LayerPath, StagedDownload>,
+    _directory: Arc<tempfile::TempDir>,
+}
+
+#[derive(PartialEq, Eq)]
+enum UploadMode {
+    Plan,
+    Resolve,
+    Fetch,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Prepare,
@@ -146,6 +207,9 @@ struct Attempt {
     layers: HashSet<(ProjectName, i64)>,
     previous: Option<Bytes>,
     previous_request: Option<Bytes>,
+    egress: Mutex<Option<Bytes>>,
+    mode: UploadMode,
+    fetch: Option<FetchStaging>,
     deadline: Instant,
     upstream_deadline: SystemTime,
     cancel: CancellationToken,
@@ -197,15 +261,73 @@ impl Transfer {
         lifetime: Duration,
         recovered: bool,
     ) -> Result<AttemptHandle> {
+        let (previous, previous_request) = previous.unzip();
+        self.register_attempt(
+            key,
+            tickets,
+            inputs,
+            lifetime,
+            AttemptMode::Plan {
+                previous,
+                previous_request,
+            },
+            recovered,
+        )
+    }
+
+    pub(crate) fn register_with_mode(
+        self: &Arc<Self>,
+        key: AttemptKey,
+        tickets: &RoleTickets,
+        inputs: &ContextInputs,
+        lifetime: Duration,
+        mode: AttemptMode,
+    ) -> Result<AttemptHandle> {
+        self.register_attempt(key, tickets, inputs, lifetime, mode, false)
+    }
+
+    fn register_attempt(
+        self: &Arc<Self>,
+        key: AttemptKey,
+        tickets: &RoleTickets,
+        inputs: &ContextInputs,
+        lifetime: Duration,
+        mode: AttemptMode,
+        recovered: bool,
+    ) -> Result<AttemptHandle> {
         ensure!(
             key.domain_id > 0 && inputs.domain_id == key.domain_id,
             "planner transfer domain does not match frozen inputs"
         );
         ensure!(!lifetime.is_zero(), "planner transfer lifetime expired");
+        let (mode, previous, previous_request, egress, fetch) = match mode {
+            AttemptMode::Plan {
+                previous,
+                previous_request,
+            } => (UploadMode::Plan, previous, previous_request, None, None),
+            AttemptMode::Resolve { egress } => (
+                UploadMode::Resolve,
+                None,
+                None,
+                Some(encode_egress(egress)?),
+                None,
+            ),
+            AttemptMode::Fetch {
+                egress,
+                staging,
+                manifest,
+            } => (
+                UploadMode::Fetch,
+                None,
+                None,
+                Some(encode_egress(egress)?),
+                Some(FetchStaging::new(staging, manifest)?),
+            ),
+        };
         ensure!(
-            previous
+            previous_request
                 .as_ref()
-                .is_none_or(|(_, request)| request.len() <= PREVIOUS_REQUEST_LIMIT),
+                .is_none_or(|request| request.len() <= PREVIOUS_REQUEST_LIMIT),
             "previous planner request exceeds transfer limit"
         );
         let now = Instant::now();
@@ -226,7 +348,6 @@ impl Transfer {
             "duplicate planner transfer ticket"
         );
         let cancel = self.shutdown.child_token();
-        let (previous, previous_request) = previous.unzip();
         let attempt = Arc::new(Attempt {
             key,
             layers: inputs
@@ -237,6 +358,9 @@ impl Transfer {
                 .collect(),
             previous,
             previous_request,
+            mode,
+            egress: Mutex::new(egress),
+            fetch,
             deadline,
             upstream_deadline,
             prepare_cancel: cancel.child_token(),
@@ -311,13 +435,17 @@ impl Transfer {
             .route("/v1/layers/{project}/{snapshot}/blobs/{sha256}", get(blob))
             .route("/v1/previous", get(previous))
             .route("/v1/previous-request", get(previous_request))
+            .route("/v1/fetch-manifest", get(fetch_manifest))
             .route("/v1/prepared", post(prepared))
             .route("/v1/sstate/{*name}", get(sstate))
             .route("/v1/hashserv", get(hashserv))
+            .route("/v1/egress", get(egress))
             .route("/v1/output", put(put_output))
             .route("/v1/targets", put(put_targets))
             .route("/v1/sigdata", put(put_sigdata))
             .route("/v1/diff", put(put_diff))
+            .route("/v1/downloads/{*name}", put(put_download))
+            .route("/v1/fetch-report", put(put_fetch_report))
             .with_state(self)
     }
 
@@ -353,6 +481,9 @@ impl Transfer {
 
 impl AttemptHandle {
     pub(crate) fn results(&self) -> Option<Uploads> {
+        if self.attempt.mode != UploadMode::Plan {
+            return None;
+        }
         let state = self
             .attempt
             .uploads
@@ -366,12 +497,56 @@ impl AttemptHandle {
         })
     }
 
-    pub(crate) fn output_too_large(&self) -> bool {
+    pub(crate) fn resolve_output(&self) -> Option<Bytes> {
+        if self.attempt.mode != UploadMode::Resolve {
+            return None;
+        }
         self.attempt
             .uploads
             .lock()
             .expect("upload state lock poisoned")
-            .too_large
+            .complete(Slot::Output)
+            .cloned()
+    }
+
+    pub(crate) fn fetch_results(&self) -> Option<FetchUploads> {
+        let fetch = self.attempt.fetch.as_ref()?;
+        let state = fetch.state.lock().expect("fetch staging lock poisoned");
+        let Upload::Complete(report) = &state.report else {
+            return None;
+        };
+        Some(FetchUploads {
+            report: report.clone(),
+            downloads: state
+                .downloads
+                .iter()
+                .filter_map(|(name, download)| {
+                    download
+                        .as_ref()
+                        .map(|download| (name.clone(), download.clone()))
+                })
+                .collect(),
+            _directory: fetch.directory.clone(),
+        })
+    }
+
+    pub(crate) fn output_too_large(&self) -> bool {
+        match &self.attempt.fetch {
+            Some(fetch) => {
+                fetch
+                    .state
+                    .lock()
+                    .expect("fetch staging lock poisoned")
+                    .report_too_large
+            }
+            None => {
+                self.attempt
+                    .uploads
+                    .lock()
+                    .expect("upload state lock poisoned")
+                    .too_large
+            }
+        }
     }
 
     pub(crate) fn upstream(&self) -> Upstream {
@@ -492,6 +667,46 @@ fn bearer_digest(headers: &HeaderMap) -> Option<TicketDigest> {
     (values.next().is_none() && valid_ticket(secret)).then(|| digest(secret))
 }
 
+fn encode_egress(bootstrap: EgressBootstrap) -> Result<Bytes> {
+    ensure!(
+        valid_ticket(&bootstrap.token),
+        "invalid planner egress session token"
+    );
+    let bytes = serde_json::to_vec(&bootstrap).context("serialize planner egress bootstrap")?;
+    ensure!(
+        bytes.len() <= EGRESS_BOOTSTRAP_LIMIT,
+        "planner egress bootstrap exceeds its limit"
+    );
+    Ok(bytes.into())
+}
+
+async fn egress(
+    State(transfer): State<Arc<Transfer>>,
+    headers: HeaderMap,
+    method: Method,
+) -> HttpResult<impl IntoResponse> {
+    let (_, attempt) = transfer.authorize(&headers, Some(Role::Proxy))?;
+    if method != Method::GET {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if attempt.mode == UploadMode::Plan {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let bytes = attempt
+        .egress
+        .lock()
+        .expect("egress bootstrap lock poisoned")
+        .take()
+        .ok_or(StatusCode::GONE)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    ))
+}
+
 async fn health(
     State(transfer): State<Arc<Transfer>>,
     headers: HeaderMap,
@@ -566,6 +781,18 @@ async fn previous_request(
         .clone()
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes))
+}
+
+async fn fetch_manifest(
+    State(transfer): State<Arc<Transfer>>,
+    headers: HeaderMap,
+) -> HttpResult<impl IntoResponse> {
+    let (_, attempt) = transfer.authorize(&headers, Some(Role::Prepare))?;
+    let fetch = attempt.fetch.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/json")],
+        fetch.manifest.clone(),
+    ))
 }
 
 async fn prepared(
@@ -865,6 +1092,11 @@ async fn upload(
     limit: usize,
 ) -> HttpResult<StatusCode> {
     let (_, attempt) = transfer.authorize(headers, Some(Role::Send))?;
+    if !(attempt.mode == UploadMode::Plan
+        || (attempt.mode == UploadMode::Resolve && matches!(slot, Slot::Output)))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let reservation = Reservation::start(&attempt.uploads, slot)?;
     let result = if headers
         .get(header::CONTENT_LENGTH)
@@ -875,6 +1107,295 @@ async fn upload(
     } else {
         attempt.bounded(Role::Send, collect(body, limit)).await?
     };
+    reservation.finish(result)
+}
+
+struct FetchStaging {
+    directory: Arc<tempfile::TempDir>,
+    manifest: Bytes,
+    file_limit: u64,
+    total_limit: u64,
+    state: Mutex<FetchState>,
+}
+
+#[derive(Default)]
+struct FetchState {
+    downloads: HashMap<LayerPath, Option<StagedDownload>>,
+    receiving: usize,
+    reserved_bytes: u64,
+    report: Upload,
+    report_too_large: bool,
+}
+
+impl FetchStaging {
+    fn new(config: DownloadStaging, manifest: Bytes) -> Result<Self> {
+        ensure!(
+            manifest.len() <= FETCH_MANIFEST_LIMIT,
+            "planner fetch manifest exceeds transfer limit"
+        );
+        ensure!(
+            config.file_limit > 0 && config.file_limit <= config.total_limit,
+            "invalid planner download staging limits"
+        );
+        let directory = tempfile::Builder::new()
+            .prefix("attempt-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(config.directory)
+            .context("create private planner attempt staging directory")?;
+        Ok(Self {
+            directory: Arc::new(directory),
+            manifest,
+            file_limit: config.file_limit,
+            total_limit: config.total_limit,
+            state: Mutex::default(),
+        })
+    }
+}
+
+struct DownloadReservation<'a> {
+    fetch: &'a FetchStaging,
+    name: &'a LayerPath,
+    size: u64,
+    complete: bool,
+}
+
+impl<'a> DownloadReservation<'a> {
+    fn start(
+        fetch: &'a FetchStaging,
+        name: &'a LayerPath,
+        size: u64,
+        sha256: &Sha256,
+    ) -> HttpResult<Option<Self>> {
+        let mut state = fetch.state.lock().expect("fetch staging lock poisoned");
+        match state.downloads.get(name) {
+            Some(Some(file)) if file.size == size && &file.sha256 == sha256 => return Ok(None),
+            Some(Some(_)) => return Err(StatusCode::CONFLICT),
+            Some(None) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            None => {}
+        }
+        match state.report {
+            Upload::Complete(_) => return Err(StatusCode::CONFLICT),
+            Upload::Receiving => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Upload::Vacant => {}
+        }
+        if size > fetch.file_limit
+            || size > fetch.total_limit - state.reserved_bytes
+            || state.downloads.len() >= MAX_STAGED_DOWNLOADS
+        {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        state.reserved_bytes += size;
+        state.receiving += 1;
+        state.downloads.insert(name.clone(), None);
+        Ok(Some(Self {
+            fetch,
+            name,
+            size,
+            complete: false,
+        }))
+    }
+
+    fn finish(mut self, download: StagedDownload) {
+        let mut state = self
+            .fetch
+            .state
+            .lock()
+            .expect("fetch staging lock poisoned");
+        *state
+            .downloads
+            .get_mut(self.name)
+            .expect("active download reservation") = Some(download);
+        state.receiving -= 1;
+        self.complete = true;
+    }
+}
+
+impl Drop for DownloadReservation<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            let mut state = self
+                .fetch
+                .state
+                .lock()
+                .expect("fetch staging lock poisoned");
+            state.downloads.remove(self.name);
+            state.receiving -= 1;
+            state.reserved_bytes -= self.size;
+        }
+    }
+}
+
+struct FetchReportReservation<'a>(&'a FetchStaging);
+
+impl<'a> FetchReportReservation<'a> {
+    fn start(fetch: &'a FetchStaging) -> HttpResult<Self> {
+        let mut state = fetch.state.lock().expect("fetch staging lock poisoned");
+        match state.report {
+            Upload::Complete(_) => return Err(StatusCode::CONFLICT),
+            Upload::Receiving => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Upload::Vacant => {}
+        }
+        if state.receiving != 0 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if state.report_too_large {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        state.report = Upload::Receiving;
+        Ok(Self(fetch))
+    }
+
+    fn finish(self, result: HttpResult<Bytes>) -> HttpResult<StatusCode> {
+        let mut state = self.0.state.lock().expect("fetch staging lock poisoned");
+        match result {
+            Ok(bytes) => {
+                state.report = Upload::Complete(bytes);
+                Ok(StatusCode::NO_CONTENT)
+            }
+            Err(status) => {
+                state.report_too_large |= status == StatusCode::PAYLOAD_TOO_LARGE;
+                Err(status)
+            }
+        }
+    }
+}
+
+impl Drop for FetchReportReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().expect("fetch staging lock poisoned");
+        if matches!(state.report, Upload::Receiving) {
+            state.report = Upload::Vacant;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StreamingUpload(CancellationToken);
+
+async fn put_download(
+    State(transfer): State<Arc<Transfer>>,
+    Path(name): Path<String>,
+    streaming: Option<Extension<StreamingUpload>>,
+    headers: HeaderMap,
+    body: Body,
+) -> HttpResult<impl IntoResponse> {
+    let (_, attempt) = transfer.authorize(&headers, Some(Role::Send))?;
+    let fetch = attempt.fetch.as_ref().ok_or(StatusCode::FORBIDDEN)?;
+    let key = CacheKey::new(attempt.key.domain_id, CacheClass::Download, &name)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (size, expected) = download_headers(&headers)?;
+    let sha256 =
+        Sha256::try_from(hex::encode(expected)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _permit = attempt.throttle(&attempt.transfers)?;
+    let reservation = DownloadReservation::start(fetch, key.path(), size, &sha256)?;
+    if let Some(Extension(streaming)) = streaming {
+        streaming.0.cancel();
+    }
+    let status = attempt
+        .bounded(Role::Send, async {
+            if let Some(reservation) = reservation {
+                let path = stage_download(fetch, body, size, expected).await?;
+                reservation.finish(StagedDownload { path, sha256, size });
+            } else {
+                verify_download(body, size, expected, &mut tokio::io::sink()).await?;
+            }
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+        .flatten()
+        .unwrap_or_else(|status| status);
+    Ok((status, [(header::CONNECTION, "close")]))
+}
+
+fn single_header(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn download_headers(headers: &HeaderMap) -> HttpResult<(u64, [u8; 32])> {
+    if headers.contains_key(header::TRANSFER_ENCODING)
+        || (headers.contains_key(header::CONTENT_ENCODING)
+            && !single_header(headers, header::CONTENT_ENCODING)
+                .is_some_and(|value| value.eq_ignore_ascii_case("identity")))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !headers.contains_key(header::CONTENT_LENGTH) {
+        return Err(StatusCode::LENGTH_REQUIRED);
+    }
+    let size = single_header(headers, header::CONTENT_LENGTH)
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let digest = single_header(headers, "repr-digest")
+        .and_then(|value| decode_repr_digest(value).ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    Ok((size, digest))
+}
+
+async fn stage_download(
+    fetch: &FetchStaging,
+    body: Body,
+    size: u64,
+    expected: [u8; 32],
+) -> HttpResult<PathBuf> {
+    let directory = fetch.directory.clone();
+    let (file, path) =
+        tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(directory.path()))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(staging_error)?
+            .into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    verify_download(body, size, expected, &mut file).await?;
+    file.flush().await.map_err(staging_error)?;
+    path.keep().map_err(|error| staging_error(error.error))
+}
+
+async fn verify_download(
+    body: Body,
+    size: u64,
+    expected: [u8; 32],
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> HttpResult<()> {
+    let mut remaining = size;
+    let mut hasher = Hasher::new();
+    let mut body = body.into_data_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        writer.write_all(&chunk).await.map_err(staging_error)?;
+        hasher.update(&chunk);
+    }
+    if remaining != 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != expected {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    Ok(())
+}
+
+fn staging_error(error: io::Error) -> StatusCode {
+    tracing::warn!(kind = ?error.kind(), "could not stage a planner download");
+    StatusCode::INSUFFICIENT_STORAGE
+}
+
+async fn put_fetch_report(
+    State(transfer): State<Arc<Transfer>>,
+    headers: HeaderMap,
+    body: Body,
+) -> HttpResult<StatusCode> {
+    let (_, attempt) = transfer.authorize(&headers, Some(Role::Send))?;
+    let fetch = attempt.fetch.as_ref().ok_or(StatusCode::FORBIDDEN)?;
+    let reservation = FetchReportReservation::start(fetch)?;
+    let result = attempt
+        .bounded(Role::Send, collect(body, transfer.plan_limit))
+        .await?;
     reservation.finish(result)
 }
 
@@ -911,12 +1432,21 @@ async fn serve_connection(stream: TcpStream, acceptor: TlsAcceptor, router: Rout
     let Ok(Ok(stream)) = time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
         return;
     };
+    let streaming = CancellationToken::new();
+    let router = router.layer(Extension(StreamingUpload(streaming.clone())));
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
         .with_upgrades();
-    let _ = time::timeout(HTTP_CONNECTION_TIMEOUT, connection).await;
+    tokio::pin!(connection);
+    tokio::select! {
+        biased;
+        // A validated large upload is bounded by its attempt instead of this
+        // generic connection timeout and closes the connection on completion.
+        () = streaming.cancelled() => { let _ = connection.await; }
+        _ = time::timeout(HTTP_CONNECTION_TIMEOUT, &mut connection) => {}
+    }
 }
 
 #[cfg(test)]
@@ -1318,6 +1848,366 @@ mod tests {
         )
         .await?;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        Ok(())
+    }
+
+    fn bootstrap() -> Result<EgressBootstrap> {
+        Ok(EgressBootstrap {
+            endpoint: "192.0.2.3:8446".parse()?,
+            server_name: "proxy.example".into(),
+            ca_pem: String::new(),
+            token: "a".repeat(64),
+        })
+    }
+
+    #[tokio::test]
+    async fn resolve_bootstrap_is_one_time_proxy_only_and_resolve_only_accepts_output() -> Result<()>
+    {
+        let (transfer, inputs, tickets) = setup()?;
+        let attempt = transfer.register_with_mode(
+            ATTEMPT,
+            &tickets,
+            &inputs,
+            Duration::from_secs(30),
+            AttemptMode::Resolve {
+                egress: bootstrap()?,
+            },
+        )?;
+        assert_eq!(attempt.upstream(), Upstream::Clean);
+        let router = transfer.router();
+        for (method, path, ticket, status) in [
+            (
+                Method::GET,
+                "/v1/egress",
+                &tickets.prepare,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::GET,
+                "/v1/egress",
+                &tickets.send,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::HEAD,
+                "/v1/egress",
+                &tickets.proxy,
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (Method::GET, "/v1/egress", &tickets.proxy, StatusCode::OK),
+            (Method::GET, "/v1/egress", &tickets.proxy, StatusCode::GONE),
+            (
+                Method::PUT,
+                "/v1/output",
+                &tickets.proxy,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::PUT,
+                "/v1/targets",
+                &tickets.send,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::PUT,
+                "/v1/downloads/archive.tar",
+                &tickets.send,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::PUT,
+                "/v1/fetch-report",
+                &tickets.send,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::PUT,
+                "/v1/output",
+                &tickets.send,
+                StatusCode::NO_CONTENT,
+            ),
+        ] {
+            let response = call(&router, method, path, Some(ticket), Body::from("{}")).await?;
+            assert_eq!(response.status(), status, "{path}");
+            if path == "/v1/egress" && status == StatusCode::OK {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let bytes = to_bytes(response.into_body(), EGRESS_BOOTSTRAP_LIMIT).await?;
+                let grant: EgressBootstrap = serde_json::from_slice(&bytes)?;
+                assert_eq!(grant.endpoint, bootstrap()?.endpoint);
+                assert_eq!(grant.token, "a".repeat(64));
+            }
+        }
+        assert!(attempt.results().is_none());
+        assert_eq!(attempt.resolve_output(), Some(Bytes::from_static(b"{}")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_stages_only_validated_downloads_within_bounds() -> Result<()> {
+        use obsr_storage_client::v1::encode_repr_digest;
+
+        let (transfer, inputs, tickets) = setup()?;
+        let staging = tempfile::tempdir()?;
+        let attempt = transfer.register_with_mode(
+            ATTEMPT,
+            &tickets,
+            &inputs,
+            Duration::from_secs(30),
+            AttemptMode::Fetch {
+                egress: bootstrap()?,
+                staging: DownloadStaging {
+                    directory: staging.path().to_owned(),
+                    file_limit: 4,
+                    total_limit: 5,
+                },
+                manifest: Bytes::from_static(br#"{"recipe":[]}"#),
+            },
+        )?;
+        assert_eq!(attempt.upstream(), Upstream::Clean);
+        let router = transfer.router();
+        let manifest = "/v1/fetch-manifest";
+        let report = "/v1/fetch-report";
+        for (method, path, role, status) in [
+            (
+                Method::GET,
+                manifest,
+                &tickets.proxy,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::GET,
+                manifest,
+                &tickets.send,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (Method::GET, manifest, &tickets.prepare, StatusCode::OK),
+            (
+                Method::PUT,
+                report,
+                &tickets.proxy,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::PUT,
+                "/v1/output",
+                &tickets.send,
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let response = call(&router, method, path, Some(role), Body::empty()).await?;
+            assert_eq!(response.status(), status, "{path}");
+            if status == StatusCode::OK {
+                assert_eq!(
+                    to_bytes(response.into_body(), 20).await?,
+                    r#"{"recipe":[]}"#
+                );
+            }
+        }
+        attempt.revoke_prepare();
+        assert_eq!(
+            call(
+                &router,
+                Method::GET,
+                manifest,
+                Some(&tickets.prepare),
+                Body::empty()
+            )
+            .await?
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let digest = encode_repr_digest(&Hasher::digest(b"abc").into());
+        let other_digest = encode_repr_digest(&Hasher::digest(b"xyz").into());
+        let nested = "/v1/downloads/uninative/archive%252f.tar";
+        let other = "/v1/downloads/other.tar";
+        let put = |path: &str,
+                   ticket: &str,
+                   body: &'static [u8],
+                   length: Option<u64>,
+                   digest: Option<&str>| {
+            let mut request = axum::http::Request::builder()
+                .method(Method::PUT)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {ticket}"));
+            if let Some(length) = length {
+                request = request.header(header::CONTENT_LENGTH, length);
+            }
+            if let Some(digest) = digest {
+                request = request.header("repr-digest", digest);
+            }
+            let body = Body::from_stream(stream::iter(
+                body.chunks(2)
+                    .map(|chunk| Ok::<_, io::Error>(Bytes::from_static(chunk))),
+            ));
+            request.body(body)
+        };
+        let send = tickets.send.as_str();
+        for (path, ticket, body, length, declared, status) in [
+            (
+                nested,
+                &tickets.proxy,
+                &b"abc"[..],
+                Some(3),
+                Some(digest.as_str()),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "/v1/downloads/nested%2f..%2foutside",
+                &tickets.send,
+                &b"abc"[..],
+                Some(3),
+                Some(digest.as_str()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/downloads/git2/archive.tar",
+                &tickets.send,
+                &b"abc"[..],
+                Some(3),
+                Some(digest.as_str()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/downloads/archive.tar.done",
+                &tickets.send,
+                &b"abc"[..],
+                Some(3),
+                Some(digest.as_str()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"abc"[..],
+                None,
+                Some(digest.as_str()),
+                StatusCode::LENGTH_REQUIRED,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"abc"[..],
+                Some(3),
+                None,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"abc"[..],
+                Some(3),
+                Some("invalid"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"abc"[..],
+                Some(5),
+                Some(digest.as_str()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"abc"[..],
+                Some(2),
+                Some(digest.as_str()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"ab"[..],
+                Some(3),
+                Some(digest.as_str()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"xyz"[..],
+                Some(3),
+                Some(digest.as_str()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"abc"[..],
+                Some(3),
+                Some(digest.as_str()),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"xyz"[..],
+                Some(3),
+                Some(digest.as_str()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                nested,
+                &tickets.send,
+                &b"xyz"[..],
+                Some(3),
+                Some(other_digest.as_str()),
+                StatusCode::CONFLICT,
+            ),
+            (
+                other,
+                &tickets.send,
+                &b"abc"[..],
+                Some(3),
+                Some(digest.as_str()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let request = put(path, ticket, body, length, declared)?;
+            assert_eq!(
+                router.clone().oneshot(request).await?.status(),
+                status,
+                "{path}"
+            );
+        }
+        assert!(attempt.fetch_results().is_none());
+        for expected in [StatusCode::NO_CONTENT, StatusCode::CONFLICT] {
+            assert_eq!(
+                call(&router, Method::PUT, report, Some(send), Body::from("{}"))
+                    .await?
+                    .status(),
+                expected
+            );
+        }
+        let empty_digest = encode_repr_digest(&Hasher::digest(b"").into());
+        assert_eq!(
+            router
+                .oneshot(put(other, send, b"", Some(0), Some(&empty_digest))?)
+                .await?
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let uploads = attempt.fetch_results().context("missing sealed report")?;
+        drop(attempt);
+        assert_eq!(uploads.report, "{}");
+        let name: LayerPath = "uninative/archive%2f.tar".parse()?;
+        let file = uploads
+            .downloads
+            .get(&name)
+            .context("missing nested download")?;
+        assert_eq!(file.size, 3);
+        assert_eq!(file.sha256.as_str(), hex::encode(Hasher::digest(b"abc")));
+        assert_eq!(tokio::fs::read(&file.path).await?, b"abc");
+        let directory = file
+            .path
+            .parent()
+            .context("missing staging directory")?
+            .to_owned();
+        assert_eq!(std::fs::read_dir(&directory)?.count(), 1);
+        drop(uploads);
+        assert!(!directory.exists());
         Ok(())
     }
 }

@@ -34,7 +34,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 use url::Url;
 
 use crate::{
-    BridgeSessionSpec, InterceptRule, PrivateOrigin, Proxy, SessionGrant, SessionSpec, Sessions,
+    BridgeSessionSpec, InterceptRule, ObservedOrigin, PrivateOrigin, Proxy, SessionGrant,
+    SessionSpec, Sessions,
     address::{AddressPolicy, destinations},
     bridge::BATCH_REQUEST_BYTES,
     intercept::allows_path,
@@ -201,6 +202,9 @@ async fn observe(
         "/release/redirect" => Response::builder()
             .status(302)
             .header("Location", "/other.git/info/refs?service=git-upload-pack"),
+        "/protected-sibling/file" if !parts.headers.contains_key("authorization") => {
+            Response::builder().status(401)
+        }
         _ => Response::builder().status(200),
     };
     let payload = if path == "/repo.git/info/lfs/objects/batch" {
@@ -300,6 +304,149 @@ fn bridge_private(host: &str, root: String) -> PrivateOrigin {
         cidrs: vec!["10.42.0.0/16".parse().expect("fixture CIDR")],
         ca_bundle: root,
     }
+}
+
+#[tokio::test]
+async fn fetch_enforces_read_only_scopes_and_reports_authorized_origins() {
+    let mut tasks = JoinSet::new();
+    let (upstream, root, mut observed) = upstream(&mut tasks, GIT_HOST).await;
+    let sessions = Sessions::default();
+    let git = Url::parse("https://git.example").unwrap();
+    let grant = sessions
+        .create_fetch(
+            SessionSpec {
+                tunnels: vec![git.clone(), Url::parse("https://assets.example").unwrap()],
+                intercepts: vec![InterceptRule {
+                    origin: git,
+                    path_prefix: "/repo.git".into(),
+                    authorization: AUTHORIZATION.into(),
+                }],
+                private_origins: vec![bridge_private(GIT_HOST, root)],
+                lifetime: LIFETIME,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    let logical = SocketAddr::from(([10, 42, 0, 2], 443));
+    let (proxy, ca) = proxy(
+        &mut tasks,
+        sessions.clone(),
+        move |host, _| match host {
+            GIT_HOST => Ok(vec![logical]),
+            ASSET_HOST => Err(io::ErrorKind::NotFound.into()),
+            _ => panic!("unapproved destination reached DNS"),
+        },
+        vec![(logical, upstream)],
+    )
+    .await;
+
+    for (authority, expected) in [("assets.example:443", "502"), ("other.example:443", "403")] {
+        let (status, _) = connect(proxy, &ca, authority, Some(("obsr", &grant.token))).await;
+        assert!(
+            status.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "{status}"
+        );
+    }
+    for (method, path, status, authorization) in [
+        ("GET", "/repo.git-extra/dist.tar", "200", None),
+        ("GET", "/protected-sibling/file", "401", None),
+        ("HEAD", "/repo.git/dist.tar", "200", Some(AUTHORIZATION)),
+        (
+            "GET",
+            "/repo.git/info/refs?service=git-upload-pack",
+            "200",
+            Some(AUTHORIZATION),
+        ),
+        ("GET", "/repo.git-extra/index", "200", None),
+    ] {
+        let response = request(
+            proxy,
+            &ca,
+            &grant,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: git.example\r\n\
+                 Authorization: caller-credential\r\nCookie: caller-session\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let sent = observed.try_recv().expect("observed fetch request");
+        assert_eq!(
+            sent.headers
+                .get("authorization")
+                .map(|h| h.to_str().unwrap()),
+            authorization
+        );
+        assert!(!sent.headers.contains_key("cookie"));
+    }
+    let response = request(
+        proxy,
+        &ca,
+        &grant,
+        "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: git.example\r\n\
+         Content-Length: 4\r\n\r\n0000",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let sent = observed.try_recv().expect("observed upload-pack");
+    assert_eq!(sent.headers["authorization"], AUTHORIZATION);
+    assert_eq!(
+        sent.headers["content-type"],
+        "application/x-git-upload-pack-request"
+    );
+    assert_eq!(sent.body.as_ref(), b"0000");
+
+    for (method, path, status) in [
+        ("GET", "/repo.git/%2e%2e/other.git", "403"),
+        ("GET", "/repo.git/sub%2Fdirectory", "403"),
+        ("GET", "//git.example/repo.git", "403"),
+        ("GET", "/repo.git/refs;params", "403"),
+        ("GET", "/repo.git/info/refs?service=git-receive-pack", "403"),
+        (
+            "GET",
+            "/other.git/info/refs?service=git-receive-pack",
+            "403",
+        ),
+        ("POST", "/repo.git/git-receive-pack", "403"),
+        ("POST", "/repo.git/other", "403"),
+        ("PUT", "/repo.git/dist.tar", "405"),
+    ] {
+        let response = request(
+            proxy,
+            &ca,
+            &grant,
+            &format!("{method} {path} HTTP/1.1\r\nHost: git.example\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{path}: {response}"
+        );
+    }
+    assert!(
+        observed.try_recv().is_err(),
+        "denials did not reach upstream"
+    );
+
+    assert_eq!(
+        sessions.revoke(&grant.id),
+        [
+            ObservedOrigin {
+                host: ASSET_HOST.into(),
+                port: 443,
+                credentialed: false,
+            },
+            ObservedOrigin {
+                host: GIT_HOST.into(),
+                port: 443,
+                credentialed: true,
+            },
+        ]
+    );
+    assert!(sessions.revoke(&grant.id).is_empty());
 }
 
 #[tokio::test]
