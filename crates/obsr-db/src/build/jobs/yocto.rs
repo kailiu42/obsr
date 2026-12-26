@@ -9,14 +9,14 @@ pub use claim::{YoctoClaim, YoctoDomainCaps, YoctoDomainRef, YoctoPricedCandidat
 pub use commit::YoctoCommit;
 
 use futures_util::TryStreamExt as _;
-use obsr_model::types::{JobId, LeaseId, Sha256};
+use obsr_model::types::{JobId, LeaseId, MultibuildName, Sha256};
 use obsr_model::yocto::{YoctoJobMode, YoctoJobSpec};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgTransaction};
 
 use super::{
-    BuildError, BuildJobState, CancelMode, JobAttempt, PgBuildJobs, SchedulerEpoch, Target,
-    from_db_attempt, from_db_lease, job_write, notify_job,
+    BuildError, BuildJobState, CancelMode, CancelOutcome, JobAttempt, PgBuildJobs, SchedulerEpoch,
+    Target, cancel_locked, from_db_attempt, from_db_lease, job_write, notify_job,
 };
 
 /// Scheduler input for a Yocto job with no source-package owner or buildinfo XML.
@@ -77,6 +77,77 @@ pub struct FinishedYoctoImport {
 }
 
 impl PgBuildJobs {
+    /// Cancels the expected scheduled, dispatched, or building Yocto attempt.
+    ///
+    /// Use a `READ COMMITTED` transaction. The row lock serializes with
+    /// [`Self::commit_yocto_result`] so that a committed result is not discarded.
+    /// Returns `None` without writing if the attempt is no longer live or the
+    /// job does not match the target or optional pinned unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Fenced`] for a stale epoch, mismatched epoch
+    /// architecture, or invalid job token, or an error if cancellation fails.
+    pub async fn cancel_yocto(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        target: &Target,
+        job: JobAttempt,
+        unit: Option<&MultibuildName>,
+        mode: CancelMode,
+    ) -> Result<Option<CancelOutcome>, BuildError> {
+        epoch.fence_arch(tx, &target.arch).await?;
+        let (id, attempt) = job.db()?;
+        let row = sqlx::query!(
+            "SELECT attempt, state, cancel_mode FROM build_jobs
+             WHERE id = $1 AND repository_id = $2 AND arch = $3 AND kind = 'yocto_build'
+             FOR UPDATE",
+            id,
+            target.repository_id,
+            target.arch.as_str(),
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if row.attempt != attempt
+            || !matches!(
+                BuildJobState::parse(&row.state)?,
+                BuildJobState::Scheduled | BuildJobState::Dispatched | BuildJobState::Building
+            )
+        {
+            return Ok(None);
+        }
+        if let Some(unit) = unit {
+            let pinned = sqlx::query_scalar!(
+                r#"SELECT EXISTS (
+                    SELECT 1 FROM yocto_job_units WHERE job_id = $1 AND unit = $2
+                ) AS "pinned!""#,
+                id,
+                unit.as_str(),
+            )
+            .fetch_one(&mut **tx)
+            .await?;
+            if !pinned {
+                return Ok(None);
+            }
+        }
+        let outcome = cancel_locked(
+            tx,
+            (id, attempt),
+            &row.state,
+            row.cancel_mode.as_deref(),
+            mode,
+        )
+        .await?;
+        if outcome == CancelOutcome::Cancelled {
+            notify_job(tx, target.arch.as_str(), false).await?;
+        }
+        Ok(Some(outcome))
+    }
+
     /// Schedules a typed Yocto job within the caller's transaction.
     ///
     /// The caller must hold the target's wave lock and persist plan membership in
