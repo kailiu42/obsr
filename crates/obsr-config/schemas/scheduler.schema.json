@@ -268,11 +268,78 @@
         "solv_cache_dir": {
           "description": "Local directory for cached solver metadata.",
           "type": "string"
+        },
+        "yocto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchedulerYoctoConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Yocto scheduling and plan retrieval. Omit to disable."
         }
       },
       "required": [
         "arch",
         "solv_cache_dir"
+      ],
+      "type": "object"
+    },
+    "SchedulerYoctoConfig": {
+      "additionalProperties": false,
+      "description": "Cachestore and executor settings for Yocto scheduling.",
+      "properties": {
+        "autorev_interval_secs": {
+          "default": 900,
+          "description": "Default AUTOREV polling interval in seconds; 0 disables polling.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "autorev_overrides": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "default": {},
+          "description": "Per-repository interval in seconds, keyed by project/repository; 0 disables polling.",
+          "type": "object"
+        },
+        "ca_file": {
+          "description": "Cache CA bundle in PEM format; defaults to the platform trust roots.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "Dedicated cachestore HTTPS origin.",
+          "format": "uri",
+          "type": "string"
+        },
+        "kirkstone": {
+          "$ref": "#/$defs/YoctoExecutorConfig",
+          "description": "Trusted Kirkstone executor and OE-Core source snapshot."
+        },
+        "scarthgap": {
+          "$ref": "#/$defs/YoctoExecutorConfig",
+          "description": "Trusted Scarthgap executor and OE-Core source snapshot."
+        },
+        "token_file": {
+          "description": "Projected service token file; defaults to the scheduler's storage credential.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "endpoint",
+        "kirkstone",
+        "scarthgap"
       ],
       "type": "object"
     },
@@ -301,6 +368,39 @@
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "YoctoExecutorConfig": {
+      "additionalProperties": false,
+      "description": "Pinned executor image and the matching OE-Core tree shipped inside it.",
+      "properties": {
+        "core_commit": {
+          "description": "Git commit of the OE-Core source tree bundled in the executor image.",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "type": "string"
+        },
+        "core_project": {
+          "description": "Source project owning the OE-Core snapshot.",
+          "type": "string"
+        },
+        "core_snapshot_id": {
+          "description": "Database ID of the OE-Core source snapshot.",
+          "format": "int64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "digest": {
+          "description": "OCI image digest in sha256:hex form.",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "digest",
+        "core_project",
+        "core_snapshot_id",
+        "core_commit"
+      ],
       "type": "object"
     }
   },

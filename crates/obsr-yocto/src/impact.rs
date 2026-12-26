@@ -2,15 +2,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
+    io::Write,
 };
 
 use obsr_model::{
     types::{MultibuildName, Sha256},
     yocto::{YoctoChangeOrigin, YoctoDirectCause, YoctoPackageKind, YoctoPlanUnit},
 };
-use sha2::{Digest, Sha256 as Sha256Digest};
 
+use crate::digest::DigestWriter;
 use crate::plan::{TargetResolution, ValidatedPlan};
 
 #[cfg(test)]
@@ -22,16 +22,10 @@ mod tests;
 /// fields. Duplicate pairs, if present, are preserved.
 #[must_use]
 pub fn canonical_signature(tasks: &[(&str, &str)]) -> Sha256 {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut writer = DigestWriter(Sha256Digest::new());
+    let mut writer = DigestWriter::default();
     write_canonical(&mut writer, tasks)
         .expect("serializing string pairs into a digest is infallible");
-    let mut hex = String::with_capacity(64);
-    for byte in writer.0.finalize() {
-        hex.push(char::from(HEX[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    hex.try_into().expect("SHA-256 encoded as lowercase hex")
+    writer.finish()
 }
 
 fn write_canonical(writer: impl Write, tasks: &[(&str, &str)]) -> serde_json::Result<()> {
@@ -41,19 +35,6 @@ fn write_canonical(writer: impl Write, tasks: &[(&str, &str)]) -> serde_json::Re
         let mut sorted = tasks.to_vec();
         sorted.sort_unstable();
         serde_json::to_writer(writer, &sorted)
-    }
-}
-
-struct DigestWriter(Sha256Digest);
-
-impl Write for DigestWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 

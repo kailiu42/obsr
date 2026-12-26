@@ -25,6 +25,7 @@ pub use pesign::PesignPolicy;
 pub use publisher::{PublisherConfig, PublisherSettings};
 pub use scheduler::{
     BuildInfoAuthConfig, BuildInfoServerConfig, SchedulerConfig, SchedulerSettings,
+    SchedulerYoctoConfig, YoctoExecutorConfig,
 };
 pub use signer::{KeyBackend, SignerAuthConfig, SignerConfig, SignerSettings};
 pub use storage::{

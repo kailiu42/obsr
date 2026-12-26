@@ -1,15 +1,19 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use obsr_model::scm::CommitSha;
+use obsr_model::types::{ProjectName, Prp, Sha256};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
+use url::Url;
 
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
     sections::{
         BUILDINFO_AUDIENCE, DatabaseConfig, Duration, LogConfig, ProbesConfig, RedisConfig,
-        SIGNER_AUDIENCE, STORAGE_AUDIENCE, TokenReviewConfig, default_cache_ttl,
+        SIGNER_AUDIENCE, STORAGE_AUDIENCE, TokenReviewConfig, default_cache_ttl, validate_base_url,
         validate_service_auth,
     },
 };
@@ -56,10 +60,15 @@ pub struct SchedulerSettings {
     pub solv_cache_dir: PathBuf,
     /// On-demand `_buildinfo` RPC. Omit to disable the listener on this replica.
     pub buildinfo: Option<BuildInfoServerConfig>,
+    /// Yocto scheduling and plan retrieval. Omit to disable.
+    pub yocto: Option<SchedulerYoctoConfig>,
 }
 
 impl Validate for SchedulerSettings {
     fn validate(&self, issues: &mut ValidationIssues) {
+        if let Some(yocto) = &self.yocto {
+            yocto.validate(issues);
+        }
         let Some(server) = &self.buildinfo else {
             return;
         };
@@ -79,6 +88,96 @@ impl Validate for SchedulerSettings {
             );
         }
     }
+}
+
+/// Cachestore and executor settings for Yocto scheduling.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SchedulerYoctoConfig {
+    /// Dedicated cachestore HTTPS origin.
+    pub endpoint: Url,
+    /// Cache CA bundle in PEM format; defaults to the platform trust roots.
+    pub ca_file: Option<PathBuf>,
+    /// Projected service token file; defaults to the scheduler's storage credential.
+    pub token_file: Option<PathBuf>,
+    /// Trusted Kirkstone executor and OE-Core source snapshot.
+    pub kirkstone: YoctoExecutorConfig,
+    /// Trusted Scarthgap executor and OE-Core source snapshot.
+    pub scarthgap: YoctoExecutorConfig,
+    /// Default AUTOREV polling interval in seconds; 0 disables polling.
+    #[serde(default = "default_autorev_interval_secs")]
+    pub autorev_interval_secs: u64,
+    /// Per-repository interval in seconds, keyed by project/repository; 0 disables polling.
+    #[serde(default)]
+    #[schemars(with = "BTreeMap<String, u64>")]
+    pub autorev_overrides: BTreeMap<Prp, u64>,
+}
+
+impl Validate for SchedulerYoctoConfig {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        const ENDPOINT: &str = "scheduler.yocto.endpoint";
+        validate_base_url(&self.endpoint, ENDPOINT, true, issues);
+        if self.endpoint.path() != "/" {
+            issues.add(ENDPOINT, "must use the root path");
+        }
+        for (path, file) in [
+            ("scheduler.yocto.ca_file", &self.ca_file),
+            ("scheduler.yocto.token_file", &self.token_file),
+        ] {
+            if file.as_ref().is_some_and(|file| !file.is_absolute()) {
+                issues.add(path, "must be an absolute path");
+            }
+        }
+        for (path, executor) in [
+            (
+                "scheduler.yocto.kirkstone.core_snapshot_id",
+                &self.kirkstone,
+            ),
+            (
+                "scheduler.yocto.scarthgap.core_snapshot_id",
+                &self.scarthgap,
+            ),
+        ] {
+            if executor.core_snapshot_id < 1 {
+                issues.add(path, "must be positive");
+            }
+        }
+    }
+}
+
+/// Pinned executor image and the matching OE-Core tree shipped inside it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct YoctoExecutorConfig {
+    /// OCI image digest in sha256:hex form.
+    #[serde(deserialize_with = "deserialize_image_digest")]
+    #[schemars(with = "String", regex(pattern = r"^sha256:[0-9a-f]{64}$"))]
+    pub digest: Sha256,
+    /// Source project owning the OE-Core snapshot.
+    #[schemars(with = "String")]
+    pub core_project: ProjectName,
+    /// Database ID of the OE-Core source snapshot.
+    #[schemars(extend("minimum" = 1))]
+    pub core_snapshot_id: i64,
+    /// Git commit of the OE-Core source tree bundled in the executor image.
+    #[schemars(with = "String", regex(pattern = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"))]
+    pub core_commit: CommitSha,
+}
+
+const fn default_autorev_interval_secs() -> u64 {
+    900
+}
+
+fn deserialize_image_digest<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Sha256, D::Error> {
+    let digest = String::deserialize(deserializer)?;
+    digest
+        .strip_prefix("sha256:")
+        .and_then(|hex| hex.parse().ok())
+        .ok_or_else(|| D::Error::custom("expected sha256: followed by 64 lowercase hex digits"))
 }
 
 /// Scheduler RPC for on-demand build information.

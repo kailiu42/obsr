@@ -1,6 +1,6 @@
 //! Durable outbox processing and translation to scheduler lookat priorities.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::num::NonZeroU32;
 
 use anyhow::{Context as _, Result};
@@ -13,12 +13,15 @@ use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpda
 use obsr_db::build::scheduling::list_target_jobs;
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::events::{Event as OutboxEvent, EventConsumer};
+use obsr_db::source::meta::RepositoryPathKind;
+use obsr_db::yocto::config;
 use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
-    ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1, RepoScanV1, RepoWipeV1,
-    SourceChangedV1, SourceServiceChangedV1,
+    LayerSyncedV1, ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1,
+    RepoScanV1, RepoWipeV1, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
 };
 use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
+use obsr_model::yocto::YoctoConfig;
 use sqlx::{Connection as _, PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
 
@@ -41,6 +44,7 @@ const KINDS: [&str; 8] = [
 ];
 const SERVICE_KINDS: [&str; 1] = [SourceServiceChangedV1::TYPE];
 const TRANSFER_KINDS: [&str; 1] = [ArtifactTransferredV1::TYPE];
+const YOCTO_KINDS: [&str; 2] = [LayerSyncedV1::TYPE, YoctoConfigChangedV1::TYPE];
 
 pub(crate) async fn consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
     let kinds = KINDS.map(str::to_owned);
@@ -65,6 +69,11 @@ pub(crate) async fn transfer_consumer(pool: &PgPool, arch: &Arch) -> Result<Even
         Some(&kinds),
     )
     .await?)
+}
+
+pub(crate) async fn yocto_consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
+    let kinds = YOCTO_KINDS.map(str::to_owned);
+    Ok(EventConsumer::register(pool, &format!("scheduler:{arch}:yocto:v1"), Some(&kinds)).await?)
 }
 
 pub(crate) async fn process_batch(
@@ -116,6 +125,102 @@ pub(crate) async fn process_transfer_batch(
         TRANSFER_KINDS,
     )
     .await
+}
+
+pub(crate) async fn process_yocto_batch(
+    consumer: &EventConsumer,
+    epoch: &SchedulerEpoch,
+    state: &ArchState,
+    queue: &mut Lookat,
+) -> Result<bool> {
+    let mut batch = consumer
+        .begin(BATCH_SIZE)
+        .await
+        .context("read scheduler Yocto outbox")?;
+    let has_more = batch.events().len() == BATCH_SIZE.get() as usize;
+    let mut counts = [0_u64; YOCTO_KINDS.len()];
+    let mut wake = BTreeSet::new();
+    if !batch.events().is_empty() {
+        let (records, conn) = batch.parts();
+        let mut tx = conn.begin().await?;
+        epoch.fence(&mut tx).await?;
+        let mut synced = BTreeSet::new();
+        for record in records {
+            match decode(record) {
+                Some(Event::LayerSyncedV1(event)) => {
+                    synced.insert(event.project);
+                    counts[0] += 1;
+                }
+                Some(Event::YoctoConfigChangedV1(event)) => {
+                    wake.extend(state.repositories(&event.project, None));
+                    counts[1] += 1;
+                }
+                _ => {}
+            }
+        }
+        if !synced.is_empty() {
+            wake_layer_referrers(&mut tx, state, &synced, &mut wake).await?;
+        }
+        tx.commit().await?;
+    }
+    batch
+        .commit()
+        .await
+        .context("acknowledge scheduler Yocto outbox")?;
+    // These events prompt reconciliation, not legacy PRPA invalidation.
+    for id in wake {
+        queue.wake(id, Priority::High);
+    }
+    for (kind, count) in YOCTO_KINDS.into_iter().zip(counts) {
+        if count != 0 {
+            metrics::counter!("obsr_scheduler_events_total", "kind" => kind).increment(count);
+        }
+    }
+    Ok(has_more)
+}
+
+async fn wake_layer_referrers(
+    conn: &mut PgConnection,
+    state: &ArchState,
+    synced: &BTreeSet<ProjectName>,
+    wake: &mut BTreeSet<i64>,
+) -> Result<()> {
+    let mut bitbake_matches = BTreeMap::new();
+    for (&id, target) in &state.targets {
+        if wake.contains(&id) {
+            continue;
+        }
+        // Do not walk transitive repository paths or treat hostsystems as layers.
+        if target.paths.iter().any(|path| {
+            path.kind == RepositoryPathKind::Path && synced.contains(path.target.project())
+        }) {
+            wake.insert(id);
+            continue;
+        }
+        let uses_synced_bitbake = match bitbake_matches.entry(target.project_id) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                // The event is a wakeup, not evidence of a current input.
+                let matches = match config::get(conn, target.project_id, None)
+                    .await
+                    .with_context(|| format!("read live Yocto config for {}", target.project))?
+                {
+                    Some(revision) => {
+                        let config = YoctoConfig::parse(&revision.content).with_context(|| {
+                            format!("parse live Yocto config for {}", target.project)
+                        })?;
+                        synced.contains(&config.bitbake.project)
+                    }
+                    None => false,
+                };
+                *entry.insert(matches)
+            }
+        };
+        if uses_synced_bitbake {
+            wake.insert(id);
+        }
+    }
+    Ok(())
 }
 
 async fn process<const N: usize>(
@@ -429,6 +534,16 @@ async fn apply(
                 .filter(|&id| event.repository_id.is_none_or(|expected| expected == id))
                 .collect();
             for id in ids {
+                let target = &state.targets[&id];
+                if let Some(project) =
+                    obsr_db::yocto::projects::by_project(tx, target.project_id).await?
+                {
+                    if project.role == obsr_model::yocto::YoctoRole::Composition {
+                        obsr_db::yocto::plans::request(tx, &target.target).await?;
+                        queue.wake(id, Priority::High);
+                    }
+                    continue;
+                }
                 queue.push(id, Priority::High);
                 dirty.insert(id);
                 let cleared = state.update_state(id, |previous| {
@@ -708,21 +823,31 @@ mod tests {
         PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
     };
     use obsr_db::events::{EventConsumer, NewEvent, append};
+    use obsr_db::source::meta::{RepositoryPathKind, RepositoryPathSpec, RepositorySpec};
     use obsr_db::source::packages::{PackageRepository, PgPackages};
+    use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
     use obsr_db::source::revisions::{
         NewRevision, PgSources, PseudoEntry, SourceRepository, TreeEntry,
     };
+    use obsr_db::storage::{
+        NewStorageShard, PgStorageShards, ShardDefault, ShardKind as DbShardKind,
+        StorageShardRepository,
+    };
     use obsr_db::testing::TestDb;
+    use obsr_db::yocto::config::{self, NewYoctoConfig};
+    use obsr_db::yocto::projects::install_role;
     use obsr_model::events::{
-        AbortMode, BuildFinishedV1, Event, EventPayload, ProjectChange, ProjectChangedV1,
-        RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1, RepoScanV1, RepoWipeV1,
-        SourceChange, SourceChangedV1, SourceServiceChangedV1,
+        AbortMode, BuildFinishedV1, Event, EventPayload, LayerSyncedV1, ProjectChange,
+        ProjectChangedV1, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1,
+        RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1, SourceServiceChangedV1,
+        YoctoConfigChangedV1,
     };
     use obsr_model::service::{ServiceMark, ServiceRunId};
     use obsr_model::types::{
-        Attempt, BuildOutcome, JobId, MultibuildName, PackageCode, PackageName, ProjectName,
-        RepoStateCode, Rev,
+        Attempt, BuildOutcome, JobId, MultibuildName, PackageCode, PackageName, ProjectName, Prp,
+        RepoName, RepoStateCode, Rev,
     };
+    use obsr_model::yocto::YoctoRole;
     use obsr_solv::Pool;
     use obsr_storage_client::{
         CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId,
@@ -734,13 +859,148 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     use super::{
-        apply, clear_exhaustion, consumer, process_batch, process_service_batch, service_consumer,
+        apply, clear_exhaustion, consumer, process_batch, process_service_batch,
+        process_yocto_batch, service_consumer, yocto_consumer,
     };
     use crate::checker::Checker;
     use crate::core::lookat::{Lookat, Priority};
     use crate::runtime::fixtures::{Fixture, SRCMD5, empty_storage};
     use crate::state::ArchState;
     use crate::status::BuildAverage;
+
+    #[tokio::test]
+    async fn yocto_events_wake_current_referrers_without_dirtying() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let mut tx = pool.begin().await?;
+        for kind in [DbShardKind::Src, DbShardKind::Repo] {
+            PgStorageShards
+                .register_shard(
+                    &mut tx,
+                    NewStorageShard {
+                        kind,
+                        name: "main",
+                        internal_url: "https://shard.test",
+                        external_url: "https://shard.test",
+                        default: ShardDefault::Promote,
+                    },
+                )
+                .await?;
+        }
+        let repo: RepoName = "standard".parse()?;
+        let composition: ProjectName = "Composition".parse()?;
+        let mut composition_revision = 0;
+        for (name, path) in [
+            ("Direct", Some((RepositoryPathKind::Path, "Project"))),
+            ("Indirect", Some((RepositoryPathKind::Path, "Direct"))),
+            ("Host", Some((RepositoryPathKind::HostSystem, "Project"))),
+            ("Composition", None),
+        ] {
+            let project = PgProjects.create(&mut tx, &name.parse()?).await?;
+            let mut meta = ProjectMetaSpec::default();
+            meta.children.repositories.push(RepositorySpec {
+                name: repo.clone(),
+                rebuild: None,
+                block: None,
+                linked_build: None,
+                paths: match path {
+                    Some((kind, source)) => vec![RepositoryPathSpec {
+                        kind,
+                        target: Prp::new(source.parse()?, repo.clone()),
+                    }],
+                    None => Vec::new(),
+                },
+                architectures: vec![fixture.epoch.arch.clone()],
+            });
+            PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+            if project.name == composition {
+                install_role(&mut tx, project.id, YoctoRole::Composition).await?;
+                for bitbake in ["Project", "BitBake"] {
+                    let yaml = format!(
+                        "version: 1\nrelease: kirkstone\nbitbake: {{ project: {bitbake} }}\n\
+                         distro: poky\nrepositories: {{ standard: {{ machine: raspberrypi5 }} }}\n\
+                         targets: [core-image-minimal]\n"
+                    );
+                    composition_revision = config::commit(
+                        &mut tx,
+                        project.id,
+                        NewYoctoConfig {
+                            content: &yaml,
+                            user_login: &"alice".parse()?,
+                            comment: None,
+                        },
+                    )
+                    .await?
+                    .rev;
+                }
+            }
+        }
+        let clean = PrpaStateUpdate {
+            state: RepoStateCode::Finished,
+            details: None,
+            dirty: false,
+            packstatus: PackStatusSnapshot {
+                format: 1,
+                packages: BTreeMap::new(),
+            },
+            lastcheck: None,
+        };
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        for target in state.targets.values() {
+            PgPrpaState
+                .store_if_changed(&mut tx, &fixture.epoch, &target.target, &clean)
+                .await?;
+        }
+        tx.commit().await?;
+
+        let consumer = yocto_consumer(pool, &fixture.epoch.arch).await?;
+        let mut queue = Lookat::default();
+        let composition_id = state
+            .repositories(&composition, None)
+            .next()
+            .context("composition repository")?;
+        let direct_id = state
+            .repositories(&"Direct".parse()?, None)
+            .next()
+            .context("directly referring repository")?;
+        append_event(
+            pool,
+            &consumer,
+            &YoctoConfigChangedV1::new(composition, composition_revision),
+        )
+        .await?;
+        process_yocto_batch(&consumer, &fixture.epoch, &state, &mut queue).await?;
+        assert_eq!(queue.pop(0), Some(composition_id));
+        assert_eq!(queue.pop(0), None);
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        for (source, expected) in [("Project", direct_id), ("BitBake", composition_id)] {
+            append_event(
+                pool,
+                &consumer,
+                &LayerSyncedV1::new(source.parse()?, commit.parse()?, 1),
+            )
+            .await?;
+            process_yocto_batch(&consumer, &fixture.epoch, &state, &mut queue).await?;
+            assert_eq!(queue.pop(0), Some(expected));
+            assert_eq!(queue.pop(0), None);
+        }
+
+        let mut conn = pool.acquire().await?;
+        for id in [direct_id, composition_id] {
+            let stored = PgPrpaState
+                .load(&mut conn, &state.targets[&id].target)
+                .await?
+                .context("persisted state for woken repository")?;
+            assert_eq!(stored.content, clean);
+        }
+        drop(conn);
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn completion_wakes_an_exact_aggregate_dependent_on_another_architecture() -> Result<()> {

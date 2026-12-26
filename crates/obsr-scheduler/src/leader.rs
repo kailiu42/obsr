@@ -87,7 +87,14 @@ impl LeaderSession {
 }
 
 pub(crate) fn build_error(error: &anyhow::Error) -> Option<&BuildError> {
-    error.chain().find_map(|cause| cause.downcast_ref())
+    error.chain().find_map(|cause| {
+        cause.downcast_ref().or_else(|| {
+            match cause.downcast_ref::<obsr_db::yocto::plans::PlanError>() {
+                Some(obsr_db::yocto::plans::PlanError::Scheduler(error)) => Some(error),
+                _ => None,
+            }
+        })
+    })
 }
 
 #[cfg(test)]
