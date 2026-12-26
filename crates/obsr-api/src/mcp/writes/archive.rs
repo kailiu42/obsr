@@ -12,7 +12,9 @@ use obsr_model::types::{PackageName, ProjectName};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Dispatch, Identity, WriteCall, confirm, invalid};
+use super::{
+    Dispatch, Identity, WriteCall, conditional::with_tag, confirm, invalid, missing_target,
+};
 use crate::{
     auth::Principal,
     authz::Denial,
@@ -47,13 +49,20 @@ pub(super) async fn execute(
     let renderer = &MetadataRenderer;
     let result = if call.op.action == "delete_package" {
         let package: PackageName = call.param("package")?.parse().map_err(|_| invalid())?;
-        let authorized = authorize_delete_package(app, &subject, &project, &package).await?;
+        let authorized = match authorize_delete_package(app, &subject, &project, &package).await {
+            Ok(authorized) => authorized,
+            Err(error) => return Err(missing_target(state, identity, &call, error).await),
+        };
         let target = authorized.target();
         scm::ensure_writable_in(&mut lock, target.project_id, Some(target.id)).await?;
-        let preview = app
+        let preview = match app
             .sources
             .preview_package_archive(&project, &package, renderer)
-            .await?;
+            .await
+        {
+            Ok(preview) => preview,
+            Err(error) => return Err(missing_target(state, identity, &call, error.into()).await),
+        };
         if preview.id != target.id || preview.project_id != target.project_id {
             return Ok(stale());
         }
@@ -79,11 +88,18 @@ pub(super) async fn execute(
             .delete_package_if_unchanged(&project, &package, &condition, options, renderer)
             .await
     } else {
-        let authorized = authorize_delete_project(app, &subject, &project).await?;
-        let preview = app
+        let authorized = match authorize_delete_project(app, &subject, &project).await {
+            Ok(authorized) => authorized,
+            Err(error) => return Err(missing_target(state, identity, &call, error).await),
+        };
+        let preview = match app
             .sources
             .preview_project_archive(&project, renderer)
-            .await?;
+            .await
+        {
+            Ok(preview) => preview,
+            Err(error) => return Err(missing_target(state, identity, &call, error.into()).await),
+        };
         if preview.id != authorized.target().id {
             return Ok(stale());
         }
@@ -154,13 +170,15 @@ async fn check_and_confirm(
     // On a confirmation retry the prior tag is part of the digest; a changed
     // tag must produce a new preview instead of executing against the old one.
     if call.confirmation_id.is_none() && call.condition()? != current {
-        return Ok(Some(
+        return with_tag(
             (
                 StatusCode::PRECONDITION_FAILED,
-                Json(json!({"code":"precondition_failed","current_revision":current})),
+                Json(json!({"code":"precondition_failed"})),
             )
                 .into_response(),
-        ));
+            current,
+        )
+        .map(Some);
     }
     let result = confirm(
         state,
@@ -172,10 +190,13 @@ async fn check_and_confirm(
         Some(current),
     )
     .await?;
-    if result.is_none() && call.condition()? != current {
-        return Ok(Some(stale()));
+    match result {
+        Some(reply) if reply.status() == StatusCode::PRECONDITION_FAILED => {
+            with_tag(reply, current).map(Some)
+        }
+        None if call.condition()? != current => with_tag(stale(), current).map(Some),
+        result => Ok(result),
     }
-    Ok(result)
 }
 
 fn stale() -> Response {

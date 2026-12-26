@@ -1,8 +1,8 @@
 use obsr_model::types::GlobalRole;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use serde_json::{Value, json};
 
-use super::{Fixture, RO_AUDIENCE, RW_AUDIENCE};
+use super::{Fixture, RO_AUDIENCE, RW_AUDIENCE, writes::assert_stale_revision};
 
 async fn write(
     fixture: &Fixture,
@@ -10,10 +10,28 @@ async fn write(
     token: &str,
     tool: &str,
     action: &str,
-    mut args: Value,
+    args: Value,
 ) -> StatusCode {
+    let response = write_request(fixture, client, token, tool, action, args).await;
+    let status = response.status();
+    assert!(
+        status.is_success() || status == StatusCode::PRECONDITION_FAILED,
+        "{action}: {status} {}",
+        response.text().await.expect("write result")
+    );
+    status
+}
+
+async fn write_request(
+    fixture: &Fixture,
+    client: &Client,
+    token: &str,
+    tool: &str,
+    action: &str,
+    mut args: Value,
+) -> Response {
     args["action"] = json!(action);
-    let response = client
+    client
         .post(format!(
             "{}/internal/mcp/v1/rw/write/{tool}/{action}",
             fixture.url
@@ -22,14 +40,7 @@ async fn write(
         .json(&args)
         .send()
         .await
-        .expect("internal write response");
-    let status = response.status();
-    assert!(
-        status.is_success() || status == StatusCode::PRECONDITION_FAILED,
-        "{action}: {status} {}",
-        response.text().await.expect("write result")
-    );
-    status
+        .expect("internal write response")
 }
 
 async fn read(fixture: &Fixture, client: &Client, token: &str, path: &str) -> Value {
@@ -63,20 +74,48 @@ async fn concurrent_attribute_replacements_do_not_both_use_the_same_revision() {
         "namespace": "Race", "name": "Value", "if_match": "\"0\"",
         "body": "<definition namespace=\"Race\" name=\"Value\"/>",
     });
+    let put_definition = |args| {
+        write_request(
+            &fixture,
+            &client,
+            &rw,
+            "obsr_meta_write",
+            "put_definition",
+            args,
+        )
+    };
+    let mut wrong = definition.clone();
+    wrong["if_match"] = json!("\"wrong\"");
+    assert_stale_revision(put_definition(wrong).await, "precondition_failed", "\"0\"").await;
     assert_eq!(
-        mutate("put_definition", definition.clone()).await,
+        put_definition(definition.clone()).await.status(),
         StatusCode::OK,
     );
-    assert_eq!(
-        mutate("put_definition", definition).await,
-        StatusCode::PRECONDITION_FAILED,
-    );
+    let definition_read = read(
+        &fixture,
+        &client,
+        &ro,
+        "obsr_meta_read/show_definition?namespace=Race&name=Value",
+    )
+    .await;
+    assert_stale_revision(
+        put_definition(definition).await,
+        "precondition_failed",
+        definition_read["revision"]
+            .as_str()
+            .expect("definition revision"),
+    )
+    .await;
 
     let path = "obsr_meta_read/show_project_attributes?project=home:alice:conditional";
     let initial = read(&fixture, &client, &ro, path).await;
     let revision = initial["revision"].as_str().expect("attribute revision");
     let replace = |value| {
-        mutate(
+        write_request(
+            &fixture,
+            &client,
+            &rw,
+            "obsr_meta_write",
             "replace_project_attributes",
             json!({
                 "project": "home:alice:conditional", "if_match": revision,
@@ -85,12 +124,20 @@ async fn concurrent_attribute_replacements_do_not_both_use_the_same_revision() {
         )
     };
     let (first, second) = tokio::join!(replace("first"), replace("second"));
-    let winner = match (first, second) {
-        (StatusCode::OK, StatusCode::PRECONDITION_FAILED) => "first",
-        (StatusCode::PRECONDITION_FAILED, StatusCode::OK) => "second",
+    let (winner, stale) = match (first.status(), second.status()) {
+        (StatusCode::OK, StatusCode::PRECONDITION_FAILED) => ("first", second),
+        (StatusCode::PRECONDITION_FAILED, StatusCode::OK) => ("second", first),
         statuses => panic!("expected one writer and one stale request, got {statuses:?}"),
     };
     let final_value = read(&fixture, &client, &ro, path).await;
+    assert_stale_revision(
+        stale,
+        "precondition_failed",
+        final_value["revision"]
+            .as_str()
+            .expect("attribute revision"),
+    )
+    .await;
     assert!(
         final_value["data"]["text"]
             .as_str()
@@ -98,17 +145,10 @@ async fn concurrent_attribute_replacements_do_not_both_use_the_same_revision() {
             .contains(&format!("<value>{winner}</value>"))
     );
 
-    let definition = read(
-        &fixture,
-        &client,
-        &ro,
-        "obsr_meta_read/show_definition?namespace=Race&name=Value",
-    )
-    .await;
     assert_eq!(
         mutate(
             "delete_definition",
-            json!({"namespace": "Race", "name": "Value", "if_match": definition["revision"]}),
+            json!({"namespace": "Race", "name": "Value", "if_match": definition_read["revision"]}),
         )
         .await,
         StatusCode::OK,

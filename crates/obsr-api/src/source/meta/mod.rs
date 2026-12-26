@@ -119,12 +119,14 @@ pub(crate) fn etag(content: &str) -> String {
 
 /// Compare the supplied strong ETag with the rendered document's current tag.
 pub(crate) fn check_match(expected: &HeaderValue, content: &str) -> Result<(), ApiError> {
-    if expected.as_bytes() != etag(content).as_bytes() {
+    let current = etag(content);
+    if expected.as_bytes() != current.as_bytes() {
         return Err(ApiError::new(
             StatusCode::PRECONDITION_FAILED,
             "precondition_failed",
             "Content has changed; reload before saving",
-        ));
+        )
+        .with_current_validator(HeaderValue::try_from(current).map_err(ApiError::internal)?));
     }
     Ok(())
 }
