@@ -9,7 +9,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    catalog::{DEV_DIAG, DIAG, Operation, Read},
+    catalog::{DEV_DIAG, DIAG, Operation, Read, Write},
     config::{Config, origin},
     protocol,
 };
@@ -18,8 +18,9 @@ use crate::{
 pub(crate) mod tests;
 
 const CONNECT: Duration = Duration::from_secs(2);
-const CALL: Duration = Duration::from_secs(15);
 const IO: Duration = Duration::from_secs(30);
+pub(crate) const CALL_BUDGET: Duration = Duration::from_secs(15);
+pub(crate) const UPLOAD_BUDGET: Duration = Duration::from_secs(30);
 const LEGACY_RESPONSE_LIMIT: usize = 64 * 1024;
 const BRIDGE_RESPONSE_LIMIT: usize = 68 * 1024;
 // JSON can double the size of a 64 KiB log by escaping quotes and backslashes.
@@ -31,20 +32,21 @@ enum ResponseFormat {
     Bridge { chunk: bool },
     Diagnostic,
     DevDiagnostic,
+    Write,
 }
 
 impl ResponseFormat {
     fn byte_limit(self) -> usize {
         match self {
             Self::Legacy => LEGACY_RESPONSE_LIMIT,
-            Self::Bridge { .. } | Self::Diagnostic => BRIDGE_RESPONSE_LIMIT,
+            Self::Bridge { .. } | Self::Diagnostic | Self::Write => BRIDGE_RESPONSE_LIMIT,
             Self::DevDiagnostic => DEV_RESPONSE_LIMIT,
         }
     }
 
     fn malformed(self) -> Failure {
         match self {
-            Self::Diagnostic | Self::DevDiagnostic => Failure::bad_gateway(),
+            Self::Diagnostic | Self::DevDiagnostic | Self::Write => Failure::bad_gateway(),
             _ => Failure::dependency(),
         }
     }
@@ -112,6 +114,41 @@ pub(crate) struct ReadResult {
     next_cursor: Option<String>,
     truncated: bool,
     trace_id: Option<String>,
+}
+
+pub(crate) struct WriteReply {
+    pub(crate) envelope: ReadResult,
+    pub(crate) status: StatusCode,
+    pub(crate) bytes: usize,
+    pub(crate) outcome_unknown: bool,
+}
+
+impl WriteReply {
+    pub(crate) fn outcome_unknown(status: StatusCode) -> Self {
+        let code = if status == StatusCode::GATEWAY_TIMEOUT {
+            "timeout"
+        } else {
+            "outcome_unknown"
+        };
+        Self {
+            envelope: ReadResult::local(
+                serde_json::json!({"code": code, "outcome": "unknown"}),
+                false,
+            ),
+            status,
+            bytes: 0,
+            outcome_unknown: true,
+        }
+    }
+
+    fn rejected(failure: Failure) -> Self {
+        Self {
+            envelope: ReadResult::local(serde_json::json!({"code": failure.code()}), false),
+            status: failure.status,
+            bytes: 0,
+            outcome_unknown: false,
+        }
+    }
 }
 
 impl ReadResult {
@@ -187,6 +224,7 @@ impl Failure {
             StatusCode::NOT_FOUND => "not_found",
             StatusCode::CONFLICT => "snapshot_changed",
             StatusCode::PRECONDITION_FAILED => "precondition_failed",
+            StatusCode::PRECONDITION_REQUIRED => "precondition_required",
             StatusCode::PAYLOAD_TOO_LARGE => "too_large",
             StatusCode::NOT_ACCEPTABLE => "encoding_required",
             StatusCode::RANGE_NOT_SATISFIABLE => "range_not_satisfiable",
@@ -197,7 +235,7 @@ impl Failure {
     }
 }
 
-/// The only business egress: every operation has a typed response and a fixed GET.
+/// The only business egress. Methods, origin, headers and route templates are fixed.
 pub(crate) struct Api {
     client: Client,
     origin: Url,
@@ -229,7 +267,7 @@ impl Api {
             .no_deflate()
             .connect_timeout(CONNECT)
             .read_timeout(IO)
-            .timeout(CALL)
+            .timeout(CALL_BUDGET)
             .build()
             .context("configure the private API client")?;
         Ok(Self { client, origin })
@@ -304,6 +342,90 @@ impl Api {
         Ok((result, bytes))
     }
 
+    pub(crate) async fn write(
+        &self,
+        write: &Write,
+        authorization: HeaderValue,
+        trace: Uuid,
+    ) -> WriteReply {
+        let action = write.action();
+        let path = format!("/internal/mcp/v1/rw/write/{}/{}", action.tool, action.name);
+        let mut url = self.origin.clone();
+        url.set_path(&path);
+        let Ok(payload) = serde_json::to_vec(write.arguments()) else {
+            return WriteReply::rejected(Failure::dependency());
+        };
+        if payload.len() > protocol::MAX_WRITE_BODY {
+            return WriteReply::rejected(Failure::new(StatusCode::PAYLOAD_TOO_LARGE));
+        }
+        let budget = if action.is_upload() {
+            UPLOAD_BUDGET
+        } else {
+            CALL_BUDGET
+        };
+        let request = self
+            .client
+            .post(url)
+            .header(header::AUTHORIZATION, authorization)
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-request-id", trace.to_string())
+            .timeout(budget)
+            .body(payload)
+            .build();
+        let Ok(request) = request else {
+            return WriteReply::rejected(Failure::dependency());
+        };
+        if !self.fixed_request(&request, Method::POST, &path) || request.url().query().is_some() {
+            return WriteReply::rejected(Failure::dependency());
+        }
+        let response = match self.client.execute(request).await {
+            Ok(response) => response,
+            Err(error) => return WriteReply::outcome_unknown(Failure::network(error).status),
+        };
+        let status = response.status();
+        if status == StatusCode::GATEWAY_TIMEOUT {
+            return WriteReply::outcome_unknown(status);
+        }
+        if !status.is_success() && !status.is_client_error() && !status.is_server_error() {
+            return WriteReply::outcome_unknown(StatusCode::BAD_GATEWAY);
+        }
+        match Self::decode::<ReadResult>(response, ResponseFormat::Write).await {
+            Ok((envelope, bytes))
+                if envelope.revision.as_deref() != Some("")
+                    && envelope.next_cursor.as_deref() != Some("")
+                    && envelope
+                        .trace_id
+                        .as_deref()
+                        .and_then(|id| Uuid::try_parse(id).ok())
+                        == Some(trace) =>
+            {
+                let outcome_unknown =
+                    envelope.data().get("outcome").and_then(Value::as_str) == Some("unknown");
+                WriteReply {
+                    envelope,
+                    status,
+                    bytes,
+                    outcome_unknown,
+                }
+            }
+            Err(failure) if failure.status == StatusCode::GATEWAY_TIMEOUT => {
+                WriteReply::outcome_unknown(failure.status)
+            }
+            _ if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                WriteReply::rejected(Failure::new(status))
+            }
+            _ => WriteReply::outcome_unknown(StatusCode::BAD_GATEWAY),
+        }
+    }
+
+    fn fixed_request(&self, request: &reqwest::Request, method: Method, path: &str) -> bool {
+        request.method() == method
+            && request.url().origin() == self.origin.origin()
+            && request.url().path() == path
+            && request.url().fragment().is_none()
+    }
+
     async fn get_fixed<T: DeserializeOwned>(
         &self,
         op: ReadOp,
@@ -334,14 +456,10 @@ impl Api {
             .header("x-request-id", trace.to_string())
             .build()
             .map_err(Failure::network)?;
-        if request.method() != Method::GET
-            || request.url().origin() != self.origin.origin()
-            || request.url().path() != path
-            || request.url().fragment().is_some()
-        {
+        if !self.fixed_request(&request, Method::GET, path) {
             return Err(Failure::dependency());
         }
-        let mut response = self
+        let response = self
             .client
             .execute(request)
             .await
@@ -376,6 +494,13 @@ impl Api {
             status if status.is_success() => return Err(format.malformed()),
             _ => return Err(Failure::dependency()),
         }
+        Self::decode(response, format).await
+    }
+
+    async fn decode<T: DeserializeOwned>(
+        mut response: reqwest::Response,
+        format: ResponseFormat,
+    ) -> Result<(T, usize), Failure> {
         let response_limit = format.byte_limit();
         if !response
             .headers()
@@ -395,7 +520,7 @@ impl Api {
             }
             payload.extend_from_slice(&chunk);
         }
-        let decoded = if format.diagnostic() {
+        let decoded = if format.diagnostic() || matches!(format, ResponseFormat::Write) {
             protocol::strict_json(&payload)
         } else {
             serde_json::from_slice(&payload)

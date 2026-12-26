@@ -27,7 +27,7 @@
   },
   "actions": {
     "obsr_artifact_read": {
-      "structured": ["log_metadata", "published_publishedpath", "published_status"],
+      "structured": ["log_metadata", "published_publishedpath", "published_status", "repository_uploads"],
       "page": ["binaries_list", "list_build_binaries", "published_projects", "published_repositories", "published_repository"],
       "log": ["get_build_log", "log_get"],
       "log_events": ["stream_build_log"],

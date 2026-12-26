@@ -24,11 +24,12 @@ use crate::{
     auth::Principal,
     authz::{AttributeContainer, Subject},
     error::ApiError,
-    source::{self, api_ok, meta::write_lock},
+    mcp::{PureRead, conditional::Condition},
+    source::{self, api_ok, meta::lock_project},
 };
 
 use super::{
-    check_name, db, instance_types, invalid, load_definition, login, read, unknown_type,
+    catalog, check_name, db, instance_types, invalid, load_definition, login, read, unknown_type,
     validate_values,
 };
 
@@ -184,6 +185,7 @@ async fn show(
     path: TargetPath,
     Extension(actor): Extension<Subject>,
     uri: Uri,
+    pure: Option<Extension<PureRead>>,
 ) -> Result<Response, ApiError> {
     let (mut target, query) = Target::parse(path, &uri)?;
     let container = target.visible(&state, &actor).await?;
@@ -191,7 +193,17 @@ async fn show(
     // A catalog writer holding an exclusive lock may need the main pool to
     // refresh the subject. Readers waiting for that lock must not exhaust it.
     let mut tx = state.meta_locks.begin().await.map_err(ApiError::internal)?;
-    read::show(&mut tx, &scope, target.key()?, query).await
+    read::show(&mut tx, &scope, target.key()?, query, pure.is_some()).await
+}
+
+async fn write_transaction(
+    state: &AppState,
+    project: &ProjectName,
+) -> Result<PgTransaction<'static>, ApiError> {
+    // A catalog deletion can change instances even without the project lock.
+    let mut tx = catalog::write_transaction(state).await?;
+    lock_project(&mut tx, project).await?;
+    Ok(tx)
 }
 
 // DA holds shared namespace locks through the enclosing transaction. Acquire
@@ -217,17 +229,22 @@ async fn replace(
     State(state): State<AppState>,
     path: TargetPath,
     Extension(principal): Extension<Principal>,
+    condition: Condition,
     request: Request,
 ) -> Result<Response, ApiError> {
     let login = login(&principal)?;
-    let (target, _) = Target::parse(path, request.uri())?;
+    let (mut target, _) = Target::parse(path, request.uri())?;
     let batch = target.batch(super::parse_request(request, &state, "attributes").await?)?;
-    let mut tx = write_lock(&state, &target.project).await?;
+    let mut tx = write_transaction(&state, &target.project).await?;
     // Refresh policy after both waits, but disclose lookup errors only after
     // checking visibility of the requested container.
     let catalog = lock_batch(&mut tx, &batch).await;
     let actor = state.authz.subject_uncached(&principal).await?;
     let container = target.visible(&state, &actor).await?;
+    if condition.expected().is_some() {
+        let scope = container.scope(target.binary.take());
+        read::check(&mut tx, &scope, target.key()?, &condition).await?;
+    }
     let catalog = catalog?;
     let lookup = |namespace: &str, name: &str| {
         let types = catalog.get(namespace)?;
@@ -265,17 +282,19 @@ async fn delete(
     path: TargetPath,
     Extension(principal): Extension<Principal>,
     uri: Uri,
+    condition: Condition,
 ) -> Result<Response, ApiError> {
     let login = login(&principal)?;
     let (mut target, _) = Target::parse(path, &uri)?;
     let binary = target.binary.take();
     let (namespace, name) = target.key()?.ok_or_else(ApiError::missing)?;
-    let mut tx = write_lock(&state, &target.project).await?;
+    let mut tx = write_transaction(&state, &target.project).await?;
     let def = load_definition(&mut tx, namespace, name).await;
     let actor = state.authz.subject_uncached(&principal).await?;
     let container = target.visible(&state, &actor).await?;
-    let def = def?;
     let scope = container.scope(binary);
+    read::check(&mut tx, &scope, Some((namespace, name)), &condition).await?;
+    let def = def?;
     let current = PgAttributes.list(&mut tx, &scope).await.map_err(db)?;
     if !current
         .attributes

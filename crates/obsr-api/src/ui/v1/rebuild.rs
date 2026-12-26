@@ -16,10 +16,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     app::AppState,
     auth::Principal,
-    authz::{Denial, LockMode},
-    build::access::authorize_package_commands,
+    authz::{Denial, LockMode, Subject},
+    build::{access::authorize_package_commands, control::commands},
     error::ApiError,
-    routes::{architecture_catalog, build::rebuild_selection},
+    routes::{architecture_catalog, build::command::check_packages},
     ui::{UiError, events, problem::Problem},
 };
 
@@ -31,7 +31,7 @@ pub(crate) fn router() -> OpenApiRouter<AppState> {
 
 /// Filters for a rebuild within a single project.
 #[derive(Debug, Deserialize, ToSchema)]
-struct RebuildRequest {
+pub(crate) struct RebuildRequest {
     /// Package names or flavors. Omit or leave empty to rebuild the whole selection.
     #[serde(default)]
     #[schema(value_type = Vec<String>)]
@@ -73,11 +73,26 @@ async fn rebuild_packages(
     Json(request): Json<RebuildRequest>,
 ) -> Result<StatusCode, UiError> {
     let subject = state.authz.subject(&principal).await?;
-    let scope = state.authz.project(&subject, &project).await?;
+    let (_, selection) = prepare_rebuild(&state, &subject, project, request).await?;
+    commands(&state)?
+        .rebuild(&selection)
+        .await
+        .map_err(ApiError::from)?;
+    events::results_changed(&state, selection.project.as_str()).await;
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub(crate) async fn prepare_rebuild(
+    state: &AppState,
+    subject: &Subject,
+    project: ProjectName,
+    request: RebuildRequest,
+) -> Result<(i64, BuildControlQuery), ApiError> {
+    let scope = state.authz.project(subject, &project).await?;
     let project_id = match scope.modify(LockMode::Enforce) {
         Ok(authorized) => authorized.target().id,
         Err(Denial::Forbidden) if !request.packages.is_empty() => {
-            authorize_package_commands(&state, &subject, &project, &request.packages)
+            authorize_package_commands(state, subject, &project, &request.packages)
                 .await
                 .map_err(|error| ApiError::from(error.denial))?;
             scope.id()
@@ -86,16 +101,15 @@ async fn rebuild_packages(
     };
 
     if request.repository.is_some() || request.arch.is_some() {
-        validate_target(&state, &project, &request).await?;
+        validate_target(state, &project, &request).await?;
     }
+    check_packages(state, project_id, &request.packages).await?;
 
     let mut selection = BuildControlQuery::new(project);
     selection.packages = request.packages;
     selection.repository = request.repository;
     selection.arch = request.arch;
-    rebuild_selection(&state, project_id, &selection).await?;
-    events::results_changed(&state, selection.project.as_str()).await;
-    Ok(StatusCode::ACCEPTED)
+    Ok((project_id, selection))
 }
 
 async fn validate_target(

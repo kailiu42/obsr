@@ -491,6 +491,7 @@ def verify_dispatch(contract):
     if admin_tool == dev_tool:
         raise ValueError("MCP catalog: dev_only tool must be distinct from the admin_only tool")
     exposed = {}
+    writes = {}
     diagnostic_queries = {}
     for section in ("api", "openapi", "mcp_native", "variants", "diagnostics"):
         for route, entry in contract[section].items():
@@ -515,7 +516,13 @@ def verify_dispatch(contract):
             ):
                 raise ValueError(f"{route}: business read is not exposed")
             if entry.get("availability") == "exposed":
-                if entry["effect"] != "read" or entry["audiences"] != ["ro", "rw"]:
+                if entry["effect"] != "read":
+                    if entry["audiences"] != ["rw"]:
+                        raise ValueError(f"{route}: writes and evaluations must be rw-only")
+                    key = entry["tool"], entry["action"]
+                    writes.setdefault(key, set()).add(route)
+                    continue
+                if entry["audiences"] != ["ro", "rw"]:
                     raise ValueError(f"{route}: read manifest cannot include non-read effect")
                 key = entry["tool"], entry["action"]
                 exposed.setdefault(key, set()).add(route)
@@ -565,7 +572,36 @@ def verify_dispatch(contract):
         published[key] = target
     good = difference("MCP exposed reads", published, exposed)
     good &= difference("MCP adapters", adapter_inventory(), adapters)
+    good &= verify_writes(writes)
     return good
+
+
+def verify_writes(exposed):
+    ruleset = load(HERE / "v1" / "rules.json")
+    high_risk = {
+        (tool, action)
+        for tool, actions in ruleset["high_risk"].items()
+        for action in actions
+    }
+    actions = set()
+    for line in read(HERE / "v1" / "writes.tsv").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        tool, action, kind, condition, confirm, body, target, queries = line.split("\t")
+        key = tool, action
+        fields = [field.removesuffix("[]") for field in queries.split(",")] if queries != "-" else []
+        if (key in actions
+                or kind not in {"create", "replace", "delete", "command", "upload", "evaluate"}
+                or condition not in {"if_match", "if_match_or_absent", "base_rev", "none"}
+                or confirm != ("yes" if key in high_risk else "no")
+                or body not in {"none", "xml", "json", "text"}
+                or not target.startswith("/") or target.startswith("//")
+                or len(set(fields)) != len(fields)
+                or any(not re.fullmatch(r"[a-z][a-z0-9_]*", field) or field == "cmd"
+                       for field in fields)):
+            raise ValueError(f"{key}: invalid write manifest entry")
+        actions.add(key)
+    return difference("MCP exposed writes and evaluations", actions, exposed)
 
 
 def verify():

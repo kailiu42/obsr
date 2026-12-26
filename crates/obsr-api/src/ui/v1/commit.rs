@@ -6,16 +6,18 @@ use axum::{
     Extension, Json,
     extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use obsr_backend::source::{
-    CommitEntry, CommitOptions, CommitTarget, FileListCommit, SourceServiceError, UploadFile,
-    UploadTarget,
+    CommitEntry, CommitOptions, CommitTarget, FileListCommit, SourceServiceError,
 };
 use obsr_db::source::revisions::{PgSources, RevisionSelector, SourceRepository, TreeEntry};
 use obsr_model::{
     types::{FileName, Login, Md5, PackageName, ProjectName, Rev},
-    xml::directory::{DirectoryItem, DirectoryRevision},
+    xml::{
+        Directory,
+        directory::{DirectoryItem, DirectoryRevision},
+    },
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -24,11 +26,11 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     app::AppState,
     auth::Principal,
-    authz::{Authorized, LockMode, ModifyPackage, Subject},
+    authz::{Authorized, ModifyPackage, Subject},
     error::ApiError,
     routes::files::{
-        byte_range, check_upload_name, download_response, file_name, open_source_file, read_error,
-        upload_stream, validate_stored_service,
+        authorize_source_edit, byte_range, check_upload_name, download_response, file_name,
+        open_source_file, read_error, store_authorized_blob, validate_stored_service,
     },
     source::{meta::write_lock, scm, services},
     ui::{UiError, problem::Problem},
@@ -134,43 +136,21 @@ async fn upload_source_blob(
 ) -> Result<Json<SourceBlob>, UiError> {
     let user = login(&principal)?;
     let subject = state.authz.subject_uncached(&principal).await?;
-    let authorized = authorize_write(&state, &subject, &project, &package).await?;
+    let authorized = authorize_source_edit(&state, &subject, &project, &package).await?;
     let target = authorized.target();
     scm::ensure_writable(&state, target.project_id, Some(target.id)).await?;
     let name = file_name(file)?;
     check_upload_name(&name)?;
-    let upload = UploadFile {
-        name: &name,
-        target: UploadTarget::Repository,
-        digest: None,
-        commit: CommitOptions {
-            user,
-            comment: None,
-            request_id: None,
-            expected_rev: None,
-            deferred: Default::default(),
-        },
-    };
-    let stream = upload_stream(&state, &subject, target, &upload, request).await?;
-    let result = state
-        .sources
-        .upload_file_authorized(
-            &target.project,
-            &target.package,
-            upload,
-            stream,
-            &services::Access::new(&state, &subject),
-        )
-        .await?;
+    let blob = store_authorized_blob(&state, &subject, target, &name, user, request).await?;
     Ok(Json(SourceBlob {
-        md5: result.blob.md5.into(),
-        sha256: result.blob.sha256.into(),
-        size: result.blob.size,
+        md5: blob.md5.into(),
+        sha256: blob.sha256.into(),
+        size: blob.size,
     }))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
-struct SourceUpsert {
+pub(crate) struct SourceUpsert {
     #[schema(value_type = String)]
     name: FileName,
     #[schema(value_type = String, pattern = "^[0-9a-f]{32}$")]
@@ -218,11 +198,10 @@ async fn commit_sources(
     Path((project, package)): Path<(ProjectName, PackageName)>,
     Json(edit): Json<SourceCommit>,
 ) -> Result<Json<CommittedSources>, UiError> {
-    let user = login(&principal)?;
     // Keep the authorized incarnation stable through the name-based commit.
     let mut metadata = write_lock(&state, &project).await?;
     let subject = state.authz.subject_uncached(&principal).await?;
-    let authorized = authorize_write(&state, &subject, &project, &package).await?;
+    let authorized = authorize_source_edit(&state, &subject, &project, &package).await?;
     let target = authorized.target();
     scm::ensure_writable_in(&mut metadata, target.project_id, Some(target.id)).await?;
     let SourceCommit {
@@ -231,18 +210,129 @@ async fn commit_sources(
         upsert,
         delete,
     } = edit;
-    let base_rev = Rev::new(base_rev);
+    let result = commit_checked(
+        &state,
+        &principal,
+        &subject,
+        &authorized,
+        CheckedEdit {
+            base_rev: Rev::new(base_rev),
+            comment,
+            upsert,
+            delete,
+        },
+    )
+    .await?
+    .into_full(&state, target.id)
+    .await?;
+    drop(metadata);
+    Ok(result)
+}
+
+pub(crate) struct CheckedEdit {
+    pub(crate) base_rev: Rev,
+    pub(crate) comment: Option<String>,
+    pub(crate) upsert: Vec<SourceUpsert>,
+    pub(crate) delete: Vec<FileName>,
+}
+
+impl CheckedEdit {
+    pub(crate) fn file(
+        base_rev: Rev,
+        comment: Option<String>,
+        name: FileName,
+        md5: Option<Md5>,
+    ) -> Self {
+        let (upsert, delete) = match md5 {
+            Some(md5) => (vec![SourceUpsert { name, md5 }], Vec::new()),
+            None => (Vec::new(), vec![name]),
+        };
+        Self {
+            base_rev,
+            comment,
+            upsert,
+            delete,
+        }
+    }
+}
+
+pub(crate) struct CheckedCommit {
+    revision: Rev,
+    directory: Directory,
+}
+
+impl CheckedCommit {
+    pub(crate) fn revision(&self) -> Rev {
+        self.revision
+    }
+
+    async fn into_full(
+        self,
+        state: &AppState,
+        package_id: i64,
+    ) -> Result<Json<CommittedSources>, ApiError> {
+        let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+        let revision = PgSources
+            .get_revision(
+                &mut conn,
+                package_id,
+                RevisionSelector::Number(self.revision),
+            )
+            .await
+            .map_err(SourceServiceError::from)?
+            .ok_or_else(|| ApiError::internal("committed source revision disappeared"))?;
+        drop(conn);
+        let files = self
+            .directory
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                DirectoryItem::Entry(entry) => Some(SourceFile::try_from(entry)),
+                _ => None,
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Json(CommittedSources {
+            revision: revision.into(),
+            files,
+        }))
+    }
+
+    pub(crate) async fn into_response(
+        self,
+        state: &AppState,
+        package_id: i64,
+    ) -> Result<Response, ApiError> {
+        Ok(self.into_full(state, package_id).await?.into_response())
+    }
+}
+
+/// Apply edits under the caller's metadata lock using the atomic source revision check.
+pub(crate) async fn commit_checked(
+    state: &AppState,
+    principal: &Principal,
+    subject: &Subject,
+    authorized: &Authorized<ModifyPackage>,
+    edit: CheckedEdit,
+) -> Result<CheckedCommit, ApiError> {
+    let user = login(principal)?;
+    let target = authorized.target();
+    let CheckedEdit {
+        base_rev,
+        comment,
+        upsert,
+        delete,
+    } = edit;
     let edits = checked_edits(upsert, delete)?;
     let upserts_service = edits.get("_service").is_some_and(Option::is_some);
-    let base = base_tree(&state, target.id, base_rev).await?;
+    let base = base_tree(state, target.id, base_rev).await?;
     let entries = apply_edits(base, edits)?;
     if upserts_service
         && let Some(service) = entries
             .iter()
             .find(|entry| entry.name.as_str() == "_service")
-        && !validate_stored_service(&state, target, &service.name, &service.md5).await?
+        && !validate_stored_service(state, target, &service.name, &service.md5).await?
     {
-        return Err(missing_content([service.name.as_str()]).into());
+        return Err(missing_content([service.name.as_str()]));
     }
     let request = FileListCommit {
         entries,
@@ -262,7 +352,7 @@ async fn commit_sources(
             &target.project,
             &target.package,
             request,
-            &services::Access::for_commit(&state, &subject, target),
+            &services::Access::for_commit(state, subject, target),
         )
         .await
         .map_err(|error| match error.code.as_str() {
@@ -275,42 +365,27 @@ async fn commit_sources(
             _ => services::error(error),
         })?;
     if directory.error.as_deref() == Some("missing") {
-        return Err(
-            missing_content(directory.items.iter().filter_map(|item| match item {
+        return Err(missing_content(directory.items.iter().filter_map(
+            |item| match item {
                 DirectoryItem::Entry(entry) => entry.name.as_deref(),
                 _ => None,
-            }))
-            .into(),
-        );
+            },
+        )));
     }
-    let Some(DirectoryRevision::Revision(rev)) = directory.rev else {
-        return Err(ApiError::internal("source commit did not return a revision").into());
+    let Some(DirectoryRevision::Revision(rev)) = &directory.rev else {
+        return Err(ApiError::internal(
+            "source commit did not return a revision",
+        ));
     };
-    let number = rev
+    let revision = rev
         .as_str()
         .parse()
         .map(Rev::new)
         .map_err(ApiError::internal)?;
-    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let revision = PgSources
-        .get_revision(&mut conn, target.id, RevisionSelector::Number(number))
-        .await
-        .map_err(SourceServiceError::from)?
-        .ok_or_else(|| ApiError::internal("committed source revision disappeared"))?;
-    drop(conn);
-    drop(metadata);
-    let files = directory
-        .items
-        .into_iter()
-        .filter_map(|item| match item {
-            DirectoryItem::Entry(entry) => Some(SourceFile::try_from(entry)),
-            _ => None,
-        })
-        .collect::<Result<_, _>>()?;
-    Ok(Json(CommittedSources {
-        revision: revision.into(),
-        files,
-    }))
+    Ok(CheckedCommit {
+        revision,
+        directory,
+    })
 }
 
 fn login(principal: &Principal) -> Result<&Login, ApiError> {
@@ -318,17 +393,6 @@ fn login(principal: &Principal) -> Result<&Login, ApiError> {
         Principal::User { login, .. } => Ok(login),
         Principal::Anonymous => Err(ApiError::authentication_required()),
     }
-}
-
-async fn authorize_write(
-    state: &AppState,
-    subject: &Subject,
-    project: &ProjectName,
-    package: &PackageName,
-) -> Result<Authorized<ModifyPackage>, ApiError> {
-    let scope = state.authz.package(subject, project, package).await?;
-    scope.source_access()?;
-    Ok(scope.modify(LockMode::Enforce)?)
 }
 
 fn checked_edits(

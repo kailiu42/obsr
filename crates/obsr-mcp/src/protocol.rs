@@ -13,10 +13,11 @@ use serde::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::catalog::{Catalog, Read};
+use crate::catalog::{Catalog, Read, Write};
 
 pub(crate) const VERSION: &str = "2026-07-28";
 pub(crate) const MAX_BODY: usize = 16 * 1024;
+pub(crate) const MAX_WRITE_BODY: usize = 96 * 1024;
 
 const VERSION_HEADER: &str = "mcp-protocol-version";
 const METHOD_HEADER: &str = "mcp-method";
@@ -185,6 +186,13 @@ pub(crate) struct Request {
     pub(crate) id: RequestId,
     pub(crate) rpc: Rpc,
     pub(crate) read: Option<Read>,
+    pub(crate) write: Option<Write>,
+}
+
+pub(crate) fn is_write_request(catalog: &Catalog, headers: &HeaderMap) -> bool {
+    header_value(headers, METHOD_HEADER) == Ok(Some("tools/call"))
+        && header_value(headers, NAME_HEADER)
+            .is_ok_and(|tool| tool.is_some_and(|tool| catalog.is_write_tool(tool)))
 }
 
 pub(crate) fn validate(
@@ -192,7 +200,7 @@ pub(crate) fn validate(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Request, Rejection> {
-    let body = match serde_json::from_slice::<Unique>(body) {
+    let mut body = match serde_json::from_slice::<Unique>(body) {
         Ok(Unique(Value::Object(body))) => body,
         Err(err) if err.is_syntax() || err.is_eof() => {
             return Err(Rejection::new(
@@ -280,7 +288,6 @@ pub(crate) fn validate(
         _ => None,
     };
     let name_header = header_value(headers, NAME_HEADER).map_err(|()| mismatch())?;
-    let mut read = None;
     match source_name_key {
         Some(key) => {
             let name = params
@@ -289,9 +296,6 @@ pub(crate) fn validate(
                 .ok_or_else(mismatch)?;
             if !name_header.is_some_and(|v| canonical_name(name, v)) {
                 return Err(mismatch());
-            }
-            if method == "tools/call" {
-                read = catalog.resolve(name, params.get("arguments").and_then(Value::as_object));
             }
         }
         None if name_header.is_some() => return Err(mismatch()),
@@ -353,7 +357,25 @@ pub(crate) fn validate(
             "Invalid parameters",
         ));
     }
-    Ok(Request { id, rpc, read })
+    let mut read = None;
+    let mut write = None;
+    if matches!(rpc, Rpc::Call)
+        && let Some(Value::Object(mut params)) = body.remove("params")
+        && let Some(Value::String(name)) = params.remove("name")
+        && let Some(Value::Object(arguments)) = params.remove("arguments")
+    {
+        if catalog.is_write_tool(&name) {
+            write = catalog.resolve_write(&name, arguments);
+        } else {
+            read = catalog.resolve(&name, Some(&arguments));
+        }
+    }
+    Ok(Request {
+        id,
+        rpc,
+        read,
+        write,
+    })
 }
 
 fn canonical_name(name: &str, header: &str) -> bool {

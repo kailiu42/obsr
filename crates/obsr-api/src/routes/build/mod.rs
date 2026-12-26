@@ -1,12 +1,12 @@
 pub(crate) mod binaries;
 mod buildconfig;
 mod buildinfo;
-mod command;
+pub(crate) mod command;
 mod history;
 mod listing;
 mod log;
 pub(crate) mod query;
-mod repository;
+pub(crate) mod repository;
 mod results;
 
 use axum::{

@@ -27,6 +27,7 @@ use crate::{
     auth::Principal,
     authz::{Denial, LockMode, Subject},
     error::ApiError,
+    mcp::conditional::{self, Condition},
     source::{invalid, meta},
     ui::events::results_changed,
 };
@@ -72,7 +73,8 @@ pub(crate) async fn read_role(
     state: &AppState,
     principal: &Principal,
     project: &ProjectName,
-) -> Result<RoleView, ApiError> {
+    pure: bool,
+) -> Result<(RoleView, Option<String>), ApiError> {
     let (mut tx, actor) = read_snapshot(state, principal).await?;
     let scope = actor.project_snapshot(&mut tx, project).await?;
     // A lock does not revoke a maintainer's ability to see the domain.
@@ -81,8 +83,16 @@ pub(crate) async fn read_role(
         .await
         .map_err(project_error)?;
     let view = role_view(&mut tx, settings.as_ref(), reveal_domain).await?;
+    let tag = if pure && reveal_domain {
+        Some(match settings.as_ref() {
+            Some(settings) => conditional::etag(&role_state(settings))?,
+            None => conditional::ABSENT.to_owned(),
+        })
+    } else {
+        None
+    };
     tx.commit().await.map_err(ApiError::internal)?;
-    Ok(view)
+    Ok((view, tag))
 }
 
 pub(crate) async fn set_role(
@@ -90,16 +100,18 @@ pub(crate) async fn set_role(
     principal: &Principal,
     project: &ProjectName,
     role: YoctoRole,
+    condition: Condition,
 ) -> Result<RoleView, ApiError> {
     let mut tx = meta::write_lock(state, project).await?;
     let actor = write_actor(&mut tx, principal).await?;
     let scope = actor.project_snapshot(&mut tx, project).await?;
     let authorized = scope.modify(LockMode::Enforce)?;
     let id = scope.id();
-    if let Some(settings) = projects::by_project(&mut tx, id)
+    let settings = projects::by_project(&mut tx, id)
         .await
-        .map_err(project_error)?
-    {
+        .map_err(project_error)?;
+    check_role(&condition, settings.as_ref())?;
+    if let Some(settings) = settings {
         if settings.role != role {
             return Err(project_error(YoctoProjectError::RoleConflict));
         }
@@ -156,6 +168,17 @@ pub(crate) async fn set_role(
     tx.commit().await.map_err(ApiError::internal)?;
     results_changed(state, project.as_str()).await;
     Ok(view)
+}
+
+fn role_state(settings: &YoctoProject) -> (YoctoRole, Option<i64>) {
+    (settings.role, settings.domain_id)
+}
+
+pub(crate) fn check_role(
+    condition: &Condition,
+    settings: Option<&YoctoProject>,
+) -> Result<(), ApiError> {
+    condition.check_value(settings.map(role_state).as_ref())
 }
 
 pub(crate) async fn read_config(

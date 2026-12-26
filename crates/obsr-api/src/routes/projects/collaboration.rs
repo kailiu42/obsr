@@ -19,7 +19,7 @@ use obsr_db::source::{
     projects::{PgProjects, ProjectRepository},
 };
 use obsr_model::{
-    types::{LinkRev, PackageName, ProjectName, RevSpec},
+    types::{LinkRev, PackageName, ProjectName, Rev, RevSpec},
     xml::{
         ApiStatus,
         status::{StatusData, StatusItem},
@@ -55,12 +55,13 @@ struct CopyQuery {
     requestid: Option<u64>,
 }
 
-pub(super) async fn copy(
+pub(crate) async fn copy(
     state: &AppState,
     actor: &Principal,
     project: ProjectName,
     package: PackageName,
     uri: &Uri,
+    condition: Option<&DestinationCondition>,
 ) -> Result<Response, ApiError> {
     let query: CopyQuery = parse(uri)?;
     check_origin(query.oproject.as_ref(), query.opackage.as_ref())?;
@@ -78,7 +79,7 @@ pub(super) async fn copy(
     };
     let commit = commit(actor, query.comment.as_deref(), query.requestid)?;
     let subject = state.authz.subject_uncached(actor).await?;
-    let access = MutationAccess::new(state, &subject, MutationKind::Copy);
+    let access = MutationAccess::new(state, &subject, MutationKind::Copy, condition);
     let revision = state
         .sources
         .copy_sources(options, commit, &MetadataRenderer, &access)
@@ -103,12 +104,13 @@ struct BranchQuery {
     comment: Option<String>,
 }
 
-pub(super) async fn branch(
+pub(crate) async fn branch(
     state: &AppState,
     actor: &Principal,
     project: ProjectName,
     package: PackageName,
     uri: &Uri,
+    condition: Option<&DestinationCondition>,
 ) -> Result<Response, ApiError> {
     let query: BranchQuery = parse(uri)?;
     let options = BranchOptions {
@@ -129,7 +131,7 @@ pub(super) async fn branch(
     let kind = MutationKind::Branch {
         protect_new_project: state.authz.settings().await?.default_access_disabled,
     };
-    let access = MutationAccess::new(state, &subject, kind);
+    let access = MutationAccess::new(state, &subject, kind, condition);
     let BranchResult { source, target, .. } = state
         .sources
         .branch_sources(options, commit, &MetadataRenderer, &access)
@@ -374,22 +376,76 @@ enum MutationKind {
     Branch { protect_new_project: bool },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DestinationVersion {
+    Absent,
+    Revision(Rev),
+}
+
+impl DestinationVersion {
+    fn matches(self, package_exists: bool, head: Option<Rev>) -> bool {
+        match self {
+            Self::Absent => !package_exists,
+            Self::Revision(expected) => package_exists && head.unwrap_or(Rev::new(0)) == expected,
+        }
+    }
+}
+
+pub(crate) struct DestinationCondition {
+    expected: DestinationVersion,
+    target: Mutex<Option<SourcePackage>>,
+}
+
+impl DestinationCondition {
+    pub(crate) fn new(expected: DestinationVersion) -> Self {
+        Self {
+            expected,
+            target: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn into_target(self) -> Option<SourcePackage> {
+        self.target
+            .into_inner()
+            .expect("destination observation lock")
+    }
+
+    fn check(&self, preview: &MutationPreview) -> Result<(), SourceServiceError> {
+        *self.target.lock().expect("destination observation lock") = Some(preview.target.clone());
+        if self
+            .expected
+            .matches(preview.package_id.is_some(), preview.head)
+        {
+            Ok(())
+        } else {
+            Err(stale())
+        }
+    }
+}
+
 struct MutationAccess<'a> {
     state: &'a AppState,
     subject: &'a Subject,
     read: Access<'a>,
     kind: MutationKind,
     protection: Mutex<ProtectionCheck>,
+    condition: Option<&'a DestinationCondition>,
 }
 
 impl<'a> MutationAccess<'a> {
-    fn new(state: &'a AppState, subject: &'a Subject, kind: MutationKind) -> Self {
+    fn new(
+        state: &'a AppState,
+        subject: &'a Subject,
+        kind: MutationKind,
+        condition: Option<&'a DestinationCondition>,
+    ) -> Self {
         Self {
             state,
             subject,
             read: Access::new(state, subject),
             kind,
             protection: Mutex::default(),
+            condition,
         }
     }
 
@@ -446,6 +502,9 @@ impl<'a> MutationAccess<'a> {
             };
             if scope.project().id() != project_id || scope.id() != package_id {
                 return Err(stale());
+            }
+            if self.condition.is_some() {
+                scope.source_access().map_err(policy_error)?;
             }
             let _authorized = scope
                 .modify(LockMode::Enforce)
@@ -559,7 +618,11 @@ impl CollaborationAccess for MutationAccess<'_> {
                 .lock()
                 .expect("collaboration protection lock");
             protection.target = Some(target);
-            protection.check()
+            protection.check()?;
+            if let Some(condition) = self.condition {
+                condition.check(preview)?;
+            }
+            Ok(())
         })
     }
 
@@ -660,4 +723,23 @@ fn write_error(error: Denial, code: &'static str) -> SourceServiceError {
         return SourceServiceError::new(SourceErrorKind::Forbidden, code, error.to_string());
     }
     policy_error(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DestinationVersion;
+    use obsr_model::types::Rev;
+
+    #[test]
+    fn absent_target_and_empty_history_are_distinct() {
+        let absent = DestinationVersion::Absent;
+        let empty = DestinationVersion::Revision(Rev::new(0));
+        let numbered = DestinationVersion::Revision(Rev::new(4));
+        assert!(absent.matches(false, None));
+        assert!(!absent.matches(true, None));
+        assert!(empty.matches(true, None));
+        assert!(!empty.matches(false, None));
+        assert!(numbered.matches(true, Some(Rev::new(4))));
+        assert!(!numbered.matches(true, Some(Rev::new(5))));
+    }
 }

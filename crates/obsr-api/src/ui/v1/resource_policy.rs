@@ -1,6 +1,6 @@
 //! Conditional resource policy replacement and administration of capability labels.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{
     Extension, Json,
@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use obsr_db::{
+    advisory,
     auth::users::{PgUsers, UserRepository},
     build::{
         BuildError,
@@ -37,6 +38,10 @@ use crate::{
         resource_policy::{Editor, ISOLATION_VALUES, Scope},
     },
     error::ApiError,
+    mcp::{
+        PureRead,
+        conditional::{self, Condition},
+    },
     source::meta,
     ui::{UiError, problem::Problem},
 };
@@ -595,7 +600,8 @@ fn invalid_policy(message: impl Into<std::borrow::Cow<'static, str>>) -> ApiErro
 async fn get_resource_options(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
-) -> Result<Json<ResourceOptions>, UiError> {
+    pure: Option<Extension<PureRead>>,
+) -> Result<Response, UiError> {
     let subject = state.authz.subject_uncached(&principal).await?;
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let capabilities = policies::list_capabilities(&mut conn)
@@ -614,10 +620,30 @@ async fn get_resource_options(
     } else {
         None
     };
-    Ok(Json(ResourceOptions {
+    let options = ResourceOptions {
         capabilities,
         worker_pools,
-    }))
+    };
+    if pure.is_some() {
+        #[derive(Serialize)]
+        struct VersionedOptions<'a> {
+            #[serde(flatten)]
+            options: &'a ResourceOptions,
+            capability_versions: BTreeMap<&'a str, String>,
+        }
+        let capability_versions = options
+            .capabilities
+            .iter()
+            .map(|name| Ok((name.as_str(), conditional::etag(name)?)))
+            .collect::<Result<_, ApiError>>()?;
+        Ok(Json(VersionedOptions {
+            options: &options,
+            capability_versions,
+        })
+        .into_response())
+    } else {
+        Ok(Json(options).into_response())
+    }
 }
 
 /// Register a capability label. Re-registering an existing label has no effect.
@@ -636,8 +662,9 @@ async fn put_resource_capability(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
+    condition: Condition,
 ) -> Result<StatusCode, UiError> {
-    let mut tx = capability_transaction(&state, &principal, &name).await?;
+    let mut tx = capability_transaction(&state, &principal, &name, &condition).await?;
     policies::register_capability(&mut tx, &name)
         .await
         .map_err(|error| match error {
@@ -671,8 +698,9 @@ async fn delete_resource_capability(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
+    condition: Condition,
 ) -> Result<StatusCode, UiError> {
-    let mut tx = capability_transaction(&state, &principal, &name).await?;
+    let mut tx = capability_transaction(&state, &principal, &name, &condition).await?;
     policies::unregister_capability(&mut tx, &name)
         .await
         .map_err(|error| match error {
@@ -691,6 +719,7 @@ async fn capability_transaction(
     state: &AppState,
     principal: &Principal,
     name: &str,
+    condition: &Condition,
 ) -> Result<PgTransaction<'static>, ApiError> {
     state
         .authz
@@ -702,5 +731,17 @@ async fn capability_transaction(
             "Capability labels must be nonempty and cannot contain NUL",
         ));
     }
-    state.pool.begin().await.map_err(ApiError::internal)
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    advisory::xact_lock(&mut tx, "resource-capability", name)
+        .await
+        .map_err(ApiError::internal)?;
+    if condition.expected().is_some() {
+        let registered = policies::list_capabilities(&mut tx)
+            .await
+            .map_err(ApiError::internal)?
+            .iter()
+            .any(|label| label == name);
+        condition.check_value(registered.then_some(name))?;
+    }
+    Ok(tx)
 }

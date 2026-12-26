@@ -22,6 +22,10 @@ use crate::{
     auth::Principal,
     authz::{Denial, Subject},
     error::ApiError,
+    mcp::{
+        PureRead,
+        conditional::{self, Condition},
+    },
     routes::projects::{directory, entry},
     source::{api_ok, xml as xml_response},
 };
@@ -87,17 +91,19 @@ async fn list_definitions(
 async fn show_namespace(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
+    pure: Option<Extension<PureRead>>,
 ) -> Result<Response, ApiError> {
     let name = namespace_path(path)?;
     let mut tx = state.meta_locks.begin().await.map_err(ApiError::internal)?;
     let namespace = namespace(&mut tx, &name).await?;
     tx.commit().await.map_err(ApiError::internal)?;
-    xml_response(&namespace)
+    catalog_response(&namespace, pure.is_some())
 }
 
 async fn show_definition(
     State(state): State<AppState>,
     path: Result<Path<(String, String)>, PathRejection>,
+    pure: Option<Extension<PureRead>>,
 ) -> Result<Response, ApiError> {
     let (namespace, name) = definition_path(path)?;
     let mut tx = state.meta_locks.begin().await.map_err(ApiError::internal)?;
@@ -105,7 +111,19 @@ async fn show_definition(
         .await?
         .ok_or_else(|| unknown(&namespace, &name))?;
     tx.commit().await.map_err(ApiError::internal)?;
-    xml_response(&definition)
+    catalog_response(&definition, pure.is_some())
+}
+
+fn catalog_response(
+    value: &impl serde::Serialize,
+    conditional: bool,
+) -> Result<Response, ApiError> {
+    let response = xml_response(value)?;
+    if conditional {
+        conditional::with_tag(response, &conditional::etag(value)?)
+    } else {
+        Ok(response)
+    }
 }
 
 async fn put_namespace(
@@ -114,6 +132,7 @@ async fn put_namespace(
     Extension(subject): Extension<Subject>,
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
+    condition: Condition,
     request: Request,
 ) -> Result<Response, ApiError> {
     require_admin(&subject)?;
@@ -124,11 +143,12 @@ async fn put_namespace(
     }
 
     let mut tx = write_transaction(&state).await?;
-    let _ = PgAttributes
+    let existing = PgAttributes
         .lock_namespace(&mut tx, &name)
         .await
         .map_err(db)?;
     require_admin(&state.authz.subject_uncached(&principal).await?)?;
+    check_namespace(&mut tx, &condition, &name, existing.is_some()).await?;
     let result = PgAttributes.put_namespace(&mut tx, &namespace).await;
     catalog_result(&mut tx, &namespace.modifiable_by, result).await?;
     tx.commit().await.map_err(ApiError::internal)?;
@@ -140,16 +160,18 @@ async fn delete_namespace(
     Extension(principal): Extension<Principal>,
     Extension(subject): Extension<Subject>,
     path: Result<Path<String>, PathRejection>,
+    condition: Condition,
 ) -> Result<Response, ApiError> {
     require_admin(&subject)?;
     let namespace = namespace_path(path)?;
     let login = login(&principal)?;
     let mut tx = write_transaction(&state).await?;
-    let _ = PgAttributes
+    let existing = PgAttributes
         .lock_namespace(&mut tx, &namespace)
         .await
         .map_err(db)?;
     require_admin(&state.authz.subject_uncached(&principal).await?)?;
+    check_namespace(&mut tx, &condition, &namespace, existing.is_some()).await?;
     PgAttributes
         .delete_namespace(&mut tx, &namespace, login)
         .await
@@ -163,6 +185,7 @@ async fn put_definition(
     Extension(principal): Extension<Principal>,
     path: Result<Path<(String, String)>, PathRejection>,
     uri: Uri,
+    condition: Condition,
     request: Request,
 ) -> Result<Response, ApiError> {
     let (namespace, name) = definition_path(path)?;
@@ -187,6 +210,7 @@ async fn put_definition(
         action,
     )
     .await?;
+    condition.check_value(old.as_ref())?;
     validate_definition_values(&definition)?;
     let result = PgAttributes.put_definition(&mut tx, &definition).await;
     catalog_result(&mut tx, &definition.modifiable_by, result).await?;
@@ -198,6 +222,7 @@ async fn delete_definition(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     path: Result<Path<(String, String)>, PathRejection>,
+    condition: Condition,
 ) -> Result<Response, ApiError> {
     let (namespace, name) = definition_path(path)?;
     let mut tx = lock_type(&state, &namespace).await?;
@@ -211,10 +236,13 @@ async fn delete_definition(
             TypeAction::Delete,
         )
         .await?;
+        condition.check_value(Some(&old))?;
         PgAttributes
             .delete_definition(&mut tx, &namespace, &name, login(&principal)?)
             .await
             .map_err(db)?;
+    } else {
+        condition.check(None)?;
     }
     tx.commit().await.map_err(ApiError::internal)?;
     Ok(api_ok())
@@ -274,6 +302,21 @@ async fn namespace(tx: &mut PgTransaction<'_>, name: &str) -> Result<Namespace, 
         .ok_or_else(missing_namespace)
 }
 
+async fn check_namespace(
+    tx: &mut PgTransaction<'_>,
+    condition: &Condition,
+    name: &str,
+    exists: bool,
+) -> Result<(), ApiError> {
+    if condition.expected().is_none() {
+        return Ok(());
+    }
+    if !exists {
+        return condition.check(None);
+    }
+    condition.check_value(Some(&namespace(tx, name).await?))
+}
+
 async fn definitions(
     tx: &mut PgTransaction<'_>,
     namespace: &str,
@@ -298,7 +341,9 @@ async fn definition_at(
         .find(|definition| definition.name == name))
 }
 
-async fn write_transaction(state: &AppState) -> Result<PgTransaction<'static>, ApiError> {
+pub(super) async fn write_transaction(
+    state: &AppState,
+) -> Result<PgTransaction<'static>, ApiError> {
     let mut tx = state.meta_locks.begin().await.map_err(ApiError::internal)?;
     // The namespace reader takes catalog-wide shared locks. Serialize catalog
     // writers before taking any exclusive namespace lock to avoid lock inversion.

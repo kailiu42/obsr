@@ -26,7 +26,7 @@ use obsr_model::{
 use serde::Deserialize;
 
 use super::{
-    files::{self, PackageWriteCommand},
+    files::{self, PackageWriteCommand, PackageWriteInput},
     keys::KeyCommand,
 };
 use crate::{
@@ -42,7 +42,7 @@ use crate::{
     ui::events::results_changed,
 };
 
-mod collaboration;
+pub(crate) mod collaboration;
 pub(crate) use collaboration::pure_diff;
 
 pub(crate) fn router() -> Router<AppState> {
@@ -201,11 +201,20 @@ async fn get_config(
     Extension(subject): Extension<Subject>,
     path: Result<Path<ProjectName>, PathRejection>,
     query: Result<Query<ConfigRead>, QueryRejection>,
+    pure: Option<Extension<crate::mcp::PureRead>>,
 ) -> Result<Response, ApiError> {
     let project = project_name(path)?;
     let query = query_params(query)?;
     let content = read_config(&state, &subject, &project, query.rev.as_deref()).await?;
-    Ok(([(header::CONTENT_TYPE, "text/plain")], content).into_response())
+    let tag = pure
+        .map(|_| HeaderValue::from_str(&meta::etag(&content)))
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let mut response = ([(header::CONTENT_TYPE, "text/plain")], content).into_response();
+    if let Some(tag) = tag {
+        response.headers_mut().insert(header::ETAG, tag);
+    }
+    Ok(response)
 }
 
 pub(crate) async fn read_config(
@@ -383,7 +392,7 @@ async fn remove_package(
     Ok(api_ok())
 }
 
-async fn authorize_delete_project(
+pub(crate) async fn authorize_delete_project(
     state: &AppState,
     subject: &Subject,
     project: &ProjectName,
@@ -403,7 +412,7 @@ pub(crate) fn package_deletable(package: &PackageName) -> bool {
     package.as_str() != "_project"
 }
 
-async fn authorize_delete_package(
+pub(crate) async fn authorize_delete_package(
     state: &AppState,
     subject: &Subject,
     project: &ProjectName,
@@ -474,7 +483,7 @@ pub(crate) async fn delete_checked(
     Ok(())
 }
 
-struct MetadataRenderer;
+pub(crate) struct MetadataRenderer;
 
 impl MetaRenderer for MetadataRenderer {
     fn project(
@@ -667,9 +676,19 @@ async fn package_command(
         } else {
             (request.into_parts().0.uri, Bytes::new())
         };
-        let response =
-            files::package_command(&state, &actor, &subject, &authorized, command, &uri, &body)
-                .await?;
+        let response = files::package_command(
+            &state,
+            &actor,
+            &subject,
+            &authorized,
+            command,
+            PackageWriteInput {
+                uri: &uri,
+                body: &body,
+                expected_rev: None,
+            },
+        )
+        .await?;
         if let Some(lock) = lock {
             lock.commit().await.map_err(ApiError::internal)?;
         }
@@ -713,8 +732,10 @@ async fn package_command(
             services::wait(&state, &actor, &project, &package).await?;
             Ok(backend_ok())
         }
-        "copy" => collaboration::copy(&state, &actor, project, package, request.uri()).await,
-        "branch" => collaboration::branch(&state, &actor, project, package, request.uri()).await,
+        "copy" => collaboration::copy(&state, &actor, project, package, request.uri(), None).await,
+        "branch" => {
+            collaboration::branch(&state, &actor, project, package, request.uri(), None).await
+        }
         "diff" | "linkdiff" => {
             collaboration::diff(
                 &state,

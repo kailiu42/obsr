@@ -7,9 +7,12 @@ use axum::{
     response::Response,
 };
 use futures_util::TryStreamExt;
-use obsr_backend::RepositoryUploadOptions;
-use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
-use obsr_model::types::Prpa;
+use obsr_backend::{RepositoryUploadOptions, RepositoryVersion};
+use obsr_db::{
+    build::resolve_target,
+    source::projects::{PgProjects, ProjectError, ProjectRepository},
+};
+use obsr_model::types::{FileName, Prpa};
 use serde::Deserialize;
 
 use super::{BuildFile, FilePath, binaries::with_visible_project};
@@ -28,6 +31,14 @@ struct UploadQuery {
     wipe: Option<bool>,
     #[serde(default, deserialize_with = "binary_flag")]
     ignoreolder: Option<bool>,
+}
+
+pub(crate) fn upload_options(uri: &axum::http::Uri) -> Result<RepositoryUploadOptions, ApiError> {
+    let Query(query) = Query::<UploadQuery>::try_from_uri(uri).map_err(|_| invalid("query"))?;
+    let mut options = RepositoryUploadOptions::new();
+    options.wipe = query.wipe.unwrap_or_default();
+    options.ignore_older = query.ignoreolder.unwrap_or_default();
+    Ok(options)
 }
 
 impl BuildFile {
@@ -53,6 +64,116 @@ impl BuildFile {
         )
         .await
     }
+
+    async fn authorize_put(&self, state: &AppState, subject: &Subject) -> Result<i64, ApiError> {
+        let id = self
+            .authorize(state, subject, |_| {
+                subject.require_admin().map_err(|denial| match denial {
+                    Denial::AdminRequired => ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "upload_binary_no_permission",
+                        "No permission to upload binaries.",
+                    ),
+                    other => other.into(),
+                })
+            })
+            .await?;
+        if let Some(package) = &self.package {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "400",
+                format!(
+                    "unknown request: PUT:/build/{}/{package}/{}",
+                    self.target, self.file
+                ),
+            ));
+        }
+        Ok(id)
+    }
+
+    async fn authorize_delete(&self, state: &AppState, subject: &Subject) -> Result<i64, ApiError> {
+        let id = self
+            .authorize(state, subject, |scope| {
+                scope
+                    .modify(LockMode::Enforce)
+                    .map(|_| ())
+                    .map_err(|denial| match denial {
+                        Denial::Forbidden | Denial::Locked => ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            "delete_binary_no_permission",
+                            format!(
+                                "No permission to delete binaries from project {}",
+                                self.target.project()
+                            ),
+                        ),
+                        other => other.into(),
+                    })
+            })
+            .await?;
+        if self.package.is_some() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_operation",
+                "Delete operation of build results is not allowed",
+            ));
+        }
+        Ok(id)
+    }
+}
+
+/// An authorized direct upload and the current IDs of its owning objects.
+pub(crate) struct DirectUpload {
+    pub(crate) target: Prpa,
+    pub(crate) file: FileName,
+    pub(crate) project_id: i64,
+    pub(crate) repository_id: i64,
+}
+
+pub(crate) async fn authorize_direct_upload(
+    state: &AppState,
+    subject: &Subject,
+    target: Prpa,
+    package: &str,
+    file: FileName,
+    delete: bool,
+) -> Result<DirectUpload, ApiError> {
+    let file = BuildFile {
+        target,
+        package: super::build_package(package)?,
+        file,
+    };
+    let project_id = if delete {
+        file.authorize_delete(state, subject).await?
+    } else {
+        file.authorize_put(state, subject).await?
+    };
+    check_target(state, project_id, &file.target).await?;
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let resolved = resolve_target(&mut conn, &file.target)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::missing)?;
+    Ok(DirectUpload {
+        target: file.target,
+        file: file.file,
+        project_id,
+        repository_id: resolved.repository_id,
+    })
+}
+
+/// Read only the validator, not the filenames of potentially source-protected uploads.
+pub(crate) async fn upload_version(
+    state: &AppState,
+    subject: &Subject,
+    target: &Prpa,
+) -> Result<RepositoryVersion, ApiError> {
+    let id = with_visible_project(state, subject, target, None, |scope| {
+        scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
+        Ok(scope.id())
+    })
+    .await?;
+    check_target(state, id, target).await?;
+    Ok(uploads(state)?.snapshot(target).await?.version)
 }
 
 /// Verify that the visible project configures this repository and architecture.
@@ -76,33 +197,8 @@ pub(super) async fn put(
     request: Request,
 ) -> Result<Response, ApiError> {
     let file = BuildFile::parse(path)?;
-    let id = file
-        .authorize(&state, &subject, |_| {
-            subject.require_admin().map_err(|denial| match denial {
-                Denial::AdminRequired => ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "upload_binary_no_permission",
-                    "No permission to upload binaries.",
-                ),
-                other => other.into(),
-            })
-        })
-        .await?;
-    if let Some(package) = file.package {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "400",
-            format!(
-                "unknown request: PUT:/build/{}/{package}/{}",
-                file.target, file.file
-            ),
-        ));
-    }
-    let Query(query) =
-        Query::<UploadQuery>::try_from_uri(request.uri()).map_err(|_| invalid("query"))?;
-    let mut options = RepositoryUploadOptions::new();
-    options.wipe = query.wipe.unwrap_or_default();
-    options.ignore_older = query.ignoreolder.unwrap_or_default();
+    let id = file.authorize_put(&state, &subject).await?;
+    let options = upload_options(request.uri())?;
     check_target(&state, id, &file.target).await?;
     let body = request
         .into_body()
@@ -121,31 +217,7 @@ pub(super) async fn delete(
     path: Result<Path<FilePath>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let file = BuildFile::parse(path)?;
-    let id = file
-        .authorize(&state, &subject, |scope| {
-            scope
-                .modify(LockMode::Enforce)
-                .map(|_| ())
-                .map_err(|denial| match denial {
-                    Denial::Forbidden | Denial::Locked => ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "delete_binary_no_permission",
-                        format!(
-                            "No permission to delete binaries from project {}",
-                            file.target.project()
-                        ),
-                    ),
-                    other => other.into(),
-                })
-        })
-        .await?;
-    if file.package.is_some() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_operation",
-            "Delete operation of build results is not allowed",
-        ));
-    }
+    let id = file.authorize_delete(&state, &subject).await?;
     check_target(&state, id, &file.target).await?;
     uploads(&state)?.delete(&file.target, &file.file).await?;
     // build/file_controller.rb:35 forwards deletion.

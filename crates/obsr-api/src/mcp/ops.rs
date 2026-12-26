@@ -37,6 +37,7 @@ pub(super) enum BackendAdapter {
     BuildInfoGet,
     ProjectResultEvents,
     ProjectServices,
+    RepositoryUploads,
     SourceServiceEvents,
     StreamBuildLog,
     Wait,
@@ -77,6 +78,10 @@ const ADAPTERS: &[(&str, Adapter)] = &[
     (
         "project_services",
         Adapter::Backend(BackendAdapter::ProjectServices),
+    ),
+    (
+        "repository_uploads",
+        Adapter::Backend(BackendAdapter::RepositoryUploads),
     ),
     (
         "source_service_events",
@@ -381,7 +386,7 @@ fn repeated(raw: &str) -> Result<Vec<String>, StatusCode> {
     Ok(values)
 }
 
-fn push_segment(path: &mut String, key: &str, segment: &str) -> Result<(), StatusCode> {
+pub(super) fn push_segment(path: &mut String, key: &str, segment: &str) -> Result<(), StatusCode> {
     let valid = !segment.is_empty()
         && !matches!(segment, "." | "..")
         && !segment.contains(['/', '\\', '%'])

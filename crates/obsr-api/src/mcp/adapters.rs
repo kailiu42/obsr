@@ -85,6 +85,25 @@ pub(super) async fn execute(
         }
         BackendAdapter::StreamBuildLog => poll_log(state, &principal, &subject, params).await,
         BackendAdapter::BuildInfoGet => saved_buildinfo(state, &subject, params).await,
+        BackendAdapter::RepositoryUploads => {
+            let target = Prpa::new(
+                required(params, "project")?,
+                required(params, "repository")?,
+                required(params, "arch")?,
+            );
+            let etag = crate::routes::build::repository::upload_version(state, &subject, &target)
+                .await
+                .map_err(status)?
+                .to_string();
+            let revision = etag
+                .parse::<axum::http::HeaderValue>()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok((
+                [(header::ETAG, revision)],
+                Json(serde_json::json!({ "etag": etag })),
+            )
+                .into_response())
+        }
     }
 }
 

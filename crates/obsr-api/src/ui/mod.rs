@@ -35,6 +35,8 @@ use crate::{app::AppState, auth::Bearer, error::ApiError};
 
 pub(crate) use access::authenticate;
 pub(crate) use session::cleanup;
+pub(crate) use v1::commit::{CheckedEdit, SourceUpsert, commit_checked};
+pub(crate) use v1::rebuild::{RebuildRequest, prepare_rebuild};
 
 pub(super) const LOGIN_PATH: &str = "/ui-api/v1/auth/login";
 pub(super) const CALLBACK_PATH: &str = "/ui-api/v1/auth/callback";
@@ -198,8 +200,11 @@ pub(crate) fn router(state: &AppState) -> Router<AppState> {
 }
 
 pub(crate) fn uploads(state: &AppState) -> Router<AppState> {
-    let (router, _) = v1::commit::uploads().split_for_parts();
-    protected(router, state)
+    protected(documented_uploads(), state)
+}
+
+pub(crate) fn documented_uploads() -> Router<AppState> {
+    v1::commit::uploads().split_for_parts().0
 }
 
 fn protected(router: Router<AppState>, state: &AppState) -> Router<AppState> {

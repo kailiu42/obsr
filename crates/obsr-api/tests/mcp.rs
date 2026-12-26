@@ -2,10 +2,20 @@
 mod backend;
 #[path = "mcp/bridge.rs"]
 mod bridge;
+#[path = "mcp/build_writes.rs"]
+mod build_writes;
+#[path = "mcp/conditional.rs"]
+mod conditional;
 #[path = "mcp/dev_diagnostics.rs"]
 mod dev_diagnostics;
 #[path = "mcp/diagnostics.rs"]
 mod diagnostics;
+#[path = "mcp/source_writes.rs"]
+mod source_writes;
+#[path = "mcp/uploads.rs"]
+mod uploads;
+#[path = "mcp/writes.rs"]
+mod writes;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 

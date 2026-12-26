@@ -1,6 +1,6 @@
 pub(super) mod assignments;
 pub(super) mod binaries;
-pub(super) mod commit;
+pub(crate) mod commit;
 pub(super) mod components;
 pub(super) mod create;
 pub(super) mod credentials;

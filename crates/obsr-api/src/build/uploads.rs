@@ -1,8 +1,8 @@
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use futures_util::future::BoxFuture;
 use obsr_backend::{
     BackendError, BackendErrorKind, RepositoryBinaries, RepositoryChange, RepositoryUploadOptions,
-    UploadStream,
+    RepositoryUploadSet, RepositoryVersion, UploadStream,
 };
 use obsr_model::types::{FileName, Prpa};
 use thiserror::Error;
@@ -20,6 +20,12 @@ fn unavailable() -> ApiError {
 
 /// Streaming writes to an already authorized repository target.
 pub trait RepositoryUploads: Send + Sync {
+    /// Read the direct upload set and its strong storage validator.
+    fn snapshot<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+    ) -> BoxFuture<'a, Result<RepositoryUploadSet, RepositoryUploadError>>;
+
     /// Import one binary or a cpio archive without replaying the input.
     fn put<'a>(
         &'a self,
@@ -35,9 +41,34 @@ pub trait RepositoryUploads: Send + Sync {
         prpa: &'a Prpa,
         file: &'a FileName,
     ) -> BoxFuture<'a, Result<(), RepositoryUploadError>>;
+
+    /// Import a binary or cpio archive only if the direct upload set has not changed.
+    fn put_if<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        file: &'a FileName,
+        body: UploadStream,
+        options: RepositoryUploadOptions,
+        expected: RepositoryVersion,
+    ) -> BoxFuture<'a, Result<RepositoryChange, RepositoryUploadError>>;
+
+    /// Delete an upload only if the direct upload set has not changed.
+    fn delete_if<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        file: &'a FileName,
+        expected: RepositoryVersion,
+    ) -> BoxFuture<'a, Result<RepositoryChange, RepositoryUploadError>>;
 }
 
 impl<T: RepositoryBinaries> RepositoryUploads for T {
+    fn snapshot<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+    ) -> BoxFuture<'a, Result<RepositoryUploadSet, RepositoryUploadError>> {
+        Box::pin(async move { Ok(self.repository_uploads(prpa).await?) })
+    }
+
     fn put<'a>(
         &'a self,
         prpa: &'a Prpa,
@@ -63,6 +94,38 @@ impl<T: RepositoryBinaries> RepositoryUploads for T {
             let change = self.delete_repository_binary(prpa, file).await?;
             record(prpa, change);
             Ok(())
+        })
+    }
+
+    fn put_if<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        file: &'a FileName,
+        body: UploadStream,
+        options: RepositoryUploadOptions,
+        expected: RepositoryVersion,
+    ) -> BoxFuture<'a, Result<RepositoryChange, RepositoryUploadError>> {
+        Box::pin(async move {
+            let change = self
+                .put_repository_binary_if(prpa, file, body, options, expected)
+                .await?;
+            record(prpa, change);
+            Ok(change)
+        })
+    }
+
+    fn delete_if<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        file: &'a FileName,
+        expected: RepositoryVersion,
+    ) -> BoxFuture<'a, Result<RepositoryChange, RepositoryUploadError>> {
+        Box::pin(async move {
+            let change = self
+                .delete_repository_binary_if(prpa, file, expected)
+                .await?;
+            record(prpa, change);
+            Ok(change)
         })
     }
 }
@@ -121,6 +184,17 @@ impl From<RepositoryUploadError> for ApiError {
                 "Request too large",
             ),
             BackendErrorKind::Unavailable => return unavailable(),
+            BackendErrorKind::PreconditionFailed { current } => {
+                return Self::new(
+                    StatusCode::PRECONDITION_FAILED,
+                    "precondition_failed",
+                    "The repository upload set has changed",
+                )
+                .header(
+                    header::ETAG,
+                    current.to_string().parse().expect("strong repository ETag"),
+                );
+            }
             _ => return Self::internal(error),
         };
         Self::new(status, code, error.detail().unwrap_or(summary).to_owned())

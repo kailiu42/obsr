@@ -21,6 +21,10 @@ use crate::{
     app::AppState,
     auth::Principal,
     error::ApiError,
+    mcp::{
+        PureRead,
+        conditional::{self, Condition},
+    },
     source::{invalid, meta, yocto},
     ui::{UiError, problem::Problem},
 };
@@ -173,10 +177,14 @@ async fn get_role(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
-) -> Result<Json<YoctoRoleView>, UiError> {
-    Ok(Json(
-        yocto::read_role(&state, &principal, &project).await?.into(),
-    ))
+    pure: Option<Extension<PureRead>>,
+) -> Result<Response, UiError> {
+    let (view, tag) = yocto::read_role(&state, &principal, &project, pure.is_some()).await?;
+    let response = Json(YoctoRoleView::from(view)).into_response();
+    match tag {
+        Some(tag) => Ok(conditional::with_tag(response, &tag)?),
+        None => Ok(response),
+    }
 }
 
 /// Install an immutable Yocto role on a project with no packages.
@@ -195,10 +203,11 @@ async fn put_role(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
+    condition: Condition,
     Json(edit): Json<SetYoctoRole>,
 ) -> Result<Json<YoctoRoleView>, UiError> {
     Ok(Json(
-        yocto::set_role(&state, &principal, &project, edit.role.into())
+        yocto::set_role(&state, &principal, &project, edit.role.into(), condition)
             .await?
             .into(),
     ))
@@ -219,12 +228,19 @@ async fn put_domain(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
+    condition: Condition,
     Json(edit): Json<SetYoctoDomain>,
 ) -> Result<Json<YoctoRoleView>, UiError> {
     let mut tx = meta::write_lock(&state, &project).await?;
     let actor = state.authz.subject_uncached(&principal).await?;
     actor.require_admin()?;
     let project = actor.project_snapshot(&mut tx, &project).await?;
+    if condition.expected().is_some() {
+        let settings = projects::by_project(&mut tx, project.id())
+            .await
+            .map_err(yocto::project_error)?;
+        yocto::check_role(&condition, settings.as_ref())?;
+    }
     let domain_id = match edit.domain.as_deref() {
         Some(name) => Some(domains::by_name(&mut tx, name).await?.id),
         None => None,
