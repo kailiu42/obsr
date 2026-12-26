@@ -10,6 +10,10 @@ use roxmltree::{Document, Node};
 
 #[path = "native_kvm/evidence.rs"]
 mod evidence;
+#[path = "native_kvm/install.rs"]
+mod install;
+#[path = "native_kvm/release.rs"]
+mod release;
 
 const KERNEL: &str = "kernel-obs-build";
 const INSTALL_ONLY: &str = "install-only-buildinfo.xml";
