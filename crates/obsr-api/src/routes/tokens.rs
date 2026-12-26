@@ -14,9 +14,12 @@ use axum::{
     response::Response,
     routing::{get, put},
 };
-use obsr_db::auth::trigger_tokens::{
-    NewTriggerToken, PgTriggerTokens, TokenChange, TokenState, TriggerTarget,
-    TriggerTokenRepository,
+use obsr_db::{
+    auth::trigger_tokens::{
+        NewTriggerToken, PgTriggerTokens, TokenChange, TokenState, TriggerTarget,
+        TriggerTokenRepository,
+    },
+    source::packages::{PackageRepository, PgPackages},
 };
 use obsr_model::{
     types::{Login, PackageName, ProjectName, TriggerOperation, TriggerTokenId},
@@ -26,7 +29,7 @@ use obsr_model::{
     },
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgTransaction};
 use time::{OffsetDateTime, UtcOffset};
 
 use super::person;
@@ -168,9 +171,9 @@ fn timestamp(at: OffsetDateTime) -> String {
     format!("{date} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct CreateQuery {
+pub(crate) struct CreateQuery {
     cmd: Option<String>,
     operation: Option<TriggerOperation>,
     project: Option<ProjectName>,
@@ -186,40 +189,44 @@ async fn create(
     query: Result<Query<CreateQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Path(login) = path.map_err(|_| ApiError::missing())?;
-    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let owner_id = owner(&mut conn, &actor, &login).await?;
-    drop(conn);
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    let query = query
+        .map(|Query(query)| query)
+        .map_err(|_| trigger::bad_request());
+    let (secret, id) = create_in(&state, &mut tx, &actor, &login, query).await?;
+    tx.commit()
+        .await
+        .map_err(|err| trigger::storage(err.into()))?;
 
+    let mut response = success(Some((secret, id)))?;
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+pub(crate) async fn create_in(
+    state: &AppState,
+    tx: &mut PgTransaction<'_>,
+    actor: &Subject,
+    login: &Login,
+    query: Result<CreateQuery, ApiError>,
+) -> Result<(String, TriggerTokenId), ApiError> {
+    let owner_id = owner(tx, actor, login).await?;
     let keys = state
         .trigger_keys
         .as_ref()
         .ok_or_else(trigger::unavailable)?;
-    let Query(query) = query.map_err(|_| trigger::bad_request())?;
-    if query.cmd.as_deref().is_some_and(|cmd| cmd != "create") {
-        return Err(trigger::bad_request());
-    }
-    check_description(&query.description)?;
-    let operation = query.operation.unwrap_or(TriggerOperation::Runservice);
-    let binding = match (operation, query.project, query.package) {
-        (TriggerOperation::Scmsync, Some(project), None) => Some(TriggerTarget::Project(
-            state.authz.project(&actor, &project).await?.id(),
-        )),
-        (_, Some(project), Some(package)) => Some(TriggerTarget::Package(
-            state.authz.package(&actor, &project, &package).await?.id(),
-        )),
-        (_, None, None) => None,
-        _ => return Err(trigger::bad_request()),
-    };
-
-    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    let query = query?;
+    let (operation, binding) = create_target(tx, actor, &query).await?;
     let id = PgTriggerTokens
-        .reserve_id(&mut tx)
+        .reserve_id(tx)
         .await
         .map_err(trigger::storage)?;
     let (secret, digest, seal) = keys.issue(id, owner_id, operation, binding)?;
     PgTriggerTokens
         .create(
-            &mut tx,
+            tx,
             &NewTriggerToken {
                 id,
                 owner_id,
@@ -232,15 +239,57 @@ async fn create(
         )
         .await
         .map_err(trigger::storage)?;
-    tx.commit()
-        .await
-        .map_err(|err| trigger::storage(err.into()))?;
+    Ok((secret, id))
+}
 
-    let mut response = success(Some((secret, id)))?;
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+pub(crate) async fn preview_create(
+    state: &AppState,
+    conn: &mut PgConnection,
+    actor: &Subject,
+    login: &Login,
+    query: &CreateQuery,
+) -> Result<TriggerOperation, ApiError> {
+    owner(conn, actor, login).await?;
+    state
+        .trigger_keys
+        .as_ref()
+        .ok_or_else(trigger::unavailable)?;
+    let (operation, _) = create_target(conn, actor, query).await?;
+    Ok(operation)
+}
+
+async fn create_target(
+    conn: &mut PgConnection,
+    actor: &Subject,
+    query: &CreateQuery,
+) -> Result<(TriggerOperation, Option<TriggerTarget>), ApiError> {
+    if query.cmd.as_deref().is_some_and(|cmd| cmd != "create") {
+        return Err(trigger::bad_request());
+    }
+    check_description(&query.description)?;
+    let operation = query.operation.unwrap_or(TriggerOperation::Runservice);
+    let binding = match (operation, &query.project, &query.package) {
+        (TriggerOperation::Scmsync, Some(project), None) => Some(TriggerTarget::Project(
+            actor.project_snapshot(conn, project).await?.id(),
+        )),
+        (_, Some(project), Some(package)) => {
+            let scope = actor.project_snapshot(conn, project).await?;
+            let package = PgPackages
+                .get_by_name(conn, scope.id(), package)
+                .await
+                .map_err(|_| Denial::Unavailable)?
+                .ok_or_else(|| Denial::UnknownPackage {
+                    project: project.clone(),
+                    package: package.clone(),
+                })?;
+            Some(TriggerTarget::Package(
+                scope.package_in(conn, package).await?.id(),
+            ))
+        }
+        (_, None, None) => None,
+        _ => return Err(trigger::bad_request()),
+    };
+    Ok((operation, binding))
 }
 
 #[derive(Serialize, Deserialize)]

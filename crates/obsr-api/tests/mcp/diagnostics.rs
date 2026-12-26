@@ -855,12 +855,20 @@ pub(super) fn audit_capture() -> &'static AuditCapture {
 }
 
 impl AuditCapture {
+    pub(super) fn request_records(&self, request_id: &str) -> Vec<String> {
+        self.records_matching(|line| line.contains(request_id))
+    }
+
     pub(super) fn write_records(&self, trace: &str) -> Vec<String> {
+        self.records_matching(|line| line.contains(trace) && line.contains("MCP internal write"))
+    }
+
+    fn records_matching(&self, predicate: impl Fn(&str) -> bool) -> Vec<String> {
         self.0
             .lock()
             .expect("audit capture")
             .lines()
-            .filter(|line| line.contains(trace) && line.contains("MCP internal write"))
+            .filter(|line| predicate(line))
             .map(str::to_owned)
             .collect()
     }

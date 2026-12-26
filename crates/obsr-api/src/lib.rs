@@ -15,6 +15,7 @@ mod cmd;
 pub mod component;
 mod components;
 mod error;
+mod handoffs;
 mod mcp;
 mod middleware;
 mod routes;

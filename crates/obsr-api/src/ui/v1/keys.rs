@@ -7,7 +7,7 @@ use axum::{
 };
 use obsr_backend::{KeyOwner, ProjectKey};
 use obsr_model::types::ProjectName;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -15,7 +15,8 @@ use crate::{
     app::AppState,
     auth::Principal,
     authz::LockMode,
-    routes::keys::{self, KeyCommand},
+    routes::keys::{self, KeyCommand, ProjectKeyEdit},
+    source::meta::key_write_lock,
     ui::{UiError, problem::Problem},
 };
 
@@ -97,17 +98,6 @@ struct KeyPermissions {
     delete: bool,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum ProjectKeyEdit {
-    Create {},
-    Extend {
-        /// Days to extend the key. Omit or supply zero for the signer's default.
-        #[schema(maximum = 99999)]
-        days: Option<u32>,
-    },
-}
-
 /// Show the effective public signing key and available key operations.
 #[utoipa::path(
     get, path = PROJECT_KEY, operation_id = "getProjectKey",
@@ -169,14 +159,14 @@ async fn change_project_key(
     Path(project): Path<ProjectName>,
     Json(edit): Json<ProjectKeyEdit>,
 ) -> Result<StatusCode, UiError> {
-    let subject = state.authz.subject(&principal).await?;
+    let _lock = key_write_lock(&state, &project).await?;
+    let subject = state.authz.subject_uncached(&principal).await?;
     let scope = state.authz.project(&subject, &project).await?;
     let authorized = scope.modify(LockMode::Enforce)?;
-    let command = match edit {
-        ProjectKeyEdit::Create {} => KeyCommand::Create,
-        ProjectKeyEdit::Extend { days } => KeyCommand::Extend(days),
-    };
-    command.apply(keys::service(&state)?, &authorized).await?;
+    KeyCommand::from(edit)
+        .validate()?
+        .apply_locked(keys::service(&state)?, &authorized)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -200,9 +190,12 @@ async fn delete_project_key(
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
 ) -> Result<StatusCode, UiError> {
-    let subject = state.authz.subject(&principal).await?;
+    let _lock = key_write_lock(&state, &project).await?;
+    let subject = state.authz.subject_uncached(&principal).await?;
     let scope = state.authz.project(&subject, &project).await?;
     let authorized = scope.delete_signing_key()?;
-    keys::retire_key(&state, &authorized.target().name).await?;
+    let keys = keys::service(&state)?;
+    keys::check_retirement(&state, keys, &authorized.target().name).await?;
+    keys::retire_key_locked(keys, &authorized.target().name).await?;
     Ok(StatusCode::NO_CONTENT)
 }

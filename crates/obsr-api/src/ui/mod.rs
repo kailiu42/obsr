@@ -36,6 +36,7 @@ use crate::{app::AppState, auth::Bearer, error::ApiError};
 pub(crate) use access::authenticate;
 pub(crate) use session::cleanup;
 pub(crate) use v1::commit::{CheckedEdit, SourceUpsert, commit_checked};
+pub(crate) use v1::credentials::CredentialDeletion;
 pub(crate) use v1::rebuild::{RebuildRequest, prepare_rebuild};
 
 pub(super) const LOGIN_PATH: &str = "/ui-api/v1/auth/login";

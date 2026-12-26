@@ -377,7 +377,7 @@ def variants_inventory():
     comparisons = (
         (BUILD_ARCH, "routes/build/listing.rs", "packages", "view",
          rf'if let Some\(view\) = params\.one\("view"\)\s*\{{\s*if view != ({STRING})'),
-        (TOKEN_CREATE, "routes/tokens.rs", "create", "cmd",
+        (TOKEN_CREATE, "routes/tokens.rs", "create_target", "cmd",
          rf"query\.cmd\.as_deref\(\)\.is_some_and\(\|cmd\| cmd != ({STRING})"),
         (SOURCE_PACKAGE + " cmd=diff", "routes/projects/collaboration.rs", "diff", "view",
          rf"query\.view\.as_deref\(\) == Some\(({STRING})\)"),
@@ -452,6 +452,13 @@ def verify_classification(row, key, method):
         raise ValueError(f"{key}: missing permission or action")
     if row["availability"] not in ("exposed", "adapter_required"):
         raise ValueError(f"{key}: invalid availability")
+    if "secret_delivery" in row and (
+        row["secret_delivery"] != "trusted_client_handoff"
+        or effect != "write"
+        or row["availability"] != "exposed"
+        or "confirmation" in row
+    ):
+        raise ValueError(f"{key}: invalid trusted-client handoff")
     if effect == "read" and method not in ("GET", "HEAD") and row.get("adapter_method") != "GET":
         raise ValueError(f"{key}: a non-GET read requires a pure GET adapter")
 
@@ -520,7 +527,9 @@ def verify_dispatch(contract):
                     if entry["audiences"] != ["rw"]:
                         raise ValueError(f"{route}: writes and evaluations must be rw-only")
                     key = entry["tool"], entry["action"]
-                    writes.setdefault(key, set()).add(route)
+                    handoff = entry.get("secret_delivery") == "trusted_client_handoff"
+                    if writes.setdefault(key, handoff) != handoff:
+                        raise ValueError(f"{route}: inconsistent handoff across operation aliases")
                     continue
                 if entry["audiences"] != ["ro", "rw"]:
                     raise ValueError(f"{route}: read manifest cannot include non-read effect")
@@ -587,15 +596,18 @@ def verify_writes(exposed):
     for line in read(HERE / "v1" / "writes.tsv").splitlines():
         if not line or line.startswith("#"):
             continue
-        tool, action, kind, condition, confirm, body, target, queries = line.split("\t")
+        tool, action, kind, condition, gate, body, target, queries = line.split("\t")
         key = tool, action
         fields = [field.removesuffix("[]") for field in queries.split(",")] if queries != "-" else []
+        expected_gate = "confirm" if key in high_risk else "handoff" if exposed.get(key) else "none"
         if (key in actions
                 or kind not in {"create", "replace", "delete", "command", "upload", "evaluate"}
                 or condition not in {"if_match", "if_match_or_absent", "base_rev", "none"}
-                or confirm != ("yes" if key in high_risk else "no")
+                or gate != expected_gate
+                or (gate == "handoff" and body != "none")
                 or body not in {"none", "xml", "json", "text"}
                 or not target.startswith("/") or target.startswith("//")
+                or target.startswith("/obsr/v1/handoffs/")
                 or len(set(fields)) != len(fields)
                 or any(not re.fullmatch(r"[a-z][a-z0-9_]*", field) or field == "cmd"
                        for field in fields)):

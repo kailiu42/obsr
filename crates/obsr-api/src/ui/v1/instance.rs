@@ -6,6 +6,7 @@ use axum::{
     Extension, Json,
     extract::{FromRequest, Request, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use obsr_db::config::Configuration as StoredConfiguration;
 use obsr_model::{
@@ -23,7 +24,12 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     app::AppState,
     auth::Principal,
+    authz::Subject,
     error::ApiError,
+    mcp::{
+        PureRead,
+        conditional::{self, Condition},
+    },
     routes::{instance, worker},
     ui::{UiError, problem::Problem},
 };
@@ -249,9 +255,20 @@ impl ConfigurationEdit {
 )]
 async fn get_configuration(
     State(state): State<AppState>,
-) -> Result<Json<InstanceConfiguration>, UiError> {
-    let (config, schedulers) = instance::read_configuration(&state).await?;
-    Ok(Json(InstanceConfiguration::from_stored(config, schedulers)))
+    pure: Option<Extension<PureRead>>,
+    subject: Option<Extension<Subject>>,
+) -> Result<Response, UiError> {
+    let (config, schedulers) =
+        instance::read_configuration(&state, pure.is_some(), subject).await?;
+    let tag = pure
+        .map(|_| instance::configuration_etag(config.clone(), schedulers.clone()))
+        .transpose()?;
+    let response = Json(InstanceConfiguration::from_stored(config, schedulers)).into_response();
+    if let Some(tag) = tag {
+        Ok(conditional::with_tag(response, &tag)?)
+    } else {
+        Ok(response)
+    }
 }
 
 /// Update instance settings as an administrator. Registration and password policy are ignored.
@@ -269,8 +286,9 @@ async fn get_configuration(
 async fn put_configuration(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    condition: Condition,
     request: Request,
-) -> Result<StatusCode, UiError> {
+) -> Result<Response, UiError> {
     state.authz.subject(&principal).await?.require_admin()?;
     let Json(edit) = Json::<ConfigurationEdit>::from_request(request, &state)
         .await
@@ -285,8 +303,12 @@ async fn put_configuration(
                 )
             }
         })?;
-    instance::write_configuration(&state, |config| Ok(edit.apply(config))).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let tag =
+        instance::write_configuration(&state, &condition, |config| Ok(edit.apply(config))).await?;
+    Ok(instance::configuration_receipt(
+        StatusCode::NO_CONTENT,
+        tag.as_deref(),
+    )?)
 }
 
 #[derive(Debug, Serialize, ToSchema)]

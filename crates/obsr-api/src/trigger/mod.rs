@@ -18,8 +18,8 @@ use sqlx::{Connection, PgConnection};
 
 use crate::error::ApiError;
 
-pub(crate) use admission::invoke;
-pub(crate) use credentials::{Keys, authenticate};
+pub(crate) use admission::{invoke, preview};
+pub(crate) use credentials::{Keys, authenticate, bearer_digest};
 
 /// The repository exposes immutable names by ID through its lock operations.
 /// Release the package's parent SHARE lock before looking up the project:

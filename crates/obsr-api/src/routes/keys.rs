@@ -11,15 +11,17 @@ use axum::{
 use obsr_backend::{ProjectKey, SigningError};
 use obsr_model::types::ProjectName;
 use serde::Deserialize;
+use utoipa::ToSchema;
 
 use super::projects::{project_name, query_params};
 use crate::{
     ProjectKeys,
     app::AppState,
+    auth::Principal,
     authz::{Authorized, Denial, LockMode, ModifyProject, Subject},
     error::{ApiError, XML_CONTENT_TYPE},
     signing,
-    source::{BACKEND_OK_BODY, unsupported, xml},
+    source::{BACKEND_OK_BODY, meta::key_write_lock, unsupported, xml},
 };
 
 pub(super) fn router() -> Router<AppState> {
@@ -92,11 +94,13 @@ struct DeleteQuery {
 
 async fn delete_pubkey(
     State(state): State<AppState>,
-    Extension(subject): Extension<Subject>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<ProjectName>, PathRejection>,
     query: Result<Query<DeleteQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let project = project_name(path)?;
+    let _lock = key_write_lock(&state, &project).await?;
+    let subject = state.authz.subject_uncached(&principal).await?;
     let scope = state.authz.project(&subject, &project).await?;
     let authorized = match scope.delete_signing_key() {
         Ok(authorized) => authorized,
@@ -113,7 +117,9 @@ async fn delete_pubkey(
     // Signing keys have no metadata revisions.
     let query = query_params(query)?;
     let _ = (query.comment, query.meta);
-    retire_key(&state, &authorized.target().name).await?;
+    let keys = service(&state)?;
+    check_retirement(&state, keys, &authorized.target().name).await?;
+    retire_key_locked(keys, &authorized.target().name).await?;
     Ok(([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], BACKEND_OK_BODY).into_response())
 }
 
@@ -132,15 +138,25 @@ pub(crate) async fn retirement_allowed(
     Ok(signing::project_chain_key(keys, &parent).await?)
 }
 
-/// Retire only the named project's key. The caller must authorize deletion first.
-pub(crate) async fn retire_key(state: &AppState, project: &ProjectName) -> Result<(), ApiError> {
-    let keys = service(state)?;
+pub(crate) async fn check_retirement(
+    state: &AppState,
+    keys: &dyn ProjectKeys,
+    project: &ProjectName,
+) -> Result<(), ApiError> {
     if !retirement_allowed(state, keys, project).await? {
         return Err(ApiError::rescued_backend(
             StatusCode::BAD_REQUEST,
             "must have a key for signing in this or upper project",
         ));
     }
+    Ok(())
+}
+
+/// Retire only the named project's key, after checking policy under the metadata lock.
+pub(crate) async fn retire_key_locked(
+    keys: &dyn ProjectKeys,
+    project: &ProjectName,
+) -> Result<(), ApiError> {
     let retired = keys
         .delete_key(project)
         .await
@@ -186,14 +202,43 @@ pub(crate) enum KeyCommand<Days> {
     Extend(Option<Days>),
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ProjectKeyEdit {
+    Create {},
+    Extend {
+        /// Days to extend the key. Omit or supply zero for the signer's default.
+        #[schema(maximum = 99999)]
+        days: Option<u32>,
+    },
+}
+
+impl From<ProjectKeyEdit> for KeyCommand<u32> {
+    fn from(edit: ProjectKeyEdit) -> Self {
+        match edit {
+            ProjectKeyEdit::Create {} => Self::Create,
+            ProjectKeyEdit::Extend { days } => Self::Extend(days),
+        }
+    }
+}
+
 impl KeyCommand<&str> {
+    pub(crate) fn parse(self) -> Result<KeyCommand<u32>, ApiError> {
+        Ok(match self {
+            Self::Create => KeyCommand::Create,
+            Self::Extend(days) => KeyCommand::Extend(days.map(parse_days).transpose()?),
+        })
+    }
+
     pub(super) async fn execute(
         self,
         state: &AppState,
-        subject: &Subject,
+        principal: &Principal,
         project: &ProjectName,
     ) -> Result<Response, ApiError> {
-        let scope = state.authz.project(subject, project).await?;
+        let _lock = key_write_lock(state, project).await?;
+        let subject = state.authz.subject_uncached(principal).await?;
+        let scope = state.authz.project(&subject, project).await?;
         let authorized = match scope.modify(LockMode::Enforce) {
             Ok(authorized) => authorized,
             Err(denial) => {
@@ -207,18 +252,26 @@ impl KeyCommand<&str> {
             }
         };
         let keys = service(state)?;
-        let command = match self {
-            Self::Create => KeyCommand::Create,
-            Self::Extend(days) => KeyCommand::Extend(days.map(parse_days).transpose()?),
-        };
-        command.apply(keys, &authorized).await?;
+        self.parse()?
+            .validate()?
+            .apply_locked(keys, &authorized)
+            .await?;
         // The frontend renders the backend receipt as application/xml.
         Ok(([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], BACKEND_OK_BODY).into_response())
     }
 }
 
 impl KeyCommand<u32> {
-    pub(crate) async fn apply(
+    pub(crate) fn validate(self) -> Result<Self, ApiError> {
+        match self {
+            Self::Extend(Some(100_000..)) => Err(bad_request("too far in the future")),
+            Self::Extend(Some(0)) => Ok(Self::Extend(None)),
+            command => Ok(command),
+        }
+    }
+
+    /// Apply a key change while the caller holds the metadata lock.
+    pub(crate) async fn apply_locked(
         self,
         keys: &dyn ProjectKeys,
         authorized: &Authorized<ModifyProject>,
@@ -226,14 +279,7 @@ impl KeyCommand<u32> {
         let project = &authorized.target().name;
         match self {
             Self::Create => keys.create_key(project, None).await,
-            Self::Extend(days) => {
-                let days = match days {
-                    None | Some(0) => None,
-                    Some(days @ 1..=99_999) => Some(days),
-                    Some(_) => return Err(bad_request("too far in the future")),
-                };
-                keys.extend_key(project, days).await
-            }
+            Self::Extend(days) => keys.extend_key(project, days).await,
         }
         .map(|_| ())
         .map_err(|error| match error {

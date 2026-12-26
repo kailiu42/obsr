@@ -4,6 +4,7 @@ use axum::{
     Extension, Json,
     extract::{Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use obsr_db::source::scm::{self, ManagedSource, ScmState};
 use obsr_model::{
@@ -21,6 +22,10 @@ use crate::{
     auth::Principal,
     authz::LockMode,
     error::ApiError,
+    mcp::{
+        PureRead,
+        conditional::{self, Condition},
+    },
     source::{meta, scm as policy},
     ui::{UiError, problem::Problem},
 };
@@ -45,6 +50,23 @@ struct ScmsyncStatus {
     source: Option<ScmsyncSource>,
     can_edit: bool,
     can_sync: bool,
+}
+
+impl ScmsyncStatus {
+    fn response(self, revision: bool) -> Result<Response, UiError> {
+        if !revision {
+            return Ok(Json(self).into_response());
+        }
+        let tag = self
+            .source
+            .as_ref()
+            .map(|source| conditional::etag(&source.url))
+            .transpose()?;
+        Ok(conditional::with_tag(
+            Json(self).into_response(),
+            tag.as_deref().unwrap_or(conditional::ABSENT),
+        )?)
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -185,8 +207,11 @@ async fn get_scmsync(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
-) -> Result<Json<ScmsyncStatus>, UiError> {
-    Ok(Json(status(&state, &principal, &project, None).await?))
+    pure: Option<Extension<PureRead>>,
+) -> Result<Response, UiError> {
+    status(&state, &principal, &project, None)
+        .await?
+        .response(pure.is_some())
 }
 
 /// Set or remove the project source. A changed URL automatically queues synchronization.
@@ -206,10 +231,20 @@ async fn put_scmsync(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
+    condition: Condition,
     Json(update): Json<ScmsyncUpdate>,
-) -> Result<Json<ScmsyncStatus>, UiError> {
-    meta::write_project_scmsync(&state, &principal, &project, update.url.as_deref()).await?;
-    Ok(Json(status(&state, &principal, &project, None).await?))
+) -> Result<Response, UiError> {
+    meta::write_project_scmsync(
+        &state,
+        &principal,
+        &project,
+        update.url.as_deref(),
+        &condition,
+    )
+    .await?;
+    status(&state, &principal, &project, None)
+        .await?
+        .response(condition.expected().is_some())
 }
 
 /// Request an asynchronous check of the configured project source.
@@ -247,10 +282,11 @@ async fn get_package_scmsync(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path((project, package)): Path<(ProjectName, PackageName)>,
-) -> Result<Json<ScmsyncStatus>, UiError> {
-    Ok(Json(
-        status(&state, &principal, &project, Some(&package)).await?,
-    ))
+    pure: Option<Extension<PureRead>>,
+) -> Result<Response, UiError> {
+    status(&state, &principal, &project, Some(&package))
+        .await?
+        .response(pure.is_some())
 }
 
 /// Set or remove the package source. A changed URL automatically queues synchronization.
@@ -270,19 +306,21 @@ async fn put_package_scmsync(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path((project, package)): Path<(ProjectName, PackageName)>,
+    condition: Condition,
     Json(update): Json<ScmsyncUpdate>,
-) -> Result<Json<ScmsyncStatus>, UiError> {
+) -> Result<Response, UiError> {
     meta::write_package_scmsync(
         &state,
         &principal,
         &project,
         &package,
         update.url.as_deref(),
+        &condition,
     )
     .await?;
-    Ok(Json(
-        status(&state, &principal, &project, Some(&package)).await?,
-    ))
+    status(&state, &principal, &project, Some(&package))
+        .await?
+        .response(condition.expected().is_some())
 }
 
 /// Request an asynchronous check of the directly configured package source.

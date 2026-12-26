@@ -67,7 +67,8 @@
     },
     "obsr_resource_write": {"structured": ["delete_resource_capability", "put_package_resource_policy", "put_project_resource_policy", "put_resource_capability", "reset_build_resource_profile"]},
     "obsr_scm_read": {"structured": ["get_package_scmsync", "get_project_scmsync"], "page": ["list_egress_origins", "list_scm_credentials"]},
-    "obsr_scm_write": {"structured": ["add_egress_origin", "delete_scm_credential", "grant_domain_scm_credential", "grant_project_scm_credential", "put_package_scmsync", "put_project_scmsync", "register_scm_credential", "remove_egress_origin", "revoke_domain_scm_credential", "revoke_project_scm_credential", "sync_package_scmsync", "sync_project", "sync_project_scmsync"]},
+    "obsr_scm_admin_write": {"structured": ["add_egress_origin", "delete_scm_credential", "grant_domain_scm_credential", "grant_project_scm_credential", "register_scm_credential", "remove_egress_origin", "revoke_domain_scm_credential", "revoke_project_scm_credential"]},
+    "obsr_scm_write": {"structured": ["put_package_scmsync", "put_project_scmsync", "sync_package_scmsync", "sync_project", "sync_project_scmsync"]},
     "obsr_search_read": {"page": ["channel", "channel_binary", "channel_binary_id", "issue", "missing_owner", "owner", "package", "package_id", "person", "project", "project_id", "published_binary_id", "published_pattern_id", "published_repoinfo_id", "released_binary", "released_binary_id", "repository_id"]},
     "obsr_service_read": {"structured": ["wait"], "page": ["get_source_services", "project_services"], "events": ["source_service_events"]},
     "obsr_service_write": {"structured": ["merge", "merge_source_services", "run", "run_source_services"]},
@@ -78,7 +79,7 @@
     },
     "obsr_source_write": {"structured": ["branch", "commit", "commit_file_list", "commit_sources", "copy", "delete_file", "delete_upload_revision"], "upload": ["put_file", "upload_source_blob"]},
     "obsr_token_read": {"page": ["list_token"]},
-    "obsr_token_write": {"structured": ["create_token", "edit_token", "revoke_token", "trigger_bound_operation", "trigger_rebuild", "trigger_release", "trigger_runservice", "trigger_scmsync", "trigger_webhook"]},
+    "obsr_token_write": {"structured": ["create_token", "edit_token", "revoke_token", "trigger"]},
     "obsr_yocto_read": {
       "structured": ["get_config", "get_yocto_config", "get_yocto_role"],
       "page": ["config_history", "get_layer_tree", "list_layer_snapshots", "list_yocto_config_revisions", "list_yocto_domains"],
@@ -94,11 +95,12 @@
     },
     "obsr_key_write": {
       "change_project_key": "confirmation", "create_key": "confirmation", "delete_project_key": "confirmation",
-      "delete_pubkey": "confirmation", "extend_key": "confirmation"
+      "delete_pubkey": "confirmation"
     },
     "obsr_project_write": {
       "delete_empty_project": "confirmation", "delete_package": "confirmation", "delete_project": "confirmation"
-    }
+    },
+    "obsr_scm_admin_write": {"delete_scm_credential": "confirmation"}
   },
   "$defs": {
     "id": {"type": "string", "minLength": 1},

@@ -26,9 +26,18 @@ use obsr_model::{
         directory::{DirectoryEntry, DirectoryItem},
     },
 };
-use sqlx::PgTransaction;
+use sqlx::{PgConnection, PgTransaction};
 
-use crate::{app::AppState, authz::Subject, error::ApiError, xml};
+use crate::{
+    app::AppState,
+    authz::Subject,
+    error::ApiError,
+    mcp::{
+        PureRead,
+        conditional::{self, Condition},
+    },
+    xml,
+};
 
 pub(crate) const REGISTRATION: Registration = Registration::Deny;
 pub(crate) const CHANGE_PASSWORD: OnOff = OnOff::Off;
@@ -111,31 +120,70 @@ fn unknown_architecture() -> ApiError {
     )
 }
 
-async fn configuration(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let (settings, schedulers) = read_configuration(&state).await?;
-    xml::response(&render_configuration(settings, schedulers))
+async fn configuration(
+    State(state): State<AppState>,
+    pure: Option<Extension<PureRead>>,
+    subject: Option<Extension<Subject>>,
+) -> Result<Response, ApiError> {
+    let internal = pure.is_some();
+    let (settings, schedulers) = read_configuration(&state, internal, subject).await?;
+    let config = render_configuration(settings, schedulers);
+    let response = xml::response(&config)?;
+    if internal {
+        conditional::with_tag(response, &conditional::etag(&config)?)
+    } else {
+        Ok(response)
+    }
 }
 
 pub(crate) async fn read_configuration(
     state: &AppState,
+    internal: bool,
+    subject: Option<Extension<Subject>>,
 ) -> Result<(StoredConfiguration, Schedulers), ApiError> {
+    if internal {
+        subject
+            .ok_or_else(ApiError::authentication_required)?
+            .require_admin()?;
+        // The settings and scheduler list must belong to the same write snapshot.
+        let mut tx = configuration_lock(state).await?;
+        let snapshot = configuration_snapshot(&mut tx).await?;
+        tx.commit().await.map_err(ApiError::internal)?;
+        return Ok(snapshot);
+    }
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    configuration_snapshot(&mut conn).await
+}
+
+async fn configuration_snapshot(
+    conn: &mut PgConnection,
+) -> Result<(StoredConfiguration, Schedulers), ApiError> {
     let settings = PgConfiguration
-        .get(&mut conn)
+        .get(conn)
         .await
         .map_err(ApiError::internal)?;
+    Ok((settings, enabled_schedulers(conn).await?))
+}
+
+async fn enabled_schedulers(conn: &mut PgConnection) -> Result<Schedulers, ApiError> {
     let architectures = PgConfiguration
-        .list_architectures(&mut conn)
+        .list_architectures(conn)
         .await
         .map_err(ApiError::internal)?;
-    let schedulers = Schedulers {
+    Ok(Schedulers {
         arches: architectures
             .into_iter()
             .filter(|arch| arch.available)
             .map(|arch| arch.name)
             .collect(),
-    };
-    Ok((settings, schedulers))
+    })
+}
+
+pub(crate) fn configuration_etag(
+    config: StoredConfiguration,
+    schedulers: Schedulers,
+) -> Result<String, ApiError> {
+    conditional::etag(&render_configuration(config, schedulers))
 }
 
 /// Emits settings in upstream OBS's `OPTIONS_YML` order, omitting unset values.
@@ -205,6 +253,7 @@ fn on_off(enabled: bool) -> OnOff {
 async fn update_configuration(
     State(state): State<AppState>,
     subject: Result<Extension<Subject>, ExtensionRejection>,
+    condition: Condition,
     request: Request,
 ) -> Result<Response, ApiError> {
     let Extension(subject) = subject.map_err(ApiError::internal)?;
@@ -224,24 +273,37 @@ async fn update_configuration(
     let requested: Configuration = model_xml::from_str_strict(text)
         .map_err(|_| invalid_configuration("Invalid configuration XML"))?;
 
-    write_configuration(&state, |config| apply_settings(config, requested)).await?;
-    Ok(StatusCode::OK.into_response())
+    let tag = write_configuration(&state, &condition, |config| {
+        apply_settings(config, requested)
+    })
+    .await?;
+    configuration_receipt(StatusCode::OK, tag.as_deref())
 }
 
-/// Validate and apply a configuration edit after the caller has required an administrator.
-pub(crate) async fn write_configuration(
-    state: &AppState,
-    apply: impl FnOnce(&mut StoredConfiguration) -> Result<Option<Schedulers>, ApiError>,
-) -> Result<(), ApiError> {
+async fn configuration_lock(state: &AppState) -> Result<PgTransaction<'_>, ApiError> {
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
     // Serialize partial updates so they cannot overwrite unrelated settings from another PUT.
     advisory::xact_lock(&mut tx, "instance-configuration", "singleton")
         .await
         .map_err(ApiError::internal)?;
+    Ok(tx)
+}
+
+/// Validate and apply a configuration edit after the caller has required an administrator.
+pub(crate) async fn write_configuration(
+    state: &AppState,
+    condition: &Condition,
+    apply: impl FnOnce(&mut StoredConfiguration) -> Result<Option<Schedulers>, ApiError>,
+) -> Result<Option<String>, ApiError> {
+    let mut tx = configuration_lock(state).await?;
     let mut settings = PgConfiguration
         .get(&mut tx)
         .await
         .map_err(ApiError::internal)?;
+    if condition.expected().is_some() {
+        let tag = configuration_etag(settings.clone(), enabled_schedulers(&mut tx).await?)?;
+        condition.check(Some(&tag))?;
+    }
     let schedulers = apply(&mut settings)?;
     PgConfiguration
         .update(&mut tx, &settings)
@@ -250,9 +312,18 @@ pub(crate) async fn write_configuration(
     if let Some(schedulers) = schedulers {
         update_schedulers(&mut tx, schedulers).await?;
     }
+    let enforce_project_keys = settings.enforce_project_keys;
+    let tag = if condition.expected().is_some() {
+        Some(configuration_etag(
+            settings,
+            enabled_schedulers(&mut tx).await?,
+        )?)
+    } else {
+        None
+    };
     tx.commit().await.map_err(ApiError::internal)?;
     state.authz.invalidate_settings().await;
-    if settings.enforce_project_keys
+    if enforce_project_keys
         && state
             .signing_keys
             .as_deref()
@@ -261,7 +332,18 @@ pub(crate) async fn write_configuration(
         tracing::warn!("enforce_project_keys is enabled without a configured signer");
     }
 
-    Ok(())
+    Ok(tag)
+}
+
+pub(crate) fn configuration_receipt(
+    status: StatusCode,
+    tag: Option<&str>,
+) -> Result<Response, ApiError> {
+    let response = status.into_response();
+    match tag {
+        Some(tag) => conditional::with_tag(response, tag),
+        None => Ok(response),
+    }
 }
 
 fn apply_settings(

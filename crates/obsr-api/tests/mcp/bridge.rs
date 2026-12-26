@@ -28,11 +28,14 @@ const WRITE_TOOLS: &[&str] = &[
     "obsr_artifact_write",
     "obsr_build_evaluate",
     "obsr_build_write",
+    "obsr_key_write",
     "obsr_meta_write",
     "obsr_project_write",
     "obsr_resource_write",
+    "obsr_scm_write",
     "obsr_service_write",
     "obsr_source_write",
+    "obsr_token_write",
     "obsr_yocto_write",
 ];
 const METADATA: &str = "/.well-known/oauth-protected-resource";
@@ -360,6 +363,19 @@ async fn dual_endpoint_binary() {
             )
         };
         assert_eq!(rpc_error(call("queue").await).await, -32602);
+        let configure = || {
+            rpc(
+                &client,
+                &target,
+                authority,
+                Some(token),
+                "tools/call",
+                json!({"name":"obsr_instance_write","arguments":{
+                    "action":"update_configuration","body":"<configuration/>"
+                }}),
+            )
+        };
+        assert_eq!(rpc_error(configure().await).await, -32602);
 
         fixture.set_roles(&[GlobalRole::Admin]).await;
         let admin = result(list(json!({})).await).await;
@@ -379,6 +395,17 @@ async fn dual_endpoint_binary() {
                 )
                 .any(|tool| tool["name"] == DIAGNOSTICS)
         );
+        let configuration = configure().await;
+        if rw {
+            let error = result(configuration).await;
+            assert_eq!(error["isError"], true);
+            assert_eq!(
+                error["structuredContent"]["data"]["code"],
+                "precondition_required"
+            );
+        } else {
+            assert_eq!(rpc_error(configuration).await, -32602);
+        }
         let evidence = result(call("queue").await).await;
         assert_ne!(evidence["isError"], true, "{evidence}");
         assert_eq!(
@@ -396,6 +423,7 @@ async fn dual_endpoint_binary() {
             -32602
         );
         assert_eq!(rpc_error(call("queue").await).await, -32602);
+        assert_eq!(rpc_error(configure().await).await, -32602);
     }
 
     fixture.suspend_alice().await;

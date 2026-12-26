@@ -5,15 +5,18 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use obsr_db::source::scm::credentials::{
-    CredentialError, GrantTarget, PgScmCredentials, ScmCredential,
+use obsr_db::{
+    advisory,
+    source::scm::credentials::{
+        CredentialError, GrantTarget, PgScmCredentials, ScmCredential, ScmCredentialSummary,
+    },
 };
 use obsr_model::{
     scm::{CredentialName, CredentialScope},
     types::ProjectName,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgTransaction};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -108,11 +111,12 @@ async fn register_credential(
                 "Invalid SCM credential scope",
             )
         })?;
-    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let mut tx = write_lock(&state, &name).await?;
     PgScmCredentials
-        .register_credential(&mut conn, &name, &scope)
+        .register_credential(&mut tx, &name, &scope)
         .await
         .map_err(credential_error)?;
+    tx.commit().await.map_err(ApiError::internal)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -125,21 +129,53 @@ async fn delete_credential(
     Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, UiError> {
-    state
-        .authz
-        .subject_uncached(&principal)
-        .await?
-        .require_admin()?;
-    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let credential = find(&mut conn, &name).await?;
-    if !PgScmCredentials
-        .delete_credential(&mut conn, credential.id)
-        .await
-        .map_err(credential_error)?
-    {
-        return Err(ApiError::missing().into());
-    }
+    let mut deletion = CredentialDeletion::begin(&state, &principal, &name).await?;
+    let credential = find(&mut deletion.tx, &deletion.name).await?;
+    deletion.delete(credential.id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Holds the same per-credential lock for preview, confirmation revalidation, and deletion.
+pub(crate) struct CredentialDeletion<'a> {
+    tx: PgTransaction<'a>,
+    name: CredentialName,
+}
+
+impl<'a> CredentialDeletion<'a> {
+    pub(crate) async fn begin(
+        state: &'a AppState,
+        principal: &Principal,
+        name: &str,
+    ) -> Result<Self, ApiError> {
+        state
+            .authz
+            .subject_uncached(principal)
+            .await?
+            .require_admin()?;
+        let name = credential_name(name)?;
+        let tx = write_lock(state, &name).await?;
+        Ok(Self { tx, name })
+    }
+
+    pub(crate) async fn preview(&mut self) -> Result<Option<ScmCredentialSummary>, ApiError> {
+        Ok(PgScmCredentials
+            .list(&mut self.tx)
+            .await
+            .map_err(credential_error)?
+            .into_iter()
+            .find(|entry| entry.credential.name == self.name))
+    }
+
+    pub(crate) async fn delete(mut self, id: i64) -> Result<(), ApiError> {
+        if !PgScmCredentials
+            .delete_credential(&mut self.tx, id)
+            .await
+            .map_err(credential_error)?
+        {
+            return Err(ApiError::missing());
+        }
+        self.tx.commit().await.map_err(ApiError::internal)
+    }
 }
 
 /// Allow subsequent Git syncs for a project to use the named credential.
@@ -199,7 +235,7 @@ impl GrantEdit {
     async fn apply(
         self,
         conn: &mut PgConnection,
-        name: &str,
+        name: &CredentialName,
         target: GrantTarget,
     ) -> Result<StatusCode, UiError> {
         let credential = find(conn, name).await?;
@@ -230,8 +266,11 @@ async fn edit_project(
     let subject = state.authz.subject_uncached(principal).await?;
     subject.require_admin()?;
     let id = state.authz.project(&subject, project).await?.id();
-    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    edit.apply(&mut conn, name, GrantTarget::Project(id)).await
+    let name = credential_name(name)?;
+    let mut tx = write_lock(state, &name).await?;
+    let result = edit.apply(&mut tx, &name, GrantTarget::Project(id)).await?;
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(result)
 }
 
 async fn edit_domain(
@@ -246,15 +285,35 @@ async fn edit_domain(
         .subject_uncached(principal)
         .await?
         .require_admin()?;
-    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let domain = super::domains::by_name(&mut conn, domain).await?;
-    edit.apply(&mut conn, name, GrantTarget::Domain(domain.id))
-        .await
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    let domain = super::domains::by_name(&mut tx, domain).await?;
+    let name = credential_name(name)?;
+    lock_name(&mut tx, &name).await?;
+    let result = edit
+        .apply(&mut tx, &name, GrantTarget::Domain(domain.id))
+        .await?;
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(result)
 }
 
-async fn find(conn: &mut PgConnection, name: &str) -> Result<ScmCredential, ApiError> {
+async fn write_lock<'a>(
+    state: &'a AppState,
+    name: &CredentialName,
+) -> Result<PgTransaction<'a>, ApiError> {
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    lock_name(&mut tx, name).await?;
+    Ok(tx)
+}
+
+async fn lock_name(tx: &mut PgTransaction<'_>, name: &CredentialName) -> Result<(), ApiError> {
+    advisory::xact_lock(tx, "scm-credential", name.as_str())
+        .await
+        .map_err(ApiError::internal)
+}
+
+async fn find(conn: &mut PgConnection, name: &CredentialName) -> Result<ScmCredential, ApiError> {
     PgScmCredentials
-        .by_name(conn, &credential_name(name)?)
+        .by_name(conn, name)
         .await
         .map_err(credential_error)?
         .ok_or_else(ApiError::missing)

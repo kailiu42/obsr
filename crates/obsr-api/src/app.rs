@@ -406,7 +406,8 @@ impl Api {
         router
             .fallback(|| async { ApiError::missing() })
             .method_not_allowed_fallback(routes::method_not_allowed)
-            .layer(access)
+            .layer(access.clone())
+            .merge(crate::handoffs::router().route_layer(access))
             .merge(routes::trigger::router(state))
             .merge(ui::router(state))
             .layer(DefaultBodyLimit::disable())

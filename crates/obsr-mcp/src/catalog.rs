@@ -535,12 +535,12 @@ impl Catalog {
         rw: bool,
     ) -> impl Iterator<Item = &Tool> {
         self.tools
-            .values()
-            .filter(move |entry| match &entry.actions {
+            .iter()
+            .filter(move |(name, entry)| match &entry.actions {
                 Actions::Read { gate, .. } => gate.permits(admin, dev),
-                Actions::Write => rw,
+                Actions::Write => rw && write::visible_to(name, admin),
             })
-            .map(|entry| &entry.tool)
+            .map(|(_, entry)| &entry.tool)
     }
 
     pub(crate) fn is_read_tool(&self, tool: &str) -> bool {
