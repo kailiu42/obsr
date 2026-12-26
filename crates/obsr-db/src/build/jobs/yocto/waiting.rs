@@ -1,0 +1,135 @@
+use std::collections::HashMap;
+
+use obsr_model::types::{Arch, EffectivePolicy, JobId, ResourceVector, WaitReason};
+use sqlx::PgTransaction;
+use sqlx::types::Json;
+
+use super::super::{
+    BuildError, PgBuildJobQueue, ReaperEpoch, policies, pool, waiting::store_reasons,
+};
+use super::claim::{YoctoDomainCaps, YoctoDomainRef, domain_load};
+
+/// A scheduled Yocto job and its current inputs for wait-reason classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WaitingYoctoJob {
+    /// Job ID.
+    pub id: JobId,
+    /// Target architecture.
+    pub arch: Arch,
+    /// Repository of the build destination.
+    pub repository_id: i64,
+    /// Bounds from resource failures of this job, if any.
+    pub resource_floor: Option<ResourceVector>,
+    /// Parallelism ceiling on the next retry, if any.
+    pub retry_jobs_cap: Option<u32>,
+    /// Effective control-plane policy for the composition, not a source package.
+    pub policy: EffectivePolicy,
+    /// Frozen write domain, or `None` for a legacy row or a removed domain.
+    pub domain: Option<YoctoDomainRef>,
+    /// Whether the write domain's active job count meets its cap in this snapshot.
+    /// Always false when the domain is absent.
+    pub domain_full: bool,
+}
+
+impl PgBuildJobQueue {
+    /// Classifies a page of scheduled Yocto jobs and stores only changed wait reasons.
+    ///
+    /// Domain capacity is advisory here: callers can report worker admission failures
+    /// even for a full domain. Claiming still enforces capacity under the dispatch lock.
+    /// Returning `None` from the classifier clears any old reason.
+    ///
+    /// Each page commits independently. Continue from the returned ID when the scan
+    /// filled the page, even if a job was claimed or locked before the update. The
+    /// classifier runs before acquiring job row locks and must not block.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for a zero limit, `Fenced` for stale leadership,
+    /// or an error when reading classification inputs or updating jobs fails.
+    pub async fn refresh_yocto_wait_reasons(
+        &self,
+        fence: &ReaperEpoch,
+        after: Option<JobId>,
+        limit: u32,
+        caps: &YoctoDomainCaps,
+        classify: impl FnMut(&WaitingYoctoJob) -> Option<WaitReason> + Send,
+    ) -> Result<Option<JobId>, BuildError> {
+        if limit == 0 {
+            return Err(BuildError::InvalidInput);
+        }
+        let mut tx = self.db.pool().begin().await?;
+        let result = refresh_in_tx(&mut tx, fence, after, limit, caps, classify).await;
+        pool::finish(tx, result).await
+    }
+}
+
+async fn refresh_in_tx(
+    tx: &mut PgTransaction<'_>,
+    fence: &ReaperEpoch,
+    after: Option<JobId>,
+    limit: u32,
+    caps: &YoctoDomainCaps,
+    mut classify: impl FnMut(&WaitingYoctoJob) -> Option<WaitReason> + Send,
+) -> Result<Option<JobId>, BuildError> {
+    fence.fence(tx).await?;
+    let rows = sqlx::query!(
+        r#"SELECT id, attempt, arch, repository_id,
+                  resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
+                  (task_spec #>> '{execution,domain_chain,0}')::bigint AS domain_id
+           FROM build_jobs
+           WHERE id > $1 AND kind = 'yocto_build' AND state = 'scheduled' AND attempt < max_attempts
+           ORDER BY id LIMIT $2"#,
+        after.map_or(0, JobId::get),
+        i64::from(limit),
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let Some(last) = rows.last() else {
+        return Ok(None);
+    };
+    let next = (rows.len() == limit as usize).then(|| JobId::new(last.id));
+    let mut domain_ids: Vec<_> = rows.iter().filter_map(|row| row.domain_id).collect();
+    domain_ids.sort_unstable();
+    domain_ids.dedup();
+    let domains: HashMap<_, _> = domain_load(tx, &domain_ids)
+        .await?
+        .into_iter()
+        .map(|load| {
+            let full = load.active >= caps.cap(&load.name);
+            let domain = YoctoDomainRef {
+                id: load.id,
+                name: load.name,
+            };
+            (load.id, (domain, full))
+        })
+        .collect();
+    let policies =
+        policies::load_effective_scopes(tx, rows.iter().map(|row| (row.repository_id, None)))
+            .await?;
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut attempts = Vec::with_capacity(rows.len());
+    let mut reasons = Vec::with_capacity(rows.len());
+    for (row, policy) in rows.into_iter().zip(policies) {
+        let domain = row.domain_id.and_then(|id| domains.get(&id));
+        let job = WaitingYoctoJob {
+            id: JobId::new(row.id),
+            arch: row.arch.try_into()?,
+            repository_id: row.repository_id,
+            resource_floor: row.resource_floor.map(|value| value.0),
+            retry_jobs_cap: row
+                .retry_jobs_cap
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| BuildError::InvalidInput)?,
+            policy,
+            domain: domain.map(|(domain, _)| domain.clone()),
+            domain_full: domain.is_some_and(|(_, full)| *full),
+        };
+        ids.push(row.id);
+        attempts.push(row.attempt);
+        reasons.push(classify(&job).map(WaitReason::as_str));
+    }
+    store_reasons(tx, &ids, &attempts, &reasons).await?;
+    Ok(next)
+}
