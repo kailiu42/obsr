@@ -4,14 +4,27 @@ use axum::{
     Extension, Json,
     extract::{Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
-use obsr_db::yocto::domains::{self, DomainError, DomainSummary, YoctoDomain};
+use obsr_db::{
+    advisory,
+    yocto::domains::{self, DomainError, DomainSummary, YoctoDomain},
+};
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgTransaction};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::{app::AppState, auth::Principal, error::ApiError, ui::UiError};
+use crate::{
+    app::AppState,
+    auth::Principal,
+    error::ApiError,
+    mcp::{
+        PureRead,
+        conditional::{self, Condition},
+    },
+    ui::UiError,
+};
 
 const COLLECTION: &str = "/ui-api/v1/yocto/domains";
 const ITEM: &str = "/ui-api/v1/yocto/domains/{name}";
@@ -68,21 +81,36 @@ struct DomainSettings {
 async fn list_domains(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
-) -> Result<Json<Vec<TrustDomain>>, UiError> {
+    pure: Option<Extension<PureRead>>,
+) -> Result<Response, UiError> {
     state
         .authz
         .subject_uncached(&principal)
         .await?
         .require_admin()?;
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    Ok(Json(
-        domains::list(&mut conn)
-            .await
-            .map_err(domain_error)?
+    let domains = domains::list(&mut conn).await.map_err(domain_error)?;
+    if pure.is_some() {
+        #[derive(Serialize)]
+        struct VersionedDomain {
+            #[serde(flatten)]
+            domain: TrustDomain,
+            version: String,
+        }
+        let entries = domains
             .into_iter()
-            .map(TrustDomain::from)
-            .collect(),
-    ))
+            .map(|row| {
+                Ok(VersionedDomain {
+                    version: conditional::etag(&domain_state(&row.domain))?,
+                    domain: row.into(),
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        Ok(Json(entries).into_response())
+    } else {
+        let entries: Vec<_> = domains.into_iter().map(TrustDomain::from).collect();
+        Ok(Json(entries).into_response())
+    }
 }
 
 /// Register a trust domain, optionally with a parent and an explicit quota.
@@ -100,7 +128,7 @@ async fn create_domain(
         .await?
         .require_admin()?;
     validate_name(&input.name)?;
-    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    let mut tx = registry_transaction(&state).await?;
     if input.parent.as_deref() == Some(input.name.as_str()) {
         return Err(domain_error(DomainError::Cycle).into());
     }
@@ -126,6 +154,7 @@ async fn update_domain(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
+    condition: Condition,
     Json(input): Json<DomainSettings>,
 ) -> Result<StatusCode, UiError> {
     state
@@ -133,8 +162,8 @@ async fn update_domain(
         .subject_uncached(&principal)
         .await?
         .require_admin()?;
-    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
-    let domain = by_name(&mut tx, &name).await?;
+    let mut tx = registry_transaction(&state).await?;
+    let domain = edit_target(&mut tx, &name, &condition).await?;
     let parent = parent_id(&mut tx, input.parent.as_deref()).await?;
     domains::set_parent(&mut tx, domain.id, parent)
         .await
@@ -154,18 +183,46 @@ async fn delete_domain(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
+    condition: Condition,
 ) -> Result<StatusCode, UiError> {
     state
         .authz
         .subject_uncached(&principal)
         .await?
         .require_admin()?;
-    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let domain = by_name(&mut conn, &name).await?;
-    domains::delete(&mut conn, domain.id)
+    let mut tx = registry_transaction(&state).await?;
+    let domain = edit_target(&mut tx, &name, &condition).await?;
+    domains::delete(&mut tx, domain.id)
         .await
         .map_err(domain_error)?;
+    tx.commit().await.map_err(ApiError::internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn registry_transaction(state: &AppState) -> Result<PgTransaction<'static>, ApiError> {
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    advisory::xact_lock(&mut tx, "yocto-domain", "registry")
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(tx)
+}
+
+fn domain_state(domain: &YoctoDomain) -> (&str, Option<i64>, Option<i64>) {
+    // Project counts are informational, not part of the settings being edited.
+    (&domain.name, domain.parent_id, domain.quota_bytes)
+}
+
+async fn edit_target(
+    conn: &mut PgConnection,
+    name: &str,
+    condition: &Condition,
+) -> Result<YoctoDomain, ApiError> {
+    validate_name(name)?;
+    let domain = domains::domain_by_name(conn, name)
+        .await
+        .map_err(domain_error)?;
+    condition.check_value(domain.as_ref().map(domain_state).as_ref())?;
+    domain.ok_or_else(ApiError::missing)
 }
 
 async fn parent_id(conn: &mut PgConnection, name: Option<&str>) -> Result<Option<i64>, ApiError> {

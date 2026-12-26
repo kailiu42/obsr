@@ -146,15 +146,17 @@ async fn get_project(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
     subject: Result<Extension<Subject>, ExtensionRejection>,
+    pure: Option<Extension<crate::mcp::PureRead>>,
 ) -> Result<Response, ApiError> {
     let Path(project) = path.map_err(|_| invalid("project"))?;
     let project = project
         .parse::<ProjectName>()
         .map_err(|_| invalid("project"))?;
     let Extension(subject) = subject.map_err(ApiError::internal)?;
-    Ok(xml_response(
+    mcp_meta_response(
         read_project_meta(&state, &subject, &project).await?,
-    ))
+        pure.is_some(),
+    )
 }
 
 pub(crate) async fn read_project_meta(
@@ -174,6 +176,7 @@ async fn get_package(
     query: Result<Query<HistoryQuery>, QueryRejection>,
     uri: Uri,
     headers: HeaderMap,
+    pure: Option<Extension<crate::mcp::PureRead>>,
 ) -> Result<Response, ApiError> {
     let (project, package) = package_path(path)?;
     let Extension(subject) = subject.map_err(ApiError::internal)?;
@@ -207,9 +210,22 @@ async fn get_package(
         );
         return Ok(response);
     }
-    Ok(xml_response(
+    mcp_meta_response(
         read_package_meta(&state, &project, &package).await?,
-    ))
+        pure.is_some(),
+    )
+}
+
+fn mcp_meta_response(content: String, pure: bool) -> Result<Response, ApiError> {
+    let tag = pure
+        .then(|| HeaderValue::from_str(&etag(&content)))
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let mut response = xml_response(content);
+    if let Some(tag) = tag {
+        response.headers_mut().insert(header::ETAG, tag);
+    }
+    Ok(response)
 }
 
 fn meta_read_error(error: SourceServiceError, rev: Option<&RevSpec>) -> ApiError {
@@ -1041,10 +1057,17 @@ pub(crate) async fn write_lock(
     project: &ProjectName,
 ) -> Result<PgTransaction<'static>, ApiError> {
     let mut tx = state.meta_locks.begin().await.map_err(lock_error)?;
-    advisory::xact_lock(&mut tx, "source-meta", project.as_str())
-        .await
-        .map_err(lock_error)?;
+    lock_project(&mut tx, project).await?;
     Ok(tx)
+}
+
+pub(crate) async fn lock_project(
+    tx: &mut PgTransaction<'_>,
+    project: &ProjectName,
+) -> Result<(), ApiError> {
+    advisory::xact_lock(tx, "source-meta", project.as_str())
+        .await
+        .map_err(lock_error)
 }
 
 fn lock_error(error: sqlx::Error) -> ApiError {

@@ -19,7 +19,10 @@ use obsr_model::{
 use serde::{Serialize, Serializer};
 use sqlx::PgTransaction;
 
-use crate::error::{ApiError, XML_CONTENT_TYPE};
+use crate::{
+    error::{ApiError, XML_CONTENT_TYPE},
+    mcp::conditional::{self, Condition},
+};
 
 use super::{db, instances::ReadQuery, load_definition};
 
@@ -29,6 +32,7 @@ pub(super) async fn show(
     scope: &Scope,
     key: Option<(&str, &str)>,
     query: ReadQuery<'_>,
+    pure: bool,
 ) -> Result<Response, ApiError> {
     let definition = match key {
         Some((namespace, name)) => Some(load_definition(tx, namespace, name).await?),
@@ -52,14 +56,46 @@ pub(super) async fn show(
         };
         attributes.extend(current(tx, &project).await?);
     }
-    if let Some((namespace, name)) = key {
-        attributes.retain(|item| item.namespace == namespace && item.name == name);
-    }
+    filter(&mut attributes, key);
     let mut defaults = Defaults::default();
     if query.with_default {
         defaults.load(tx, &attributes, definition).await?;
     }
-    render(&attributes, &defaults)
+    let response = render(&attributes, &defaults)?;
+    if pure {
+        let tag = tag(&attributes, key)?;
+        conditional::with_tag(response, tag.as_deref().unwrap_or(conditional::ABSENT))
+    } else {
+        Ok(response)
+    }
+}
+
+pub(super) async fn check(
+    tx: &mut PgTransaction<'_>,
+    scope: &Scope,
+    key: Option<(&str, &str)>,
+    condition: &Condition,
+) -> Result<(), ApiError> {
+    if condition.expected().is_none() {
+        return Ok(());
+    }
+    let mut attributes = current(tx, scope).await?;
+    filter(&mut attributes, key);
+    condition.check(tag(&attributes, key)?.as_deref())
+}
+
+fn filter(attributes: &mut Vec<Attribute>, key: Option<(&str, &str)>) {
+    if let Some((namespace, name)) = key {
+        attributes.retain(|item| item.namespace == namespace && item.name == name);
+    }
+}
+
+fn tag(attributes: &[Attribute], key: Option<(&str, &str)>) -> Result<Option<String>, ApiError> {
+    if key.is_some() && attributes.is_empty() {
+        Ok(None)
+    } else {
+        conditional::etag(attributes).map(Some)
+    }
 }
 
 async fn current(tx: &mut PgTransaction<'_>, scope: &Scope) -> Result<Vec<Attribute>, ApiError> {

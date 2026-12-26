@@ -7,7 +7,7 @@ use axum::{body::HttpBody as _, http::StatusCode, response::Response};
 use uuid::Uuid;
 
 use crate::{
-    catalog::{Action, DEV_DIAG},
+    catalog::{Action, DEV_DIAG, WriteAction},
     upstream::Mode,
 };
 
@@ -16,10 +16,13 @@ pub(crate) struct Audit {
     pub(crate) subject_id: Option<i64>,
     pub(crate) rpc: Option<&'static str>,
     pub(crate) action: Option<Action>,
+    pub(crate) write: Option<WriteAction>,
     pub(crate) request_bytes: usize,
     pub(crate) upstream_bytes: usize,
     pub(crate) upstream_status: Option<StatusCode>,
     pub(crate) dev_hidden: bool,
+    pub(crate) write_hidden: bool,
+    pub(crate) write_outcome_unknown: bool,
     pub(crate) dev_counts: Option<(usize, Option<usize>)>,
     mode: Mode,
     start: Instant,
@@ -37,10 +40,13 @@ impl Audit {
             subject_id: None,
             rpc: None,
             action: None,
+            write: None,
             request_bytes: 0,
             upstream_bytes: 0,
             upstream_status: None,
             dev_hidden: false,
+            write_hidden: false,
+            write_outcome_unknown: false,
             dev_counts: None,
             status: None,
             response_bytes: None,
@@ -60,7 +66,7 @@ impl Audit {
         self.streaming = streaming;
     }
 
-    pub(crate) fn complete_read(&mut self, status: StatusCode, bytes: usize) {
+    pub(crate) fn complete_call(&mut self, status: StatusCode, bytes: usize) {
         self.upstream_bytes += bytes;
         self.upstream_status = Some(status);
     }
@@ -74,14 +80,17 @@ impl Drop for Audit {
                 Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
             )
         };
-        let authorization =
-            if self.dev_hidden || denied(self.status) || denied(self.upstream_status) {
-                "denied"
-            } else if self.subject_id.is_some() {
-                "allowed"
-            } else {
-                "not_verified"
-            };
+        let authorization = if self.dev_hidden
+            || self.write_hidden
+            || denied(self.status)
+            || denied(self.upstream_status)
+        {
+            "denied"
+        } else if self.subject_id.is_some() {
+            "allowed"
+        } else {
+            "not_verified"
+        };
         if let Some(action) = self.action.filter(|action| action.tool == DEV_DIAG) {
             tracing::info!(
                 tool = action.tool,
@@ -102,9 +111,9 @@ impl Drop for Audit {
                 mode = self.mode.name(),
                 subject_id = self.subject_id,
                 rpc = self.rpc,
-                tool = self.action.map(|action| action.tool),
-                action = self.action.map(|action| action.name),
-                object = self.action.map(|action| action.target),
+                tool = self.action.map(|action| action.tool).or(self.write.map(|action| action.tool)),
+                action = self.action.map(|action| action.name).or(self.write.map(|action| action.name)),
+                object = self.action.map(|action| action.target).or(self.write.map(|action| action.target)),
                 authorization,
                 http_status = self.status.map(|s| s.as_u16()),
                 upstream_status = self.upstream_status.map(|s| s.as_u16()),
@@ -112,6 +121,7 @@ impl Drop for Audit {
                 response_bytes = self.response_bytes,
                 upstream_bytes = self.upstream_bytes,
                 elapsed_ms = self.start.elapsed().as_millis(),
+                write_outcome_unknown = self.write_outcome_unknown,
                 cancelled = self.status.is_none() || (self.streaming && self.upstream_status.is_none()),
                 "MCP request"
         );

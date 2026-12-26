@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 
 use crate::upstream::About;
 
+mod write;
+pub(crate) use write::{Write, WriteAction};
+
 #[cfg(test)]
 pub(crate) const INSTANCE: &str = "obsr_instance_read";
 pub(crate) const DIAG: &str = "obsr_diag_read";
@@ -76,17 +79,10 @@ impl Kind {
 
     fn encode(self, value: &Value) -> Option<String> {
         match self {
-            Self::Path { nested } => {
-                let path = value.as_str()?;
-                let valid = (nested || !path.contains('/'))
-                    && path.split('/').all(|part| {
-                        bounded(part)
-                            && !matches!(part, "." | "..")
-                            && !part.contains('\\')
-                            && !part.chars().any(char::is_control)
-                    });
-                (valid && path.len() <= MAX_STRING).then(|| path.to_owned())
-            }
+            Self::Path { nested } => value
+                .as_str()
+                .filter(|s| valid_path(s, nested))
+                .map(str::to_owned),
             Self::String => value.as_str().filter(|s| bounded(s)).map(str::to_owned),
             Self::Opaque => value
                 .as_str()
@@ -94,9 +90,7 @@ impl Kind {
                 .map(str::to_owned),
             Self::List => {
                 let items = value.as_array()?;
-                (items.len() <= MAX_LIST
-                    && items.iter().all(|item| item.as_str().is_some_and(bounded)))
-                .then(|| value.to_string())
+                valid_list(items).then(|| value.to_string())
             }
             Self::Number { min, max } => value
                 .as_u64()
@@ -112,6 +106,21 @@ impl Kind {
             Self::KubeUid => value.as_str().filter(|s| kube_uid(s)).map(str::to_owned),
         }
     }
+}
+
+fn valid_path(path: &str, nested: bool) -> bool {
+    path.len() <= MAX_STRING
+        && (nested || !path.contains('/'))
+        && path.split('/').all(|part| {
+            bounded(part)
+                && !matches!(part, "." | "..")
+                && !part.contains('\\')
+                && !part.chars().any(char::is_control)
+        })
+}
+
+fn valid_list(items: &[Value]) -> bool {
+    items.len() <= MAX_LIST && items.iter().all(|item| item.as_str().is_some_and(bounded))
 }
 
 fn bounded(value: &str) -> bool {
@@ -417,8 +426,12 @@ impl Gate {
 
 struct ToolEntry {
     tool: Tool,
-    actions: Vec<Action>,
-    gate: Gate,
+    actions: Actions,
+}
+
+enum Actions {
+    Read { entries: Vec<Action>, gate: Gate },
+    Write(Vec<WriteAction>),
 }
 
 pub(crate) struct Catalog {
@@ -461,14 +474,7 @@ impl Catalog {
                     .or_insert(schema);
             }
             properties.insert("action".into(), json!({"type": "string", "enum": names}));
-            let input = JsonObject::from_iter([
-                ("$schema".into(), SCHEMA.into()),
-                ("type".into(), "object".into()),
-                ("properties".into(), Value::Object(properties)),
-                ("required".into(), json!(["action"])),
-                ("additionalProperties".into(), false.into()),
-                ("oneOf".into(), Value::Array(variants)),
-            ]);
+            let input = tool_input(properties, variants);
             let family = name
                 .trim_start_matches("obsr_")
                 .trim_end_matches("_read")
@@ -492,30 +498,64 @@ impl Catalog {
                 name,
                 ToolEntry {
                     tool,
-                    actions: entries,
-                    gate: Gate {
-                        admin_only: name == DIAG,
-                        dev_only: name == DEV_DIAG,
+                    actions: Actions::Read {
+                        entries,
+                        gate: Gate {
+                            admin_only: name == DIAG,
+                            dev_only: name == DEV_DIAG,
+                        },
                     },
                 },
+            );
+        }
+        for (name, entry) in write::tools(&output)? {
+            ensure!(
+                tools.insert(name, entry).is_none(),
+                "duplicate MCP tool {name}"
             );
         }
         Ok(Self { tools })
     }
 
-    pub(crate) fn tools_for(&self, admin: bool, dev: bool) -> impl Iterator<Item = &Tool> {
+    pub(crate) fn tools_for(
+        &self,
+        admin: bool,
+        dev: bool,
+        rw: bool,
+    ) -> impl Iterator<Item = &Tool> {
         self.tools
             .values()
-            .filter(move |entry| entry.gate.permits(admin, dev))
+            .filter(move |entry| match &entry.actions {
+                Actions::Read { gate, .. } => gate.permits(admin, dev),
+                Actions::Write(_) => rw,
+            })
             .map(|entry| &entry.tool)
+    }
+
+    pub(crate) fn is_write_tool(&self, tool: &str) -> bool {
+        self.tools
+            .get(tool)
+            .is_some_and(|entry| matches!(entry.actions, Actions::Write(_)))
+    }
+
+    pub(crate) fn resolve_write(&self, tool: &str, arguments: JsonObject) -> Option<Write> {
+        let name = arguments.get("action")?.as_str()?;
+        let Actions::Write(entries) = &self.tools.get(tool)?.actions else {
+            return None;
+        };
+        let action = entries[entries
+            .binary_search_by_key(&name, |entry| entry.name)
+            .ok()?];
+        action.resolve(arguments)
     }
 
     pub(crate) fn resolve(&self, tool: &str, arguments: Option<&JsonObject>) -> Option<Read> {
         let arguments = arguments?;
         let name = arguments.get("action")?.as_str()?;
-        let entry = self.tools.get(tool)?;
-        let action = entry.actions[entry
-            .actions
+        let Actions::Read { entries, gate } = &self.tools.get(tool)?.actions else {
+            return None;
+        };
+        let action = entries[entries
             .binary_search_by_key(&name, |entry| entry.name)
             .ok()?];
         if action.profile.is_some_and(Profile::downloads)
@@ -538,9 +578,20 @@ impl Catalog {
         (query.len() + 1 == arguments.len()).then_some(Read {
             action,
             query,
-            gate: entry.gate,
+            gate: *gate,
         })
     }
+}
+
+fn tool_input(properties: JsonObject, variants: Vec<Value>) -> JsonObject {
+    JsonObject::from_iter([
+        ("$schema".into(), SCHEMA.into()),
+        ("type".into(), "object".into()),
+        ("properties".into(), Value::Object(properties)),
+        ("required".into(), json!(["action"])),
+        ("additionalProperties".into(), false.into()),
+        ("oneOf".into(), Value::Array(variants)),
+    ])
 }
 
 fn output_schema() -> Arc<JsonObject> {

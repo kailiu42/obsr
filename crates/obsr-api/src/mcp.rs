@@ -6,6 +6,8 @@ mod ops;
 mod pages;
 mod source;
 mod transport;
+mod writes;
+pub(crate) use writes::conditional;
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -45,6 +47,9 @@ type Params = BTreeMap<String, String>;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PureRead;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ConditionalWrite;
+
 pub(crate) struct Mcp {
     listener: ListenerSettings,
     state: Arc<StateInner>,
@@ -58,6 +63,9 @@ struct StateInner {
     pool: PgPool,
     authz: Authz,
     catalog: ops::Catalog,
+    writes: writes::Catalog,
+    write_limits: governor::DefaultKeyedRateLimiter<i64>,
+    chunk_limits: governor::DefaultKeyedRateLimiter<i64>,
     keys: pages::Keys,
     dev: Option<dev::DevDiagnostics>,
 }
@@ -102,6 +110,11 @@ impl Mcp {
                 pool,
                 authz,
                 catalog: ops::Catalog::load()?,
+                writes: writes::Catalog::load()?,
+                write_limits: writes::rate_limits(),
+                chunk_limits: governor::RateLimiter::keyed(governor::Quota::per_minute(
+                    std::num::NonZeroU32::new(60).expect("nonzero quota"),
+                )),
                 keys: pages::Keys::new(keys.all()).context("configure MCP read keys")?,
                 dev,
             }),
@@ -111,6 +124,9 @@ impl Mcp {
     pub(crate) async fn bind(&self, app: &AppState) -> anyhow::Result<McpListener> {
         let business = crate::routes::router()
             .merge(crate::ui::documented_business().split_for_parts().0)
+            .merge(crate::routes::files::uploads())
+            .merge(crate::routes::build::uploads())
+            .merge(crate::ui::documented_uploads())
             .with_state(app.clone());
         let router = Router::new().fallback(dispatch).with_state(Dispatch {
             auth: Arc::clone(&self.state),
@@ -121,6 +137,8 @@ impl Mcp {
     }
 
     pub(crate) fn retain_recent(&self) {
+        self.state.write_limits.retain_recent();
+        self.state.chunk_limits.retain_recent();
         if let Some(dev) = &self.state.dev {
             dev.retain_recent();
         }
@@ -201,6 +219,16 @@ fn operation<'a>(state: &'a StateInner, request: &Request) -> Option<(Mode, Read
 }
 
 async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
+    if request.method() == Method::POST
+        && let Some((tool, action)) = request
+            .uri()
+            .path()
+            .strip_prefix("/internal/mcp/v1/rw/write/")
+            .and_then(|path| path.split_once('/'))
+        && let Some(operation) = state.auth.writes.get(tool, action)
+    {
+        return crate::ui::no_store(writes::dispatch(&state, operation, request).await);
+    }
     let Some((mode, operation)) = operation(&state.auth, &request) else {
         return crate::ui::no_store(StatusCode::NOT_FOUND.into_response());
     };
@@ -405,12 +433,19 @@ async fn read(state: &StateInner, mode: Mode, request: Request) -> Result<Identi
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let compact = bearer(&parts.headers).ok_or(StatusCode::UNAUTHORIZED)?;
     // No request body or auxiliary credentials are part of this API.
     to_bytes(body, 0)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    authenticate(state, mode, &parts.headers).await
+}
 
+async fn authenticate(
+    state: &StateInner,
+    mode: Mode,
+    headers: &HeaderMap,
+) -> Result<Identity, StatusCode> {
+    let compact = bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let token = state.verifier.verify(compact).await.map_err(|error| {
         if error.is_unavailable() {
             StatusCode::SERVICE_UNAVAILABLE

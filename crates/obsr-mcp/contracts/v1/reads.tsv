@@ -14,6 +14,7 @@ obsr_artifact_read	published_publishedpath	page	/published/{project}/{repository
 obsr_artifact_read	published_repositories	page	/published/{project}	
 obsr_artifact_read	published_repository	page	/published/{project}/{repository}	
 obsr_artifact_read	published_status	page	/published/{project}/{repository}?view=status	
+obsr_artifact_read	repository_uploads	page	@repository_uploads	project,repository,arch
 obsr_artifact_read	stream_build_log	page	@stream_build_log	project,repository,arch,package,offset,attempt
 obsr_build_read	buildconfig_get	page	/build/{project}/{repository}/_buildconfig	
 obsr_build_read	buildinfo_get	page	@buildinfo_get	project,repository,arch,package,rev,job_id,attempt

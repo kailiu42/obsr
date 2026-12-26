@@ -19,13 +19,13 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{TryStreamExt, stream};
 use obsr_backend::source::{
-    BlobRead, ByteRange, FileDownload, FileListCommit, ReadOptions, SourceErrorKind,
-    SourceServiceError, SourceStream, UploadFile, UploadTarget,
+    BlobInfo, BlobRead, ByteRange, CommitOptions, FileDownload, FileListCommit, ReadOptions,
+    SourceErrorKind, SourceServiceError, SourceStream, UploadFile, UploadTarget,
 };
 use obsr_db::source::project_services::NewProjectService;
 use obsr_db::source::revisions::{PgSources, SourceRepository};
 use obsr_model::service::{MAX_SERVICE_BYTES, ServiceMark};
-use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Rev, RevSpec, SrcMd5};
+use obsr_model::types::{FileName, Login, Md5, PackageName, ProjectName, Rev, RevSpec, SrcMd5};
 use obsr_model::xml::{
     Directory, RevisionList,
     directory::{DirectoryItem, DirectorySource},
@@ -423,6 +423,53 @@ pub(crate) fn check_upload_name(name: &FileName) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Authorize a checked-in edit or blob upload without OBS's pseudo-package rules.
+pub(crate) async fn authorize_source_edit(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Authorized<ModifyPackage>, ApiError> {
+    let scope = state.authz.package(subject, project, package).await?;
+    scope.source_access()?;
+    Ok(scope.modify(LockMode::Enforce)?)
+}
+
+/// Ingest bytes for a previously authorized edit without changing any source revision.
+pub(crate) async fn store_authorized_blob(
+    state: &AppState,
+    subject: &Subject,
+    target: &ModifyPackage,
+    name: &FileName,
+    user: &Login,
+    request: Request,
+) -> Result<BlobInfo, ApiError> {
+    let upload = UploadFile {
+        name,
+        target: UploadTarget::Repository,
+        digest: None,
+        commit: CommitOptions {
+            user,
+            comment: None,
+            request_id: None,
+            expected_rev: None,
+            deferred: Default::default(),
+        },
+    };
+    let stream = upload_stream(state, subject, target, &upload, request).await?;
+    let result = state
+        .sources
+        .upload_file_authorized(
+            &target.project,
+            &target.package,
+            upload,
+            stream,
+            &services::Access::new(state, subject),
+        )
+        .await?;
+    Ok(result.blob)
+}
+
 /// Stream ordinary uploads and buffer only source XML that must be validated.
 pub(crate) async fn upload_stream(
     state: &AppState,
@@ -600,6 +647,12 @@ pub(crate) enum PackageWriteCommand {
     },
 }
 
+pub(crate) struct PackageWriteInput<'a> {
+    pub(crate) uri: &'a Uri,
+    pub(crate) body: &'a [u8],
+    pub(crate) expected_rev: Option<Rev>,
+}
+
 /// Runs a file write command after the caller has authorized the package.
 pub(crate) async fn package_command(
     state: &AppState,
@@ -607,13 +660,13 @@ pub(crate) async fn package_command(
     subject: &Subject,
     authorized: &Authorized<ModifyPackage>,
     command: PackageWriteCommand,
-    uri: &Uri,
-    body: &[u8],
+    input: PackageWriteInput<'_>,
 ) -> Result<Response, ApiError> {
     let target = authorized.target();
     let (project, package) = (&target.project, &target.package);
-    let query = SourceQuery::parse(uri)?;
-    let options = query.commit(actor)?;
+    let query = SourceQuery::parse(input.uri)?;
+    let mut options = query.commit(actor)?;
+    options.expected_rev = input.expected_rev;
     let access = services::Access::for_commit(state, subject, target);
     match command {
         PackageWriteCommand::Commit => {
@@ -628,7 +681,7 @@ pub(crate) async fn package_command(
             revision::write_response(state, target.id, &directory).await
         }
         PackageWriteCommand::CommitFileList => {
-            let entries = params::file_list(body)?;
+            let entries = params::file_list(input.body)?;
             if let Some(entry) = entries
                 .iter()
                 .find(|entry| entry.name.as_str() == SERVICE_FILE)
@@ -656,10 +709,18 @@ pub(crate) async fn package_command(
             directory_response(directory)
         }
         PackageWriteCommand::DeleteUploadRev => {
-            state
-                .sources
-                .delete_upload(project, package, options)
-                .await?;
+            if input.expected_rev.is_some() {
+                state
+                    .sources
+                    .delete_upload_authorized(project, package, options, &access)
+                    .await
+                    .map_err(services::error)?;
+            } else {
+                state
+                    .sources
+                    .delete_upload(project, package, options)
+                    .await?;
+            }
             // source_package_command_controller.rb:373 forwards deleteuploadrev.
             Ok(backend_ok())
         }
@@ -679,7 +740,6 @@ pub(crate) async fn package_command(
                     "source revision or service inputs changed",
                 ));
             }
-            let mut options = options;
             options.expected_rev = Some(expected_rev);
             let revision =
                 services::merge(state, subject, authorized, options, expected_mark.as_ref())

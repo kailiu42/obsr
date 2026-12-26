@@ -15,6 +15,8 @@ const SOURCE_REQUESTS: u32 = 240;
 const SUBJECT_READS: u32 = 120;
 const SUBJECT_DIAG: u32 = 10;
 const SUBJECT_DEV_DIAG: u32 = 5;
+const SUBJECT_WRITES: u32 = 20;
+const SUBJECT_UPLOAD_CHUNKS: u32 = 60;
 const SUBJECT_IN_FLIGHT: u32 = 4;
 const PROCESS_IN_FLIGHT: usize = 128;
 const MAX_KEYS: usize = 4096;
@@ -22,10 +24,18 @@ const MAX_KEYS: usize = 4096;
 type Subjects = Buckets<(i64, Mode)>;
 
 #[derive(Clone, Copy)]
-pub(crate) enum ReadClass {
+pub(crate) enum CallClass {
     General,
     Diagnostic,
     DevDiagnostic,
+    Write,
+    UploadChunk,
+}
+
+impl CallClass {
+    const fn is_write(self) -> bool {
+        matches!(self, Self::Write | Self::UploadChunk)
+    }
 }
 
 pub(crate) struct Limits {
@@ -34,6 +44,8 @@ pub(crate) struct Limits {
     subjects: Arc<Mutex<Subjects>>,
     diagnostics: Mutex<Subjects>,
     dev_diagnostics: Mutex<Subjects>,
+    writes: Mutex<Subjects>,
+    upload_chunks: Mutex<Subjects>,
 }
 
 impl Limits {
@@ -44,6 +56,8 @@ impl Limits {
             subjects: Arc::new(Mutex::new(Buckets::new())),
             diagnostics: Mutex::new(Buckets::new()),
             dev_diagnostics: Mutex::new(Buckets::new()),
+            writes: Mutex::new(Buckets::new()),
+            upload_chunks: Mutex::new(Buckets::new()),
         }
     }
 
@@ -63,22 +77,31 @@ impl Limits {
         &self,
         subject_id: i64,
         mode: Mode,
-        class: ReadClass,
+        class: CallClass,
     ) -> Result<SubjectPermit, u64> {
         let key = (subject_id, mode);
         let mut subjects = lock(&self.subjects);
         let now = Instant::now();
-        let subject = subjects.available(key, SUBJECT_READS, Some(SUBJECT_IN_FLIGHT), now)?;
+        let general_quota = if class.is_write() {
+            u32::MAX
+        } else {
+            SUBJECT_READS
+        };
+        let subject = subjects.available(key, general_quota, Some(SUBJECT_IN_FLIGHT), now)?;
         let quota = match class {
-            ReadClass::General => None,
-            ReadClass::Diagnostic => Some((&self.diagnostics, SUBJECT_DIAG)),
-            ReadClass::DevDiagnostic => Some((&self.dev_diagnostics, SUBJECT_DEV_DIAG)),
+            CallClass::General => None,
+            CallClass::Diagnostic => Some((&self.diagnostics, SUBJECT_DIAG)),
+            CallClass::DevDiagnostic => Some((&self.dev_diagnostics, SUBJECT_DEV_DIAG)),
+            CallClass::Write => Some((&self.writes, SUBJECT_WRITES)),
+            CallClass::UploadChunk => Some((&self.upload_chunks, SUBJECT_UPLOAD_CHUNKS)),
         };
         if let Some((buckets, quota)) = quota {
             // Both quotas must admit the call before either is charged.
             lock(buckets).available(key, quota, None, now)?.used += 1;
         }
-        subject.used += 1;
+        if !class.is_write() {
+            subject.used += 1;
+        }
         subject.in_flight += 1;
         Ok(SubjectPermit {
             buckets: self.subjects.clone(),
@@ -163,7 +186,25 @@ struct Bucket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ReadClass::{DevDiagnostic, Diagnostic, General};
+    use CallClass::{DevDiagnostic, Diagnostic, General, UploadChunk, Write};
+
+    #[test]
+    fn writes_and_upload_chunks_do_not_spend_the_read_quota_or_each_others_quota() {
+        let limits = Limits::new();
+        for _ in 0..SUBJECT_READS {
+            assert!(limits.subject(1, Mode::Rw, General).is_ok());
+        }
+        for _ in 0..SUBJECT_WRITES {
+            assert!(limits.subject(1, Mode::Rw, Write).is_ok());
+        }
+        for _ in 0..SUBJECT_UPLOAD_CHUNKS {
+            assert!(limits.subject(1, Mode::Rw, UploadChunk).is_ok());
+        }
+        for class in [General, Write, UploadChunk] {
+            assert!(matches!(limits.subject(1, Mode::Rw, class), Err(1..=60)));
+            assert!(limits.subject(2, Mode::Rw, class).is_ok());
+        }
+    }
 
     #[test]
     fn concurrency_is_released_and_endpoint_accounting_is_independent() {

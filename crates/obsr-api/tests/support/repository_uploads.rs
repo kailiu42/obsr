@@ -2,7 +2,10 @@ use std::sync::Mutex;
 
 use futures_util::{StreamExt, future::BoxFuture};
 use obsr_api::{RepositoryUploadError, RepositoryUploads};
-use obsr_backend::{BackendErrorKind, RepositoryUploadOptions, UploadStream};
+use obsr_backend::{
+    BackendErrorKind, RepositoryChange, RepositoryUploadOptions, RepositoryUploadSet,
+    RepositoryVersion, UploadStream,
+};
 use obsr_model::types::{FileName, Prpa};
 use tokio::sync::Notify;
 
@@ -30,6 +33,13 @@ impl FakeRepositoryUploads {
 }
 
 impl RepositoryUploads for FakeRepositoryUploads {
+    fn snapshot<'a>(
+        &'a self,
+        _: &'a Prpa,
+    ) -> BoxFuture<'a, Result<RepositoryUploadSet, RepositoryUploadError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+
     fn put<'a>(
         &'a self,
         prpa: &'a Prpa,
@@ -61,5 +71,33 @@ impl RepositoryUploads for FakeRepositoryUploads {
         file: &'a FileName,
     ) -> BoxFuture<'a, Result<(), RepositoryUploadError>> {
         Box::pin(async move { self.record(Write::Delete(prpa.to_string(), file.to_string())) })
+    }
+
+    fn put_if<'a>(
+        &'a self,
+        _: &'a Prpa,
+        _: &'a FileName,
+        _: UploadStream,
+        _: RepositoryUploadOptions,
+        _: RepositoryVersion,
+    ) -> BoxFuture<'a, Result<RepositoryChange, RepositoryUploadError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+
+    fn delete_if<'a>(
+        &'a self,
+        _: &'a Prpa,
+        _: &'a FileName,
+        _: RepositoryVersion,
+    ) -> BoxFuture<'a, Result<RepositoryChange, RepositoryUploadError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+}
+
+fn unavailable() -> RepositoryUploadError {
+    // Conditional storage is covered against a repository shard in MCP tests.
+    RepositoryUploadError::Kind {
+        kind: BackendErrorKind::Unavailable,
+        detail: String::new(),
     }
 }

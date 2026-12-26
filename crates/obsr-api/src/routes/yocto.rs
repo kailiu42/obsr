@@ -18,6 +18,7 @@ use crate::{
     app::AppState,
     auth::Principal,
     error::ApiError,
+    mcp::conditional::Condition,
     source::{api_ok, invalid, scm, unsupported, xml, yocto},
 };
 
@@ -74,6 +75,7 @@ async fn command(
     Extension(principal): Extension<Principal>,
     path: Result<Path<ProjectName>, PathRejection>,
     query: Result<Query<CommandQuery>, QueryRejection>,
+    condition: Condition,
 ) -> Result<Response, ApiError> {
     let Path(project) = path.map_err(|_| invalid("project"))?;
     let query = query_params(query)?;
@@ -84,7 +86,7 @@ async fn command(
                 .as_deref()
                 .and_then(|role| role.parse().ok())
                 .ok_or_else(|| invalid("role"))?;
-            yocto::set_role(&state, &principal, &project, role).await?;
+            yocto::set_role(&state, &principal, &project, role, condition).await?;
         }
         Some("sync") => scm::sync_project(&state, &principal, &project).await?,
         Some("plan") => return Err(unsupported("plan")),

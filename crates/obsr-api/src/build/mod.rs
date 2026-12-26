@@ -2,7 +2,7 @@
 
 pub(crate) mod access;
 mod buildinfo;
-mod control;
+pub(crate) mod control;
 mod error;
 pub(crate) mod live;
 mod published;
