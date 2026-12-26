@@ -283,16 +283,18 @@ impl Credential {
     }
 
     fn bearer(value: &str) -> Result<Self, ApiError> {
-        if value.is_empty() {
-            return Err(bad_request());
-        }
-        if value.len() != TOKEN_LEN {
-            return Err(invalid());
-        }
-        Ok(Self::Bearer(TokenDigest(
-            Sha256::digest(value.as_bytes()).into(),
-        )))
+        bearer_digest(value).map(Self::Bearer)
     }
+}
+
+pub(crate) fn bearer_digest(value: &str) -> Result<TokenDigest, ApiError> {
+    if value.is_empty() {
+        return Err(bad_request());
+    }
+    if value.len() != TOKEN_LEN {
+        return Err(invalid());
+    }
+    Ok(TokenDigest(Sha256::digest(value.as_bytes()).into()))
 }
 
 fn parse_mac(value: &str) -> Option<[u8; DIGEST_LEN]> {

@@ -46,3 +46,20 @@ class DispatchGateTests(unittest.TestCase):
             1,
         )
         self.assert_rejected(self.registry, source, "MCP adapters: unclassified: unused")
+
+    def test_trigger_alias_cannot_drop_trusted_client_handoff(self):
+        del self.contract["api"]["POST /trigger/rebuild"]["secret_delivery"]
+        with self.assertRaisesRegex(ValueError, "inconsistent handoff across operation aliases"):
+            verify.verify_dispatch(self.contract)
+
+    def test_write_manifest_cannot_target_the_public_handoff_endpoint(self):
+        manifest = self.manifest.with_name("writes.tsv")
+        source = verify.read(manifest).replace(
+            "\t/trigger\t", "\t/obsr/v1/handoffs/{id}/credential\t"
+        )
+        original = verify.read
+        with (
+            patch.object(verify, "read", side_effect=lambda path: source if path == manifest else original(path)),
+            self.assertRaisesRegex(ValueError, "trigger.*invalid write manifest entry"),
+        ):
+            verify.verify_dispatch(self.contract)

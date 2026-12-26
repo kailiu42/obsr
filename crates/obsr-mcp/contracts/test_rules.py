@@ -42,6 +42,7 @@ class RulesTest(unittest.TestCase):
             ("openapi", "DELETE /ui-api/v1/projects/{project}"),
             ("openapi", "DELETE /ui-api/v1/projects/{project}/key"),
             ("openapi", "DELETE /ui-api/v1/projects/{project}/packages/{package}"),
+            ("openapi", "DELETE /ui-api/v1/scm/credentials/{name}"),
             ("variants", "POST /source/{project} cmd=deleteifempty"),
             ("variants", "POST /source/{project} cmd=deletepac"),
             ("variants", "POST /source/{project}/{package} cmd=deletepac"),

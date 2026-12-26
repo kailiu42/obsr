@@ -551,10 +551,10 @@ async fn project_command(
         }
         "lock" => command_lock(&state, &actor, &project, None, &query, LockAction::Lock).await,
         "unlock" => command_lock(&state, &actor, &project, None, &query, LockAction::Unlock).await,
-        "createkey" => KeyCommand::Create.execute(&state, &subject, &project).await,
+        "createkey" => KeyCommand::Create.execute(&state, &actor, &project).await,
         "extendkey" => {
             KeyCommand::Extend(query.days.as_deref())
-                .execute(&state, &subject, &project)
+                .execute(&state, &actor, &project)
                 .await
         }
         "showlinked"

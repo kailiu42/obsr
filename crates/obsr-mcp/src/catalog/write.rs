@@ -21,6 +21,33 @@ const MAX_CONDITION: usize = 256;
 const SHA256_PATTERN: &str = "^[0-9a-f]{64}$";
 
 #[derive(Clone, Copy, Debug)]
+enum Gate {
+    None,
+    Confirm,
+    Handoff,
+}
+
+impl Gate {
+    const fn field(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::None => None,
+            Self::Confirm => Some((
+                "confirmation_id",
+                "Omit to request confirmation. Supply the returned ID only after reviewing the proposed operation.",
+            )),
+            Self::Handoff => Some((
+                "handoff_id",
+                "Omit to request a handoff. Review and authorize it in a trusted API client, then supply the returned ID. Never send the operation token to MCP.",
+            )),
+        }
+    }
+}
+
+pub(super) fn visible_to(tool: &str, admin: bool) -> bool {
+    admin || !matches!(tool, "obsr_instance_write" | "obsr_scm_admin_write")
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct WriteAction {
     pub(crate) tool: &'static str,
     pub(crate) name: &'static str,
@@ -28,7 +55,7 @@ pub(crate) struct WriteAction {
     kind: &'static str,
     body: &'static str,
     condition: &'static str,
-    confirmation: bool,
+    gate: Gate,
     query: &'static str,
 }
 
@@ -40,7 +67,7 @@ impl WriteAction {
             Some(name),
             Some(kind),
             Some(condition),
-            Some(confirm),
+            Some(gate),
             Some(body),
             Some(target),
             Some(query),
@@ -70,13 +97,19 @@ impl WriteAction {
             ),
             "invalid write condition"
         );
-        ensure!(
-            matches!(confirm, "yes" | "no"),
-            "invalid write confirmation flag"
-        );
+        let gate = match gate {
+            "none" => Gate::None,
+            "confirm" => Gate::Confirm,
+            "handoff" => Gate::Handoff,
+            _ => bail!("invalid write gate"),
+        };
         ensure!(
             matches!(body, "none" | "xml" | "json" | "text"),
             "invalid write body type"
+        );
+        ensure!(
+            !matches!(gate, Gate::Handoff) || body == "none",
+            "handoff actions do not accept a body"
         );
         ensure!(target.starts_with('/'), "invalid write target");
         let action = Self {
@@ -86,10 +119,17 @@ impl WriteAction {
             kind,
             body,
             condition,
-            confirmation: confirm == "yes",
+            gate,
             query,
         };
-        let mut names = BTreeSet::from(["action", "body", "if_match", "confirmation_id", "upload"]);
+        let mut names = BTreeSet::from([
+            "action",
+            "body",
+            "if_match",
+            "confirmation_id",
+            "handoff_id",
+            "upload",
+        ]);
         for (key, _) in action.selectors() {
             ensure!(
                 identifier(key) && names.insert(key),
@@ -126,15 +166,28 @@ impl WriteAction {
         self.is_upload() && self.name == "put_file"
     }
 
+    fn is_trigger_token_id(self, key: &str) -> bool {
+        self.tool == "obsr_token_write" && self.name == "trigger" && key == "id"
+    }
+
     fn input_schema(self) -> Value {
         let mut properties =
             JsonObject::from_iter([("action".into(), json!({"const": self.name}))]);
         let mut required = vec!["action"];
         for (key, kind) in self.selectors() {
-            properties.insert(key.into(), kind.schema());
-            if matches!(kind, Kind::Path { .. }) {
+            let schema = if self.is_trigger_token_id(key) {
                 required.push(key);
-            }
+                json!({
+                    "type": "string", "pattern": "^[0-9]+$", "maxLength": 19,
+                    "description": "Numeric operation token ID, not the token credential.",
+                })
+            } else {
+                if matches!(kind, Kind::Path { .. }) {
+                    required.push(key);
+                }
+                kind.schema()
+            };
+            properties.insert(key.into(), schema);
         }
         if self.condition != "none" {
             let description = match self.condition {
@@ -151,11 +204,11 @@ impl WriteAction {
             );
             required.push("if_match");
         }
-        if self.confirmation {
-            properties.insert("confirmation_id".into(), json!({
-                "type": "string", "format": "uuid",
-                "description": "Omit to request confirmation. Supply the returned ID only after reviewing the proposed operation.",
-            }));
+        if let Some((field, description)) = self.gate.field() {
+            properties.insert(
+                field.into(),
+                json!({"type": "string", "format": "uuid", "description": description}),
+            );
         }
         if (self.body != "none" && !self.is_upload()) || self.inline_upload() {
             let media = match self.body {
@@ -190,7 +243,13 @@ impl WriteAction {
     pub(super) fn resolve(self, arguments: JsonObject) -> Option<Write> {
         let mut recognized = 1; // action
         for (key, kind) in self.selectors() {
-            match (kind, arguments.get(key)) {
+            let value = arguments.get(key);
+            match (kind, value) {
+                _ if self.is_trigger_token_id(key) => {
+                    if !value.and_then(Value::as_str).is_some_and(valid_token_id) {
+                        return None;
+                    }
+                }
                 (Kind::Path { nested }, Some(value))
                     if value.as_str().is_some_and(|s| valid_path(s, nested)) => {}
                 (Kind::String, Some(value)) if valid_selector(value) => {}
@@ -213,8 +272,10 @@ impl WriteAction {
             }
             recognized += 1;
         }
-        if let Some(value) = arguments.get("confirmation_id") {
-            if !self.confirmation || !uuid(value) {
+        if let Some((field, _)) = self.gate.field()
+            && let Some(value) = arguments.get(field)
+        {
+            if !uuid(value) {
                 return None;
             }
             recognized += 1;
@@ -260,6 +321,10 @@ impl Write {
 
     pub(crate) fn arguments(&self) -> &JsonObject {
         &self.arguments
+    }
+
+    pub(crate) fn visible_to(&self, admin: bool) -> bool {
+        visible_to(self.action.tool, admin)
     }
 
     pub(crate) const fn is_chunk(&self) -> bool {
@@ -333,6 +398,12 @@ fn uuid(value: &Value) -> bool {
     value
         .as_str()
         .is_some_and(|s| s.len() == 36 && Uuid::try_parse(s).is_ok())
+}
+
+fn valid_token_id(value: &str) -> bool {
+    value.len() <= 19
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<i64>().is_ok_and(|id| id > 0)
 }
 
 fn valid_selector(value: &Value) -> bool {
@@ -422,7 +493,7 @@ pub(super) fn tool(name: &'static str, actions: &[WriteAction], output: &Arc<Jso
         ToolAnnotations::new()
             .read_only(evaluate)
             .destructive(!evaluate)
-            .idempotent(evaluate)
+            .idempotent(evaluate || name == "obsr_instance_write")
             .open_world(false),
     )
 }
@@ -431,6 +502,99 @@ pub(super) fn tool(name: &'static str, actions: &[WriteAction], output: &Arc<Jso
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
+
+    #[test]
+    fn token_handoff_branches_accept_only_public_selectors_and_an_optional_uuid() {
+        let catalog = Catalog::new(true).expect("write catalog");
+        let tool = catalog
+            .tools_for(false, false, true)
+            .find(|tool| tool.name == "obsr_token_write")
+            .expect("token tool");
+        let variants = tool.input_schema["oneOf"].as_array().expect("branches");
+        let resolve = |arguments: Value| {
+            let Value::Object(arguments) = arguments else {
+                panic!("fixture arguments must be an object");
+            };
+            catalog.resolve_write("obsr_token_write", arguments)
+        };
+        for (action, selectors, mut arguments) in [
+            (
+                "create_token",
+                &["login", "operation", "project", "package", "description"][..],
+                json!({"action": "create_token", "login": "alice"}),
+            ),
+            (
+                "trigger",
+                &[
+                    "id",
+                    "project",
+                    "package",
+                    "repository",
+                    "arch",
+                    "targetproject",
+                    "targetrepository",
+                    "rev",
+                    "setrelease",
+                ][..],
+                json!({"action": "trigger", "id": "42"}),
+            ),
+        ] {
+            let schema = variants
+                .iter()
+                .find(|branch| branch["properties"]["action"]["const"] == action)
+                .expect("handoff branch");
+            let properties = schema["properties"].as_object().expect("branch fields");
+            assert_eq!(
+                properties
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>(),
+                ["action", "handoff_id"]
+                    .into_iter()
+                    .chain(selectors.iter().copied())
+                    .collect::<BTreeSet<_>>()
+            );
+            assert_eq!(properties["handoff_id"]["format"], "uuid");
+            assert_eq!(schema["additionalProperties"], false);
+            assert!(resolve(arguments.clone()).is_some());
+            arguments["handoff_id"] = json!(Uuid::nil().to_string());
+            assert!(resolve(arguments.clone()).is_some());
+            for unexpected in ["token", "credential", "body", "confirmation_id"] {
+                let mut invalid = arguments.clone();
+                invalid[unexpected] = json!(Uuid::nil().to_string());
+                assert!(resolve(invalid).is_none(), "{action} accepted {unexpected}");
+            }
+            arguments["handoff_id"] = json!("not-a-uuid");
+            assert!(resolve(arguments).is_none());
+        }
+        assert!(resolve(json!({"action": "trigger"})).is_none());
+        assert!(resolve(json!({"action": "trigger", "id": "secret-token-fixture"})).is_none());
+        assert!(
+            resolve(json!({
+                "action": "edit_token", "login": "alice", "id": "42",
+                "body": "<token enabled=\"true\"/>", "handoff_id": Uuid::nil().to_string(),
+            }))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn key_extension_does_not_accept_a_confirmation_but_retirement_does() {
+        let catalog = Catalog::new(true).expect("write catalog");
+        let resolve = |action, confirmation| {
+            let mut args = JsonObject::from_iter([
+                ("action".into(), json!(action)),
+                ("project".into(), json!("Project")),
+            ]);
+            if confirmation {
+                args.insert("confirmation_id".into(), json!(Uuid::nil().to_string()));
+            }
+            catalog.resolve_write("obsr_key_write", args)
+        };
+        assert!(resolve("extend_key", false).is_some());
+        assert!(resolve("extend_key", true).is_none());
+        assert!(resolve("delete_project_key", true).is_some());
+    }
 
     #[test]
     fn write_budgets_follow_the_validated_upload_stage() {

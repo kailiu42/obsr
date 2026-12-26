@@ -1,3 +1,5 @@
+#[path = "mcp/admin_writes.rs"]
+mod admin_writes;
 #[path = "support/backend.rs"]
 mod backend;
 #[path = "mcp/bridge.rs"]
@@ -10,6 +12,10 @@ mod conditional;
 mod dev_diagnostics;
 #[path = "mcp/diagnostics.rs"]
 mod diagnostics;
+#[path = "mcp/handoffs.rs"]
+mod handoffs;
+#[path = "mcp/key_writes.rs"]
+mod key_writes;
 #[path = "mcp/source_writes.rs"]
 mod source_writes;
 #[path = "mcp/uploads.rs"]

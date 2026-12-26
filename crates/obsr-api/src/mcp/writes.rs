@@ -1,6 +1,9 @@
+mod admin;
 mod archive;
 mod build;
 pub(crate) mod conditional;
+mod handoff;
+mod key;
 mod source;
 mod upload;
 
@@ -48,13 +51,20 @@ struct Outcome(&'static str);
 
 pub(super) struct Catalog(Vec<WriteOp>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    None,
+    Confirm,
+    Handoff,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct WriteOp {
     tool: &'static str,
     action: &'static str,
     kind: &'static str,
     condition: &'static str,
-    confirm: bool,
+    gate: Gate,
     body: &'static str,
     target: &'static str,
     query: &'static str,
@@ -68,7 +78,7 @@ impl Catalog {
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
         {
-            let [tool, action, kind, condition, confirm, body, target, query] = line
+            let [tool, action, kind, condition, gate, body, target, query] = line
                 .split('\t')
                 .collect::<Vec<_>>()
                 .try_into()
@@ -77,7 +87,6 @@ impl Catalog {
             ensure!(
                 seen.insert((tool, action))
                     && target.starts_with('/')
-                    && matches!(confirm, "yes" | "no")
                     && matches!(
                         kind,
                         "create" | "replace" | "delete" | "command" | "upload" | "evaluate"
@@ -94,7 +103,12 @@ impl Catalog {
                 action,
                 kind,
                 condition,
-                confirm: confirm == "yes",
+                gate: match gate {
+                    "none" => Gate::None,
+                    "confirm" => Gate::Confirm,
+                    "handoff" => Gate::Handoff,
+                    _ => anyhow::bail!("invalid MCP gate for {tool}/{action}"),
+                },
                 body,
                 target,
                 query,
@@ -112,6 +126,10 @@ impl Catalog {
 }
 
 impl WriteOp {
+    fn admin_only(&self) -> bool {
+        matches!(self.tool, "obsr_instance_write" | "obsr_scm_admin_write")
+    }
+
     fn paths(&self) -> impl Iterator<Item = &str> {
         self.path().split('/').filter_map(placeholder)
     }
@@ -140,6 +158,7 @@ pub(super) struct WriteCall<'a> {
     params: BTreeMap<String, String>,
     if_match: Option<String>,
     confirmation_id: Option<Uuid>,
+    handoff_id: Option<Uuid>,
     body: Option<String>,
     upload: Option<Value>,
 }
@@ -151,6 +170,7 @@ impl<'a> WriteCall<'a> {
             params: BTreeMap::new(),
             if_match: None,
             confirmation_id: None,
+            handoff_id: None,
             body: None,
             upload: None,
         };
@@ -158,8 +178,11 @@ impl<'a> WriteCall<'a> {
             match name.as_str() {
                 "action" if value.as_str() == Some(op.action) => {}
                 "if_match" if op.condition != "none" => call.if_match = Some(string(value, 256)?),
-                "confirmation_id" if op.confirm => {
+                "confirmation_id" if op.gate == Gate::Confirm => {
                     call.confirmation_id = Some(string(value, 36)?.parse().map_err(|_| invalid())?)
+                }
+                "handoff_id" if op.gate == Gate::Handoff => {
+                    call.handoff_id = Some(string(value, 36)?.parse().map_err(|_| invalid())?)
                 }
                 "body" if op.body != "none" => call.body = Some(string(value, BODY_MAX)?),
                 "upload" if op.kind == "upload" && value.is_object() => call.upload = Some(value),
@@ -314,6 +337,18 @@ pub(super) async fn dispatch(state: &Dispatch, op: WriteOp, request: Request) ->
         }
     };
     let subject_id = identity.body.subject_id;
+    if op.admin_only() && !identity.body.admin {
+        let response = write_error(
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "not_authorized",
+                "Administrator required",
+            ),
+            trace,
+        );
+        record(&response, trace, op, Some(subject_id), started);
+        return response;
+    }
     let Ok(args) = serde_json::from_slice(&body) else {
         let response = write_error(invalid(), trace);
         record(&response, trace, op, Some(subject_id), started);
@@ -517,6 +552,15 @@ async fn execute(
         ("obsr_build_write" | "obsr_build_evaluate", _) => {
             build::execute(state, identity, call, trace).await
         }
+        ("obsr_key_write", _) => key::execute(state, identity, &call).await,
+        ("obsr_token_write", "create_token" | "trigger") => {
+            handoff::execute(state, identity, &call).await
+        }
+        ("obsr_scm_admin_write", "delete_scm_credential") => {
+            admin::delete_credential(state, identity, &call).await
+        }
+        // A gated action without an explicit adapter cannot use the proxy.
+        (_, _) if call.op.gate != Gate::None => Err(invalid()),
         (_, _) if call.op.kind == "upload" || call.op.tool == "obsr_artifact_write" => {
             upload::execute(state, identity, call, trace).await
         }
@@ -725,7 +769,10 @@ async fn bounded_response(response: Response, trace: Uuid) -> Response {
         return envelope(
             StatusCode::OK,
             json!({"outcome":"committed"}),
-            None,
+            parts
+                .headers
+                .get(header::ETAG)
+                .and_then(|tag| tag.to_str().ok()),
             false,
             trace,
         );
@@ -835,6 +882,7 @@ fn envelope(
     }
     let outcome = match data.get("outcome").and_then(Value::as_str) {
         Some("confirmation_required") => Some("confirmation_required"),
+        Some("pending_authorization") => Some("pending_authorization"),
         Some("committed") => Some("committed"),
         Some("unknown") => Some("unknown"),
         _ => None,

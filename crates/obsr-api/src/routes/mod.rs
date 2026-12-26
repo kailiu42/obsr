@@ -9,7 +9,7 @@ mod person;
 pub(crate) mod projects;
 mod published;
 mod search;
-mod tokens;
+pub(crate) mod tokens;
 pub(crate) mod trigger;
 pub(crate) mod worker;
 mod yocto;

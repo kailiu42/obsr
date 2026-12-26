@@ -10,8 +10,8 @@ use obsr_db::{
     },
     source::{
         meta::RepositorySpec,
-        packages::{PackageRepository, PgPackages},
-        projects::{PgProjects, ProjectRepository},
+        packages::{Package, PackageRepository, PgPackages},
+        projects::{PgProjects, Project, ProjectRepository},
     },
 };
 use obsr_model::types::{
@@ -80,6 +80,14 @@ enum Dispatch {
     },
 }
 
+enum Admission {
+    Dispatch(Dispatch),
+    Scmsync {
+        project_id: i64,
+        package_id: Option<i64>,
+    },
+}
+
 impl Dispatch {
     async fn run(&self, state: &AppState) -> Result<(), ApiError> {
         match self {
@@ -113,24 +121,7 @@ pub(crate) async fn invoke(
     digest: Option<MessageDigest>,
     selection: Selection,
 ) -> Result<(), ApiError> {
-    if token.operation != TriggerOperation::Release && selection.has_release_selectors() {
-        return Err(bad_request());
-    }
-    let package_binding = || match token.binding {
-        Some(TriggerTarget::Package(id)) => Ok(Some(id)),
-        Some(TriggerTarget::Project(_)) => Err(bad_request()),
-        None => Ok(None),
-    };
-    let selection = match token.operation {
-        TriggerOperation::Rebuild => select_rebuild(state, package_binding()?, selection).await?,
-        TriggerOperation::Runservice => {
-            select_runservice(state, package_binding()?, selection).await?
-        }
-        TriggerOperation::Release => {
-            select_release(state, &token, package_binding()?, selection).await?
-        }
-        TriggerOperation::Scmsync => select_scmsync(state, token.binding, selection).await?,
-    };
+    let selection = select(state, &token, selection).await?;
     // Metadata writers take the same lock. Take it before opening the admission
     // transaction and keep it across the name-based backend dispatch.
     let metadata = write_lock(state, selection.target().0).await?;
@@ -168,6 +159,48 @@ pub(crate) async fn invoke(
     })
     .await
     .map_err(|_| storage(TriggerError::Storage))?
+}
+
+/// Resolve the actual target and check admission policy without recording a token use.
+pub(crate) async fn preview(
+    state: &AppState,
+    token: &TriggerToken,
+    selection: Selection,
+) -> Result<(ProjectName, Option<PackageName>), ApiError> {
+    let selection = select(state, token, selection).await?;
+    let (project, package) = selection.target();
+    let target = (project.clone(), package.cloned());
+    let _metadata = write_lock(state, project).await?;
+    let mut tx = state.pool.begin().await.map_err(database)?;
+    let (project, package, _) = resolve_target(&mut tx, token, &selection).await?;
+    authorize(&mut tx, token, selection, project, package).await?;
+    tx.rollback().await.map_err(database)?;
+    Ok(target)
+}
+
+async fn select(
+    state: &AppState,
+    token: &TriggerToken,
+    selection: Selection,
+) -> Result<Selected, ApiError> {
+    if token.operation != TriggerOperation::Release && selection.has_release_selectors() {
+        return Err(bad_request());
+    }
+    let package_binding = || match token.binding {
+        Some(TriggerTarget::Package(id)) => Ok(Some(id)),
+        Some(TriggerTarget::Project(_)) => Err(bad_request()),
+        None => Ok(None),
+    };
+    match token.operation {
+        TriggerOperation::Rebuild => select_rebuild(state, package_binding()?, selection).await,
+        TriggerOperation::Runservice => {
+            select_runservice(state, package_binding()?, selection).await
+        }
+        TriggerOperation::Release => {
+            select_release(state, token, package_binding()?, selection).await
+        }
+        TriggerOperation::Scmsync => select_scmsync(state, token.binding, selection).await,
+    }
 }
 
 async fn select_rebuild(
@@ -355,15 +388,58 @@ async fn admit(
     digest: Option<MessageDigest>,
     selection: Selected,
 ) -> Result<Option<(TriggerInvocationId, Dispatch)>, ApiError> {
-    let missing: fn() -> ApiError = if matches!(
-        &selection,
-        Selected::Runservice { .. } | Selected::Release(_)
-    ) && token.binding.is_none()
+    let (project, package, target) = resolve_target(tx, token, &selection).await?;
+    let id = PgTriggerTokens
+        .start(
+            tx,
+            TriggerRequest {
+                token_id: token.id,
+                owner_id: token.owner_id,
+                version: token.version,
+                operation: token.operation,
+                target,
+                message_digest: digest,
+            },
+        )
+        .await
+        .map_err(storage)?;
+    // `start` locked the owner, token and target. A denial below rolls back
+    // both the invocation and the update to the token's last-use timestamp.
+    match authorize(tx, token, selection, project, package).await? {
+        Admission::Dispatch(dispatch) => Ok(Some((id, dispatch))),
+        Admission::Scmsync {
+            project_id,
+            package_id,
+        } => {
+            queue_sync(tx, project_id, package_id).await?;
+            PgTriggerTokens
+                .finish(tx, id, TriggerResult::Succeeded)
+                .await
+                .map_err(storage)?;
+            Ok(None)
+        }
+    }
+}
+
+fn missing_target(token: &TriggerToken, selection: &Selected) -> fn() -> ApiError {
+    if token.binding.is_none()
+        && matches!(
+            selection,
+            Selected::Runservice { .. } | Selected::Release(_)
+        )
     {
         unknown_package
     } else {
         target_missing
-    };
+    }
+}
+
+async fn resolve_target(
+    tx: &mut PgTransaction<'_>,
+    token: &TriggerToken,
+    selection: &Selected,
+) -> Result<(Project, Option<Package>, TriggerTarget), ApiError> {
+    let missing = missing_target(token, selection);
     let (project_name, package_name) = selection.target();
     let project = PgProjects
         .get_by_name(tx, project_name)
@@ -388,23 +464,17 @@ async fn admit(
     if token.binding.is_some_and(|binding| binding != target) {
         return Err(target_missing());
     }
+    Ok((project, package, target))
+}
 
-    let id = PgTriggerTokens
-        .start(
-            tx,
-            TriggerRequest {
-                token_id: token.id,
-                owner_id: token.owner_id,
-                version: token.version,
-                operation: token.operation,
-                target,
-                message_digest: digest,
-            },
-        )
-        .await
-        .map_err(storage)?;
-    // `start` locked the owner, token and target. A denial below rolls back
-    // both the invocation and the update to the token's last-use timestamp.
+async fn authorize(
+    tx: &mut PgTransaction<'_>,
+    token: &TriggerToken,
+    selection: Selected,
+    project: Project,
+    package: Option<Package>,
+) -> Result<Admission, ApiError> {
+    let missing = missing_target(token, &selection);
     let owner = Subject::for_owner(tx, token.owner_id)
         .await
         .map_err(admission_denial)?;
@@ -464,15 +534,13 @@ async fn admit(
                 let project = scope.modify(LockMode::Enforce).map_err(admission_denial)?;
                 (project.target().id, None)
             };
-            queue_sync(tx, project_id, package_id).await?;
-            PgTriggerTokens
-                .finish(tx, id, TriggerResult::Succeeded)
-                .await
-                .map_err(storage)?;
-            return Ok(None);
+            return Ok(Admission::Scmsync {
+                project_id,
+                package_id,
+            });
         }
     };
-    Ok(Some((id, dispatch)))
+    Ok(Admission::Dispatch(dispatch))
 }
 
 async fn authorize_package(

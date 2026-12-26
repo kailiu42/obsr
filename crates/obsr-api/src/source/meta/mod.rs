@@ -47,6 +47,7 @@ use crate::{
         protection::{self, ExistingPackage},
     },
     error::{ApiError, XML_CONTENT_TYPE},
+    mcp::conditional::Condition,
     routes::files::{byte_range, download_response, read_options},
     signing,
     source::{api_ok, invalid, scm, unsupported},
@@ -409,17 +410,31 @@ async fn write_project_spec(
         return Err(create_project_denial(Denial::Forbidden));
     }
     finish_write(state, project, tx).await?;
-    // Key generation can take seconds; never hold the metadata lock while waiting.
-    signing::ensure_project_key(state, settings.enforce_project_keys, project)
-        .await
-        .inspect_err(|error| {
-            tracing::warn!(
-                %project,
-                code = error.code(),
-                "project metadata committed but signing key enforcement failed"
-            );
-        })?;
+    if settings.enforce_project_keys {
+        ensure_project_key_locked(state, project)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(
+                    %project,
+                    code = error.code(),
+                    "project metadata committed but signing key enforcement failed"
+                );
+            })?;
+    }
     Ok((spec, xml))
+}
+
+async fn ensure_project_key_locked(
+    state: &AppState,
+    project: &ProjectName,
+) -> Result<(), ApiError> {
+    let _lock = key_write_lock(state, project).await?;
+    signing::ensure_project_key(
+        state,
+        state.authz.settings().await?.enforce_project_keys,
+        project,
+    )
+    .await
 }
 
 async fn project_update_spec(
@@ -564,6 +579,7 @@ pub(crate) async fn write_project_scmsync(
     principal: &Principal,
     project: &ProjectName,
     raw_url: Option<&str>,
+    condition: &Condition,
 ) -> Result<(), ApiError> {
     let login = login(principal)?;
     let mut tx = write_lock(state, project).await?;
@@ -574,6 +590,7 @@ pub(crate) async fn write_project_scmsync(
     require_project_scmsync(role)?;
     let mut spec = state.sources.project_meta(project).await?;
     validate_layer_repository(role, &spec.children.repositories)?;
+    condition.check_value(spec.scmsync.as_ref().map(ScmUrl::as_str))?;
     spec.scmsync = updated_scm_url(spec.scmsync.take(), raw_url, role)?;
     let xml = render::project(project, &spec)?;
     state
@@ -590,6 +607,7 @@ pub(crate) async fn write_package_scmsync(
     project: &ProjectName,
     package: &PackageName,
     raw_url: Option<&str>,
+    condition: &Condition,
 ) -> Result<(), ApiError> {
     let login = login(principal)?;
     let mut tx = write_lock(state, project).await?;
@@ -606,6 +624,7 @@ pub(crate) async fn write_package_scmsync(
     package_scmsync(&mut tx, project_id, role)
         .await?
         .require_writable()?;
+    condition.check_value(spec.scmsync.as_ref().map(ScmUrl::as_str))?;
     spec.scmsync = updated_scm_url(spec.scmsync.take(), raw_url, role)?;
     let xml = render_package_meta(project, package, &spec)?;
     state
@@ -1059,6 +1078,26 @@ pub(crate) async fn write_lock(
     project: &ProjectName,
 ) -> Result<PgTransaction<'static>, ApiError> {
     let mut tx = state.meta_locks.begin().await.map_err(lock_error)?;
+    lock_project(&mut tx, project).await?;
+    Ok(tx)
+}
+
+/// Stabilize the effective signing key, which may be owned by an ancestor.
+pub(crate) async fn key_write_lock(
+    state: &AppState,
+    project: &ProjectName,
+) -> Result<PgTransaction<'static>, ApiError> {
+    let mut ancestors: Vec<_> = project.parents().collect();
+    let Some(root) = ancestors.pop() else {
+        return write_lock(state, project).await;
+    };
+    // Root first so overlapping project chains always acquire locks in the same order.
+    let root = root.parse().map_err(ApiError::internal)?;
+    let mut tx = write_lock(state, &root).await?;
+    for ancestor in ancestors.into_iter().rev() {
+        let ancestor = ancestor.parse().map_err(ApiError::internal)?;
+        lock_project(&mut tx, &ancestor).await?;
+    }
     lock_project(&mut tx, project).await?;
     Ok(tx)
 }
