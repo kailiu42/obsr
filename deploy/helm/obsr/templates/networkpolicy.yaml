@@ -37,7 +37,7 @@ spec:
   {{- $components = concat $components (list "api" "scheduler") }}
 {{- end }}
 {{- if and .Values.cachestore.enabled .Values.networkPolicy.egress.enabled }}
-  {{- $components = concat $components (include "obsr.cachestore.clients" . | fromYamlArray) }}
+  {{- $components = concat $components (without (include "obsr.cachestore.clients" . | fromYamlArray) "planner") }}
 {{- end }}
 {{- if .Values.mcp.enabled }}
   {{- $components = append $components "api" }}

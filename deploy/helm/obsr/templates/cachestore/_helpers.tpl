@@ -33,7 +33,11 @@
 {{- end -}}
 
 {{- define "obsr.cachestore.clients" -}}
-{{- toYaml (list "worker" "podWorker" "scheduler" "api" "repostore") -}}
+{{- $clients := list "worker" "podWorker" "scheduler" "api" "repostore" -}}
+{{- if .Values.planner.enabled -}}
+  {{- $clients = append $clients "planner" -}}
+{{- end -}}
+{{- toYaml $clients -}}
 {{- end -}}
 
 {{- define "obsr.cachestore.configData" -}}
@@ -74,6 +78,16 @@
 {{- end -}}
 {{- $storage := $config.storage | default dict -}}
 {{- $tokenReview := include "obsr.tokenReviewConfig" . | fromYaml -}}
+{{- if $root.Values.planner.enabled -}}
+  {{- $plannerAccount := include "obsr.planner.identity" $root -}}
+  {{- $plannerAudience := include "obsr.planner.audience" $root -}}
+  {{- if or (eq $plannerAudience $root.Values.storageAuth.audience) (eq $plannerAudience $fetch.audience) (eq $plannerAccount $fetchAccount) -}}
+    {{- fail "planner requires a dedicated cachestore audience and ServiceAccount" -}}
+  {{- end -}}
+  {{- $serviceAccounts = append $serviceAccounts $plannerAccount -}}
+  {{- $_ := set $storage "planner_auth" (dict "allowed_service_accounts" (list $plannerAccount)
+      "audience" $plannerAudience "token_review" $tokenReview) -}}
+{{- end -}}
 {{- $serviceAuth := $storage.service_auth | default dict -}}
 {{- $_ := set $serviceAuth "allowed_service_accounts" $serviceAccounts -}}
 {{- $_ := set $serviceAuth "audience" $root.Values.storageAuth.audience -}}

@@ -8,7 +8,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use obsr_kube::{Client, Error, METADATA, METADATA_LIST, ca_certificates, decode, usable_ip};
+use obsr_kube::{
+    Client, Error, METADATA, METADATA_LIST, STRICT_CREATE, ca_certificates, decode, usable_ip,
+};
 use obsr_model::service::ServiceProgram;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -26,8 +28,6 @@ const NODE_LABEL: &str = "obsr.io.node-restriction.kubernetes.io/source-service"
 const PIDS_ATTESTATION: &str = "obsr.io/pod-pids-limit";
 const TICKET_CA: &str = "source-service-transfer-ca";
 const JOB_PREFIX: &str = "obsr-ss-";
-const CREATE: &[(&str, &str)] = &[("fieldValidation", "Strict")];
-const DRY_RUN: &[(&str, &str)] = &[("fieldValidation", "Strict"), ("dryRun", "All")];
 const RUNNER: &str = "/usr/bin/obsr-service-runner";
 const SERVICE_WRAPPER: &str = "/usr/bin/obsr-source-service";
 const LAYER_FETCH: &str = "/usr/bin/obsr-layer-fetch";
@@ -252,13 +252,12 @@ impl Kube {
         let namespace = &self.config.namespace;
         let runtime = &self.config.runtime_class;
         let ns_path = format!("/api/v1/namespaces/{namespace}");
-        let runtime_path = format!("/apis/node.k8s.io/v1/runtimeclasses/{runtime}");
         let account_path = self.core("serviceaccounts/runner");
         let ca_path = self.core(&format!("configmaps/{TICKET_CA}"));
         let network_path = self.network_policies();
         let (ns, class, sa, ca, policies) = tokio::try_join!(
             self.client.get(&ns_path),
-            self.client.get(&runtime_path),
+            self.client.runtime_class(runtime),
             self.client.get(&account_path),
             self.client.get(&ca_path),
             self.client.list(&network_path, &[], None),
@@ -364,22 +363,14 @@ impl Kube {
     }
 
     async fn dry_run(&self, job: &Value) -> Result<()> {
-        let admitted = self
-            .client
-            .request(Method::POST, &self.jobs(), DRY_RUN, Some(job), None)
-            .await?;
-        verify_admitted_job(job, decode(admitted).await?)
+        verify_admitted_job(job, self.client.dry_run_create(&self.jobs(), job).await?)
     }
 
     async fn reject_dry_run(&self, job: &Value) -> Result<()> {
-        match self
-            .client
-            .request(Method::POST, &self.jobs(), DRY_RUN, Some(job), None)
-            .await
-        {
+        match self.client.dry_run_create(&self.jobs(), job).await {
             Err(Error::Status(StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY)) => Ok(()),
+            Err(Error::Response) | Ok(_) => Err(JobError::Policy),
             Err(error) => Err(error.into()),
-            Ok(_) => Err(JobError::Policy),
         }
     }
 
@@ -512,7 +503,7 @@ impl Kube {
     async fn create_job(&self, job: &Value) -> Result<Value> {
         let response = self
             .client
-            .request(Method::POST, &self.jobs(), CREATE, Some(job), None)
+            .request(Method::POST, &self.jobs(), STRICT_CREATE, Some(job), None)
             .await?;
         decode(response).await.map_err(JobError::from)
     }
@@ -549,28 +540,10 @@ impl Kube {
             ("", "pods", &["list"][..]),
         ] {
             for verb in verbs {
-                let review = json!({
-                    "apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
-                    "spec": {"resourceAttributes": {
-                        "namespace": self.config.namespace, "verb": verb,
-                        "group": group, "resource": resource
-                    }}
-                });
-                let response = self
+                if !self
                     .client
-                    .request(
-                        Method::POST,
-                        "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
-                        &[],
-                        Some(&review),
-                        None,
-                    )
-                    .await?;
-                let result = decode(response).await?;
-                if result["status"]["allowed"] != true
-                    || result["status"]["evaluationError"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty())
+                    .access_review(&self.config.namespace, group, resource, verb)
+                    .await?
                 {
                     return Err(JobError::Policy);
                 }
@@ -710,17 +683,14 @@ impl Kube {
     }
 
     async fn verify_admission(&self) -> Result<()> {
-        let prefix = "/apis/admissionregistration.k8s.io/v1";
         for (resource, group, resources) in [
             ("job", "batch", &["jobs"][..]),
             ("pod", "", &["pods", "pods/ephemeralcontainers"][..]),
         ] {
             let name = format!("source-service-{}-{resource}", self.config.namespace);
-            let policy_path = format!("{prefix}/validatingadmissionpolicies/{name}");
-            let binding_path = format!("{prefix}/validatingadmissionpolicybindings/{name}");
             let (policy, binding) = tokio::try_join!(
-                self.client.get(&policy_path),
-                self.client.get(&binding_path),
+                self.client.admission_policy(&name),
+                self.client.admission_binding(&name),
             )?;
             let spec = &policy["spec"];
             let matches = &spec["matchConstraints"];
@@ -956,27 +926,8 @@ impl Kube {
         direction: &str,
         ticket: &str,
     ) -> Result<()> {
-        let name = job["metadata"]["name"].as_str().ok_or(JobError::Policy)?;
-        let secret = json!({
-            "apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": true,
-            "metadata": {
-                "name": format!("{name}-{direction}"), "namespace": self.config.namespace,
-                "labels": job["metadata"]["labels"],
-                "ownerReferences": [{
-                    "apiVersion": "batch/v1", "kind": "Job", "name": name, "uid": uid,
-                    "controller": true, "blockOwnerDeletion": false
-                }],
-            },
-            "stringData": {"token": ticket}
-        });
         self.client
-            .request(
-                Method::POST,
-                &self.core("secrets"),
-                CREATE,
-                Some(&secret),
-                None,
-            )
+            .create_job_ticket(job, uid, direction, ticket, false)
             .await?;
         Ok(())
     }
@@ -1033,18 +984,8 @@ impl Kube {
     }
 
     async fn delete_and_wait(&self, path: &str, uid: &str) -> Result<()> {
-        let options = json!({
-            "apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid},
-            "propagationPolicy": "Foreground", "gracePeriodSeconds": GRACE,
-        });
-        match self
-            .client
-            .request(Method::DELETE, path, &[], Some(&options), None)
-            .await
-        {
-            Err(Error::Status(StatusCode::NOT_FOUND)) => return Ok(()),
-            Err(error) => return Err(error.into()),
-            Ok(_) => {}
+        if !self.client.delete_foreground(path, uid, GRACE).await? {
+            return Ok(());
         }
         loop {
             match self

@@ -20,8 +20,14 @@ pub const CACHE_OBJECT_PATH: &str = "/v1/cache/{domain}/{class}/{*path}";
 pub const CACHE_FETCH_PATH: &str = "/v1/cache-fetch/{domain}/{class}/{*path}";
 /// Service-only reads of immutable plans and attribution.
 pub const CACHE_INTERNAL_PATH: &str = "/v1/cache-internal/{domain}/{class}/{*path}";
+/// Planner writes of plan artifacts and reads of inherited sstate.
+pub const CACHE_PLAN_PATH: &str = "/v1/cache-plan/{domain}/{class}/{*path}";
 /// Worker access to BitBake hash equivalence and PR services.
 pub const BBSERV_PATH: &str = "/v1/bbserv/{domain}/{service}";
+/// Planner read-only access to BitBake hash equivalence.
+pub const PLANNER_BBSERV_PATH: &str = "/v1/planner-bbserv/{domain}/hashequiv";
+/// Absolute upstream session deadline, in Unix milliseconds, supplied by the planner.
+pub const BBSERV_DEADLINE: &str = "obsr-bbserv-deadline";
 /// HTTP/1.1 Upgrade protocol for a BitBake service session.
 pub const BBSERV_UPGRADE: &str = "obsr-bbserv.v1";
 /// Service-side source blob upload.

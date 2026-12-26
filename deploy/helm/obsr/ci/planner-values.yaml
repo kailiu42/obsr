@@ -1,0 +1,24 @@
+planner:
+  enabled: true
+  image:
+    digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  namespace: ci-planner-sandbox
+  runtimeClassName: ci-kata-planner
+  executors:
+    - registry.example.test/yocto-executor@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+  workStorageClass: ci-block
+  domainStorageClass: ci-domain
+  transfer:
+    clusterIP: 10.96.40.12
+    tlsSecret: ci-planner-tls
+    # Public, rendering-only test CA.
+    caBundle: |
+      -----BEGIN CERTIFICATE-----
+      MIIBTDCB/6ADAgECAhRzMvGau+UDghhY1cHlqEqBvnhN7jAFBgMrZXAwHDEaMBgG
+      A1UEAwwRT0JTUiBIZWxtIFRlc3QgQ0EwHhcNMjYxMjE1MTAwMzAzWhcNMzYxMjEy
+      MTAwMzAzWjAcMRowGAYDVQQDDBFPQlNSIEhlbG0gVGVzdCBDQTAqMAUGAytlcAMh
+      ANjYlQveBJTCeWigDAxyPQ4j0aCFtsttq2WJpy847YCAo1MwUTAdBgNVHQ4EFgQU
+      XEcCVcIGLFr8nCUVDIOMr0W29ZYwHwYDVR0jBBgwFoAUXEcCVcIGLFr8nCUVDIOM
+      r0W29ZYwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQDVYlpbLaV9H7A5yE8W9j1G
+      jqMeCxCZ7z8G6wxgGwY/OEJ0linbhT0OXXfmAryxVtZ3pbt3AmOgie2aE116AI0I
+      -----END CERTIFICATE-----

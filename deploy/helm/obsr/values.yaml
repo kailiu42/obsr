@@ -441,6 +441,30 @@ podWorker:
       disk_overhead_mib: 4096
       # Set to a certified native profile (see docs/k3s-pod-worker.md) to opt in.
       native: null
+planner:
+  enabled: false
+  image: {}
+  resources: {}
+  namespace: ""
+  runtimeClassName: ""
+  runtimeHandler: kata
+  pidLimit: 128
+  executors: []
+  cpu: 16
+  memory: 16Gi
+  slots: 1
+  deadlineSeconds: 1800
+  workStorageClass: ""
+  workStorageSize: 64Gi
+  domainStorageClass: ""
+  domainStorageSize: 128Gi
+  transfer:
+    clusterIP: ""
+    tlsSecret: ""
+    caBundle: ""
+  # Controller only, when the release's egress isolation is enabled. Add
+  # rules for the Kubernetes API, database and DNS. Storage rules are built in.
+  controllerEgress: []
 serviceRunner:
   enabled: false
   # Digest-pinned obsr-service-runner image; also used for Job transfers.

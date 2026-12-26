@@ -83,6 +83,10 @@ pub struct CacheStorageConfig {
     pub service_auth: ServiceAuthConfig,
     /// Identity verification settings for download ingestion by fetch supervisors.
     pub fetch_auth: ServiceAuthConfig,
+    /// Identity verification settings for planner routes; absent disables planner access.
+    pub planner_auth: Option<ServiceAuthConfig>,
+    /// Maximum planner hash-equivalence session lifetime; defaults to one hour.
+    pub planner_bbserv_max_session: Option<Duration>,
     /// TLS settings when the cache listener terminates HTTPS directly.
     pub tls: Option<CachestoreTlsConfig>,
 }
@@ -119,6 +123,37 @@ impl Validate for CacheStorageConfig {
             issues.add(
                 "storage.fetch_auth.allowed_service_accounts",
                 "must not share identities with storage.service_auth",
+            );
+        }
+        if let Some(planner) = &self.planner_auth {
+            planner.validate("storage.planner_auth", issues);
+            if planner.audience == STORAGE_AUDIENCE
+                || planner.audience == self.service_auth.audience
+                || planner.audience == self.fetch_auth.audience
+            {
+                issues.add(
+                    "storage.planner_auth.audience",
+                    "must be dedicated to planner",
+                );
+            }
+            if planner
+                .allowed_service_accounts
+                .iter()
+                .any(|account| self.fetch_auth.allowed_service_accounts.contains(account))
+            {
+                issues.add(
+                    "storage.planner_auth.allowed_service_accounts",
+                    "must not share identities with storage.fetch_auth",
+                );
+            }
+        }
+        if self
+            .planner_bbserv_max_session
+            .is_some_and(|duration| duration.as_std().is_zero())
+        {
+            issues.add(
+                "storage.planner_bbserv_max_session",
+                "must be greater than zero",
             );
         }
         if let Some(tls) = &self.tls {

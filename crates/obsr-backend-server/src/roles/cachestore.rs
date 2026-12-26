@@ -223,7 +223,13 @@ async fn initialize(config: CachestoreConfig, checks: &Checks) -> Result<Running
     let fetch = load_service_verifier(storage.fetch_auth)
         .await
         .context("configure cache fetch supervisor TokenReview")?;
-    let auth = CallerAuthenticator::new(keyring, service).with_fetch_service(fetch);
+    let mut auth = CallerAuthenticator::new(keyring, service).with_fetch_service(fetch);
+    if let Some(config) = storage.planner_auth {
+        let planner = load_service_verifier(config)
+            .await
+            .context("configure cache planner TokenReview")?;
+        auth = auth.with_planner_service(planner);
+    }
     let tls = storage.tls.as_ref().map(load_tls).transpose()?;
     let db = Db::connect(&DbOptions::from(&config.database).application_name("cachestore"))
         .await
@@ -255,7 +261,10 @@ async fn initialize(config: CachestoreConfig, checks: &Checks) -> Result<Running
         .context("register cache shard")?;
     tx.commit().await.context("commit cache registration")?;
     let store = CacheStore::new(volume.clone());
-    let sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
+    let mut sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
+    if let Some(limit) = storage.planner_bbserv_max_session {
+        sessions = sessions.with_planner_max_session(limit.as_std());
+    }
     let router = obsr_cachestore::router(
         store.clone(),
         db.pool().clone(),

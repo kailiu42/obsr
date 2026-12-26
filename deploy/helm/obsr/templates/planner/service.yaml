@@ -1,0 +1,22 @@
+{{- if .Values.planner.enabled }}
+{{- $context := dict "root" . "component" "planner" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "obsr.planner.account" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: {{ .Values.planner.transfer.clusterIP | quote }}
+  ipFamilyPolicy: SingleStack
+  ipFamilies: [IPv4]
+  selector:
+    {{- include "obsr.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: transfer
+      protocol: TCP
+      port: 8443
+      targetPort: transfer
+{{- end }}

@@ -211,8 +211,7 @@ impl LayerCache {
             manifest
                 .validate()
                 .map_err(LayerCacheError::InvalidManifest)?;
-            let digest = Sha256Hasher::digest(manifest.canonical_bytes()?);
-            let key = hex_digest(&digest);
+            let key = String::from(manifest.tree_key()?);
             let path = local.root.join(TREES).join(&key);
             if directory_exists(&path)? {
                 return Ok(Prepared::Existing(local.use_tree(&key, path)?));
@@ -550,16 +549,6 @@ fn blob_exists(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
-}
-
-fn hex_digest(digest: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for &byte in digest {
-        hex.push(char::from(HEX[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    hex
 }
 
 fn digest_name(name: &[u8]) -> bool {

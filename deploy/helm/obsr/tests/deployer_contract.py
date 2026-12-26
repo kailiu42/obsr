@@ -374,7 +374,7 @@ class DeployerContract(unittest.TestCase):
             "migrations": "admin", "api": "api", "mcp": "mcp", "webui": "webui",
             "publisher": "publisher",
             "srcstore": "backend", "repostore": "backend", "scheduler": "backend",
-            "dispatcher": "backend", "signer": "backend",
+            "dispatcher": "backend", "signer": "backend", "planner": "planner",
         }
         expected = ["global.image.registry=ghcr.io/kailiu42"]
         for role, target in roles.items():

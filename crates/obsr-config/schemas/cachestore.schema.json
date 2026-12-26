@@ -92,6 +92,28 @@
           "minimum": 1,
           "type": "integer"
         },
+        "planner_auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceAuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Identity verification settings for planner routes; absent disables planner access."
+        },
+        "planner_bbserv_max_session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum planner hash-equivalence session lifetime; defaults to one hour."
+        },
         "reserve_free_bytes": {
           "default": 1073741824,
           "description": "Number of bytes to keep free on the shard's volume.",

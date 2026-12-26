@@ -59,6 +59,35 @@ fn requires_a_fetch_only_audience_and_identity() {
 }
 
 #[test]
+fn planner_credentials_use_a_separate_audience_and_bounded_sessions() {
+    let enabled = load_sample(|config| {
+        config["storage"]["planner_auth"] = json!({
+            "audience": "obsr.planner.service.v1",
+            "allowed_service_accounts": config["storage"]["service_auth"]["allowed_service_accounts"],
+        });
+        config["storage"]["planner_bbserv_max_session"] = json!("15m");
+    })
+    .expect("planner with a separate reader credential");
+    assert_eq!(
+        enabled
+            .storage
+            .planner_bbserv_max_session
+            .map(|d| d.as_std()),
+        Some(Duration::from_secs(900))
+    );
+
+    let error = load_sample(|config| {
+        config["storage"]["planner_auth"] = config["storage"]["fetch_auth"].clone();
+        config["storage"]["planner_bbserv_max_session"] = json!("0s");
+    })
+    .expect_err("a fetch credential and zero session lifetime are invalid");
+    let paths: Vec<_> = error.issues().iter().map(|issue| issue.path()).collect();
+    assert!(paths.contains(&"storage.planner_auth.audience"));
+    assert!(paths.contains(&"storage.planner_auth.allowed_service_accounts"));
+    assert!(paths.contains(&"storage.planner_bbserv_max_session"));
+}
+
+#[test]
 fn rejects_a_zero_gc_interval_and_plaintext_url_for_a_tls_listener() {
     let error = load_sample(|config| {
         config["storage"]["internal_url"] = json!("http://cachestore.example.test:8443/");

@@ -33,6 +33,9 @@
 {{- if and (eq .component "srcstore") .root.Values.serviceRunner.enabled -}}
   {{- $components = append $components "serviceRunner" | mustUniq -}}
 {{- end -}}
+{{- if and (eq .component "srcstore") .root.Values.planner.enabled -}}
+  {{- $components = append $components "planner" | mustUniq -}}
+{{- end -}}
 {{- if eq .component "srcstore" -}}
   {{- $components = append $components "srcstore" | mustUniq -}}
 {{- end -}}
@@ -79,7 +82,7 @@
   {{- $port := include "obsr.storagePort" . | int -}}
   {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
 {{- end -}}
-{{- if and $policy.egress.enabled .root.Values.cachestore.enabled (has .component (include "obsr.cachestore.clients" . | fromYamlArray)) -}}
+{{- if and $policy.egress.enabled .root.Values.cachestore.enabled (has .component (include "obsr.cachestore.clients" .root | fromYamlArray)) -}}
   {{- $peer := include "obsr.selectorLabels" (dict "root" .root "component" "cachestore") | fromYaml -}}
   {{- $port := include "obsr.cachestore.port" . | int -}}
   {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" $port))) -}}

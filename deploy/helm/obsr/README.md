@@ -298,6 +298,43 @@ scale or change the shard name on an existing volume.
   is off by default. See [the backup and restore guide](docs/cachestore-backup.md)
   before managing the persistent volume.
 
+## Isolated Yocto planning
+
+The planner is off by default. To enable it on Kubernetes 1.34 or later, enable
+the chart's srcstore, cachestore, RBAC and NetworkPolicy and set
+`planner.enabled: true`. The controller runs one replica with `Recreate`;
+do not run a second controller for the same deployment.
+
+- Reserve a dedicated `planner.namespace` for the chart to create. Do not
+  install any other workloads, NetworkPolicies or mutating injectors there.
+  The namespace, default-deny policy and denial policies are retained when
+  disabling or uninstalling the planner. Remove them only after its Jobs
+  and Pods are gone.
+- Set `planner.runtimeClassName` to an installed Kata RuntimeClass and
+  `planner.runtimeHandler` to its exact Kata handler. Label dedicated nodes
+  `obsr.io.node-restriction.kubernetes.io/planner=<runtimeClassName>` and taint
+  them `obsr.io/planner=true:NoSchedule`. Configure an enforced Pod PID limit
+  and attest the same value (default 128, maximum 128) on the RuntimeClass
+  with the `obsr.io/pod-pids-limit` annotation. An annotation alone does not
+  enforce the limit. The executor needs a functioning `/dev/shm` in Kata.
+- Pin `planner.image.digest` and list full `registry/repository@sha256:…`
+  references in `planner.executors`. Use a block-backed
+  `planner.workStorageClass` that Kata presents inside the guest as ext4 or
+  xfs, not virtiofs. `planner.domainStorageClass` must support
+  `ReadWriteOncePod` for the per-domain cache.
+- Reserve the internal IPv4 `planner.transfer.clusterIP`. Supply an existing
+  TLS Secret in the release namespace (`tls.crt`, `tls.key`) for the planner
+  Service's `<fullname>-planner.<release-namespace>.svc` DNS name and set
+  `planner.transfer.caBundle` to the certificate's public trust bundle.
+  The CNI must enforce default-deny and the Service-to-Pod policy on TCP 8443.
+  Sandbox Pods get no DNS, service-account token or direct storage access.
+  When release-wide egress isolation is enabled, add controller-only rules
+  for PostgreSQL, the API server and DNS in `planner.controllerEgress`.
+
+The controller will not claim tasks if its admission, RBAC, runtime, storage
+or network isolation checks fail. Review the reported preflight error rather
+than widening sandbox access or switching to an unrestricted runtime.
+
 ## Server-side source services
 
 Set `serviceRunner.enabled: true` only on Kubernetes 1.34 or newer with

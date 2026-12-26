@@ -41,6 +41,7 @@ pub struct CallerAuthenticator {
     inner: Arc<Inner>,
     runner: Option<Arc<dyn RunnerTokenVerifier>>,
     fetch: Option<Arc<dyn ServiceTokenVerifier>>,
+    planner: Option<Arc<dyn ServiceTokenVerifier>>,
 }
 
 struct Inner {
@@ -65,6 +66,7 @@ impl CallerAuthenticator {
             }),
             runner: None,
             fetch: None,
+            planner: None,
         }
     }
 
@@ -84,6 +86,13 @@ impl CallerAuthenticator {
     #[must_use]
     pub fn with_fetch_service(mut self, verifier: impl ServiceTokenVerifier + 'static) -> Self {
         self.fetch = Some(Arc::new(verifier));
+        self
+    }
+
+    /// Enables plan-cache operations for a dedicated planner audience and allowlist.
+    #[must_use]
+    pub fn with_planner_service(mut self, verifier: impl ServiceTokenVerifier + 'static) -> Self {
+        self.planner = Some(Arc::new(verifier));
         self
     }
 
@@ -223,6 +232,32 @@ where
         let fetch = auth.fetch.as_ref().ok_or(AuthError::Forbidden)?;
         fetch.verify(bearer).await?;
         Ok(Self(()))
+    }
+}
+
+/// Extractor restricted to the planner's scoped service credential.
+#[derive(Debug)]
+pub struct PlannerServiceCaller(());
+
+impl<S: Send + Sync> FromRequestParts<S> for PlannerServiceCaller
+where
+    CallerAuthenticator: FromRef<S>,
+{
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let auth = CallerAuthenticator::from_ref(state);
+        let bearer = auth.service_bearer(&parts.headers)?;
+        let planner = auth.planner.as_ref().ok_or(AuthError::Forbidden)?;
+        match planner.verify(bearer).await {
+            Ok(()) => Ok(Self(())),
+            Err(AuthError::InvalidToken | AuthError::Unavailable)
+                if auth.inner.service.verify(bearer).await.is_ok() =>
+            {
+                Err(AuthError::Forbidden)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

@@ -193,6 +193,7 @@ expect_pesign_render_error 'pesign requires the repostore ServiceAccount' \
   "${external_pesign_values[@]}" --set repostore.enabled=false \
   --set-json 'signer.serviceAuth.allowedServiceAccounts=["system:serviceaccount:build:legacy-client"]'
 service_runner_values=("${storage_values[@]}" --values "$fixtures/service-runner-values.yaml")
+planner_values=("${storage_values[@]}" "${cachestore_values[@]}" --values "$fixtures/planner-values.yaml")
 layer_sync_values=("${service_runner_values[@]}" --set serviceRunner.layerSync.enabled=true \
   --set serviceRunner.proxy.enabled=true --set networkPolicy.egress.enabled=true \
   --set-json 'serviceRunner.controllerEgress=[{"to":[{"podSelector":{"matchLabels":{"app":"ci-dependency"}}}],"ports":[{"protocol":"TCP","port":443}]}]')
@@ -234,6 +235,24 @@ expect_schema_error_args /routing/routes/download/component "${storage_values[@]
   --set publisher.enabled=true --set routing.routes.download.component=srcstore
 expect_schema_error_args /publisher/config/publisher/max_concurrency "${storage_values[@]}" \
   --set publisher.enabled=true --set publisher.config.publisher.max_concurrency=0
+expect_schema_error_args /planner/namespace "${planner_values[@]}" --set-string planner.namespace=
+expect_schema_error_args /planner/runtimeClassName "${planner_values[@]}" --set-string planner.runtimeClassName=
+expect_schema_error_args /planner/workStorageClass "${planner_values[@]}" --set-string planner.workStorageClass=
+expect_schema_error_args /planner/executors "${planner_values[@]}" --set-json 'planner.executors=[]'
+expect_schema_error_args /planner/pidLimit "${planner_values[@]}" --set planner.pidLimit=129
+expect_planner_render_error() {
+  local expected=$1
+  shift
+  if "$helm" template check "$chart_dir" --namespace obsr --kube-version 1.34.0 \
+      "${planner_values[@]}" "$@" > "$schema_error" 2>&1 ||
+      ! grep -Fq "$expected" "$schema_error"; then
+    printf 'Expected planner rendering to reject %s.\n' "$expected" >&2
+    cat "$schema_error" >&2
+    exit 1
+  fi
+}
+expect_planner_render_error 'planner.namespace must be a dedicated sandbox namespace' --set planner.namespace=obsr
+expect_planner_render_error 'planner requires networkPolicy.enabled and rbac.create' --set rbac.create=false
 expect_schema_error_args /serviceRunner/image --set serviceRunner.enabled=true
 expect_schema_error_args /serviceRunner/sandbox/runtimeClass "${service_runner_values[@]}" \
   --set-string serviceRunner.sandbox.runtimeClass=
@@ -526,6 +545,7 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" storage-ingress "${storage_values[@]}" \
     --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false --set publisher.enabled=true
   render_case "$version" "$render_dir" cachestore "${cachestore_values[@]}"
+  render_case "$version" "$render_dir" planner "${planner_values[@]}"
   render_case "$version" "$render_dir" scheduler "${scheduler_values[@]}"
   render_case "$version" "$render_dir" signer "${signer_values[@]}"
   render_case "$version" "$render_dir" service-runner "${service_runner_values[@]}"

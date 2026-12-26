@@ -1,11 +1,15 @@
-use std::{io, path::Path, time::Duration};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::stream;
 use obsr_model::types::Sha256;
 use obsr_proto::dataplane::REPR_DIGEST;
 use reqwest::{
-    Body, Client, Response, StatusCode, Upgraded, Version,
+    Body, Client, Method, RequestBuilder, Response, StatusCode, Upgraded, Version,
     header::{
         ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue,
         IF_NONE_MATCH, UPGRADE,
@@ -27,7 +31,7 @@ use crate::{
         CONTENT_DIGEST, CacheBody, CacheBodyError, CacheClass, CacheCreation, CacheKey,
         CacheMetadata, identity_encoding, single_header,
     },
-    routes::BBSERV_UPGRADE,
+    routes::{BBSERV_DEADLINE, BBSERV_UPGRADE},
     v1::{decode_repr_digest, lower_hex, matches_sha256, repr_digest_header},
 };
 
@@ -132,42 +136,13 @@ impl CacheClient {
         service: BbservService,
         cap: &impl CapabilitySource,
     ) -> Result<Upgraded, CacheError> {
-        if domain <= 0 {
-            return Err(DataPlaneError::Protocol.into());
-        }
-        let mut url = self.origin.clone();
-        url.path_segments_mut()
-            .map_err(|()| DataPlaneError::UntrustedUrl)?
-            .clear()
-            .extend(["v1", "bbserv", &domain.to_string(), service.as_str()]);
-        let request = self
-            .http1
-            .get(url)
-            .version(Version::HTTP_11)
-            .header(CONNECTION, "upgrade")
-            .header(UPGRADE, BBSERV_UPGRADE);
+        let request = self.bbserv_request("bbserv", domain, service)?;
         let mut requests = 0;
         let response = self
             .http
             .send_with(&self.http1, request, cap, &mut requests)
             .await?;
-        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-            return Err(DataPlaneError::response(response).await.into());
-        }
-        let headers = response.headers();
-        let connection_upgrade = headers
-            .get_all(CONNECTION)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
-        if response.version() != Version::HTTP_11
-            || !connection_upgrade
-            || !single_header(headers, UPGRADE).is_some_and(|value| value == BBSERV_UPGRADE)
-        {
-            return Err(DataPlaneError::Protocol.into());
-        }
-        Ok(response.upgrade().await?)
+        upgrade_response(response).await
     }
 
     /// Streams and verifies the full representation against a pinned SHA-256.
@@ -206,6 +181,18 @@ impl CacheClient {
         max_bytes: u64,
         sink: &mut (impl AsyncWrite + Unpin + Send),
     ) -> Result<CacheMetadata, CacheError> {
+        self.read_internal_object(key, Some(expected), credential, max_bytes, sink)
+            .await
+    }
+
+    async fn read_internal_object(
+        &self,
+        key: &CacheKey,
+        expected: Option<&Sha256>,
+        credential: &ServiceToken,
+        max_bytes: u64,
+        sink: &mut (impl AsyncWrite + Unpin + Send),
+    ) -> Result<CacheMetadata, CacheError> {
         if !matches!(key.class(), CacheClass::Plan | CacheClass::Attribution) {
             return Err(DataPlaneError::InvalidName.into());
         }
@@ -218,7 +205,7 @@ impl CacheClient {
             .timeout(self.http.request_timeout)
             .send()
             .await?;
-        verify_read(response, Some(expected), max_bytes, sink).await
+        verify_read(response, expected, max_bytes, sink).await
     }
 
     /// Reads an sstate archive by its name, verifying the response's length and digest.
@@ -336,6 +323,28 @@ impl CacheClient {
         create_result(response).await
     }
 
+    fn bbserv_request(
+        &self,
+        namespace: &str,
+        domain: i64,
+        service: BbservService,
+    ) -> Result<RequestBuilder, DataPlaneError> {
+        if domain <= 0 {
+            return Err(DataPlaneError::Protocol);
+        }
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .map_err(|()| DataPlaneError::UntrustedUrl)?
+            .clear()
+            .extend(["v1", namespace, &domain.to_string(), service.as_str()]);
+        Ok(self
+            .http1
+            .get(url)
+            .version(Version::HTTP_11)
+            .header(CONNECTION, "upgrade")
+            .header(UPGRADE, BBSERV_UPGRADE))
+    }
+
     fn url(&self, key: &CacheKey, namespace: &str) -> Result<Url, DataPlaneError> {
         let mut url = self.origin.clone();
         url.path_segments_mut()
@@ -382,6 +391,148 @@ impl CacheClient {
         }
         Ok(request.send().await?)
     }
+}
+
+/// Trusted planner cache operations against one explicitly configured HTTPS origin.
+#[derive(Clone)]
+pub struct PlannerCacheClient(CacheClient);
+
+impl PlannerCacheClient {
+    /// Configures the trusted cache origin and network policy.
+    ///
+    /// # Errors
+    ///
+    /// Rejects anything other than a root HTTPS URL.
+    pub fn builder<'a>(origin: &str) -> Result<CacheClientBuilder<'a>, DataPlaneError> {
+        CacheClient::builder(origin)
+    }
+
+    /// Creates a plan artifact from a privately staged file.
+    ///
+    /// # Errors
+    ///
+    /// Rejects other classes, unsafe source metadata, rejected access, and conflicts.
+    pub async fn create(
+        &self,
+        key: &CacheKey,
+        metadata: &CacheMetadata,
+        credential: &ServiceToken,
+        src: &Path,
+    ) -> Result<CacheCreation, CacheError> {
+        if !matches!(key.class(), CacheClass::Plan | CacheClass::Attribution) {
+            return Err(DataPlaneError::InvalidName.into());
+        }
+        let url = self.0.url(key, "cache-plan")?;
+        let response = self
+            .0
+            .put(&url, metadata, credential.authorization().await?, src)
+            .await?;
+        create_result(response).await
+    }
+
+    /// Reads a previous plan or attribution with the separately scoped internal reader credential.
+    ///
+    /// Pass the installed plan digest for a plan. Attribution has no independent
+    /// installed digest; its bytes are verified against cachestore's representation
+    /// digest. Discard the private sink on error.
+    ///
+    /// # Errors
+    ///
+    /// Rejects other classes, unsuccessful responses, invalid metadata, over-limit
+    /// objects and mismatched digests.
+    pub async fn read_internal(
+        &self,
+        key: &CacheKey,
+        expected: Option<&Sha256>,
+        credential: &ServiceToken,
+        max_bytes: u64,
+        sink: &mut (impl AsyncWrite + Unpin + Send),
+    ) -> Result<CacheMetadata, CacheError> {
+        if key.class() == CacheClass::Plan && expected.is_none() {
+            return Err(DataPlaneError::InvalidName.into());
+        }
+        self.0
+            .read_internal_object(key, expected, credential, max_bytes, sink)
+            .await
+    }
+
+    /// Opens an inherited sstate archive for relay, or fetches just its headers.
+    ///
+    /// The returned response is a streaming HTTP 200 or 404; the 200 body is
+    /// not buffered or verified by this relay client.
+    ///
+    /// # Errors
+    ///
+    /// Rejects other classes, methods besides GET and HEAD, and other statuses.
+    pub async fn read_sstate(
+        &self,
+        key: &CacheKey,
+        method: Method,
+        credential: &ServiceToken,
+    ) -> Result<Response, CacheError> {
+        if key.class() != CacheClass::Sstate || !matches!(method, Method::GET | Method::HEAD) {
+            return Err(DataPlaneError::InvalidName.into());
+        }
+        let response = self
+            .0
+            .http
+            .client
+            .request(method, self.0.url(key, "cache-plan")?)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(AUTHORIZATION, credential.authorization().await?)
+            .send()
+            .await?;
+        match response.status() {
+            StatusCode::OK | StatusCode::NOT_FOUND => Ok(response),
+            _ => Err(DataPlaneError::response(response).await.into()),
+        }
+    }
+
+    /// Opens a read-only, ancestry-aware hash equivalence stream, bounded by `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid domains, deadlines or credentials, and unsuccessful upgrades.
+    pub async fn connect_hashserv(
+        &self,
+        domain: i64,
+        deadline: SystemTime,
+        credential: &ServiceToken,
+    ) -> Result<Upgraded, CacheError> {
+        let deadline = deadline
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| DataPlaneError::Protocol)?
+            .as_millis();
+        let response = self
+            .0
+            .bbserv_request("planner-bbserv", domain, BbservService::Hashequiv)?
+            .header(BBSERV_DEADLINE, deadline.to_string())
+            .header(AUTHORIZATION, credential.authorization().await?)
+            .timeout(self.0.http.request_timeout)
+            .send()
+            .await?;
+        upgrade_response(response).await
+    }
+}
+
+async fn upgrade_response(response: Response) -> Result<Upgraded, CacheError> {
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(DataPlaneError::response(response).await.into());
+    }
+    let headers = response.headers();
+    let connection_upgrade = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    if response.version() != Version::HTTP_11
+        || !connection_upgrade
+        || !single_header(headers, UPGRADE).is_some_and(|value| value == BBSERV_UPGRADE)
+    {
+        return Err(DataPlaneError::Protocol.into());
+    }
+    Ok(response.upgrade().await?)
 }
 
 async fn verify_read(
@@ -504,5 +655,14 @@ impl<'a> CacheClientBuilder<'a> {
             http: self.http.build()?,
             http1,
         })
+    }
+
+    /// Builds a trusted planner client with the configured TLS settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the HTTP client or configured TLS material is invalid.
+    pub fn build_planner(self) -> Result<PlannerCacheClient, DataPlaneError> {
+        self.build().map(PlannerCacheClient)
     }
 }

@@ -1,0 +1,190 @@
+{{- if .Values.planner.enabled }}
+{{- $planner := .Values.planner }}
+{{- $context := dict "root" . "component" "planner" "dependencies" (list "database") }}
+{{- $name := include "obsr.planner.account" . }}
+{{- $db := (include "obsr.configData" $context | fromYaml).database | default dict }}
+{{- $databaseURL := required "planner requires database.url or a database URL in global.config" $db.url }}
+{{- $image := include "obsr.planner.image" . }}
+{{- $executors := dict }}
+{{- range $planner.executors }}
+  {{- $digest := last (splitList "@" .) }}
+  {{- if hasKey $executors $digest }}
+    {{- fail (printf "planner.executors repeats digest %s" $digest) }}
+  {{- end }}
+  {{- $_ := set $executors $digest . }}
+{{- end }}
+{{- $env := dict
+    "DATABASE_URL" $databaseURL
+    "NAMESPACE" $planner.namespace
+    "CONTROLLER_NAMESPACE" .Release.Namespace
+    "RELEASE" .Release.Name
+    "IMAGE" $image
+    "RUNTIME_CLASS" $planner.runtimeClassName
+    "RUNTIME_HANDLER" $planner.runtimeHandler
+    "PID_LIMIT" $planner.pidLimit
+    "WORK_STORAGE_CLASS" $planner.workStorageClass
+    "WORK_STORAGE_SIZE" $planner.workStorageSize
+    "DOMAIN_STORAGE_CLASS" $planner.domainStorageClass
+    "DOMAIN_STORAGE_SIZE" $planner.domainStorageSize
+    "EXECUTORS" ($executors | mustToJson)
+    "CPU" $planner.cpu
+    "MEMORY" $planner.memory
+    "SLOTS" $planner.slots
+    "DEADLINE_SECONDS" $planner.deadlineSeconds
+    "TRANSFER_SERVICE" $name
+    "TRANSFER_IP" $planner.transfer.clusterIP
+    "TRANSFER_URL" (printf "https://%s.%s.svc:8443/" $name .Release.Namespace)
+    "TRANSFER_BIND" "0.0.0.0:8443"
+    "TRANSFER_CA" "/var/run/obsr/transfer-ca/ca.crt"
+    "TLS_CERT" "/var/run/obsr/transfer-tls/tls.crt"
+    "TLS_KEY" "/var/run/obsr/transfer-tls/tls.key"
+    "SRCSTORE_TOKEN" "/var/run/obsr/storage-auth/service-token"
+    "CACHESTORE_TOKEN" "/var/run/obsr/storage-auth/planner-token"
+    "CACHESTORE_URL" (include "obsr.cachestore.endpoint" $context) }}
+{{- if .Values.cachestore.tls.caSecret }}
+  {{- $_ := set $env "CACHESTORE_CA" (include "obsr.cachestore.caPath" $context) }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-ca
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  ca.crt: |
+    {{- $planner.transfer.caBundle | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.labels" $context | nindent 8 }}
+      annotations:
+        checksum/transfer-ca: {{ sha256sum $planner.transfer.caBundle }}
+    spec:
+      {{- include "obsr.podSecurity" $context | nindent 6 }}
+      serviceAccountName: {{ $name }}
+      enableServiceLinks: false
+      containers:
+        - name: controller
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $planner.image.pullPolicy }}
+          args: [run]
+          {{- include "obsr.containerSecurity" $context | nindent 10 }}
+          ports:
+            - name: transfer
+              containerPort: 8443
+          env:
+          {{- range $key, $value := $env }}
+            - name: OBSR_PLANNER_{{ $key }}
+              value: {{ $value | toString | quote }}
+          {{- end }}
+          {{- with .Values.database.existingSecret }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $.Values.database.passwordKey | quote }}
+          {{- end }}
+          {{- with .Values.database.tls.caSecret }}
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGSSLROOTCERT
+              value: /var/run/obsr/database-ca/ca.crt
+          {{- end }}
+          volumeMounts:
+            - name: staging
+              mountPath: /tmp
+            - name: transfer-tls
+              mountPath: /var/run/obsr/transfer-tls
+              readOnly: true
+            - name: transfer-ca
+              mountPath: /var/run/obsr/transfer-ca
+              readOnly: true
+            - name: storage-auth
+              mountPath: /var/run/obsr/storage-auth
+              readOnly: true
+            - name: kube-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+          {{- if .Values.cachestore.tls.caSecret }}
+            {{- include "obsr.cachestore.caMount" $context | nindent 12 }}
+          {{- end }}
+          {{- if .Values.database.tls.caSecret }}
+            - name: database-ca
+              mountPath: /var/run/obsr/database-ca
+              readOnly: true
+          {{- end }}
+          {{- with $planner.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: staging
+          emptyDir:
+            sizeLimit: 5Gi
+        - name: transfer-tls
+          secret:
+            secretName: {{ $planner.transfer.tlsSecret | quote }}
+            defaultMode: 288
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: transfer-ca
+          configMap:
+            name: {{ $name }}-ca
+        - name: storage-auth
+          projected:
+            defaultMode: 288
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.storageAuth.audience | quote }}
+                  path: service-token
+                  expirationSeconds: 3600
+              - serviceAccountToken:
+                  audience: {{ include "obsr.planner.audience" . | quote }}
+                  path: planner-token
+                  expirationSeconds: 3600
+        - name: kube-api
+          projected:
+            defaultMode: 288
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+      {{- if .Values.cachestore.tls.caSecret }}
+        {{- include "obsr.cachestore.caVolume" $context | nindent 8 }}
+      {{- end }}
+      {{- with .Values.database.tls.caSecret }}
+        - name: database-ca
+          secret:
+            secretName: {{ . | quote }}
+            items:
+              - key: {{ $.Values.database.tls.caKey | quote }}
+                path: ca.crt
+      {{- end }}
+{{- end }}

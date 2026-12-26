@@ -1,0 +1,29 @@
+{{- if .Values.planner.enabled }}
+{{- include "obsr.planner.validate" . }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.planner.namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: planner-sandbox
+  namespace: {{ .Values.planner.namespace | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: planner-transfer-ca
+  namespace: {{ .Values.planner.namespace | quote }}
+data:
+  ca.crt: |
+    {{- .Values.planner.transfer.caBundle | nindent 4 }}
+{{- end }}

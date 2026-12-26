@@ -32,6 +32,7 @@ obsr-model = { path = "crates/obsr-model" }
 obsr-oidc = { path = "crates/obsr-oidc" }
 obsr-osc = { path = "crates/obsr-osc" }
 obsr-osc-core = { path = "crates/obsr-osc-core" }
+obsr-planner = { path = "crates/obsr-planner" }
 obsr-proto = { path = "crates/obsr-proto" }
 obsr-publisher = { path = "crates/obsr-publisher" }
 obsr-repostore = { path = "crates/obsr-repostore" }

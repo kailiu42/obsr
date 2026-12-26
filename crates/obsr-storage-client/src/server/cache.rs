@@ -1,8 +1,9 @@
 //! Cachestore route semantics without persistence.
 //!
-//! Mount worker `GET` and `PUT` at [`crate::routes::CACHE_OBJECT_PATH`], and a
-//! fetch-service `PUT` at [`crate::routes::CACHE_FETCH_PATH`]. Authenticate using
-//! the corresponding caller extractor. Verify a create into private staging,
+//! Mount worker `GET` and `PUT` at [`crate::routes::CACHE_OBJECT_PATH`], fetch-service
+//! `PUT` at [`crate::routes::CACHE_FETCH_PATH`], and planner operations at
+//! [`crate::routes::CACHE_PLAN_PATH`]. Authenticate using the corresponding caller
+//! extractor. Verify a create into private staging,
 //! then publish with one atomic insert-if-absent operation; never implement
 //! the precondition using a separate existence check followed by an overwrite.
 
@@ -23,7 +24,7 @@ use obsr_proto::{capability::StorageAccess, dataplane::REPR_DIGEST};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
 use super::{
-    auth::{AuthError, FetchServiceCaller, WorkerCaller},
+    auth::{AuthError, FetchServiceCaller, PlannerServiceCaller, WorkerCaller},
     response::ApiError,
 };
 use crate::{
@@ -128,6 +129,33 @@ impl CacheCreate {
             return Err(forbidden());
         }
         Self::parse(key, headers, max_size)
+    }
+
+    /// Authorizes a conditional plan or attribution write by the dedicated planner.
+    ///
+    /// # Errors
+    ///
+    /// Rejects other classes, an invalid precondition or metadata, and a plan key
+    /// that does not name the body digest. The body itself must still be verified.
+    pub fn planner(
+        _caller: &PlannerServiceCaller,
+        key: CacheKey,
+        headers: &HeaderMap,
+        max_size: u64,
+    ) -> Result<Self, ApiError> {
+        if !matches!(key.class(), CacheClass::Plan | CacheClass::Attribution) {
+            return Err(forbidden());
+        }
+        let create = Self::parse(key, headers, max_size)?;
+        if create.key.class() == CacheClass::Plan
+            && create.key.path().as_str().strip_suffix(".json.zst")
+                != Some(lower_hex(&create.digest).as_str())
+        {
+            return Err(invalid_body(
+                "plan key must name the SHA-256 of the request body",
+            ));
+        }
+        Ok(create)
     }
 
     /// Authorizes download writes by the dedicated fetch supervisor. That
