@@ -1,4 +1,11 @@
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use axum::{
     Json, Router,
@@ -27,6 +34,7 @@ use super::*;
 struct Https {
     tcp: TcpListener,
     tls: TlsAcceptor,
+    stall_tls: Arc<AtomicBool>,
 }
 
 impl Listener for Https {
@@ -35,7 +43,18 @@ impl Listener for Https {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let (stream, peer) = Listener::accept(&mut self.tcp).await;
+            let (mut stream, peer) = Listener::accept(&mut self.tcp).await;
+            if self.stall_tls.load(Ordering::Relaxed) {
+                // Accept TCP but never send a TLS reply on this connection.
+                tokio::spawn(async move {
+                    let _ = timeout(
+                        Duration::from_secs(1),
+                        tokio::io::copy(&mut stream, &mut tokio::io::sink()),
+                    )
+                    .await;
+                });
+                continue;
+            }
             if let Ok(Ok(stream)) = timeout(Duration::from_secs(1), self.tls.accept(stream)).await {
                 return (stream, peer);
             }
@@ -76,6 +95,10 @@ impl Drop for Fixture {
 }
 
 pub(crate) async fn serve(router: Router) -> Fixture {
+    serve_with_tls_gate(router, Arc::default()).await
+}
+
+pub(crate) async fn serve_with_tls_gate(router: Router, stall_tls: Arc<AtomicBool>) -> Fixture {
     let dir = tempfile::tempdir().expect("TLS fixture directory");
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -131,6 +154,7 @@ pub(crate) async fn serve(router: Router) -> Fixture {
     let listener = Https {
         tcp,
         tls: TlsAcceptor::from(Arc::new(tls)),
+        stall_tls,
     };
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.expect("HTTPS fixture");
@@ -139,6 +163,52 @@ pub(crate) async fn serve(router: Router) -> Fixture {
         dir,
         address,
         server,
+    }
+}
+
+pub(crate) fn api_with_timeouts(config: &Config) -> Api {
+    Api::with_timeouts(
+        config,
+        Timeouts {
+            connect: Duration::from_millis(250),
+            call: Duration::from_millis(500),
+            ..Timeouts::default()
+        },
+    )
+    .expect("configure private upstream API")
+}
+
+#[tokio::test]
+async fn principal_classifies_refused_connections_and_untrusted_tls_as_unavailable() {
+    let fixture = serve(Router::new()).await;
+    let unrelated = serve(Router::new()).await;
+    let mut config = fixture.config();
+    config.api_ca_file = unrelated.config().api_ca_file;
+    let untrusted_api = api_with_timeouts(&config);
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("reserve loopback port");
+    config.api_origin = format!(
+        "https://{}",
+        listener.local_addr().expect("loopback address")
+    );
+    let refused_api = api_with_timeouts(&config);
+    drop(listener);
+
+    for api in [untrusted_api, refused_api] {
+        for mode in [Mode::Rw, Mode::Ro] {
+            let failure = api
+                .principal(
+                    mode,
+                    HeaderValue::from_static("Bearer fixture-token"),
+                    Uuid::new_v4(),
+                )
+                .await
+                .err()
+                .expect("principal unavailable");
+            assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 }
 

@@ -17,8 +17,6 @@ use crate::{
 #[cfg(test)]
 pub(crate) mod tests;
 
-const CONNECT: Duration = Duration::from_secs(2);
-const IO: Duration = Duration::from_secs(30);
 pub(crate) const CALL_BUDGET: Duration = Duration::from_secs(15);
 const LEGACY_RESPONSE_LIMIT: usize = 64 * 1024;
 const BRIDGE_RESPONSE_LIMIT: usize = 68 * 1024;
@@ -208,7 +206,8 @@ impl Failure {
     }
 
     fn network(error: reqwest::Error) -> Self {
-        if error.is_timeout() {
+        // A connect timeout (including TLS setup) can also be a timeout.
+        if !error.is_connect() && error.is_timeout() {
             Self::new(StatusCode::GATEWAY_TIMEOUT)
         } else {
             Self::dependency()
@@ -240,8 +239,28 @@ pub(crate) struct Api {
     origin: Url,
 }
 
+struct Timeouts {
+    connect: Duration,
+    io: Duration,
+    call: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(2),
+            io: Duration::from_secs(30),
+            call: CALL_BUDGET,
+        }
+    }
+}
+
 impl Api {
     pub(crate) fn new(config: &Config) -> Result<Self> {
+        Self::with_timeouts(config, Timeouts::default())
+    }
+
+    fn with_timeouts(config: &Config, timeouts: Timeouts) -> Result<Self> {
         let origin = origin(&config.api_origin)?;
         let roots = fs::read(&config.api_ca_file).context("read API CA bundle")?;
         let roots = Certificate::from_pem_bundle(&roots).context("parse API CA bundle")?;
@@ -264,9 +283,9 @@ impl Api {
             .no_brotli()
             .no_zstd()
             .no_deflate()
-            .connect_timeout(CONNECT)
-            .read_timeout(IO)
-            .timeout(CALL_BUDGET)
+            .connect_timeout(timeouts.connect)
+            .read_timeout(timeouts.io)
+            .timeout(timeouts.call)
             .build()
             .context("configure the private API client")?;
         Ok(Self { client, origin })
@@ -375,6 +394,7 @@ impl Api {
         }
         let response = match self.client.execute(request).await {
             Ok(response) => response,
+            Err(error) if error.is_connect() => return WriteReply::rejected(Failure::dependency()),
             Err(error) => return WriteReply::outcome_unknown(Failure::network(error).status),
         };
         let status = response.status();
