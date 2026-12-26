@@ -129,17 +129,19 @@ fn sanitize(line: &str, secret_quote: &mut Option<u8>) -> Option<String> {
     while index < line.len() {
         let rest = &line[index..];
         let byte = rest.as_bytes()[0];
-        if byte.is_ascii_alphabetic() {
-            if let Some(end) = scheme_end(rest) {
-                let url_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                sanitize_url(&mut safe, &rest[..url_end], end)?;
-                index += url_end;
-                continue;
-            }
+        if byte.is_ascii_alphabetic()
+            && let Some(end) = scheme_end(rest)
+        {
+            let url_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            sanitize_url(&mut safe, &rest[..url_end], end)?;
+            index += url_end;
+            continue;
+        }
+        if byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'_') {
             let key_end = rest
                 .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
                 .unwrap_or(rest.len());
-            if let Some(kind) = secret_kind(&rest[..key_end]) {
+            if let Some(kind) = secret_kind(rest[..key_end].trim_start_matches('-')) {
                 let after_key = &rest[key_end..];
                 let after_quote = after_key.strip_prefix(['"', '\'']).unwrap_or(after_key);
                 let separator = after_quote.trim_start();
@@ -287,7 +289,7 @@ fn secret_kind(key: &str) -> Option<Secret> {
         Some(Secret::Header)
     } else if matches(&["bearer"]) {
         Some(Secret::Bearer)
-    } else if matches(&[
+    } else if [
         "password",
         "passwd",
         "secret",
@@ -297,11 +299,12 @@ fn secret_kind(key: &str) -> Option<Secret> {
         "api-key",
         "credential",
         "private",
-        "x-api-key",
-    ]) || key.rsplit_once(['_', '-']).is_some_and(|(_, suffix)| {
-        ["password", "passwd", "secret", "token", "credential"]
-            .iter()
-            .any(|name| suffix.eq_ignore_ascii_case(name))
+    ]
+    .iter()
+    .any(|name| {
+        key.as_bytes()
+            .windows(name.len())
+            .any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
     }) {
         Some(Secret::Pair)
     } else {
@@ -485,6 +488,44 @@ mod tests {
                 "connected to <ip><path> <ip>:123 and <ip>",
             ]
         );
+    }
+
+    #[test]
+    fn scrubs_compound_credential_keys_and_omits_ambiguous_cli_values() {
+        for (input, expected) in [
+            ("dbPassword=marker more", Some("dbPassword=<redacted>")),
+            ("clientSecret: marker", Some("clientSecret: <redacted>")),
+            (
+                "\"accessToken\": \"marker\"",
+                Some("\"accessToken\": <redacted>"),
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY=marker",
+                Some("AWS_SECRET_ACCESS_KEY=<redacted>"),
+            ),
+            ("PGPASSWORD=marker psql", Some("PGPASSWORD=<redacted>")),
+            ("SECRET_KEY_BASE=marker", Some("SECRET_KEY_BASE=<redacted>")),
+            ("private_key: marker", Some("private_key: <redacted>")),
+            ("clientApiKey=marker", Some("clientApiKey=<redacted>")),
+            ("_MY_API_KEY_V2=marker", Some("_MY_API_KEY_V2=<redacted>")),
+            ("--proxy-api-key=marker", Some("--proxy-api-key=<redacted>")),
+            ("-passwd=marker", Some("-passwd=<redacted>")),
+            ("--password marker", None),
+            ("--client-secret marker", None),
+        ] {
+            let out = log(input.as_bytes());
+            assert!(out.redacted, "{input}");
+            assert_eq!(out.lines.first().map(String::as_str), expected, "{input}");
+            assert_eq!(
+                out.omitted_lines,
+                usize::from(expected.is_none()),
+                "{input}"
+            );
+            assert!(
+                !out.lines.iter().any(|line| line.contains("marker")),
+                "{input}"
+            );
+        }
     }
 
     #[test]

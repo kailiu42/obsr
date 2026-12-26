@@ -746,7 +746,9 @@ each caller also needs the native Admin role. Set
 `obsr_dev_diagnostics`. Grant that role read access only to the diagnostic
 views, not the application tables, and supply its own password in
 `mcp.devDebug.database.existingSecret` (key `password` by default). Do not
-reuse the main API database role or credentials.
+reuse the main API database role or credentials. After rotating the
+diagnostics password, restart the API Pods so their pools load the new
+password.
 The chart grants the API ServiceAccount read-only access to Pods, Pod logs,
 and Events in those namespaces, not in the release namespace or `kube-system`.
 Diagnostics include only source-service Jobs labeled for this release and,
