@@ -616,6 +616,195 @@ exception must name an exact permitted metadata field and the old and new
 values, with a reason and expiry date in UTC. Missing, altered, or repeated
 evidence is not another valid sample.
 
+### RFC-0006: four-format builder rollout
+
+M0's v1 comparator is the evidence gate, not a load generator. Run the live
+checks against a **disposable** control plane with dedicated build capacity
+and a pinned legacy executor. Keep source snapshots, sample logs, credentials,
+resource ledgers, worker state and the original submission archives private.
+Copy only the allowlisted summaries to a shared report directory.
+
+#### Prepare paired evidence
+
+Collect Leap `patch` (RPM), Debian `patch` (DEB), Arch `which` and Alpine
+`patch` (APK) on the applicable backend and architecture. Do not pool results
+across configurations, grants, machine/cache buckets, versions or backend
+profiles. For each proposed combination, collect at least 30 independent
+pairs covering the baseline, multiple subpackages, package failure, dynamic
+dependencies, resource limits and interruption. Include two fresh cold roots
+and verified offline installs of the locked baseline on both sides. Use the
+same sources, config, dependency closure, tool inputs, clock, grant and jobs.
+Measure setup/main/post/total time, peak memory, root/staging/host bytes and
+actual parallelism; thresholds and telemetry estimates are not measurements.
+Keep the unmodified logs and package files, including evidence of failed and
+interrupted attempts. For server runs, reconcile the sole authorized publisher
+against the actual repostore receipt rather than a harness endpoint.
+
+Use `builder seal-run --run RAW --out SEALED` for a prepared single run.
+Unlike `builder capture`, this does not require four directories or pair a
+legacy run with itself. For a committed legacy attempt prepare it with
+`builder worker-export` first. For a candidate worker shadow, copy the
+completed, renamed `sample` out of the worker capture directory before the
+next assignment. Pair it with the independently observed raw run:
+
+```sh
+"$qa" builder shadow-export --sample "$sample" --run "$candidate_raw" --out "$candidate_sealed"
+```
+
+The shadow exporter preserves the worker event and binds it to the independent
+`resource-ledger.json`: `job_id`, `attempt`, `group`, `generation`,
+`spec_sha256` and `composition_sha256` identify the same sample, and
+`resources` contains the measured v1 values. Use the sample's `.run.run_id`
+in provenance and an independently recorded fresh `root_id`; the profile
+is `kvm:<composition_sha256>`. On success, install the exact captured main
+RPM in a fresh offline root. Begin the file named by `install.evidence` with
+`image=<image ID> network=none filename=<RPM basename>`, then the `sha256sum`
+line for that artifact, and retain the actual check output. The exporter
+does not turn worker `_statistics` into resource usage or an attempted
+write into a successful publication. Place the sealed legacy and native
+directories below the bundle; list their `run.json` paths in `bundle.json`
+under `pairs` as described above.
+
+#### Qualification and publication
+
+On the worker, follow the [RPM/KVM collector and rollout contract][worker-rollout].
+Use the exact group ID, comparison key JSON object and current generation from
+`obsr-worker rollout status`. The comparison key is `.groups[$group]`, not the
+group's state entry. Let the independent collector publish into the protected
+evidence directory:
+
+```sh
+"$qa" builder attest --bundle "$bundle" --group "$group" --group-key "$key_json" \
+  --generation "$generation" --ttl "$ttl_seconds" --out "$evidence_dir"
+```
+
+The command re-evaluates the bundle, then publishes the report before its
+digest-bound attestation. A new generation needs new sealed worker samples.
+TTL starts at the newest verified worker sample, not at command invocation.
+The worker checks the live grant, evidence age and report reuse itself.
+Roll back between leases; never retry the same lease using a different
+executor. Stop the pool for an isolation or executor fault and verify cleanup
+before resuming. Neither promotion nor rollback changes RFC-0004 S9.
+
+#### Run the live drills
+
+Run `bash crates/obsr-compat-qa/e2e/builder-rollout.sh kind up`, `kind run`
+and `kind down` sequentially on a disposable KVM lab host. Use a fresh
+private `OBSR_QA_ROLLOUT_WORK` and the trusted lab input directory in
+`OBSR_QA_ROLLOUT_INPUT`. The wrapper starts and checks the real control plane
+and host worker. The collector supplies the locked fixture, boot payload
+and independent samples; it does not decide which executor ran or whether
+the production attempt committed. Set `OBSR_QA_ROLLOUT_REPORT` to a distinct
+private directory if the default report directory is not appropriate.
+Use `kind run --collect-only` to leave the compare worker running for a
+separate `drill` invocation. Without it, `kind run` collects, drills and
+stops the worker. Do not reuse evidence across deployments or generations.
+
+The lab host needs Docker, Kind, KVM and delegated cgroup v2, sudo/systemd,
+scratch capacity for two isolated VM builds and loopback-only
+`api/id/worker/storage.obsr.localhost` endpoints. Provision the pinned
+native boot composition, legacy build tools and a real `osc`
+(`OBSR_QA_ROLLOUT_OSC`). The default host QA and worker binaries are
+`target/debug/obsr-compat-qa` and `target/debug/obsr-worker`. The runner uses
+`OBSR_QA_ROLLOUT_BUILD_TIMEOUT` (default 900 seconds per build) and
+`OBSR_QA_ROLLOUT_TTL` (default 3600 seconds).
+
+Provide an executable `collector` in the lab input directory:
+
+| Hook | Contract |
+|---|---|
+| `setup` | Prepare locked Leap inputs and an idle test pool with fixed grants. Write `worker-template.json`, `oscrc` and `plan.json` into `OBSR_QA_ROLLOUT_PRIVATE`. The worker template has one RPM/x86_64 `qa-builder-rollout` group, pinned boot and legacy runners. The plan has `cases` (each `project`, `repository`, `package`, `scenario`), `drill` (one baseline `patch` subject) and optional comparator `exceptions`. All projects use `obsr-e2e:rollout:*`. |
+| `begin CASE` | Arm the sampler and apply the case conditions before the runner dispatches a real rebuild. The runner sets `OBSR_QA_ROLLOUT_CASE` and exports the selected control-plane endpoints and worker identity. |
+| `finish CASE JOB ATTEMPT` | Write `legacy-input/` and `shadow-input/` for each numbered case using the runner's private `archive/`, `confirmed.json` (for committed results) and moved `sample/`. Name a negative legacy run with its `job.attempt.` prefix; it has no commit receipt to export. The nonnumbered drill cases do not require replay exports. |
+| `stop` | Stop samplers and release the collector's lab resources. |
+
+The `RPM/KVM builder rollout` workflow is scheduled and manually dispatchable.
+Set the repository variable `OBSR_BUILDER_ROLLOUT_LAB` to `1` and configure
+the dedicated self-hosted runner labeled `obsr-builder-rollout` with
+`OBSR_BUILDER_ROLLOUT_INPUT`. Without the lab it records **NOT RUN**. The
+workflow uploads only `status.json` and `rollout.json`, not the inputs,
+credentials, attestation or evidence directory.
+
+In the local matrix, use a dedicated account and cache. Use two clean
+test checkouts on the same disposable API and repo: a qualified target
+and a different package as the negative control. Use a pinned `/usr/bin/build`
+and a locally imported, digest-pinned install image. Configure unattended
+legacy build privileges only on the disposable host. Both Podman test targets
+must permit container isolation. Never run the drill against production
+checkouts.
+
+For a local run, record `input.api`, `input.project`, `input.repository`,
+`input.package` and the lowercase SHA-256 of the tested osc executable as
+`input.osc_sha256` on both sides. Record the pinned `/usr/bin/build` digest
+as `input.obs_build_sha256` and set `configuration` to the digest of the raw
+`osc buildconfig REPOSITORY` response. The native profile is the actual
+`podman:<digest>` or `kvm:<digest>` reported by the backend. Use the locked
+baseline source digest and exact target scope, including the package and the
+canonical API URL (`https://example.test/` for a bare host):
+
+```sh
+"$qa" builder local-qualify --bundle "$bundle" --group-key "$key_json" \
+  --scope "$scope_json" --ttl "$ttl_seconds" --out "$private/local-v2.json"
+```
+
+`scope_json` supplies `api`, `project`, `repository`, and `package`.
+`OBSR_OSC_LOCAL_NATIVE_COMPARISONS` points to the resulting owner-writable
+file. `osc` rechecks executable identity, target scope, expiry, backend
+profile and performance before it permits a native build. Do not fabricate
+an activation record to collect bootstrap measurements: capture them from
+independent replays of the pinned engines, then use real `osc build` to
+exercise consumption, auto-selection and revocation. After revocation, repair
+the backend and collect new replays before issuing another record; extending
+the expiry on the old bundle is not new evidence.
+
+```sh
+bash crates/obsr-compat-qa/e2e/builder-rollout.sh local rpm podman
+```
+
+For `local FORMAT BACKEND`, select `rpm`, `deb`, `arch` or `apk` and
+`podman` or `kvm`. Set `OBSR_ROLLOUT_OSC` and `OBSR_ROLLOUT_QA` to the
+tested binaries. Set the following `OBSR_ROLLOUT_LOCAL_*` variables:
+
+| Suffix | Value |
+|---|---|
+| `API`, `OSCRC` | Disposable OBS API and osc configuration file |
+| `CHECKOUT`, `UNKNOWN_CHECKOUT` | Target and out-of-scope package checkouts |
+| `REPOSITORY`, `ARCH` | Exact repository and architecture |
+| `BUNDLE`, `GROUP_KEY` | Independent v1 bundle and its exact group key JSON |
+| `BINARY`, `INSTALL_IMAGE` | Main package basename and preloaded offline installation image |
+| `LEGACY_SHA256` | Lowercase digest of `/usr/bin/build` |
+| `OUT` | Fresh private output directory |
+
+`OBSR_ROLLOUT_LOCAL_TIMEOUT` controls the timeout per live command (default
+1800 seconds). Set `OBSR_ROLLOUT_LOCAL_TTL` long enough for the drill (default
+28800 seconds; greater than ten times the per-command timeout plus grace).
+Provision the requested `osc` backend and filesystem before invoking the
+drill. Use a fresh deployment/work directory for each architecture and
+backend. Missing prerequisites, unsupported combinations and absent
+measurements are **NOT RUN**; neither a scheduled workflow nor an offline
+test is evidence that hardware ran successfully.
+
+#### Publish a matrix without enabling missing combinations
+
+Copy `crates/obsr-compat-qa/builder-matrix.toml` to private storage. On a
+supported row, replace `unavailable` with the measured `pool` and full
+`profile`; split its `formats` if their pools or profiles differ. Use
+`--bundle` once per sealed bundle:
+
+```sh
+"$qa" builder matrix --matrix "$matrix" --bundle "$bundle" --out "$report/matrix.json"
+```
+
+`qualified` means that the offline evidence matched the declared combination
+and passed its gate; it does not prove the live drill ran or enable the backend.
+`rejected` fails the command; `not_covered` reports **NOT RUN**, not a pass.
+Current worker rollout accepts RPM/KVM only. Leave other server formats
+closed and both Pod paths unavailable pending their independent shadow trust
+boundary (OBSR-515). Each architecture is judged independently; Yocto remains
+on its separate executor path.
+
+[worker-rollout]: ../../../deploy/worker/README.md#rpmkvm-executor-rollout
+
 ## RFC-0008/0009 native KVM: regression and authorized pool acceptance
 
 Keep the three evidence classes distinct—each proves a different layer and

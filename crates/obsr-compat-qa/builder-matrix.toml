@@ -1,0 +1,78 @@
+schema_version = 1
+
+# Make a deployment-specific copy for real runs. On supported targets replace
+# `unavailable` with the exact `pool` and `profile` (kvm: or podman: followed
+# by the lowercase SHA-256 of the profile). Split formats into separate targets
+# if the profile or pool differs. Unpinned targets never match supplied bundles.
+
+[[targets]]
+arch = "x86_64"
+backend = "server-kvm"
+formats = ["rpm"]
+unavailable = "no deployment pool and KVM composition pinned"
+
+[[targets]]
+arch = "x86_64"
+backend = "server-kvm"
+formats = ["deb", "arch", "apk"]
+unavailable = "worker rollout supports only RPM/KVM"
+
+[[targets]]
+arch = "x86_64"
+backend = "pod-userns"
+formats = ["rpm", "deb", "arch", "apk"]
+unavailable = "Pod worker shadow replay is not available (OBSR-515)"
+
+[[targets]]
+arch = "x86_64"
+backend = "pod-kata"
+formats = ["rpm", "deb", "arch", "apk"]
+unavailable = "Pod worker shadow replay is not available (OBSR-515)"
+
+[[targets]]
+arch = "x86_64"
+backend = "local-podman"
+formats = ["rpm", "deb", "arch", "apk"]
+unavailable = "no replay pool and Podman profile pinned"
+
+[[targets]]
+arch = "x86_64"
+backend = "local-kvm"
+formats = ["rpm", "deb", "arch", "apk"]
+unavailable = "no replay pool and KVM profile pinned"
+
+[[targets]]
+arch = "aarch64"
+backend = "server-kvm"
+formats = ["rpm"]
+unavailable = "no deployment pool and KVM composition pinned"
+
+[[targets]]
+arch = "aarch64"
+backend = "server-kvm"
+formats = ["deb", "arch", "apk"]
+unavailable = "worker rollout supports only RPM/KVM"
+
+[[targets]]
+arch = "aarch64"
+backend = "pod-userns"
+formats = ["rpm", "deb", "arch", "apk"]
+unavailable = "Pod worker shadow replay is not available (OBSR-515)"
+
+[[targets]]
+arch = "aarch64"
+backend = "pod-kata"
+formats = ["rpm", "deb", "arch", "apk"]
+unavailable = "Pod worker shadow replay is not available (OBSR-515)"
+
+[[targets]]
+arch = "aarch64"
+backend = "local-podman"
+formats = ["rpm", "deb", "arch", "apk"]
+unavailable = "no replay pool and Podman profile pinned"
+
+[[targets]]
+arch = "aarch64"
+backend = "local-kvm"
+formats = ["rpm", "deb", "arch", "apk"]
+unavailable = "no replay pool and KVM profile pinned"

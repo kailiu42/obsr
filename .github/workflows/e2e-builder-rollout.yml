@@ -1,0 +1,114 @@
+name: RPM/KVM builder rollout
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-builder-rollout
+  cancel-in-progress: false
+
+jobs:
+  server:
+    # The dedicated lab provides the pinned boot composition, legacy tools,
+    # locked Leap inputs and independent host/guest measurement collector.
+    # An ordinary runner can report NOT RUN, never qualify from cached data.
+    runs-on: ${{ vars.OBSR_BUILDER_ROLLOUT_LAB == '1' && github.ref_name == github.event.repository.default_branch && fromJSON('["self-hosted","linux","x64","obsr-builder-rollout"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 320
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Allocate private work and public report directories
+        shell: bash
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/obsr-rollout.XXXXXXXX")
+          printf 'OBSR_QA_ROLLOUT_WORK=%s\nOBSR_QA_ROLLOUT_REPORT=%s/report\n' \
+            "$work" "$work" >>"$GITHUB_ENV"
+      - name: Prepare KVM on the hosted runner
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          if [[ -c /dev/kvm ]]; then
+            bash .github/scripts/apt-install.sh qemu-system-x86
+            sudo chgrp kvm /dev/kvm
+            sudo chmod g+rw /dev/kvm
+            sudo usermod -aG kvm "$USER"
+          fi
+      - name: Probe for KVM and independent lab inputs
+        id: preflight
+        shell: bash
+        run: |
+          script=crates/obsr-compat-qa/e2e/builder-rollout.sh
+          if [[ $RUNNER_ENVIRONMENT == self-hosted ]]; then
+            export OBSR_QA_ROLLOUT_INPUT=${OBSR_BUILDER_ROLLOUT_INPUT:-}
+            if [[ -n $OBSR_QA_ROLLOUT_INPUT ]]; then
+              printf 'OBSR_QA_ROLLOUT_INPUT=%s\n' "$OBSR_QA_ROLLOUT_INPUT" >>"$GITHUB_ENV"
+            fi
+            bash "$script" preflight
+          elif [[ -c /dev/kvm ]]; then
+            # Load the group added by the preparation step.
+            sg kvm -c "bash '$script' preflight"
+          else
+            bash "$script" preflight
+          fi
+          if jq -e '.status == "READY"' "$OBSR_QA_ROLLOUT_REPORT/status.json" >/dev/null; then
+            echo 'ready=true' >>"$GITHUB_OUTPUT"
+          fi
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      - name: Install pinned Kind clients
+        if: steps.preflight.outputs.ready == 'true'
+        shell: bash
+        run: |
+          bin=$OBSR_QA_ROLLOUT_WORK/bin
+          mkdir -p "$bin"
+          fetch() {
+            curl -fsSL --retry 3 "$1" -o "$bin/$3"
+            printf '%s  %s\n' "$2" "$bin/$3" | sha256sum -c
+          }
+          fetch https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 \
+            aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d kind
+          fetch https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl \
+            1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd kubectl
+          fetch https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz \
+            6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656 helm.tgz
+          tar -xOf "$bin/helm.tgz" linux-amd64/helm >"$bin/helm"
+          rm -- "$bin/helm.tgz"
+          chmod 0755 "$bin"/{kind,kubectl,helm}
+          printf '%s\n' "$bin" >>"$GITHUB_PATH"
+      - name: Build checkout worker and collector tools
+        if: steps.preflight.outputs.ready == 'true'
+        run: cargo build --locked -p obsr-worker -p obsr-compat-qa
+      - name: Deploy real Kind services
+        if: steps.preflight.outputs.ready == 'true'
+        run: bash crates/obsr-compat-qa/e2e/builder-rollout.sh kind up
+      - name: Collect and exercise the live worker rollout
+        if: steps.preflight.outputs.ready == 'true'
+        run: bash crates/obsr-compat-qa/e2e/builder-rollout.sh kind run
+      - name: Tear down the owned Kind lab
+        if: always() && steps.preflight.outputs.ready == 'true'
+        run: bash crates/obsr-compat-qa/e2e/builder-rollout.sh kind down
+      - name: Summarize run coverage
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n ${OBSR_QA_ROLLOUT_REPORT:-} && -f $OBSR_QA_ROLLOUT_REPORT/status.json ]]; then
+            jq -r '"**RPM/KVM builder rollout:** \(.status) (\(.stage)) \(.reason)"' \
+              "$OBSR_QA_ROLLOUT_REPORT/status.json" >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload allowlisted control reports
+        if: always() && env.OBSR_QA_ROLLOUT_REPORT != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: builder-rollout-${{ github.run_attempt }}
+          path: |
+            ${{ env.OBSR_QA_ROLLOUT_REPORT }}/status.json
+            ${{ env.OBSR_QA_ROLLOUT_REPORT }}/rollout.json
+          retention-days: 14

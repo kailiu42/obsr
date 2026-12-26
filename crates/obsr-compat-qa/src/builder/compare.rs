@@ -111,7 +111,17 @@ pub(super) fn verify_bundle(bundle: &Path) -> Result<()> {
     Ok(())
 }
 
-fn assess(root: &Path) -> Report {
+pub(super) fn verify_run(root: &Path) -> Result<()> {
+    let run = load_run(root, "run.json")?;
+    ensure!(
+        run.vetoes.is_empty(),
+        "invalid builder run: {}",
+        run.vetoes.join("; ")
+    );
+    Ok(())
+}
+
+pub(super) fn assess(root: &Path) -> Report {
     let mut report = Report {
         schema_version: VERSION,
         ..Report::default()
@@ -522,7 +532,7 @@ fn resources(observation: &Value) -> Result<ResourceValidation> {
     Ok(ResourceValidation { resources, vetoes })
 }
 
-fn validate_path(path: &str) -> Result<()> {
+pub(super) fn validate_path(path: &str) -> Result<()> {
     ensure!(
         !path.contains('\\')
             && !path.chars().any(char::is_control)
@@ -532,7 +542,7 @@ fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn safe_file(root: &Path, path: &str) -> Result<PathBuf> {
+pub(super) fn safe_file(root: &Path, path: &str) -> Result<PathBuf> {
     validate_path(path)?;
     let mut parts = path.split('/').peekable();
     let mut current = root.to_path_buf();
@@ -1481,7 +1491,7 @@ fn group_report(key: GroupKey, samples: GroupSamples<'_>) -> GroupReport {
     }
 }
 
-fn read_json(path: &Path) -> Result<Value> {
+pub(super) fn read_json(path: &Path) -> Result<Value> {
     let file = File::open(path)?;
     let Unique(value) = serde_json::from_reader(std::io::BufReader::new(file))
         .with_context(|| format!("invalid JSON at {}", path.display()))?;
