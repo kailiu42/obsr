@@ -175,6 +175,94 @@ async fn engine_selection_checks_legacy_migration_and_explicit_native() -> Resul
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn auto_skips_native_selection_when_only_another_recipe_format_qualifies() -> Result<()> {
+    use std::io::BufRead as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::json;
+    use sha2::{Digest as _, Sha256};
+
+    let config = b"Type: spec\n";
+    let server = ScriptedServer::start(prep_steps(
+        config,
+        b"<buildinfo><arch>x86_64</arch></buildinfo>",
+        SPEC,
+    ))
+    .await;
+    let dir = setup(&server)?;
+    fs::write(dir.path().join("pkg.dsc"), DSC)?;
+
+    let mut executable = std::io::BufReader::new(fs::File::open(env!("CARGO_BIN_EXE_osc"))?);
+    let mut hash = Sha256::new();
+    loop {
+        let chunk = executable.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        hash.update(chunk);
+        let len = chunk.len();
+        executable.consume(len);
+    }
+    let pairs: Vec<_> = (0..30)
+        .map(|replay| {
+            let scenario = match replay {
+                0 => "multi_subpackage",
+                1 => "failure",
+                2 => "dynamic_dependencies",
+                3 => "resource_limit",
+                4 => "interrupt",
+                _ => "sample",
+            };
+            json!({
+                "replay": format!("{replay:064x}"),
+                "scenario": scenario,
+                "fresh_root": replay % 2 == 0,
+                "outcome_matches": true,
+                "baseline_ms": 100,
+                "candidate_ms": 100,
+                "matching_inputs_and_limits": true,
+                "unexplained_differences": 0,
+                "installed": true,
+                "isolation_passed": true,
+                "publication_passed": true
+            })
+        })
+        .collect();
+    let evidence = json!({
+        "version": 2,
+        "combinations": [{
+            "api": url::Url::parse(&server.uri())?.as_str(),
+            "project": "P",
+            "repository": "standard",
+            "package": "pkg",
+            "architecture": "x86_64",
+            "format": "deb",
+            "backend": "podman",
+            "profile": format!("podman:{}", "1".repeat(64)),
+            "candidate": hex::encode(hash.finalize()),
+            "baseline": "2".repeat(64),
+            "expires_unix_seconds": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600,
+            "pairs": pairs
+        }]
+    });
+    let evidence_path = dir.path().join("comparisons.json");
+    fs::write(&evidence_path, serde_json::to_vec(&evidence)?)?;
+    fs::set_permissions(&evidence_path, fs::Permissions::from_mode(0o600))?;
+
+    let output = command(&dir, &["build", "--engine", "auto", "standard", "x86_64"])
+        .env("OBSR_OSC_LOCAL_NATIVE_COMPARISONS", evidence_path)
+        .output()
+        .await?;
+    assert_exit(&output, 0);
+    assert_executor(&dir, "pkg.spec", config)?;
+    server
+        .verify()
+        .expect("legacy build must not request build isolation");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn native_chroot_rejects_work_registered_for_a_different_credential() -> Result<()> {
     let server = ScriptedServer::start([]).await;
     let dir = setup(&server)?;
