@@ -124,14 +124,14 @@ pub(crate) enum Scan {
 
 pub(crate) enum Offer {
     Package(Claim<BuildAssignment>),
-    Yocto(Claim<YoctoClaim>, ResourceGrant),
+    Yocto(Claim<YoctoClaim>),
 }
 
 impl Offer {
     pub(crate) fn lease(&self) -> JobLease {
         match self {
             Self::Package(claim) => claim.item.lease,
-            Self::Yocto(claim, _) => claim.item.lease,
+            Self::Yocto(claim) => claim.item.lease,
         }
     }
 }
@@ -613,7 +613,7 @@ async fn claim_yocto(
                     if !round.fits_now(&record) {
                         return None;
                     }
-                    selected = Some((record.actual, round.admission(&record)));
+                    selected = Some(round.admission(&record));
                     Some((row.candidate.id, record))
                 })
             },
@@ -621,7 +621,7 @@ async fn claim_yocto(
         .await?;
     Ok(claim
         .zip(selected)
-        .map(|(claim, (grant, admission))| (Offer::Yocto(claim, grant), admission)))
+        .map(|(claim, admission)| (Offer::Yocto(claim), admission)))
 }
 
 #[derive(Default)]
