@@ -17,7 +17,8 @@ pub const MAX_FAILURE_MESSAGE_BYTES: usize = 1024;
 /// An artifact verified by the trusted fetch supervisor.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifiedDownload<'a> {
-    /// Path of the verified file in the download mirror.
+    /// Cache object path of the verified download, including the versioned SCM
+    /// prefix when applicable; not the filename in BitBake's local `DL_DIR`.
     pub filename: &'a LayerPath,
     /// Digest verified against the file's bytes.
     pub sha256: &'a Sha256,

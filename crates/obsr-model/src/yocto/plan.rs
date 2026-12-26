@@ -92,6 +92,20 @@ pub struct YoctoDownloadRequirement {
     /// Expected checksum when available during planning.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<Sha256>,
+    /// Fixed revisions that a full SCM mirror must contain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<YoctoSourceRevision>,
+}
+
+/// A resolved revision and, when required by BitBake, its branch constraint.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct YoctoSourceRevision {
+    /// Native SCM revision identifier.
+    pub revision: String,
+    /// Branch that must contain this revision; absent for Git `nobranch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// Why a target or unit could not be planned.

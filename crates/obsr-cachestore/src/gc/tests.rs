@@ -7,6 +7,7 @@ use std::{
 
 use obsr_db::{testing::TestDb, yocto::domains};
 use obsr_filestore::{StoreError, Volume, VolumeIdentity, VolumeOptions};
+use obsr_model::yocto::YoctoPlanOutput;
 use obsr_storage_client::cache::{CacheClass, CacheKey};
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde_json::{Value, json};
@@ -97,7 +98,11 @@ async fn gc_reclaims_lru_and_only_unreferenced_artifacts_without_changing_build_
     let now = SystemTime::now();
     let old = now - 2 * HOUR;
     let root = directory.path();
-    let plan_bytes = plan_bytes("nested/referenced.tar");
+    let filename = "git2_example.invalid.demo.tar.gz";
+    let plan_bytes = compress_plan(&plan_doc(json!([
+        {"filename": "nested/referenced.tar", "source_uri": "https://example.invalid/archive.tar"},
+        {"filename": filename, "source_uri": "git://example.invalid/demo;protocol=https"}
+    ])));
     let digest = hex::encode(Sha256::digest(&plan_bytes));
     let plan = record_plan(pool, repository, 1, &digest).await;
     sqlx::query(
@@ -185,6 +190,48 @@ async fn gc_reclaims_lru_and_only_unreferenced_artifacts_without_changing_build_
         now,
     )
     .await;
+    let mut versions = Vec::new();
+    for (generation, revision, bytes) in [
+        (10, "a".repeat(40), &b"first SCM mirror"[..]),
+        (11, "b".repeat(40), &b"second SCM mirror"[..]),
+    ] {
+        let document = plan_doc(json!([{
+            "filename": filename,
+            "source_uri": "git://example.invalid/demo;protocol=https",
+            "revisions": [{"revision": revision, "branch": "main"}],
+        }]));
+        let bytes_plan = compress_plan(&document);
+        let plan: YoctoPlanOutput = serde_json::from_value(document).unwrap();
+        let download = plan
+            .download_objects()
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+        let version = put(
+            &store,
+            root,
+            parent,
+            download_class,
+            download.object_path.as_str(),
+            bytes,
+            old,
+        )
+        .await;
+        versions.push(version);
+        let digest = hex::encode(Sha256::digest(&bytes_plan));
+        record_plan(pool, repository, generation, &digest).await;
+        put(
+            &store,
+            root,
+            child,
+            CacheClass::Plan,
+            &format!("{digest}.json.zst"),
+            &bytes_plan,
+            old,
+        )
+        .await;
+    }
     let retained_plan = put(
         &store,
         root,
@@ -266,7 +313,10 @@ async fn gc_reclaims_lru_and_only_unreferenced_artifacts_without_changing_build_
         &retained_plan,
         &retained_attribution,
         &young_plan,
-    ] {
+    ]
+    .into_iter()
+    .chain(&versions)
+    {
         assert!(store.get_untouched(key).await.is_ok(), "{key:?}");
     }
     assert_eq!(store.usage(parent, CacheClass::Sstate).bytes, 65);
@@ -279,19 +329,60 @@ async fn gc_reclaims_lru_and_only_unreferenced_artifacts_without_changing_build_
     assert_eq!(bindings, ["current"]);
     concurrent_cache_io(&store, root, pool, &options, &shutdown).await;
 
-    // A newly retained child blob that cannot be read must protect the
-    // parent's stale downloads, not just the child's own copies.
-    record_plan(pool, repository, 2, &"0".repeat(64)).await;
+    sqlx::query("DELETE FROM yocto_plans WHERE repository_id = $1 AND generation = 10")
+        .bind(repository)
+        .execute(pool)
+        .await
+        .unwrap();
+    collect_once(&store, pool, &options, &shutdown)
+        .await
+        .unwrap();
+    assert_missing(&store, &versions[0]).await;
+    assert!(store.get_untouched(&versions[1]).await.is_ok());
+    assert!(store.get_untouched(&referenced).await.is_ok());
+
+    // Unlike a pre-versioning plan, a malformed versioned plan does not have
+    // enough information to conclude that any versioned object is unreferenced.
+    let malformed = compress_plan(&plan_doc(json!([{
+        "filename": filename,
+        "source_uri": "git://example.invalid/demo;protocol=https",
+        "revisions": [{"revision": "\n", "branch": "main"}],
+    }])));
+    let malformed_digest = hex::encode(Sha256::digest(&malformed));
+    record_plan(pool, repository, 12, &malformed_digest).await;
+    put(
+        &store,
+        root,
+        child,
+        CacheClass::Plan,
+        &format!("{malformed_digest}.json.zst"),
+        &malformed,
+        old,
+    )
+    .await;
     let stale = put(
         &store,
         root,
         parent,
         download_class,
-        "possibly-used.tar",
+        versions[0].path().as_str(),
         b"archive",
         old,
     )
     .await;
+    collect_once(&store, pool, &options, &shutdown)
+        .await
+        .unwrap();
+    assert!(store.get_untouched(&stale).await.is_ok());
+    sqlx::query("DELETE FROM yocto_plans WHERE repository_id = $1 AND generation = 12")
+        .bind(repository)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // A newly retained child blob that cannot be read must protect the
+    // parent's stale downloads, not just the child's own copies.
+    record_plan(pool, repository, 2, &"0".repeat(64)).await;
     collect_once(&store, pool, &options, &shutdown)
         .await
         .unwrap();
@@ -437,17 +528,20 @@ async fn assert_missing(store: &CacheStore, key: &CacheKey) {
     );
 }
 
-fn plan_bytes(filename: &str) -> Vec<u8> {
-    let doc = json!({
+fn plan_doc(downloads: Value) -> Value {
+    json!({
         "schema_version": 1,
         "units": [{
             "unit": "demo", "pn": "demo", "kind": "recipe", "layer": "DemoLayer",
             "recipe_path": "recipes/demo.bb", "signature": "a".repeat(64),
-            "downloads": [{"filename": filename, "source_uri": "https://example.invalid"}]
+            "downloads": downloads
         }]
-    });
+    })
+}
+
+fn compress_plan(doc: &Value) -> Vec<u8> {
     compress_to_vec(
-        serde_json::to_vec(&doc).unwrap().as_slice(),
+        serde_json::to_vec(doc).unwrap().as_slice(),
         CompressionLevel::Fastest,
     )
 }

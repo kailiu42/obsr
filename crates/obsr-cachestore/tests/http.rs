@@ -22,6 +22,7 @@ use obsr_db::{
     yocto::{domains, hashequiv},
 };
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions};
+use obsr_model::yocto::YoctoPlanOutput;
 use obsr_proto::{
     capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken},
     dataplane::REPR_DIGEST,
@@ -311,6 +312,93 @@ async fn planner_inherits_sstate_and_read_only_hash_equivalence() {
         );
     }
 
+    let filename = "git2_example.invalid.demo.tar.gz";
+    let versions = [
+        ("a".repeat(40), &b"first SCM mirror"[..]),
+        ("b".repeat(40), &b"second SCM mirror"[..]),
+    ]
+    .map(|(revision, bytes)| {
+        let plan: YoctoPlanOutput = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "units": [{
+                "unit": "demo",
+                "pn": "demo",
+                "kind": "recipe",
+                "layer": "DemoLayer",
+                "recipe_path": "recipes/demo.bb",
+                "signature": "a".repeat(64),
+                "downloads": [{
+                    "filename": filename,
+                    "source_uri": "git://example.invalid/demo;protocol=https",
+                    "revisions": [{"revision": revision, "branch": "main"}],
+                }],
+            }],
+        }))
+        .expect("SCM plan");
+        let download = plan
+            .download_objects()
+            .expect("derive SCM objects")
+            .into_values()
+            .next()
+            .expect("SCM object");
+        (download, bytes)
+    });
+    for (download, bytes) in &versions {
+        let key = CacheKey::planned_download(parent, download).expect("versioned cache key");
+        let path = format!("/v1/cache-fetch/{parent}/download/{}", key.path());
+        for (body, status) in [
+            (*bytes, StatusCode::CREATED),
+            (*bytes, StatusCode::NO_CONTENT),
+            (&b"different mirror contents"[..], StatusCode::CONFLICT),
+        ] {
+            assert_eq!(
+                request(&app, Method::PUT, &path, FETCH, body, body)
+                    .await
+                    .status(),
+                status
+            );
+        }
+    }
+    for (download, bytes) in &versions {
+        let path = format!("/v1/cache/{parent}/download/{}", download.object_path);
+        let response = request(&app, Method::GET, &path, cap.as_str(), b"", b"").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[REPR_DIGEST], digest(bytes));
+        assert_eq!(
+            to_bytes(response.into_body(), bytes.len())
+                .await
+                .expect("SCM mirror body")
+                .as_ref(),
+            *bytes
+        );
+    }
+    assert_eq!(
+        request(
+            &app,
+            Method::PUT,
+            &format!("/v1/cache-fetch/{parent}/download/{filename}"),
+            FETCH,
+            b"old",
+            b"old",
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(
+            &app,
+            Method::HEAD,
+            &format!("/v1/cache-plan/{child}/download/{filename}"),
+            PLANNER,
+            b"",
+            b"",
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
     let (listener, ca) = tls().await;
     let origin = format!("https://{}", listener.local_addr().expect("address"));
     let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
@@ -418,6 +506,21 @@ async fn planner_inherits_sstate_and_read_only_hash_equivalence() {
                 .expect("download HEAD"),
             expected,
             "download {name}"
+        );
+    }
+    for (download, bytes) in &versions {
+        let key = CacheKey::planned_download(child, download).expect("child download key");
+        assert_eq!(
+            client
+                .head_download(&key, &credential)
+                .await
+                .expect("inherited SCM HEAD"),
+            Some(CacheMetadata {
+                sha256: hex::encode(Sha256::digest(bytes))
+                    .try_into()
+                    .expect("digest"),
+                size: bytes.len() as u64,
+            })
         );
     }
 
