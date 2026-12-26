@@ -108,7 +108,8 @@ pub(super) struct Normalization {
     pub(super) candidate: Value,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct GroupKey {
     pub(super) pool: String,
     pub(super) format: String,

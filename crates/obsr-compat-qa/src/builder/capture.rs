@@ -11,8 +11,60 @@ use super::compare;
 use super::receipt::{self, Inventory};
 
 pub(super) fn seal(runs: &Path, out: &Path) -> Result<()> {
-    let name = out
-        .file_name()
+    let stage = stage_for(runs, out)?;
+    let bundle = stage.path().join("bundle");
+    fs::create_dir(&bundle)?;
+    let mut pairs = Vec::new();
+    for format in ["rpm", "deb", "arch", "apk"] {
+        let input = runs.join(format);
+        ensure!(
+            input.symlink_metadata()?.is_dir(),
+            "expected a run directory: {}",
+            input.display()
+        );
+        seal_baseline(&input, &bundle.join(format), format)
+            .with_context(|| format!("capture {}", input.display()))?;
+        let path = format!("{format}/run.json");
+        pairs.push(json!({"legacy": path, "candidate": path}));
+    }
+    write_json(
+        &bundle.join("bundle.json"),
+        &json!({"schema_version": 1, "pairs": pairs}),
+    )?;
+    compare::verify_bundle(&bundle)?;
+    fs::rename(&bundle, out).with_context(|| format!("publish {}", out.display()))
+}
+
+pub(super) fn publish_run(input: &Path, out: &Path) -> Result<()> {
+    ensure!(
+        input.symlink_metadata()?.is_dir(),
+        "expected a raw run directory"
+    );
+    let stage = stage_for(input, out)?;
+    let run = stage.path().join("run");
+    fs::create_dir(&run)?;
+    let mut checksums = Inventory::new();
+    collect_evidence(input, Some(&run), Path::new(""), &mut checksums)?;
+    seal_measured(&run, &checksums)?;
+    fs::rename(run, out).with_context(|| format!("publish {}", out.display()))
+}
+
+/// Seal a controller-owned staging directory before exposing it to consumers.
+pub(super) fn seal_staged_run(run: &Path) -> Result<()> {
+    let mut checksums = Inventory::new();
+    collect_evidence(run, None, Path::new(""), &mut checksums)?;
+    seal_measured(run, &checksums)
+}
+
+fn seal_measured(run: &Path, checksums: &Inventory) -> Result<()> {
+    let provenance = read_json(run, "provenance.json")?;
+    let observation = read_json(run, "observation.json")?;
+    write_run(run, provenance, observation, checksums)?;
+    compare::verify_run(run)
+}
+
+fn stage_for(input: &Path, out: &Path) -> Result<tempfile::TempDir> {
+    out.file_name()
         .context("output must name a new directory")?;
     let parent = out.parent().unwrap_or_else(|| Path::new("."));
     let parent = if parent.as_os_str().is_empty() {
@@ -26,53 +78,31 @@ pub(super) fn seal(runs: &Path, out: &Path) -> Result<()> {
         "output already exists or cannot be checked: {}",
         out.display()
     );
-    let stage = tempfile::tempdir_in(parent)?;
-    let bundle = stage.path().join(name);
-    fs::create_dir(&bundle)?;
-    let mut pairs = Vec::new();
-    for format in ["rpm", "deb", "arch", "apk"] {
-        let input = runs.join(format);
-        ensure!(
-            input.symlink_metadata()?.is_dir(),
-            "expected a run directory: {}",
-            input.display()
-        );
-        seal_run(&input, &bundle.join(format), format)
-            .with_context(|| format!("capture {}", input.display()))?;
-        let path = format!("{format}/run.json");
-        pairs.push(json!({"legacy": path, "candidate": path}));
-    }
-    write_json(
-        &bundle.join("bundle.json"),
-        &json!({"schema_version": 1, "pairs": pairs}),
-    )?;
-    compare::verify_bundle(&bundle)?;
-    // Rename the complete, verified directory only after all four runs succeeded.
-    fs::rename(&bundle, out).with_context(|| format!("publish {}", out.display()))
+    ensure!(
+        !parent.canonicalize()?.starts_with(input.canonicalize()?),
+        "output cannot be inside the input evidence tree"
+    );
+    Ok(tempfile::tempdir_in(parent)?)
 }
 
-fn seal_run(input: &Path, output: &Path, format: &str) -> Result<()> {
+fn seal_baseline(input: &Path, output: &Path, format: &str) -> Result<()> {
     fs::create_dir(output)?;
     let mut checksums = Inventory::new();
-    copy_evidence(input, output, Path::new(""), &mut checksums)?;
+    collect_evidence(input, Some(output), Path::new(""), &mut checksums)?;
     let provenance: Value = read_json(output, "provenance.json")?;
-    let mut run = match provenance {
-        Value::Object(fields) => fields,
-        _ => bail!("provenance.json must be an object"),
-    };
     ensure!(
-        run.get("engine") == Some(&json!("legacy")),
+        provenance.get("engine") == Some(&json!("legacy")),
         "not a legacy run"
     );
     ensure!(
-        run.get("format") == Some(&json!(format)),
+        provenance.get("format") == Some(&json!(format)),
         "wrong package format"
     );
-    ensure!(
-        !run.contains_key("observation") && !run.contains_key("evidence"),
-        "provenance cannot override sealed fields"
-    );
-    verify_inputs(output, &run, &checksums)?;
+    verify_inputs(
+        output,
+        provenance.as_object().context("invalid provenance")?,
+        &checksums,
+    )?;
     let observation: Value = read_json(output, "observation.json")?;
     ensure!(
         observation
@@ -80,6 +110,22 @@ fn seal_run(input: &Path, output: &Path, format: &str) -> Result<()> {
             .and_then(Value::as_str)
             == Some("passed"),
         "baseline installation must pass"
+    );
+    write_run(output, provenance, observation, &checksums)
+}
+
+fn write_run(
+    output: &Path,
+    provenance: Value,
+    observation: Value,
+    checksums: &Inventory,
+) -> Result<()> {
+    let Value::Object(mut run) = provenance else {
+        bail!("provenance.json must be an object");
+    };
+    ensure!(
+        !run.contains_key("observation") && !run.contains_key("evidence"),
+        "provenance cannot override sealed fields"
     );
     run.insert("observation".to_owned(), observation);
     run.insert("evidence".to_owned(), serde_json::to_value(checksums)?);
@@ -154,9 +200,9 @@ fn verify_inputs(
     Ok(())
 }
 
-fn copy_evidence(
+fn collect_evidence(
     input: &Path,
-    output: &Path,
+    output: Option<&Path>,
     relative: &Path,
     checksums: &mut Inventory,
 ) -> Result<()> {
@@ -164,10 +210,11 @@ fn copy_evidence(
         let entry = entry?;
         let path = relative.join(entry.file_name());
         let kind = entry.file_type()?;
-        let destination = output.join(&path);
         if kind.is_dir() {
-            fs::create_dir(&destination)?;
-            copy_evidence(input, output, &path, checksums)?;
+            if let Some(output) = output {
+                fs::create_dir(output.join(&path))?;
+            }
+            collect_evidence(input, output, &path, checksums)?;
         } else {
             ensure!(
                 kind.is_file() && path != Path::new("run.json"),
@@ -175,14 +222,21 @@ fn copy_evidence(
                 path.display()
             );
             let name = path.to_str().context("evidence path must be UTF-8")?;
-            fs::copy(entry.path(), &destination)?;
-            checksums.insert(name.to_owned(), sha256(File::open(destination)?)?);
+            let source = entry.path();
+            let digest = if let Some(output) = output {
+                let destination = output.join(&path);
+                fs::copy(source, &destination)?;
+                sha256(File::open(destination)?)?
+            } else {
+                sha256(File::open(source)?)?
+            };
+            checksums.insert(name.to_owned(), digest);
         }
     }
     Ok(())
 }
 
-fn sha256(file: File) -> Result<String> {
+pub(super) fn sha256(file: File) -> Result<String> {
     let result = Command::new("sha256sum")
         .stdin(Stdio::from(file))
         .output()
@@ -211,6 +265,5 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
 }
 
 fn read_json(directory: &Path, name: &str) -> Result<Value> {
-    let file = File::open(directory.join(name)).with_context(|| format!("missing {name}"))?;
-    serde_json::from_reader(file).with_context(|| format!("invalid {name}"))
+    compare::read_json(&directory.join(name))
 }

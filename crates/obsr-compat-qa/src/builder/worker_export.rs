@@ -119,7 +119,11 @@ pub(super) fn export(archive: &Path, confirmed: &Path, run: &Path, out: &Path) -
     let staging = tempfile::tempdir_in(parent)?;
     let bundle = staging.path().join("run");
     fs::create_dir(&bundle)?;
-    copy_prepared(&run, &bundle, true)?;
+    copy_prepared(
+        &run,
+        &bundle,
+        &[SUBMITTED, COMMIT, "buildenv.xml", "run.json"],
+    )?;
     let _: Value = read_json(&bundle.join("provenance.json"))?;
     let observation: Value = read_json(&bundle.join("observation.json"))?;
     ensure!(
@@ -154,23 +158,32 @@ pub(super) fn export(archive: &Path, confirmed: &Path, run: &Path, out: &Path) -
         .context("missing observation.log.evidence")?;
     alias(&bundle, LOG, log)?;
     let primary = alias_packages(&bundle, &observation, &expected)?;
-    validate_install_subject(install, &primary)?;
+    validate_install_subject(
+        install,
+        primary
+            .iter()
+            .map(|file| (file.name.as_str(), file.sha256.as_str())),
+    )?;
 
+    publish(&bundle, &out)
+}
+
+pub(super) fn publish(staged: &Path, out: &Path) -> Result<()> {
     // Standard rename can replace an empty directory created since the first check.
     // Staging in the same directory makes GNU mv's no-clobber move a single rename.
     let status = Command::new("mv")
         .args(["--no-clobber", "--no-target-directory", "--"])
-        .arg(&bundle)
-        .arg(&out)
+        .arg(staged)
+        .arg(out)
         .status()
-        .context("publish worker export with mv")?;
+        .context("publish run export with mv")?;
     ensure!(
         status.success(),
         "publish {}: mv exited {status}",
         out.display()
     );
     ensure!(
-        !bundle.try_exists()?,
+        !staged.try_exists()?,
         "output already exists: {}",
         out.display()
     );
@@ -213,7 +226,7 @@ fn metadata(path: &Path) -> Result<Metadata> {
     fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))
 }
 
-fn checked_argument(path: &Path, is_directory: bool) -> Result<PathBuf> {
+pub(super) fn checked_argument(path: &Path, is_directory: bool) -> Result<PathBuf> {
     let mut components = path.components().peekable();
     let mut current = PathBuf::new();
     ensure!(components.peek().is_some(), "missing evidence path");
@@ -246,7 +259,7 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn absent(path: &Path) -> Result<()> {
+pub(super) fn absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => bail!("output already exists: {}", path.display()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -260,23 +273,19 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
         .with_context(|| format!("invalid {}", path.display()))
 }
 
-fn copy_prepared(run: &Path, output: &Path, root: bool) -> Result<()> {
+pub(super) fn copy_prepared(run: &Path, output: &Path, reserved: &[&str]) -> Result<()> {
     for entry in fs::read_dir(run)? {
         let entry = entry?;
         let name = entry.file_name();
         ensure!(
-            !root
-                || !matches!(
-                    name.to_str(),
-                    Some(SUBMITTED | COMMIT | "buildenv.xml" | "run.json")
-                ),
+            !name.to_str().is_some_and(|name| reserved.contains(&name)),
             "prepared run collides with generated evidence: {name:?}"
         );
         let destination = output.join(name);
         let kind = entry.file_type()?;
         if kind.is_dir() {
             fs::create_dir(&destination)?;
-            copy_prepared(&entry.path(), &destination, false)?;
+            copy_prepared(&entry.path(), &destination, &[])?;
         } else {
             ensure!(
                 kind.is_file(),
@@ -482,7 +491,10 @@ fn alias_packages<'a>(
     Ok(primary)
 }
 
-fn validate_install_subject(install: File, primary: &[&ManifestFile]) -> Result<()> {
+pub(super) fn validate_install_subject<'a>(
+    install: File,
+    primary: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
     let mut lines = io::BufReader::new(install).lines();
     let header = lines
         .next()
@@ -503,9 +515,9 @@ fn validate_install_subject(install: File, primary: &[&ManifestFile]) -> Result<
     ensure!(
         basename(installed) == filename
             && primary
-                .iter()
-                .any(|file| basename(&file.name) == filename && file.sha256 == digest),
-        "install package does not match a primary submitted package and SHA-256"
+                .into_iter()
+                .any(|(name, expected)| basename(name) == filename && expected == digest),
+        "install package does not match a primary package and SHA-256"
     );
     Ok(())
 }
