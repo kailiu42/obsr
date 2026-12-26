@@ -1,4 +1,5 @@
 mod adapters;
+pub(crate) mod dev;
 mod diag;
 mod downloads;
 mod ops;
@@ -58,6 +59,7 @@ struct StateInner {
     authz: Authz,
     catalog: ops::Catalog,
     keys: pages::Keys,
+    dev: Option<dev::DevDiagnostics>,
 }
 
 #[derive(Clone)]
@@ -73,6 +75,7 @@ impl Mcp {
         oidc: &ApiOidcConfig,
         pool: PgPool,
         authz: Authz,
+        dev: Option<dev::DevDiagnostics>,
     ) -> anyhow::Result<Self> {
         let rw_audience = config.rw_audience().to_owned();
         let ro_audience = config.ro_audience().to_owned();
@@ -100,6 +103,7 @@ impl Mcp {
                 authz,
                 catalog: ops::Catalog::load()?,
                 keys: pages::Keys::new(keys.all()).context("configure MCP read keys")?,
+                dev,
             }),
         })
     }
@@ -115,9 +119,15 @@ impl Mcp {
         });
         McpListener::bind(&self.listener, router).await
     }
+
+    pub(crate) fn retain_recent(&self) {
+        if let Some(dev) = &self.state.dev {
+            dev.retain_recent();
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Mode {
     Rw,
     Ro,
@@ -180,7 +190,11 @@ fn operation<'a>(state: &'a StateInner, request: &Request) -> Option<(Mode, Read
         "instance/about" => Read::About,
         _ => {
             let (tool, action) = path.strip_prefix("read/")?.split_once('/')?;
-            Read::Business(state.catalog.get(tool, action)?)
+            let op = state.catalog.get(tool, action)?;
+            if op.adapter == Some(Adapter::DevDiagnostic) && state.dev.is_none() {
+                return None;
+            }
+            Read::Business(op)
         }
     };
     Some((mode, operation))
@@ -200,7 +214,7 @@ async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
         let request = result?;
         let diagnostic = matches!(
             operation,
-            Read::Business(op) if matches!(op.adapter, Some(Adapter::Diagnostic(_)))
+            Read::Business(op) if matches!(op.adapter, Some(Adapter::Diagnostic(_) | Adapter::DevDiagnostic))
         );
         let diagnostic_uri = diagnostic.then(|| request.uri().clone());
         let params = match operation {
@@ -213,10 +227,11 @@ async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
         subject_id = Some(identity.body.subject_id);
         if let Read::Business(op) = operation {
             let params = if let Some(uri) = diagnostic_uri {
-                identity
-                    .subject
-                    .require_admin()
-                    .map_err(|_| StatusCode::FORBIDDEN)?;
+                if !identity.body.admin
+                    || op.adapter == Some(Adapter::DevDiagnostic) && !identity.body.dev_allowed
+                {
+                    return Err(StatusCode::FORBIDDEN);
+                }
                 op.params(uri.query())?
             } else {
                 params.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?
@@ -239,6 +254,14 @@ async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
                 params: &params,
                 trace: trace_id,
             };
+            if op.adapter == Some(Adapter::DevDiagnostic) {
+                let dev = state.auth.dev.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+                dev.check_quota(mode, identity.body.subject_id)?;
+                return pages::execute_native(read, &state.auth.keys, |limit, boundary| {
+                    dev.fetch(op.action, &params, limit, boundary)
+                })
+                .await;
+            }
             if let Some(Adapter::Diagnostic(adapter)) = op.adapter {
                 let params = &params;
                 let app = &state.app;
@@ -256,6 +279,7 @@ async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
                             &trace_id.to_string(),
                         )
                         .await
+                        .map(Into::into)
                     },
                 )
                 .await;
@@ -281,13 +305,22 @@ async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
         Read::About => ("obsr_instance_read", "about"),
         Read::Business(op) => (op.tool, op.action),
     };
-    tracing::info!(
-        %trace_id, ?mode, tool, action, subject_id,
-        status = response.status().as_u16(),
-        bytes = response.body().size_hint().exact(),
-        elapsed_ms = start.elapsed().as_millis(),
-        "MCP internal read"
-    );
+    if matches!(operation, Read::Business(op) if op.adapter == Some(Adapter::DevDiagnostic)) {
+        tracing::info!(
+            %trace_id, ?mode, tool, action, subject_id,
+            status = response.status().as_u16(),
+            bytes = response.body().size_hint().exact(),
+            "MCP dev diagnostic read"
+        );
+    } else {
+        tracing::info!(
+            %trace_id, ?mode, tool, action, subject_id,
+            status = response.status().as_u16(),
+            bytes = response.body().size_hint().exact(),
+            elapsed_ms = start.elapsed().as_millis(),
+            "MCP internal read"
+        );
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -306,7 +339,9 @@ async fn fetch_business(
         return match adapter {
             Adapter::About => Ok(about()),
             Adapter::CurrentPrincipal => Ok(Json(&identity.body).into_response()),
-            Adapter::Diagnostic(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+            Adapter::Diagnostic(_) | Adapter::DevDiagnostic => {
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
             Adapter::Source(adapter) => {
                 source::execute(&state.app, adapter, &identity.subject, params, fetch).await
             }
@@ -456,7 +491,7 @@ impl StateInner {
             body: PrincipalBody {
                 subject_id: user.id,
                 admin: subject.is_admin(),
-                dev_allowed: false,
+                dev_allowed: self.dev.as_ref().is_some_and(|dev| dev.allows(&subject)),
             },
             subject,
         })

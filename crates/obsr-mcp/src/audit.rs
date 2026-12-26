@@ -6,7 +6,10 @@ use std::{
 use axum::{body::HttpBody as _, http::StatusCode, response::Response};
 use uuid::Uuid;
 
-use crate::{catalog::Action, upstream::Mode};
+use crate::{
+    catalog::{Action, DEV_DIAG},
+    upstream::Mode,
+};
 
 pub(crate) struct Audit {
     pub(crate) trace_id: Uuid,
@@ -16,6 +19,8 @@ pub(crate) struct Audit {
     pub(crate) request_bytes: usize,
     pub(crate) upstream_bytes: usize,
     pub(crate) upstream_status: Option<StatusCode>,
+    pub(crate) dev_hidden: bool,
+    pub(crate) dev_counts: Option<(usize, Option<usize>)>,
     mode: Mode,
     start: Instant,
     status: Option<StatusCode>,
@@ -35,6 +40,8 @@ impl Audit {
             request_bytes: 0,
             upstream_bytes: 0,
             upstream_status: None,
+            dev_hidden: false,
+            dev_counts: None,
             status: None,
             response_bytes: None,
             streaming: false,
@@ -67,13 +74,29 @@ impl Drop for Audit {
                 Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
             )
         };
-        let authorization = if denied(self.status) || denied(self.upstream_status) {
-            "denied"
-        } else if self.subject_id.is_some() {
-            "allowed"
-        } else {
-            "not_verified"
-        };
+        let authorization =
+            if self.dev_hidden || denied(self.status) || denied(self.upstream_status) {
+                "denied"
+            } else if self.subject_id.is_some() {
+                "allowed"
+            } else {
+                "not_verified"
+            };
+        if let Some(action) = self.action.filter(|action| action.tool == DEV_DIAG) {
+            tracing::info!(
+                tool = action.tool,
+                action = action.name,
+                subject_id = self.subject_id,
+                authorization,
+                status = self
+                    .upstream_status
+                    .or(self.status)
+                    .map(|status| status.as_u16()),
+                entries = self.dev_counts.map(|(entries, _)| entries),
+                omitted_lines = self.dev_counts.and_then(|(_, omitted)| omitted),
+                "MCP dev diagnostic read"
+            );
+        }
         tracing::info!(
                 trace_id = %self.trace_id,
                 mode = self.mode.name(),

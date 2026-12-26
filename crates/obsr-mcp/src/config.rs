@@ -1,6 +1,6 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::{env, ffi::OsStr, net::SocketAddr, path::PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
 use url::Url;
 
@@ -45,6 +45,37 @@ pub struct Config {
     pub api_key_file: PathBuf,
 }
 
+impl Config {
+    pub(crate) fn dev_debug() -> Result<bool> {
+        dev_debug(
+            env::var_os("OBSR_MCP_DEV_DEBUG").as_deref(),
+            env::var_os("OBSR_DEPLOY_ENVIRONMENT").as_deref(),
+        )
+    }
+}
+
+fn dev_debug(flag: Option<&OsStr>, environment: Option<&OsStr>) -> Result<bool> {
+    let enabled = match flag {
+        None => false,
+        Some(value) if value == "false" => false,
+        Some(value) if value == "true" => true,
+        Some(_) => anyhow::bail!("OBSR_MCP_DEV_DEBUG must be true or false"),
+    };
+    let environment = environment
+        .map(|value| value.to_str().context("invalid OBSR_DEPLOY_ENVIRONMENT"))
+        .transpose()?
+        .unwrap_or_default();
+    ensure!(
+        matches!(environment, "" | "dev" | "test" | "staging" | "production"),
+        "invalid OBSR_DEPLOY_ENVIRONMENT"
+    );
+    ensure!(
+        !enabled || matches!(environment, "dev" | "test"),
+        "OBSR_MCP_DEV_DEBUG requires OBSR_DEPLOY_ENVIRONMENT=dev or test"
+    );
+    Ok(enabled)
+}
+
 pub(crate) fn origin(input: &str) -> Result<Url> {
     let url = https_url(input, "invalid HTTPS origin")?;
     let canonical = url.origin().ascii_serialization();
@@ -78,4 +109,28 @@ fn https_url(input: &str, error: &'static str) -> Result<Url> {
         "{error}"
     );
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_debug_is_opt_in_only_in_dev_or_test() {
+        let config = |flag: Option<&str>, environment: Option<&str>| {
+            dev_debug(flag.map(OsStr::new), environment.map(OsStr::new))
+        };
+        for environment in [None, Some(""), Some("production"), Some("staging")] {
+            assert!(!config(None, environment).expect("disabled by default"));
+            assert!(!config(Some("false"), environment).expect("explicitly disabled"));
+            assert!(config(Some("true"), environment).is_err());
+        }
+        for environment in [Some("dev"), Some("test")] {
+            assert!(config(Some("true"), environment).expect("dev deployment"));
+            for invalid in ["", "TRUE", "1", "true "] {
+                assert!(config(Some(invalid), environment).is_err(), "{invalid:?}");
+            }
+        }
+        assert!(config(None, Some("local")).is_err());
+    }
 }

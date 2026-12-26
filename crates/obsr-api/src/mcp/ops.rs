@@ -19,6 +19,7 @@ pub(super) enum Adapter {
     Source(SourceAdapter),
     Backend(BackendAdapter),
     Diagnostic(DiagnosticAdapter),
+    DevDiagnostic,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,6 +119,12 @@ const ADAPTERS: &[(&str, Adapter)] = &[
         "diag_metrics",
         Adapter::Diagnostic(DiagnosticAdapter::Metrics),
     ),
+    ("dev_pods", Adapter::DevDiagnostic),
+    ("dev_events", Adapter::DevDiagnostic),
+    ("dev_container_log", Adapter::DevDiagnostic),
+    ("dev_pg_activity", Adapter::DevDiagnostic),
+    ("dev_pg_locks", Adapter::DevDiagnostic),
+    ("dev_pg_backlog", Adapter::DevDiagnostic),
 ];
 
 pub(super) struct Catalog(Vec<ReadOp>);
@@ -155,8 +162,13 @@ impl Catalog {
                     .is_some_and(identifier)
                     && identifier(action)
                     && matches!(profile, "page" | "download" | "dynamic" | "native")
-                    && (profile == "native") == (tool == "obsr_diag_read")
-                    && (profile != "native" || target.strip_prefix("@diag_") == Some(action))
+                    && match tool {
+                        "obsr_diag_read" =>
+                            profile == "native" && target.strip_prefix("@diag_") == Some(action),
+                        "obsr_diag_dev_read" =>
+                            profile == "native" && target.strip_prefix("@dev_") == Some(action),
+                        _ => profile != "native",
+                    }
                     && seen.insert((tool, action)),
                 "invalid or duplicate MCP read operation {tool}/{action}"
             );
@@ -177,7 +189,8 @@ impl Catalog {
                 None
             };
             ensure!(
-                matches!(adapter, Some(Adapter::Diagnostic(_))) == (profile == "native"),
+                matches!(adapter, Some(Adapter::Diagnostic(_))) == (tool == "obsr_diag_read")
+                    && (adapter == Some(Adapter::DevDiagnostic)) == (tool == "obsr_diag_dev_read"),
                 "invalid diagnostics profile for {tool}/{action}"
             );
             let query: Vec<_> = query.split(',').filter(|key| !key.is_empty()).collect();
@@ -292,7 +305,15 @@ impl ReadOp {
     fn allowed(&self, key: &str) -> bool {
         self.path_params().any(|field| field == key)
             || self.query.iter().any(|field| bare(field) == key)
-            || self.profile != "download" && PAGE.contains(&key)
+            || PAGE.contains(&key)
+                && match self.adapter {
+                    Some(Adapter::DevDiagnostic) => match self.action {
+                        "pods" | "events" => true,
+                        "container_log" => false,
+                        _ => key == "page_limit",
+                    },
+                    _ => self.profile != "download",
+                }
             || matches!(self.profile, "download" | "dynamic") && TRANSFER.contains(&key)
     }
 

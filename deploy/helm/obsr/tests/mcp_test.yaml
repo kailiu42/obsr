@@ -307,3 +307,22 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: mcp.devDebug.database.existingSecret is required
+
+  - it: requires an explicit diagnostic grant list even in test deployments
+    templates: [templates/mcp/dev-debug-rbac.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
+    set:
+      mcp.devDebug.grants: []
+    asserts:
+      - failedTemplate:
+          errorPattern: mcp.devDebug.grants must list at least one OBS login
+
+  - it: rejects reusing the main database password Secret key for diagnostics
+    templates: [templates/mcp/dev-debug-rbac.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
+    set:
+      mcp.devDebug.database.existingSecret: ci-database
+      mcp.devDebug.database.passwordKey: pg-password
+    asserts:
+      - failedTemplate:
+          errorPattern: mcp.devDebug.database must not reuse the main database Secret key

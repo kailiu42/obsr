@@ -9,7 +9,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    catalog::{DIAG, Operation, Read},
+    catalog::{DEV_DIAG, DIAG, Operation, Read},
     config::{Config, origin},
     protocol,
 };
@@ -22,12 +22,15 @@ const CALL: Duration = Duration::from_secs(15);
 const IO: Duration = Duration::from_secs(30);
 const LEGACY_RESPONSE_LIMIT: usize = 64 * 1024;
 const BRIDGE_RESPONSE_LIMIT: usize = 68 * 1024;
+// JSON can double the size of a 64 KiB log by escaping quotes and backslashes.
+const DEV_RESPONSE_LIMIT: usize = 132 * 1024;
 
 #[derive(Clone, Copy)]
 enum ResponseFormat {
     Legacy,
     Bridge { chunk: bool },
     Diagnostic,
+    DevDiagnostic,
 }
 
 impl ResponseFormat {
@@ -35,14 +38,19 @@ impl ResponseFormat {
         match self {
             Self::Legacy => LEGACY_RESPONSE_LIMIT,
             Self::Bridge { .. } | Self::Diagnostic => BRIDGE_RESPONSE_LIMIT,
+            Self::DevDiagnostic => DEV_RESPONSE_LIMIT,
         }
     }
 
     fn malformed(self) -> Failure {
         match self {
-            Self::Diagnostic => Failure::bad_gateway(),
+            Self::Diagnostic | Self::DevDiagnostic => Failure::bad_gateway(),
             _ => Failure::dependency(),
         }
+    }
+
+    const fn diagnostic(self) -> bool {
+        matches!(self, Self::Diagnostic | Self::DevDiagnostic)
     }
 }
 
@@ -119,6 +127,10 @@ impl ReadResult {
 
     pub(crate) fn data(&self) -> &Value {
         &self.data
+    }
+
+    pub(crate) const fn truncated(&self) -> bool {
+        self.truncated
     }
 
     pub(crate) fn into_content(self, trace: Uuid) -> Value {
@@ -263,12 +275,12 @@ impl Api {
         let mut url = self.origin.clone();
         url.set_path(&path);
         let mut query = read.query().peekable();
-        let format = if action.tool == DIAG {
-            ResponseFormat::Diagnostic
-        } else {
-            ResponseFormat::Bridge {
+        let format = match action.tool {
+            DIAG => ResponseFormat::Diagnostic,
+            DEV_DIAG => ResponseFormat::DevDiagnostic,
+            _ => ResponseFormat::Bridge {
                 chunk: read.query().any(|(key, _)| key == "handle"),
-            }
+            },
         };
         if query.peek().is_some() {
             url.query_pairs_mut().extend_pairs(query);
@@ -278,11 +290,14 @@ impl Api {
             .await?;
         if result.revision.as_deref() == Some("")
             || result.next_cursor.as_deref() == Some("")
-            || (matches!(format, ResponseFormat::Diagnostic)
+            || (format.diagnostic()
                 && result
                     .trace_id
                     .as_deref()
                     .is_none_or(|id| Uuid::try_parse(id).is_err()))
+            || (action.tool == DEV_DIAG
+                && (result.revision.is_some()
+                    || (result.next_cursor.is_some() && !matches!(action.name, "pods" | "events"))))
         {
             return Err(format.malformed());
         }
@@ -380,9 +395,10 @@ impl Api {
             }
             payload.extend_from_slice(&chunk);
         }
-        let decoded = match format {
-            ResponseFormat::Diagnostic => protocol::strict_json(&payload),
-            _ => serde_json::from_slice(&payload),
+        let decoded = if format.diagnostic() {
+            protocol::strict_json(&payload)
+        } else {
+            serde_json::from_slice(&payload)
         };
         decoded
             .map(|data| (data, payload.len()))

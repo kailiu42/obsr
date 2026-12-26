@@ -225,7 +225,10 @@ mcp:
   devDebug:
     enabled: false
     namespaces: []
+    # OBS logins that also hold the native Admin role.
+    grants: []
     database:
+      username: obsr_dev_diagnostics
       existingSecret: ""
       passwordKey: password
 webui:

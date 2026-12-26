@@ -42,7 +42,7 @@ use crate::{
     catalog::{self, Catalog, Operation, Read},
     config::{Config, issuer, origin},
     diag,
-    limits::{Limits, SubjectPermit},
+    limits::{Limits, ReadClass, SubjectPermit},
     protocol,
     upstream::{Api, Failure, Mode, Principal, ReadResult},
 };
@@ -64,6 +64,7 @@ struct App {
     edges: Edges,
     limits: Limits,
     sdk: Sdk,
+    dev_debug: bool,
 }
 
 struct Edges {
@@ -164,8 +165,12 @@ struct Metadata {
 /// Builds the MCP router for the enabled OAuth protected resources.
 ///
 /// # Errors
-/// Returns an error for invalid public metadata configuration or private API TLS configuration.
+/// Returns an error for invalid public metadata, dev diagnostics, or private API TLS configuration.
 pub fn router(config: Config) -> Result<Router> {
+    router_with_dev_debug(config, Config::dev_debug()?)
+}
+
+fn router_with_dev_debug(config: Config, dev_debug: bool) -> Result<Router> {
     let edges = Edges::new(&config)?;
     let api = Arc::new(Api::new(&config)?);
     let catalog = Arc::new(Catalog::new()?);
@@ -179,6 +184,7 @@ pub fn router(config: Config) -> Result<Router> {
         edges,
         limits: Limits::new(),
         sdk,
+        dev_debug,
     });
     let mut routes = Router::new()
         .route("/readonly", post(ro))
@@ -341,17 +347,25 @@ async fn post_request(
             return StatusCode::GATEWAY_TIMEOUT.into_response();
         }
     };
-    request.read = request.read.filter(|read| read.visible_to(principal.admin));
+    let dev = app.dev_debug && principal.dev_allowed;
+    let mut dev_hidden = false;
+    request.read = request.read.filter(|read| {
+        let visible = read.visible_to(principal.admin, dev);
+        dev_hidden = !visible && read.action().tool == catalog::DEV_DIAG;
+        visible
+    });
     {
         let mut audit = Audit::lock(audit);
         audit.subject_id = Some(principal.subject_id);
         audit.upstream_bytes = principal_bytes;
+        audit.dev_hidden = dev_hidden;
     }
-    let diagnostic = request
-        .read
-        .as_ref()
-        .is_some_and(|read| read.action().tool == catalog::DIAG);
-    let subject = match app.limits.subject(principal.subject_id, mode, diagnostic) {
+    let class = match request.read.as_ref().map(|read| read.action().tool) {
+        Some(catalog::DIAG) => ReadClass::Diagnostic,
+        Some(catalog::DEV_DIAG) => ReadClass::DevDiagnostic,
+        _ => ReadClass::General,
+    };
+    let subject = match app.limits.subject(principal.subject_id, mode, class) {
         Ok(permit) => permit,
         Err(delay) => return rate_limit(delay),
     };
@@ -376,6 +390,7 @@ async fn post_request(
                 mode,
                 subject: principal.subject_id,
                 admin: principal.admin,
+                dev: principal.admin && dev,
             });
         }
         protocol::Rpc::Discover => {}
@@ -469,6 +484,7 @@ struct ListScope {
     mode: Mode,
     subject: i64,
     admin: bool,
+    dev: bool,
 }
 
 struct ListCursor {
@@ -564,7 +580,7 @@ impl ServerHandler for Server {
                 .and_then(|request| request.cursor.as_deref()),
             now,
         )?;
-        let mut visible = self.catalog.tools_for(scope.admin).skip(start);
+        let mut visible = self.catalog.tools_for(scope.admin, scope.dev).skip(start);
         let tools = visible.by_ref().take(TOOLS_PER_PAGE).cloned().collect();
         let mut page = ListToolsResult::with_all_items(tools);
         page.next_cursor = visible
@@ -623,13 +639,19 @@ impl ServerHandler for Server {
                 status: StatusCode::GATEWAY_TIMEOUT, retry_after: None,
             })),
         };
+        let mut dev_counts = None;
         let (result, status, bytes) = match result.and_then(|(value, bytes)| {
-            let summary = if action.tool == catalog::DIAG {
-                Cow::Owned(
+            let summary = match action.tool {
+                catalog::DIAG => Cow::Owned(
                     diag::summary(action.name, value.data()).ok_or_else(Failure::bad_gateway)?,
-                )
-            } else {
-                Cow::Borrowed(action.summary())
+                ),
+                catalog::DEV_DIAG => {
+                    let summary = diag::dev::summary(action.name, value.data(), value.truncated())
+                        .ok_or_else(Failure::bad_gateway)?;
+                    dev_counts = Some((summary.entries, summary.omitted_lines));
+                    Cow::Owned(summary.text)
+                }
+                _ => Cow::Borrowed(action.summary()),
             };
             Ok((value, bytes, summary))
         }) {
@@ -647,10 +669,18 @@ impl ServerHandler for Server {
                 if let Some(delay) = failure.retry_after {
                     value["retry_after_s"] = json!(delay);
                 }
+                if action.tool == catalog::DEV_DIAG
+                    && failure.status == StatusCode::SERVICE_UNAVAILABLE
+                    && let Some(source) = diag::dev::Source::for_action(action.name)
+                {
+                    value["source"] = json!(source.name());
+                }
                 (CallToolResult::structured_error(value), failure.status, 0)
             }
         };
-        Audit::lock(&call.audit).complete_read(status, bytes);
+        let mut audit = Audit::lock(&call.audit);
+        audit.dev_counts = dev_counts;
+        audit.complete_read(status, bytes);
         Ok(result.into())
     }
 }
@@ -881,6 +911,7 @@ mod tests {
             mode: Mode::Ro,
             subject: 1,
             admin: false,
+            dev: false,
         };
         let now = Instant::now();
         let mut cursors = ListCursors::default();
@@ -964,6 +995,139 @@ mod tests {
             ),
             "Bearer fixture-token",
         )
+    }
+
+    #[tokio::test]
+    async fn dev_discovery_and_calls_require_each_gate_and_recheck_the_grant() {
+        async fn principal(State(gates): State<Arc<AtomicUsize>>) -> Json<Value> {
+            let gates = gates.load(Ordering::Relaxed);
+            Json(json!({
+                "subject_id": 1, "admin": gates & 1 != 0, "dev_allowed": gates & 2 != 0,
+            }))
+        }
+
+        let gates = Arc::new(AtomicUsize::new(3));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let activity = get({
+            let hits = hits.clone();
+            move |request: Request| {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    let mut value = json!({
+                        "data": {
+                            "as_of": "2026-12-26T00:00:00Z",
+                            "sources": [{
+                                "name": "postgresql_dev", "state": "fresh",
+                                "observed_at": "2026-12-26T00:00:00Z",
+                            }],
+                            "partial": true,
+                            "result": {"items": [{
+                                "state": "idle", "wait_type": "Client", "duration_bucket": "<1s",
+                                "session_count": 2,
+                            }]},
+                        },
+                        "truncated": false,
+                        "trace_id": request.headers()["x-request-id"].to_str().expect("trace"),
+                    });
+                    if request.uri().query() == Some("page_limit=1") {
+                        value["data"]["result"]["items"][0]["query"] = json!("private marker");
+                    }
+                    Json(value)
+                }
+            }
+        });
+        let fixture = serve(
+            Router::new()
+                .route("/internal/mcp/v1/ro/principal", get(principal))
+                .route("/internal/mcp/v1/rw/principal", get(principal))
+                .route(
+                    "/internal/mcp/v1/ro/read/obsr_diag_dev_read/pg_activity",
+                    activity.clone(),
+                )
+                .route(
+                    "/internal/mcp/v1/rw/read/obsr_diag_dev_read/pg_activity",
+                    activity,
+                )
+                .route(
+                    "/internal/mcp/v1/ro/read/obsr_diag_dev_read/pg_locks",
+                    get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                )
+                .with_state(gates.clone()),
+        )
+        .await;
+
+        let list =
+            |params| authenticated(sdk_request("tools/list", params), "Bearer fixture-token");
+        let call = |uri: &str, arguments| {
+            let mut request = authenticated(
+                sdk_request(
+                    "tools/call",
+                    json!({"name": catalog::DEV_DIAG, "arguments": arguments}),
+                ),
+                "Bearer fixture-token",
+            );
+            *request.uri_mut() = uri.parse().expect("MCP endpoint");
+            request
+        };
+        let includes_dev = |reply: &Value| {
+            reply["result"]["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .any(|tool| tool["name"] == catalog::DEV_DIAG)
+        };
+
+        for (enabled, flags) in [(false, 3), (true, 1), (true, 2)] {
+            gates.store(flags, Ordering::Relaxed);
+            let app = router_with_dev_debug(fixture.config(), enabled).expect("MCP fixture");
+            assert!(!includes_dev(&json_rpc(&app, list(json!({}))).await));
+            for uri in ["/", "/readonly"] {
+                let hidden = json_rpc(&app, call(uri, json!({"action": "pg_activity"}))).await;
+                assert_eq!(hidden["error"]["code"], -32602);
+            }
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        gates.store(3, Ordering::Relaxed);
+        let app = router_with_dev_debug(fixture.config(), true).expect("MCP fixture");
+        let page = json_rpc(&app, list(json!({}))).await;
+        assert!(includes_dev(&page));
+        for uri in ["/", "/readonly"] {
+            let result = json_rpc(&app, call(uri, json!({"action": "pg_activity"}))).await;
+            assert_eq!(
+                result["result"]["structuredContent"]["data"]["result"]["items"][0]["session_count"],
+                2
+            );
+        }
+        let malformed = json_rpc(
+            &app,
+            call(
+                "/readonly",
+                json!({"action": "pg_activity", "page_limit": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            malformed["result"]["structuredContent"]["upstream_status"],
+            502
+        );
+        assert!(!malformed.to_string().contains("private marker"));
+        let unavailable = json_rpc(&app, call("/readonly", json!({"action": "pg_locks"}))).await;
+        let error = &unavailable["result"]["structuredContent"];
+        assert_eq!(error["upstream_status"], 503);
+        assert_eq!(error["code"], "unavailable");
+        assert_eq!(error["source"], "postgresql_dev");
+
+        gates.store(1, Ordering::Relaxed);
+        let cursor = page["result"]["nextCursor"].as_str().expect("next page");
+        assert_eq!(
+            json_rpc(&app, list(json!({"cursor": cursor}))).await["error"]["code"],
+            -32602
+        );
+        let downgraded = json_rpc(&app, call("/readonly", json!({"action": "pg_activity"}))).await;
+        assert_eq!(downgraded["error"]["code"], -32602);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

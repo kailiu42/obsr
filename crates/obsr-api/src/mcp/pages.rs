@@ -24,6 +24,8 @@ const MAX_PAGE_INPUT: usize = 4 * 1024 * 1024;
 const MAX_TOKEN: usize = 12 * 1024;
 const DATA_LIMIT: usize = 64 * 1024;
 const RESPONSE_LIMIT: usize = DATA_LIMIT + 4 * 1024;
+// The 64 KiB sanitized log can double in size when JSON escapes quotes and backslashes.
+const DEV_LOG_RESPONSE_LIMIT: usize = 2 * DATA_LIMIT + 4 * 1024;
 const TTL_SECONDS: i64 = 15 * 60;
 const VERSION: u8 = 1;
 const KEY_ID_LEN: usize = 8;
@@ -204,13 +206,31 @@ struct Cursor {
     position: usize,
 }
 
+pub(super) struct NativePage {
+    pub(super) status: StatusCode,
+    pub(super) data: Value,
+    pub(super) boundary: Option<String>,
+    pub(super) truncated: bool,
+}
+
+impl From<(StatusCode, Value, Option<String>)> for NativePage {
+    fn from((status, data, boundary): (StatusCode, Value, Option<String>)) -> Self {
+        Self {
+            status,
+            data,
+            boundary,
+            truncated: false,
+        }
+    }
+}
+
 pub(super) async fn execute_native<F>(
     request: ReadRequest<'_>,
     keys: &Keys,
     fetch: impl FnOnce(usize, Option<String>) -> F,
 ) -> Result<Response, StatusCode>
 where
-    F: Future<Output = Result<(StatusCode, Value, Option<String>), StatusCode>>,
+    F: Future<Output = Result<NativePage, StatusCode>>,
 {
     let invalid = StatusCode::BAD_REQUEST;
     // `offset` is an action-specific log filter for failures, not a download argument.
@@ -232,12 +252,25 @@ where
         .map(|encoded| keys.open::<String>(&request, Purpose::Native, encoded, now))
         .transpose()?
         .map(|token| token.state);
-    let (status, data, next_boundary) = fetch(limit, boundary).await?;
-    let next = next_boundary
+    let page = fetch(limit, boundary).await?;
+    let next = page
+        .boundary
         .map(|boundary| keys.seal(&request, Purpose::Native, &boundary, now))
         .transpose()?;
-    let mut response = envelope(data, None, next.as_deref(), next.is_some(), request.trace)?;
-    *response.status_mut() = status;
+    let budget = if (request.tool, request.action) == ("obsr_diag_dev_read", "container_log") {
+        DEV_LOG_RESPONSE_LIMIT
+    } else {
+        RESPONSE_LIMIT
+    };
+    let mut response = bounded_envelope(
+        page.data,
+        None,
+        next.as_deref(),
+        page.truncated || next.is_some(),
+        request.trace,
+        budget,
+    )?;
+    *response.status_mut() = page.status;
     Ok(response)
 }
 
@@ -577,9 +610,27 @@ pub(super) fn envelope(
     truncated: bool,
     trace_id: Uuid,
 ) -> Result<Response, StatusCode> {
+    bounded_envelope(
+        data,
+        revision,
+        next_cursor,
+        truncated,
+        trace_id,
+        RESPONSE_LIMIT,
+    )
+}
+
+fn bounded_envelope(
+    data: impl Serialize,
+    revision: Option<&str>,
+    next_cursor: Option<&str>,
+    truncated: bool,
+    trace_id: Uuid,
+    budget: usize,
+) -> Result<Response, StatusCode> {
     let mut bytes = Bounded {
         bytes: Vec::new(),
-        budget: Budget(RESPONSE_LIMIT),
+        budget: Budget(budget),
     };
     let mut trace_buffer = Uuid::encode_buffer();
     serde_json::to_writer(
@@ -666,7 +717,7 @@ mod tests {
         let first = execute_native(request(&params), &keys, |limit, boundary| async move {
             assert_eq!(limit, 25);
             assert_eq!(boundary, None);
-            Ok((StatusCode::OK, json!({"first": 1}), Some("2".into())))
+            Ok((StatusCode::OK, json!({"first": 1}), Some("2".into())).into())
         })
         .await
         .expect("first page");
@@ -679,7 +730,7 @@ mod tests {
         let next = execute_native(request(&params), &keys, |limit, boundary| async move {
             assert_eq!(limit, 1);
             assert_eq!(boundary.as_deref(), Some("2"));
-            Ok((StatusCode::OK, json!({"second": 2}), None))
+            Ok((StatusCode::OK, json!({"second": 2}), None).into())
         })
         .await
         .expect("second page");
@@ -750,6 +801,47 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
+    }
+
+    #[tokio::test]
+    async fn only_dev_logs_allow_json_expansion_of_the_full_log_budget() {
+        let keys = Keys::new(&[[1; 32]]).expect("keys");
+        let params = BTreeMap::new();
+        let fetch = |_, _| async {
+            Ok(NativePage {
+                status: StatusCode::OK,
+                data: json!({"lines": ["\"".repeat(DATA_LIMIT)]}),
+                boundary: None,
+                truncated: true,
+            })
+        };
+        let log = ReadRequest {
+            tool: "obsr_diag_dev_read",
+            action: "container_log",
+            ..request(&params)
+        };
+        let response = execute_native(log, &keys, fetch)
+            .await
+            .expect("serialize full log");
+        let body = to_bytes(response.into_body(), DEV_LOG_RESPONSE_LIMIT)
+            .await
+            .expect("bounded dev log envelope");
+        let decoded: Value = serde_json::from_slice(&body).expect("JSON envelope");
+        assert_eq!(
+            decoded["data"]["lines"][0]
+                .as_str()
+                .expect("log line")
+                .len(),
+            DATA_LIMIT
+        );
+        assert_eq!(decoded["truncated"], true);
+        assert!(decoded.get("next_cursor").is_none());
+        assert_eq!(
+            execute_native(request(&params), &keys, fetch)
+                .await
+                .expect_err("normal response cap"),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        );
     }
 
     fn text(body: impl Into<Body>) -> Response {

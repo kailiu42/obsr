@@ -33,6 +33,12 @@ obsr_build_read	results_binaries	page	/build/{project}/_result?view=binarylist	r
 obsr_build_read	results_get	page	/build/{project}/_result	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
 obsr_build_read	results_summary	page	/build/{project}/_result?view=summary	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
 obsr_build_read	results_versions	page	/build/{project}/_result?view=versrel	repository[],arch[],package[],code[],lastbuild,multibuild,locallink
+obsr_diag_dev_read	container_log	native	@dev_container_log	namespace,pod,pod_uid,container,previous
+obsr_diag_dev_read	events	native	@dev_events	namespace,pod_uid
+obsr_diag_dev_read	pg_activity	native	@dev_pg_activity	
+obsr_diag_dev_read	pg_backlog	native	@dev_pg_backlog	
+obsr_diag_dev_read	pg_locks	native	@dev_pg_locks	
+obsr_diag_dev_read	pods	native	@dev_pods	namespace,pod_uid
 obsr_diag_read	daemons	native	@diag_daemons	role
 obsr_diag_read	dispatcher_queue	native	@diag_dispatcher_queue	arch,pool,job_id
 obsr_diag_read	failures	native	@diag_failures	job_id,attempt,offset,q

@@ -2,6 +2,8 @@
 mod backend;
 #[path = "mcp/bridge.rs"]
 mod bridge;
+#[path = "mcp/dev_diagnostics.rs"]
+mod dev_diagnostics;
 #[path = "mcp/diagnostics.rs"]
 mod diagnostics;
 
@@ -98,6 +100,16 @@ impl Fixture {
         redis: Option<Redis>,
         configure: impl FnOnce(Api, &TestDb) -> Api,
     ) -> Self {
+        Self::start_with_config(db, real_source, redis, "", configure).await
+    }
+
+    async fn start_with_config(
+        db: TestDb,
+        real_source: bool,
+        redis: Option<Redis>,
+        mcp_yaml: &str,
+        configure: impl FnOnce(Api, &TestDb) -> Api,
+    ) -> Self {
         let key = signing_key();
         let (idp, issuer) = idp(&key).await;
         let tls = TlsFiles::new();
@@ -144,9 +156,14 @@ impl Fixture {
             },
         );
         let api = configure(
-            Api::new(&tls.config(&issuer), pool.clone(), redis, sources.clone())
-                .expect("assemble API")
-                .with_layers(sources),
+            Api::new(
+                &tls.config(&issuer, mcp_yaml),
+                pool.clone(),
+                redis,
+                sources.clone(),
+            )
+            .expect("assemble API")
+            .with_layers(sources),
             &db,
         );
         let listener = api
@@ -908,7 +925,7 @@ impl TlsFiles {
         }
     }
 
-    fn config(&self, issuer: &str) -> ApiConfig {
+    fn config(&self, issuer: &str, mcp_yaml: &str) -> ApiConfig {
         let file = self.dir.path().join("api.yaml");
         let cursor_keys = self.dir.path().join("cursor.keys");
         fs::write(&cursor_keys, BASE64_STANDARD.encode([0xC2; 32])).expect("write fake cursor key");
@@ -942,7 +959,7 @@ mcp:
   key_file: '{}'
   client_ca_file: '{}'
   cursor_keys_file: '{}'
-",
+{mcp_yaml}",
                 self.dir.path().join("server.pem").display(),
                 self.dir.path().join("server-key.pem").display(),
                 self.dir.path().join("client-ca.pem").display(),

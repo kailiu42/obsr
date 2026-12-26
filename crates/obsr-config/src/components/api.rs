@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ipnet::IpNet;
-use obsr_model::types::Arch;
+use obsr_model::types::{Arch, Login};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use url::{Host, Url};
@@ -17,6 +17,7 @@ use crate::{
         ApiOidcConfig, DatabaseConfig, LogConfig, ProbesConfig, PublicConfig, RedisConfig,
         TriggerTokenMaterials, TriggerTokensConfig,
         key_ring::{KEY_LEN, KeyRing, KeyRingError, decode_ring, session_key_materials},
+        names::{DNS_LABEL_PATTERN, is_dns_label},
         validate_http_endpoint,
     },
 };
@@ -159,20 +160,92 @@ pub struct McpConfig {
     pub client_ca_file: PathBuf,
     /// HTTPS origin for MCP audiences, with an optional port and root slash.
     #[serde(rename = "resource", deserialize_with = "deserialize_mcp_audience")]
-    #[schemars(
-        with = "Url",
-        regex(pattern = r"^[Hh][Tt][Tt][Pp][Ss]://[^/?#@\\%\s]+/?$")
-    )]
+    #[schemars(with = "Url", regex(pattern = HTTPS_ORIGIN_PATTERN))]
     read_only_audience: String,
     /// Private key ring file shared by API replicas for MCP cursors and download handles.
     /// Must not reuse Web UI session or operation token keys.
     #[serde(rename = "cursor_keys_file", alias = "cursor_keys")]
     #[schemars(with = "Option<PrivateFileSecret>")]
     cursor_keys: Option<CursorKeyFile>,
+    /// Read-only diagnostics for explicitly opted-in development and test deployments.
+    pub dev_debug: Option<McpDevDebugConfig>,
+}
+
+/// Sources and grants for development diagnostics.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct McpDevDebugConfig {
+    /// OBS logins eligible for diagnostics when they also have native Admin privileges.
+    #[schemars(
+        with = "Vec<String>",
+        length(min = 1),
+        extend(
+            "uniqueItems" = true,
+            "items" = {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 100,
+                "pattern": r#"^[A-Za-z0-9_ $^.#*+&'"-]+$"#,
+                "not": {"pattern": "^ +$"}
+            }
+        )
+    )]
+    pub grants: Vec<Login>,
+    /// Scope and projected credentials for Kubernetes reads.
+    pub kubernetes: McpDevKubernetesConfig,
+    /// Credentials for the dedicated diagnostic PostgreSQL role.
+    pub database: McpDevDatabaseConfig,
+}
+
+/// Kubernetes settings for development diagnostics.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct McpDevKubernetesConfig {
+    /// Namespaces in which diagnostic reads are allowed.
+    #[schemars(
+        length(min = 1),
+        extend(
+            "uniqueItems" = true,
+            "items" = {"type": "string", "pattern": DNS_LABEL_PATTERN}
+        )
+    )]
+    pub namespaces: Vec<String>,
+    /// Release label identifying source-service Jobs.
+    #[schemars(regex(pattern = KUBE_LABEL_VALUE_PATTERN))]
+    pub release: String,
+    /// Owner label identifying build Jobs. Omit when build diagnostics are not needed.
+    #[schemars(regex(pattern = DNS_LABEL_PATTERN))]
+    pub build_owner: Option<String>,
+    /// File containing the projected Kubernetes API token.
+    #[schemars(length(min = 1))]
+    pub token_file: PathBuf,
+    /// File containing the projected Kubernetes API CA.
+    #[schemars(length(min = 1))]
+    pub ca_file: PathBuf,
+    /// HTTPS Kubernetes API origin override for testing.
+    #[schemars(regex(pattern = HTTPS_ORIGIN_PATTERN))]
+    pub api_url: Option<Url>,
+}
+
+/// Credentials for an isolated PostgreSQL role limited to diagnostic views.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct McpDevDatabaseConfig {
+    /// Database role name; must differ from the main API role.
+    #[schemars(length(min = 1))]
+    pub username: String,
+    /// File containing the diagnostic role's password.
+    #[schemars(length(min = 1))]
+    pub password_file: PathBuf,
 }
 
 const READ_ONLY_PATH: &str = "/readonly";
 const CURSOR_KEYS_PATH: &str = "mcp.cursor_keys_file";
+const HTTPS_ORIGIN_PATTERN: &str = r"^[Hh][Tt][Tt][Pp][Ss]://[^/?#@\\%\s]+/?$";
+const KUBE_LABEL_VALUE_PATTERN: &str = "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$";
 
 /// Loaded MCP cursor keys, in file order. Treat the key bytes as confidential.
 /// The decoded keys are cleared when the last owner drops them.
@@ -267,6 +340,107 @@ impl Validate for McpConfig {
                 .is_some_and(|name| name.trim().is_empty())
             {
                 issues.add(path, "must not be blank");
+            }
+        }
+        if let Some(dev_debug) = &self.dev_debug {
+            dev_debug.validate(issues);
+        }
+    }
+}
+
+impl Validate for McpDevDebugConfig {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        if self.grants.is_empty() {
+            issues.add("mcp.dev_debug.grants", "must contain at least one login");
+        } else {
+            let mut seen = BTreeSet::new();
+            if self.grants.iter().any(|grant| !seen.insert(grant)) {
+                issues.add("mcp.dev_debug.grants", "must not contain duplicate logins");
+            }
+        }
+
+        let kube = &self.kubernetes;
+        if kube.namespaces.is_empty() {
+            issues.add(
+                "mcp.dev_debug.kubernetes.namespaces",
+                "must contain at least one namespace",
+            );
+        } else {
+            let mut seen = BTreeSet::new();
+            for namespace in &kube.namespaces {
+                if !is_dns_label(namespace) {
+                    issues.add(
+                        "mcp.dev_debug.kubernetes.namespaces",
+                        "namespaces must be DNS-1123 labels",
+                    );
+                    break;
+                }
+                if !seen.insert(namespace) {
+                    issues.add(
+                        "mcp.dev_debug.kubernetes.namespaces",
+                        "must not contain duplicate namespaces",
+                    );
+                    break;
+                }
+            }
+        }
+        let release = kube.release.as_bytes();
+        if !(1..=63).contains(&release.len())
+            || !release[0].is_ascii_alphanumeric()
+            || !release[release.len() - 1].is_ascii_alphanumeric()
+            || !release
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+        {
+            issues.add(
+                "mcp.dev_debug.kubernetes.release",
+                "must be a nonempty Kubernetes label value",
+            );
+        }
+        if kube
+            .build_owner
+            .as_deref()
+            .is_some_and(|owner| !is_dns_label(owner))
+        {
+            issues.add(
+                "mcp.dev_debug.kubernetes.build_owner",
+                "must be a DNS-1123 label",
+            );
+        }
+        if kube.api_url.as_ref().is_some_and(|url| {
+            url.scheme() != "https"
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+        }) {
+            issues.add(
+                "mcp.dev_debug.kubernetes.api_url",
+                "must be an HTTPS origin without credentials",
+            );
+        }
+        let database = &self.database;
+        if database.username.trim().is_empty() || database.username.contains('\0') {
+            issues.add(
+                "mcp.dev_debug.database.username",
+                "must not be blank or contain a null byte",
+            );
+        }
+        let files = [
+            ("mcp.dev_debug.kubernetes.token_file", &kube.token_file),
+            ("mcp.dev_debug.kubernetes.ca_file", &kube.ca_file),
+            (
+                "mcp.dev_debug.database.password_file",
+                &database.password_file,
+            ),
+        ];
+        for (index, &(path, file)) in files.iter().enumerate() {
+            if file.as_os_str().as_encoded_bytes().trim_ascii().is_empty() {
+                issues.add(path, "must not be blank");
+            } else if files[..index].iter().any(|&(_, prior)| prior == file) {
+                issues.add(path, "must use a separate diagnostic credential file");
             }
         }
     }
@@ -476,6 +650,73 @@ impl Default for OwnerSearchLimits {
             max_fact_rows: NonZeroU32::new(50_000).expect("fact row limit is nonzero"),
             max_projects: NonZeroU32::new(1_000).expect("project limit is nonzero"),
             max_package_lookups: NonZeroU32::new(2_000).expect("package lookup limit is nonzero"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn dev_debug() -> Value {
+        json!({
+            "grants": ["Developers Admin", "test-admin"],
+            "kubernetes": {
+                "namespaces": ["builds", "source-jobs"],
+                "release": "test.release",
+                "build_owner": "test-worker",
+                "token_file": "/projected/kube/token",
+                "ca_file": "/projected/kube/ca.crt",
+                "api_url": "https://kube.test:8443",
+            },
+            "database": {
+                "username": "obsr_dev_diagnostics",
+                "password_file": "/projected/database/password",
+            }
+        })
+    }
+
+    #[test]
+    fn dev_debug_validates_without_reading_projected_credentials() {
+        let config: McpDevDebugConfig = serde_json::from_value(dev_debug()).expect("dev config");
+        let mut issues = ValidationIssues::default();
+        config.validate(&mut issues);
+        assert!(issues.entries.is_empty(), "{issues:?}");
+
+        let mut invalid = dev_debug();
+        invalid["grants"] = json!(["not/a/login"]);
+        assert!(serde_json::from_value::<McpDevDebugConfig>(invalid).is_err());
+    }
+
+    #[test]
+    fn dev_debug_rejects_invalid_scope_and_credential_paths() {
+        for (pointer, replacement) in [
+            ("/grants", json!([])),
+            ("/grants", json!(["test-admin", "test-admin"])),
+            ("/kubernetes/namespaces", json!([])),
+            ("/kubernetes/namespaces", json!(["builds", "builds"])),
+            ("/kubernetes/namespaces", json!(["kube.system"])),
+            ("/kubernetes/release", json!("release/other")),
+            ("/kubernetes/build_owner", json!("")),
+            ("/kubernetes/token_file", json!(" ")),
+            ("/kubernetes/ca_file", json!("/projected/kube/token")),
+            ("/kubernetes/api_url", json!("http://kube.test")),
+            ("/kubernetes/api_url", json!("https://user@kube.test")),
+            ("/database/username", json!(" ")),
+            ("/database/password_file", json!("/projected/kube/token")),
+        ] {
+            let mut value = dev_debug();
+            *value.pointer_mut(pointer).expect("fixture field") = replacement;
+            let config: McpDevDebugConfig = serde_json::from_value(value).expect("shape is valid");
+            let mut issues = ValidationIssues::default();
+            config.validate(&mut issues);
+            let expected = format!("mcp.dev_debug{}", pointer.replace('/', "."));
+            assert!(
+                matches!(&issues.entries[..], [(path, _)] if *path == expected),
+                "{pointer}: {issues:?}"
+            );
         }
     }
 }

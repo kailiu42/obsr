@@ -193,6 +193,21 @@ tests:
     values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
     asserts:
       - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: mcp.dev_debug
+          value:
+            grants: [ci-dev-admin]
+            kubernetes:
+              namespaces: [ci-builds, ci-builds-extra]
+              release: check
+              token_file: /var/run/secrets/obsr/dev-debug-kube/token
+              ca_file: /var/run/secrets/obsr/dev-debug-kube/ca.crt
+            database:
+              username: obsr_dev_diagnostics
+              password_file: /etc/obsr/secrets/dev-debug-database/password
+        template: templates/api/configmap.yaml
+      - equal:
           path: spec.template.spec.containers[0].env
           value:
             - {name: OBSR_DEPLOY_ENVIRONMENT, value: test}
@@ -226,6 +241,48 @@ tests:
               secretName: ci-mcp-debug-db
               defaultMode: 288
               items: [{key: password, path: password}]
+        template: templates/api/deployment.yaml
+
+  - it: uses the enabled Pod worker owner and custom diagnostic database role
+    templates: [templates/api/configmap.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml, ../ci/pod-worker-values.yaml]
+    capabilities:
+      majorVersion: 1
+      minorVersion: 36
+    set:
+      mcp.devDebug.database.username: developer_diagnostics
+      networkPolicy.egress.enabled: false
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: mcp.dev_debug.kubernetes.build_owner
+          value: ci-pod-build
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: mcp.dev_debug.database.username
+          value: developer_diagnostics
+
+  - it: does not configure diagnostics when opted out even with grants and a Secret
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
+    set:
+      mcp.devDebug.enabled: false
+    asserts:
+      - notExists:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: mcp.dev_debug
+        template: templates/api/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: dev-debug-kube}
+          any: true
+        template: templates/api/deployment.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: dev-debug-database}
+          any: true
         template: templates/api/deployment.yaml
 
   - it: uses the API and admin listeners with restricted Pods and kubelet probes

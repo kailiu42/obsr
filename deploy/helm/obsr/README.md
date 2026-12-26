@@ -739,14 +739,24 @@ If `networkPolicy.enabled=false`, install equivalent external policies,
 especially the MCP-only allowlist for API port 8443.
 
 For development diagnostics, opt in with `mcp.devDebug.enabled=true`, set
-`global.environment` to `dev` or `test`, list the build namespaces in
-`mcp.devDebug.namespaces`, and supply the diagnostic database role's password
-in `mcp.devDebug.database.existingSecret` (key `password` by default).
+`global.environment` to `dev` or `test`, and list the dedicated Job namespaces in
+`mcp.devDebug.namespaces`. List eligible OBS logins in `mcp.devDebug.grants`:
+each caller also needs the native Admin role. Set
+`mcp.devDebug.database.username` if the dedicated PostgreSQL role is not named
+`obsr_dev_diagnostics`. Grant that role read access only to the diagnostic
+views, not the application tables, and supply its own password in
+`mcp.devDebug.database.existingSecret` (key `password` by default). Do not
+reuse the main API database role or credentials.
 The chart grants the API ServiceAccount read-only access to Pods, Pod logs,
 and Events in those namespaces, not in the release namespace or `kube-system`.
-When global egress is restricted, explicitly allow the API to reach the
-Kubernetes API and the diagnostic database. The MCP workload has no Kubernetes
-credentials or RBAC grant.
+Diagnostics include only source-service Jobs labeled for this release and,
+when `podWorker.enabled=true`, build Jobs labeled for that worker's owner.
+With `networkPolicy.egress.enabled=true`, add the Kubernetes API endpoint
+and TCP port to `networkPolicy.allow.api.egress`. Use a specific peer such as
+an endpoint `/32` or `/128`, using the address and port your CNI sees after
+Service DNAT if it enforces policy there. Keep the API's existing PostgreSQL
+egress; the diagnostics role uses the same database endpoint. The MCP
+workload does not need Kubernetes API egress, credentials, or RBAC.
 
 Start with `mcp.endpoints=readonly` (the default), which serves `/readonly` and
 `/.well-known/oauth-protected-resource/readonly`. Set `mcp.endpoints=both`

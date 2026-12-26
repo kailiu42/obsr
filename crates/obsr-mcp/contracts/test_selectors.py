@@ -67,3 +67,19 @@ class SelectorGateTests(unittest.TestCase):
         contract["diagnostics"]["GET /admin/debug/v1/failures"]["query_keys"].remove("offset")
         with self.assertRaisesRegex(ValueError, "query keys do not match the diagnostics contract"):
             verify.verify_dispatch(contract)
+
+    def test_exposed_dev_diagnostic_requires_dev_gate_and_permission(self):
+        route = "GET /admin/debug/v1/dev/pg/activity"
+        for field, value in (
+            ("tool", "obsr_diag_read"),
+            ("permission", "instance_admin"),
+            ("permission", "authenticated_principal"),
+        ):
+            with self.subTest(field=field, value=value):
+                contract = self.load(self.path)
+                contract["diagnostics"][route][field] = value
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "dev_only tool and instance_admin_dev_grant_and_source_readiness permission",
+                ):
+                    verify.verify_dispatch(contract)

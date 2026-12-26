@@ -12,6 +12,7 @@ use crate::upstream::About;
 #[cfg(test)]
 pub(crate) const INSTANCE: &str = "obsr_instance_read";
 pub(crate) const DIAG: &str = "obsr_diag_read";
+pub(crate) const DEV_DIAG: &str = "obsr_diag_dev_read";
 const MANIFEST: &str = include_str!("../contracts/v1/reads.tsv");
 const TEXT_BUDGET: usize = 16 * 1024;
 const SCHEMA: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -37,6 +38,10 @@ enum Kind {
     List,
     Number { min: u64, max: Option<u64> },
     Encoding,
+    Boolean,
+    KubeLabel,
+    KubeName,
+    KubeUid,
 }
 
 impl Kind {
@@ -54,6 +59,18 @@ impl Kind {
                 schema
             }
             Self::Encoding => json!({"type": "string", "enum": ["base64", "utf8"]}),
+            Self::Boolean => json!({"type": "boolean"}),
+            Self::KubeLabel => json!({
+                "type": "string", "maxLength": 63,
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+            }),
+            Self::KubeName => json!({
+                "type": "string", "maxLength": 253,
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$",
+            }),
+            Self::KubeUid => json!({
+                "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9-]+$",
+            }),
         }
     }
 
@@ -89,12 +106,37 @@ impl Kind {
                 .as_str()
                 .filter(|s| matches!(*s, "base64" | "utf8"))
                 .map(str::to_owned),
+            Self::Boolean => value.as_bool().map(|value| value.to_string()),
+            Self::KubeLabel => value.as_str().filter(|s| kube_label(s)).map(str::to_owned),
+            Self::KubeName => value.as_str().filter(|s| kube_name(s)).map(str::to_owned),
+            Self::KubeUid => value.as_str().filter(|s| kube_uid(s)).map(str::to_owned),
         }
     }
 }
 
 fn bounded(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_STRING && !value.contains('\0')
+}
+
+fn kube_label(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    bytes.len() <= 63
+        && bytes.first().is_some_and(alnum)
+        && bytes.last().is_some_and(alnum)
+        && bytes.iter().all(|b| alnum(b) || *b == b'-')
+}
+
+pub(crate) fn kube_name(value: &str) -> bool {
+    value.len() <= 253 && value.split('.').all(kube_label)
+}
+
+pub(crate) fn kube_uid(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,7 +152,7 @@ impl Profile {
         matches!(self, Self::Download | Self::Dynamic)
     }
 
-    fn fields(self) -> impl Iterator<Item = (&'static str, Kind)> {
+    fn fields(self, tool: &str, action: &str) -> impl Iterator<Item = (&'static str, Kind)> {
         const fn page_fields(max: u64) -> [(&'static str, Kind); 2] {
             [
                 ("cursor", Kind::Opaque),
@@ -139,6 +181,10 @@ impl Profile {
         ];
         let (page, download) = match self {
             Self::Page => (PAGE, &[][..]),
+            Self::Native if tool == DEV_DIAG && action == "container_log" => (&[][..], &[][..]),
+            Self::Native if tool == DEV_DIAG && action.starts_with("pg_") => {
+                (&NATIVE[1..], &[][..])
+            }
             Self::Native => (NATIVE, &[][..]),
             Self::Download => (&[][..], DOWNLOAD),
             Self::Dynamic => (PAGE, DOWNLOAD),
@@ -251,12 +297,25 @@ impl Action {
                 self.query
                     .split(',')
                     .filter(|key| !key.is_empty())
-                    .map(|key| {
+                    .map(move |key| {
+                        if self.tool == DEV_DIAG {
+                            match key {
+                                "namespace" | "container" => return (key, Kind::KubeLabel),
+                                "pod" => return (key, Kind::KubeName),
+                                "pod_uid" => return (key, Kind::KubeUid),
+                                "previous" => return (key, Kind::Boolean),
+                                _ => {}
+                            }
+                        }
                         key.strip_suffix("[]")
                             .map_or((key, Kind::String), |key| (key, Kind::List))
                     }),
             )
-            .chain(self.profile.into_iter().flat_map(Profile::fields))
+            .chain(
+                self.profile
+                    .into_iter()
+                    .flat_map(move |profile| profile.fields(self.tool, self.name)),
+            )
     }
 
     pub(crate) const fn summary(self) -> &'static str {
@@ -269,12 +328,17 @@ impl Action {
         }
     }
 
+    fn requires(self, kind: Kind) -> bool {
+        matches!(kind, Kind::Path { .. } | Kind::KubeLabel | Kind::KubeName)
+            || (matches!(kind, Kind::KubeUid) && self.name == "container_log")
+    }
+
     fn input_schema(self) -> Value {
         let mut properties =
             JsonObject::from_iter([("action".into(), json!({"const": self.name}))]);
         let mut required = vec!["action"];
         for (name, kind) in self.fields() {
-            if matches!(kind, Kind::Path { .. }) {
+            if self.requires(kind) {
                 required.push(name);
             }
             properties.insert(name.into(), kind.schema());
@@ -313,7 +377,7 @@ fn path_parameter(segment: &str) -> Option<(&str, bool)> {
 pub(crate) struct Read {
     action: Action,
     query: Vec<(&'static str, String)>,
-    admin_only: bool,
+    gate: Gate,
 }
 
 impl std::fmt::Debug for Read {
@@ -334,15 +398,27 @@ impl Read {
         self.query.iter().map(|(key, value)| (*key, value.as_str()))
     }
 
-    pub(crate) const fn visible_to(&self, admin: bool) -> bool {
-        admin || !self.admin_only
+    pub(crate) const fn visible_to(&self, admin: bool, dev: bool) -> bool {
+        self.gate.permits(admin, dev)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gate {
+    admin_only: bool,
+    dev_only: bool,
+}
+
+impl Gate {
+    const fn permits(self, admin: bool, dev: bool) -> bool {
+        (!self.admin_only || admin) && (!self.dev_only || (admin && dev))
     }
 }
 
 struct ToolEntry {
     tool: Tool,
     actions: Vec<Action>,
-    admin_only: bool,
+    gate: Gate,
 }
 
 pub(crate) struct Catalog {
@@ -417,17 +493,20 @@ impl Catalog {
                 ToolEntry {
                     tool,
                     actions: entries,
-                    admin_only: name == DIAG,
+                    gate: Gate {
+                        admin_only: name == DIAG,
+                        dev_only: name == DEV_DIAG,
+                    },
                 },
             );
         }
         Ok(Self { tools })
     }
 
-    pub(crate) fn tools_for(&self, admin: bool) -> impl Iterator<Item = &Tool> {
+    pub(crate) fn tools_for(&self, admin: bool, dev: bool) -> impl Iterator<Item = &Tool> {
         self.tools
             .values()
-            .filter(move |entry| admin || !entry.admin_only)
+            .filter(move |entry| entry.gate.permits(admin, dev))
             .map(|entry| &entry.tool)
     }
 
@@ -452,14 +531,14 @@ impl Catalog {
         for (key, kind) in action.fields() {
             if let Some(value) = arguments.get(key) {
                 query.push((key, kind.encode(value)?));
-            } else if matches!(kind, Kind::Path { .. }) {
+            } else if action.requires(kind) {
                 return None;
             }
         }
         (query.len() + 1 == arguments.len()).then_some(Read {
             action,
             query,
-            admin_only: entry.admin_only,
+            gate: entry.gate,
         })
     }
 }
@@ -540,6 +619,50 @@ mod tests {
             json!({"action": "failures", "encoding": "base64"}),
         ] {
             assert!(resolve(&arguments).is_none(), "{arguments}");
+        }
+    }
+
+    #[test]
+    fn dev_actions_reject_missing_identity_and_fields_outside_the_action() {
+        let catalog = Catalog::new().expect("MCP catalog");
+        let resolve = |arguments: &Value| catalog.resolve(DEV_DIAG, arguments.as_object());
+        let log = json!({
+            "action": "container_log", "namespace": "builders", "pod": "build-123",
+            "pod_uid": "uid-1", "container": "build", "previous": false,
+        });
+        let read = resolve(&log).expect("log identity and boolean filter");
+        assert!(read.query().any(|field| field == ("previous", "false")));
+        for required in ["namespace", "pod", "pod_uid", "container"] {
+            let mut incomplete = log.clone();
+            incomplete
+                .as_object_mut()
+                .expect("tool arguments")
+                .remove(required);
+            assert!(resolve(&incomplete).is_none(), "{required}");
+        }
+        for (key, value) in [
+            ("previous", json!("false")),
+            ("namespace", json!("other/name")),
+            ("pod_uid", json!("uid,kind=Secret")),
+            ("cursor", json!("cursor")),
+            ("page_limit", json!(1)),
+            ("follow", json!(true)),
+        ] {
+            let mut invalid = log.clone();
+            invalid[key] = value;
+            assert!(resolve(&invalid).is_none(), "{key}");
+        }
+        assert!(resolve(&json!({"action": "pods", "namespace": "builders", "cursor": "next", "page_limit": 100})).is_some());
+        assert!(resolve(&json!({"action": "events"})).is_none());
+        for action in ["pg_activity", "pg_backlog", "pg_locks"] {
+            assert!(resolve(&json!({"action": action, "page_limit": 1})).is_some());
+            for (key, value) in [
+                ("sql", json!("SELECT 1")),
+                ("cursor", json!("next")),
+                ("pid", json!(1)),
+            ] {
+                assert!(resolve(&json!({"action": action, (key): value})).is_none());
+            }
         }
     }
 

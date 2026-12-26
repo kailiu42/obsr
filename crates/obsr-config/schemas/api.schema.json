@@ -449,6 +449,17 @@
           ],
           "description": "Private key ring file shared by API replicas for MCP cursors and download handles.\nMust not reuse Web UI session or operation token keys."
         },
+        "dev_debug": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpDevDebugConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Read-only diagnostics for explicitly opted-in development and test deployments."
+        },
         "key_file": {
           "description": "PEM private key for the server certificate.",
           "minLength": 1,
@@ -471,6 +482,117 @@
         "key_file",
         "client_ca_file",
         "resource"
+      ],
+      "type": "object"
+    },
+    "McpDevDatabaseConfig": {
+      "additionalProperties": false,
+      "description": "Credentials for an isolated PostgreSQL role limited to diagnostic views.",
+      "properties": {
+        "password_file": {
+          "description": "File containing the diagnostic role's password.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "username": {
+          "description": "Database role name; must differ from the main API role.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "username",
+        "password_file"
+      ],
+      "type": "object"
+    },
+    "McpDevDebugConfig": {
+      "additionalProperties": false,
+      "description": "Sources and grants for development diagnostics.",
+      "properties": {
+        "database": {
+          "$ref": "#/$defs/McpDevDatabaseConfig",
+          "description": "Credentials for the dedicated diagnostic PostgreSQL role."
+        },
+        "grants": {
+          "description": "OBS logins eligible for diagnostics when they also have native Admin privileges.",
+          "items": {
+            "maxLength": 100,
+            "minLength": 2,
+            "not": {
+              "pattern": "^ +$"
+            },
+            "pattern": "^[A-Za-z0-9_ $^.#*+&'\"-]+$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "kubernetes": {
+          "$ref": "#/$defs/McpDevKubernetesConfig",
+          "description": "Scope and projected credentials for Kubernetes reads."
+        }
+      },
+      "required": [
+        "grants",
+        "kubernetes",
+        "database"
+      ],
+      "type": "object"
+    },
+    "McpDevKubernetesConfig": {
+      "additionalProperties": false,
+      "description": "Kubernetes settings for development diagnostics.",
+      "properties": {
+        "api_url": {
+          "description": "HTTPS Kubernetes API origin override for testing.",
+          "format": "uri",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#@\\\\%\\s]+/?$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build_owner": {
+          "description": "Owner label identifying build Jobs. Omit when build diagnostics are not needed.",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ca_file": {
+          "description": "File containing the projected Kubernetes API CA.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "namespaces": {
+          "description": "Namespaces in which diagnostic reads are allowed.",
+          "items": {
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "release": {
+          "description": "Release label identifying source-service Jobs.",
+          "pattern": "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$",
+          "type": "string"
+        },
+        "token_file": {
+          "description": "File containing the projected Kubernetes API token.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "namespaces",
+        "release",
+        "token_file",
+        "ca_file"
       ],
       "type": "object"
     },
