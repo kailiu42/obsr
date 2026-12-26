@@ -7,8 +7,8 @@ use std::str::FromStr;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_model::service::ServiceMark;
 use obsr_model::types::{
-    BuildOutcome, FailureResolution, FileName, LeaseId, Login, Md5, MultibuildName, PackageName,
-    ProjectName, RepoName, ResourceTelemetry, Rev, Sha256, SrcMd5, VRev,
+    Attempt, BuildOutcome, FailureResolution, FileName, JobId, LeaseId, Login, Md5, MultibuildName,
+    PackageName, ProjectName, RepoName, ResourceTelemetry, Rev, Sha256, SrcMd5, VRev,
 };
 use obsr_model::yocto::YoctoBuildOutput;
 use obsr_proto::dataplane::MAX_RESULT_NAME_BYTES;
@@ -199,6 +199,51 @@ pub struct WipeRequest {
 pub struct WipeResponse {
     /// Current `:full` index generation, unchanged if no binaries were removed.
     pub generation: u64,
+}
+
+/// Maximum number of packages in a single guarded wipe request.
+pub const MAX_GUARDED_WIPE_PACKAGES: usize = 5000;
+
+/// Bounded JSON size for one complete guarded wipe and its response.
+pub const MAX_GUARDED_WIPE_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// The build attempt that produced a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultVersion {
+    /// Originating job.
+    pub job_id: JobId,
+    /// Attempt that produced the result.
+    pub attempt: Attempt,
+}
+
+/// A package and the exact result metadata it is safe to wipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardedWipePackage {
+    /// Package or individual multibuild flavor.
+    pub name: MultibuildName,
+    /// Expected last imported metadata version; `None` requires absence.
+    pub last: Option<ResultVersion>,
+    /// Expected successful metadata version; `None` requires absence.
+    pub success: Option<ResultVersion>,
+}
+
+/// Results to wipe only if the named target and result versions still match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardedWipeRequest {
+    /// Durable ID of the named repository.
+    pub repository_id: i64,
+    /// Packages to check, each listed once.
+    pub packages: Vec<GuardedWipePackage>,
+}
+
+/// Outcome of a guarded wipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardedWipeResponse {
+    /// Applied package names. Any requested name omitted here was stale.
+    pub applied: Vec<MultibuildName>,
 }
 
 /// Query flags for uploading files to a repository.

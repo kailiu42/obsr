@@ -2,7 +2,9 @@ use std::num::NonZeroU32;
 use std::pin::pin;
 
 use anyhow::{Context, Result};
-use obsr_backend::{BuildControl, BuildControlQuery, ResultQuery};
+use obsr_backend::{
+    BuildControl, BuildControlAction, BuildControlQuery, ControlExecution, ItemOutcome, ResultQuery,
+};
 use obsr_db::build::ReaperEpoch;
 use obsr_db::build::jobs::{BuildJobState, JobLease};
 use obsr_db::build::meta::{
@@ -14,8 +16,11 @@ use obsr_db::build::prpa_state::{
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository};
 use obsr_db::events::EventConsumer;
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
+use obsr_db::testing::expire_build_job_lease;
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus, notify};
-use obsr_model::events::{AbortMode, Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoWipeV1};
+use obsr_model::events::{
+    AbortMode, Event, EventPayload, RepoAbortV1, RepoAbortV3, RepoRebuildV1, RepoWipeV1,
+};
 use obsr_model::types::{PackageCode, RepoStateCode, WaitReason};
 use obsr_model::xml::result::{
     BuildRepoStatus, BuildStatus, RepositoryResult, ResultEntry, ResultList,
@@ -27,6 +32,404 @@ use super::*;
 
 const SOURCE: &str = "0123456789abcdef0123456789abcdef";
 const WIPE_PATH: &str = "/v1/repo/Factory/standard/x86_64/_wipe";
+
+#[tokio::test]
+async fn confirmed_job_control_never_adopts_a_replacement_job() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    let job_a = leader.enqueue(&fixture, &fixture.package, false, 1).await?;
+    let lease = claim(&fixture).await?;
+    let pool = fixture.db.db().pool();
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_started(&mut tx, lease).await?;
+    tx.commit().await?;
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.packages = vec![fixture.package.clone(), fixture.package.clone()];
+    let outbox = consumer::<RepoAbortV3>(&fixture).await?;
+    let count = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+        .fetch_one(pool)
+        .await?;
+    let abort = fixture
+        .backend
+        .preview(BuildControlAction::Abort, &query)
+        .await?;
+    let restart = fixture
+        .backend
+        .preview(BuildControlAction::Restart, &query)
+        .await?;
+    let sysrq = fixture
+        .backend
+        .preview(BuildControlAction::Sysrq("w".parse()?), &query)
+        .await?;
+    query.packages.pop();
+    assert_eq!(
+        serde_json::to_vec(&abort)?,
+        serde_json::to_vec(
+            &fixture
+                .backend
+                .preview(BuildControlAction::Abort, &query)
+                .await?
+        )?,
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(pool)
+            .await?,
+        count,
+    );
+    assert!(
+        shard
+            .received_requests()
+            .await
+            .context("recorded requests")?
+            .is_empty()
+    );
+
+    finish(&fixture, lease, &BuildOutcome::Failed).await?;
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_imported(&mut tx, lease.job).await?;
+    tx.commit().await?;
+    let job_b = leader.enqueue(&fixture, &fixture.package, false, 2).await?;
+    assert_ne!(job_a, job_b);
+    let b = claim(&fixture).await?;
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_started(&mut tx, b).await?;
+    tx.commit().await?;
+
+    let bus = PgWakeupBus::connect(fixture.db.db()).await?;
+    let mut dispatch = bus.subscribe(&[Topic::Dispatch]).await?;
+    for plan in [&abort, &restart, &sysrq] {
+        assert_eq!(
+            item_outcomes(fixture.backend.execute(plan).await?),
+            [[ItemOutcome::Stale]]
+        );
+    }
+    assert!(sysrq_hints(&fixture, &mut dispatch).await?.is_empty());
+    let mut conn = pool.acquire().await?;
+    let current = PgBuildJobs
+        .locate(&mut conn, job_b)
+        .await?
+        .context("replacement job")?;
+    assert_eq!(current.state, BuildJobState::Building);
+    assert!(current.cancel_mode.is_none());
+    drop(conn);
+
+    let plan = fixture
+        .backend
+        .preview(BuildControlAction::Restart, &query)
+        .await?;
+    assert_eq!(
+        item_outcomes(fixture.backend.execute(&plan).await?),
+        [[ItemOutcome::Accepted]]
+    );
+    let events = wait_for_events(&outbox).await?;
+    let [Event::RepoAbortV3(event)] = events.as_slice() else {
+        anyhow::bail!("only the newly confirmed job should be queued: {events:?}");
+    };
+    assert_eq!(event.jobs.len(), 1);
+    assert_eq!(event.jobs[0].job_id, job_b);
+    drop(dispatch);
+    drop(bus);
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_rebuild_does_not_widen_when_the_code_filter_changes() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    let enters = "enters".parse()?;
+    let leaves = "leaves".parse()?;
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Finished,
+            None,
+            false,
+            [
+                (&enters, PackageCode::Succeeded, None),
+                (&leaves, PackageCode::Failed, None),
+                (&fixture.package, PackageCode::Failed, None),
+            ],
+        )
+        .await?;
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.code = Some(PackageCode::Failed);
+    let plan = fixture
+        .backend
+        .preview(BuildControlAction::Rebuild, &query)
+        .await?;
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Finished,
+            None,
+            false,
+            [
+                (&enters, PackageCode::Failed, None),
+                (&leaves, PackageCode::Succeeded, None),
+                (&fixture.package, PackageCode::Failed, None),
+            ],
+        )
+        .await?;
+    assert_ne!(
+        plan,
+        fixture
+            .backend
+            .preview(BuildControlAction::Rebuild, &query)
+            .await?
+    );
+    let outbox = consumer::<RepoRebuildV1>(&fixture).await?;
+    assert_eq!(
+        item_outcomes(fixture.backend.execute(&plan).await?),
+        [[ItemOutcome::Stale, ItemOutcome::Applied]],
+    );
+    let events = wait_for_events(&outbox).await?;
+    let [Event::RepoRebuildV1(event)] = events.as_slice() else {
+        anyhow::bail!("only the remaining approved package should be rebuilt: {events:?}");
+    };
+    assert_eq!(event.package.as_ref(), Some(&fixture.package));
+    assert_eq!(event.repository_id, Some(fixture.target.repository_id));
+    assert!(event.code.is_none());
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_rebuild_rejects_recreated_targets_but_continues_other_targets() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let pool = fixture.db.db().pool();
+    let mut tx = pool.begin().await?;
+    let project = PgProjects
+        .get_by_name(&mut tx, fixture.prpa.project())
+        .await?
+        .context("fixture project")?;
+    let mut meta = PgProjects.load_meta(&mut tx, project.id).await?;
+    let mut other = meta.children.repositories[0].clone();
+    other.name = "unrelated".parse()?;
+    meta.children.repositories.push(other.clone());
+    PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+    tx.commit().await?;
+
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.packages = vec![fixture.package.clone()];
+    let plan = fixture
+        .backend
+        .preview(BuildControlAction::Rebuild, &query)
+        .await?;
+    let mut tx = pool.begin().await?;
+    let without = ProjectMetaSpec {
+        children: ProjectMetaChildren {
+            repositories: vec![other],
+            ..ProjectMetaChildren::default()
+        },
+        ..ProjectMetaSpec::default()
+    };
+    PgProjects
+        .replace_meta(&mut tx, project.id, &without)
+        .await?;
+    PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+    let replacement = resolve_target(&mut tx, &fixture.prpa)
+        .await?
+        .context("replacement repo")?;
+    assert_ne!(replacement.repository_id, fixture.target.repository_id);
+    tx.commit().await?;
+    assert_eq!(
+        item_outcomes(fixture.backend.execute(&plan).await?),
+        [[ItemOutcome::Stale], [ItemOutcome::Applied]],
+    );
+
+    let plan = fixture
+        .backend
+        .preview(BuildControlAction::Rebuild, &query)
+        .await?;
+    let mut tx = pool.begin().await?;
+    PgProjects.soft_delete(&mut tx, project.id).await?;
+    let replacement = PgProjects.create(&mut tx, fixture.prpa.project()).await?;
+    PgProjects
+        .replace_meta(&mut tx, replacement.id, &meta)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(
+        fixture.backend.execute(&plan).await?,
+        ControlExecution::Stale
+    );
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_rebuild_rejects_a_new_result_and_oversized_preview() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let pool = fixture.db.db().pool();
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.packages = vec![fixture.package.clone()];
+    let plan = fixture
+        .backend
+        .preview(BuildControlAction::Rebuild, &query)
+        .await?;
+
+    let job = fixture.commit_job().await;
+    let text = format!("{SOURCE}  {PACKAGE}\n");
+    let mut tx = pool.begin().await?;
+    PgBuildMeta
+        .put(
+            &mut tx,
+            &fixture.target,
+            &fixture.package,
+            &BuildMeta {
+                srcmd5: SOURCE.parse()?,
+                meta_md5: meta_md5(&text),
+                is_fake: false,
+                contents: BuildMetaContents::Inline(text),
+                job_id: job.id,
+                job_attempt: job.attempt,
+                consecutive_failures: 0,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    assert_eq!(
+        item_outcomes(fixture.backend.execute(&plan).await?),
+        [[ItemOutcome::Stale]]
+    );
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        PgBuildMeta
+            .get(&mut conn, &fixture.target, &fixture.package)
+            .await?
+            .context("new result retained")?
+            .metadata
+            .job_id,
+        job.id,
+    );
+    drop(conn);
+
+    query.packages = (0..5001)
+        .map(|i| format!("package-{i}").parse())
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        fixture
+            .backend
+            .preview(BuildControlAction::Rebuild, &query)
+            .await
+            .unwrap_err()
+            .kind(),
+        BackendErrorKind::PayloadTooLarge,
+    );
+    fixture.db.close().await;
+    Ok(())
+}
+
+fn item_outcomes(execution: ControlExecution) -> Vec<Vec<ItemOutcome>> {
+    match execution {
+        ControlExecution::Completed(reports) => {
+            reports.into_iter().map(|report| report.items).collect()
+        }
+        outcome => panic!("expected individual outcomes, got {outcome:?}"),
+    }
+}
+
+#[tokio::test]
+async fn confirmed_sysrq_does_not_retarget_a_new_attempt_of_the_same_job() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    let id = leader.enqueue(&fixture, &fixture.package, false, 1).await?;
+    let first = claim(&fixture).await?;
+    let db = fixture.db.db();
+    let mut tx = db.pool().begin().await?;
+    PgBuildJobs.mark_started(&mut tx, first).await?;
+    tx.commit().await?;
+    let action = BuildControlAction::Sysrq(" ".parse()?);
+    let query = BuildControlQuery::new(fixture.prpa.project().clone());
+    let old = fixture.backend.preview(action, &query).await?;
+    assert!(expire_build_job_lease(db.pool(), id).await?);
+    let reaper = LeaderElector::new(db)
+        .acquire(ReaperEpoch::ELECTION_NAME, "confirmed-sysrq")
+        .await?
+        .context("fixture reaper leadership")?;
+    let epoch = ReaperEpoch {
+        epoch: reaper.epoch(),
+    };
+    assert_eq!(
+        PgBuildJobQueue::new(db).requeue_expired(&epoch, 1).await?,
+        1
+    );
+    drop(reaper);
+    let second = claim(&fixture).await?;
+    assert_eq!(second.job.id, first.job.id);
+    assert_ne!(second.job.attempt, first.job.attempt);
+    let mut tx = db.pool().begin().await?;
+    PgBuildJobs.mark_started(&mut tx, second).await?;
+    tx.commit().await?;
+    let bus = PgWakeupBus::connect(db).await?;
+    let mut dispatch = bus.subscribe(&[Topic::Dispatch]).await?;
+
+    assert_eq!(
+        item_outcomes(fixture.backend.execute(&old).await?),
+        [[ItemOutcome::Stale]]
+    );
+    assert!(sysrq_hints(&fixture, &mut dispatch).await?.is_empty());
+    let new = fixture.backend.preview(action, &query).await?;
+    assert_eq!(
+        item_outcomes(fixture.backend.execute(&new).await?),
+        [[ItemOutcome::Accepted]]
+    );
+    assert_eq!(
+        sysrq_hints(&fixture, &mut dispatch).await?,
+        [format!("sysrq:{}:{}: ", id.get(), second.job.attempt.get())],
+    );
+    drop(dispatch);
+    drop(bus);
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_wipe_fails_closed_on_an_old_shard() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let guarded = "/v1/repo/Factory/standard/x86_64/_wipe-guarded";
+    Mock::given(method("POST"))
+        .and(path(guarded))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&shard)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(WIPE_PATH))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&shard)
+        .await;
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.packages = vec![fixture.package.clone()];
+    let plan = fixture
+        .backend
+        .preview(BuildControlAction::Wipe, &query)
+        .await?;
+    assert!(
+        shard
+            .received_requests()
+            .await
+            .context("recorded requests")?
+            .is_empty()
+    );
+    assert_eq!(
+        item_outcomes(fixture.backend.execute(&plan).await?),
+        [[ItemOutcome::Failed(BackendErrorKind::Unavailable)]],
+    );
+    fixture.db.close().await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn rebuild_clears_only_matching_last_metadata_and_emits_a_scoped_request() -> Result<()> {

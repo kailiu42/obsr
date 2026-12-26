@@ -39,7 +39,10 @@ mod saved;
 mod sysrq;
 mod waiting;
 mod yocto;
-pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants};
+pub use reads::{
+    ActiveJob, BuildingJob, ControlJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants,
+    control_jobs, lock_control_job,
+};
 pub use retry::RetryContext;
 pub use saved::{SavedBuildInfo, SavedBuildInfoSelector};
 pub use sysrq::{SysrqHint, notify_sysrq};
@@ -1303,7 +1306,16 @@ impl BuildJobRepository for PgBuildJobs {
         package: &MultibuildName,
         mode: CancelMode,
     ) -> Result<Option<PackageCancel>, BuildError> {
-        cancel_matching(tx, epoch, target, package, mode, CancelScope::Runnable).await
+        cancel_matching(
+            tx,
+            epoch,
+            target,
+            package,
+            None,
+            CancelScope::Runnable,
+            mode,
+        )
+        .await
     }
 
     async fn cancel_live_package(
@@ -1314,7 +1326,7 @@ impl BuildJobRepository for PgBuildJobs {
         package: &MultibuildName,
         mode: CancelMode,
     ) -> Result<Option<PackageCancel>, BuildError> {
-        cancel_matching(tx, epoch, target, package, mode, CancelScope::Live).await
+        cancel_matching(tx, epoch, target, package, None, CancelScope::Live, mode).await
     }
 
     async fn mark_started(
@@ -1690,9 +1702,33 @@ async fn settle_import(
     Ok(())
 }
 
-enum CancelScope {
+/// States in which package jobs can be cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelScope {
+    /// Scheduled, dispatched, or building jobs.
     Runnable,
+    /// Only dispatched or building jobs.
     Live,
+}
+
+/// Cancels the specified package job only if it still matches the target and scope.
+///
+/// Use a `READ COMMITTED` transaction so the job lock can recheck eligibility after waiting.
+///
+/// # Errors
+///
+/// Returns [`BuildError::Fenced`] for a stale epoch or mismatched architecture, or an
+/// error if locking the job, cancelling it, or recording the cancellation fails.
+pub async fn cancel_package_job(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    package: &MultibuildName,
+    job_id: JobId,
+    scope: CancelScope,
+    mode: CancelMode,
+) -> Result<Option<PackageCancel>, BuildError> {
+    cancel_matching(tx, epoch, target, package, Some(job_id), scope, mode).await
 }
 
 async fn cancel_matching(
@@ -1700,8 +1736,9 @@ async fn cancel_matching(
     epoch: &SchedulerEpoch,
     target: &Target,
     package: &MultibuildName,
-    mode: CancelMode,
+    job_id: Option<JobId>,
     scope: CancelScope,
+    mode: CancelMode,
 ) -> Result<Option<PackageCancel>, BuildError> {
     epoch.fence_arch(tx, &target.arch).await?;
     let row = sqlx::query!(
@@ -1710,11 +1747,13 @@ async fn cancel_matching(
              AND kind = 'package'
              AND state IN ('scheduled', 'dispatched', 'building')
              AND ($4 OR state <> 'scheduled')
+             AND ($5::bigint IS NULL OR id = $5)
          FOR UPDATE",
         target.repository_id,
         target.arch.as_str(),
         package.as_str(),
         matches!(scope, CancelScope::Runnable),
+        job_id.map(JobId::get),
     )
     .fetch_optional(&mut **tx)
     .await?;

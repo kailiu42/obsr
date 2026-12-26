@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    Arch, MultibuildName, PackageCode, ProjectName, Prpa, PublicationGeneration, RepoName,
+    Arch, JobId, MultibuildName, PackageCode, ProjectName, Prpa, PublicationGeneration, RepoName,
     RepositoryId,
 };
 
@@ -25,6 +25,9 @@ pub struct RepoRebuildV1 {
     /// Limit the rebuild to packages with this build status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<PackageCode>,
+    /// Ignore the request if a different repository now has this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<i64>,
 }
 
 impl RepoRebuildV1 {
@@ -37,6 +40,7 @@ impl RepoRebuildV1 {
             repository: None,
             arch: None,
             code: None,
+            repository_id: None,
         }
     }
 }
@@ -61,6 +65,9 @@ pub struct RepoWipeV1 {
     /// Limit the wipe to this architecture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<Arch>,
+    /// Ignore the request if a different repository now has this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<i64>,
 }
 
 impl RepoWipeV1 {
@@ -72,6 +79,7 @@ impl RepoWipeV1 {
             package: None,
             repository: None,
             arch: None,
+            repository_id: None,
         }
     }
 }
@@ -176,6 +184,47 @@ impl From<RepoAbortV1> for RepoAbortV2 {
 impl EventPayload for RepoAbortV2 {
     const TYPE: &'static str = "repo.abort";
     const VERSION: u16 = 2;
+}
+
+/// A package job selected for cancellation by durable identity.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RepoAbortJob {
+    /// Package or build flavor of the selected job.
+    pub package: MultibuildName,
+    /// Only this job may be cancelled, even if a replacement is now runnable.
+    pub job_id: JobId,
+}
+
+/// Requests cancellation or restart of exact package jobs in one repository and architecture.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct RepoAbortV3 {
+    /// Name of the target whose jobs were selected.
+    pub target: Prpa,
+    /// Identity of the target repository at acceptance.
+    pub repository_id: i64,
+    /// How to cancel the selected jobs.
+    pub mode: AbortMode,
+    /// Jobs accepted for cancellation. No other job may be cancelled.
+    pub jobs: Vec<RepoAbortJob>,
+}
+
+impl RepoAbortV3 {
+    /// Creates a request bound to the accepted repository and job IDs.
+    #[must_use]
+    pub fn new(target: Prpa, repository_id: i64, mode: AbortMode, jobs: Vec<RepoAbortJob>) -> Self {
+        Self {
+            target,
+            repository_id,
+            mode,
+            jobs,
+        }
+    }
+}
+
+impl EventPayload for RepoAbortV3 {
+    const TYPE: &'static str = "repo.abort";
+    const VERSION: u16 = 3;
 }
 
 /// Requests a high-priority rescan of one repository and architecture.

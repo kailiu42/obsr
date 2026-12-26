@@ -178,6 +178,47 @@ pub trait BuildMetaRepository: Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PgBuildMeta;
 
+/// Removes the expected last metadata, or confirms its expected absence.
+///
+/// Hold the repository writer lock while using this guard with other result state.
+///
+/// # Errors
+///
+/// Returns a database error if the metadata cannot be checked or removed.
+pub async fn delete_if(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    package: &MultibuildName,
+    expected: Option<(JobId, Attempt)>,
+) -> Result<bool, BuildError> {
+    let (job, attempt) = sql_result_version(expected);
+    Ok(sqlx::query_scalar!(
+        r#"WITH removed AS (
+               DELETE FROM build_meta
+               WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+                 AND job_id = $4::bigint AND job_attempt = $5::bigint
+               RETURNING 1
+           )
+           SELECT CASE WHEN $4 IS NULL THEN NOT EXISTS (
+               SELECT FROM build_meta
+               WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+           ) ELSE EXISTS (SELECT FROM removed) END AS "matched!""#,
+        target.repository_id,
+        target.arch.as_str(),
+        package.as_str(),
+        job,
+        attempt,
+    )
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+pub(super) fn sql_result_version(version: Option<(JobId, Attempt)>) -> (Option<i64>, Option<i64>) {
+    version
+        .map(|(job, attempt)| (Some(job.get()), Some(i64::from(attempt.get()))))
+        .unwrap_or_default()
+}
+
 struct BuildMetaRow {
     srcmd5: String,
     meta_md5: String,

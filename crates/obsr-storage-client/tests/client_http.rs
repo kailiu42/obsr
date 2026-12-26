@@ -20,9 +20,9 @@ use obsr_storage_client::v1::transfer::{ReleaseTreeRequest, TransferAttempt, Tra
 use obsr_storage_client::v1::{
     BuildMetaKind, ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse,
     CommitTarget, ContentRange, ExpandRequest, ExpandResponse, ExpandedBlobRequest, ExpansionEntry,
-    LinkHop, MAX_WIPE_PACKAGES, OBSR_FULL_GENERATION, PackageCommitRequest, PackageCommitResponse,
-    PureExpandRequest, RepositoryChange, RepositoryUploadOptions, RepositoryVersion,
-    SourceTreeMtimes,
+    GuardedWipeRequest, LinkHop, MAX_WIPE_PACKAGES, OBSR_FULL_GENERATION, PackageCommitRequest,
+    PackageCommitResponse, PureExpandRequest, RepositoryChange, RepositoryUploadOptions,
+    RepositoryVersion, SourceTreeMtimes,
 };
 use obsr_storage_client::{
     BlobInfo, CatalogFuture, ClientError, LayerUploadError, ProjectPlacement, RunnerClient,
@@ -848,6 +848,36 @@ async fn wipe_posts_package_batches_and_returns_the_last_generation() {
         .await
         .expect("both wipe batches");
     assert_eq!(response.generation, 18);
+}
+
+#[tokio::test]
+async fn guarded_wipe_sends_both_versions_and_returns_only_applied_packages() {
+    let repository = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&repository.uri())]]);
+    let target: Prpa = "home:alice/standard/x86_64".parse().expect("build target");
+    let payload = json!({
+        "repository_id": 71,
+        "packages": [
+            {"name": "pkg:flavor", "last": {"job_id": 57, "attempt": 2}, "success": null},
+            {"name": "other", "last": null, "success": {"job_id": 31, "attempt": 1}}
+        ]
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1/repo/home:alice/standard/x86_64/_wipe-guarded"))
+        .and(header("authorization", "Bearer first-token"))
+        .and(header("content-type", "application/json"))
+        .and(body_json(&payload))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"applied": ["pkg:flavor"]})))
+        .expect(1)
+        .mount(&repository)
+        .await;
+    let request: GuardedWipeRequest = serde_json::from_value(payload).expect("guarded request");
+    let response = fixture
+        .client
+        .wipe_guarded(&target, &request)
+        .await
+        .expect("guarded wipe");
+    assert_eq!(response.applied, [request.packages[0].name.clone()]);
 }
 
 #[tokio::test]

@@ -6,14 +6,16 @@ use std::num::NonZeroU32;
 use anyhow::{Context as _, Result};
 use obsr_db::build::aggregate::PgAggregateInputs;
 use obsr_db::build::history::{JobHistoryFilter, job_history};
-use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, CancelMode, PgBuildJobs};
+use obsr_db::build::jobs::{
+    BuildJobRepository, BuildJobState, CancelMode, CancelScope, PgBuildJobs, cancel_package_job,
+};
 use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate};
 use obsr_db::build::scheduling::list_target_jobs;
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::events::{Event as OutboxEvent, EventConsumer};
 use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
-    ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoScanV1, RepoWipeV1,
+    ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1, RepoScanV1, RepoWipeV1,
     SourceChangedV1, SourceServiceChangedV1,
 };
 use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
@@ -34,7 +36,7 @@ const KINDS: [&str; 8] = [
     BuildCancelledV1::TYPE,
     RepoRebuildV1::TYPE,
     RepoWipeV1::TYPE,
-    RepoAbortV1::TYPE, // V2 uses the same kind.
+    RepoAbortV1::TYPE, // V2 and V3 use the same kind.
     RepoScanV1::TYPE,
 ];
 const SERVICE_KINDS: [&str; 1] = [SourceServiceChangedV1::TYPE];
@@ -424,6 +426,7 @@ async fn apply(
         Event::RepoRebuildV1(event) if matches_arch(event.arch.as_ref(), &epoch.arch) => {
             let ids: Vec<_> = state
                 .repositories(&event.project, event.repository.as_ref())
+                .filter(|&id| event.repository_id.is_none_or(|expected| expected == id))
                 .collect();
             for id in ids {
                 queue.push(id, Priority::High);
@@ -443,6 +446,32 @@ async fn apply(
             }
         }
         Event::RepoWipeV1(event) => {
+            if let Some(repository_id) = event.repository_id {
+                if matches_arch(event.arch.as_ref(), &epoch.arch) {
+                    if let Some(target) = state.targets.get(&repository_id).filter(|target| {
+                        target.project == event.project
+                            && event
+                                .repository
+                                .as_ref()
+                                .is_none_or(|repo| repo == &target.repository)
+                    }) {
+                        queue.push(repository_id, Priority::High);
+                        dirty.insert(repository_id);
+                        if let Some(package) = &event.package {
+                            wake_aggregates(tx, epoch, queue, dirty, &target.target, package)
+                                .await?;
+                        }
+                    }
+                } else if let (Some(repo), Some(arch), Some(package)) =
+                    (&event.repository, &event.arch, &event.package)
+                    && let Some(source) =
+                        source_target(tx, state, epoch, &event.project, repo, arch).await?
+                    && source.repository_id == repository_id
+                {
+                    wake_aggregates(tx, epoch, queue, dirty, &source, package).await?;
+                }
+                return Ok(None);
+            }
             if matches_arch(event.arch.as_ref(), &epoch.arch) {
                 for id in state.repositories(&event.project, event.repository.as_ref()) {
                     queue.push(id, Priority::High);
@@ -484,6 +513,9 @@ async fn apply(
         }
         Event::RepoAbortV2(event) if matches_arch(event.arch.as_ref(), &epoch.arch) => {
             abort(&event, epoch, state, queue, tx).await?;
+        }
+        Event::RepoAbortV3(event) if event.target.arch() == &epoch.arch => {
+            abort_selected(&event, epoch, state, queue, tx).await?;
         }
         _ => {}
     }
@@ -607,6 +639,56 @@ async fn cancel(
     Ok(())
 }
 
+async fn abort_selected(
+    event: &RepoAbortV3,
+    epoch: &SchedulerEpoch,
+    state: &ArchState,
+    queue: &mut Lookat,
+    tx: &mut PgTransaction<'_>,
+) -> Result<()> {
+    let id = event.repository_id;
+    let Some(target) = state.targets.get(&id).filter(|target| {
+        &target.project == event.target.project() && &target.repository == event.target.repository()
+    }) else {
+        tracing::debug!(repository_id = id, target = %event.target, "skipping stale abort target");
+        metrics::counter!("obsr_scheduler_stale_abort_jobs_total")
+            .increment(event.jobs.len() as u64);
+        return Ok(());
+    };
+    let (scope, mode) = match event.mode {
+        AbortMode::Kill => (CancelScope::Runnable, CancelMode::Kill),
+        AbortMode::Restart => (CancelScope::Live, CancelMode::Discard),
+    };
+    let mut changed = false;
+    let mut stale = 0;
+    for job in &event.jobs {
+        if cancel_package_job(
+            tx,
+            epoch,
+            &target.target,
+            &job.package,
+            job.job_id,
+            scope,
+            mode,
+        )
+        .await?
+        .is_some()
+        {
+            changed = true;
+        } else {
+            tracing::debug!(repository_id = id, job_id = %job.job_id, "skipping stale abort job");
+            stale += 1;
+        }
+    }
+    if stale != 0 {
+        metrics::counter!("obsr_scheduler_stale_abort_jobs_total").increment(stale);
+    }
+    if changed {
+        queue.push(id, Priority::Med);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -619,7 +701,7 @@ mod tests {
     use md5::{Digest as _, Md5};
     use obsr_db::build::Target;
     use obsr_db::build::jobs::{
-        BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, MatchCursor,
+        BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, JobAttempt, MatchCursor,
         PgBuildJobQueue, PgBuildJobs,
     };
     use obsr_db::build::prpa_state::{
@@ -633,8 +715,8 @@ mod tests {
     use obsr_db::testing::TestDb;
     use obsr_model::events::{
         AbortMode, BuildFinishedV1, Event, EventPayload, ProjectChange, ProjectChangedV1,
-        RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoScanV1, SourceChange, SourceChangedV1,
-        SourceServiceChangedV1,
+        RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1, RepoScanV1, RepoWipeV1,
+        SourceChange, SourceChangedV1, SourceServiceChangedV1,
     };
     use obsr_model::service::{ServiceMark, ServiceRunId};
     use obsr_model::types::{
@@ -1428,6 +1510,122 @@ mod tests {
                 .context("locate unselected job")?;
             assert_eq!(remaining.state, BuildJobState::Scheduled);
             assert_eq!(queue.pop(0), Some(fixture.target.repository_id));
+        }
+        tx.commit().await?;
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn abort_v3_cancels_only_accepted_jobs_at_the_accepted_target() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let mut tx = test.db().pool().begin().await?;
+        let old = fixture.job(&mut tx, "replaced").await;
+        PgBuildJobs
+            .cancel(
+                &mut tx,
+                &fixture.epoch,
+                JobAttempt {
+                    id: old,
+                    attempt: Attempt::new(0),
+                },
+                CancelMode::Kill,
+            )
+            .await?;
+        let replacement = fixture.job(&mut tx, "replaced").await;
+        let selected = fixture.job(&mut tx, "selected").await;
+
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        let id = fixture.target.repository_id;
+        let mut queue = Lookat::default();
+        for (repository_id, mode, job_id, package, wakes) in [
+            (id + 1, AbortMode::Kill, selected, "selected", false),
+            (id, AbortMode::Restart, selected, "selected", false),
+            (id, AbortMode::Kill, old, "replaced", false),
+            (id, AbortMode::Kill, selected, "selected", true),
+        ] {
+            let event = RepoAbortV3::new(
+                "Project/standard/x86_64".parse()?,
+                repository_id,
+                mode,
+                vec![RepoAbortJob {
+                    package: package.parse()?,
+                    job_id,
+                }],
+            );
+            apply(
+                (Event::RepoAbortV3(event), OffsetDateTime::UNIX_EPOCH),
+                &fixture.epoch,
+                &mut state,
+                &mut queue,
+                &mut BTreeSet::new(),
+                &mut tx,
+            )
+            .await?;
+            assert_eq!(queue.pop(0), wakes.then_some(id));
+            let job = PgBuildJobs
+                .locate(&mut tx, selected)
+                .await?
+                .context("selected job")?;
+            assert_eq!(
+                job.state,
+                if wakes {
+                    BuildJobState::Cancelled
+                } else {
+                    BuildJobState::Scheduled
+                }
+            );
+            assert_eq!(job.cancel_mode, wakes.then_some(CancelMode::Kill));
+        }
+        let job = PgBuildJobs
+            .locate(&mut tx, replacement)
+            .await?
+            .context("replacement job")?;
+        assert_eq!(job.state, BuildJobState::Scheduled);
+        assert_eq!(job.cancel_mode, None);
+        tx.commit().await?;
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guarded_rebuild_and_wipe_only_wake_the_accepted_repository() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let mut tx = test.db().pool().begin().await?;
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        let id = fixture.target.repository_id;
+        for repository_id in [id + 1, id] {
+            let mut rebuild = RepoRebuildV1::new("Project".parse()?);
+            rebuild.repository = Some("standard".parse()?);
+            rebuild.arch = Some(fixture.epoch.arch.clone());
+            rebuild.package = Some("selected".parse()?);
+            rebuild.repository_id = Some(repository_id);
+            let mut wipe = RepoWipeV1::new(rebuild.project.clone());
+            wipe.repository = rebuild.repository.clone();
+            wipe.arch = rebuild.arch.clone();
+            wipe.package = rebuild.package.clone();
+            wipe.repository_id = rebuild.repository_id;
+            for event in [Event::RepoRebuildV1(rebuild), Event::RepoWipeV1(wipe)] {
+                let mut queue = Lookat::default();
+                let mut dirty = BTreeSet::new();
+                apply(
+                    (event, OffsetDateTime::UNIX_EPOCH),
+                    &fixture.epoch,
+                    &mut state,
+                    &mut queue,
+                    &mut dirty,
+                    &mut tx,
+                )
+                .await?;
+                assert_eq!(queue.pop(0), (id == repository_id).then_some(id));
+                assert_eq!(dirty.contains(&id), id == repository_id);
+            }
         }
         tx.commit().await?;
         drop(fixture);

@@ -33,8 +33,9 @@ use std::time::Duration;
 
 use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode,
-    CancelOutcome, CommitStatus, FailureStage, JobAttempt, JobLease, MatchCursor, NewBuildJob,
-    NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile, notify_sysrq,
+    CancelOutcome, CancelScope, CommitStatus, FailureStage, JobAttempt, JobLease, MatchCursor,
+    NewBuildJob, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile, cancel_package_job,
+    control_jobs, lock_control_job, notify_sysrq,
 };
 use obsr_db::build::scheduling::{list_scheduled_for_scoring, list_target_jobs};
 use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
@@ -1571,6 +1572,112 @@ async fn cancel_live_package_skips_scheduled_and_requests_discard_for_live_attem
 }
 
 #[tokio::test]
+async fn control_jobs_filters_before_limiting_and_locks_only_the_selected_job() {
+    let fixture = Fixture::start().await;
+    let building = fixture.schedule("z-live", false).await;
+    let lease = fixture.claim_one().await.item.lease;
+    assert_eq!(lease.job.id, building);
+    fixture.start_build(lease).await;
+    let scheduled = fixture.schedule("a-scheduled", false).await;
+    let queued_package = "a-scheduled".parse().expect("valid package");
+    let live_package: MultibuildName = "z-live".parse().expect("valid package");
+    let mut tx = fixture.begin().await;
+    let preview = control_jobs(&mut tx, &fixture.target, None, &["building"], 1)
+        .await
+        .expect("query building jobs only");
+    let [job] = preview.as_slice() else {
+        panic!("expected one building job")
+    };
+    assert_eq!(job.package_name, live_package);
+    assert_eq!(job.job, lease.job);
+    assert_eq!(job.state, BuildJobState::Building);
+    let packages = [live_package.clone()];
+    let preview = control_jobs(
+        &mut tx,
+        &fixture.target,
+        Some(&packages),
+        &["scheduled", "building"],
+        1,
+    )
+    .await
+    .expect("query selected packages only");
+    assert_eq!(preview.first().map(|job| job.job), Some(lease.job));
+    assert_eq!(
+        lock_control_job(&mut tx, &fixture.target, &live_package, scheduled)
+            .await
+            .expect("reject an ID belonging to a different package"),
+        None
+    );
+    assert_eq!(
+        lock_control_job(&mut tx, &fixture.target, &live_package, building)
+            .await
+            .expect("lock the selected job"),
+        preview.into_iter().next()
+    );
+    let restarted = cancel_package_job(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        &live_package,
+        building,
+        CancelScope::Live,
+        CancelMode::Discard,
+    )
+    .await
+    .expect("request a restart for the exact building job")
+    .expect("building job is eligible");
+    assert_eq!(restarted.job, lease.job);
+    assert_eq!(
+        restarted.outcome,
+        CancelOutcome::Requested {
+            mode: CancelMode::Discard,
+            changed: true,
+        }
+    );
+    for (job, scope) in [
+        (building, CancelScope::Runnable),
+        (scheduled, CancelScope::Live),
+    ] {
+        assert_eq!(
+            cancel_package_job(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                &queued_package,
+                job,
+                scope,
+                CancelMode::Discard,
+            )
+            .await
+            .expect("reject mismatched ID or state"),
+            None
+        );
+    }
+    let cancelled = cancel_package_job(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        &queued_package,
+        scheduled,
+        CancelScope::Runnable,
+        CancelMode::Kill,
+    )
+    .await
+    .expect("cancel the exact queued job")
+    .expect("queued job is eligible");
+    assert_eq!(cancelled.job.id, scheduled);
+    assert_eq!(cancelled.outcome, CancelOutcome::Cancelled);
+    assert_eq!(
+        lock_control_job(&mut tx, &fixture.target, &queued_package, scheduled)
+            .await
+            .expect("exclude terminal jobs from acceptance"),
+        None
+    );
+    tx.commit().await.expect("commit cancellation");
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn package_cancellation_fences_a_former_leader_and_a_leader_on_another_arch() {
     let mut fixture = Fixture::start().await;
     let live_id = fixture.schedule("fenced:live", false).await;
@@ -1636,6 +1743,17 @@ async fn package_cancellation_fences_a_former_leader_and_a_leader_on_another_arc
                 CancelMode::Discard,
             )
             .await;
+        assert!(matches!(result, Err(BuildError::Fenced)), "{result:?}");
+        let result = cancel_package_job(
+            &mut tx,
+            epoch,
+            &fixture.target,
+            &live_package,
+            live_id,
+            CancelScope::Live,
+            CancelMode::Discard,
+        )
+        .await;
         assert!(matches!(result, Err(BuildError::Fenced)), "{result:?}");
         tx.commit().await.expect("commit the rejected cancellation");
     }

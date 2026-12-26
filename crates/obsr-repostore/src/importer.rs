@@ -157,6 +157,8 @@ async fn prepare<'s>(
         mut tx,
         _import_guard,
     } = claim;
+    // Guarded controls also take this lock before reading or mutating results.
+    crate::writer::lock_writer(&mut tx, &import.target).await?;
     let journal = Journal::new(&import)?;
     let prepared = match journal.prepare(state, &mut tx, &mut import).await {
         Ok(prepared) => prepared,
@@ -234,22 +236,12 @@ impl PendingImport<'_> {
 async fn commit_for_publication(
     state: &RepostoreState,
     target: &Target,
-    mut tx: PgTransaction<'_>,
-) -> Result<OwnedRwLockWriteGuard<()>> {
-    let view = lock_for_publication(state, target, &mut tx).await?;
-    tx.commit().await.context("committing build import")?;
-    Ok(view)
-}
-
-async fn lock_for_publication(
-    state: &RepostoreState,
-    target: &Target,
-    tx: &mut PgTransaction<'_>,
+    tx: PgTransaction<'_>,
 ) -> Result<OwnedRwLockWriteGuard<()>> {
     let view = state.view_lock(target).write_owned().await;
     // Keep the target marked if committing or publishing does not finish.
     state.mark_unsettled(target);
-    crate::writer::lock_writer(tx, target).await?;
+    tx.commit().await.context("committing build import")?;
     Ok(view)
 }
 
@@ -325,8 +317,8 @@ pub(crate) async fn begin_import(state: &RepostoreState) -> Result<PendingImport
 
 #[cfg(test)]
 pub(crate) async fn pending_import(state: &RepostoreState) -> Result<PgTransaction<'_>> {
-    let mut pending = begin_import(state).await?;
-    let _view = lock_for_publication(state, &pending.target, &mut pending.tx).await?;
+    let pending = begin_import(state).await?;
+    state.mark_unsettled(&pending.target);
     Ok(pending.tx)
 }
 

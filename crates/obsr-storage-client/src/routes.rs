@@ -128,6 +128,8 @@ pub const FULL_SOLV_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_full.solv";
 pub const BUILD_META_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_meta/{package}";
 /// Service-facing removal of package build results from a target.
 pub const WIPE_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_wipe";
+/// Version-bound removal of package build results from a target.
+pub const CONDITIONAL_WIPE_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_wipe-guarded";
 /// Service-facing archived package logfile.
 pub const PACKAGE_LOG_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/_log";
 /// Service-facing logfile staged by a committed job attempt.
@@ -836,6 +838,15 @@ pub fn build_meta_url(
 /// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
 pub fn wipe_url(base: &Url, target: &Prpa) -> Result<Url, RouteError> {
     repo_url(base, target, ["_wipe"])
+}
+
+/// Builds the service URL for wiping only matching build results.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn wipe_guarded_url(base: &Url, target: &Prpa) -> Result<Url, RouteError> {
+    repo_url(base, target, ["_wipe-guarded"])
 }
 
 /// Builds the service URL for the selected archived package logfile.

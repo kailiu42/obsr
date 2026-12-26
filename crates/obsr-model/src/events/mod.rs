@@ -32,8 +32,8 @@ use serde_json::Value;
 pub use self::build::{BuildCancelledV1, BuildFinishedV1};
 pub use self::project::{ProjectChange, ProjectChangedV1};
 pub use self::repo::{
-    AbortMode, RepoAbortV1, RepoAbortV2, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1,
-    RepoWipeV1,
+    AbortMode, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoFinishedV1, RepoFinishedV2,
+    RepoRebuildV1, RepoScanV1, RepoWipeV1,
 };
 pub use self::source::{
     LayerSyncedV1, SourceChange, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
@@ -70,6 +70,8 @@ pub enum Event {
     RepoAbortV1(RepoAbortV1),
     /// Abort or restart request with an explicit cancellation mode.
     RepoAbortV2(RepoAbortV2),
+    /// Abort or restart request bound to exact jobs in one repository.
+    RepoAbortV3(RepoAbortV3),
     /// Rescan request sent by the repository store to the scheduler.
     RepoScanV1(RepoScanV1),
     /// Build completion sent by the repository store to the scheduler.
@@ -130,6 +132,9 @@ impl Event {
             }
             (RepoAbortV2::TYPE, RepoAbortV2::VERSION) => {
                 decode_payload(payload).map(Self::RepoAbortV2)
+            }
+            (RepoAbortV3::TYPE, RepoAbortV3::VERSION) => {
+                decode_payload(payload).map(Self::RepoAbortV3)
             }
             (RepoScanV1::TYPE, RepoScanV1::VERSION) => {
                 decode_payload(payload).map(Self::RepoScanV1)

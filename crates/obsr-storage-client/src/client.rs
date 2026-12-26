@@ -22,7 +22,8 @@ use url::Url;
 use crate::routes::{self, RouteError};
 use crate::v1::{
     BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
-    ExpandRequest, ExpandResponse, ExpandedBlobRequest, LogSelect, MAX_FOLLOWUP_METADATA_BYTES,
+    ExpandRequest, ExpandResponse, ExpandedBlobRequest, GuardedWipeRequest, GuardedWipeResponse,
+    LogSelect, MAX_FOLLOWUP_METADATA_BYTES, MAX_GUARDED_WIPE_JSON_BYTES, MAX_GUARDED_WIPE_PACKAGES,
     MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES, PackageCommitRequest, PackageCommitResponse,
     PublishedListEntry, PureExpandRequest, PureExpandResponse, RepositoryVersion, SourceTreeMtimes,
     WipeResponse, matches_sha256, repr_digest_header,
@@ -863,6 +864,35 @@ impl StorageClient {
         let response = self.check_misdirected(Some(project), response).await?;
         let response = expect_status(response, &[StatusCode::OK]).await?;
         decode_json(response, MAX_RESPONSE_JSON_BYTES).await
+    }
+
+    /// Wipes matching results in one target request, without falling back to unconditional wipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on request size, routing, transport, HTTP or decoding failure.
+    pub async fn wipe_guarded(
+        &self,
+        prpa: &Prpa,
+        request: &GuardedWipeRequest,
+    ) -> Result<GuardedWipeResponse, ClientError> {
+        if request.packages.len() > MAX_GUARDED_WIPE_PACKAGES {
+            return Err(ClientError::RequestTooLarge);
+        }
+        let body = encode_json(request, MAX_GUARDED_WIPE_JSON_BYTES)?;
+        let project = prpa.project();
+        let endpoint = self.router.route(project, ShardKind::Repository).await?;
+        let url = routes::wipe_guarded_url(&endpoint.internal_url, prpa)?;
+        let response = self
+            .request(Method::POST, url)
+            .await?
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await?;
+        let response = self.check_misdirected(Some(project), response).await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        decode_json(response, MAX_GUARDED_WIPE_JSON_BYTES).await
     }
 
     /// Opens the selected archived package logfile for streaming download.
