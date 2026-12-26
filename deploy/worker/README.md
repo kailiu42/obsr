@@ -135,7 +135,7 @@ project-first workers are drained and no longer reconnect in that mode.
 ## RPM/KVM executor rollout
 
 Ordinary workers continue to run obs-build. Configure rollout only on a
-dedicated RPM/KVM pool with a verified legacy runner and a signed
+dedicated RPM/KVM pool with a verified legacy runner and a host-managed
 `pinned-only` native boot composition. Keep the legacy image pinned and
 available for rollback. Native Kubernetes production builds remain
 closed; this rollout does not change sizing, resource policy, or S9.

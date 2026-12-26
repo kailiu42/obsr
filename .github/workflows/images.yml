@@ -26,6 +26,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
     outputs:
       images: ${{ steps.plan.outputs.images }}
+      release: ${{ steps.plan.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +55,92 @@ jobs:
           target: ${{ matrix.target }}
           arch: amd64
           version: sha-${{ github.sha }}
+
+  publish-worker-candidate:
+    name: Publish worker candidate (amd64)
+    needs: changes
+    if: >-
+      !cancelled() && github.repository == 'kailiu42/obsr' && (
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         (needs.changes.result != 'success' || needs.changes.outputs.release == 'true')) ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/main')
+      )
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Determine candidate image tag
+        id: ref
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            tag="pr-${PR_NUMBER}-sha-${HEAD_SHA}"
+          else
+            tag="sha-${HEAD_SHA}"
+          fi
+          printf 'namespace=%s\ntag=%s\n' "${GITHUB_REPOSITORY_OWNER,,}" "$tag" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/build-image
+        id: image
+        with:
+          target: worker
+          arch: amd64
+          version: ${{ steps.ref.outputs.tag }}
+          registry-image: ghcr.io/${{ steps.ref.outputs.namespace }}/obsr-worker
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag candidate OCI index and record digests
+        shell: bash
+        env:
+          NAMESPACE: ${{ steps.ref.outputs.namespace }}
+          TAG: ${{ steps.ref.outputs.tag }}
+          PLATFORM_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          if [[ ! "$PLATFORM_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo '::error::Worker platform build did not return a valid digest.'
+            exit 1
+          fi
+          image="ghcr.io/$NAMESPACE/obsr-worker"
+          metadata="$RUNNER_TEMP/worker-amd64-index.json"
+          docker buildx imagetools create \
+            --annotation 'index:org.opencontainers.image.description=OBSR build worker (linux/amd64)' \
+            --tag "$image:$TAG" \
+            --metadata-file "$metadata" \
+            "$image@$PLATFORM_DIGEST"
+          index_digest=$(jq -er '.["containerimage.descriptor"].digest | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
+          manifest_digest=$(docker buildx imagetools inspect --raw "$image@$index_digest" | jq -er '
+            [.manifests[]
+              | select(.platform.os == "linux"
+                  and .platform.architecture == "amd64"
+                  and (.annotations["vnd.docker.reference.type"] != "attestation-manifest"))
+              | .digest]
+            | select(length == 1) | .[0] | select(test("^sha256:[a-f0-9]{64}$"))
+          ')
+          printf '%s\n' "$index_digest" > "$RUNNER_TEMP/worker-amd64-index.digest"
+          printf '%s\n' "$manifest_digest" > "$RUNNER_TEMP/worker-amd64-manifest.digest"
+          {
+            printf '### OBSR worker candidate image (linux/amd64)\n\n'
+            printf '| Image tag | OCI index digest | linux/amd64 manifest digest |\n'
+            printf '| --- | --- | --- |\n'
+            printf '| `%s:%s` | `%s` | `%s` |\n' "$image" "$TAG" "$index_digest" "$manifest_digest"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digest-worker-amd64
+          path: |
+            ${{ runner.temp }}/worker-amd64-index.digest
+            ${{ runner.temp }}/worker-amd64-manifest.digest
+          if-no-files-found: error
+          overwrite: true
 
   prepare:
     name: Validate publication ref
