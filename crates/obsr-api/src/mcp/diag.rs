@@ -1,6 +1,6 @@
 //! Internal diagnostic adapters. Keep backend provenance and only project safe evidence.
 
-use std::{str::FromStr, time::Duration};
+use std::{borrow::Cow, str::FromStr, time::Duration};
 
 use axum::http::StatusCode;
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
@@ -509,13 +509,31 @@ fn reason_result(reason: &SchedulerReason) -> Option<Value> {
             "repository_id": repository_id,
             "package": package,
         })),
-        // Capabilities and constraints are free text under package control.
-        SchedulerReason::MissingProvider { .. } => Some(json!({
+        SchedulerReason::MissingProvider {
+            capability,
+            constraint,
+        } => Some(json!({
             "kind": "missing_provider",
-            "capability": null,
-            "constraint": null,
+            "capability": dependency_text(capability, "capability", 200),
+            "constraint": constraint.as_deref().map(|value| dependency_text(value, "constraint", 128)),
         })),
         _ => None,
+    }
+}
+
+// Package-controlled evidence must pass the RFC-0007 allowlist or be aliased.
+// Keep the wire grammar aligned with obsr-mcp's independent validation.
+fn dependency_text<'a>(value: &'a str, kind: &str, max: usize) -> Cow<'a, str> {
+    if !value.is_empty()
+        && value.len() <= max
+        && !value.contains("//")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" ._+-~^:/(),<>=!*".contains(&byte))
+    {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(alias(kind, value))
     }
 }
 
@@ -680,14 +698,80 @@ mod tests {
     }
 
     #[test]
-    fn solver_free_text_cannot_reach_explanation() {
+    fn missing_provider_retains_allowed_dependency_evidence() {
         let reason = SchedulerReason::MissingProvider {
-            capability: "/private/package/path".into(),
-            constraint: Some("https://example.org?signature=secret".into()),
+            capability: "absent".into(),
+            constraint: Some(">= 2".into()),
         };
         assert_eq!(
             reason_result(&reason),
-            Some(json!({"kind": "missing_provider", "capability": null, "constraint": null}))
+            Some(json!({"kind": "missing_provider", "capability": "absent", "constraint": ">= 2"}))
+        );
+        for value in [
+            "perl(Foo::Bar)",
+            "/usr/bin/perl",
+            "libfoo.so.1()(64bit)",
+            "(a or b)",
+            ":any >= 1",
+            &"a".repeat(200),
+        ] {
+            let reason = SchedulerReason::MissingProvider {
+                capability: value.into(),
+                constraint: None,
+            };
+            assert_eq!(
+                reason_result(&reason),
+                Some(json!({"kind": "missing_provider", "capability": value, "constraint": null}))
+            );
+        }
+        assert_eq!(
+            dependency_text(&"1".repeat(128), "constraint", 128),
+            "1".repeat(128)
+        );
+    }
+
+    #[test]
+    fn missing_provider_aliases_unsafe_dependency_evidence() {
+        let raw = "https://example.org?signature=secret";
+        let reason = SchedulerReason::MissingProvider {
+            capability: raw.into(),
+            constraint: Some(raw.into()),
+        };
+        assert_eq!(
+            reason_result(&reason),
+            Some(json!({
+                "kind": "missing_provider",
+                "capability": alias("capability", raw),
+                "constraint": alias("constraint", raw),
+            }))
+        );
+        for value in [
+            "",
+            "https://example.org",
+            "pkg?a",
+            "a&b",
+            "a@b",
+            "a%b",
+            "a'b",
+            "a\"b",
+            "a\\b",
+            "a\nb",
+            "café",
+            &"a".repeat(201),
+        ] {
+            assert_eq!(
+                dependency_text(value, "capability", 200),
+                alias("capability", value)
+            );
+        }
+        let long_constraint = "1".repeat(129);
+        assert_eq!(
+            dependency_text(&long_constraint, "constraint", 128),
+            alias("constraint", &long_constraint)
+        );
+        assert_ne!(
+            alias("capability", raw).split_once('-').unwrap().1,
+            alias("constraint", raw).split_once('-').unwrap().1
         );
     }
 

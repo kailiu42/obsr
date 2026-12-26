@@ -289,22 +289,23 @@ impl<'de> Deserialize<'de> for UtcTimestamp {
     }
 }
 
-fn required_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-    struct Null;
+struct DependencyText<const MAX: usize>;
 
-    impl de::Visitor<'_> for Null {
-        type Value = ();
-
-        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-            out.write_str("null")
+impl<'de, const MAX: usize> Deserialize<'de> for DependencyText<MAX> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <&str>::deserialize(deserializer)?;
+        // API-generated aliases already fit the same RFC-0007 grammar and bounds.
+        if value.is_empty()
+            || value.len() > MAX
+            || value.contains("//")
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b" ._+-~^:/(),<>=!*".contains(&byte))
+        {
+            return Err(de::Error::custom("invalid diagnostics dependency text"));
         }
-
-        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
-            Ok(())
-        }
+        Ok(Self)
     }
-
-    deserializer.deserialize_any(Null)
 }
 
 // Mirrors the backend's v1 Serialize types, with the API's alias and reason redactions.
@@ -418,10 +419,9 @@ mod wire {
             package: Text<IDENTIFIER_BYTES>,
         },
         MissingProvider {
-            #[serde(deserialize_with = "required_null")]
-            capability: (),
-            #[serde(deserialize_with = "required_null")]
-            constraint: (),
+            capability: DependencyText<200>,
+            #[serde(deserialize_with = "Deserialize::deserialize")]
+            constraint: Option<DependencyText<128>>,
         },
     }
 
@@ -753,7 +753,7 @@ mod tests {
             "rev": 4, "input_version": "a".repeat(64), "result_code": "blocked", "epoch": 12,
             "reasons": [
                 {"kind": "blocked_by", "repository_id": 1, "package": "dep:flavor"},
-                {"kind": "missing_provider", "capability": null, "constraint": null}
+                {"kind": "missing_provider", "capability": "absent", "constraint": ">= 2"}
             ],
             "truncated": false, "job": {"id": 39, "attempt": 0},
             "current_buildinfo": {"srcmd5": "a".repeat(40), "dependency_count": 3, "calculation_failed": false},
@@ -866,6 +866,68 @@ mod tests {
     }
 
     #[test]
+    fn missing_provider_accepts_bounded_evidence_without_summarizing_it() {
+        let mut snapshot = data(explanation());
+        snapshot["sources"] = json!([source("scheduler_decision", "fresh")]);
+        for (capability, constraint) in [
+            ("raw-capability".to_owned(), json!(">= 2")),
+            ("/usr/bin/perl".to_owned(), Value::Null),
+            (
+                "(perl(Foo::Bar) or libfoo.so.1()(64bit))".to_owned(),
+                json!(":any >= 1"),
+            ),
+            (
+                format!("capability-{}", "A".repeat(43)),
+                json!(format!("constraint-{}", "A".repeat(43))),
+            ),
+            ("a".repeat(200), json!("1".repeat(128))),
+        ] {
+            let reason = &mut snapshot["result"]["reasons"][1];
+            reason["capability"] = capability.into();
+            reason["constraint"] = constraint;
+            assert_eq!(
+                summary("scheduler_explain", &snapshot).as_deref(),
+                Some("[北京时间 2027-01-01 00:31:42] 修订 4 的调度证据：2 条原因")
+            );
+        }
+    }
+
+    #[test]
+    fn missing_provider_rejects_unprojected_or_incomplete_evidence() {
+        let mut snapshot = data(explanation());
+        let reason = &mut snapshot["result"]["reasons"][1];
+        let original = reason.clone();
+        for (field, max) in [("capability", 200), ("constraint", 128)] {
+            for invalid in [
+                json!(""),
+                json!("https://x?sig=1"),
+                json!("a//b"),
+                json!("a\nb"),
+                json!("a@b"),
+                json!("café"),
+                json!("a".repeat(max + 1)),
+                json!([]),
+            ] {
+                snapshot["result"]["reasons"][1][field] = invalid;
+                assert_eq!(summary("scheduler_explain", &snapshot), None, "{field}");
+            }
+            snapshot["result"]["reasons"][1] = original.clone();
+            snapshot["result"]["reasons"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert_eq!(
+                summary("scheduler_explain", &snapshot),
+                None,
+                "missing {field}"
+            );
+            snapshot["result"]["reasons"][1] = original.clone();
+        }
+        snapshot["result"]["reasons"][1]["capability"] = Value::Null;
+        assert_eq!(summary("scheduler_explain", &snapshot), None);
+    }
+
+    #[test]
     fn rejects_drift_at_any_object_depth_and_requires_explicit_null() {
         let mut snapshot = data(explanation());
         snapshot["sources"] = json!([source("scheduler_decision", "fresh")]);
@@ -877,11 +939,6 @@ mod tests {
         assert_eq!(summary("scheduler_explain", &invalid), None);
         invalid = snapshot.clone();
         invalid["result"]["reasons"][0]["raw"] = "sensitive".into();
-        assert_eq!(summary("scheduler_explain", &invalid), None);
-        invalid = snapshot.clone();
-        invalid["result"]["reasons"][1]["capability"] = "raw-capability".into();
-        assert_eq!(summary("scheduler_explain", &invalid), None);
-        invalid["result"]["reasons"][1]["capability"] = json!([]);
         assert_eq!(summary("scheduler_explain", &invalid), None);
         invalid = snapshot.clone();
         invalid["result"]["job"] = json!([39, 0]);
