@@ -707,7 +707,7 @@ image_smoke() (
 )
 
 usage() {
-    printf 'Usage: %s {up|down [--purge]|status|check|mcp-rollout-check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build]|allow-containers PROJECT...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
+    printf 'Usage: %s {up|down [--purge]|status|check|mcp-rollout-check|mcp-ingress-check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build]|allow-containers PROJECT...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
 }
 choose_domain
 case ${1:-} in
@@ -721,18 +721,18 @@ case ${1:-} in
         k -n obsr-deps get clusters,pods
         h list -n obsr
         ;;
-    check|mcp-rollout-check)
+    check|mcp-rollout-check|mcp-ingress-check)
         [[ $# == 1 ]] || die "$1 takes no arguments"
         need kubectl helm curl jq openssl
         require_cluster
         credentials
         # shellcheck source=check.sh
         source "$here/check.sh"
-        if [[ $1 == check ]]; then
-            check_environment
-        else
-            mcp_rollout_check
-        fi
+        case $1 in
+            check) check_environment ;;
+            mcp-rollout-check) mcp_rollout_check ;;
+            mcp-ingress-check) need cmp; mcp_ingress_check ;;
+        esac
         ;;
     deploy) shift; deploy "$@" ;;
     deploy-worker) shift; deploy_worker "$@" ;;
