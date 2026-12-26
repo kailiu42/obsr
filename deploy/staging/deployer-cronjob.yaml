@@ -148,8 +148,11 @@ data:
 
     select_revision() {
       local deployed=$1 candidates commit tag report target digest role
-      local -a targets=(admin backend publisher api webui service-runner source-services) missing
-      local -A digests
+      local -a targets=(admin backend publisher api mcp webui service-runner source-services) missing
+      local -A known=() digests
+      for target in "${targets[@]}"; do
+        known[$target]=1
+      done
       scratch=$(mktemp -d)
       git clone --filter=blob:none --single-branch --branch main --no-tags \
         "https://github.com/$repository_owner/obsr.git" "$scratch/obsr"
@@ -178,10 +181,7 @@ data:
         digests=()
         while read -r target digest; do
           [[ -n "$target" ]] || continue
-          case "$target" in
-            admin|backend|publisher|api|webui|service-runner|source-services) ;;
-            *) fail "Unexpected image target $target for $tag." ;;
-          esac
+          [[ -n "${known[$target]:-}" ]] || fail "Unexpected image target $target for $tag."
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && -z "${digests[$target]:-}" ]] ||
             fail "Invalid or duplicate digest for $target at $tag."
           digests[$target]=$digest
@@ -200,7 +200,7 @@ data:
         fi
         printf '%s is missing images: %s\n' "$tag" "${missing[*]}"
       done <<< "$candidates"
-      [[ -n "$selected" ]] || fail "No eligible commit has all seven images in the first-parent $candidate_limit-commit window."
+      [[ -n "$selected" ]] || fail "No eligible commit has all ${#targets[@]} images in the first-parent $candidate_limit-commit window."
 
       git checkout --detach "$selected"
       # A projected ConfigMap can update between preflight and Helm.
@@ -214,10 +214,10 @@ data:
         -f "$chart/values-staging.yaml" -f "$scratch/site-values.yaml"
         --set-string "global.image.registry=ghcr.io/$repository_owner"
       )
-      for role in migrations api webui publisher srcstore repostore scheduler dispatcher signer; do
+      for role in migrations api mcp webui publisher srcstore repostore scheduler dispatcher signer; do
         case "$role" in
           migrations) target="admin" ;;
-          api|webui|publisher) target=$role ;;
+          api|mcp|webui|publisher) target=$role ;;
           *) target=backend ;;
         esac
         chart_args+=(
@@ -226,7 +226,7 @@ data:
           --set-string "$role.image.digest=${digests[$target]}"
         )
       done
-      dispatcher_image="ghcr.io/$repository_owner/backend:sha-$selected@${digests[backend]}"
+      dispatcher_image="ghcr.io/$repository_owner/obsr-backend:sha-$selected@${digests[backend]}"
     }
 
     manifest_json() {

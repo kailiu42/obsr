@@ -43,9 +43,10 @@ normal releases run inside the cluster.
   obsr-staging-deployer`, permit DNS and direct Kubernetes API access.
   For direct external egress, permit only the approved HTTPS domains:
   `github.com`, `api.github.com`, `ghcr.io`, and
-  `pkg-containers.githubusercontent.com` (TCP 443). The seven GHCR
-  packages must be public. The bundle does not create these cluster-side
-  policies, permissions, or the deployer ServiceAccount.
+  `pkg-containers.githubusercontent.com` (TCP 443). Every OBSR image listed
+  in `deploy/container/check-image-tags.sh` must be public on GHCR.
+  The bundle does not create these cluster-side policies, permissions, or
+  the deployer ServiceAccount.
 - Before running the clean deployer, verify the cluster policy in
   `services/obsr/06-deployer-egress.yaml` for the same deployer Pod selector:
   allow `downloadcontentcdn.opensuse.org:443` for Leap source RPMs and
@@ -605,10 +606,10 @@ done
 
 ### Install the Job templates
 
-Wait for `.github/workflows/images.yml` to publish all seven public images
-for a `main` commit containing these Staging manifests, the pesign policy
-annotation and the matching seed. When
-replacing the old seeded deployer, **suspend it and drain its Jobs and
+Wait for `.github/workflows/images.yml` to publish every OBSR image listed in
+`deploy/container/check-image-tags.sh` for a `main` commit containing these
+Staging manifests, the pesign policy annotation and the matching seed.
+When replacing the old seeded deployer, **suspend it and drain its Jobs and
 Pods before applying either manifest**, including Jobs manually created
 from the old template. Those Jobs do not participate in the new deploy
 lock, and replacing the CronJob does not update or stop existing Jobs.
@@ -684,10 +685,11 @@ nightly suspension setting on normal exit. If a peer Job or lock was
 already active, the new Job can exit successfully without deploying;
 verify the log before treating `Complete` as a successful reset.
 
-Before deleting data, the clean Job selects a revision with all seven
-images and checks the site values, manifests, required Secrets and seed
-files. It recreates PostgreSQL, Valkey and Keycloak, then installs the
-chart from the selected commit with images pinned by tag and digest.
+Before deleting data, the clean Job selects a revision with every OBSR
+image listed in `deploy/container/check-image-tags.sh` and checks the site
+values, manifests, required Secrets and seed files. It recreates PostgreSQL,
+Valkey and Keycloak, then installs the chart from the selected commit with
+images pinned by tag and digest.
 Helm runs the migration and signer key hooks. The site allowlist must be
 `[]`; clean refuses to wipe a release using an enabled site overlay.
 Only after Helm succeeds does the Job run the bundled seed script from
