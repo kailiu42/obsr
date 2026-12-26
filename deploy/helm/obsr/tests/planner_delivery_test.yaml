@@ -30,9 +30,32 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: OBSR_PLANNER_TRANSFER_URL, value: "https://check-planner.obsr.svc:8443/"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_DIFF_FILE_BYTES, value: "1048576"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_DIFF_TOTAL_BYTES, value: "67108864"}
       - equal:
           path: spec.template.spec.containers[0].image
           value: ghcr.io/kailiu42/obsr-planner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+  - it: uses the configured per-file and aggregate sigdata diff limits
+    template: templates/planner/controller.yaml
+    values: *enabled
+    set:
+      planner.diffFileBytes: 2097152
+      planner.diffTotalBytes: 33554432
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_DIFF_FILE_BYTES, value: "2097152"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_DIFF_TOTAL_BYTES, value: "33554432"}
 
   - it: stages pending uploads on a bounded scratch volume with a read-only root filesystem
     template: templates/planner/controller.yaml

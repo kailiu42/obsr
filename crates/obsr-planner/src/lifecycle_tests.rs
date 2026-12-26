@@ -107,8 +107,15 @@ async fn recovery_and_completion_use_the_exact_live_database_lease() -> Result<(
     assert_ne!(second.lease.lease_id, first.lease.lease_id);
 
     let digest = "cd".repeat(32).parse()?;
-    let stats =
-        json!({"context_id": second.context_id, "target_overrides": {"virtual/kernel": "kernel"}});
+    let sigdata = hex::encode(Hasher::digest(b"fixture sigdata archive")).parse()?;
+    let diff = hex::encode(Hasher::digest(b"fixture diff archive")).parse()?;
+    let stats = plan_stats(
+        second.context_id,
+        Some(first.context_id),
+        BTreeMap::from([("virtual/kernel".into(), "kernel".into())]),
+        &sigdata,
+        Some(&diff),
+    );
     let result = Completion::Planned {
         blob_sha256: &digest,
         stats: &stats,
@@ -129,7 +136,12 @@ async fn recovery_and_completion_use_the_exact_live_database_lease() -> Result<(
     assert!(live(pool, second.lease).await?.is_none());
     assert_eq!(
         tasks::output(&mut *pool.acquire().await?, id).await?,
-        Some(json!({"blob_sha256": digest, "stats": stats}))
+        Some(json!({"blob_sha256": digest, "stats": {
+            "context_id": second.context_id,
+            "previous_context_id": first.context_id,
+            "target_overrides": {"virtual/kernel": "kernel"},
+            "attribution": {"sigdata_sha256": sigdata, "diff_sha256": diff},
+        }}))
     );
 
     let mut tx = pool.begin().await?;
@@ -165,6 +177,60 @@ async fn recovery_and_completion_use_the_exact_live_database_lease() -> Result<(
         tasks::output(&mut *pool.acquire().await?, cancelled_id)
             .await?
             .is_none()
+    );
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn completion_commits_when_renewal_tick_falls_during_a_row_lock() -> Result<()> {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let id = enqueue(pool).await?;
+    let task = claim(pool).await?;
+    let mut lock = pool.begin().await?;
+    tasks::lock_lease(&mut lock, task.lease).await?;
+    let outcome = json!({"code": "oom", "message": "oom"});
+    let contender = finish_with_renewal(
+        pool,
+        task.lease,
+        Duration::from_secs(60),
+        Duration::from_millis(20),
+        async { Ok(Some(Outcome::Failed(outcome.clone()))) },
+    );
+    let unlock = async {
+        // Wait until the completion query is blocked on the held row, then
+        // hold it across a renewal deadline. A renewal still running would
+        // submit a second lock query before we release this transaction.
+        let waiters = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+               AND wait_event_type = 'Lock' AND query LIKE 'WITH locked AS MATERIALIZED%'",
+            )
+            .fetch_one(pool)
+        };
+        loop {
+            if waiters().await? > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            waiters().await?,
+            1,
+            "renewal overlapped the terminal transaction"
+        );
+        lock.commit().await?;
+        Ok(())
+    };
+    time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(contender, unlock)
+    })
+    .await??;
+    assert_eq!(
+        tasks::output(&mut *pool.acquire().await?, id).await?,
+        Some(outcome)
     );
     fixture.close().await;
     Ok(())

@@ -259,7 +259,7 @@ async fn previous(
     let Some(context_id) = receipt["stats"]["context_id"].as_i64() else {
         return Ok(None);
     };
-    let Some(sigdata_digest) = receipt["stats"]["sigdata_sha256"].as_str() else {
+    let Some(sigdata_digest) = receipt["stats"]["attribution"]["sigdata_sha256"].as_str() else {
         return Ok(None);
     };
     let sigdata_digest = sigdata_digest.parse::<Sha256>()?;

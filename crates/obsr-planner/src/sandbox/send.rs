@@ -12,7 +12,7 @@ use reqwest::{StatusCode, header};
 use rustix::fs::{self, Mode, OFlags, ResolveFlags};
 
 use super::TransferClient;
-use crate::output::{OutputError, TARGET_LIMIT, pack_sigdata};
+use crate::output::{DiffLimits, OutputError, TARGET_LIMIT, pack_attribution};
 
 pub(crate) const OUTPUT_TOO_LARGE: i32 = 42;
 pub(crate) const INVALID_OUTPUT: i32 = 43;
@@ -40,8 +40,9 @@ pub(crate) fn exit_code(error: &anyhow::Error) -> Option<i32> {
 
 pub(crate) async fn run() -> Result<()> {
     let plan_limit: usize = std::env::var("OBSR_PLANNER_PLAN_LIMIT")?.parse()?;
+    let diff_limits = DiffLimits::from_env()?;
     let client = TransferClient::load().await?;
-    let (plan, targets, sigdata) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (plan, targets, (sigdata, diff)) = tokio::task::spawn_blocking(move || -> Result<_> {
         let out = fs::open(
             "/obsr/out",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -50,12 +51,15 @@ pub(crate) async fn run() -> Result<()> {
         Ok((
             read_output(&out, "plan.json", plan_limit)?,
             read_output(&out, "targets.json", TARGET_LIMIT)?,
-            pack_sigdata(Path::new("/obsr/work"))?,
+            pack_attribution(Path::new("/obsr/work"), diff_limits)?,
         ))
     })
     .await??;
 
-    for (name, body) in [("output", plan), ("targets", targets), ("sigdata", sigdata)] {
+    for (name, body) in [("output", plan), ("targets", targets), ("sigdata", sigdata)]
+        .into_iter()
+        .chain(diff.map(|archive| ("diff", archive)))
+    {
         let request = client
             .client
             .put(client.url(&["v1", name])?)

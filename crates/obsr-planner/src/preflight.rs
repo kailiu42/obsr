@@ -21,6 +21,7 @@ use crate::{
 const NETWORKING: &str = "/apis/networking.k8s.io/v1/namespaces";
 const ADMISSION: &str = "/apis/admissionregistration.k8s.io/v1";
 const SUCCESS: &str = "obsr-planner-probe: verified";
+const PROBE_PREFIX: &str = "obsr-planner-probe-";
 
 pub(crate) struct ProbeConfig {
     database: ProbeDatabase,
@@ -102,6 +103,7 @@ impl ProbeConfig {
 
 pub(crate) async fn run(kube: &JobClient, settings: &ProbeConfig) -> Result<()> {
     verify_static(kube).await?;
+    reap_probes(kube).await?;
     dry_runs(kube).await?;
     let api = SocketAddr::new(
         process_env::var("KUBERNETES_SERVICE_HOST")?.parse()?,
@@ -116,6 +118,43 @@ pub(crate) async fn run(kube: &JobClient, settings: &ProbeConfig) -> Result<()> 
         runtime(kube, settings, executor, api, &db).await?;
     }
     Ok(())
+}
+
+async fn reap_probes(kube: &JobClient) -> Result<()> {
+    // The single Recreate controller has no other live instance running probes.
+    let pods = kube.core("pods");
+    let selector = format!("{},{PROBE}=true", kube.label_selector());
+    let orphans = kube
+        .client
+        .list(&pods, &[("labelSelector", &selector)], None)
+        .await?;
+    for pod in orphans {
+        let meta = &pod["metadata"];
+        let name = meta["name"].as_str().context("missing probe Pod name")?;
+        let config = kube.config();
+        ensure!(
+            meta["namespace"] == config.namespace
+                && meta["labels"][job::NAME] == job::APP
+                && meta["labels"][job::INSTANCE] == config.instance
+                && meta["labels"][PROBE] == "true"
+                && job::absent(&meta["ownerReferences"])
+                && probe_name(name),
+            "unexpected orphan runtime probe Pod identity"
+        );
+        kube.delete_and_wait(&format!("{pods}/{name}"), job::uid(&pod)?)
+            .await
+            .with_context(|| format!("clean up orphan runtime probe Pod {name}"))?;
+    }
+    Ok(())
+}
+
+fn probe_name(name: &str) -> bool {
+    name.strip_prefix(PROBE_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 async fn verify_static(kube: &JobClient) -> Result<()> {
@@ -450,7 +489,7 @@ async fn runtime(
     api: SocketAddr,
     db: &[SocketAddr],
 ) -> Result<()> {
-    let name = format!("obsr-planner-probe-{}", Uuid::new_v4().simple());
+    let name = format!("{PROBE_PREFIX}{}", Uuid::new_v4().simple());
     let namespace = &kube.config().namespace;
     let mut labels = kube.labels();
     labels[PROBE] = json!("true");
@@ -508,10 +547,6 @@ async fn runtime(
     )
     .await?;
     let uid = job::uid(&created)?;
-    ensure!(
-        created["metadata"]["name"] == name && created["metadata"]["namespace"] == *namespace,
-        "unexpected runtime probe Pod identity"
-    );
     let path = format!("{pods}/{name}");
     let result = timeout(settings.timeout, async {
         verify_probe(&desired, &created)?;
@@ -567,14 +602,15 @@ fn probe_addresses(addresses: &[SocketAddr]) -> Result<String> {
 }
 
 fn verify_probe(expected: &Value, actual: &Value) -> Result<()> {
-    for field in ["name", "namespace", "labels"] {
+    for field in ["name", "namespace"] {
         ensure!(
             actual["metadata"][field] == expected["metadata"][field],
             "unexpected probe Pod {field}"
         );
     }
     ensure!(
-        actual["metadata"]["annotations"][PID] == expected["metadata"]["annotations"][PID]
+        job::pod_labels_match(&expected["metadata"]["labels"], actual)
+            && actual["metadata"]["annotations"][PID] == expected["metadata"]["annotations"][PID]
             && job::absent(&actual["metadata"]["ownerReferences"]),
         "planner runtime probe identity changed"
     );

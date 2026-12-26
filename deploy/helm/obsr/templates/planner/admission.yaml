@@ -91,7 +91,7 @@ spec:
       message: Planner Jobs execute one bounded workload without retries.
     {{- else }}
     - expression: >-
-        request.subResource == '' &&
+        (!has(request.subResource) || request.subResource == '') &&
         (request.operation != 'CREATE' || !has(variables.pod.nodeName) || variables.pod.nodeName == '') &&
         (variables.probe ?
           (request.operation != 'CREATE' || request.userInfo.username == {{ $controller }}) &&
@@ -105,6 +105,16 @@ spec:
           object.metadata.ownerReferences[0].controller)
       message: Only the Kubernetes Job controller may create planner Pods; the planner controller may create an isolated probe.
     {{- end }}
+    - expression: >-
+        ['topology.kubernetes.io/zone', 'topology.kubernetes.io/region'].all(k,
+          {{- if $job }}
+          !(k in variables.meta.labels)
+          {{- else }}
+          request.operation == 'CREATE' ? !(k in variables.meta.labels) :
+            ((k in oldObject.metadata.labels) == (k in variables.meta.labels) &&
+             (!(k in variables.meta.labels) || variables.meta.labels[k] == oldObject.metadata.labels[k]))
+          {{- end }})
+      message: Only Kubernetes Pod binding may set planner topology labels.
     - expression: >-
         variables.meta.labels['app.kubernetes.io/name'] == 'obsr-planner-task' &&
         variables.meta.labels['app.kubernetes.io/instance'] == {{ $instance }} &&

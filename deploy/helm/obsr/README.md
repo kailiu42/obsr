@@ -330,10 +330,16 @@ do not run a second controller for the same deployment.
   Sandbox Pods get no DNS, service-account token or direct storage access.
   When release-wide egress isolation is enabled, add controller-only rules
   for PostgreSQL, the API server and DNS in `planner.controllerEgress`.
+- `planner.diffFileBytes` (default 1 MiB) and `planner.diffTotalBytes`
+  (default 64 MiB) bound individual BitBake sigdata diffs and the complete
+  uncompressed diff archive per plan, including tar overhead. Both the
+  upload container and the controller enforce these limits.
 
 The controller will not claim tasks if its admission, RBAC, runtime, storage
-or network isolation checks fail. Review the reported preflight error rather
-than widening sandbox access or switching to an unrestricted runtime.
+or network isolation checks fail. A controller restart removes leftover
+runtime probe Pods and their owned work claims before running fresh probes.
+Review the reported preflight error rather than widening sandbox access or
+switching to an unrestricted runtime.
 
 ## Server-side source services
 

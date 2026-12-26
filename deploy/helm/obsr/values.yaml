@@ -454,6 +454,8 @@ planner:
   memory: 16Gi
   slots: 1
   deadlineSeconds: 1800
+  diffFileBytes: 1048576
+  diffTotalBytes: 67108864
   workStorageClass: ""
   workStorageSize: 64Gi
   domainStorageClass: ""

@@ -104,6 +104,7 @@ async fn run() -> Result<()> {
         cache.clone(),
         cache_credential.clone(),
         settings.plan_bytes,
+        jobs.config().diff_limits,
     ));
     let tls = transfer::acceptor(
         Path::new(&required("TLS_CERT")?),
