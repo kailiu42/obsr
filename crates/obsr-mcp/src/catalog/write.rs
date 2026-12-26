@@ -406,9 +406,9 @@ pub(super) fn tools(
         )
         .with_raw_output_schema(output.clone())
         .with_annotations(ToolAnnotations::new()
-            .read_only(false)
+            .read_only(evaluate)
             .destructive(!evaluate)
-            .idempotent(false)
+            .idempotent(evaluate)
             .open_world(false));
         tools.push((
             name,
