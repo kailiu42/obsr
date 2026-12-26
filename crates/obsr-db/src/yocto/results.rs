@@ -3,18 +3,18 @@
 mod import;
 pub(crate) mod submission;
 
-use std::collections::BTreeSet;
-
 use futures_util::TryStreamExt as _;
-use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName, Sha256};
+use obsr_model::types::{Arch, Attempt, JobId, LeaseId, MultibuildName, Sha256};
 use obsr_model::yocto::{YoctoJobMode, YoctoJobSpec};
 use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{Acquire as _, PgConnection, PgTransaction};
 
 use super::plans::lock_target;
-use crate::build::jobs::{JobAttempt, NewYoctoBuildJob, PgBuildJobs};
+use crate::build::jobs::{BuildJobState, JobAttempt, NewYoctoBuildJob, PgBuildJobs};
 use crate::build::{BuildError, SchedulerEpoch, Target};
+use crate::pool;
+use crate::transitions::StateMachine as _;
 
 pub use import::{
     YoctoImportHandle, YoctoImportPlan, YoctoImportStart, YoctoImportView, begin_import,
@@ -37,6 +37,7 @@ pub struct YoctoWaveJob<'a> {
 /// The caller selects units and, for a precise wave, validates their independence
 /// against the plan graph. Returns job IDs in input order. Failed validation or
 /// insertion leaves no wave, even if the caller keeps its transaction open.
+/// The wave consumes rebuild requests for its units through the plan's generation.
 ///
 /// # Errors
 ///
@@ -58,50 +59,60 @@ pub async fn enqueue_wave(
     {
         return Err(BuildError::InvalidInput);
     }
-    let mut seen = BTreeSet::new();
-    if !jobs
+    let mut units: Vec<_> = jobs
         .iter()
         .flat_map(|job| job.units)
-        .all(|unit| seen.insert(unit.as_str()))
-    {
+        .map(MultibuildName::as_str)
+        .collect();
+    units.sort_unstable();
+    if units.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(BuildError::InvalidInput);
     }
 
     let mut wave = tx.begin().await?;
-    fence_target(&mut wave, epoch, target).await?;
-    lock_target(&mut wave, target).await?;
-    let digest = sqlx::query_scalar::<_, String>(
+    let result = enqueue_locked(&mut wave, epoch, target, spec, jobs, &units).await;
+    pool::finish(wave, result).await
+}
+
+async fn enqueue_locked(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    spec: &YoctoJobSpec,
+    jobs: &[YoctoWaveJob<'_>],
+    units: &[&str],
+) -> Result<Vec<JobId>, BuildError> {
+    fence_target(tx, epoch, target).await?;
+    lock_target(tx, target).await?;
+    if unsettled_job(tx, target).await? {
+        return Err(BuildError::Conflict);
+    }
+    let (digest, generation): (String, i64) = sqlx::query_as(
         "UPDATE yocto_plans AS plan SET dispatched = true
          FROM yocto_targets AS target
          WHERE target.repository_id = $1 AND target.arch = $2
            AND plan.id = target.current_plan_id AND plan.id = $3
            AND NOT plan.dispatched AND plan.settled_at = target.settle_seq
            AND plan.failure IS NULL AND plan.blob_sha256 IS NOT NULL
-           AND NOT EXISTS (
-               SELECT FROM build_jobs AS job
-               WHERE job.repository_id = target.repository_id AND job.arch = target.arch
-                 AND job.kind = 'yocto_build'
-                 AND NOT EXISTS (SELECT FROM yocto_job_settlements WHERE job_id = job.id)
-           )
-         RETURNING plan.blob_sha256",
+         RETURNING plan.blob_sha256, plan.generation",
     )
     .bind(target.repository_id)
     .bind(target.arch.as_str())
     .bind(spec.plan_id)
-    .fetch_optional(&mut *wave)
+    .fetch_optional(&mut **tx)
     .await?
     .ok_or(BuildError::Conflict)?;
     let digest: Sha256 = digest.parse()?;
     let mut ids = Vec::with_capacity(jobs.len());
     for (index, job) in jobs.iter().enumerate() {
-        let slot = if batch {
+        let slot = if spec.mode == YoctoJobMode::Batch {
             0
         } else {
             u32::try_from(index + 1).map_err(|_| BuildError::InvalidInput)?
         };
         let id = PgBuildJobs
             .create_yocto(
-                &mut wave,
+                tx,
                 epoch,
                 NewYoctoBuildJob {
                     target,
@@ -122,15 +133,45 @@ pub async fn enqueue_wave(
         .bind(id.get())
         .bind(spec.plan_id)
         .bind(units)
-        .execute(&mut *wave)
+        .execute(&mut **tx)
         .await?;
         if inserted.rows_affected() != job.units.len() as u64 {
             return Err(BuildError::InvalidInput);
         }
         ids.push(id);
     }
-    wave.commit().await?;
+    sqlx::query(
+        "DELETE FROM yocto_rebuild_requests
+         WHERE repository_id = $1 AND arch = $2 AND unit = ANY($3) AND generation <= $4",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(units)
+    .bind(generation)
+    .execute(&mut **tx)
+    .await?;
     Ok(ids)
+}
+
+/// Reports whether a Yocto job at the target still lacks a settlement receipt.
+///
+/// This is a scheduling hint unless the caller holds the shared target lock.
+///
+/// # Errors
+///
+/// Returns a database error if PostgreSQL cannot read the jobs or receipts.
+pub async fn unsettled_job(conn: &mut PgConnection, target: &Target) -> Result<bool, BuildError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM build_jobs AS job
+             WHERE job.repository_id = $1 AND job.arch = $2 AND job.kind = 'yocto_build'
+               AND NOT EXISTS (SELECT FROM yocto_job_settlements WHERE job_id = job.id)
+         )",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_one(conn)
+    .await?)
 }
 
 /// How a reported unit was applied to the target.
@@ -347,6 +388,73 @@ pub async fn reject_import(
     .await?;
     rejected.commit().await?;
     Ok(())
+}
+
+/// A Yocto job that needs settlement without importing output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct YoctoLostJob {
+    /// Composition target the job belongs to.
+    pub target: Target,
+    /// Observed job attempt to fence when settling.
+    pub job: JobAttempt,
+    /// Failed, cancelled, or scheduled with no attempts remaining.
+    pub state: BuildJobState,
+    /// Stored failure reason, if the job recorded one.
+    pub failure_reason: Option<String>,
+}
+
+/// Discovers up to 256 unsettled lost jobs for the leader's architecture, ordered by job ID.
+///
+/// Finished jobs belong to the import path. Observed attempts must still be
+/// fenced by [`settle_lost`] when applying their results.
+///
+/// # Errors
+///
+/// Rejects stale leadership, an architecture outside the epoch, or a database failure.
+pub async fn unsettled_lost(
+    conn: &mut PgConnection,
+    epoch: &SchedulerEpoch,
+    arch: &Arch,
+    limit: u32,
+) -> Result<Vec<YoctoLostJob>, BuildError> {
+    if &epoch.arch != arch {
+        return Err(BuildError::Fenced);
+    }
+    let mut tx = conn.begin().await?;
+    epoch.fence(&mut tx).await?;
+    let rows = sqlx::query!(
+        "SELECT j.repository_id, j.id, j.attempt, j.state, j.failure_reason
+         FROM build_jobs j
+         WHERE j.kind = 'yocto_build' AND j.arch = $1
+           AND (j.state IN ('failed', 'cancelled')
+                OR (j.state = 'scheduled' AND j.attempt >= j.max_attempts))
+           AND NOT EXISTS (SELECT FROM yocto_job_settlements s WHERE s.job_id = j.id)
+         ORDER BY j.id LIMIT $2",
+        arch.as_str(),
+        i64::from(limit.min(256)),
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(YoctoLostJob {
+                target: Target {
+                    repository_id: row.repository_id,
+                    arch: arch.clone(),
+                },
+                job: JobAttempt {
+                    id: JobId::new(row.id),
+                    attempt: Attempt::new(
+                        u32::try_from(row.attempt).map_err(|_| BuildError::Fenced)?,
+                    ),
+                },
+                state: BuildJobState::from_db_str(&row.state).ok_or(BuildError::InvalidInput)?,
+                failure_reason: row.failure_reason,
+            })
+        })
+        .collect()
 }
 
 /// Accounts for a cancelled, failed, or retry-exhausted job with no importable output.

@@ -825,6 +825,9 @@ impl Composition {
             } else {
                 YoctoJobMode::Precise
             },
+            execution: Some(obsr_db::testing::yocto_execution()),
+            inputs: Vec::new(),
+            ignore_sstate: Vec::new(),
         };
         let mut tx = pool.begin().await.expect("begin enqueue");
         let ids = enqueue_wave(&mut tx, &self.epoch, &self.target, &spec, &jobs)

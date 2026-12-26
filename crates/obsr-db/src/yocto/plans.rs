@@ -54,7 +54,7 @@ pub struct PlanIndex<'a> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PlanError {
-    /// A scheduler epoch no longer authorizes this write.
+    /// A scheduler write was rejected.
     #[error(transparent)]
     Scheduler(#[from] BuildError),
     /// The context ID does not belong to the planning target.
@@ -150,6 +150,27 @@ pub async fn state(
     .bind(target.repository_id)
     .bind(target.arch.as_str())
     .fetch_optional(conn)
+    .await?)
+}
+
+/// Counts retained dispatched plans for the target's immutable context.
+///
+/// # Errors
+///
+/// Returns a database error if PostgreSQL cannot count the plans.
+pub async fn dispatched_rounds(
+    conn: &mut PgConnection,
+    target: &Target,
+    context_id: i64,
+) -> Result<i64, PlanError> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM yocto_plans
+         WHERE repository_id = $1 AND arch = $2 AND context_id = $3 AND dispatched",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(context_id)
+    .fetch_one(conn)
     .await?)
 }
 

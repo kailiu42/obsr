@@ -160,6 +160,9 @@ impl Composition {
                 version: YoctoSchemaVersion::V1,
                 plan_id,
                 mode: YoctoJobMode::Batch,
+                execution: Some(obsr_db::testing::yocto_execution()),
+                inputs: Vec::new(),
+                ignore_sstate: Vec::new(),
             },
             &[YoctoWaveJob {
                 job_name: "yocto-fixture",

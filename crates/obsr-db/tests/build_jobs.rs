@@ -73,6 +73,9 @@ async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
         version: YoctoSchemaVersion::V1,
         plan_id: 1,
         mode: YoctoJobMode::Batch,
+        execution: Some(obsr_db::testing::yocto_execution()),
+        inputs: Vec::new(),
+        ignore_sstate: Vec::new(),
     };
     let plan_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         .parse()
@@ -86,19 +89,31 @@ async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
     .execute(&mut *tx)
     .await
     .expect("configure Yocto target architecture");
+    let new_job = NewYoctoBuildJob {
+        target: &fixture.target,
+        slot: 0,
+        job_name: "batch",
+        plan_digest: &plan_digest,
+        task_spec: &spec,
+        dispatch_score: 100.0,
+    };
+    let legacy = serde_json::from_str(r#"{"version":1,"plan_id":1,"mode":"batch"}"#)
+        .expect("decode legacy Yocto spec");
+    assert!(matches!(
+        PgBuildJobs
+            .create_yocto(
+                &mut tx,
+                &fixture.epoch,
+                NewYoctoBuildJob {
+                    task_spec: &legacy,
+                    ..new_job
+                }
+            )
+            .await,
+        Err(BuildError::InvalidInput)
+    ));
     let yocto = PgBuildJobs
-        .create_yocto(
-            &mut tx,
-            &fixture.epoch,
-            NewYoctoBuildJob {
-                target: &fixture.target,
-                slot: 0,
-                job_name: "batch",
-                plan_digest: &plan_digest,
-                task_spec: &spec,
-                dispatch_score: 100.0,
-            },
-        )
+        .create_yocto(&mut tx, &fixture.epoch, new_job)
         .await
         .expect("insert Yocto job");
     tx.commit().await.expect("publish Yocto job");

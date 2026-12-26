@@ -158,7 +158,9 @@ impl ResultCommitter for PgDirectCommitter {
                         YoctoCommit {
                             outcome: &result.outcome,
                             manifest: &manifest,
-                            output,
+                            output: Some(output),
+                            telemetry: None,
+                            resolution: None,
                         },
                     )
                     .await

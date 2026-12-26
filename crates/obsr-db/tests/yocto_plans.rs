@@ -11,7 +11,7 @@ use obsr_db::wakeup::{self, PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus}
 use obsr_db::yocto::{
     domains, planning,
     plans::{self, PlanError, PlanIndex},
-    projects, publications,
+    projects, publications, rebuilds,
     tasks::{self, Completion, LeasedTask, TaskError, TaskKind, TaskLease},
 };
 use obsr_model::types::Sha256;
@@ -30,6 +30,45 @@ const WAKEUP_DEADLINE: Duration = Duration::from_secs(5);
 mod planning_cursor;
 #[path = "common/yocto_planning_indexes.rs"]
 mod planning_indexes;
+
+#[tokio::test]
+async fn rebuild_requests_create_target_state_only_for_live_epochs_and_valid_batches() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let unit = "demo".parse().unwrap();
+    let stale = SchedulerEpoch {
+        epoch: epoch.epoch - 1,
+        ..epoch.clone()
+    };
+    let mut tx = pool.begin().await.unwrap();
+    assert!(matches!(
+        rebuilds::request_rebuild(&mut tx, &stale, &target, std::slice::from_ref(&unit)).await,
+        Err(PlanError::Scheduler(BuildError::Fenced)),
+    ));
+    for count in [0, 257] {
+        let units = vec![unit.clone(); count];
+        assert!(matches!(
+            rebuilds::request_rebuild(&mut tx, &epoch, &target, &units).await,
+            Err(PlanError::Scheduler(BuildError::InvalidInput)),
+        ));
+    }
+    assert!(plans::state(&mut tx, &target).await.unwrap().is_none());
+    assert_eq!(
+        rebuilds::request_rebuild(&mut tx, &epoch, &target, std::slice::from_ref(&unit))
+            .await
+            .unwrap(),
+        1,
+    );
+    tx.commit().await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let rows = rebuilds::pending_rebuilds(&mut conn, &target)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, unit);
+    drop(conn);
+    fixture.close().await;
+}
 
 #[tokio::test]
 async fn contexts_are_immutable_and_scoped_and_queue_claims_skip_locked_rows() {
@@ -1357,6 +1396,9 @@ async fn reference_job(
                     version: YoctoSchemaVersion::V1,
                     plan_id,
                     mode: YoctoJobMode::Precise,
+                    execution: Some(obsr_db::testing::yocto_execution()),
+                    inputs: Vec::new(),
+                    ignore_sstate: Vec::new(),
                 },
                 dispatch_score: 0.0,
             },

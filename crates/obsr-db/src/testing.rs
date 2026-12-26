@@ -34,6 +34,32 @@ pub use redis_tls::TestRedisTls;
 pub use session::terminate_advisory_lock_holder;
 pub use transitions::{RecordedTransition, TransitionRecorder};
 
+/// Valid pinned execution data for tests that do not need real source snapshots.
+#[must_use]
+pub fn yocto_execution() -> obsr_model::yocto::YoctoExecution {
+    use obsr_model::yocto::{YoctoExecution, YoctoRelease, YoctoSnapshotRef};
+
+    let context_digest = "a".repeat(64);
+    YoctoExecution {
+        release: YoctoRelease::Scarthgap,
+        executor_image: format!("sha256:{context_digest}"),
+        context_digest: context_digest.parse().expect("fixture digest"),
+        bitbake: YoctoSnapshotRef {
+            project: "obsr:bitbake".parse().expect("fixture project"),
+            snapshot_id: 1,
+            commit: "a".repeat(40).parse().expect("fixture commit"),
+        },
+        core_project: None,
+        layers: Vec::new(),
+        machine: "qemux86-64".into(),
+        distro: "poky".into(),
+        local_conf: String::new(),
+        targets: vec!["core-image-minimal".into()],
+        revisions: Default::default(),
+        domain_chain: vec![1],
+    }
+}
+
 /// A PostgreSQL database owned by one test.
 pub struct TestDb {
     db: Db,

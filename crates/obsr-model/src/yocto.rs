@@ -17,8 +17,9 @@ use crate::scm::CommitSha;
 use crate::types::{ProjectName, RepoName};
 
 pub use self::job::{
-    YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoUnitResult,
-    YoctoUnitStatus,
+    YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution, YoctoInputKind, YoctoInputRef,
+    YoctoJobMode, YoctoJobSpec, YoctoJobSpecError, YoctoLayerRef, YoctoSnapshotRef,
+    YoctoUnitResult, YoctoUnitStatus,
 };
 pub use self::plan::{
     YoctoAppend, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoDownloadRequirement,

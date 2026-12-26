@@ -452,12 +452,12 @@ pub(super) async fn dispatch_inputs(
     .transpose()
 }
 
-/// A package job's identity and state as used by build control.
+/// A job's identity and state as used by build control.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ControlJob {
-    /// Package or build flavor.
-    pub package_name: MultibuildName,
+pub struct ControlJob<P = MultibuildName> {
+    /// Package or build flavor, or the synthetic profile name for a Yocto job.
+    pub package_name: P,
     /// Current durable job identity and attempt.
     pub job: JobAttempt,
     /// Current job state.
@@ -475,10 +475,19 @@ impl TryFrom<ControlJobRow> for ControlJob {
     type Error = BuildError;
 
     fn try_from(row: ControlJobRow) -> Result<Self, Self::Error> {
-        Ok(Self {
-            package_name: row.package_name.try_into()?,
-            job: from_db_attempt(row.id, row.attempt)?,
-            state: BuildJobState::parse(&row.state)?,
+        row.decode(|name| name.try_into().map_err(BuildError::from))
+    }
+}
+
+impl ControlJobRow {
+    fn decode<P>(
+        self,
+        name: impl FnOnce(String) -> Result<P, BuildError>,
+    ) -> Result<ControlJob<P>, BuildError> {
+        Ok(ControlJob {
+            package_name: name(self.package_name)?,
+            job: from_db_attempt(self.id, self.attempt)?,
+            state: BuildJobState::parse(&self.state)?,
         })
     }
 }
@@ -518,6 +527,40 @@ pub async fn control_jobs(
     .await?
     .into_iter()
     .map(ControlJob::try_from)
+    .collect()
+}
+
+/// Lists scheduled, dispatched, or building Yocto jobs, optionally for a plan unit.
+///
+/// The unit filter is applied before the limit, and jobs are ordered by ID.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored job value is invalid.
+pub async fn yocto_control_jobs(
+    conn: &mut PgConnection,
+    target: &Target,
+    unit: Option<&MultibuildName>,
+    limit: i64,
+) -> Result<Vec<ControlJob<String>>, BuildError> {
+    sqlx::query_as!(
+        ControlJobRow,
+        "SELECT id, attempt, package_name, state FROM build_jobs j
+         WHERE repository_id = $1 AND arch = $2 AND kind = 'yocto_build'
+             AND state IN ('scheduled', 'dispatched', 'building')
+             AND ($3::text IS NULL OR EXISTS (
+                 SELECT 1 FROM yocto_job_units u WHERE u.job_id = j.id AND u.unit = $3
+             ))
+         ORDER BY id LIMIT $4",
+        target.repository_id,
+        target.arch.as_str(),
+        unit.map(MultibuildName::as_str),
+        limit,
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|row| row.decode(Ok))
     .collect()
 }
 
@@ -595,7 +638,8 @@ pub(super) async fn active_leases_for_worker(
     sqlx::query!(
         r#"SELECT id, attempt, lease_id AS "lease_id!"
            FROM build_jobs
-           WHERE worker_id = $1 AND kind = 'package' AND state IN ('dispatched', 'building')
+           WHERE worker_id = $1 AND kind IN ('package', 'yocto_build')
+               AND state IN ('dispatched', 'building')
            ORDER BY id"#,
         worker_id,
     )

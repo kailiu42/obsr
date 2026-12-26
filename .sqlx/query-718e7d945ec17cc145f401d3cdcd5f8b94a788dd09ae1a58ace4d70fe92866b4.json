@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                   SELECT 1 FROM build_jobs WHERE arch = $1 AND kind = 'yocto_build'\n                     AND state = 'scheduled' AND attempt < max_attempts\n               ) AS \"claimable!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "claimable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "718e7d945ec17cc145f401d3cdcd5f8b94a788dd09ae1a58ace4d70fe92866b4"
+}

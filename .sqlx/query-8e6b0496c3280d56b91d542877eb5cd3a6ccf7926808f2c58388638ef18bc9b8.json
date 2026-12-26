@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id, d.name, count(j.id) AS \"active!\"\n           FROM yocto_domains d\n           LEFT JOIN build_jobs j ON j.kind = 'yocto_build'\n             AND j.state IN ('dispatched', 'building')\n             AND j.task_spec #> '{execution,domain_chain,0}' = to_jsonb(d.id)\n           WHERE d.id = ANY($1)\n           GROUP BY d.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "yocto_domains",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "yocto_domains",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "active!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "8e6b0496c3280d56b91d542877eb5cd3a6ccf7926808f2c58388638ef18bc9b8"
+}

@@ -30,7 +30,8 @@ impl Batch<'_> {
 /// cannot inadvertently carry membership computed for a different graph.
 ///
 /// The caller enforces the enqueue watermark, leader epoch and absence of any
-/// unsettled wave before persisting this decision.
+/// unsettled wave before persisting this decision. It must freeze the execution
+/// context, cache inputs and forced recipe PNs in `spec` before enqueueing.
 #[must_use]
 pub fn schedule<'a>(plan_id: i64, impact: &Impact<'a>) -> Option<Batch<'a>> {
     let plan = impact.plan();
@@ -55,6 +56,9 @@ pub fn schedule<'a>(plan_id: i64, impact: &Impact<'a>) -> Option<Batch<'a>> {
             version: YoctoSchemaVersion::V1,
             plan_id,
             mode: YoctoJobMode::Batch,
+            execution: None,
+            inputs: Vec::new(),
+            ignore_sstate: Vec::new(),
         },
         expected,
         ignore_sstate,
