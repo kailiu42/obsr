@@ -4,7 +4,7 @@ use std::{io, time::Duration};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use obsr_yocto::context::ContextInputs;
-use reqwest::{Client, Response, StatusCode, Url, header};
+use reqwest::{Client, ClientBuilder, Response, StatusCode, Url, header};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -24,6 +24,29 @@ pub(crate) struct PrepareSpec {
 }
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const SMALL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum TransferMode {
+    Bounded(Duration),
+    DownloadSender,
+}
+
+impl TransferMode {
+    fn client_builder(self) -> ClientBuilder {
+        let client = Client::builder()
+            .https_only(true)
+            .http1_only()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5));
+        match self {
+            Self::Bounded(timeout) => client.read_timeout(timeout),
+            // Reqwest also applies the read timeout while sending the request
+            // body, before the controller can acknowledge it.
+            Self::DownloadSender => client,
+        }
+    }
+}
 
 struct TransferClient {
     client: Client,
@@ -34,6 +57,10 @@ struct TransferClient {
 
 impl TransferClient {
     async fn load() -> Result<Self> {
+        Self::load_for(TransferMode::Bounded(SMALL_REQUEST_TIMEOUT)).await
+    }
+
+    async fn load_for(mode: TransferMode) -> Result<Self> {
         let origin = Url::parse(&std::env::var("OBSR_PLANNER_TRANSFER_URL")?)?;
         ensure!(
             origin.scheme() == "https"
@@ -60,15 +87,7 @@ impl TransferClient {
         let roots = reqwest::Certificate::from_pem_bundle(&certs)?;
         ensure!(!roots.is_empty(), "missing planner transfer CA");
         let retry_seconds: u64 = std::env::var("OBSR_PLANNER_RETRY_SECONDS")?.parse()?;
-        let client = Client::builder()
-            .https_only(true)
-            .http1_only()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .tls_certs_only(roots)
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(30))
-            .build()?;
+        let client = mode.client_builder().tls_certs_only(roots).build()?;
         Ok(Self {
             client,
             origin,

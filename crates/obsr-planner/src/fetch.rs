@@ -1,13 +1,14 @@
 //! Derive fetch requests from installed plans and publish only verified downloads.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     io::Read as _,
+    path::Path,
 };
 
 use anyhow::{Context as _, Result};
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use obsr_db::{
     egress,
     source::scm::credentials::PgScmCredentials,
@@ -29,7 +30,7 @@ use obsr_model::{
 };
 use obsr_storage_client::{
     ServiceToken,
-    cache::{CacheClass, CacheKey, CacheMetadata},
+    cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
     worker::CacheError,
 };
 use obsr_yocto::plan::{PlanLimits, parse_installed_graph};
@@ -105,7 +106,10 @@ where
                     .map(move |download| (&unit.pn, download))
             })
     };
-    let filenames: BTreeSet<_> = entries().map(|(_, item)| &item.filename).collect();
+    let filenames: BTreeSet<_> = entries()
+        .filter(|(_, item)| !requires_git_revision_check(item))
+        .map(|(_, item)| &item.filename)
+        .collect();
     let mut names = filenames.into_iter();
     let pending = |filename: &LayerPath| -> Result<_> {
         let key = CacheKey::new(domain, CacheClass::Download, filename.as_str())?;
@@ -128,11 +132,13 @@ where
     }
     let mut manifest = Manifest::new();
     for (pn, item) in entries() {
-        if present.get(&item.filename).is_some_and(|cached| {
-            item.sha256
-                .as_ref()
-                .is_none_or(|expected| expected == cached)
-        }) {
+        if !requires_git_revision_check(item)
+            && present.get(&item.filename).is_some_and(|cached| {
+                item.sha256
+                    .as_ref()
+                    .is_none_or(|expected| expected == cached)
+            })
+        {
             continue;
         }
         // The planner embeds uninative in each affected target's downloads;
@@ -144,6 +150,12 @@ where
         }
     }
     Ok(manifest)
+}
+
+// BitBake's full Git mirror has the same filename for every SRCREV. A
+// name-only cache hit cannot override BitBake's missing-download report.
+fn requires_git_revision_check(item: &YoctoDownloadRequirement) -> bool {
+    item.sha256.is_none() && item.source_uri.starts_with("git://")
 }
 
 async fn cache_digest(
@@ -244,6 +256,34 @@ pub(crate) async fn verify_and_upload(
 ) -> Result<Receipt> {
     let report: YoctoFetchOutput = serde_json::from_slice(&uploads.report)
         .map_err(|_| anyhow::anyhow!("invalid fetch report"))?;
+    publish_report(
+        domain,
+        manifest,
+        (report, &uploads.downloads),
+        observations,
+        scopes,
+        &(&s.download_cache, fetch_credential),
+        |(cache, token), key, metadata, path| {
+            Box::pin(async move { cache.create_download(key, metadata, token, path).await })
+        },
+    )
+    .await
+}
+
+async fn publish_report<U>(
+    domain: i64,
+    manifest: &Manifest,
+    (report, staged_files): (YoctoFetchOutput, &HashMap<LayerPath, StagedDownload>),
+    observations: &[Observation],
+    scopes: &[CredentialScope],
+    uploader: &U,
+    mut upload: impl for<'a> FnMut(
+        &'a U,
+        &'a CacheKey,
+        &'a CacheMetadata,
+        &'a Path,
+    ) -> BoxFuture<'a, Result<CacheCreation, CacheError>>,
+) -> Result<Receipt> {
     let mut receipt = Receipt::default();
     for (pn, message) in report.failures {
         if manifest.contains_key(&pn) {
@@ -268,7 +308,7 @@ pub(crate) async fn verify_and_upload(
         }
     }
     for (filename, entries) in requested {
-        let staged = uploads.downloads.get(filename);
+        let staged = staged_files.get(filename);
         let checked = match (reported.remove(filename), staged) {
             (Some(Some(item)), Some(staged)) => verify_file(item, staged, observations, scopes)
                 .map(|(verified, source)| (verified, source, staged)),
@@ -294,25 +334,31 @@ pub(crate) async fn verify_and_upload(
             sha256: verified.sha256,
             size: staged.size,
         };
-        match s
-            .download_cache
-            .create_download(&key, &metadata, fetch_credential, &staged.path)
-            .await
-        {
+        match upload(uploader, &key, &metadata, &staged.path).await {
             Ok(_) => receipt.downloads.push(Verified {
                 sha256: metadata.sha256,
                 ..verified
             }),
             Err(CacheError::Conflict) => {
+                for (pn, requirement) in eligible {
+                    let message = if requires_git_revision_check(requirement) {
+                        "immutable Git mirror differs from the archive for the requested revision"
+                    } else {
+                        "download mirror contains different content"
+                    };
+                    record_failure(&mut receipt, pn, message);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(domain, %error, "cachestore download publication failed");
                 for (pn, _) in eligible {
                     record_failure(
                         &mut receipt,
                         pn,
-                        "download mirror contains different content",
+                        "verified download could not be published to cachestore",
                     );
                 }
             }
-            Err(error) => return Err(error.into()),
         }
     }
     Ok(receipt)
@@ -482,6 +528,10 @@ mod tests {
         let missing = json!({
             "filename": "missing.tar", "source_uri": "https://cdn.example/missing.tar",
         });
+        let git = json!({
+            "filename": "git2_git.example.project.tar.gz",
+            "source_uri": "git://git.example/project;branch=main",
+        });
         let skipped = json!({
             "filename": "skipped.tar", "source_uri": "https://cdn.example/skipped.tar",
         });
@@ -496,7 +546,7 @@ mod tests {
             "schema_version": 1,
             "units": [
                 unit("one", vec![&shared, &native, &missing], None),
-                unit("two", vec![&wrong_cached, &native], None),
+                unit("two", vec![&wrong_cached, &native, &git], None),
                 unit("three", vec![&skipped],
                     Some(json!({"kind":"excluded", "details":"disabled"}))),
             ],
@@ -509,15 +559,107 @@ mod tests {
         let manifest = missing_manifest(&plan, 12, |key| {
             assert_eq!(key.domain(), 12);
             assert!(heads.borrow_mut().insert(key.path().as_str().to_owned()));
-            future::ready(Ok(
-                (key.path().as_str() == "cached.tar").then(|| cached.clone())
-            ))
+            future::ready(Ok(matches!(
+                key.path().as_str(),
+                "cached.tar" | "git2_git.example.project.tar.gz"
+            )
+            .then(|| cached.clone())))
         })
         .await?;
         assert_eq!(heads.into_inner().len(), 3);
         assert_eq!(
             serde_json::to_value(manifest)?,
-            json!({"": [native], "one": [missing], "two": [wrong_cached]})
+            json!({"": [native], "one": [missing], "two": [wrong_cached, git]})
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_publication_error_keeps_prior_audit_and_still_publishes_later_files() -> Result<()> {
+        use obsr_model::yocto::YoctoSchemaVersion;
+        use obsr_storage_client::worker::DataPlaneError;
+
+        let mut manifest = Manifest::new();
+        let mut staged = HashMap::new();
+        let mut files = Vec::new();
+        let sha256: Sha256 = "a".repeat(64).parse()?;
+        for pn in ["first", "git", "middle", "third"] {
+            let filename: LayerPath = format!("{pn}.tar.gz").parse()?;
+            let source_uri = if pn == "git" {
+                "git://cdn.example/project"
+            } else {
+                "https://cdn.example/source"
+            }
+            .to_owned();
+            manifest.insert(
+                pn.to_owned(),
+                vec![YoctoDownloadRequirement {
+                    filename: filename.clone(),
+                    source_uri: source_uri.clone(),
+                    sha256: (pn != "git").then(|| sha256.clone()),
+                }],
+            );
+            staged.insert(
+                filename.clone(),
+                StagedDownload {
+                    path: filename.as_str().into(),
+                    sha256: sha256.clone(),
+                    size: 1,
+                },
+            );
+            files.push(YoctoFetchedDownload {
+                filename,
+                source_uri,
+                sha256: sha256.clone(),
+                size: 1,
+            });
+        }
+        let report = YoctoFetchOutput {
+            schema_version: YoctoSchemaVersion::V1,
+            downloads: files,
+            failures: BTreeMap::new(),
+        };
+        let receipt = publish_report(
+            2,
+            &manifest,
+            (report, &staged),
+            &[Observation {
+                host: "cdn.example".into(),
+                port: 443,
+                credentialed: false,
+            }],
+            &[],
+            &(),
+            |_, key, _, _| {
+                Box::pin(future::ready(match key.path().as_str() {
+                    "middle.tar.gz" => Err(DataPlaneError::Protocol.into()),
+                    "git.tar.gz" => Err(CacheError::Conflict),
+                    _ => Ok(CacheCreation::Created),
+                }))
+            },
+        )
+        .await?;
+        assert_eq!(
+            receipt
+                .downloads
+                .iter()
+                .map(|item| item.filename.as_str())
+                .collect::<Vec<_>>(),
+            ["first.tar.gz", "third.tar.gz"]
+        );
+        assert_eq!(
+            receipt.failures,
+            BTreeMap::from([
+                (
+                    "git".into(),
+                    "immutable Git mirror differs from the archive for the requested revision"
+                        .into()
+                ),
+                (
+                    "middle".into(),
+                    "verified download could not be published to cachestore".into()
+                ),
+            ])
         );
         Ok(())
     }

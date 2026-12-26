@@ -36,8 +36,8 @@ use tokio::time;
 use url::Url;
 
 use super::{
-    APP, Cluster, PLAN_TIMEOUT, POLL, PlanRun, Storage, checked, exercise, install_plan, items,
-    load, required, scheduler_epoch, unused_plan_target,
+    Cluster, PLAN_TIMEOUT, POLL, PlanRun, Storage, checked, exercise, install_plan, load, required,
+    scheduler_epoch, unused_plan_target,
 };
 
 #[derive(Deserialize)]
@@ -512,43 +512,15 @@ impl<'a, 'fixture> Acceptance<'a, 'fixture> {
         }
 
         // Check every required path through cachestore's real inherited mirror
-        // lookup, then ask the controller to fetch the same installed graph.
-        // A cache hit requires no new artifacts, audit rows, or sandbox Job.
+        // lookup. Replaying the old missing graph is not a no-op: a name-only
+        // hit does not prove a Git archive contains the pinned revision.
         let mut checked = BTreeSet::new();
         for item in downloads(plan) {
             if checked.insert((&item.filename, &item.sha256)) {
                 self.mirror.present(domain, item).await?;
             }
         }
-        let replay = enqueue_fetch(self.db.pool(), &seed.0).await?;
-        let receipt = time::timeout(PLAN_TIMEOUT, async {
-            let selector = format!("app.kubernetes.io/name={APP},obsr.io/yocto-task={replay}");
-            loop {
-                let jobs = self
-                    .cluster
-                    .get(
-                        Some(&self.cluster.fixture.sandbox_namespace),
-                        &["jobs", "--selector", &selector],
-                    )
-                    .await?;
-                ensure!(
-                    items(&jobs)?.is_empty(),
-                    "cached fetch {replay} started an online Job"
-                );
-                if let Some(receipt) = fetch_receipt(self.db.pool(), &seed.0, replay).await? {
-                    return Ok::<_, anyhow::Error>(receipt);
-                }
-                time::sleep(POLL).await;
-            }
-        })
-        .await
-        .context("timed out waiting for cached fetch")??;
-        let audit = read_audit(self.db.pool(), replay, &receipt).await?;
-        ensure!(
-            audit.is_empty() && receipt.failures.is_empty(),
-            "cached fetch {replay} did not finish without additional downloads"
-        );
-        eprintln!("{} fetch={task_id} cached_fetch={replay}", seed.1.release);
+        eprintln!("{} fetch={task_id}", seed.1.release);
         Ok(())
     }
 
