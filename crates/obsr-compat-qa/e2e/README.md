@@ -470,6 +470,98 @@ OBS/osc differences. A merged test or green offline run does not qualify as
 Alpine acceptance. A failure in any of Alpine, Debian, Arch or RPM (including
 zypper and dnf) blocks release.
 
+## Project certificate acceptance
+
+Run on disposable installations, not on a shared Worker pool. Use one
+installation with a Worker configured for `obs-build` and one with a
+verified native QEMU/KVM RPM bundle. For the latter, require KVM isolation
+on the project and record the assigned Worker's `KVM` execution class and
+`native-kvm-rpm-v1` capability; a configured executor without an actual
+assignment is not evidence. Use an isolated observer on the test Worker
+gateway that records the method, job/attempt, status, and original
+decompressed protobuf response body. Do not use a JSON protobuf projection
+or record authorization metadata. Installations, Worker/RPC observation and
+source submission are operator prerequisites, not simulated by the script.
+
+```sh
+qa=crates/obsr-compat-qa/e2e/scripts
+python3 -m unittest discover -s "$qa" -p 'test_project_cert.py'
+python3 "$qa/project-cert.py" --executor obs-build --render "$PRIVATE/obs-build"
+python3 "$qa/project-cert.py" --executor native-kvm --render "$PRIVATE/native-kvm"
+```
+
+In each new directory, publish the generated `obsr-e2e-project-cert.spec` per
+case as the `obsr-e2e-project-cert` package; publish the exact tracked
+`_projectcert.crt` only for `collision`. Use unique disposable source and
+target projects, and set the source project key to a distinct key so
+target-vs-source resolution is observable. Pin a known RPM build root and
+record the source list before and after each attempt. Use an isolated
+configuration for each of the following transitions; do not time tests
+against a shared signer, queue, or Worker.
+
+| Case | Setup and required observation |
+| --- | --- |
+| `new` | Create a target project key with `createkey`; one `OK` with the target's key. |
+| `existing` | Provision the active key before certificate support, then use a certificate-aware dispatcher with the signer stopped so the live RPC returns `NOT_FOUND` and no response. Start the upgraded signer and wait for `OK` with a bounded deadline. Compare against the pre-upgrade key. |
+| `inherited` | Give the target's nearest keyed ancestor a distinct key from any more distant ancestor and the global key. Do not create a child key; the duplicated CRLF directive causes exactly one lookup. |
+| `global` | Leave the target and ancestors without project keys; compare against the independently provisioned global key. |
+| `none` | No directive: no lookup, no injected file, successful RPM. |
+| `missing` | Selected project key has no certificate, but a fallback does; the call returns `NOT_FOUND` and RPM never runs. |
+| `collision` | The source already contains `_projectcert.crt`; the build rejects it before any lookup or RPM execution. |
+| `old` / `old-none` | Select a dispatcher revision before the RPC was introduced; `UNIMPLEMENTED` rejects the directed recipe, but the other builds with zero lookups. |
+| `fenced` | In a controlled job, check the observed `FAILED_PRECONDITION` for a lease reclaimed or replaced while the original attempt was pending; no response or successful RPM may be attributed to the original attempt. |
+
+Keep `$PRIVATE` access-restricted. In each case directory capture:
+
+- `run.json`: `revision` (40-digit Worker code revision), `executor`,
+  `dispatcher_revision` (required for the old cases), and objects `job`,
+  `worker` and `result`, each independently identified by numeric `job_id`
+  and `attempt`. Include `job.source`, `job.target`, `job.srcmd5`,
+  `job.verifymd5`, `worker.image_digest` (`sha256:…`), and
+  `result.verifymd5` (the verified input snapshot), `result.code`, and
+  boolean `result.committed`. For `fenced`, collect the original attempt's
+  Worker result, not a dispatcher commit or subsequent retry.
+  For KVM, include `worker.execution_class` and `worker.capabilities`.
+  Supply a `certificate_rpc` array with one `{job_id, attempt, status}`
+  record per request (empty if the observer saw none). Capture the original
+  attempt even when superseded; do not replace its results with a retry's.
+- `source-before.xml` and `source-after.xml`: source directory readback
+  with the original source inventory and `srcmd5`; for `collision` also
+  read back exact tracked bytes as `collision-before.crt` and
+  `collision-after.crt`. `build.log` is the attempt-specific log. Include
+  the resulting `*.noarch.rpm` for a successful build.
+- `response.pb`: exact single original response message, without gRPC
+  framing; use a zero-byte file for error status without a message and omit
+  the file entirely if no call occurred. Keep the payload off reports.
+- For `OK` cases: `keyinfo.xml` from the target's `_keyinfo`. Set
+  `key_owner` in `run.json` to the independently expected project, or
+  `null` for global. `expected.asc` is that owner's independently obtained
+  armored public OpenPGP key, not a key exported from the certificate or
+  copied from target `_keyinfo`. When the owner is a project, save its
+  `_pubkey` as `pubkey.asc` as well. For `existing`, save
+  `before-upgrade.asc` and include the pre-upgrade receipt as
+  `before_upgrade: {rpc_status, response_bytes, build_revision}`.
+
+Run the verifier on the two complete sets and retain only its JSONL output,
+the commands, and references to restricted evidence. It exits nonzero on
+missing or incompatible evidence; a rendered spec is not a run.
+
+```sh
+python3 "$qa/project-cert.py" --executor obs-build --evidence "$PRIVATE/obs-build"
+python3 "$qa/project-cert.py" --executor native-kvm --evidence "$PRIVATE/native-kvm"
+```
+
+After verifying staging image revisions and Worker availability, query the
+package's configured repository and architecture and record the last job
+before requesting a new one. With a separately authorized staging `oscrc`,
+use `osc -A "$API" rebuildpac openSUSE:Leap:16.0 kernel "$REPO" "$ARCH"` and
+`osc -A "$API" buildlog openSUSE:Leap:16.0 kernel "$REPO" "$ARCH"`. Record the
+new job/attempt and source revision, worker KVM evidence, the log line where
+the recipe consumed the certificate, and the first subsequent build stage.
+Report terminal status separately: any later failure needs its own root
+cause evidence. Delete disposable projects after collecting evidence and
+remove the private captures according to the runner's retention policy.
+
 ## Interpret the RPM run
 
 The runner sets the disposable instance's `download_url` through `/configuration`,
