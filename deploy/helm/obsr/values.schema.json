@@ -396,7 +396,7 @@
         "devDebug": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "namespaces", "database"],
+          "required": ["enabled", "namespaces", "grants", "database"],
           "properties": {
             "enabled": { "type": "boolean" },
             "namespaces": {
@@ -404,11 +404,23 @@
               "uniqueItems": true,
               "items": { "$ref": "#/$defs/dnsLabel" }
             },
+            "grants": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 100,
+                "pattern": "^[A-Za-z0-9_ $^.#*+&'\"-]+$",
+                "not": { "pattern": "^ +$" }
+              }
+            },
             "database": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["existingSecret", "passwordKey"],
+              "required": ["username", "existingSecret", "passwordKey"],
               "properties": {
+                "username": { "type": "string", "pattern": "\\S" },
                 "existingSecret": { "$ref": "#/$defs/optionalReference" },
                 "passwordKey": { "$ref": "#/$defs/secretKey" }
               }

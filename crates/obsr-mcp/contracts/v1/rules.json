@@ -43,7 +43,7 @@
       "page": ["get_project_results", "get_project_result_summary", "history_jobs", "history_package", "history_project_jobs", "listing_architectures", "listing_packages", "listing_projects", "listing_repositories", "results_binaries", "results_get", "results_summary", "results_versions"]
     },
     "obsr_build_write": {"structured": ["abort", "rebuild", "rebuild_packages", "restart", "send_sysrq", "unpublish", "wipe"]},
-    "obsr_diag_dev_read": {"text": ["container-log"], "page": ["events", "pg/activity", "pg/backlog", "pg/locks", "pods"]},
+    "obsr_diag_dev_read": {"text": ["container_log"], "page": ["events", "pg_activity", "pg_backlog", "pg_locks", "pods"]},
     "obsr_diag_read": {"structured": ["scheduler_explain", "storage"], "page": ["daemons", "dispatcher_queue", "failures", "metrics", "scheduler_queues", "workers"]},
     "obsr_identity_read": {"structured": ["group_show", "person_show"], "page": ["group_for_person", "group_list"]},
     "obsr_instance_read": {

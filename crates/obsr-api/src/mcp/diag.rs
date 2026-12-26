@@ -417,7 +417,7 @@ fn utc(value: OffsetDateTime) -> OffsetDateTime {
     value.to_offset(UtcOffset::UTC)
 }
 
-fn timestamp(value: OffsetDateTime) -> Result<String, StatusCode> {
+pub(super) fn timestamp(value: OffsetDateTime) -> Result<String, StatusCode> {
     utc(value)
         .format(&Rfc3339)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
@@ -468,7 +468,7 @@ fn response(
     ))
 }
 
-fn unavailable(source: &str) -> Result<Response, StatusCode> {
+pub(super) fn unavailable(source: &str) -> Result<Response, StatusCode> {
     Ok((
         UNAVAILABLE,
         json!({

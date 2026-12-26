@@ -14,17 +14,26 @@ const WINDOW: Duration = Duration::from_secs(60);
 const SOURCE_REQUESTS: u32 = 240;
 const SUBJECT_READS: u32 = 120;
 const SUBJECT_DIAG: u32 = 10;
+const SUBJECT_DEV_DIAG: u32 = 5;
 const SUBJECT_IN_FLIGHT: u32 = 4;
 const PROCESS_IN_FLIGHT: usize = 128;
 const MAX_KEYS: usize = 4096;
 
 type Subjects = Buckets<(i64, Mode)>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReadClass {
+    General,
+    Diagnostic,
+    DevDiagnostic,
+}
+
 pub(crate) struct Limits {
     pending: Arc<Semaphore>,
     sources: Mutex<Buckets<Option<IpAddr>>>,
     subjects: Arc<Mutex<Subjects>>,
     diagnostics: Mutex<Subjects>,
+    dev_diagnostics: Mutex<Subjects>,
 }
 
 impl Limits {
@@ -34,6 +43,7 @@ impl Limits {
             sources: Mutex::new(Buckets::new()),
             subjects: Arc::new(Mutex::new(Buckets::new())),
             diagnostics: Mutex::new(Buckets::new()),
+            dev_diagnostics: Mutex::new(Buckets::new()),
         }
     }
 
@@ -53,17 +63,20 @@ impl Limits {
         &self,
         subject_id: i64,
         mode: Mode,
-        diagnostic: bool,
+        class: ReadClass,
     ) -> Result<SubjectPermit, u64> {
         let key = (subject_id, mode);
         let mut subjects = lock(&self.subjects);
         let now = Instant::now();
         let subject = subjects.available(key, SUBJECT_READS, Some(SUBJECT_IN_FLIGHT), now)?;
-        if diagnostic {
+        let quota = match class {
+            ReadClass::General => None,
+            ReadClass::Diagnostic => Some((&self.diagnostics, SUBJECT_DIAG)),
+            ReadClass::DevDiagnostic => Some((&self.dev_diagnostics, SUBJECT_DEV_DIAG)),
+        };
+        if let Some((buckets, quota)) = quota {
             // Both quotas must admit the call before either is charged.
-            lock(&self.diagnostics)
-                .available(key, SUBJECT_DIAG, None, now)?
-                .used += 1;
+            lock(buckets).available(key, quota, None, now)?.used += 1;
         }
         subject.used += 1;
         subject.in_flight += 1;
@@ -150,6 +163,7 @@ struct Bucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ReadClass::{DevDiagnostic, Diagnostic, General};
 
     #[test]
     fn concurrency_is_released_and_endpoint_accounting_is_independent() {
@@ -157,30 +171,52 @@ mod tests {
         let mut permits = (0..4)
             .map(|_| {
                 limits
-                    .subject(1, Mode::Ro, false)
+                    .subject(1, Mode::Ro, General)
                     .expect("first four reads admitted")
             })
             .collect::<Vec<_>>();
-        assert!(matches!(limits.subject(1, Mode::Ro, false), Err(1)));
-        assert!(limits.subject(1, Mode::Rw, false).is_ok());
-        assert!(limits.subject(2, Mode::Ro, false).is_ok());
+        assert!(matches!(limits.subject(1, Mode::Ro, General), Err(1)));
+        assert!(limits.subject(1, Mode::Rw, General).is_ok());
+        assert!(limits.subject(2, Mode::Ro, General).is_ok());
         permits.pop();
-        assert!(limits.subject(1, Mode::Ro, false).is_ok());
+        assert!(limits.subject(1, Mode::Ro, General).is_ok());
     }
 
     #[test]
     fn diagnostic_rejections_do_not_charge_the_general_quota() {
         let limits = Limits::new();
         for _ in 0..SUBJECT_DIAG {
-            assert!(limits.subject(1, Mode::Ro, true).is_ok());
+            assert!(limits.subject(1, Mode::Ro, Diagnostic).is_ok());
         }
-        assert!(limits.subject(1, Mode::Ro, true).is_err());
-        assert!(limits.subject(1, Mode::Rw, true).is_ok());
-        assert!(limits.subject(2, Mode::Ro, true).is_ok());
+        assert!(limits.subject(1, Mode::Ro, Diagnostic).is_err());
+        assert!(limits.subject(1, Mode::Rw, Diagnostic).is_ok());
+        assert!(limits.subject(2, Mode::Ro, Diagnostic).is_ok());
         for _ in SUBJECT_DIAG..SUBJECT_READS {
-            assert!(limits.subject(1, Mode::Ro, false).is_ok());
+            assert!(limits.subject(1, Mode::Ro, General).is_ok());
         }
-        assert!(limits.subject(1, Mode::Ro, false).is_err());
+        assert!(limits.subject(1, Mode::Ro, General).is_err());
+    }
+
+    #[test]
+    fn dev_quota_is_independent_of_regular_diagnostics_subjects_and_endpoints() {
+        let limits = Limits::new();
+        for _ in 0..5 {
+            assert!(limits.subject(1, Mode::Ro, DevDiagnostic).is_ok());
+        }
+        assert!(matches!(
+            limits.subject(1, Mode::Ro, DevDiagnostic),
+            Err(1..=60)
+        ));
+        assert!(limits.subject(1, Mode::Rw, DevDiagnostic).is_ok());
+        assert!(limits.subject(2, Mode::Ro, DevDiagnostic).is_ok());
+        for _ in 0..SUBJECT_DIAG {
+            assert!(limits.subject(1, Mode::Ro, Diagnostic).is_ok());
+        }
+        assert!(limits.subject(1, Mode::Ro, Diagnostic).is_err());
+        for _ in 5 + SUBJECT_DIAG..SUBJECT_READS {
+            assert!(limits.subject(1, Mode::Ro, General).is_ok());
+        }
+        assert!(limits.subject(1, Mode::Ro, General).is_err());
     }
 
     #[test]

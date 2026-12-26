@@ -43,7 +43,7 @@ use crate::{
     },
     components::Probes,
     error::ApiError,
-    mcp::{Mcp, McpListener},
+    mcp::{Mcp, McpListener, dev},
     middleware as api_middleware, routes,
     signing::ProjectKeys,
     trigger::Keys,
@@ -139,17 +139,28 @@ impl fmt::Debug for Api {
 }
 
 impl Api {
+    /// Checks that developer MCP diagnostics match the deployment environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an invalid flag, a configuration mismatch, or an
+    /// opt-in outside a development or test deployment.
+    pub fn check_mcp_environment(config: &ApiConfig) -> anyhow::Result<()> {
+        dev::configured(config.mcp.as_ref()).map(|_| ())
+    }
+
     /// Creates the application without contacting the identity provider.
     ///
     /// # Errors
     ///
-    /// Returns an error if the verifier or bearer challenge cannot be configured.
+    /// Returns an error if authentication or MCP settings cannot be configured.
     pub fn new(
         config: &ApiConfig,
         pool: PgPool,
         cache: Option<Redis>,
         sources: Arc<dyn SourceService>,
     ) -> anyhow::Result<Self> {
+        let dev_diagnostics = dev::configure(config.mcp.as_ref(), &pool)?;
         let resource = config.public.api_url.clone();
         let metadata_url = well_known::metadata_url(&resource);
         anyhow::ensure!(
@@ -167,7 +178,15 @@ impl Api {
         let mcp = config
             .mcp
             .as_ref()
-            .map(|settings| Mcp::new(settings, &config.oidc, pool.clone(), authz.clone()))
+            .map(|settings| {
+                Mcp::new(
+                    settings,
+                    &config.oidc,
+                    pool.clone(),
+                    authz.clone(),
+                    dev_diagnostics,
+                )
+            })
             .transpose()?;
         let ui = ui::Bff::new(config, &bearer)?;
         let meta_locks = meta_lock_pool(&pool);
@@ -450,7 +469,12 @@ impl Api {
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                _ = interval.tick() => self.0.limits.retain_recent(),
+                _ = interval.tick() => {
+                    self.0.limits.retain_recent();
+                    if let Some(mcp) = &self.0.mcp {
+                        mcp.retain_recent();
+                    }
+                }
             }
         }
     }

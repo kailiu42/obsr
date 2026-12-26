@@ -4,5 +4,6 @@ mcp:
   devDebug:
     enabled: true
     namespaces: [ci-builds, ci-builds-extra]
+    grants: [ci-dev-admin]
     database:
       existingSecret: ci-mcp-debug-db

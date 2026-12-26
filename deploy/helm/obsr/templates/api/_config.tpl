@@ -93,13 +93,32 @@ https://{{ $host }}
       {{- fail "API oidc.audiences must not contain either MCP audience" -}}
     {{- end -}}
   {{- end -}}
-  {{- $_ := set .config "mcp" (dict
+  {{- $mcp := dict
     "listen" "0.0.0.0:8443"
     "cert_file" "/etc/obsr/secrets/mcp-listener/tls.crt"
     "key_file" "/etc/obsr/secrets/mcp-listener/tls.key"
     "client_ca_file" "/etc/obsr/secrets/mcp-listener/client-ca.crt"
     "cursor_keys_file" "/etc/obsr/secrets/mcp-cursor/keys"
-    "resource" $origin) -}}
+    "resource" $origin -}}
+  {{- $debug := .root.Values.mcp.devDebug -}}
+  {{- if $debug.enabled -}}
+    {{- include "obsr.mcp.devDebug.validate" .root -}}
+    {{- $kubernetes := dict
+      "namespaces" $debug.namespaces
+      "release" .root.Release.Name
+      "token_file" "/var/run/secrets/obsr/dev-debug-kube/token"
+      "ca_file" "/var/run/secrets/obsr/dev-debug-kube/ca.crt" -}}
+    {{- if .root.Values.podWorker.enabled -}}
+      {{- $_ := set $kubernetes "build_owner" .root.Values.podWorker.config.kubernetes.owner -}}
+    {{- end -}}
+    {{- $_ := set $mcp "dev_debug" (dict
+      "grants" $debug.grants
+      "kubernetes" $kubernetes
+      "database" (dict
+        "username" $debug.database.username
+        "password_file" "/etc/obsr/secrets/dev-debug-database/password")) -}}
+  {{- end -}}
+  {{- $_ := set .config "mcp" $mcp -}}
 {{- end -}}
 {{- end -}}
 

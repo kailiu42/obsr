@@ -9,6 +9,8 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use wire::*;
 
+pub(crate) mod dev;
+
 const PAGE: usize = 100;
 const IDENTIFIER_BYTES: usize = 200;
 
@@ -102,20 +104,10 @@ fn render<'a, T: Deserialize<'a>>(
     detail: impl FnOnce(&mut String, &[Object<Source>], T) -> fmt::Result,
 ) -> Option<String> {
     let Object(snapshot) = Object::<Snapshot<T>>::deserialize(data).ok()?;
-    let beijing = snapshot
-        .as_of
-        .0
-        .checked_to_offset(UtcOffset::from_hms(8, 0, 0).ok()?)?;
-    let mut out = format!(
-        "[北京时间 {} {:02}:{:02}:{:02}] ",
-        beijing.date(),
-        beijing.hour(),
-        beijing.minute(),
-        beijing.second()
-    );
+    let mut out = summary_prefix(snapshot.as_of)?;
     detail(&mut out, &snapshot.sources.0, snapshot.result).ok()?;
     if snapshot.partial {
-        out.push_str("；部分数据（partial）");
+        append_partial(&mut out);
     }
     for Object(source) in snapshot.sources.0 {
         let status = match source.state {
@@ -126,6 +118,23 @@ fn render<'a, T: Deserialize<'a>>(
         write!(out, "；{}：{status}", source.name.label()).ok()?;
     }
     Some(out)
+}
+
+fn summary_prefix(timestamp: UtcTimestamp) -> Option<String> {
+    let beijing = timestamp
+        .0
+        .checked_to_offset(UtcOffset::from_hms(8, 0, 0).ok()?)?;
+    Some(format!(
+        "[北京时间 {} {:02}:{:02}:{:02}] ",
+        beijing.date(),
+        beijing.hour(),
+        beijing.minute(),
+        beijing.second()
+    ))
+}
+
+fn append_partial(out: &mut String) {
+    out.push_str("；部分数据（partial）");
 }
 
 fn explain(

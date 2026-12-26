@@ -56,8 +56,15 @@ https://{{ include "obsr.mcp.hostname" . }}
     {{- fail (printf "mcp.devDebug.namespaces must not include %s" .) -}}
   {{- end -}}
 {{- end -}}
+{{- if not $debug.grants -}}
+  {{- fail "mcp.devDebug.grants must list at least one OBS login" -}}
+{{- end -}}
 {{- if not $debug.database.existingSecret -}}
   {{- fail "mcp.devDebug.database.existingSecret is required when development diagnostics are enabled" -}}
+{{- end -}}
+{{- if and (eq $debug.database.existingSecret .Values.database.existingSecret)
+           (eq $debug.database.passwordKey .Values.database.passwordKey) -}}
+  {{- fail "mcp.devDebug.database must not reuse the main database Secret key" -}}
 {{- end -}}
 {{- end -}}
 

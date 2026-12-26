@@ -475,26 +475,37 @@ def adapter_inventory():
     return result
 
 
-def admin_only_tool():
+def gated_tool(gate):
     catalog = rust(MCP / "catalog.rs")
-    predicate = re.search(r"\badmin_only:\s*name\s*==\s*(\w+)\s*,", catalog)
+    predicate = re.search(rf"\b{gate}:\s*name\s*==\s*(\w+)\s*,", catalog)
     if predicate:
         name = re.search(rf"\bconst\s+{predicate[1]}\s*:\s*&str\s*=\s*({STRING})\s*;", catalog)
         if name:
             return json.loads(name[1])
-    raise ValueError("MCP catalog: missing name-derived admin_only tool")
+    raise ValueError(f"MCP catalog: missing name-derived {gate} tool")
 
 
 def verify_dispatch(contract):
-    admin_tool = admin_only_tool()
+    admin_tool = gated_tool("admin_only")
+    dev_tool = gated_tool("dev_only")
+    if admin_tool == dev_tool:
+        raise ValueError("MCP catalog: dev_only tool must be distinct from the admin_only tool")
     exposed = {}
     diagnostic_queries = {}
     for section in ("api", "openapi", "mcp_native", "variants", "diagnostics"):
         for route, entry in contract[section].items():
             admin_only = entry.get("tool") == admin_tool
+            dev_only = entry.get("tool") == dev_tool
+            dev_route = section == "diagnostics" and route.startswith("GET /admin/debug/v1/dev/")
             # Business tools can mix actions with different permissions. The
-            # diagnostics tool, in contrast, has a tool-wide discovery gate.
-            if admin_only or (section == "diagnostics" and entry.get("availability") == "exposed"):
+            # diagnostics tools, in contrast, have tool-wide discovery gates.
+            if dev_route or dev_only:
+                permission = "instance_admin_dev_grant_and_source_readiness"
+                if not dev_route or not dev_only or entry.get("permission") != permission:
+                    raise ValueError(f"{route}: dev diagnostics require a dev_only tool and {permission} permission")
+                if entry.get("availability") != "exposed":
+                    raise ValueError(f"{route}: dev diagnostic is not exposed")
+            elif admin_only or (section == "diagnostics" and entry.get("availability") == "exposed"):
                 if not admin_only or entry.get("permission") != "instance_admin":
                     raise ValueError(f"{route}: diagnostics require an admin_only tool and instance_admin permission")
             if (
@@ -532,7 +543,8 @@ def verify_dispatch(contract):
         if profile not in profiles or key in published:
             raise ValueError(f"{key}: invalid profile or duplicate action")
         if diagnostic:
-            if not re.fullmatch(r"[a-z][a-z0-9_]*", action) or target != f"@diag_{action}":
+            prefix = "dev" if tool == dev_tool else "diag"
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", action) or target != f"@{prefix}_{action}":
                 raise ValueError(f"{key}: invalid diagnostics adapter")
             if set(query) != set(diagnostic_queries[key]):
                 raise ValueError(f"{key}: query keys do not match the diagnostics contract")
