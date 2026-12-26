@@ -842,9 +842,9 @@ async fn failure_drill_reports_sealed_offsets_and_expires_only_the_requested_att
 }
 
 #[derive(Clone, Default)]
-struct AuditCapture(Arc<Mutex<String>>);
+pub(super) struct AuditCapture(Arc<Mutex<String>>);
 
-fn audit_capture() -> &'static AuditCapture {
+pub(super) fn audit_capture() -> &'static AuditCapture {
     static CAPTURE: OnceLock<AuditCapture> = OnceLock::new();
     CAPTURE.get_or_init(|| {
         let capture = AuditCapture::default();
@@ -855,6 +855,16 @@ fn audit_capture() -> &'static AuditCapture {
 }
 
 impl AuditCapture {
+    pub(super) fn write_records(&self, trace: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("audit capture")
+            .lines()
+            .filter(|line| line.contains(trace) && line.contains("MCP internal write"))
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn assert_safe(&self, response: &Value, markers: &[&str]) {
         let trace = response["trace_id"].as_str().expect("trace ID");
         let log = self.0.lock().expect("audit capture");

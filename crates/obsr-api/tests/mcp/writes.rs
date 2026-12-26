@@ -1,5 +1,6 @@
 use super::*;
 use base64::prelude::BASE64_STANDARD;
+use uuid::Uuid;
 
 async fn write(
     fixture: &Fixture,
@@ -174,6 +175,121 @@ async fn conditional_project_write_and_archive_confirmation_preserve_the_preview
         )
         .await;
     assert_eq!(read.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn disconnected_archive_records_the_committed_result_exactly_once() {
+    let audit = super::diagnostics::audit_capture();
+    let fixture = Fixture::start_with_source_store(true).await;
+    let project = "home:alice:detached";
+    fixture
+        .put_source("/source/home:alice:detached/_meta", "<project/>")
+        .await;
+    let client = fixture.tls.client(Some(fixture.tls.identity()));
+    let token = fixture.token(json!(RW_AUDIENCE));
+    let metadata =
+        format!("/internal/mcp/v1/rw/read/obsr_meta_read/get_project_meta?project={project}");
+    let response = fixture.read(&client, &metadata, &token).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let metadata: Value = response.json().await.expect("metadata envelope");
+    let mut args = json!({"project":project,"if_match":metadata["revision"]});
+    let preview = write(
+        &fixture,
+        &client,
+        "obsr_project_write",
+        "delete_project",
+        args.clone(),
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview: Value = preview.json().await.expect("archive preview");
+    args["confirmation_id"] = preview["data"]["confirmation"]["id"].clone();
+
+    let pool = fixture.db.db().pool();
+    let mut gate = pool.begin().await.expect("begin metadata gate");
+    obsr_db::advisory::xact_lock(&mut gate, "source-meta", project)
+        .await
+        .expect("hold project metadata lock");
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .expect("get gate backend PID");
+
+    let trace = Uuid::new_v4().to_string();
+    let disconnecting = fixture.tls.client(Some(fixture.tls.identity()));
+    let mut request = Box::pin(
+        disconnecting
+            .post(format!(
+                "{}/internal/mcp/v1/rw/write/obsr_project_write/delete_project",
+                fixture.url
+            ))
+            .bearer_auth(&token)
+            .header("x-request-id", &trace)
+            .json(&args)
+            .send(),
+    );
+    let blocked = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
+                 AND NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(pool)
+            .await
+            .expect("inspect project lock waiters");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    tokio::select! {
+        result = blocked => result.expect("archive write reached the metadata lock"),
+        result = &mut request => panic!("archive finished before the lock was released: {result:?}"),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), request)
+            .await
+            .is_err(),
+        "caller must time out and drop the request while the archive is blocked"
+    );
+    drop(disconnecting);
+    assert!(audit.write_records(&trace).is_empty());
+    gate.commit().await.expect("release metadata lock");
+
+    let records = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let records = audit.write_records(&trace);
+            if !records.is_empty() {
+                break records;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("detached archive recorded its definitive result");
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    for field in [
+        "tool=\"obsr_project_write\"",
+        "action=\"delete_project\"",
+        "status=200",
+        "outcome=\"committed\"",
+        "elapsed_ms=",
+    ] {
+        assert!(record.contains(field), "missing {field}: {record}");
+    }
+    assert!(record.contains(&format!("subject_id={}", fixture.alice_id)));
+    let gone = fixture
+        .read(
+            &client,
+            &format!("/internal/mcp/v1/rw/read/obsr_project_read/get_project?project={project}"),
+            &token,
+        )
+        .await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    assert_eq!(audit.write_records(&trace), records);
 }
 
 #[tokio::test]

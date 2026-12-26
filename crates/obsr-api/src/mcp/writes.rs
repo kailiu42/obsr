@@ -7,7 +7,7 @@ mod upload;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, ensure};
@@ -292,57 +292,85 @@ pub(super) fn rate_limits() -> DefaultKeyedRateLimiter<i64> {
     ))
 }
 
+/// Admitted writes continue even if the caller disconnects or stops waiting.
+/// The task records the definitive result; the budget only limits the wait.
 pub(super) async fn dispatch(state: &Dispatch, op: WriteOp, request: Request) -> Response {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let trace = match trace_id(request.headers()) {
         Ok(id) => id.unwrap_or_else(Uuid::new_v4),
-        Err(()) => return write_error(invalid(), Uuid::new_v4()),
-    };
-    let mut subject_id = None;
-    let response = match admit(&state.auth, request).await {
-        Ok((identity, body)) => {
-            subject_id = Some(identity.body.subject_id);
-            match serde_json::from_slice(&body) {
-                Err(_) => write_error(invalid(), trace),
-                Ok(args) => {
-                    let state = state.clone();
-                    // An upstream socket closing never cancels an admitted write.
-                    let work = tokio::spawn(async move {
-                        Authz::uncached_read(async {
-                            let result = async {
-                                let call = WriteCall::parse(&op, args)?;
-                                check_quota(&state.auth, identity.body.subject_id, &call)?;
-                                execute(&state, &identity, call, trace).await
-                            }
-                            .await;
-                            match result {
-                                Ok(response) => bounded_response(response, trace).await,
-                                Err(error) => write_error(error, trace),
-                            }
-                        })
-                        .await
-                    });
-                    match tokio::time::timeout(API_BUDGET, work).await {
-                        Ok(Ok(response)) => response,
-                        _ => envelope(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            json!({"code":"timeout","outcome":"unknown"}),
-                            None,
-                            false,
-                            trace,
-                        ),
-                    }
-                }
-            }
+        Err(()) => {
+            let trace = Uuid::new_v4();
+            let response = write_error(invalid(), trace);
+            record(&response, trace, op, None, started);
+            return response;
         }
-        Err(error) => write_error(error, trace),
     };
-    let outcome = response
-        .extensions()
-        .get::<Outcome>()
-        .map(|outcome| outcome.0);
+    let (identity, body) = match admit(&state.auth, request).await {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            let response = write_error(error, trace);
+            record(&response, trace, op, None, started);
+            return response;
+        }
+    };
+    let subject_id = identity.body.subject_id;
+    let Ok(args) = serde_json::from_slice(&body) else {
+        let response = write_error(invalid(), trace);
+        record(&response, trace, op, Some(subject_id), started);
+        return response;
+    };
+    let state = state.clone();
+    let work = tokio::spawn(async move {
+        let response = Authz::uncached_read(async {
+            let result = async {
+                let call = WriteCall::parse(&op, args)?;
+                check_quota(&state.auth, subject_id, &call)?;
+                execute(&state, &identity, call, trace).await
+            }
+            .await;
+            match result {
+                Ok(response) => bounded_response(response, trace).await,
+                Err(error) => write_error(error, trace),
+            }
+        })
+        .await;
+        record(&response, trace, op, Some(subject_id), started);
+        response
+    });
+    match tokio::time::timeout(API_BUDGET, work).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => write_error(ApiError::internal(error), trace),
+        Err(_) => {
+            tracing::warn!(trace_id = %trace, "MCP internal write detached");
+            envelope(
+                StatusCode::GATEWAY_TIMEOUT,
+                json!({"code":"timeout","outcome":"unknown"}),
+                None,
+                false,
+                trace,
+            )
+        }
+    }
+}
+
+fn record(
+    response: &Response,
+    trace: Uuid,
+    op: WriteOp,
+    subject_id: Option<i64>,
+    started: Instant,
+) {
+    let outcome = response.extensions().get::<Outcome>().map_or_else(
+        || {
+            if response.status().is_success() {
+                "succeeded"
+            } else {
+                "failed"
+            }
+        },
+        |outcome| outcome.0,
+    );
     tracing::info!(trace_id = %trace, tool = op.tool, action = op.action, subject_id, status = response.status().as_u16(), outcome, elapsed_ms = started.elapsed().as_millis(), "MCP internal write");
-    response
 }
 
 async fn admit(
