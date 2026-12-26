@@ -15,9 +15,7 @@ use obsr_proto::capability::StorageAccess;
 use obsr_storage_client::routes::{
     LAYER_BLOB_PATH, LAYER_DIFF_PATH, LAYER_FILE_PATH, LAYER_MANIFEST_PATH, LAYER_TREE_PATH,
 };
-use obsr_storage_client::server::auth::{
-    AuthError, ServiceCaller, ServiceOrWorkerCaller, WorkerCaller,
-};
+use obsr_storage_client::server::auth::{AuthError, LayerReadCaller, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
 use obsr_storage_client::v1::layers::{
     LayerDiffChange, LayerDiffChangeKind, LayerDiffQuery, LayerDiffSummary, LayerEntry,
@@ -81,7 +79,7 @@ async fn project_snapshot(
 }
 
 async fn manifest(
-    caller: ServiceOrWorkerCaller,
+    caller: LayerReadCaller,
     State(state): State<SrcstoreState>,
     route: SnapshotPath,
 ) -> axum::response::Result<Response> {
@@ -93,11 +91,11 @@ async fn worker_manifest(
     State(state): State<SrcstoreState>,
     route: SnapshotPath,
 ) -> axum::response::Result<Response> {
-    read_manifest(&ServiceOrWorkerCaller::Worker(capability), &state, route).await
+    read_manifest(&LayerReadCaller::Worker(capability), &state, route).await
 }
 
 async fn read_manifest(
-    caller: &ServiceOrWorkerCaller,
+    caller: &LayerReadCaller,
     state: &SrcstoreState,
     route: SnapshotPath,
 ) -> axum::response::Result<Response> {
@@ -109,7 +107,7 @@ async fn read_manifest(
 }
 
 async fn blob(
-    caller: ServiceOrWorkerCaller,
+    caller: LayerReadCaller,
     State(state): State<SrcstoreState>,
     route: BlobPath,
     method: Method,
@@ -126,7 +124,7 @@ async fn worker_blob(
     headers: HeaderMap,
 ) -> axum::response::Result<Response> {
     read_blob(
-        &ServiceOrWorkerCaller::Worker(capability),
+        &LayerReadCaller::Worker(capability),
         &state,
         route,
         &method,
@@ -136,7 +134,7 @@ async fn worker_blob(
 }
 
 async fn read_blob(
-    caller: &ServiceOrWorkerCaller,
+    caller: &LayerReadCaller,
     state: &SrcstoreState,
     route: BlobPath,
     method: &Method,
@@ -153,13 +151,13 @@ async fn read_blob(
 }
 
 fn authorize_layer(
-    caller: &ServiceOrWorkerCaller,
+    caller: &LayerReadCaller,
     project: &ProjectName,
     snapshot_id: i64,
 ) -> Result<(), AuthError> {
     match caller {
-        ServiceOrWorkerCaller::Service => Ok(()),
-        ServiceOrWorkerCaller::Worker(capability) => capability
+        LayerReadCaller::Service | LayerReadCaller::Planner => Ok(()),
+        LayerReadCaller::Worker(capability) => capability
             .authorize(&StorageAccess::ReadLayer {
                 project: project.as_str(),
                 snapshot_id,

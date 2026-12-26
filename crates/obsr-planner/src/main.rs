@@ -74,19 +74,19 @@ async fn run() -> Result<()> {
     let db =
         Db::connect(&DbOptions::new(required("DATABASE_URL")?).application_name("obsr-planner"))
             .await?;
-    let internal_credential = ServiceToken::new(required("SRCSTORE_TOKEN")?);
-    let cache_credential = ServiceToken::new(required("CACHESTORE_TOKEN")?);
-    internal_credential
-        .authorization()
-        .await
-        .context("read internal storage credential")?;
-    cache_credential
+    let planner_credential = ServiceToken::new(required("SERVICE_TOKEN")?);
+    let cache_read_credential = ServiceToken::new(required("CACHE_READ_TOKEN")?);
+    planner_credential
         .authorization()
         .await
         .context("read planner storage credential")?;
+    cache_read_credential
+        .authorization()
+        .await
+        .context("read internal cachestore read credential")?;
     let source = StorageClient::new(
         ShardRouter::new(Arc::new(catalog::SourceCatalog(db.clone()))),
-        internal_credential.clone(),
+        planner_credential.clone(),
     )
     .map_err(reqwest::Error::without_url)?;
     let cache_builder = PlannerCacheClient::builder(&required("CACHESTORE_URL")?)?;
@@ -102,7 +102,7 @@ async fn run() -> Result<()> {
     let transfer = Arc::new(transfer::Transfer::new(
         source.clone(),
         cache.clone(),
-        cache_credential.clone(),
+        planner_credential.clone(),
         settings.plan_bytes,
         jobs.config().diff_limits,
     ));
@@ -117,8 +117,8 @@ async fn run() -> Result<()> {
         pool: db.pool().clone(),
         source,
         cache,
-        internal_credential,
-        cache_credential,
+        internal_credential: cache_read_credential,
+        cache_credential: planner_credential,
         jobs,
         settings,
         transfer: transfer.clone(),

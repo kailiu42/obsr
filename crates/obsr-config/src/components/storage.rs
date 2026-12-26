@@ -13,8 +13,8 @@ use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
     sections::{
         CapabilityPublicKeyConfig, DatabaseConfig, Duration, LogConfig, ProbesConfig, RedisConfig,
-        ServiceAuthConfig, SourceServicePolicy, names, validate_base_url, validate_capability_keys,
-        validate_http_endpoint,
+        SOURCE_RUNNER_AUDIENCE, STORAGE_AUDIENCE, ServiceAuthConfig, SourceServicePolicy, names,
+        validate_base_url, validate_capability_keys, validate_http_endpoint,
     },
 };
 
@@ -141,6 +141,9 @@ impl Validate for RepostoreConfig {
         if let Some(redis) = &self.redis {
             redis.validate(issues);
         }
+        if self.storage.planner_auth.is_some() {
+            issues.add("storage.planner_auth", "is only supported by srcstore");
+        }
         self.storage.validate(issues);
         validate_http_endpoint(&self.signer_endpoint, "signer_endpoint", issues);
         if let Some(cache) = &self.plan_cache {
@@ -244,6 +247,8 @@ pub struct StorageConfig {
     pub capability_keys: Vec<CapabilityPublicKeyConfig>,
     /// Identity verification settings for in-cluster callers.
     pub service_auth: ServiceAuthConfig,
+    /// Identity verification settings for planner layer reads, supported only by srcstore.
+    pub planner_auth: Option<ServiceAuthConfig>,
 }
 
 impl Validate for StorageConfig {
@@ -258,6 +263,28 @@ impl Validate for StorageConfig {
         }
         validate_capability_keys(&self.capability_keys, "storage.capability_keys", issues);
         self.service_auth.validate("storage.service_auth", issues);
+        if let Some(planner) = &self.planner_auth {
+            planner.validate("storage.planner_auth", issues);
+            if planner.audience == STORAGE_AUDIENCE
+                || planner.audience == self.service_auth.audience
+                || planner.audience == SOURCE_RUNNER_AUDIENCE
+            {
+                issues.add(
+                    "storage.planner_auth.audience",
+                    "must be dedicated to planner",
+                );
+            }
+            if planner
+                .allowed_service_accounts
+                .iter()
+                .any(|account| self.service_auth.allowed_service_accounts.contains(account))
+            {
+                issues.add(
+                    "storage.planner_auth.allowed_service_accounts",
+                    "must not share identities with storage.service_auth",
+                );
+            }
+        }
     }
 }
 

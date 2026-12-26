@@ -23,3 +23,8 @@ storage:
   service_auth:
     allowed_service_accounts:
       - "system:serviceaccount:obsr:obsr-api"
+  # Optional: enable planner reads of source layers with a dedicated token.
+  # planner_auth:
+  #   audience: obsr.planner.service.v1
+  #   allowed_service_accounts:
+  #     - "system:serviceaccount:obsr:obsr-planner"

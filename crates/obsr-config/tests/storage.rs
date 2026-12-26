@@ -23,6 +23,10 @@ storage:
 const SIGNER_ENDPOINT: &str = "signer_endpoint: https://signer.example.test\n";
 const CA_FILE: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
 const TOKEN_FILE: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const PLANNER_AUTH: &str = "  planner_auth:
+    audience: obsr.planner.service.v1
+    allowed_service_accounts: [system:serviceaccount:obsr:obsr-planner]
+";
 
 fn sign_for(component: Component) -> &'static str {
     match component {
@@ -95,6 +99,7 @@ fn both_storage_roles_load_defaults_and_base_urls() {
         assert_eq!(storage.max_object_bytes.get(), 64 * (1 << 30));
         assert_eq!(storage.reserve_free_bytes, 1 << 30);
         assert!(storage.capability_keys.is_empty());
+        assert!(storage.planner_auth.is_none());
 
         let auth = storage.service_auth;
         assert_eq!(auth.audience, "obsr-storage");
@@ -113,6 +118,58 @@ fn both_storage_roles_load_defaults_and_base_urls() {
             Path::new(TOKEN_FILE)
         );
     }
+}
+
+#[test]
+fn srcstore_accepts_dedicated_planner_auth() {
+    let yaml = format!("{CONFIG}{PLANNER_AUTH}");
+    let storage = load_storage(Component::Srcstore, &yaml, &[]).expect("valid planner auth");
+    let planner = storage.planner_auth.expect("configured planner auth");
+    assert_eq!(planner.audience, "obsr.planner.service.v1");
+    assert_eq!(
+        planner.allowed_service_accounts,
+        ["system:serviceaccount:obsr:obsr-planner"]
+    );
+}
+
+#[test]
+fn srcstore_rejects_planner_audience_collisions() {
+    // Keep the default storage audience distinct from the configured one so
+    // that each collision is exercised independently.
+    for audience in ["obsr-storage", "custom-storage", "obsr.source.service.v1"] {
+        let planner_auth = PLANNER_AUTH.replace("obsr.planner.service.v1", audience);
+        let yaml = format!("{CONFIG}    audience: custom-storage\n{planner_auth}");
+        assert_invalid(Component::Srcstore, &yaml, "storage.planner_auth.audience");
+    }
+}
+
+#[test]
+fn srcstore_rejects_planner_accounts_shared_with_storage() {
+    let planner_auth = PLANNER_AUTH.replace(":obsr-planner", ":api");
+    let yaml = format!("{CONFIG}{planner_auth}");
+    assert_invalid(
+        Component::Srcstore,
+        &yaml,
+        "storage.planner_auth.allowed_service_accounts",
+    );
+}
+
+#[test]
+fn srcstore_validates_planner_token_review_settings() {
+    let yaml = format!(
+        "{CONFIG}{PLANNER_AUTH}    token_review:\n      api_server: http://kubernetes.default.svc/\n"
+    );
+    assert_invalid(
+        Component::Srcstore,
+        &yaml,
+        "storage.planner_auth.token_review.api_server",
+    );
+}
+
+#[test]
+fn repostore_rejects_planner_auth() {
+    let yaml = format!("{CONFIG}{PLANNER_AUTH}");
+    assert_invalid(Component::Repostore, &yaml, "storage.planner_auth");
 }
 
 #[test]

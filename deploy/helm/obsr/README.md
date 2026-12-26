@@ -335,6 +335,31 @@ do not run a second controller for the same deployment.
   uncompressed diff archive per plan, including tar overhead. Both the
   upload container and the controller enforce these limits.
 
+The controller has two projected storage credentials:
+
+| File environment variable | Audience | Access |
+| --- | --- | --- |
+| `OBSR_PLANNER_SERVICE_TOKEN` | `obsr.planner.service.v1` | Srcstore layer manifest and blob reads; dedicated planner routes on cachestore |
+| `OBSR_PLANNER_CACHE_READ_TOKEN` | `storageAuth.audience` | Internal plan reads on cachestore; no access to srcstore |
+
+Do not add the planner ServiceAccount to
+`srcstore.serviceAuth.allowedServiceAccounts`. The chart uses a separate
+`storage.planner_auth` verifier on each srcstore shard and on cachestore.
+That verifier admits only the planner controller identity, not sandbox Pods.
+
+Upgrade the chart and planner and srcstore images together. If the
+components are deployed separately, stop the planner controller during the
+credential cutover. Configure `storage.planner_auth` with the planner
+identity, a dedicated audience and Kubernetes TokenReview settings on every
+srcstore shard and on cachestore. The planner audience must differ from
+the configured storage audience, `obsr-storage`, and
+`obsr.source.service.v1`. Remove the planner identity from the generic
+`storage.service_auth` allowlist on every srcstore shard but retain it
+on cachestore for internal reads. Deploy both token projections with
+the new variable names above (replacing `OBSR_PLANNER_SRCSTORE_TOKEN` and
+`OBSR_PLANNER_CACHESTORE_TOKEN`), and restart the updated controller only
+after all verifiers use the matching configuration.
+
 The controller will not claim tasks if its admission, RBAC, runtime, storage
 or network isolation checks fail. A controller restart removes leftover
 runtime probe Pods and their owned work claims before running fresh probes.

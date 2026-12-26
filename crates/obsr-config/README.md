@@ -289,6 +289,15 @@ identity inside a YAML flow array:
 export OBSR__STORAGE__SERVICE_AUTH__ALLOWED_SERVICE_ACCOUNTS='["system:serviceaccount:obsr:obsr-api", "system:serviceaccount:obsr:obsr-publisher"]'
 ```
 
+On srcstore, `storage.planner_auth` is optional and grants the listed planner
+identities read access to source layers only. Set an explicit planner token
+`audience` (for example, `obsr.planner.service.v1`); it must differ from
+`obsr-storage`, `storage.service_auth.audience`, and the source runner audience
+`obsr.source.service.v1`. Do not list planner identities in
+`storage.service_auth.allowed_service_accounts`. The planner verifier uses the
+same TokenReview and cache settings and defaults as `storage.service_auth`.
+Omit this section to disable planner access. Repostore does not support it.
+
 ## Signer
 
 In [signer.yaml](samples/signer.yaml), set `signer.listen` to the RPC bind

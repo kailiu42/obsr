@@ -89,7 +89,7 @@ impl CallerAuthenticator {
         self
     }
 
-    /// Enables plan-cache operations for a dedicated planner audience and allowlist.
+    /// Enables plan-cache operations or layer reads for a dedicated planner identity.
     #[must_use]
     pub fn with_planner_service(mut self, verifier: impl ServiceTokenVerifier + 'static) -> Self {
         self.planner = Some(Arc::new(verifier));
@@ -103,6 +103,16 @@ impl CallerAuthenticator {
             return Err(AuthError::Forbidden);
         }
         Ok(bearer)
+    }
+
+    async fn deny_planner(&self, bearer: &str, error: AuthError) -> AuthError {
+        if matches!(error, AuthError::InvalidToken | AuthError::Unavailable)
+            && let Some(planner) = &self.planner
+            && planner.verify(bearer).await.is_ok()
+        {
+            return AuthError::Forbidden;
+        }
+        error
     }
 
     fn verify_capability(&self, bearer: &str) -> Result<VerifiedCapability, AuthError> {
@@ -184,22 +194,26 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let auth = CallerAuthenticator::from_ref(state);
         let bearer = auth.service_bearer(&parts.headers)?;
-        auth.inner.service.verify(bearer).await?;
+        if let Err(error) = auth.inner.service.verify(bearer).await {
+            return Err(auth.deny_planner(bearer, error).await);
+        }
         Ok(Self)
     }
 }
 
-/// Extractor accepting an internal service or an authenticated worker capability.
+/// Extractor for internal layer reads by services, planners and workers.
 /// The route must still check the worker's grant.
 #[derive(Debug)]
-pub enum ServiceOrWorkerCaller {
+pub enum LayerReadCaller {
     /// An authorized internal service.
     Service,
+    /// An authorized planner using its dedicated service credential.
+    Planner,
     /// A verified worker capability that still needs route-specific authorization.
     Worker(VerifiedCapability),
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for ServiceOrWorkerCaller
+impl<S: Send + Sync> FromRequestParts<S> for LayerReadCaller
 where
     CallerAuthenticator: FromRef<S>,
 {
@@ -211,8 +225,22 @@ where
         if bearer.starts_with("obsrcap.") {
             return auth.verify_capability(bearer).map(Self::Worker);
         }
-        auth.inner.service.verify(bearer).await?;
-        Ok(Self::Service)
+        match auth.inner.service.verify(bearer).await {
+            Ok(()) => Ok(Self::Service),
+            // Kubernetes can report a mismatched audience in status.error,
+            // which the primary TokenReview verifier maps to Unavailable.
+            Err(primary @ (AuthError::InvalidToken | AuthError::Unavailable)) => {
+                let planner = auth.planner.as_ref().ok_or(primary)?;
+                match planner.verify(bearer).await {
+                    Ok(()) => Ok(Self::Planner),
+                    Err(AuthError::Forbidden) if primary == AuthError::InvalidToken => {
+                        Err(AuthError::Forbidden)
+                    }
+                    Err(_) => Err(primary),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -230,7 +258,9 @@ where
         let auth = CallerAuthenticator::from_ref(state);
         let bearer = auth.service_bearer(&parts.headers)?;
         let fetch = auth.fetch.as_ref().ok_or(AuthError::Forbidden)?;
-        fetch.verify(bearer).await?;
+        if let Err(error) = fetch.verify(bearer).await {
+            return Err(auth.deny_planner(bearer, error).await);
+        }
         Ok(Self(()))
     }
 }
@@ -283,7 +313,10 @@ where
         let auth = CallerAuthenticator::from_ref(state);
         let bearer = auth.service_bearer(&parts.headers)?;
         let runner = auth.runner.as_ref().ok_or(AuthError::Forbidden)?;
-        runner.verify_runner(bearer).await.map(Self)
+        match runner.verify_runner(bearer).await {
+            Ok(owner) => Ok(Self(owner)),
+            Err(error) => Err(auth.deny_planner(bearer, error).await),
+        }
     }
 }
 
@@ -386,12 +419,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_or_worker_accepts_service_and_rejects_missing_credential() {
+    async fn layer_read_accepts_service_and_rejects_missing_credential() {
         let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
         let auth = CallerAuthenticator::new(keys, DistinctCredentials);
         let (mut parts, ()) = Request::new(()).into_parts();
         assert_eq!(
-            ServiceOrWorkerCaller::from_request_parts(&mut parts, &auth)
+            LayerReadCaller::from_request_parts(&mut parts, &auth)
                 .await
                 .expect_err("missing credential"),
             AuthError::InvalidToken
@@ -402,13 +435,13 @@ mod tests {
             HeaderValue::from_static("Bearer ordinary-service"),
         );
         assert!(matches!(
-            ServiceOrWorkerCaller::from_request_parts(&mut parts, &auth).await,
-            Ok(ServiceOrWorkerCaller::Service)
+            LayerReadCaller::from_request_parts(&mut parts, &auth).await,
+            Ok(LayerReadCaller::Service)
         ));
     }
 
     #[tokio::test]
-    async fn service_or_worker_verifies_capabilities_without_token_review() {
+    async fn layer_read_verifies_capabilities_without_token_review() {
         const KID: &str = "fixture";
         let signer = CapabilitySigner::from_pkcs8_pem(
             KID,
@@ -428,7 +461,7 @@ mod tests {
             ),
         )])
         .expect("keyring");
-        let auth = CallerAuthenticator::new(keys, NeverReview);
+        let auth = CallerAuthenticator::new(keys, NeverReview).with_planner_service(NeverReview);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time since epoch")
@@ -451,10 +484,10 @@ mod tests {
             .body(())
             .expect("worker request")
             .into_parts();
-        let caller = ServiceOrWorkerCaller::from_request_parts(&mut parts, &auth)
+        let caller = LayerReadCaller::from_request_parts(&mut parts, &auth)
             .await
             .expect("valid worker capability");
-        let ServiceOrWorkerCaller::Worker(capability) = caller else {
+        let LayerReadCaller::Worker(capability) = caller else {
             panic!("capability was not authenticated as a worker");
         };
         assert_eq!(capability.worker_id(), "worker-test");
@@ -464,10 +497,175 @@ mod tests {
             HeaderValue::try_from(format!("Bearer {}", expired.as_str())).expect("bearer header"),
         );
         assert_eq!(
-            ServiceOrWorkerCaller::from_request_parts(&mut parts, &auth)
+            LayerReadCaller::from_request_parts(&mut parts, &auth)
                 .await
                 .expect_err("expired worker capability"),
             AuthError::InvalidToken
+        );
+    }
+
+    struct Reject(AuthError);
+
+    impl ServiceTokenVerifier for Reject {
+        fn verify<'a>(&'a self, _: &'a str) -> Verification<'a> {
+            Box::pin(async { Err(self.0) })
+        }
+    }
+
+    impl RunnerTokenVerifier for Reject {
+        fn verify_runner<'a>(&'a self, _: &'a str) -> RunnerVerification<'a> {
+            Box::pin(async { Err(self.0) })
+        }
+    }
+
+    struct PlannerCredential;
+
+    impl ServiceTokenVerifier for PlannerCredential {
+        fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
+            Box::pin(async move {
+                match bearer {
+                    "planner-credential" => Ok(()),
+                    "wrong-planner-account" => Err(AuthError::Forbidden),
+                    _ => Err(AuthError::InvalidToken),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_credential_is_opt_in_and_rejected_by_other_extractors() {
+        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
+        let invalid = AuthError::InvalidToken;
+        let auth = CallerAuthenticator::new(keys, Reject(invalid))
+            .with_runner(Reject(invalid))
+            .with_fetch_service(Reject(invalid));
+        let (mut parts, ()) = Request::builder()
+            .header(AUTHORIZATION, "Bearer planner-credential")
+            .body(())
+            .expect("planner request")
+            .into_parts();
+        assert_eq!(
+            LayerReadCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("planner authorization not configured"),
+            invalid
+        );
+
+        let auth = auth.with_planner_service(PlannerCredential);
+        assert!(matches!(
+            LayerReadCaller::from_request_parts(&mut parts, &auth).await,
+            Ok(LayerReadCaller::Planner)
+        ));
+        for (header, expected) in [
+            ("Bearer planner-credential", AuthError::Forbidden),
+            ("Bearer unknown", invalid),
+        ] {
+            parts
+                .headers
+                .insert(AUTHORIZATION, HeaderValue::from_static(header));
+            assert_eq!(
+                ServiceCaller::from_request_parts(&mut parts, &auth)
+                    .await
+                    .expect_err("not a service"),
+                expected
+            );
+            assert_eq!(
+                RunnerCaller::from_request_parts(&mut parts, &auth)
+                    .await
+                    .expect_err("not a runner"),
+                expected
+            );
+            assert_eq!(
+                FetchServiceCaller::from_request_parts(&mut parts, &auth)
+                    .await
+                    .expect_err("not a fetch supervisor"),
+                expected
+            );
+        }
+        assert_eq!(
+            LayerReadCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("unknown token"),
+            invalid
+        );
+        parts.headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static(concat!("Bearer ", "wrong-planner-account")),
+        );
+        assert_eq!(
+            LayerReadCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("planner account not allowed"),
+            AuthError::Forbidden
+        );
+    }
+
+    #[tokio::test]
+    async fn only_positive_planner_verification_overrides_primary_unavailability() {
+        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
+        let unavailable = AuthError::Unavailable;
+        let auth = CallerAuthenticator::new(keys, Reject(unavailable))
+            .with_runner(Reject(unavailable))
+            .with_planner_service(PlannerCredential);
+        let (mut parts, ()) = Request::builder()
+            .header(AUTHORIZATION, concat!("Bearer ", "planner-credential"))
+            .body(())
+            .expect("planner request")
+            .into_parts();
+        assert!(matches!(
+            LayerReadCaller::from_request_parts(&mut parts, &auth).await,
+            Ok(LayerReadCaller::Planner)
+        ));
+        assert_eq!(
+            ServiceCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("planner is not an ordinary service"),
+            AuthError::Forbidden
+        );
+        assert_eq!(
+            RunnerCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("planner is not a runner"),
+            AuthError::Forbidden
+        );
+        parts
+            .headers
+            .insert(AUTHORIZATION, HeaderValue::from_static("Bearer unknown"));
+        assert_eq!(
+            LayerReadCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("no verifier accepted the credential"),
+            unavailable
+        );
+        assert_eq!(
+            ServiceCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("no verifier accepted the credential"),
+            unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn planner_does_not_override_definitive_service_denial() {
+        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
+        let error = AuthError::Forbidden;
+        let auth = CallerAuthenticator::new(keys, Reject(error)).with_planner_service(NeverReview);
+        let (mut parts, ()) = Request::builder()
+            .header(AUTHORIZATION, concat!("Bearer ", "planner-credential"))
+            .body(())
+            .expect("planner request")
+            .into_parts();
+        assert_eq!(
+            LayerReadCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("service credential forbidden"),
+            error
+        );
+        assert_eq!(
+            ServiceCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("service credential forbidden"),
+            error
         );
     }
 
