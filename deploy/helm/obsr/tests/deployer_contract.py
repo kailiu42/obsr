@@ -3,16 +3,29 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 
 
-TARGETS = {name: f"sha256:{i:064x}" for i, name in enumerate(
-    ("admin", "backend", "publisher", "api", "webui", "service-runner", "source-services"),
-    start=1,
-)}
+REPO_ROOT = Path(__file__).resolve().parents[4]
+IMAGE_CHECK = REPO_ROOT / "deploy/container/check-image-tags.sh"
+IMAGE_WORKFLOW = REPO_ROOT / ".github/workflows/images.yml"
+CI_CHANGES = REPO_ROOT / ".github/actions/ci-changes/action.yml"
+
+
+def read_target_list(path, pattern):
+    matches = re.findall(pattern, path.read_text(encoding="utf-8"), re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError(f"{path}: expected exactly one image target list matching {pattern!r}")
+    return matches[0]
+
+
+RELEASE_TARGETS = read_target_list(IMAGE_CHECK, r"^for target in ([^;\n]+); do$").split()
+TARGETS = {name: f"sha256:{i:064x}" for i, name in enumerate(RELEASE_TARGETS, start=1)}
+NO_ELIGIBLE = f"No eligible commit has all {len(TARGETS)} images"
 MARKER = Path("deploy/staging/deployer-cronjob.yaml")
 SEED = Path("deploy/staging/seed/seed.sh")
 PESIGN_PREFLIGHT = SEED.with_name("pesign-preflight.sh")
@@ -77,7 +90,7 @@ elif kind == "helm" and args[0] == "template":
     if values.read_text() != "fixture site values\\n":
         sys.exit("Staging site values were not carried to the Helm render")
     assignments = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--set-string")
-    image = (f"{assignments['global.image.registry']}/{assignments['dispatcher.image.name']}:"
+    image = (f"{assignments['global.image.registry']}/obsr-{assignments['dispatcher.image.name']}:"
              f"{assignments['dispatcher.image.tag']}@{assignments['dispatcher.image.digest']}")
     config = {
         "kind": "ConfigMap",
@@ -185,7 +198,9 @@ elif kind == "pesign-preflight":
         deployment, config = (json.loads(Path(path).read_text()) for path in args)
         container, = deployment["spec"]["template"]["spec"]["containers"]
         checkout = event[-1]
-        assert container["image"] == f"ghcr.io/kailiu42/backend:sha-{checkout}@sha256:{2:064x}"
+        digest = next(line.split()[1] for line in scenario["images"][f"sha-{checkout}"]
+                      if line.startswith("backend "))
+        assert container["image"] == f"ghcr.io/kailiu42/obsr-backend:sha-{checkout}@{digest}"
         assert config["data"]["dispatcher.yaml"] == "candidate configuration"
     print(json.dumps({"status": scenario.get("pesign_status", "ready")}))
     sys.exit(scenario.get("pesign_exit", 0))
@@ -306,6 +321,8 @@ class DeployerContract(unittest.TestCase):
                         "current_tag": f"sha-{current}" if current else None,
                         "images": {
                             f"sha-{commit}": (
+                                [f"{target} {digest}" for target, digest in targets.items()]
+                                if isinstance(targets, dict) else
                                 [f"{target} {TARGETS[target]}" for target in targets]
                                 if targets != "error" else targets
                             )
@@ -354,7 +371,8 @@ class DeployerContract(unittest.TestCase):
         self.assertNotIn("--rollback-on-failure", args)
         pins = [args[i + 1] for i, arg in enumerate(args) if arg == "--set-string"]
         roles = {
-            "migrations": "admin", "api": "api", "webui": "webui", "publisher": "publisher",
+            "migrations": "admin", "api": "api", "mcp": "mcp", "webui": "webui",
+            "publisher": "publisher",
             "srcstore": "backend", "repostore": "backend", "scheduler": "backend",
             "dispatcher": "backend", "signer": "backend",
         }
@@ -386,6 +404,23 @@ class DeployerContract(unittest.TestCase):
         self.assertNotEqual(self.result.returncode, 0, self.result.stdout)
         self.assertIn(diagnostic, self.result.stderr)
         self.assertFalse(any(call[:2] == ["helm", "upgrade"] for call in self.calls))
+
+    def test_image_targets_match_release_sources(self):
+        self.assertEqual(len(RELEASE_TARGETS), len(set(RELEASE_TARGETS)), str(IMAGE_CHECK))
+        common = self.script.with_name("common.sh")
+        lists = {
+            "deployer": read_target_list(common, r"^\s*local -a targets=\(([^)\n]+)\)").split(),
+            "publish tags": read_target_list(IMAGE_WORKFLOW, r"^\s*targets=\(([^)\n]+)\)$").split(),
+            "publish matrix": [
+                target.strip() for target in read_target_list(
+                    IMAGE_WORKFLOW, r"^\s*target: \[([^\]\n]+)\]$",
+                ).split(",")
+            ],
+            "CI changes": json.loads(read_target_list(CI_CHANGES, r"^\s*targets='(\[[^\n]+\])'$")),
+        }
+        for source, targets in lists.items():
+            with self.subTest(source=source):
+                self.assertEqual(targets, RELEASE_TARGETS)
 
     def test_first_install_at_ready_head(self):
         self.deploy(images={self.head: TARGETS})
@@ -476,11 +511,22 @@ class DeployerContract(unittest.TestCase):
         self.assert_deployed(self.previous)
         self.assert_checked(self.head, self.previous)
 
-    def test_head_with_six_of_seven_images_is_incomplete(self):
-        incomplete = set(TARGETS) - {"source-services"}
+    def test_nightly_upgrades_to_ready_head_with_mcp(self):
+        self.deploy(images={self.head: TARGETS}, current=self.previous)
+        self.assert_deployed(self.head)
+        self.assert_checked(self.head)
+
+    def test_head_missing_one_image_is_incomplete(self):
+        incomplete = set(TARGETS) - {"mcp"}
         self.deploy(images={self.head: incomplete, self.previous: TARGETS}, current=self.feature)
         self.assert_deployed(self.previous)
         self.assert_checked(self.head, self.previous)
+
+    def test_unexpected_target_blocks_nightly_upgrade(self):
+        self.deploy(images={self.head: TARGETS | {"bogus": f"sha256:{0:064x}"},
+                            self.previous: TARGETS}, current=self.previous)
+        self.assert_rejected(f"Unexpected image target bogus for sha-{self.head}.")
+        self.assert_checked(self.head)
 
     def test_ready_current_revision_is_reapplied(self):
         self.deploy(images={self.previous: TARGETS, self.feature: TARGETS}, current=self.previous)
@@ -504,7 +550,7 @@ class DeployerContract(unittest.TestCase):
 
     def test_old_installation_does_not_expand_candidate_window(self):
         self.deploy(images={self.before_window: TARGETS}, current=self.outside_window)
-        self.assert_rejected("No eligible commit has all seven images")
+        self.assert_rejected(NO_ELIGIBLE)
         self.assert_checked(*self.candidates)
 
     def test_ready_head_does_not_bypass_unverified_deployment_floor(self):
@@ -528,12 +574,12 @@ class DeployerContract(unittest.TestCase):
 
     def test_no_ready_candidate_fails(self):
         self.deploy()
-        self.assert_rejected("No eligible commit has all seven images")
+        self.assert_rejected(NO_ELIGIBLE)
         self.assert_checked(self.head, self.previous, self.feature)
 
     def test_first_install_cannot_use_pre_feature_chart(self):
         self.deploy(images={self.before_feature: TARGETS})
-        self.assert_rejected("No eligible commit has all seven images")
+        self.assert_rejected(NO_ELIGIBLE)
         self.assert_checked(self.head, self.previous, self.feature)
 
     def test_pending_release_requires_manual_recovery(self):
