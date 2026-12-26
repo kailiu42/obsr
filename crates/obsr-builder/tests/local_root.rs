@@ -347,7 +347,6 @@ fn fingerprint(mut reader: impl Read) -> Result<[u8; 32]> {
 struct Podman {
     runner: PathBuf,
     image: String,
-    arch_install: bool,
 }
 
 const ROOT_SETUP: &str = r#"mount --make-rprivate /
@@ -474,7 +473,7 @@ impl ContainerLauncher for Podman {
         ] {
             command.args(["--cap-add", cap]);
         }
-        if self.arch_install && request.args[1] == "install" {
+        if request.setfcap {
             command.arg("--cap-add=SETFCAP");
         }
         bind(
@@ -844,7 +843,6 @@ fn local_podman_build_and_reenter() -> Result<()> {
         Harness::Oci(Podman {
             runner: runner_path,
             image: IMAGE.into(),
-            arch_install: false,
         }),
         container_profile(&mapping.stdout),
         budget,
@@ -905,7 +903,6 @@ fn rejects_nonempty_install_target_without_modifying_it() -> Result<()> {
         budget(false),
     )?;
     let mut podman = Podman {
-        arch_install: false,
         runner: env!("CARGO_BIN_EXE_obsr-builder-runner").into(),
         image: IMAGE.into(),
     };

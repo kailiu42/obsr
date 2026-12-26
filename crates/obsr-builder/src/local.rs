@@ -23,7 +23,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use obsr_proto::builder::v1::{self, Outcome, StopReason, envelope::Body};
+use obsr_proto::builder::v1::{self, Outcome, RecipeFormat, StopReason, envelope::Body};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -415,6 +415,7 @@ impl LocalRun {
                         run_id,
                         root,
                         Some(&path),
+                        mode == LocalMode::Install && self.inputs.format == RecipeFormat::Arch,
                         &session.cancellation.0,
                     )
                 },
@@ -481,6 +482,7 @@ pub fn enter(
                 &run_id,
                 root,
                 None,
+                false,
                 cancellation,
             )?;
             let result = session::enter(
