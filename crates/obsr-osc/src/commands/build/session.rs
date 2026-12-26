@@ -3,6 +3,7 @@
 use std::{
     env,
     ffi::OsString,
+    fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -49,6 +50,21 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 const ID_MAP: &str = "0:0:65536";
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub(super) struct ProfileMismatch(pub(super) &'static str);
+
+impl fmt::Display for ProfileMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ProfileMismatch {}
+
+pub(super) fn is_profile_mismatch(error: &anyhow::Error) -> bool {
+    error.is::<ProfileMismatch>()
+}
 
 #[derive(Debug)]
 pub(super) enum Runtime {
@@ -117,7 +133,7 @@ impl Runtime {
             }
             BackendChoice::Podman => {
                 let podman = Podman::load(arch, &expected_profile, allow_legacy_bootstrap)?;
-                ensure!(podman.id == expected_profile, "{mismatch}");
+                ensure!(podman.id == expected_profile, ProfileMismatch(mismatch));
                 Ok(Self::Podman(podman))
             }
         }
@@ -296,7 +312,7 @@ impl Kvm {
         lookup: impl Fn(&str) -> Option<OsString>,
         arch: &str,
         expected_profile: &str,
-        mismatch: &str,
+        mismatch: &'static str,
         cancel: &LocalCancellation,
     ) -> Result<Self> {
         ensure!(
@@ -314,7 +330,7 @@ impl Kvm {
             "local operation canceled"
         );
         let kvm = loaded?;
-        ensure!(kvm.id == expected_profile, "{mismatch}");
+        ensure!(kvm.id == expected_profile, ProfileMismatch(mismatch));
         Ok(kvm)
     }
 

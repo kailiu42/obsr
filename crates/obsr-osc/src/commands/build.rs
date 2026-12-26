@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
 use anyhow::{Context as _, Result, bail, ensure};
+#[cfg(target_os = "linux")]
+use obsr_model::types::IsolationPolicy;
 use obsr_model::types::KNOWN_ARCHS;
 use obsr_model::xml::project::{ProjectChild, RepositoryChild};
 use obsr_osc_core::config::GeneralOptions;
@@ -386,19 +388,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     };
     #[cfg(target_os = "linux")]
     if let Some((base, _)) = &native_cache_base {
-        let namespace = native_namespace(base, false)?;
-        let mut index = 0;
-        while let Some(qualification) = candidates.get(index) {
-            if let Some(reason) = qualification.revocation_reason(&namespace)? {
-                eprintln!(
-                    "Native {}/{:?} qualification revoked: {reason}; new comparison evidence is required",
-                    qualification.format, qualification.backend
-                );
-                candidates.swap_remove(index);
-            } else {
-                index += 1;
-            }
-        }
+        drop_revoked(&mut candidates, &native_namespace(base, false)?)?;
     }
     #[cfg(target_os = "linux")]
     if !shell && (args.backend.is_some() || args.engine == EngineChoice::Native) {
@@ -421,6 +411,21 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         .map(|cache| cache.offline_metadata(&candidates, args.backend, vm_type))
         .transpose()?
         .flatten();
+    #[cfg(target_os = "linux")]
+    let offline_native = if let Some(known) = offline_native {
+        let format = native::format(recipe::Kind::from_config(arch, &known.config)?);
+        if candidates
+            .iter()
+            .any(|candidate| candidate.format == format)
+        {
+            Some(known)
+        } else {
+            require_explicit_native_evidence(&[], args.backend, args.engine)?;
+            None
+        }
+    } else {
+        None
+    };
     #[cfg(target_os = "linux")]
     if args.offline && offline_native.is_none() && !shell {
         match args.backend {
@@ -496,39 +501,31 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                 .as_ref()
                 .is_some_and(|(recipe, ..)| native::format(recipe.kind()) == qualification.format)
         });
-        if !shell && (args.backend.is_some() || args.engine == EngineChoice::Native) {
-            require_native_evidence(&candidates, args.backend)?;
-        }
-        if (native_cache_base.is_some() && remote.is_some()) || offline_native.is_some() {
-            let policy = if let Some(remote) = &remote {
-                // Evaluation uses source-package policy, not the uploaded recipe's flavor.
-                remote
-                    .build_isolation(project, local_name)
-                    .await
-                    .context("read the current source package build isolation policy")?
-            } else {
-                offline_native.as_ref()
-                .context("--offline: no trusted native lock with a known isolation policy; rerun without --offline")?
-                .policy
-            };
-            let chosen = activation::select(candidates, policy, args.backend, vm_type)?;
-            if let Some(known) = &offline_native {
-                ensure!(
-                    chosen
-                        .as_ref()
-                        .is_some_and(|chosen| chosen.profile == known.profile_id),
-                    "--offline: the locked backend profile is not qualified for this selection; rerun without --offline"
-                );
-            }
-            if let Some(chosen) = chosen {
-                Some((chosen, policy))
-            } else {
-                ensure!(
-                    args.engine != EngineChoice::Native,
-                    "no qualified native backend for this target"
-                );
-                None
-            }
+        if candidates.is_empty()
+            || (native_cache_base.is_some() && remote.is_some())
+            || offline_native.is_some()
+        {
+            choose_native(
+                candidates,
+                async || {
+                    if let Some(remote) = &remote {
+                        // Use source-package policy, not the uploaded recipe's flavor.
+                        remote
+                            .build_isolation(project, local_name)
+                            .await
+                            .context("read the current source package build isolation policy")
+                    } else {
+                        Ok(offline_native.as_ref()
+                            .context("--offline: no trusted native lock with a known isolation policy; rerun without --offline")?
+                            .policy)
+                    }
+                },
+                args.backend,
+                args.engine,
+                vm_type,
+                offline_native.as_ref().map(|known| known.profile_id.as_str()),
+            )
+            .await?
         } else {
             ensure!(
                 args.backend.is_none() && args.engine != EngineChoice::Native,
@@ -584,20 +581,15 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
             };
             let normalized_arch = native::architecture(recipe.kind(), arch);
             let namespace = native_namespace(&base, true)?;
-            let mut runtime = match session::Runtime::load(
+            let mut runtime = session::Runtime::load(
                 context,
                 qualification.backend,
                 normalized_arch,
                 qualification.profile.clone(),
                 "local backend profile changed since qualification; provide OBSR_OSC_LOCAL_NATIVE_COMPARISONS evidence for this executable and backend profile",
             )
-            .await {
-                Ok(runtime) => runtime,
-                Err(error) if error.downcast_ref::<CliError>().is_some_and(|error| {
-                    matches!(error.code, 129 | 130 | 131 | 143)
-                }) => return Err(error),
-                Err(error) => return Err(revoke_native(&qualification, &namespace, error)),
-            };
+            .await
+            .map_err(|error| runtime_load_failure(&qualification, &namespace, error))?;
             let format = qualification.format.as_str();
             let domain = native_key(
                 host,
@@ -1268,6 +1260,80 @@ fn revoke_native(
 }
 
 #[cfg(target_os = "linux")]
+fn runtime_load_failure(
+    qualification: &activation::Qualification,
+    namespace: &Path,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if session::is_profile_mismatch(&error) {
+        revoke_native(qualification, namespace, error)
+    } else {
+        error.context(
+            "native backend is unavailable on this host; fix it or use --engine legacy with a separate --root",
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drop_revoked(candidates: &mut Vec<activation::Qualification>, namespace: &Path) -> Result<()> {
+    let mut index = 0;
+    while let Some(qualification) = candidates.get(index) {
+        if let Some(reason) = qualification.revocation_reason(namespace)? {
+            eprintln!(
+                "Native {}/{:?} qualification revoked: {reason}; new comparison evidence is required",
+                qualification.format, qualification.backend
+            );
+            candidates.swap_remove(index);
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn choose_native(
+    candidates: Vec<activation::Qualification>,
+    policy: impl AsyncFnOnce() -> Result<IsolationPolicy>,
+    backend: Option<BackendChoice>,
+    engine: EngineChoice,
+    vm_type: Option<&str>,
+    offline_profile: Option<&str>,
+) -> Result<Option<(activation::Qualification, IsolationPolicy)>> {
+    require_explicit_native_evidence(&candidates, backend, engine)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let policy = policy().await?;
+    let chosen = activation::select(candidates, policy, backend, vm_type)?;
+    if let Some(profile) = offline_profile {
+        ensure!(
+            chosen
+                .as_ref()
+                .is_some_and(|chosen| chosen.profile == profile),
+            "--offline: the locked backend profile is not qualified for this selection; rerun without --offline"
+        );
+    }
+    ensure!(
+        chosen.is_some() || engine != EngineChoice::Native,
+        "no qualified native backend for this target"
+    );
+    Ok(chosen.map(|chosen| (chosen, policy)))
+}
+
+#[cfg(target_os = "linux")]
+fn require_explicit_native_evidence(
+    candidates: &[activation::Qualification],
+    backend: Option<BackendChoice>,
+    engine: EngineChoice,
+) -> Result<()> {
+    if backend.is_some() || engine == EngineChoice::Native {
+        require_native_evidence(candidates, backend)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn require_native_evidence(
     candidates: &[activation::Qualification],
     backend: Option<BackendChoice>,
@@ -1624,6 +1690,111 @@ fn exit_code(status: ExitStatus) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn rpm_qualification() -> activation::Qualification {
+        activation::Qualification {
+            backend: BackendChoice::Kvm,
+            profile: format!("kvm:{}", "1".repeat(64)),
+            format: "rpm".into(),
+            revocation_key: "test-rpm".into(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn choose_without_policy(
+        candidates: Vec<activation::Qualification>,
+        backend: Option<BackendChoice>,
+        engine: EngineChoice,
+    ) -> Result<Option<(activation::Qualification, IsolationPolicy)>> {
+        choose_native(
+            candidates,
+            async || panic!("empty candidates must not load isolation policy"),
+            backend,
+            engine,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn empty_native_candidates_skip_policy_and_require_explicit_evidence() -> Result<()> {
+        assert!(
+            choose_without_policy(Vec::new(), None, EngineChoice::Auto)
+                .await?
+                .is_none()
+        );
+        for (backend, engine) in [
+            (None, EngineChoice::Native),
+            (Some(BackendChoice::Kvm), EngineChoice::Auto),
+        ] {
+            let error = choose_without_policy(Vec::new(), backend, engine)
+                .await
+                .expect_err("explicit native selection requires evidence");
+            assert!(
+                error
+                    .to_string()
+                    .contains("no current qualifying replay evidence")
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn revoked_native_candidate_falls_back_without_loading_policy() -> Result<()> {
+        let namespace = tempfile::tempdir()?;
+        let mut candidates = vec![rpm_qualification()];
+        candidates[0].revoke(namespace.path(), "engine failure")?;
+        drop_revoked(&mut candidates, namespace.path())?;
+        assert!(
+            choose_without_policy(candidates, None, EngineChoice::Auto)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_profile_mismatch_revokes_qualification_on_runtime_load_failure() -> Result<()> {
+        let namespace = tempfile::tempdir()?;
+        let qualification = rpm_qualification();
+        for error in [
+            anyhow::anyhow!("set OBSR_LOCAL_PODMAN_IMAGE"),
+            CliError {
+                code: 130,
+                message: "interrupted".into(),
+            }
+            .into(),
+        ] {
+            let cause = error.to_string();
+            let signal = error.downcast_ref::<CliError>().map(|error| error.code);
+            let error = runtime_load_failure(&qualification, namespace.path(), error);
+            assert!(error.to_string().contains("--engine legacy"));
+            assert_eq!(error.root_cause().to_string(), cause);
+            assert_eq!(
+                error.downcast_ref::<CliError>().map(|error| error.code),
+                signal
+            );
+            assert!(qualification.revocation_reason(namespace.path())?.is_none());
+        }
+        let error = runtime_load_failure(
+            &qualification,
+            namespace.path(),
+            session::ProfileMismatch("profile changed").into(),
+        );
+        assert!(error.to_string().contains("native qualification revoked"));
+        assert_eq!(
+            qualification
+                .revocation_reason(namespace.path())?
+                .as_deref(),
+            Some("profile changed")
+        );
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
