@@ -37,7 +37,7 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
-use super::{RETRY_DELAY, TransferClient, retry_status};
+use super::{RETRY_DELAY, SMALL_REQUEST_TIMEOUT, TransferClient, TransferMode, retry_status};
 use crate::{
     job::PACK_PATH,
     output::{DiffLimits, OutputError, TARGET_LIMIT, pack_attribution},
@@ -234,7 +234,7 @@ pub(crate) async fn run_fetch() -> Result<()> {
     let report_limit = std::env::var("OBSR_PLANNER_PLAN_LIMIT")?.parse()?;
     let file_limit: u64 = std::env::var("OBSR_PLANNER_DOWNLOAD_FILE_LIMIT")?.parse()?;
     let total_limit: u64 = std::env::var("OBSR_PLANNER_DOWNLOAD_TOTAL_LIMIT")?.parse()?;
-    let client = TransferClient::load().await?;
+    let client = TransferClient::load_for(TransferMode::DownloadSender).await?;
     let (report, downloads) = tokio::task::spawn_blocking(move || -> Result<_> {
         Ok((
             read_output(&open_dir("/obsr/out")?, "fetch.json", report_limit)?,
@@ -266,6 +266,7 @@ async fn put_output(client: &TransferClient, name: &str, body: Vec<u8>) -> Resul
     let request = client
         .client
         .put(client.url(&["v1", name])?)
+        .timeout(SMALL_REQUEST_TIMEOUT)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Bytes::from(body));
     let status = client.request(request).await?.status();
@@ -294,8 +295,9 @@ async fn put_download(
         .collect();
     let url = client.url(&segments)?;
     let digest = repr_digest_header(sha256);
-    // Unlike request_replaying, the retry window must not time out an active,
-    // multi-GiB upload.
+    // The controller bounds the body by the attempt deadline, and Kubernetes
+    // bounds the sender by the Job deadline. The retry window only bounds
+    // retries, not an active multi-GiB upload.
     let mut deadline = None;
     loop {
         let reader = tokio::fs::File::from_std(file).take(size);
@@ -421,6 +423,54 @@ fn hash_download(file: &mut File, size: u64) -> Result<Sha256> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn download_sender_can_stream_past_small_request_timeout() -> Result<()> {
+        use axum::{Router, routing::put};
+        use futures_util::StreamExt as _;
+        use tokio::{net::TcpListener, time};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let app = Router::new().route(
+            "/",
+            put(|body: Bytes| async move {
+                if body.as_ref() == b"ab" {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::BAD_REQUEST
+                }
+            }),
+        );
+        let short_timeout = Duration::from_millis(50);
+        let upload = |mode: TransferMode| {
+            let url = url.as_str();
+            async move {
+                let client = mode.client_builder().https_only(false).build()?;
+                let body = stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"a")) })
+                    .chain(stream::once(async move {
+                        time::sleep(short_timeout * 2).await;
+                        Ok(Bytes::from_static(b"b"))
+                    }));
+                client
+                    .put(url)
+                    .header(header::CONTENT_LENGTH, 2_u64)
+                    .body(reqwest::Body::wrap_stream(body))
+                    .send()
+                    .await
+            }
+        };
+        tokio::select! {
+            result = axum::serve(listener, app) => result.context("test upload server exited"),
+            result = time::timeout(Duration::from_secs(3), async {
+                let error = upload(TransferMode::Bounded(short_timeout)).await.unwrap_err();
+                assert!(error.is_timeout(), "{error}");
+                let response = upload(TransferMode::DownloadSender).await?;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                Ok(())
+            }) => result?,
+        }
+    }
 
     #[test]
     fn sender_rejects_symlinks_and_oversized_output() -> Result<()> {

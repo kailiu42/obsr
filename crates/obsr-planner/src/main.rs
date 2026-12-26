@@ -1,6 +1,6 @@
 //! Yocto planning controller and its trusted sandbox helpers.
 
-use std::{path::Path, process::ExitCode, sync::Arc};
+use std::{path::Path, process::ExitCode, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, bail};
 use obsr_db::pool::{Db, DbOptions};
@@ -111,7 +111,12 @@ async fn run() -> Result<()> {
         })
     };
     let cache = cache_builder()?.build_planner()?;
-    let download_cache = cache_builder()?.build()?;
+    let download_timeout = Duration::from_secs(u64::from(jobs.config().deadline_seconds));
+    // The read timer also runs while a PUT is still sending its body.
+    let download_cache = cache_builder()?
+        .create_timeout(download_timeout)
+        .read_timeout(download_timeout)
+        .build()?;
     let egress = egress::Egress::load(jobs.config()).await?;
     let transfer = Arc::new(transfer::Transfer::new(
         source.clone(),
