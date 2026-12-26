@@ -121,6 +121,7 @@ impl Drop for Audit {
                 response_bytes = self.response_bytes,
                 upstream_bytes = self.upstream_bytes,
                 elapsed_ms = self.start.elapsed().as_millis(),
+                write_hidden = self.write_hidden,
                 write_outcome_unknown = self.write_outcome_unknown,
                 cancelled = self.status.is_none() || (self.streaming && self.upstream_status.is_none()),
                 "MCP request"

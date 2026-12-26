@@ -624,7 +624,8 @@ mod tests {
 
     #[test]
     fn only_rw_validation_constructs_write_calls() {
-        let catalog = Catalog::new(true).expect("write catalog");
+        let rw_catalog = Catalog::new(true).expect("write catalog");
+        let ro_catalog = Catalog::new(false).expect("read catalog");
         let tool = "obsr_source_write";
         let (mut headers, mut body) = input("tools/call", VERSION);
         headers.insert(NAME_HEADER, HeaderValue::from_static(tool));
@@ -634,22 +635,21 @@ mod tests {
             "file": "spec", "if_match": "base", "body": "inline",
         });
         let wire = body.to_string();
-        let rw = validate(&catalog, Mode::Rw, &headers, wire.as_bytes()).expect("valid call");
+        let rw = validate(&rw_catalog, Mode::Rw, &headers, wire.as_bytes()).expect("valid call");
         assert!(rw.write.is_some());
         assert!(rw.hidden_write.is_none());
-        let ro = validate(&catalog, Mode::Ro, &headers, wire.as_bytes()).expect("valid call");
-        assert!(ro.write.is_none());
-        let hidden = ro.hidden_write.expect("hidden action metadata");
-        assert_eq!((hidden.tool, hidden.name), (tool, "put_file"));
 
         body["params"]["arguments"] = json!({"action": "put_file"});
-        let wire = body.to_string();
-        let ro = validate(&catalog, Mode::Ro, &headers, wire.as_bytes()).expect("valid envelope");
-        assert!(ro.write.is_none());
-        assert_eq!(
-            ro.hidden_write.expect("hidden action metadata").name,
-            "put_file"
-        );
+        let incomplete = body.to_string();
+        for catalog in [&rw_catalog, &ro_catalog] {
+            for wire in [&wire, &incomplete] {
+                let ro =
+                    validate(catalog, Mode::Ro, &headers, wire.as_bytes()).expect("valid envelope");
+                assert!(ro.write.is_none());
+                let hidden = ro.hidden_write.expect("hidden action metadata");
+                assert_eq!((hidden.tool, hidden.name), (tool, "put_file"));
+            }
+        }
     }
 
     #[test]

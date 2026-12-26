@@ -1831,31 +1831,40 @@ mod tests {
             .expect("regular denial response");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
-        let hidden = app
-            .clone()
-            .oneshot(authenticated(
-                sdk_request(
-                    "tools/call",
-                    json!({"name": "obsr_source_write", "arguments": {
-                        "action": "put_file", "project": "Project", "package": "Pkg",
-                        "file": "spec", "if_match": "base", "body": "hidden payload".repeat(1600),
-                    }}),
-                ),
-                "Bearer fixture-token",
-            ))
-            .await
-            .expect("hidden write response");
-        assert_eq!(hidden.status(), StatusCode::OK);
-        let hidden_trace = hidden.headers()["x-request-id"]
-            .to_str()
-            .expect("hidden write trace")
-            .to_owned();
-        let body = to_bytes(hidden.into_body(), protocol::MAX_BODY)
-            .await
-            .expect("hidden write error body");
-        let error: Value = serde_json::from_slice(&body).expect("hidden write error JSON");
-        assert_eq!(error["id"], 1);
-        assert_eq!(error["error"]["code"], -32602);
+        let readonly = router(Config {
+            read_only: true,
+            ..fixture.config()
+        })
+        .expect("start read-only MCP fixture");
+        let hidden_write = |app: Router, payload: &'static str| async move {
+            let hidden = app
+                .oneshot(authenticated(
+                    sdk_request(
+                        "tools/call",
+                        json!({"name": "obsr_source_write", "arguments": {
+                            "action": "put_file", "project": "Project", "package": "Pkg",
+                            "file": "spec", "if_match": "base", "body": payload.repeat(1600),
+                        }}),
+                    ),
+                    "Bearer fixture-token",
+                ))
+                .await
+                .expect("hidden write response");
+            assert_eq!(hidden.status(), StatusCode::OK);
+            let trace = hidden.headers()["x-request-id"]
+                .to_str()
+                .expect("hidden write trace")
+                .to_owned();
+            let body = to_bytes(hidden.into_body(), protocol::MAX_BODY)
+                .await
+                .expect("hidden write error body");
+            let error: Value = serde_json::from_slice(&body).expect("hidden write error JSON");
+            assert_eq!(error["id"], 1);
+            assert_eq!(error["error"]["code"], -32602);
+            trace
+        };
+        let shared_trace = hidden_write(app.clone(), "shared hidden payload").await;
+        let dedicated_trace = hidden_write(readonly, "dedicated hidden payload").await;
 
         let response = app
             .oneshot(tool_request("about", true))
@@ -1891,7 +1900,7 @@ mod tests {
                 "code": "forbidden", "upstream_status": 403, "trace_id": trace
             })
         );
-        let (streamed, hidden, logs) = timeout(Duration::from_secs(2), async {
+        let (streamed, shared, dedicated, logs) = timeout(Duration::from_secs(2), async {
             loop {
                 {
                     let bytes = capture.0.lock().expect("capture buffer");
@@ -1901,9 +1910,12 @@ mod tests {
                             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                             .find(|record| record["fields"]["trace_id"] == trace_id)
                     };
-                    if let (Some(streamed), Some(hidden)) = (record(&trace), record(&hidden_trace))
-                    {
-                        break (streamed, hidden, logs.to_owned());
+                    if let (Some(streamed), Some(shared), Some(dedicated)) = (
+                        record(&trace),
+                        record(&shared_trace),
+                        record(&dedicated_trace),
+                    ) {
+                        break (streamed, shared, dedicated, logs.to_owned());
                     }
                 }
                 capture.1.notified().await;
@@ -1915,7 +1927,8 @@ mod tests {
             "fixture-token",
             "fixture-progress",
             "raw upstream denial marker",
-            "hidden payload",
+            "shared hidden payload",
+            "dedicated hidden payload",
         ] {
             assert!(
                 !logs.contains(secret),
@@ -1927,10 +1940,13 @@ mod tests {
         assert_eq!(streamed["fields"]["action"], "about");
         assert_eq!(streamed["fields"]["authorization"], "denied");
         assert_eq!(streamed["fields"]["upstream_status"], 403);
-        assert_eq!(hidden["fields"]["subject_id"], 1);
-        assert_eq!(hidden["fields"]["mode"], "ro");
-        assert_eq!(hidden["fields"]["tool"], "obsr_source_write");
-        assert_eq!(hidden["fields"]["action"], "put_file");
-        assert_eq!(hidden["fields"]["authorization"], "denied");
+        for hidden in [shared, dedicated] {
+            assert_eq!(hidden["fields"]["subject_id"], 1);
+            assert_eq!(hidden["fields"]["mode"], "ro");
+            assert_eq!(hidden["fields"]["tool"], "obsr_source_write");
+            assert_eq!(hidden["fields"]["action"], "put_file");
+            assert_eq!(hidden["fields"]["write_hidden"], true);
+            assert_eq!(hidden["fields"]["authorization"], "denied");
+        }
     }
 }

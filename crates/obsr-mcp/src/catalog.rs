@@ -431,11 +431,12 @@ struct ToolEntry {
 
 enum Actions {
     Read { entries: Vec<Action>, gate: Gate },
-    Write(Vec<WriteAction>),
+    Write,
 }
 
 pub(crate) struct Catalog {
     tools: BTreeMap<&'static str, ToolEntry>,
+    write_actions: BTreeMap<&'static str, Vec<WriteAction>>,
 }
 
 impl Catalog {
@@ -508,15 +509,23 @@ impl Catalog {
                 },
             );
         }
+        let write_actions = write::actions()?;
         if writes {
-            for (name, entry) in write::tools(&output)? {
+            for (&name, actions) in &write_actions {
+                let entry = ToolEntry {
+                    tool: write::tool(name, actions, &output),
+                    actions: Actions::Write,
+                };
                 ensure!(
                     tools.insert(name, entry).is_none(),
                     "duplicate MCP tool {name}"
                 );
             }
         }
-        Ok(Self { tools })
+        Ok(Self {
+            tools,
+            write_actions,
+        })
     }
 
     pub(crate) fn tools_for(
@@ -529,7 +538,7 @@ impl Catalog {
             .values()
             .filter(move |entry| match &entry.actions {
                 Actions::Read { gate, .. } => gate.permits(admin, dev),
-                Actions::Write(_) => rw,
+                Actions::Write => rw,
             })
             .map(|entry| &entry.tool)
     }
@@ -541,9 +550,7 @@ impl Catalog {
     }
 
     pub(crate) fn write_action(&self, tool: &str, name: &str) -> Option<WriteAction> {
-        let Actions::Write(entries) = &self.tools.get(tool)?.actions else {
-            return None;
-        };
+        let entries = self.write_actions.get(tool)?;
         let index = entries
             .binary_search_by_key(&name, |entry| entry.name)
             .ok()?;
@@ -551,6 +558,9 @@ impl Catalog {
     }
 
     pub(crate) fn resolve_write(&self, tool: &str, arguments: JsonObject) -> Option<Write> {
+        if !matches!(self.tools.get(tool)?.actions, Actions::Write) {
+            return None;
+        }
         let name = arguments.get("action")?.as_str()?;
         self.write_action(tool, name)?.resolve(arguments)
     }
@@ -653,7 +663,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readonly_catalog_keeps_read_schemas_without_loading_write_tools() {
+    fn readonly_catalog_keeps_read_schemas_and_write_audit_without_loading_write_tools() {
         let ro = Catalog::new(false).expect("read catalog");
         let rw = Catalog::new(true).expect("write catalog");
         let read_tools = |catalog: &Catalog, writes| {
@@ -661,8 +671,19 @@ mod tests {
                 .expect("serialize catalog")
         };
         assert_eq!(read_tools(&ro, true), read_tools(&rw, false));
-        assert!(ro.write_action("obsr_source_write", "put_file").is_none());
-        assert!(rw.write_action("obsr_source_write", "put_file").is_some());
+        let tool = "obsr_source_write";
+        for (catalog, writes) in [(&ro, false), (&rw, true)] {
+            let action = catalog
+                .write_action(tool, "put_file")
+                .expect("write audit metadata");
+            assert_eq!((action.tool, action.name), (tool, "put_file"));
+            let arguments = serde_json::from_value(json!({
+                "action": "put_file", "project": "Project", "package": "Pkg",
+                "file": "spec", "if_match": "base", "body": "inline",
+            }))
+            .expect("write arguments");
+            assert_eq!(catalog.resolve_write(tool, arguments).is_some(), writes);
+        }
     }
 
     #[test]

@@ -293,7 +293,7 @@ pub(super) fn rate_limits() -> DefaultKeyedRateLimiter<i64> {
 }
 
 /// Admitted writes continue even if the caller disconnects or stops waiting.
-/// The task records the definitive result; the budget only limits the wait.
+/// The task owns the audit record; the budget only limits the wait.
 pub(super) async fn dispatch(state: &Dispatch, op: WriteOp, request: Request) -> Response {
     let started = Instant::now();
     let trace = match trace_id(request.headers()) {
@@ -320,6 +320,14 @@ pub(super) async fn dispatch(state: &Dispatch, op: WriteOp, request: Request) ->
         return response;
     };
     let state = state.clone();
+    // Capture the guard even if the task is cancelled before its first poll.
+    let audit = WriteRecord {
+        trace,
+        op,
+        subject_id,
+        started,
+        armed: true,
+    };
     let work = tokio::spawn(async move {
         let response = Authz::uncached_read(async {
             let result = async {
@@ -334,12 +342,25 @@ pub(super) async fn dispatch(state: &Dispatch, op: WriteOp, request: Request) ->
             }
         })
         .await;
-        record(&response, trace, op, Some(subject_id), started);
+        audit.finish(&response);
         response
     });
+    wait_for_write(work, trace).await
+}
+
+async fn wait_for_write(work: tokio::task::JoinHandle<Response>, trace: Uuid) -> Response {
     match tokio::time::timeout(API_BUDGET, work).await {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) => write_error(ApiError::internal(error), trace),
+        Ok(Err(_)) => {
+            tracing::error!(trace_id = %trace, "MCP internal write task failed");
+            envelope(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"code":"outcome_unknown","outcome":"unknown"}),
+                None,
+                false,
+                trace,
+            )
+        }
         Err(_) => {
             tracing::warn!(trace_id = %trace, "MCP internal write detached");
             envelope(
@@ -349,6 +370,42 @@ pub(super) async fn dispatch(state: &Dispatch, op: WriteOp, request: Request) ->
                 false,
                 trace,
             )
+        }
+    }
+}
+
+struct WriteRecord {
+    trace: Uuid,
+    op: WriteOp,
+    subject_id: i64,
+    started: Instant,
+    armed: bool,
+}
+
+impl WriteRecord {
+    fn finish(mut self, response: &Response) {
+        self.armed = false;
+        record(
+            response,
+            self.trace,
+            self.op,
+            Some(self.subject_id),
+            self.started,
+        );
+    }
+}
+
+impl Drop for WriteRecord {
+    fn drop(&mut self) {
+        if self.armed {
+            record_fields(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown",
+                self.trace,
+                self.op,
+                Some(self.subject_id),
+                self.started,
+            );
         }
     }
 }
@@ -370,7 +427,18 @@ fn record(
         },
         |outcome| outcome.0,
     );
-    tracing::info!(trace_id = %trace, tool = op.tool, action = op.action, subject_id, status = response.status().as_u16(), outcome, elapsed_ms = started.elapsed().as_millis(), "MCP internal write");
+    record_fields(response.status(), outcome, trace, op, subject_id, started);
+}
+
+fn record_fields(
+    status: StatusCode,
+    outcome: &'static str,
+    trace: Uuid,
+    op: WriteOp,
+    subject_id: Option<i64>,
+    started: Instant,
+) {
+    tracing::info!(trace_id = %trace, tool = op.tool, action = op.action, subject_id, status = status.as_u16(), outcome, elapsed_ms = started.elapsed().as_millis(), "MCP internal write");
 }
 
 async fn admit(
@@ -786,4 +854,149 @@ fn envelope(
         response.extensions_mut().insert(Outcome(outcome));
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for LogCapture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .expect("audit buffer")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_task_records_one_outcome_even_if_it_panics_after_timeout() {
+        let capture = LogCapture::default();
+        let logs = capture.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(move || logs.clone())
+                .finish(),
+        );
+        let op = Catalog::load()
+            .expect("write catalog")
+            .get("obsr_source_write", "put_file")
+            .expect("source write operation");
+        let audit = |trace| WriteRecord {
+            trace,
+            op,
+            subject_id: 7,
+            started: Instant::now(),
+            armed: true,
+        };
+
+        let success_trace = Uuid::new_v4();
+        let record = audit(success_trace);
+        let complete = tokio::spawn(async move {
+            let response = envelope(
+                StatusCode::OK,
+                json!({"outcome":"committed"}),
+                None,
+                false,
+                success_trace,
+            );
+            record.finish(&response);
+            response
+        });
+        assert_eq!(wait_for_write(complete, success_trace).await.status(), 200);
+
+        let panic_trace = Uuid::new_v4();
+        let record = audit(panic_trace);
+        let panicking = tokio::spawn(async move {
+            let _record = record;
+            panic!("sensitive panic payload");
+        });
+        let response = wait_for_write(panicking, panic_trace).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.extensions().get::<Outcome>().map(|o| o.0),
+            Some("unknown")
+        );
+        let bytes = to_bytes(response.into_body(), BODY_MAX)
+            .await
+            .expect("error body");
+        let body: Value = serde_json::from_slice(&bytes).expect("error envelope");
+        assert_eq!(
+            body["data"],
+            json!({"code":"outcome_unknown","outcome":"unknown"})
+        );
+
+        let detached_trace = Uuid::new_v4();
+        let record = audit(detached_trace);
+        let (resume, gate) = oneshot::channel();
+        let (done, finished) = oneshot::channel::<()>();
+        let detaching = tokio::spawn(async move {
+            let _done = done;
+            let _record = record;
+            gate.await.expect("resume detached write");
+            panic!("sensitive panic payload");
+        });
+        assert_eq!(
+            wait_for_write(detaching, detached_trace).await.status(),
+            StatusCode::GATEWAY_TIMEOUT,
+        );
+        resume.send(()).expect("detached write is still running");
+        assert!(
+            finished.await.is_err(),
+            "wait for the panic to drop the audit guard"
+        );
+
+        let cancelled_trace = Uuid::new_v4();
+        let record = audit(cancelled_trace);
+        let cancelled = tokio::spawn(async move {
+            let _record = record;
+            std::future::pending::<Response>().await
+        });
+        cancelled.abort();
+        assert_eq!(
+            wait_for_write(cancelled, cancelled_trace).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
+
+        let bytes = capture.0.lock().expect("audit buffer");
+        let logs = std::str::from_utf8(&bytes).expect("UTF-8 logs");
+        assert!(!logs.contains("sensitive panic payload"));
+        let records: Vec<_> = logs
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("JSON log")["fields"].clone())
+            .filter(|fields| fields["message"] == "MCP internal write")
+            .collect();
+        for (trace, status, outcome) in [
+            (success_trace, 200, "committed"),
+            (panic_trace, 500, "unknown"),
+            (detached_trace, 500, "unknown"),
+            (cancelled_trace, 500, "unknown"),
+        ] {
+            let trace = trace.to_string();
+            let mut matching = records.iter().filter(|fields| fields["trace_id"] == trace);
+            let fields = matching.next().expect("audit record for trace");
+            assert!(matching.next().is_none(), "duplicate audit for {trace}");
+            assert_eq!(fields["status"], status);
+            assert_eq!(fields["outcome"], outcome);
+            assert_eq!(fields["tool"], "obsr_source_write");
+            assert_eq!(fields["action"], "put_file");
+            assert_eq!(fields["subject_id"], 7);
+        }
+    }
 }
