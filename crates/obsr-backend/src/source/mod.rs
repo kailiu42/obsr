@@ -36,7 +36,10 @@ pub use candidate::{
     CommitAccess, CommitCandidate, CommitCandidateKind, CommitControl, CommitControlInfo,
     CommitLink, CommitRepositoryMap,
 };
-pub use deletion::{DeleteMode, DeleteOptions, MetaRenderer};
+pub use deletion::{
+    ArchiveImpact, DeleteMode, DeleteOptions, MetaRenderer, MetaVersion, PackageArchiveCondition,
+    PackageArchivePreview, PackageIdentity, ProjectArchiveCondition, ProjectArchivePreview,
+};
 pub use error::{SourceErrorKind, SourceServiceError};
 pub use metadata::render_package_meta;
 pub use pin::{ExpansionPin, HopPin, SourcePin, StoredTreePin};
@@ -499,6 +502,47 @@ pub trait SourceService: Send + Sync {
         options: DeleteOptions<'a>,
         renderer: &'a dyn MetaRenderer,
     ) -> SourceFuture<'a, ()>;
+    /// Previews a live project archive. Call only after authorizing the target,
+    /// and use the same canonical renderer for confirmation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `unknown_project` for a missing live project, or propagates read
+    /// and rendering errors.
+    fn preview_project_archive<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ProjectArchivePreview>;
+    /// Archives a project only if its identity, metadata and live local package
+    /// set match the confirmation. Snapshots and events commit with the archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns `archive_target_changed` on a missing or mismatched target,
+    /// `delete_error` for external development references, or
+    /// `repo_dependency` for blocking repository references in normal mode.
+    fn delete_project_if_unchanged<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        condition: &'a ProjectArchiveCondition,
+        options: DeleteOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ()>;
+    /// Archives the confirmed project only if its metadata version still
+    /// matches and storage finds no live local packages.
+    /// This uses the storage emptiness guard instead of comparing the impact digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns `archive_target_changed` for a missing or mismatched identity or
+    /// metadata version, and `project_not_empty` for any live local package.
+    fn delete_empty_project_if_unchanged<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        condition: &'a ProjectArchiveCondition,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ()>;
     /// Restores the most recently archived incarnation of a project.
     fn undelete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()>;
     /// Lists package records belonging to a live project.
@@ -538,6 +582,34 @@ pub trait SourceService: Send + Sync {
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
+        options: DeleteOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ()>;
+    /// Previews a live local package archive. Call only after authorizing the
+    /// target, and use the same canonical renderer for confirmation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `unknown_project` or `unknown_package` for an absent local target,
+    /// or propagates read and rendering errors.
+    fn preview_package_archive<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, PackageArchivePreview>;
+    /// Archives the local package only if its owning project, identity and
+    /// metadata version match the confirmation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `archive_target_changed` on a missing or mismatched target, or
+    /// `delete_error` for blocking development references in normal mode.
+    fn delete_package_if_unchanged<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        condition: &'a PackageArchiveCondition,
         options: DeleteOptions<'a>,
         renderer: &'a dyn MetaRenderer,
     ) -> SourceFuture<'a, ()>;

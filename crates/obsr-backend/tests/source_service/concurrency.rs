@@ -2,6 +2,10 @@ use std::future::Future;
 use std::pin::pin;
 use std::time::Duration;
 
+use obsr_backend::source::collaboration::{
+    CollaborationAccess, CollaborationCandidate, CopyOptions, MutationPreview, SourcePackage,
+};
+use obsr_backend::source::{ProjectArchiveCondition, ServiceAccess, SourceFuture};
 use obsr_db::source::packages::DevelopmentPackage;
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use sqlx::{PgPool, PgTransaction};
@@ -172,6 +176,134 @@ async fn assert_pending_package_blocks_empty_project_delete(write: PackageWrite)
     }
     assert_changes(db, before, &[], &[]).await;
     f.close().await;
+}
+
+#[tokio::test]
+async fn conditional_project_archive_sees_package_copied_by_waited_on_writer() {
+    let f = Fixture::start().await;
+    let db = f.db.db();
+    let file = "file.txt".parse().expect("source file name");
+    f.service
+        .upload_file(
+            &f.consumer,
+            &f.package,
+            upload(&file, UploadTarget::Commit, commit(&f.user)),
+            body([b"copy this file\n"]),
+        )
+        .await
+        .expect("seed the copy source");
+
+    let preview = f
+        .service
+        .preview_project_archive(&f.target, &Renderer)
+        .await
+        .expect("preview target project");
+    let original = preview.packages;
+    let condition = ProjectArchiveCondition {
+        id: preview.id,
+        meta: preview.meta,
+        impact: preview.impact,
+    };
+    let copied: PackageName = "private-copied-package".parse().expect("copy target name");
+    let options = CopyOptions {
+        source: SourcePackage {
+            project: f.consumer.clone(),
+            package: f.package.clone(),
+        },
+        target: SourcePackage {
+            project: f.target.clone(),
+            package: copied.clone(),
+        },
+        orev: None,
+        olinkrev: None,
+        expand: false,
+        keeplink: false,
+    };
+    let (event_before, revision_before) = checkpoint(db).await;
+    let (write, archive) = run_in_lock_order(
+        db.pool(),
+        async {
+            f.service
+                .copy_sources(options, commit(&f.user), &Renderer, &AllowCopy)
+                .await
+                .map(|_| ())
+        },
+        f.service.delete_project_if_unchanged(
+            &f.target,
+            &condition,
+            checked_options(&f.user, DeleteMode::Normal),
+            &Renderer,
+        ),
+    )
+    .await;
+
+    write.expect("commit the copy while archive waits");
+    let error = archive.expect_err("the committed copy invalidates the preview");
+    assert_eq!(error.kind, SourceErrorKind::Conflict);
+    assert_eq!(error.code, "archive_target_changed");
+    assert!(!error.summary.contains(copied.as_str()), "{error}");
+    let live = f
+        .service
+        .preview_project_archive(&f.target, &Renderer)
+        .await
+        .expect("the target project must remain live");
+    assert_eq!(live.id, condition.id);
+    assert_eq!(live.meta, condition.meta);
+    assert_eq!(live.packages.len(), original.len() + 1);
+    for package in original {
+        assert!(
+            live.packages
+                .iter()
+                .any(|row| row.id == package.id && row.name == package.name),
+            "the original package must remain live"
+        );
+    }
+    assert!(live.packages.iter().any(|row| row.name == copied));
+
+    let changes: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT payload->>'project', payload->>'package', payload->>'change'
+         FROM events WHERE id > $1 ORDER BY id",
+    )
+    .bind(event_before)
+    .fetch_all(db.pool())
+    .await
+    .expect("read changes after the preview");
+    assert_eq!(
+        changes,
+        ["meta", "commit"].map(|change| (
+            Some(f.target.as_str().to_owned()),
+            Some(copied.as_str().to_owned()),
+            Some(change.to_owned()),
+        )),
+    );
+    let audits: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT p.name FROM meta_revisions r LEFT JOIN packages p ON p.id = r.package_id
+         WHERE r.id > $1",
+    )
+    .bind(revision_before)
+    .fetch_all(db.pool())
+    .await
+    .expect("read metadata audits after the preview");
+    assert_eq!(audits, [Some(copied.as_str().to_owned())]);
+    f.close().await;
+}
+
+struct AllowCopy;
+
+impl ServiceAccess for AllowCopy {
+    fn check<'a>(&'a self, _: &'a ProjectName, _: Option<&'a PackageName>) -> SourceFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl CollaborationAccess for AllowCopy {
+    fn check_target<'a>(&'a self, _: &'a MutationPreview) -> SourceFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn check_candidate<'a>(&'a self, _: &'a CollaborationCandidate<'_>) -> SourceFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[tokio::test]
@@ -375,8 +507,8 @@ async fn run_in_lock_order(
 ) {
     timeout(DEADLINE, async {
         let mut gate = pool.begin().await.expect("begin metadata audit gate");
-        // Pause the first operation at the revision insert, after it locks the
-        // reference target but before it commits (or archives the target).
+        // Pause the first operation at the revision insert, after it takes its
+        // source locks but before it commits (or archives the target).
         sqlx::query("LOCK TABLE meta_revisions IN SHARE MODE")
             .execute(&mut *gate)
             .await

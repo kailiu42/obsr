@@ -180,14 +180,21 @@ pub(super) async fn delete_project_if_empty(
     if target.name != *name {
         return Err(SourceServiceError::unknown_project(name));
     }
-    PgProjects.soft_delete_if_empty(&mut tx, project_id).await?;
-    emit(
-        &mut tx,
-        &ProjectChangedV1::new(target.name, ProjectChange::Deleted),
-    )
-    .await?;
+    delete_locked_empty_project(&mut tx, target).await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) async fn delete_locked_empty_project(
+    tx: &mut PgTransaction<'_>,
+    target: Project,
+) -> Result<(), SourceServiceError> {
+    PgProjects.soft_delete_if_empty(tx, target.id).await?;
+    emit(
+        tx,
+        &ProjectChangedV1::new(target.name, ProjectChange::Deleted),
+    )
+    .await
 }
 
 pub(super) async fn undelete_project(
