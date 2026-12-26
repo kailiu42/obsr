@@ -846,16 +846,34 @@ async fn buildinfo_rejects_paths_in_dsc_checksum_entries() {
 }
 
 #[tokio::test]
-async fn buildinfo_does_not_retry_with_remote_sources_for_unsupported_local_recipe() {
-    let server = ScriptedServer::start([]).await;
+async fn buildinfo_uploads_apkbuild_first_with_local_sidecars() {
+    let recipe = b"pkgname=pkg\npkgver=1.0\npkgrel=0\n";
+    let archive = newc_upload(&[
+        ("APKBUILD", recipe),
+        ("variables.inc", b"include"),
+        ("buildenv", b"target"),
+        ("_service", b"<services/>"),
+    ]);
+    let xml = b"<buildinfo/>";
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/build/P/repo/x86_64/pkg/_buildinfo",
+        200,
+        xml,
+    )
+    .with_body(archive, false)])
+    .await;
     let dir = setup(&server, "");
     package_checkout(&dir, &server);
-    fs::write(dir.path().join("APKBUILD"), "pkgname=pkg\n").expect("write local recipe");
+    for (name, data) in [
+        ("APKBUILD", recipe.as_slice()),
+        ("variables.inc", b"include"),
+        ("_buildenv", b"fallback"),
+        ("_buildenv.repo.x86_64", b"target"),
+        ("_service", b"<services/>"),
+    ] {
+        fs::write(dir.path().join(name), data).expect("write local source");
+    }
     let output = invoke(&server, &dir, &["buildinfo", "repo", "x86_64"]).await;
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("unsupported build recipe"),
-        "{output:?}"
-    );
+    assert_output(&output, 0, xml, b"");
 }

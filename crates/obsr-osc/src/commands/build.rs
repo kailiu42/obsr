@@ -37,6 +37,14 @@ enum BackendChoice {
     Kvm,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum EngineChoice {
+    #[default]
+    Auto,
+    Legacy,
+    Native,
+}
+
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     #[arg(value_name = "REPOSITORY [ARCH [BUILD_DESCR]]", num_args = 0..=3)]
@@ -53,7 +61,14 @@ pub(crate) struct Args {
     /// Select a VM type, or use `chroot` to override a configured VM.
     #[arg(long, value_name = "TYPE")]
     vm_type: Option<String>,
-    /// Select an isolated native RPM backend after the combination qualifies.
+    /// Select the build engine; native requires qualifying comparison evidence.
+    ///
+    /// Auto uses native only when OBSR_OSC_LOCAL_NATIVE_COMPARISONS supplies
+    /// qualifying v2 evidence for the selected target and backend. Use legacy
+    /// with a separate build root to roll back without altering native roots.
+    #[arg(long, value_enum, default_value = "auto")]
+    engine: EngineChoice,
+    /// Select an isolated native backend after the combination qualifies.
     #[arg(long, value_enum, conflicts_with = "vm_type")]
     backend: Option<BackendChoice>,
     /// Clean the build root before initializing it.
@@ -131,8 +146,13 @@ fn check_component(label: &str, value: &str) -> Result<()> {
 }
 
 pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()> {
+    if args.engine == EngineChoice::Legacy && args.backend.is_some() {
+        return Err(wrong_options(
+            "--backend cannot be used with --engine legacy",
+        ));
+    }
     #[cfg(not(target_os = "linux"))]
-    if args.backend.is_some() {
+    if args.backend.is_some() || args.engine == EngineChoice::Native {
         bail!("native local build backends require Linux");
     }
     let cwd = env::current_dir()?;
@@ -181,6 +201,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     };
     #[cfg(target_os = "linux")]
     if shell
+        && args.engine != EngineChoice::Legacy
         && enter_native(
             context,
             &args,
@@ -300,18 +321,24 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         package: source_flavor.as_deref().unwrap_or(source_name),
     };
     #[cfg(target_os = "linux")]
-    let candidates = if shell
-        || !recipes
-            .as_ref()
-            .is_some_and(|recipes| recipes.supports(recipe::Kind::Rpm))
-    {
-        ensure!(
-            args.backend.is_none(),
-            "--backend is only supported for native RPM builds"
-        );
+    let mut candidates = if shell || args.engine == EngineChoice::Legacy {
         Vec::new()
     } else {
-        activation::candidates(host.apiurl.as_str(), target, args.backend)?
+        let formats: Vec<_> = [
+            recipe::Kind::Rpm,
+            recipe::Kind::Debian,
+            recipe::Kind::Arch,
+            recipe::Kind::Alpine,
+        ]
+        .into_iter()
+        .filter(|kind| {
+            recipes
+                .as_ref()
+                .is_some_and(|recipes| recipes.supports(*kind))
+        })
+        .map(native::format)
+        .collect();
+        activation::candidates(host.apiurl.as_str(), target, &formats)?
     };
     let mut host_name = host.apiurl.host_str().unwrap_or_default().to_owned();
     if let Some(port) = host.apiurl.port() {
@@ -354,12 +381,34 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         native_variables[6].1 = dash_user.as_str();
         Some((
             resolve_path(&general.package_cache_dir, &native_variables, &cwd)?,
-            native_key(host, target, &cwd, local_name, "")?,
+            native_key(host, target, &cwd, local_name, "", None)?,
         ))
     };
     #[cfg(target_os = "linux")]
+    if let Some((base, _)) = &native_cache_base {
+        let namespace = native_namespace(base, false)?;
+        let mut index = 0;
+        while let Some(qualification) = candidates.get(index) {
+            if let Some(reason) = qualification.revocation_reason(&namespace)? {
+                eprintln!(
+                    "Native {}/{:?} qualification revoked: {reason}; new comparison evidence is required",
+                    qualification.format, qualification.backend
+                );
+                candidates.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !shell && (args.backend.is_some() || args.engine == EngineChoice::Native) {
+        require_native_evidence(&candidates, args.backend)?;
+    }
+    #[cfg(target_os = "linux")]
     let offline_cache = if let Some((base, key)) = &native_cache_base
         && args.offline
+        && !candidates.is_empty()
+        && base.try_exists()?
     {
         offline_client = context.client(Some(host))?;
         Some(NativeCache::open(&offline_client, base, key, false).await?)
@@ -373,13 +422,16 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         .transpose()?
         .flatten();
     #[cfg(target_os = "linux")]
-    if args.offline && offline_native.is_none() {
+    if args.offline && offline_native.is_none() && !shell {
         match args.backend {
             Some(BackendChoice::Kvm) => bail!(
-                "--offline: no trusted lock for this KVM profile; run osc build --backend kvm --clean online for the same target"
+                "--offline: no trusted v2 lock for this KVM profile; run osc build --backend kvm --clean online for the same target"
             ),
             Some(BackendChoice::Podman) => bail!(
                 "--offline: no trusted native lock for this backend profile; rerun without --offline"
+            ),
+            None if args.engine == EngineChoice::Native => bail!(
+                "--offline: no trusted v2 native lock for this target; rerun online with --clean"
             ),
             None => {}
         }
@@ -438,38 +490,52 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     let local_flavor = with_flavor(local_name);
     variables[3].1 = local_flavor.as_deref().unwrap_or(local_name);
     #[cfg(target_os = "linux")]
-    let native_plan = if !candidates.is_empty()
-        && selected
-            .as_ref()
-            .is_some_and(|(recipe, ..)| recipe.kind() == recipe::Kind::Rpm)
-    {
-        let policy = if let Some(remote) = &remote {
-            // Evaluation uses source-package policy, not the uploaded recipe's flavor.
-            remote
-                .build_isolation(project, local_name)
-                .await
-                .context("read the current source package build isolation policy")?
-        } else {
-            offline_native.as_ref()
+    let native_plan = {
+        candidates.retain(|qualification| {
+            selected
+                .as_ref()
+                .is_some_and(|(recipe, ..)| native::format(recipe.kind()) == qualification.format)
+        });
+        if !shell && (args.backend.is_some() || args.engine == EngineChoice::Native) {
+            require_native_evidence(&candidates, args.backend)?;
+        }
+        if (native_cache_base.is_some() && remote.is_some()) || offline_native.is_some() {
+            let policy = if let Some(remote) = &remote {
+                // Evaluation uses source-package policy, not the uploaded recipe's flavor.
+                remote
+                    .build_isolation(project, local_name)
+                    .await
+                    .context("read the current source package build isolation policy")?
+            } else {
+                offline_native.as_ref()
                 .context("--offline: no trusted native lock with a known isolation policy; rerun without --offline")?
                 .policy
-        };
-        let chosen = activation::select(candidates, policy, args.backend, vm_type)?;
-        if let Some(known) = &offline_native {
+            };
+            let chosen = activation::select(candidates, policy, args.backend, vm_type)?;
+            if let Some(known) = &offline_native {
+                ensure!(
+                    chosen
+                        .as_ref()
+                        .is_some_and(|chosen| chosen.profile == known.profile_id),
+                    "--offline: the locked backend profile is not qualified for this selection; rerun without --offline"
+                );
+            }
+            if let Some(chosen) = chosen {
+                Some((chosen, policy))
+            } else {
+                ensure!(
+                    args.engine != EngineChoice::Native,
+                    "no qualified native backend for this target"
+                );
+                None
+            }
+        } else {
             ensure!(
-                chosen
-                    .as_ref()
-                    .is_some_and(|chosen| chosen.profile == known.profile_id),
-                "--offline: the locked backend profile is not qualified for this selection; rerun without --offline"
+                args.backend.is_none() && args.engine != EngineChoice::Native,
+                "no qualified native backend for this target"
             );
+            None
         }
-        chosen.map(|chosen| (chosen, policy))
-    } else {
-        ensure!(
-            args.backend.is_none(),
-            "--backend is only supported for native RPM builds"
-        );
-        None
     };
     #[cfg(target_os = "linux")]
     if native_plan.is_some() {
@@ -516,18 +582,34 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                 )
                 .await?
             };
-            let mut runtime = session::Runtime::load(
+            let normalized_arch = native::architecture(recipe.kind(), arch);
+            let namespace = native_namespace(&base, true)?;
+            let mut runtime = match session::Runtime::load(
                 context,
                 qualification.backend,
-                arch,
-                qualification.profile,
-                "local backend profile changed since the RPM qualification; update OBSR_OSC_LOCAL_RPM_COMPARISONS with replay evidence for this executable and backend profile",
+                normalized_arch,
+                qualification.profile.clone(),
+                "local backend profile changed since qualification; provide OBSR_OSC_LOCAL_NATIVE_COMPARISONS evidence for this executable and backend profile",
             )
-            .await?;
-            let domain = native_key(host, target, &cwd, local_name, runtime.profile_id())?;
+            .await {
+                Ok(runtime) => runtime,
+                Err(error) if error.downcast_ref::<CliError>().is_some_and(|error| {
+                    matches!(error.code, 129 | 130 | 131 | 143)
+                }) => return Err(error),
+                Err(error) => return Err(revoke_native(&qualification, &namespace, error)),
+            };
+            let format = qualification.format.as_str();
+            let domain = native_key(
+                host,
+                target,
+                &cwd,
+                local_name,
+                runtime.profile_id(),
+                Some(format),
+            )?;
             let verify = !(args.no_verify || general.no_verify);
             let key = scoped_root_key(&domain, &cache.scope, verify);
-            let snapshot = cache.snapshot(runtime.profile_id());
+            let snapshot = cache.snapshot(format, runtime.profile_id());
             let entry = NativeEntry {
                 backend: qualification.backend,
                 profile: runtime.profile_id().into(),
@@ -536,6 +618,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                 package: local_name.into(),
                 repo: repo.into(),
                 arch: arch.into(),
+                format: Some(format.into()),
                 flavor: flavor.map(str::to_owned),
                 checkout: cwd.clone(),
                 root: root.clone(),
@@ -565,12 +648,19 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
             })
             .await?;
             let run =
-                obsr_builder::local::LocalRun::new(inputs, runtime.profile(), runtime.budget())?;
+                obsr_builder::local::LocalRun::new(inputs, runtime.profile(), runtime.budget())
+                    .map_err(|error| revoke_native(&qualification, &namespace, error))?;
             let clean = args.clean;
+            if args.engine == EngineChoice::Auto {
+                eprintln!(
+                    "Using qualified native {} backend ({:?}); use --engine legacy with a separate --root to roll back",
+                    qualification.format, qualification.backend
+                );
+            }
             run_local(move |cancel| {
                 let _lock = _lock;
                 runtime.check_root_location(&root)?;
-                roots::build(&root, &mut runtime, run, &key, clean, cancel, || {
+                let result = roots::build(&root, &mut runtime, run, &key, clean, cancel, || {
                     entry.save(&root.join(NATIVE_ENTRY))?;
                     if let Some(store) = store {
                         entry.save(&store.path(NATIVE_ENTRY)?)?;
@@ -584,6 +674,13 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                         }))?;
                     }
                     Ok(())
+                });
+                result.map_err(|error| {
+                    if roots::is_non_engine_failure(&error) {
+                        error
+                    } else {
+                        revoke_native(&qualification, &namespace, error)
+                    }
                 })
             })
             .await?;
@@ -722,7 +819,9 @@ async fn prepare_build(
         }
         #[cfg(target_os = "linux")]
         BuildMetadata::NativeOffline(_) => {
-            bail!("native offline snapshot does not match an RPM recipe")
+            bail!(
+                "native offline snapshot cannot initialize a legacy build; run osc build --engine legacy online to prepare its cache"
+            )
         }
     };
     let dependencies = deps::BuildDependencies::parse(info)?;
@@ -755,6 +854,8 @@ struct NativeEntry {
     package: String,
     repo: String,
     arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
     flavor: Option<String>,
     checkout: PathBuf,
     root: PathBuf,
@@ -825,14 +926,14 @@ async fn enter_native(
         store.path(NATIVE_ENTRY)?
     } else {
         ensure!(
-            args.backend.is_none(),
+            args.backend.is_none() && args.engine != EngineChoice::Native,
             "specify --root for native chroot entry"
         );
         return Ok(false);
     };
     let Some(entry) = NativeEntry::open(&path)? else {
         ensure!(
-            args.backend.is_none(),
+            args.backend.is_none() && args.engine != EngineChoice::Native,
             "no registered native root; build this target online before entering its root"
         );
         return Ok(false);
@@ -880,7 +981,15 @@ async fn enter_native(
         package: flavored.as_deref().unwrap_or(source),
     };
     let scope = context.build_cache_scope(host).await?;
-    let domain = native_key(host, target, cwd, &entry.package, &entry.profile)?;
+    let kind = native::kind(entry.format.as_deref().unwrap_or("rpm"))?;
+    let domain = native_key(
+        host,
+        target,
+        cwd,
+        &entry.package,
+        &entry.profile,
+        entry.format.as_deref(),
+    )?;
     let key = scoped_root_key(&domain, &scope, entry.verify_signatures);
     ensure!(
         key == entry.key,
@@ -892,9 +1001,13 @@ async fn enter_native(
         }
         BackendChoice::Podman => "native root profile changed; rebuild before entering",
     };
-    let mut runtime =
-        session::Runtime::load(context, entry.backend, &entry.arch, entry.profile, mismatch)
-            .await?;
+    let arch = native::architecture(kind, &entry.arch);
+    let mut runtime = if entry.format.is_none() {
+        session::Runtime::load_registered(context, entry.backend, arch, entry.profile, mismatch)
+            .await?
+    } else {
+        session::Runtime::load(context, entry.backend, arch, entry.profile, mismatch).await?
+    };
     let status = run_local(move |cancel| {
         let _lock = lock;
         runtime.check_root_location(&root)?;
@@ -922,13 +1035,13 @@ fn ensure_native_options(general: &GeneralOptions, args: &Args) -> Result<()> {
         || !matches!(general.build_type.as_str(), "" | "kvm" | "qemu" | "podman")
     {
         return Err(wrong_options(
-            "native RPM builds do not accept legacy VM types; use --backend podman or --backend kvm",
+            "native builds do not accept legacy VM types; use --backend podman or --backend kvm",
         ));
     }
     let defaults = GeneralOptions::default();
     if general.build_cmd != defaults.build_cmd || general.su_wrapper != defaults.su_wrapper {
         return Err(wrong_options(
-            "remove custom build-cmd and su-wrapper settings for native RPM builds; native backends never use them",
+            "remove custom build-cmd and su-wrapper settings for native builds; native backends never use them",
         ));
     }
     Ok(())
@@ -941,6 +1054,7 @@ fn native_key(
     cwd: &Path,
     package: &str,
     profile: &str,
+    format: Option<&str>,
 ) -> Result<String> {
     use sha2::{Digest as _, Sha256};
     let mut hash = Sha256::new();
@@ -958,6 +1072,10 @@ fn native_key(
     ] {
         hash.update(u64::try_from(value.len())?.to_le_bytes());
         hash.update(value);
+    }
+    if let Some(format) = format {
+        hash.update(u64::try_from(format.len())?.to_le_bytes());
+        hash.update(format.as_bytes());
     }
     Ok(hex::encode(hash.finalize()))
 }
@@ -998,8 +1116,8 @@ impl<'a> NativeCache<'a> {
         })
     }
 
-    fn snapshot(&self, profile: &str) -> PathBuf {
-        profile_snapshot(&self.target_dir, profile)
+    fn snapshot(&self, format: &str, profile: &str) -> PathBuf {
+        profile_snapshot(&self.target_dir, format, profile)
     }
 
     fn offline_metadata(
@@ -1013,8 +1131,11 @@ impl<'a> NativeCache<'a> {
 }
 
 #[cfg(target_os = "linux")]
-fn profile_snapshot(target: &Path, profile: &str) -> PathBuf {
-    target.join(deps::api_cache_key(profile)).join("snapshot")
+fn profile_snapshot(target: &Path, format: &str, profile: &str) -> PathBuf {
+    target
+        .join(format)
+        .join(deps::api_cache_key(profile))
+        .join("snapshot")
 }
 
 #[cfg(target_os = "linux")]
@@ -1033,17 +1154,23 @@ fn offline_profile(
 
     let mut podman = None;
     let mut kvm = None;
+    let mut format = None;
     for candidate in candidates {
         if explicit.is_some_and(|backend| backend != candidate.backend) {
             continue;
         }
-        let path = profile_snapshot(target, &candidate.profile);
+        let path = profile_snapshot(target, &candidate.format, &candidate.profile);
         match path.symlink_metadata() {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error).context("inspect native offline lock"),
         }
         let metadata = native::offline_metadata(&path)?;
+        ensure!(
+            format.is_none_or(|format| format == candidate.format.as_str()),
+            "--offline: qualified locks cover multiple formats; specify BUILD_DESCR"
+        );
+        format = Some(candidate.format.as_str());
         ensure!(
             metadata.profile_id == candidate.profile,
             "{}",
@@ -1077,11 +1204,14 @@ fn offline_profile(
 }
 
 #[cfg(target_os = "linux")]
-fn native_scope(cache: &Path, scope: &str, create: bool) -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+fn native_namespace(cache: &Path, create: bool) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
 
     if create {
         fs::create_dir_all(cache)?;
+    } else if !cache.try_exists()? {
+        let uid = rustix::process::geteuid().as_raw();
+        return Ok(cache.join(format!("native-v2-{uid}")));
     }
     let cache = cache.canonicalize().context("open native package cache")?;
     let uid = rustix::process::geteuid().as_raw();
@@ -1090,27 +1220,65 @@ fn native_scope(cache: &Path, scope: &str, create: bool) -> Result<PathBuf> {
         info.is_dir() && (info.uid() == uid || info.uid() == 0) && info.mode() & 0o022 == 0,
         "native package cache must not be writable by other users; configure packagecachedir"
     );
-    let namespace = cache.join(format!("native-rpm-v1-{uid}"));
-    let path = namespace.join(scope);
-    for dir in [&namespace, &path] {
-        if create {
-            match fs::DirBuilder::new().mode(0o700).create(dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error).context("create private native package cache"),
-            }
-        }
-        match dir.symlink_metadata() {
-            Ok(info) => ensure!(
-                info.is_dir() && info.uid() == uid && info.mode() & 0o077 == 0,
-                "native package cache namespace is not private: {}",
-                dir.display()
-            ),
-            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => break,
-            Err(error) => return Err(error).context("inspect native package cache namespace"),
+    let namespace = cache.join(format!("native-v2-{uid}"));
+    private_native_dir(&namespace, create)?;
+    Ok(namespace)
+}
+
+#[cfg(target_os = "linux")]
+fn private_native_dir(dir: &Path, create: bool) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let uid = rustix::process::geteuid().as_raw();
+    if create {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("create private native package cache"),
         }
     }
+    match dir.symlink_metadata() {
+        Ok(info) => ensure!(
+            info.is_dir() && info.uid() == uid && info.mode() & 0o077 == 0,
+            "native package cache namespace is not private: {}",
+            dir.display()
+        ),
+        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect native package cache namespace"),
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn native_scope(cache: &Path, scope: &str, create: bool) -> Result<PathBuf> {
+    let path = native_namespace(cache, create)?.join(scope);
+    private_native_dir(&path, create)?;
     Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn revoke_native(
+    qualification: &activation::Qualification,
+    namespace: &Path,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    match qualification.revoke(namespace, &format!("{error:#}")) {
+        Ok(()) => error.context("native qualification revoked; use a separate legacy root or provide new comparison evidence"),
+        Err(record_error) => error.context(format!("failed to record native qualification revocation: {record_error:#}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn require_native_evidence(
+    candidates: &[activation::Qualification],
+    backend: Option<BackendChoice>,
+) -> Result<()> {
+    ensure!(
+        candidates
+            .iter()
+            .any(|candidate| backend.is_none_or(|backend| backend == candidate.backend)),
+        "no current qualifying replay evidence for this target; provide OBSR_OSC_LOCAL_NATIVE_COMPARISONS evidence or use --engine legacy"
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1466,8 +1634,10 @@ mod tests {
         let mut qualified = [activation::Qualification {
             backend: BackendChoice::Kvm,
             profile: format!("kvm:{}", "1".repeat(64)),
+            format: "rpm".into(),
+            revocation_key: "unused".into(),
         }];
-        let path = profile_snapshot(cache.path(), &qualified[0].profile);
+        let path = profile_snapshot(cache.path(), "rpm", &qualified[0].profile);
         fs::create_dir_all(path.parent().context("snapshot has no parent")?)?;
         let identity = [0_u8; 32];
         let data = serde_json::to_vec(&serde_json::json!({
@@ -1490,10 +1660,13 @@ mod tests {
                 .config,
             b"Type: spec\n"
         );
+        qualified[0].format = "apk".into();
+        assert!(read(&qualified)?.is_none());
+        qualified[0].format = "rpm".into();
         qualified[0].profile = format!("kvm:{}", "2".repeat(64));
         assert!(read(&qualified)?.is_none());
         // Even moving the old snapshot into the new namespace cannot authorize it.
-        let new_path = profile_snapshot(cache.path(), &qualified[0].profile);
+        let new_path = profile_snapshot(cache.path(), "rpm", &qualified[0].profile);
         fs::create_dir_all(new_path.parent().context("snapshot has no parent")?)?;
         fs::copy(path, new_path)?;
         let error = read(&qualified).expect_err("accepted a lock from another composition");

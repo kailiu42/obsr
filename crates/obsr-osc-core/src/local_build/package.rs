@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use flate2::bufread::MultiGzDecoder;
+use flate2::bufread::{GzDecoder, MultiGzDecoder};
 use lzma_rust2::XzReader;
 use md5::{Digest as _, Md5};
 use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
@@ -19,6 +19,9 @@ const MAX_DEB_TAR: u64 = 16 * 1024 * 1024;
 const MAX_DEB_MEMBERS: usize = 4096;
 const MAX_ARCH_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_ARCH_MEMBERS: usize = 1_000_000;
+const MAX_APK_CONTROL: u64 = 512 * 1024;
+const MAX_APK_RECORD: u64 = 128 * 1024;
+const MAX_APK_PAYLOAD: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_HEADER_BYTES: u64 = 1024 * 1024;
 const MAX_EXTENSION_BYTES: u64 = 64 * 1024;
 const MAX_XZ_MEMORY_KIB: u32 = 128 * 1024;
@@ -56,6 +59,7 @@ impl Metadata {
         let (name_sep, arch_sep, epoch) = match kind {
             Kind::Debian => ("_", "_", None),
             Kind::Arch => ("-", "-", self.epoch.as_deref()),
+            Kind::Alpine => ("-", "", None),
             Kind::Rpm => ("-", ".", None),
         };
         [
@@ -67,7 +71,7 @@ impl Metadata {
             self.release.as_ref().map_or("", |_| "-"),
             self.release.as_deref().unwrap_or_default(),
             arch_sep,
-            &self.arch,
+            if kind == Kind::Alpine { "" } else { &self.arch },
             suffix,
         ]
     }
@@ -78,6 +82,7 @@ pub(crate) fn suffix(kind: Kind, filename: &str) -> Option<&'static str> {
     let suffixes: &[&str] = match kind {
         Kind::Debian => &[".deb"],
         Kind::Arch => &[".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"],
+        Kind::Alpine => &[".apk"],
         Kind::Rpm => &[".rpm"],
     };
     suffixes
@@ -86,7 +91,7 @@ pub(crate) fn suffix(kind: Kind, filename: &str) -> Option<&'static str> {
         .find(|suffix| filename.ends_with(*suffix))
 }
 
-/// Read a Debian or Arch package's identity and header MD5 from a regular file.
+/// Read an archive package's identity and header MD5 from a regular file.
 ///
 /// # Errors
 ///
@@ -100,6 +105,14 @@ pub(crate) fn inspect(path: &Path, kind: Kind) -> io::Result<Metadata> {
     let size = file.metadata()?.len();
     match kind {
         Kind::Debian => read_deb(file, size),
+        Kind::Alpine => {
+            let mut input = BufReader::new(file.take(size));
+            let metadata = read_apk(&mut input)?;
+            if input.get_ref().limit() != 0 {
+                return Err(invalid("truncated APK package"));
+            }
+            Ok(metadata)
+        }
         Kind::Arch => {
             let codec = match path
                 .file_name()
@@ -134,6 +147,121 @@ fn invalid(message: &'static str) -> io::Error {
 
 fn invalid_source(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, source)
+}
+
+fn read_apk(input: &mut impl BufRead) -> io::Result<Metadata> {
+    if input.fill_buf()?.starts_with(b"ADB") {
+        return Err(invalid("APK v3 is unsupported"));
+    }
+    let info = match read_apk_segment(&mut *input, true)? {
+        Some(info) => info,
+        None => read_apk_segment(&mut *input, false)?
+            .ok_or_else(|| invalid("missing APK control segment"))?,
+    };
+    let metadata = parse_pkginfo(Kind::Alpine, &info, Md5::digest(&info).into())?;
+    // Check the sole data member's gzip framing, including the footer, without
+    // extracting or allocating space for the payload.
+    let size = io::copy(
+        &mut GzDecoder::new(&mut *input).take(MAX_APK_PAYLOAD + 1),
+        &mut io::sink(),
+    )?;
+    if size == 0 || size > MAX_APK_PAYLOAD || !input.fill_buf()?.is_empty() {
+        return Err(invalid(
+            "empty or oversized APK data segment or trailing data",
+        ));
+    }
+    Ok(metadata)
+}
+
+/// APK v2's signature and control members are tar segments cut at a record
+/// boundary, without the end-of-archive blocks of a standalone tar.
+fn read_apk_segment(input: impl BufRead, allow_signature: bool) -> io::Result<Option<Vec<u8>>> {
+    let mut input = GzDecoder::new(input).take(MAX_APK_CONTROL + 1);
+    let mut header = Header::new_old();
+    let mut extensions = TarExtensions::default();
+    let mut seen = 0u8;
+    let mut info = None;
+    let mut signed = false;
+    for _ in 0..64 {
+        let bytes = header.as_mut_bytes();
+        if input.read(&mut bytes[..1])? == 0 {
+            if extensions.pending() {
+                return Err(invalid("orphaned APK tar extension"));
+            }
+            return if signed {
+                Ok(None)
+            } else {
+                info.map(Some)
+                    .ok_or_else(|| invalid("missing .PKGINFO in APK control segment"))
+            };
+        }
+        input.read_exact(&mut bytes[1..])?;
+        let size = tar_size(&header)?;
+        if size > input.limit() || size.next_multiple_of(TAR_BLOCK) >= input.limit() {
+            return Err(invalid("APK control segment exceeds byte limit"));
+        }
+        let kind = header.entry_type();
+        if signed {
+            return Err(invalid("extra APK signature record"));
+        }
+        if kind == EntryType::XHeader {
+            extensions.read(kind, read_member(&mut input, size, MAX_EXTENSION_BYTES)?)?;
+            read_padding(&mut input, size)?;
+            continue;
+        }
+        if !kind.is_file() || extensions.link || extensions.size.is_some() || size > MAX_APK_RECORD
+        {
+            return Err(invalid("invalid APK control record"));
+        }
+        let path = extensions.path.take();
+        extensions.local = false;
+        let raw_path = path.map_or_else(|| header.path_bytes(), Cow::Owned);
+        let name = tar_name(&raw_path, false)?;
+        if name.starts_with(b".SIGN.") {
+            signed = allow_signature
+                && seen == 0
+                && (1..=8192).contains(&size)
+                && [
+                    b".SIGN.RSA.".as_slice(),
+                    b".SIGN.RSA256.",
+                    b".SIGN.RSA512.",
+                    b".SIGN.DSA.",
+                ]
+                .iter()
+                .any(|prefix| {
+                    name.strip_prefix(*prefix)
+                        .is_some_and(|key| !key.is_empty())
+                })
+                && !name.contains(&b'/');
+            if !signed {
+                return Err(invalid("invalid APK signature record"));
+            }
+        } else {
+            let flag = 1
+                << match name {
+                    b".PKGINFO" => 0,
+                    b".pre-install" => 1,
+                    b".post-install" => 2,
+                    b".pre-upgrade" => 3,
+                    b".post-upgrade" => 4,
+                    b".pre-deinstall" => 5,
+                    b".post-deinstall" => 6,
+                    b".trigger" => 7,
+                    _ => return Err(invalid("unknown APK control record")),
+                };
+            if seen & flag != 0 {
+                return Err(invalid("duplicate APK control record"));
+            }
+            seen |= flag;
+        }
+        if name == b".PKGINFO" {
+            info = Some(read_member(&mut input, size, MAX_APK_RECORD)?);
+        } else {
+            skip(&mut input, size)?;
+        }
+        read_padding(&mut input, size)?;
+    }
+    Err(invalid("APK control segment exceeds member limit"))
 }
 
 fn read_deb(mut input: impl Read + Seek, size: u64) -> io::Result<Metadata> {
@@ -668,9 +796,9 @@ struct Identity<'a> {
 impl<'a> Identity<'a> {
     fn set(&mut self, kind: Kind, key: &str, value: &'a str) -> io::Result<bool> {
         let field = match (kind, key) {
-            (Kind::Arch, "pkgname") => &mut self.name,
-            (Kind::Arch, "pkgver") => &mut self.evr,
-            (Kind::Arch, "arch") => &mut self.arch,
+            (Kind::Arch | Kind::Alpine, "pkgname") => &mut self.name,
+            (Kind::Arch | Kind::Alpine, "pkgver") => &mut self.evr,
+            (Kind::Arch | Kind::Alpine, "arch") => &mut self.arch,
             (Kind::Debian, key) if key.eq_ignore_ascii_case("Package") => &mut self.name,
             (Kind::Debian, key) if key.eq_ignore_ascii_case("Version") => &mut self.evr,
             (Kind::Debian, key) if key.eq_ignore_ascii_case("Architecture") => &mut self.arch,
@@ -741,6 +869,20 @@ impl<'a> Identity<'a> {
                     && arch.as_bytes()[0].is_ascii_alphabetic()
                     && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             }
+            Kind::Alpine => {
+                name.as_bytes()[0].is_ascii_alphanumeric()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+                    && epoch.is_none()
+                    && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && version
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b))
+                    && release.is_some_and(|release| release.strip_prefix('r').is_some_and(digits))
+                    && arch.as_bytes()[0].is_ascii_alphabetic()
+                    && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }
             Kind::Rpm => false,
         };
         if !valid {
@@ -794,6 +936,10 @@ fn parse_deb(bytes: &[u8], hdrmd5: [u8; 16]) -> io::Result<Metadata> {
 }
 
 fn parse_arch(bytes: &[u8], hdrmd5: [u8; 16]) -> io::Result<Metadata> {
+    parse_pkginfo(Kind::Arch, bytes, hdrmd5)
+}
+
+fn parse_pkginfo(kind: Kind, bytes: &[u8], hdrmd5: [u8; 16]) -> io::Result<Metadata> {
     let mut identity = Identity::default();
     for line in text(bytes)?.split_terminator('\n') {
         if line.chars().any(|c| c.is_control() && c != '\t') {
@@ -812,16 +958,97 @@ fn parse_arch(bytes: &[u8], hdrmd5: [u8; 16]) -> io::Result<Metadata> {
         {
             return Err(invalid("invalid .PKGINFO field name"));
         }
-        identity.set(Kind::Arch, key, value)?;
+        identity.set(kind, key, value)?;
     }
-    identity.finish(Kind::Arch, hdrmd5)
+    identity.finish(kind, hdrmd5)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write as _;
+
+    use flate2::{Compression, write::GzEncoder};
 
     use super::*;
+
+    const APK: &[u8] =
+        include_bytes!("../../../obsr-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk");
+
+    #[test]
+    fn alpine_reads_signed_and_unsigned_v2_with_the_backend_header_checksum() {
+        let mut unsigned = APK;
+        io::copy(&mut GzDecoder::new(&mut unsigned), &mut io::sink()).unwrap();
+        for mut input in [APK, unsigned] {
+            let metadata = read_apk(&mut input).unwrap();
+            assert_eq!(metadata.name, "busybox-binsh");
+            assert_eq!(metadata.version, "1.37.0");
+            assert_eq!(metadata.release.as_deref(), Some("r24"));
+            assert_eq!(metadata.arch, "noarch");
+            assert_eq!(
+                metadata.hdrmd5,
+                [
+                    0x68, 0xda, 0x23, 0x15, 0x54, 0x91, 0x25, 0xed, 0x13, 0x16, 0xd0, 0x27, 0xf5,
+                    0x5e, 0x81, 0x50,
+                ],
+            );
+            assert!(metadata.matches_filename(Kind::Alpine, "busybox-binsh-1.37.0-r24.apk"));
+            assert!(
+                !metadata.matches_filename(Kind::Alpine, "busybox-binsh-1.37.0-r24-noarch.apk")
+            );
+        }
+    }
+
+    #[test]
+    fn alpine_rejects_truncation_v3_and_malformed_control_segments() {
+        assert!(read_apk(&mut b"ADB.test".as_slice()).is_err());
+        for cut in [1, 12, APK.len() / 2, APK.len() - 1] {
+            assert!(read_apk(&mut &APK[..cut]).is_err());
+        }
+        let info = b"pkgname = patch\npkgver = 2.8-r0\narch = x86_64\n";
+        let oversized = vec![0; (MAX_APK_RECORD + 1) as usize];
+        for (entries, detail) in [
+            (
+                vec![
+                    (".PKGINFO", EntryType::Regular, info.as_slice()),
+                    (".PKGINFO", EntryType::Regular, info.as_slice()),
+                ],
+                "duplicate",
+            ),
+            (
+                vec![(".post-install", EntryType::Regular, &b"echo ok"[..])],
+                "missing .PKGINFO",
+            ),
+            (
+                vec![(".PKGINFO", EntryType::Regular, oversized.as_slice())],
+                "invalid APK control",
+            ),
+            (
+                vec![(".PKGINFO", EntryType::Symlink, &[][..])],
+                "invalid APK control",
+            ),
+        ] {
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+            for (name, kind, body) in entries {
+                let mut header = Header::new_ustar();
+                header.set_path(name).unwrap();
+                header.set_entry_type(kind);
+                header.set_size(body.len() as u64);
+                header.set_cksum();
+                gzip.write_all(header.as_bytes()).unwrap();
+                gzip.write_all(body).unwrap();
+                gzip.write_all(&[0; 512][..body.len().next_multiple_of(512) - body.len()])
+                    .unwrap();
+            }
+            let bytes = gzip.finish().unwrap();
+            assert!(
+                read_apk(&mut bytes.as_slice())
+                    .unwrap_err()
+                    .to_string()
+                    .contains(detail)
+            );
+        }
+    }
 
     fn fixture(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))

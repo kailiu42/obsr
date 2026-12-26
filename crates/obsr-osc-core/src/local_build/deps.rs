@@ -135,6 +135,44 @@ impl PreparedDependency<'_> {
             signatures,
         )
     }
+
+    /// Check a staged archive against the selected full-file digest and buildinfo.
+    ///
+    /// Pass the SHA-256 digest computed while copying the file into private staging.
+    /// Returns the checked package architecture (APK filenames do not encode it).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file does not match its cache digest or selection.
+    pub fn verify_archived_copy(
+        &self,
+        kind: Kind,
+        path: &Path,
+        build_arch: &str,
+        sha256: &[u8; 32],
+    ) -> io::Result<String> {
+        let package = Package::new(self.selection, self.source.arch, build_arch, kind)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let expected = self
+            .path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| corrupt("missing cached package digest"))?;
+        if hex(sha256) != expected {
+            return Err(corrupt("staged package SHA-256 mismatch"));
+        }
+        let metadata = package::inspect(path, kind)?;
+        package.verify_metadata(kind, &metadata)?;
+        let name = cached_filename(path)?;
+        if name != cached_filename(&self.path)? {
+            return Err(corrupt(
+                "staged package filename does not match the cache selection",
+            ));
+        }
+        package.verify_filename(kind, &metadata, name)?;
+        Ok(metadata.arch)
+    }
 }
 
 impl<'a> PreparedDependencies<'a> {
@@ -248,6 +286,7 @@ impl BuildDependencies {
             Kind::Rpm => cache.join("binaries"),
             Kind::Debian => cache.join("package-binaries").join("deb"),
             Kind::Arch => cache.join("package-binaries").join("arch"),
+            Kind::Alpine => cache.join("package-binaries").join("apk"),
         };
         if kind != Kind::Rpm {
             let paths = prepare_archives(&packages, &cache, kind, options.remote).await?;
@@ -537,10 +576,13 @@ impl<'a> Package<'a> {
 
     fn matches_arch(&self, kind: Kind, actual: &str) -> bool {
         if let Some(arch) = &self.dep.arch {
-            return arch.as_str() == actual;
+            return package_arch(kind, arch.as_str()) == actual;
         }
         actual == package_arch(kind, self.build_arch)
-            || matches!((kind, actual), (Kind::Debian, "all") | (Kind::Arch, "any"))
+            || matches!(
+                (kind, actual),
+                (Kind::Debian, "all") | (Kind::Arch, "any") | (Kind::Alpine, "noarch")
+            )
     }
 
     fn verify_metadata(&self, kind: Kind, metadata: &Metadata) -> io::Result<()> {
@@ -562,11 +604,16 @@ impl<'a> Package<'a> {
     }
 
     fn verify_filename(&self, kind: Kind, metadata: &Metadata, filename: &str) -> io::Result<()> {
-        if let Some(expected) = self.filename.as_deref() {
-            if filename != expected {
-                return Err(corrupt("package filename does not match buildinfo binary"));
-            }
-        } else if !metadata.matches_filename(kind, filename) {
+        if self
+            .filename
+            .as_deref()
+            .is_some_and(|expected| filename != expected)
+        {
+            return Err(corrupt("package filename does not match buildinfo binary"));
+        }
+        if (self.filename.is_none() || kind == Kind::Alpine)
+            && !metadata.matches_filename(kind, filename)
+        {
             return Err(corrupt("package filename does not match package metadata"));
         }
         Ok(())
@@ -602,12 +649,22 @@ impl<'a> Package<'a> {
             return false;
         };
         let separator = if kind == Kind::Debian { '_' } else { '-' };
-        let Some((evr, arch)) = filename
+        let Some(tail) = filename
             .strip_suffix(suffix)
             .and_then(|stem| stem.strip_prefix(self.name)?.strip_prefix(separator))
-            .and_then(|tail| tail.rsplit_once(separator))
         else {
             return false;
+        };
+        let evr = if kind == Kind::Alpine {
+            tail
+        } else {
+            let Some((evr, arch)) = tail.rsplit_once(separator) else {
+                return false;
+            };
+            if !self.matches_arch(kind, arch) {
+                return false;
+            }
+            evr
         };
         let (version, release) = evr
             .rsplit_once('-')
@@ -615,14 +672,13 @@ impl<'a> Package<'a> {
         let (epoch, version) = version
             .split_once(':')
             .map_or((None, version), |(epoch, version)| (Some(epoch), version));
-        let epoch_matches = if kind == Kind::Debian {
+        let epoch_matches = if matches!(kind, Kind::Debian | Kind::Alpine) {
             epoch.is_none()
         } else {
             effective_epoch(epoch) == effective_epoch(self.dep.epoch.as_deref())
         };
         self.dep.version.as_deref() == Some(version)
             && self.dep.release.as_deref() == release
-            && self.matches_arch(kind, arch)
             && epoch_matches
     }
 
@@ -1387,6 +1443,32 @@ mod tests {
                 .expect("unique package filename"),
             "pkg-tools-2-3-any.pkg.tar.xz"
         );
+    }
+
+    #[test]
+    fn alpine_requires_version_and_hdrmd5_even_with_an_explicit_binary() {
+        for (fields, expected) in [
+            (
+                "hdrmd5='68da2315549125ed1316d027f55e8150'",
+                "has no version",
+            ),
+            ("version='1.37.0' release='r24'", "has no hdrmd5"),
+        ] {
+            let xml = format!(
+                "<buildinfo><bdep name='busybox-binsh' project='Deps' repository='standard' \
+                 binary='busybox-binsh-1.37.0-r24.apk' {fields}/></buildinfo>"
+            );
+            let deps = BuildDependencies::parse(xml.as_bytes()).unwrap();
+            let error = Package::new(
+                &deps.0.build_dependencies[0],
+                "x86_64",
+                "x86_64",
+                Kind::Alpine,
+            )
+            .err()
+            .unwrap();
+            assert!(error.to_string().contains(expected));
+        }
     }
 
     #[tokio::test]

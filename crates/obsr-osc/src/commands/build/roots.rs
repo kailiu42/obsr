@@ -11,6 +11,7 @@ use obsr_builder::local::{
     ShellExit, WorkRoot,
 };
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
+use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
 
 use super::session::Runtime;
@@ -19,6 +20,55 @@ const REGISTRY: &str = ".obsr-local-v1";
 const FORMAT: &[u8; 8] = b"OSCRG\0\x01\n";
 const ID_LEN: usize = 108;
 const ROOT_NAME: &str = "root";
+
+#[derive(Debug)]
+enum NonEngineFailure {
+    Recipe,
+    Canceled,
+    RootSelection,
+    Registration,
+    Publication,
+    Display,
+}
+
+impl std::fmt::Display for NonEngineFailure {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(match self {
+            Self::Recipe => "native recipe failed",
+            Self::Canceled => "native operation canceled",
+            Self::RootSelection => "open the selected native build root",
+            Self::Registration => "register published working root",
+            Self::Publication => "publish verified native artifacts",
+            Self::Display => "print verified native artifacts",
+        })
+    }
+}
+
+/// Local root selection, recipe, cancellation and bookkeeping failures aren't engine failures.
+pub(super) fn is_non_engine_failure(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<NonEngineFailure>().is_some()
+}
+
+fn classify_failure(error: anyhow::Error, cancel: &LocalCancellation) -> anyhow::Error {
+    if error.downcast_ref::<ReapError>().is_some() {
+        return error;
+    }
+    // LocalRun currently reports the terminal outcome as a formatted error.
+    // Do not match runner log messages, arbitrary substrings, or timeouts.
+    let cause = error.root_cause().to_string();
+    match cause.as_str() {
+        "local build failed: OUTCOME_RECIPE_FAILURE" => error.context(NonEngineFailure::Recipe),
+        "local build failed: OUTCOME_CANCELED" | "local install failed: OUTCOME_CANCELED" => {
+            error.context(NonEngineFailure::Canceled)
+        }
+        "local operation canceled" | "local shell canceled before isolation exited"
+            if cancel.as_driver().reason().is_some() =>
+        {
+            error.context(NonEngineFailure::Canceled)
+        }
+        _ => error,
+    }
+}
 
 /// Identify a native registry without opting an existing legacy root into it.
 pub(super) fn registered(root: &Path) -> Result<bool> {
@@ -46,7 +96,7 @@ pub(super) fn build(
     cancel: &LocalCancellation,
     register: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let store = Store::open(root, key, true)?;
+    let store = Store::open(root, key, true).context(NonEngineFailure::RootSelection)?;
     let kvm = runtime.is_kvm();
     let baseline = store.baseline(run.install_key());
     let working = store.working();
@@ -87,6 +137,7 @@ pub(super) fn build(
                 staging: staging.path(),
             },
         )
+        .map_err(|error| classify_failure(error, cancel))
     };
     let outputs = pending.publish_build(
         &working,
@@ -99,13 +150,25 @@ pub(super) fn build(
         },
         register,
     )?;
-    let published = store.publish_outputs(&staging, outputs.path())?;
-    writeln!(
-        io::stdout().lock(),
-        "RPM artifacts: {}",
-        published.display()
-    )?;
-    Ok(())
+    let (published, artifacts) = store
+        .publish_outputs(&staging, outputs.path())
+        .context(NonEngineFailure::Publication)?;
+    print_artifacts(&published, &artifacts).context(NonEngineFailure::Display)
+}
+
+fn print_artifacts(published: &Path, artifacts: &[Artifact]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    for artifact in artifacts {
+        writeln!(
+            stdout,
+            "{}\t{}\t{} bytes\tSHA-256 {}",
+            artifact.name,
+            artifact.role(),
+            artifact.size,
+            hex::encode(artifact.sha256)
+        )?;
+    }
+    writeln!(stdout, "Published artifacts: {}", published.display())
 }
 
 /// Enter the last registered working copy without opening a clean baseline.
@@ -139,7 +202,8 @@ pub(super) fn enter(
             },
             tty,
         )
-    })();
+    })()
+    .map_err(|error| classify_failure(error, cancel));
     let result = pending.check_reaped(result)?;
     pending.publish(&working)?;
     result
@@ -163,15 +227,17 @@ fn install(
         sync_dir(&entry)?;
         sync_dir(&pending.path)?;
         let mut events = print_event;
-        let clean = run.install(
-            target.fresh(),
-            local::Session {
-                backend: runtime.backend(),
-                cancellation: cancel,
-                events: &mut events,
-                staging: staging.path(),
-            },
-        )?;
+        let clean = run
+            .install(
+                target.fresh(),
+                local::Session {
+                    backend: runtime.backend(),
+                    cancellation: cancel,
+                    events: &mut events,
+                    staging: staging.path(),
+                },
+            )
+            .map_err(|error| classify_failure(error, cancel))?;
         if let Target::Raw(file) = target {
             file.sync_all()?;
         }
@@ -188,6 +254,33 @@ fn install(
 
 struct Store {
     path: PathBuf,
+}
+
+struct Artifact {
+    name: String,
+    size: u64,
+    sha256: [u8; 32],
+}
+
+impl Artifact {
+    fn role(&self) -> &'static str {
+        // Display categories derivable from the verified filenames. The builder
+        // does not expose its distinction between main and secondary packages.
+        let name = self.name.as_str();
+        if name.ends_with(".changes") || name.ends_with(".buildinfo") {
+            "auxiliary"
+        } else if name.ends_with(".src.rpm")
+            || name.ends_with(".nosrc.rpm")
+            || !([".rpm", ".deb", ".udeb", ".ddeb", ".apk"]
+                .into_iter()
+                .any(|suffix| name.ends_with(suffix))
+                || obsr_builder::core::is_arch_binary(name))
+        {
+            "source-package"
+        } else {
+            "binary-package"
+        }
+    }
 }
 
 impl Store {
@@ -271,7 +364,11 @@ impl Store {
         self.detach(source)?.discard(runtime)
     }
 
-    fn publish_outputs(&self, staging: &TempDir, verified: &Path) -> Result<PathBuf> {
+    fn publish_outputs(
+        &self,
+        staging: &TempDir,
+        verified: &Path,
+    ) -> Result<(PathBuf, Vec<Artifact>)> {
         let name = staging
             .path()
             .file_name()
@@ -279,11 +376,35 @@ impl Store {
             .and_then(|name| name.strip_prefix(".stage-"))
             .context("invalid output run name")?;
         let path = self.path.join("artifacts").join(format!("run-{name}"));
+        let mut artifacts = Vec::new();
+        let mut buffer = [0; 16 * 1024];
         for product in fs::read_dir(verified)? {
-            File::open(product?.path())?.sync_all()?;
+            let product = product?;
+            let mut file = File::open(product.path())?;
+            let mut sha256 = Sha256::new();
+            let mut size = 0;
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                sha256.update(&buffer[..count]);
+                size += count as u64;
+            }
+            file.sync_all()?;
+            artifacts.push(Artifact {
+                name: product
+                    .file_name()
+                    .into_string()
+                    .ok()
+                    .context("verified artifact filename is not UTF-8")?,
+                size,
+                sha256: sha256.finalize().into(),
+            });
         }
+        artifacts.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         move_entry(verified, &path)?;
-        Ok(path)
+        Ok((path, artifacts))
     }
 }
 
@@ -325,7 +446,7 @@ impl Pending {
         self.publish(destination)?;
         match (result, register()) {
             (result, Ok(())) => result,
-            (Ok(_), Err(error)) => Err(error).context("register published working root"),
+            (Ok(_), Err(error)) => Err(error).context(NonEngineFailure::Registration),
             (Err(build_error), Err(error)) => Err(build_error).with_context(|| {
                 format!("also failed to register published working root: {error:#}")
             }),
@@ -612,7 +733,7 @@ mod tests {
         };
         let context_key = |composition: [u8; 32]| -> Result<String> {
             let profile = format!("kvm:{}", hex::encode(composition));
-            let domain = native_key(&host, target, root.path(), "pkg", &profile)?;
+            let domain = native_key(&host, target, root.path(), "pkg", &profile, Some("rpm"))?;
             Ok(scoped_root_key(&domain, "test-account", true))
         };
         let identity = identity()?;
@@ -755,6 +876,29 @@ mod tests {
     }
 
     #[test]
+    fn revocation_does_not_treat_recipe_failure_or_cancel_as_engine_failure() {
+        let cancel = LocalCancellation::default();
+        let failure = "local build failed: OUTCOME_RECIPE_FAILURE";
+        assert!(is_non_engine_failure(&classify_failure(
+            anyhow::anyhow!(failure),
+            &cancel
+        )));
+        assert!(!is_non_engine_failure(&classify_failure(
+            anyhow::anyhow!("local build failed: OUTCOME_TIMEOUT"),
+            &cancel
+        )));
+        cancel.cancel();
+        assert!(is_non_engine_failure(&classify_failure(
+            anyhow::anyhow!("local operation canceled"),
+            &cancel
+        )));
+        assert!(!is_non_engine_failure(&classify_failure(
+            anyhow::anyhow!(failure).context(ReapError::new(anyhow::anyhow!("cleanup failed"))),
+            &cancel
+        )));
+    }
+
+    #[test]
     fn publishes_artifact_set_without_replacing_a_previous_result() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::open(root.path(), "target", true)?;
@@ -763,13 +907,22 @@ mod tests {
         fs::create_dir(&ready)?;
         fs::write(ready.join("example.rpm"), b"binary")?;
         fs::write(ready.join("example.src.rpm"), b"source")?;
-        let published = store.publish_outputs(&staging, &ready)?;
+        let (published, artifacts) = store.publish_outputs(&staging, &ready)?;
         assert!(!ready.exists());
         fs::create_dir(&ready)?;
         fs::write(ready.join("example.rpm"), b"new binary")?;
         assert!(store.publish_outputs(&staging, &ready).is_err());
         assert_eq!(fs::read(published.join("example.rpm"))?, b"binary");
         assert_eq!(fs::read(published.join("example.src.rpm"))?, b"source");
+        let [binary, source] = artifacts.as_slice() else {
+            anyhow::bail!("expected two reported artifacts");
+        };
+        assert_eq!(binary.name, "example.rpm");
+        assert_eq!(binary.role(), "binary-package");
+        assert_eq!(binary.size, 6);
+        assert_eq!(binary.sha256, <[u8; 32]>::from(Sha256::digest(b"binary")));
+        assert_eq!(source.name, "example.src.rpm");
+        assert_eq!(source.role(), "source-package");
         Ok(())
     }
 }
