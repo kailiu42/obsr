@@ -374,9 +374,7 @@ impl Actor<'_> {
                     } else {
                         match claim {
                             Offer::Package(claim) => self.assign(claim, admission).await?,
-                            Offer::Yocto(claim, grant) => {
-                                self.assign_yocto(claim, admission, grant).await?;
-                            }
+                            Offer::Yocto(claim) => self.assign_yocto(claim, admission).await?,
                         }
                     }
                 }
@@ -985,7 +983,6 @@ impl Actor<'_> {
         &mut self,
         claim: Claim<YoctoClaim>,
         admission: Admission,
-        grant: ResourceGrant,
     ) -> Result<(), Status> {
         let lease = claim.item.lease;
         let deadline = claim.lease_expires_at;
@@ -1033,7 +1030,7 @@ impl Actor<'_> {
                 lease_expires_at: wire_time(deadline)?,
                 job_name: claim.item.job_name,
                 capability_token,
-                grant: Some(wire_grant(grant)),
+                grant: admission.grant().map(wire_grant),
                 yocto_task: Some(task),
                 buildinfo: Vec::new(),
             },

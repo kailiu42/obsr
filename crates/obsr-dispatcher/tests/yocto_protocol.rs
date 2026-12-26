@@ -424,6 +424,7 @@ async fn typed_lane_enforces_negotiation_pool_capabilities_and_isolation() -> an
     ready(&dedicated).await?;
     let assignment = assigned(&mut dedicated).await;
     assert_eq!(assignment.job_id, typed.get().cast_unsigned());
+    assert!(assignment.grant.is_some());
     let lease = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)?;
     let mut conn = fixture.db().pool().acquire().await?;
     let record = PgBuildJobs
@@ -475,12 +476,16 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     let typed = composition.schedule(&fixture, 1).await?[0];
     let replica = fixture.replica(None).await;
     let successor = fixture.replica(None).await;
-    let mut profile = yocto_worker("dedicated", ExecutionClass::Kvm);
+    let mut profile = yocto_worker("dedicated", ExecutionClass::Kata);
+    profile.hardware.as_mut().unwrap().disk = FREE.disk_bytes;
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
     let assignment = assign(&mut worker).await;
     assert_eq!(assignment.job_id, typed.get().cast_unsigned());
     assert!(assignment.buildinfo.is_empty());
-    assert!(assignment.grant.is_some());
+    assert!(
+        assignment.grant.is_none(),
+        "slot-based Kata workers must use local static sizing for runtime overhead"
+    );
     let task = assignment.yocto_task.as_ref().expect("typed assignment");
     validate_task(task)?;
     assert_eq!(task.units, ["recipe:slot-0"]);
