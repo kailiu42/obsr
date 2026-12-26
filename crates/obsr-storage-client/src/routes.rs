@@ -109,6 +109,11 @@ pub const WORKER_FOLLOWUP_METADATA_PATH: &str = "/v1/worker/followup-metadata/{j
 pub const REPO_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/{name}";
 /// Service-facing read by `_repository` filename, or write of a repository upload.
 pub const REPOSITORY_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository/{name}";
+/// Service-facing snapshot of a target's direct repository uploads.
+pub const REPOSITORY_UPLOADS_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository-uploads";
+/// Service-facing conditional modification of a direct repository upload.
+pub const REPOSITORY_UPLOAD_PATH: &str =
+    "/v1/repo/{project}/{repo}/{arch}/_repository-uploads/{name}";
 /// Service-facing archive of selected repository binaries.
 pub const REPOSITORY_CPIO_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository";
 /// Service-facing archive of package results.
@@ -673,6 +678,28 @@ pub fn repository_binary_url(
     repo_url(base, target, ["_repository", name.as_str()])
 }
 
+/// Builds the service URL for the direct repository upload snapshot.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn repository_uploads_url(base: &Url, target: &Prpa) -> Result<Url, RouteError> {
+    repo_url(base, target, ["_repository-uploads"])
+}
+
+/// Builds the service URL for a conditional repository upload deletion.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn repository_upload_url(
+    base: &Url,
+    target: &Prpa,
+    name: &FileName,
+) -> Result<Url, RouteError> {
+    repo_url(base, target, ["_repository-uploads", name.as_str()])
+}
+
 /// Builds the repository archive URL, preserving package name order and duplicates.
 ///
 /// # Errors
@@ -735,7 +762,30 @@ pub fn repository_binary_put_url(
     name: &FileName,
     options: RepositoryUploadOptions,
 ) -> Result<Url, RouteError> {
-    let mut url = repository_binary_url(base, target, name)?;
+    Ok(with_repository_upload_options(
+        repository_binary_url(base, target, name)?,
+        options,
+    ))
+}
+
+/// Builds the service URL for a conditional repository upload.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn repository_upload_put_url(
+    base: &Url,
+    target: &Prpa,
+    name: &FileName,
+    options: RepositoryUploadOptions,
+) -> Result<Url, RouteError> {
+    Ok(with_repository_upload_options(
+        repository_upload_url(base, target, name)?,
+        options,
+    ))
+}
+
+fn with_repository_upload_options(mut url: Url, options: RepositoryUploadOptions) -> Url {
     if options.wipe || options.ignore_older {
         let mut query = url.query_pairs_mut();
         if options.wipe {
@@ -745,7 +795,7 @@ pub fn repository_binary_put_url(
             query.append_pair("ignoreolder", "1");
         }
     }
-    Ok(url)
+    url
 }
 
 /// Builds the service URL for a target's solver cache.

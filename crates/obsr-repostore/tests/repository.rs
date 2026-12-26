@@ -5,7 +5,9 @@ use std::{fs, io};
 use obsr_db::build::binaries::{Binary, BinaryOrigin, FullBinary, FullChange, FullEntry};
 use obsr_model::events::RepoScanV1;
 use obsr_model::types::Producer;
-use obsr_storage_client::v1::{ErrorBody, RepositoryChange};
+use obsr_storage_client::v1::{
+    ErrorBody, RepositoryChange, RepositoryUploadSet, RepositoryVersion,
+};
 
 use super::*;
 use crate::repository::{interrupt_upload, pending_upload};
@@ -16,6 +18,7 @@ const ISO: &str = "image.iso";
 const META_BYTES: &[u8] = b"fixture metadata\n";
 const ISO_BYTES: &[u8] = b"fixture image";
 const ARCHIVE: &str = "batch.cpio";
+const UPLOADS_URL: &str = "/v1/repo/Test:Core/standard/x86_64/_repository-uploads";
 const NEWC_REGULAR_MODE: usize = 0o100644;
 const ALPINE_BINSH: &[u8] =
     include_bytes!("../../obsr-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk");
@@ -564,6 +567,267 @@ async fn concurrent_uploads_and_import_preserve_every_result() -> anyhow::Result
 }
 
 #[tokio::test]
+async fn conditional_puts_using_the_same_empty_version_have_one_winner() -> anyhow::Result<()> {
+    const OTHER: &str = "other.rpm";
+
+    let fixture = Fixture::start().await?;
+    let empty = assert_upload_set(&fixture, &[]).await?;
+    let generation = fixture.generation().await?;
+    let (first, second) = tokio::join!(
+        conditional(&fixture, Method::PUT, PAYLOAD, empty, RPM_1),
+        conditional(&fixture, Method::PUT, OTHER, empty, RPM_2)
+    );
+    let (winner, loser, name, rpm) = if first.status() == StatusCode::OK {
+        (first, second, PAYLOAD, RPM_1)
+    } else {
+        (second, first, OTHER, RPM_2)
+    };
+    let version = assert_upload_set(&fixture, &[(name, rpm)]).await?;
+    assert_etag(&winner, version);
+    assert_advanced(&fixture, generation, winner).await?;
+    assert_stale(loser, version).await?;
+    assert_uploads(&fixture, &[(name, rpm)]).await?;
+    assert_selected(&fixture, &Producer::Volatile, rpm).await?;
+    assert_scans(&fixture, 1).await?;
+    assert_staging_empty(&fixture)?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_writes_leave_files_indexes_generation_events_and_staging_untouched()
+-> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let empty = assert_upload_set(&fixture, &[]).await?;
+    upload(&fixture, PAYLOAD, RPM_2).await?;
+    let stale = assert_upload_set(&fixture, &[(PAYLOAD, RPM_2)]).await?;
+    let generation = upload(&fixture, ARCHIVE, bundle(RPM_1)).await?;
+    let expected = [(ISO, ISO_BYTES), (META, META_BYTES), (PAYLOAD, RPM_1)];
+    let current = assert_upload_set(&fixture, &expected).await?;
+    assert_full_solv(
+        fixture.download(&format!("{REPO_URL}/_full.solv")).await,
+        generation,
+        "1",
+    )
+    .await?;
+    let before = repository_state(&fixture).await?;
+
+    for (name, tag, body) in [
+        (PAYLOAD, empty, Body::from(RPM_2)),
+        ("payload.rpm?wipe=1", stale, Body::from(RPM_2)),
+        (
+            "batch.cpio?wipe=1",
+            stale,
+            Body::from(cpio(&[(PAYLOAD, RPM_2), (META, b"different metadata")])),
+        ),
+    ] {
+        assert_stale(
+            conditional(&fixture, Method::PUT, name, tag, body).await,
+            current,
+        )
+        .await?;
+        assert_eq!(repository_state(&fixture).await?, before, "PUT {name}");
+    }
+    for name in [PAYLOAD, "missing.rpm"] {
+        assert_stale(
+            conditional(&fixture, Method::DELETE, name, stale, Body::empty()).await,
+            current,
+        )
+        .await?;
+        assert_eq!(repository_state(&fixture).await?, before, "DELETE {name}");
+    }
+    assert_upload_set(&fixture, &expected).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_and_conditional_writes_use_the_same_upload_version() -> anyhow::Result<()> {
+    const MISSING: &str = "missing.rpm";
+
+    let fixture = Fixture::start().await?;
+    let original = [(ISO, ISO_BYTES), (META, META_BYTES), (PAYLOAD, RPM_1)];
+    let before = fixture.generation().await?;
+    // The legacy archive puts these filenames in reverse listing order.
+    let legacy = put(&fixture, ARCHIVE, bundle(RPM_1)).await;
+    let original_version = assert_upload_set(&fixture, &original).await?;
+    assert_etag(&legacy, original_version);
+    let generation = assert_advanced(&fixture, before, legacy).await?;
+    let before_noop = repository_state(&fixture).await?;
+
+    let noop = put(&fixture, ARCHIVE, bundle(RPM_1)).await;
+    assert_etag(&noop, original_version);
+    assert_noop(&fixture, generation, noop).await?;
+    let noop = conditional(
+        &fixture,
+        Method::PUT,
+        ARCHIVE,
+        original_version,
+        bundle(RPM_1),
+    )
+    .await;
+    assert_etag(&noop, original_version);
+    assert_noop(&fixture, generation, noop).await?;
+    assert_missing(
+        conditional(
+            &fixture,
+            Method::DELETE,
+            MISSING,
+            original_version,
+            Body::empty(),
+        )
+        .await,
+        MISSING,
+    )
+    .await?;
+    assert_eq!(repository_state(&fixture).await?, before_noop);
+
+    let checked = conditional(&fixture, Method::PUT, PAYLOAD, original_version, RPM_2).await;
+    let updated = assert_upload_set(&fixture, &[(ISO, ISO_BYTES), (PAYLOAD, RPM_2)]).await?;
+    assert_etag(&checked, updated);
+    let generation = assert_advanced(&fixture, generation, checked).await?;
+
+    let legacy = put(&fixture, ARCHIVE, bundle(RPM_1)).await;
+    assert_etag(&legacy, original_version);
+    let generation = assert_advanced(&fixture, generation, legacy).await?;
+    assert_eq!(
+        assert_upload_set(&fixture, &original).await?,
+        original_version
+    );
+    assert_stale(
+        conditional(&fixture, Method::DELETE, PAYLOAD, updated, Body::empty()).await,
+        original_version,
+    )
+    .await?;
+
+    let legacy = delete(&fixture, PAYLOAD).await;
+    let remaining = assert_upload_set(&fixture, &[(ISO, ISO_BYTES)]).await?;
+    assert_etag(&legacy, remaining);
+    let generation = assert_advanced(&fixture, generation, legacy).await?;
+    assert_stale(
+        conditional(&fixture, Method::PUT, PAYLOAD, original_version, RPM_2).await,
+        remaining,
+    )
+    .await?;
+
+    let checked = conditional(&fixture, Method::DELETE, ISO, remaining, Body::empty()).await;
+    assert_etag(&checked, RepositoryVersion::EMPTY);
+    assert_advanced(&fixture, generation, checked).await?;
+    assert_upload_set(&fixture, &[]).await?;
+    assert_uploads(&fixture, &[]).await?;
+    assert_scans(&fixture, 5).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conditional_writes_require_one_strong_if_match() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    upload(&fixture, PAYLOAD, RPM_1).await?;
+    let current = assert_upload_set(&fixture, &[(PAYLOAD, RPM_1)]).await?;
+    let current = current.to_string();
+    let uppercase = current.to_uppercase();
+    let list = format!("{current}, \"0\"");
+    let before = repository_state(&fixture).await?;
+    let path = format!("{UPLOADS_URL}/{PAYLOAD}");
+
+    for method in [Method::PUT, Method::DELETE] {
+        let response = send(&fixture.app, method.clone(), &path, SERVICE, &[], RPM_2).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::PRECONDITION_REQUIRED,
+            "{method}"
+        );
+        for headers in [
+            &[("if-match", "")][..],
+            &[("if-match", "*")],
+            &[("if-match", "0")],
+            &[("if-match", "\"1\"")],
+            &[("if-match", "W/\"0\"")],
+            &[("if-match", uppercase.as_str())],
+            &[("if-match", list.as_str())],
+            &[
+                ("if-match", current.as_str()),
+                ("if-match", current.as_str()),
+            ],
+        ] {
+            let response = send(&fixture.app, method.clone(), &path, SERVICE, headers, RPM_2).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{method} {headers:?}"
+            );
+        }
+    }
+    assert_eq!(repository_state(&fixture).await?, before);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conditional_put_rechecks_the_version_after_receiving_its_body() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let generation = upload(&fixture, ARCHIVE, bundle(RPM_1)).await?;
+    let original = [(ISO, ISO_BYTES), (META, META_BYTES), (PAYLOAD, RPM_1)];
+    let original_version = assert_upload_set(&fixture, &original).await?;
+
+    let (started, body_polled) = tokio::sync::oneshot::channel();
+    let (resume, finish_body) = tokio::sync::oneshot::channel();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        started.send(()).expect("test is waiting for the body");
+        finish_body.await.map_err(io::Error::other)?;
+        Ok::<_, io::Error>(Bytes::from(cpio(&[(PAYLOAD, RPM_1)])))
+    }));
+    let winner = async {
+        body_polled
+            .await
+            .context("conditional PUT polled its body")?;
+        // This request must be able to finish while the conditional body is paused.
+        let response = put(&fixture, ARCHIVE, bundle(RPM_2)).await;
+        resume
+            .send(())
+            .expect("conditional PUT is reading its body");
+        Ok::<_, anyhow::Error>(response)
+    };
+    let (loser, winner) = timeout(VIEW_TIMEOUT, async {
+        tokio::join!(
+            conditional(
+                &fixture,
+                Method::PUT,
+                "batch.cpio?wipe=1",
+                original_version,
+                body,
+            ),
+            winner
+        )
+    })
+    .await
+    .context("both uploads must finish")?;
+
+    let expected = [(ISO, ISO_BYTES), (META, META_BYTES), (PAYLOAD, RPM_2)];
+    let current = assert_upload_set(&fixture, &expected).await?;
+    let winner = winner?;
+    assert_etag(&winner, current);
+    let generation = assert_advanced(&fixture, generation, winner).await?;
+    assert_stale(loser, current).await?;
+    assert_uploads(&fixture, &expected).await?;
+    for (name, content) in expected {
+        assert_eq!(fs::read(producer_path(&fixture)?.join(name))?, content);
+    }
+    assert_eq!(fs::read(full_path(&fixture)?)?, RPM_2);
+    assert_full_solv(
+        fixture.download(&format!("{REPO_URL}/_full.solv")).await,
+        generation,
+        "2",
+    )
+    .await?;
+    assert_scans(&fixture, 2).await?;
+    assert_staging_empty(&fixture)?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn replay_keeps_the_only_upload_view_until_the_writer_finishes() -> anyhow::Result<()> {
     let fixture = Fixture::start().await?;
     let state = &fixture.store.state;
@@ -787,11 +1051,102 @@ async fn delete(fixture: &Fixture, name: &str) -> Response {
     .await
 }
 
+async fn conditional(
+    fixture: &Fixture,
+    method: Method,
+    name: &str,
+    expected: RepositoryVersion,
+    body: impl Into<Body>,
+) -> Response {
+    send(
+        &fixture.app,
+        method,
+        &format!("{UPLOADS_URL}/{name}"),
+        SERVICE,
+        &[("if-match", &expected.to_string())],
+        body,
+    )
+    .await
+}
+
+fn assert_etag(response: &Response, expected: RepositoryVersion) {
+    assert_eq!(response.headers()[header::ETAG], expected.to_string());
+}
+
+async fn assert_stale(response: Response, current: RepositoryVersion) -> anyhow::Result<()> {
+    let status = response.status();
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_etag(&response, current);
+    let body: ErrorBody = serde_json::from_slice(&bytes(response).await)?;
+    assert_eq!(body.error, "precondition_failed");
+    Ok(())
+}
+
+async fn assert_upload_set(
+    fixture: &Fixture,
+    expected: &[(&str, &[u8])],
+) -> anyhow::Result<RepositoryVersion> {
+    let response = fixture.download(UPLOADS_URL).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let etag = response.headers()[header::ETAG].clone();
+    let listed: RepositoryUploadSet = serde_json::from_slice(&bytes(response).await)?;
+    assert_eq!(listed.files.len(), expected.len());
+    let mut digest = Sha256::new();
+    for (listed_file, &(name, data)) in listed.files.iter().zip(expected) {
+        let expected_file = file(name, data);
+        assert_eq!(listed_file.name.as_str(), name);
+        assert_eq!(listed_file.sha256, expected_file.sha256, "{name}");
+        assert_eq!(listed_file.size, expected_file.size, "{name}");
+        digest.update(name.as_bytes());
+        digest.update(b"\0");
+        digest.update(expected_file.sha256.as_str().as_bytes());
+    }
+    let expected_tag = if expected.is_empty() {
+        "\"0\"".to_owned()
+    } else {
+        format!("\"{}\"", hex::encode(digest.finalize()))
+    };
+    assert_eq!(etag, expected_tag);
+    assert_eq!(listed.version.to_string(), expected_tag);
+    Ok(listed.version)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RepositoryState {
+    generation: i64,
+    uploads: Vec<Binary>,
+    full: Vec<FullBinary>,
+    events: Vec<(i64, String, i16, serde_json::Value)>,
+    volume: BTreeMap<PathBuf, Option<[u8; 32]>>,
+}
+
+async fn repository_state(fixture: &Fixture) -> anyhow::Result<RepositoryState> {
+    let generation = fixture.generation().await?;
+    let mut conn = fixture.db().pool().acquire().await?;
+    Ok(RepositoryState {
+        generation,
+        uploads: PgBinaries
+            .list_package(&mut conn, &fixture.target, &Producer::Volatile)
+            .await?,
+        full: PgBinaries.list_full(&mut conn, &fixture.target).await?,
+        events: sqlx::query_as("SELECT id, kind, version, payload FROM events ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await?,
+        volume: volume_contents(fixture)?,
+    })
+}
+
 async fn change(response: Response) -> anyhow::Result<RepositoryChange> {
     let status = response.status();
     let body = bytes(response).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    Ok(serde_json::from_slice(&body)?)
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    let change: RepositoryChange = serde::Deserialize::deserialize(&body)?;
+    assert_eq!(
+        body,
+        serde_json::json!({ "generation": change.generation, "changed": change.changed })
+    );
+    Ok(change)
 }
 
 async fn assert_advanced(
@@ -932,6 +1287,20 @@ fn full_path(fixture: &Fixture) -> anyhow::Result<PathBuf> {
     Ok(fixture.dir.path().join(path.as_str()))
 }
 
+fn assert_staging_empty(fixture: &Fixture) -> anyhow::Result<()> {
+    let staging = fixture
+        .dir
+        .path()
+        .join(RepoLayout::repository_staging()?.as_str());
+    if staging.try_exists()? {
+        assert!(
+            fs::read_dir(&staging)?.next().is_none(),
+            "upload staging leaked"
+        );
+    }
+    Ok(())
+}
+
 fn volume_contents(fixture: &Fixture) -> anyhow::Result<BTreeMap<PathBuf, Option<[u8; 32]>>> {
     fn read_tree(
         root: &Path,
@@ -943,10 +1312,6 @@ fn volume_contents(fixture: &Fixture) -> anyhow::Result<BTreeMap<PathBuf, Option
             let entry = entry?;
             let path = entry.path();
             if path == staging {
-                assert!(
-                    fs::read_dir(&path)?.next().is_none(),
-                    "upload staging leaked"
-                );
                 continue;
             }
             let digest = if entry.file_type()?.is_dir() {
@@ -959,6 +1324,7 @@ fn volume_contents(fixture: &Fixture) -> anyhow::Result<BTreeMap<PathBuf, Option
         }
         Ok(())
     }
+    assert_staging_empty(fixture)?;
     let root = fixture.dir.path();
     let staging = root.join(RepoLayout::repository_staging()?.as_str());
     let mut contents = BTreeMap::new();

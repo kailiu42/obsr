@@ -21,7 +21,8 @@ use obsr_storage_client::v1::{
     BuildMetaKind, ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse,
     CommitTarget, ContentRange, ExpandRequest, ExpandResponse, ExpandedBlobRequest, ExpansionEntry,
     LinkHop, MAX_WIPE_PACKAGES, OBSR_FULL_GENERATION, PackageCommitRequest, PackageCommitResponse,
-    PureExpandRequest, SourceTreeMtimes,
+    PureExpandRequest, RepositoryChange, RepositoryUploadOptions, RepositoryVersion,
+    SourceTreeMtimes,
 };
 use obsr_storage_client::{
     BlobInfo, CatalogFuture, ClientError, LayerUploadError, ProjectPlacement, RunnerClient,
@@ -45,6 +46,9 @@ const TREE_MTIMES_PATH: &str =
     "/v1/package/home:alice/pkg/trees/5d41402abc4b2a76b9719d911017c592/mtimes";
 const BUILD_META_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_meta/pkg:flavor";
 const WIPE_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_wipe";
+const REPOSITORY_UPLOADS_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_repository-uploads";
+const REPOSITORY_TEST_ETAG: &str =
+    "\"81fa95d6b8b5756ae87dc4e8fd82f771906d378cbee673bc61c18bb33e33dfb1\"";
 
 #[tokio::test]
 async fn layer_runner_distinguishes_missing_blobs_from_a_fenced_attempt() {
@@ -446,6 +450,207 @@ async fn commit_can_return_unlisted_staged_files_beyond_the_normal_metadata_limi
         .await
         .expect("commit response");
     assert_eq!(response, CommitResponse::Mismatch { mismatched: names });
+}
+
+#[tokio::test]
+async fn direct_repository_uploads_list_and_conditionally_mutate_with_strong_etags() {
+    let repo = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&repo.uri())]]);
+    let target = "home:alice/standard/x86_64".parse().expect("target");
+    let file = "app.rpm".parse().expect("filename");
+    let file_path = format!("{REPOSITORY_UPLOADS_PATH}/app.rpm");
+    let current = REPOSITORY_TEST_ETAG.parse().expect("ETag");
+    Mock::given(method("GET"))
+        .and(path(REPOSITORY_UPLOADS_PATH))
+        .and(header("authorization", "Bearer first-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "version": REPOSITORY_TEST_ETAG,
+            "files": [{"name": "app.rpm", "sha256": SHA256, "size": 5}],
+        })))
+        .expect(1)
+        .mount(&repo)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(file_path.as_str()))
+        .and(header("if-match", "\"0\""))
+        .and(header("content-type", "application/octet-stream"))
+        .and(query_param("ignoreolder", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", REPOSITORY_TEST_ETAG)
+                .set_body_json(json!({"generation": 1, "changed": true})),
+        )
+        .expect(1)
+        .mount(&repo)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(file_path.as_str()))
+        .and(header("if-match", REPOSITORY_TEST_ETAG))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"0\"")
+                .set_body_json(json!({"generation": 2, "changed": true})),
+        )
+        .expect(1)
+        .mount(&repo)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(file_path.as_str()))
+        .and(header("if-match", "\"0\""))
+        .respond_with(
+            ResponseTemplate::new(412)
+                .insert_header("etag", REPOSITORY_TEST_ETAG)
+                .set_body_json(json!({"error": "precondition_failed", "message": "stale"})),
+        )
+        .expect(1)
+        .mount(&repo)
+        .await;
+
+    let snapshot = fixture
+        .client
+        .get_repository_uploads(&target)
+        .await
+        .expect("snapshot");
+    assert_eq!(snapshot.version, current);
+    assert!(matches!(
+        &snapshot.files[..],
+        [upload] if upload.name == file && upload.sha256.as_str() == SHA256 && upload.size == 5
+    ));
+    let body = stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"hello"))]);
+    let (change, version) = fixture
+        .client
+        .put_repository_binary_if(
+            &target,
+            &file,
+            body,
+            RepositoryUploadOptions {
+                wipe: false,
+                ignore_older: true,
+            },
+            RepositoryVersion::EMPTY,
+        )
+        .await
+        .expect("conditional upload");
+    assert_eq!(
+        change,
+        RepositoryChange {
+            generation: 1,
+            changed: true,
+        }
+    );
+    assert_eq!(version, current);
+
+    let Err(ClientError::Http(error)) = fixture
+        .client
+        .delete_repository_binary_if(&target, &file, RepositoryVersion::EMPTY)
+        .await
+    else {
+        panic!("stale delete must return an HTTP error");
+    };
+    assert_eq!(error.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(error.etag(), Some(current));
+    assert_eq!(
+        error.body().expect("JSON envelope").error,
+        "precondition_failed"
+    );
+    let (change, version) = fixture
+        .client
+        .delete_repository_binary_if(&target, &file, current)
+        .await
+        .expect("conditional delete");
+    assert_eq!(
+        change,
+        RepositoryChange {
+            generation: 2,
+            changed: true,
+        }
+    );
+    assert_eq!(version, RepositoryVersion::EMPTY);
+}
+
+#[tokio::test]
+async fn conditional_repository_success_requires_one_valid_etag() {
+    let repo = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&repo.uri())]]);
+    let target = "home:alice/standard/x86_64".parse().expect("target");
+    for (name, values) in [
+        ("missing.rpm", &[][..]),
+        ("weak.rpm", &["W/\"0\""][..]),
+        ("duplicate.rpm", &["\"0\"", "\"0\""][..]),
+        ("list.rpm", &["\"0\", \"0\""][..]),
+    ] {
+        let mut response =
+            ResponseTemplate::new(200).set_body_json(json!({"generation": 1, "changed": true}));
+        for value in values {
+            response = response.append_header("etag", *value);
+        }
+        Mock::given(method("DELETE"))
+            .and(path(format!("{REPOSITORY_UPLOADS_PATH}/{name}")))
+            .and(header("if-match", "\"0\""))
+            .respond_with(response)
+            .expect(1)
+            .mount(&repo)
+            .await;
+        let file = name.parse().expect("filename");
+        assert!(
+            matches!(
+                fixture
+                    .client
+                    .delete_repository_binary_if(&target, &file, RepositoryVersion::EMPTY)
+                    .await,
+                Err(ClientError::InvalidRepositoryVersion)
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_repository_mutations_allow_missing_etags_and_preserve_valid_ones() {
+    let repo = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&repo.uri())]]);
+    let target = "home:alice/standard/x86_64".parse().expect("target");
+    let file = "app.rpm".parse().expect("filename");
+    let path_to_upload = "/v1/repo/home:alice/standard/x86_64/_repository/app.rpm";
+    Mock::given(method("PUT"))
+        .and(path(path_to_upload))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "generation": 1,
+            "changed": true,
+        })))
+        .expect(1)
+        .mount(&repo)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(path_to_upload))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"0\"")
+                .set_body_json(json!({"generation": 2, "changed": true})),
+        )
+        .expect(1)
+        .mount(&repo)
+        .await;
+    let body = stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"hello"))]);
+    let (change, etag) = fixture
+        .client
+        .put_repository_binary_with_version(
+            &target,
+            &file,
+            body,
+            RepositoryUploadOptions::default(),
+        )
+        .await
+        .expect("legacy upload without ETag");
+    assert_eq!(change.generation, 1);
+    assert_eq!(etag, None);
+    let (change, etag) = fixture
+        .client
+        .delete_repository_binary_with_version(&target, &file)
+        .await
+        .expect("legacy delete with ETag");
+    assert_eq!(change.generation, 2);
+    assert_eq!(etag, Some(RepositoryVersion::EMPTY));
 }
 
 #[tokio::test]

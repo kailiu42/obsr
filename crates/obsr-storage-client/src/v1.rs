@@ -14,6 +14,7 @@ use obsr_model::yocto::YoctoBuildOutput;
 use obsr_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256 as Sha256Hasher};
 use thiserror::Error;
 use url::Url;
 
@@ -216,6 +217,134 @@ pub struct RepositoryChange {
     pub generation: u64,
     /// Whether the upload set changed.
     pub changed: bool,
+}
+
+/// Strong ETag for the direct repository upload set.
+///
+/// Its HTTP and JSON string form is `"0"` for the empty set or a quoted
+/// lowercase hexadecimal SHA-256 fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RepositoryVersion(Option<[u8; 32]>);
+
+impl RepositoryVersion {
+    /// Version of a repository with no direct uploads.
+    pub const EMPTY: Self = Self(None);
+
+    /// Constructs the version of a nonempty upload set from its fingerprint.
+    #[must_use]
+    pub const fn from_digest(digest: [u8; 32]) -> Self {
+        Self(Some(digest))
+    }
+}
+
+impl fmt::Display for RepositoryVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(digest) = &self.0 else {
+            return f.write_str("\"0\"");
+        };
+        f.write_str("\"")?;
+        for byte in digest {
+            write!(f, "{byte:02x}")?;
+        }
+        f.write_str("\"")
+    }
+}
+
+/// An invalid direct repository upload version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("expected a strong repository upload ETag (quoted 0 or lowercase SHA-256)")]
+pub struct ParseRepositoryVersionError;
+
+impl FromStr for RepositoryVersion {
+    type Err = ParseRepositoryVersionError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "\"0\"" {
+            return Ok(Self::EMPTY);
+        }
+        let Some(hex) = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+        else {
+            return Err(ParseRepositoryVersionError);
+        };
+        let mut digest = [0; 32];
+        if hex.len() != digest.len() * 2
+            || !hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(ParseRepositoryVersionError);
+        }
+        let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+        for (byte, pair) in digest.iter_mut().zip(pairs) {
+            *byte = hex_digit(pair[0]) << 4 | hex_digit(pair[1]);
+        }
+        Ok(Self::from_digest(digest))
+    }
+}
+
+impl Serialize for RepositoryVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RepositoryVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct VersionVisitor;
+
+        impl serde::de::Visitor<'_> for VersionVisitor {
+            type Value = RepositoryVersion;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a repository upload version string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                value.parse().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(VersionVisitor)
+    }
+}
+
+/// Fingerprints the direct uploads in filename order.
+///
+/// The caller supplies preordered files. Each entry contributes its UTF-8 filename,
+/// a NUL separator, and its lowercase hexadecimal SHA-256.
+#[must_use]
+pub fn repository_upload_fingerprint<'a>(
+    files: impl IntoIterator<Item = (&'a FileName, &'a Sha256)>,
+) -> [u8; 32] {
+    let mut hash = Sha256Hasher::new();
+    for (name, sha256) in files {
+        hash.update(name.as_str().as_bytes());
+        hash.update([0]);
+        hash.update(sha256.as_str().as_bytes());
+    }
+    hash.finalize().into()
+}
+
+/// Metadata for one direct repository upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryUpload {
+    /// Original filename of the upload.
+    pub name: FileName,
+    /// SHA-256 checksum of the uploaded file.
+    pub sha256: Sha256,
+    /// Uploaded file length in bytes.
+    pub size: u64,
+}
+
+/// One consistent snapshot of the target's direct uploads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryUploadSet {
+    /// Strong validator of the snapshot.
+    pub version: RepositoryVersion,
+    /// Direct uploads in filename order.
+    pub files: Vec<RepositoryUpload>,
 }
 
 /// Selects an archived package logfile.

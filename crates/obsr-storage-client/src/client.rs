@@ -24,8 +24,8 @@ use crate::v1::{
     BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
     ExpandRequest, ExpandResponse, ExpandedBlobRequest, LogSelect, MAX_FOLLOWUP_METADATA_BYTES,
     MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES, PackageCommitRequest, PackageCommitResponse,
-    PublishedListEntry, PureExpandRequest, PureExpandResponse, RepositoryChange,
-    RepositoryUploadOptions, SourceTreeMtimes, WipeResponse, matches_sha256, repr_digest_header,
+    PublishedListEntry, PureExpandRequest, PureExpandResponse, RepositoryVersion, SourceTreeMtimes,
+    WipeResponse, matches_sha256, repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -34,6 +34,7 @@ use crate::{
 
 mod collaboration;
 mod layers;
+mod repository;
 mod runner;
 mod scmsync;
 mod transfer;
@@ -47,7 +48,7 @@ const MAX_RESPONSE_JSON_BYTES: usize = 8 * 1024;
 // Matches the largest control source storage expands (`_link`).
 const MAX_COMMIT_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 // A single architecture directory can contain hundreds of thousands of RPMs.
-const MAX_PUBLISHED_LIST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REPOSITORY_LIST_BYTES: usize = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A storage HTTP request failed before its expected success response.
@@ -84,6 +85,9 @@ pub enum ClientError {
     /// A success response did not contain the expected v1 JSON document.
     #[error("invalid storage metadata response")]
     Metadata(#[source] serde_json::Error),
+    /// A conditional repository mutation returned no unique, valid version ETag.
+    #[error("missing or invalid repository upload version ETag")]
+    InvalidRepositoryVersion,
     /// A JSON request exceeded its protocol limit.
     #[error("storage metadata request is too large")]
     RequestTooLarge,
@@ -105,6 +109,7 @@ impl ClientError {
             status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             body: Some(body),
             content_range: None,
+            etag: None,
         })
     }
 }
@@ -116,6 +121,7 @@ pub struct HttpError {
     status: StatusCode,
     body: Option<ErrorBody>,
     content_range: Option<ContentRange>,
+    etag: Option<RepositoryVersion>,
 }
 
 impl fmt::Debug for HttpError {
@@ -144,6 +150,12 @@ impl HttpError {
     #[must_use]
     pub fn content_range(&self) -> Option<ContentRange> {
         self.content_range
+    }
+
+    /// Returns the current direct repository upload version if supplied.
+    #[must_use]
+    pub fn etag(&self) -> Option<RepositoryVersion> {
+        self.etag
     }
 }
 
@@ -695,7 +707,7 @@ impl StorageClient {
         if !is_directory_listing(&response) {
             return Err(ClientError::PublishedPathKind);
         }
-        decode_json(response, MAX_PUBLISHED_LIST_BYTES).await
+        decode_json(response, MAX_REPOSITORY_LIST_BYTES).await
     }
 
     /// Streams a published file, preserving partial and not-modified responses.
@@ -756,62 +768,6 @@ impl StorageClient {
             return Err(ClientError::PublishedPathKind);
         }
         Ok(response)
-    }
-
-    /// Streams an upload to its repository shard, without replaying a failed request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError`] if routing, upload or response decoding fails.
-    pub async fn put_repository_binary<S>(
-        &self,
-        target: &Prpa,
-        name: &FileName,
-        stream: S,
-        options: RepositoryUploadOptions,
-    ) -> Result<RepositoryChange, ClientError>
-    where
-        S: TryStream<Ok = Bytes> + Send + 'static,
-        S::Error: Into<Box<dyn StdError + Send + Sync>>,
-    {
-        let project = target.project();
-        let endpoint = self.router.route(project, ShardKind::Repository).await?;
-        let url = routes::repository_binary_put_url(&endpoint.internal_url, target, name, options)?;
-        let response = self
-            .request(Method::PUT, url)
-            .await?
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .body(Body::wrap_stream(stream))
-            .send()
-            .await?;
-        self.decode_repository_change(project, response).await
-    }
-
-    /// Deletes a repository upload by its original filename.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError`] if the upload does not exist or the request fails.
-    pub async fn delete_repository_binary(
-        &self,
-        target: &Prpa,
-        name: &FileName,
-    ) -> Result<RepositoryChange, ClientError> {
-        let project = target.project();
-        let endpoint = self.router.route(project, ShardKind::Repository).await?;
-        let url = routes::repository_binary_url(&endpoint.internal_url, target, name)?;
-        let response = self.request(Method::DELETE, url).await?.send().await?;
-        self.decode_repository_change(project, response).await
-    }
-
-    async fn decode_repository_change(
-        &self,
-        project: &ProjectName,
-        response: Response,
-    ) -> Result<RepositoryChange, ClientError> {
-        let response = self.check_misdirected(Some(project), response).await?;
-        let response = expect_status(response, &[StatusCode::OK]).await?;
-        decode_json(response, MAX_RESPONSE_JSON_BYTES).await
     }
 
     /// Opens the solver cache, accepting `304` if the caller already has the given generation.
@@ -1120,13 +1076,25 @@ async fn expect_status(
         .get(header::CONTENT_RANGE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok());
+    let etag = repository_version(&response);
     // Some errors originate at intermediaries, and HEAD errors have no body.
     let body = decode_json(response, MAX_RESPONSE_JSON_BYTES).await.ok();
     Err(ClientError::Http(HttpError {
         status,
         body,
         content_range,
+        etag,
     }))
+}
+
+fn repository_version(response: &Response) -> Option<RepositoryVersion> {
+    let values = response.headers().get_all(header::ETAG);
+    let mut iter = values.iter();
+    let value = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()?.parse().ok()
 }
 
 async fn decode_json<T: DeserializeOwned>(
