@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{Dispatch, Identity, WriteCall, invalid};
+use super::{Dispatch, Identity, WriteCall, conditional::with_tag, invalid};
 use crate::{
     app::AppState,
     auth::Principal,
@@ -191,7 +191,7 @@ async fn xml_command(
         "merge" => {
             let (observed, expected_mark) = services::observe_merge(state, authorized).await?;
             if expected.is_some_and(|rev| rev != observed) {
-                return Ok(stale_response((observed.get() != 0).then_some(observed)));
+                return stale_response(Some(observed));
             }
             PackageWriteCommand::MergeService {
                 package_id: authorized.target().id,
@@ -285,7 +285,7 @@ async fn collaborate(
     match result {
         Err(error) if is_stale(&error) => {
             let Some(target) = condition.into_target() else {
-                return Ok(stale_response(None));
+                return stale_response(None);
             };
             let subject = state.authz.subject_uncached(&identity.principal).await?;
             let target =
@@ -295,7 +295,7 @@ async fn collaborate(
                 Err(Denial::Unavailable) => return Err(Denial::Unavailable.into()),
                 Err(_) => None,
             };
-            Ok(stale_response(current))
+            stale_response(current)
         }
         result => result,
     }
@@ -345,9 +345,7 @@ async fn revision_response(
     result: Result<Response, ApiError>,
 ) -> Result<Response, ApiError> {
     match result {
-        Err(error) if is_stale(&error) => {
-            Ok(stale_response(head_revision(state, package_id).await?))
-        }
+        Err(error) if is_stale(&error) => stale_response(head_revision(state, package_id).await?),
         result => result,
     }
 }
@@ -356,15 +354,16 @@ fn is_stale(error: &ApiError) -> bool {
     matches!(error.code(), "stale_revision" | "source_service_stale")
 }
 
-fn stale_response(current: Option<Rev>) -> Response {
-    (
-        StatusCode::PRECONDITION_FAILED,
-        Json(json!({
-            "code": "stale_revision",
-            "current_revision": current.map(Rev::get),
-        })),
+fn stale_response(current: Option<Rev>) -> Result<Response, ApiError> {
+    let tag = format!("\"{}\"", current.map_or(0, Rev::get));
+    with_tag(
+        (
+            StatusCode::PRECONDITION_FAILED,
+            Json(json!({"code":"stale_revision","current_revision":tag})),
+        )
+            .into_response(),
+        &tag,
     )
-        .into_response()
 }
 
 #[cfg(test)]
@@ -391,10 +390,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_response_contains_the_current_number_or_null() {
-        for (revision, expected) in [(Some(Rev::new(7)), json!(7)), (None, json!(null))] {
-            let response = stale_response(revision);
+    async fn stale_response_contains_the_current_revision_or_zero() {
+        for (revision, expected) in [(Some(Rev::new(7)), "\"7\""), (None, "\"0\"")] {
+            let response = stale_response(revision).expect("revision validator");
             assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+            assert_eq!(response.headers()[header::ETAG], expected);
             let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(

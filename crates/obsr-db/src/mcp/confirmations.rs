@@ -93,6 +93,39 @@ pub async fn consume_confirmation(
     if consumed.is_some() {
         return Ok(ConsumeOutcome::Consumed);
     }
+    Ok(match confirmation_state(conn, id, subject_id).await? {
+        ConfirmationState::Available => ConsumeOutcome::Mismatch,
+        ConfirmationState::Expired => ConsumeOutcome::Expired,
+        ConfirmationState::Used => ConsumeOutcome::Used,
+        ConfirmationState::NotFound => ConsumeOutcome::NotFound,
+    })
+}
+
+/// Availability of a confirmation belonging to the queried subject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmationState {
+    /// The confirmation has not been consumed or expired.
+    Available,
+    /// The unconsumed confirmation passed its expiry.
+    Expired,
+    /// The confirmation was already consumed.
+    Used,
+    /// The confirmation does not exist or belongs to another subject.
+    NotFound,
+}
+
+/// Reads confirmation availability without locking or consuming the row.
+///
+/// This does not validate the operation bound to the confirmation.
+///
+/// # Errors
+///
+/// Returns a database error if the lookup fails.
+pub async fn confirmation_state(
+    conn: &mut PgConnection,
+    id: Uuid,
+    subject_id: i64,
+) -> Result<ConfirmationState, McpStoreError> {
     let row = sqlx::query!(
         r#"SELECT consumed_at, expires_at <= clock_timestamp() AS "expired!"
            FROM mcp_confirmations WHERE id = $1 AND subject_id = $2"#,
@@ -102,9 +135,9 @@ pub async fn consume_confirmation(
     .fetch_optional(conn)
     .await?;
     Ok(match row {
-        None => ConsumeOutcome::NotFound,
-        Some(row) if row.consumed_at.is_some() => ConsumeOutcome::Used,
-        Some(row) if row.expired => ConsumeOutcome::Expired,
-        Some(_) => ConsumeOutcome::Mismatch,
+        None => ConfirmationState::NotFound,
+        Some(row) if row.consumed_at.is_some() => ConfirmationState::Used,
+        Some(row) if row.expired => ConfirmationState::Expired,
+        Some(_) => ConfirmationState::Available,
     })
 }

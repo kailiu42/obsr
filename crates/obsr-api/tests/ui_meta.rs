@@ -158,10 +158,9 @@ async fn conditional_edits_require_csrf_and_visibility_and_share_the_xml_documen
         let (saved, next) = document(&api.send(alice.put(path, valid, &tag)).await);
         assert_ne!(next, tag);
         assert!(saved.contains("Release"), "{saved}");
-        problem(
-            &api.send(alice.put(path, &initial, &tag)).await,
-            StatusCode::PRECONDITION_FAILED,
-        );
+        let stale = api.send(alice.put(path, &initial, &tag)).await;
+        problem(&stale, StatusCode::PRECONDITION_FAILED);
+        assert!(!stale.headers.contains_key(header::ETAG));
         let xml = api.call(Method::GET, xml_path, Some(ALICE), "").await;
         xml.assert_status(StatusCode::OK);
         assert_eq!(saved, xml.text());

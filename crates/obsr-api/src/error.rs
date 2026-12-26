@@ -21,6 +21,10 @@ enum Origin {
 #[derive(Clone)]
 pub(crate) struct ErrorCode(pub(crate) Cow<'static, str>);
 
+/// Current validator available internally, without changing the public error response.
+#[derive(Clone, Debug)]
+pub(crate) struct CurrentValidator(pub(crate) HeaderValue);
+
 #[derive(Clone, Debug)]
 pub(crate) struct ApiError {
     origin: Origin,
@@ -28,6 +32,7 @@ pub(crate) struct ApiError {
     code: Cow<'static, str>,
     summary: Cow<'static, str>,
     headers: HeaderMap,
+    private_validator: bool,
 }
 
 impl ApiError {
@@ -42,6 +47,7 @@ impl ApiError {
             code: code.into(),
             summary: summary.into(),
             headers: HeaderMap::new(),
+            private_validator: false,
         }
     }
 
@@ -96,6 +102,20 @@ impl ApiError {
         self
     }
 
+    pub(crate) fn with_current_validator(mut self, value: HeaderValue) -> Self {
+        self.headers.insert(header::ETAG, value);
+        self.private_validator = true;
+        self
+    }
+
+    fn take_current_validator(&mut self) -> Option<CurrentValidator> {
+        if self.private_validator {
+            self.headers.remove(header::ETAG).map(CurrentValidator)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn code(&self) -> &str {
         &self.code
     }
@@ -104,9 +124,13 @@ impl ApiError {
         self.status
     }
 
-    pub(crate) fn into_problem(self) -> Response {
+    pub(crate) fn into_problem(mut self) -> Response {
+        let current_validator = self.take_current_validator();
         let mut response = crate::ui::problem::response(self.status, self.code, &self.summary);
         response.headers_mut().extend(self.headers);
+        if let Some(validator) = current_validator {
+            response.extensions_mut().insert(validator);
+        }
         response
     }
 
@@ -125,6 +149,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(mut self) -> Response {
+        let current_validator = self.take_current_validator();
         let (content_type, origin, items) = match self.origin {
             Origin::Rails => {
                 let Ok(code) = HeaderValue::from_str(&self.code) else {
@@ -173,13 +198,17 @@ impl IntoResponse for ApiError {
             xml::to_string(&wire).expect("scalar status and summary always serialize as XML");
         self.headers
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-        (
+        let mut response = (
             self.status,
             self.headers,
             axum::Extension(ErrorCode(wire.code.into())),
             body,
         )
-            .into_response()
+            .into_response();
+        if let Some(validator) = current_validator {
+            response.extensions_mut().insert(validator);
+        }
+        response
     }
 }
 

@@ -18,7 +18,7 @@ use crate::{
     ui::{RebuildRequest, events, prepare_rebuild},
 };
 
-use super::{BODY_MAX, Dispatch, Identity, WriteCall, confirm, invalid, proxy};
+use super::{BODY_MAX, Dispatch, Identity, WriteCall, confirm, invalid, missing_target, proxy};
 
 pub(super) async fn execute(
     state: &Dispatch,
@@ -43,45 +43,28 @@ pub(super) async fn execute(
 
     let project = call.param("project")?.parse().map_err(|_| invalid())?;
     let subject = identity.subject.uncached();
-    let map_missing = |error: ApiError| {
-        if call.confirmation_id.is_some()
-            && matches!(
-                error.code(),
-                "not_found" | "unknown_arch" | "unknown_package" | "unknown_repository"
-            )
-        {
-            ApiError::new(
-                StatusCode::PRECONDITION_FAILED,
-                "confirmation_stale",
-                "A build target is no longer available",
-            )
+    let prepared = async {
+        if call.op.action == "rebuild_packages" {
+            let request: RebuildRequest =
+                serde_json::from_str(call.body.as_deref().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+            let (project_id, query) =
+                prepare_rebuild(&state.app, &subject, project, request).await?;
+            let action = BuildControlAction::Rebuild;
+            let mut preview = ControlPreview::new(project_id);
+            preview.add(commands(&state.app)?, action, &query).await?;
+            Ok((action, preview))
         } else {
-            error
+            let command = command::prepare(&state.app, &subject, project, &uri, uri.query())
+                .await?
+                .ok_or_else(|| crate::source::invalid("sysrq"))?;
+            Ok((command.action(), command.preview(&state.app).await?))
         }
-    };
-    let (action, preview) = if call.op.action == "rebuild_packages" {
-        let request: RebuildRequest =
-            serde_json::from_str(call.body.as_deref().ok_or_else(invalid)?)
-                .map_err(|_| invalid())?;
-        let (project_id, query) = prepare_rebuild(&state.app, &subject, project, request)
-            .await
-            .map_err(map_missing)?;
-        let action = BuildControlAction::Rebuild;
-        let mut preview = ControlPreview::new(project_id);
-        preview
-            .add(commands(&state.app)?, action, &query)
-            .await
-            .map_err(map_missing)?;
-        (action, preview)
-    } else {
-        let command = command::prepare(&state.app, &subject, project, &uri, uri.query())
-            .await
-            .map_err(map_missing)?
-            .ok_or_else(|| crate::source::invalid("sysrq"))?;
-        (
-            command.action(),
-            command.preview(&state.app).await.map_err(map_missing)?,
-        )
+    }
+    .await;
+    let (action, preview) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return Err(missing_target(state, identity, &call, error).await),
     };
 
     let targets = confirmation_targets(&preview)?;

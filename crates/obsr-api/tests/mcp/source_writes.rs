@@ -1,4 +1,4 @@
-use super::{Fixture, RW_AUDIENCE};
+use super::{Fixture, RW_AUDIENCE, writes::assert_stale_revision};
 use axum::http::StatusCode;
 use reqwest::Response;
 use serde_json::{Value, json};
@@ -47,10 +47,7 @@ async fn copy_checks_absence_at_the_destination_not_the_origin() {
         "if_match": "0",
     });
     let reply = write(&fixture, "copy", args.clone()).await;
-    assert_eq!(reply.status(), StatusCode::PRECONDITION_FAILED);
-    let body: Value = reply.json().await.expect("stale envelope");
-    assert_eq!(body["data"]["code"], "stale_revision");
-    assert_eq!(body["data"]["current_revision"], Value::Null);
+    assert_stale_revision(reply, "stale_revision", "\"0\"").await;
 
     args["if_match"] = json!("\"0\"");
     assert_eq!(
@@ -65,9 +62,7 @@ async fn copy_checks_absence_at_the_destination_not_the_origin() {
         b"origin\n"
     );
     let reply = write(&fixture, "copy", args).await;
-    assert_eq!(reply.status(), StatusCode::PRECONDITION_FAILED);
-    let body: Value = reply.json().await.expect("stale envelope");
-    assert_eq!(body["data"]["current_revision"], 1);
+    assert_stale_revision(reply, "stale_revision", "\"1\"").await;
 }
 
 #[tokio::test]
@@ -90,9 +85,7 @@ async fn checked_file_deletion_rejects_stale_revisions_and_preserves_pending_upl
         "if_match": "0",
     });
     let reply = write(&fixture, "delete_file", args.clone()).await;
-    assert_eq!(reply.status(), StatusCode::PRECONDITION_FAILED);
-    let body: Value = reply.json().await.expect("stale envelope");
-    assert_eq!(body["data"]["current_revision"], 1);
+    assert_stale_revision(reply, "stale_revision", "\"1\"").await;
 
     fixture
         .put_source(
@@ -180,7 +173,5 @@ async fn service_run_is_accepted_and_merge_rejects_a_stale_mark_at_the_right_hea
         }),
     )
     .await;
-    assert_eq!(reply.status(), StatusCode::PRECONDITION_FAILED);
-    let body: Value = reply.json().await.expect("stale envelope");
-    assert_eq!(body["data"]["current_revision"], 2);
+    assert_stale_revision(reply, "stale_revision", "\"2\"").await;
 }

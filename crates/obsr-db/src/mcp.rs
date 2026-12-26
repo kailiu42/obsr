@@ -9,7 +9,9 @@ mod confirmations;
 pub mod handoffs;
 mod uploads;
 
-pub use confirmations::{ConsumeOutcome, consume_confirmation, issue_confirmation};
+pub use confirmations::{
+    ConfirmationState, ConsumeOutcome, confirmation_state, consume_confirmation, issue_confirmation,
+};
 pub use uploads::{
     AppendOutcome, Chunk, ClaimOutcome, CompletionClaim, CreateError, UploadSession, UploadSpec,
     append_chunk, chunks, claim_complete, create_upload, finish_complete, release_complete,

@@ -2,6 +2,16 @@ use super::*;
 use base64::prelude::BASE64_STANDARD;
 use uuid::Uuid;
 
+pub(super) async fn assert_stale_revision(reply: Response, code: &str, revision: &str) -> Value {
+    assert_eq!(reply.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(reply.headers()[header::ETAG], revision);
+    let body: Value = reply.json().await.expect("stale envelope");
+    assert_eq!(body["data"]["code"], code);
+    assert_eq!(body["data"]["current_revision"], revision);
+    assert_eq!(body["revision"], revision);
+    body
+}
+
 async fn write(
     fixture: &Fixture,
     client: &Client,
@@ -131,13 +141,24 @@ async fn conditional_project_write_and_archive_confirmation_preserve_the_preview
             change
         ),
     );
-    let result = match (a.status(), b.status()) {
-        (StatusCode::OK, StatusCode::PRECONDITION_FAILED) => a,
-        (StatusCode::PRECONDITION_FAILED, StatusCode::OK) => b,
+    let (result, rejected) = match (a.status(), b.status()) {
+        (StatusCode::OK, StatusCode::PRECONDITION_FAILED) => (a, b),
+        (StatusCode::PRECONDITION_FAILED, StatusCode::OK) => (b, a),
         (a, b) => panic!("condition results: {a}, {b}"),
     };
     let current = result.json::<Value>().await.expect("changed project")["revision"].clone();
     assert_ne!(current, first);
+    let revision = current.as_str().expect("current validator");
+    assert_stale_revision(rejected, "precondition_failed", revision).await;
+    let reply = write(
+        &fixture,
+        &client,
+        "obsr_project_write",
+        "delete_project",
+        archive.clone(),
+    )
+    .await;
+    assert_stale_revision(reply, "precondition_failed", revision).await;
     let mut stale = archive;
     stale["confirmation_id"] = before["data"]["confirmation"]["id"].clone();
     let reply = write(
@@ -148,9 +169,7 @@ async fn conditional_project_write_and_archive_confirmation_preserve_the_preview
         stale,
     )
     .await;
-    assert_eq!(reply.status(), StatusCode::PRECONDITION_FAILED);
-    let refreshed = reply.json::<Value>().await.expect("stale preview");
-    assert_eq!(refreshed["data"]["code"], "confirmation_stale");
+    let refreshed = assert_stale_revision(reply, "confirmation_stale", revision).await;
     let preview = &refreshed["data"]["confirmation"];
     assert_eq!(preview["version"]["etag"], current);
     let archive = json!({"project":project,"if_match":current,"confirmation_id":preview["id"]});
@@ -159,13 +178,26 @@ async fn conditional_project_write_and_archive_confirmation_preserve_the_preview
         &client,
         "obsr_project_write",
         "delete_project",
-        archive,
+        archive.clone(),
     )
     .await;
     assert_eq!(reply.status(), StatusCode::OK);
     assert_eq!(
         reply.json::<Value>().await.expect("archive receipt")["data"]["outcome"],
         "committed"
+    );
+    let replay = write(
+        &fixture,
+        &client,
+        "obsr_project_write",
+        "delete_project",
+        archive,
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        replay.json::<Value>().await.expect("replay envelope")["data"]["code"],
+        "confirmation_invalid"
     );
     let read = fixture
         .read(

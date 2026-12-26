@@ -121,13 +121,18 @@ impl Condition {
     }
 
     pub(crate) fn check(&self, current: Option<&str>) -> Result<(), ApiError> {
+        let current = current.unwrap_or(ABSENT);
         if let Some(expected) = self.expected()
-            && expected.as_bytes() != current.unwrap_or(ABSENT).as_bytes()
+            && expected.as_bytes() != current.as_bytes()
         {
             return Err(ApiError::new(
                 StatusCode::PRECONDITION_FAILED,
                 "precondition_failed",
                 "Content has changed; reload before saving",
+            )
+            .header(
+                header::ETAG,
+                HeaderValue::from_str(current).map_err(ApiError::internal)?,
             ));
         }
         Ok(())

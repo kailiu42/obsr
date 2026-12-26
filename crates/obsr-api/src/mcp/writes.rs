@@ -19,7 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter, clock::Clock};
-use obsr_db::mcp::{self, ConsumeOutcome, Sha256Digest};
+use obsr_db::mcp::{self, ConfirmationState, ConsumeOutcome, Sha256Digest};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
@@ -33,7 +33,7 @@ use crate::{
     app::REQUEST_ID,
     auth::AuthPolicy,
     authz::Authz,
-    error::{ApiError, ERROR_CODE, ErrorCode},
+    error::{ApiError, CurrentValidator, ERROR_CODE, ErrorCode},
     middleware::audit::ClientIp,
 };
 
@@ -534,6 +534,54 @@ async fn proxy(
     }
 }
 
+async fn missing_target(
+    state: &Dispatch,
+    identity: &Identity,
+    call: &WriteCall<'_>,
+    error: ApiError,
+) -> ApiError {
+    let Some(id) = call.confirmation_id else {
+        return error;
+    };
+    if error.status() != StatusCode::NOT_FOUND
+        || !matches!(
+            error.code(),
+            "not_found"
+                | "unknown_project"
+                | "unknown_package"
+                | "unknown_repository"
+                | "unknown_arch"
+        )
+    {
+        return error;
+    }
+
+    let availability = async {
+        let mut conn = state.auth.pool.acquire().await?;
+        mcp::confirmation_state(&mut conn, id, identity.body.subject_id).await
+    }
+    .await;
+    match availability {
+        Ok(ConfirmationState::Available) => ApiError::new(
+            StatusCode::PRECONDITION_FAILED,
+            "confirmation_stale",
+            "A confirmed target is no longer available",
+        ),
+        Ok(ConfirmationState::Expired | ConfirmationState::Used | ConfirmationState::NotFound) => {
+            confirmation_invalid()
+        }
+        Err(error) => ApiError::internal(error),
+    }
+}
+
+fn confirmation_invalid() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "confirmation_invalid",
+        "Confirmation is invalid or no longer available",
+    )
+}
+
 async fn confirm(
     state: &Dispatch,
     identity: &Identity,
@@ -574,13 +622,7 @@ async fn confirm(
         {
             ConsumeOutcome::Consumed => return Ok(None),
             ConsumeOutcome::Mismatch => true,
-            _ => {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "confirmation_invalid",
-                    "Confirmation is invalid or no longer available",
-                ));
-            }
+            _ => return Err(confirmation_invalid()),
         }
     } else {
         false
@@ -620,10 +662,13 @@ async fn bounded_response(response: Response, trace: Uuid) -> Response {
             trace,
         );
     }
-    let revision = parts
-        .headers
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok());
+    let validator = parts.headers.get(header::ETAG).or_else(|| {
+        parts
+            .extensions
+            .get::<CurrentValidator>()
+            .map(|etag| &etag.0)
+    });
+    let revision = validator.and_then(|value| value.to_str().ok());
     let mime = parts
         .headers
         .get(header::CONTENT_TYPE)
@@ -679,6 +724,11 @@ async fn bounded_response(response: Response, trace: Uuid) -> Response {
             .headers_mut()
             .insert(header::RETRY_AFTER, value.clone());
     }
+    if parts.status == StatusCode::PRECONDITION_FAILED
+        && let Some(value) = validator
+    {
+        result.headers_mut().insert(header::ETAG, value.clone());
+    }
     result
 }
 
@@ -701,11 +751,20 @@ fn write_error(error: ApiError, trace: Uuid) -> Response {
 
 fn envelope(
     status: StatusCode,
-    data: Value,
+    mut data: Value,
     revision: Option<&str>,
     truncated: bool,
     trace: Uuid,
 ) -> Response {
+    if status == StatusCode::PRECONDITION_FAILED
+        && matches!(
+            data.get("code").and_then(Value::as_str),
+            Some("precondition_failed" | "confirmation_stale")
+        )
+        && let Some(revision) = revision
+    {
+        data["current_revision"] = json!(revision);
+    }
     let outcome = match data.get("outcome").and_then(Value::as_str) {
         Some("confirmation_required") => Some("confirmation_required"),
         Some("committed") => Some("committed"),
