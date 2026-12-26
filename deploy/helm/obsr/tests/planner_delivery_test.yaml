@@ -40,6 +40,37 @@ tests:
           path: spec.template.spec.containers[0].image
           value: ghcr.io/kailiu42/obsr-planner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
+  - it: projects distinct planner service and internal cache read credentials
+    template: templates/planner/controller.yaml
+    values: *enabled
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_SERVICE_TOKEN, value: /var/run/obsr/storage-auth/planner-token}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_CACHE_READ_TOKEN, value: /var/run/obsr/storage-auth/storage-token}
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_SRCSTORE_TOKEN}
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: OBSR_PLANNER_CACHESTORE_TOKEN}
+          any: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: storage-auth
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken: {audience: ci-storage, path: storage-token, expirationSeconds: 3600}
+                - serviceAccountToken: {audience: obsr.planner.service.v1, path: planner-token, expirationSeconds: 3600}
+
   - it: uses the configured per-file and aggregate sigdata diff limits
     template: templates/planner/controller.yaml
     values: *enabled
@@ -155,12 +186,22 @@ tests:
     template: templates/cachestore/config.yaml
     values: *enabled
     asserts:
-      - matchRegex:
+      - equal:
           path: data["cachestore.yaml"]
-          pattern: '(?s)planner_auth:\s+allowed_service_accounts:\s+- system:serviceaccount:obsr:check-planner\s+audience: obsr\.planner\.service\.v1'
-      - matchRegex:
+          parse: yaml
+          innerPath: storage.planner_auth
+          value: &plannerAuth
+            allowed_service_accounts: [system:serviceaccount:obsr:check-planner]
+            audience: obsr.planner.service.v1
+            token_review:
+              api_server: https://kubernetes.default.svc/
+              ca_file: /var/run/secrets/obsr/kubernetes/ca.crt
+              token_file: /var/run/secrets/obsr/kubernetes/token
+      - contains:
           path: data["cachestore.yaml"]
-          pattern: '(?s)service_auth:\s+allowed_service_accounts:.*?system:serviceaccount:obsr:check-planner\s+audience: ci-storage'
+          parse: yaml
+          innerPath: storage.service_auth.allowed_service_accounts
+          content: system:serviceaccount:obsr:check-planner
 
   - it: does not enable the cachestore planner verifier when the planner is disabled
     template: templates/cachestore/config.yaml
@@ -170,16 +211,62 @@ tests:
           path: data["cachestore.yaml"]
           pattern: 'planner_auth:'
 
-  - it: authorizes the controller on each srcstore shard, not the sandbox identity
+  - it: authorizes the controller on the primary srcstore shard only through planner auth
     template: templates/storage/shards.yaml
     values: *enabled
     documentSelector:
       path: metadata.name
       value: check-srcstore-primary-config
+    asserts: &srcstoreAuth
+      - equal:
+          path: data["srcstore.yaml"]
+          parse: yaml
+          innerPath: storage.planner_auth
+          value: *plannerAuth
+      - equal:
+          path: data["srcstore.yaml"]
+          parse: yaml
+          innerPath: storage.service_auth.allowed_service_accounts
+          value: [system:serviceaccount:obsr:check-api, system:serviceaccount:obsr:check-repostore, system:serviceaccount:obsr:check-srcstore]
+
+  - it: applies the same dedicated authorization to the archive srcstore shard
+    template: templates/storage/shards.yaml
+    values: *enabled
+    documentSelector:
+      path: metadata.name
+      value: check-srcstore-archive-config
+    asserts: *srcstoreAuth
+
+  - it: does not enable the srcstore planner verifier when the planner is disabled
+    template: templates/storage/shards.yaml
+    values: *enabled
+    set:
+      planner.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: check-srcstore-primary-config
     asserts:
-      - matchRegex:
+      - notExists:
           path: data["srcstore.yaml"]
-          pattern: 'system:serviceaccount:obsr:check-planner'
-      - notMatchRegex:
-          path: data["srcstore.yaml"]
-          pattern: 'planner-sandbox'
+          parse: yaml
+          innerPath: storage.planner_auth
+
+  - it: rejects a planner audience shared with generic storage
+    templates: [templates/storage/shards.yaml]
+    values: *enabled
+    set:
+      storageAuth.audience: obsr.planner.service.v1
+    asserts:
+      - failedTemplate:
+          errorPattern: srcstore planner audience must differ from storageAuth.audience
+
+  - it: rejects the planner ServiceAccount in the generic srcstore allowlist
+    templates: [templates/storage/shards.yaml]
+    values: *enabled
+    set:
+      srcstore.serviceAuth.allowedServiceAccounts:
+        - system:serviceaccount:obsr:check-api
+        - system:serviceaccount:obsr:check-planner
+    asserts:
+      - failedTemplate:
+          errorPattern: srcstore.serviceAuth.allowedServiceAccounts must not include the planner ServiceAccount

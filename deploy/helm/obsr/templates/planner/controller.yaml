@@ -43,8 +43,8 @@
     "TRANSFER_CA" "/var/run/obsr/transfer-ca/ca.crt"
     "TLS_CERT" "/var/run/obsr/transfer-tls/tls.crt"
     "TLS_KEY" "/var/run/obsr/transfer-tls/tls.key"
-    "SRCSTORE_TOKEN" "/var/run/obsr/storage-auth/service-token"
-    "CACHESTORE_TOKEN" "/var/run/obsr/storage-auth/planner-token"
+    "SERVICE_TOKEN" "/var/run/obsr/storage-auth/planner-token"
+    "CACHE_READ_TOKEN" "/var/run/obsr/storage-auth/storage-token"
     "CACHESTORE_URL" (include "obsr.cachestore.endpoint" $context) }}
 {{- if .Values.cachestore.tls.caSecret }}
   {{- $_ := set $env "CACHESTORE_CA" (include "obsr.cachestore.caPath" $context) }}
@@ -158,7 +158,7 @@ spec:
             sources:
               - serviceAccountToken:
                   audience: {{ .Values.storageAuth.audience | quote }}
-                  path: service-token
+                  path: storage-token
                   expirationSeconds: 3600
               - serviceAccountToken:
                   audience: {{ include "obsr.planner.audience" . | quote }}

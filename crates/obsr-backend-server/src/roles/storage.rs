@@ -459,7 +459,13 @@ async fn initialize(
             ShardDefault::Keep
         },
     };
-    let auth = load_authenticator(kind, storage.capability_keys, storage.service_auth).await?;
+    let auth = load_authenticator(
+        kind,
+        storage.capability_keys,
+        storage.service_auth,
+        storage.planner_auth,
+    )
+    .await?;
     let db_options = DbOptions::from(&database).application_name(component.name());
     let db = Db::connect(&db_options)
         .await
@@ -630,10 +636,14 @@ pub(super) async fn postgres_ready(db: &Db) -> bool {
 
 // Helm names the dedicated controller `<release>-service-runner`. Classification
 // only partitions complete, explicitly configured TokenReview usernames.
+fn is_runner_account(account: &str) -> bool {
+    account.ends_with("-service-runner") || account.ends_with(":service-runner")
+}
+
 fn storage_accounts(accounts: Vec<String>) -> (HashSet<String>, HashSet<String>) {
-    accounts.into_iter().partition(|account| {
-        account.ends_with("-service-runner") || account.ends_with(":service-runner")
-    })
+    accounts
+        .into_iter()
+        .partition(|account| is_runner_account(account))
 }
 
 pub(super) async fn load_capability_keyring(
@@ -649,11 +659,39 @@ pub(super) async fn load_capability_keyring(
     CapabilityKeyring::from_pem_entries(entries).context("load worker capability keys")
 }
 
+pub(super) async fn load_service_verifier(auth: ServiceAuthConfig) -> Result<TokenReviewVerifier> {
+    let reviewer = auth.token_review;
+    ServiceToken::new(&reviewer.token_file)
+        .authorization()
+        .await
+        .context("read initial Kubernetes TokenReview service credential")?;
+    TokenReviewVerifier::new(TokenReviewOptions::new(
+        reviewer.api_server,
+        reviewer.ca_file,
+        reviewer.token_file,
+        auth.audience,
+        auth.allowed_service_accounts.into_iter().collect(),
+        auth.cache_ttl.as_std(),
+    ))
+    .await
+    .context("initialize Kubernetes TokenReview")
+}
+
 async fn load_authenticator(
     kind: ShardKind,
     capability_keys: Vec<CapabilityPublicKeyConfig>,
     auth: ServiceAuthConfig,
+    planner_auth: Option<ServiceAuthConfig>,
 ) -> Result<CallerAuthenticator> {
+    if let Some(config) = &planner_auth {
+        ensure!(
+            config
+                .allowed_service_accounts
+                .iter()
+                .all(|account| !is_runner_account(account)),
+            "planner allowlist must not contain source service runners"
+        );
+    }
     let keyring = load_capability_keyring(capability_keys).await?;
     let reviewer = auth.token_review;
     ServiceToken::new(&reviewer.token_file)
@@ -694,11 +732,20 @@ async fn load_authenticator(
     ))
     .await
     .context("configure Kubernetes TokenReview")?;
-    let auth = CallerAuthenticator::new(keyring, service);
-    Ok(match runner {
-        Some(verifier) => auth.with_runner(verifier),
-        None => auth,
-    })
+    let mut auth = CallerAuthenticator::new(keyring, service);
+    if let Some(runner) = runner {
+        auth = auth.with_runner(runner);
+    }
+    // Only the ordinary service allowlist participates in runner classification.
+    if kind == ShardKind::Source
+        && let Some(config) = planner_auth
+    {
+        let planner = load_service_verifier(config)
+            .await
+            .context("configure source planner TokenReview")?;
+        auth = auth.with_planner_service(planner);
+    }
+    Ok(auth)
 }
 
 #[cfg(test)]
@@ -722,6 +769,30 @@ mod tests {
         let (runners, services) = storage_accounts(vec![runner.into(), plain.into(), api.into()]);
         assert_eq!(runners, HashSet::from([runner.into(), plain.into()]));
         assert_eq!(services, HashSet::from([api.into()]));
+    }
+
+    #[tokio::test]
+    async fn source_runner_cannot_be_configured_as_planner() {
+        let dir = tempfile::tempdir().expect("temporary storage configuration");
+        let config = storage_config(dir.path(), "main");
+        let planner = serde_json::from_value(serde_json::json!({
+            "audience": "obsr.planner.service.v1",
+            "allowed_service_accounts": ["system:serviceaccount:build:obsr-service-runner"],
+        }))
+        .expect("planner authentication config");
+        let error = load_authenticator(
+            ShardKind::Source,
+            config.capability_keys,
+            config.service_auth,
+            Some(planner),
+        )
+        .await
+        .expect_err("runner identity must not acquire planner permissions");
+        assert!(
+            error
+                .to_string()
+                .contains("planner allowlist must not contain source service runners")
+        );
     }
 
     fn storage_config(dir: &Path, shard: &str) -> StorageConfig {
