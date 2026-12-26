@@ -164,17 +164,33 @@ def openapi_inventory():
     spec = load(ROOT / "webui/openapi/ui-api-v1.json")
     result = {}
     selectors = set()
+    required_queries = {}
     for path, item in spec["paths"].items():
+        inherited_queries = {
+            param["name"] for param in item.get("parameters", [])
+            if param.get("in") == "query" and param.get("required") is True
+        }
         for method, operation in item.items():
             if re.fullmatch(VERBS, method):
                 route = f"{method.upper()} {path}"
                 put(result, route, operation["operationId"])
+                required = inherited_queries.copy() if method == "get" else None
                 for param in operation.get("parameters", []):
-                    if param.get("in") == "query" and param["name"] in ("cmd", "view"):
-                        selectors.update(f"{route} {param['name']}={value}" for value in param["schema"]["enum"])
+                    if param.get("in") != "query":
+                        continue
+                    name = param["name"]
+                    if required is not None:
+                        if param.get("required") is True:
+                            required.add(name)
+                        else:
+                            required.discard(name)
+                    if name in ("cmd", "view"):
+                        selectors.update(f"{route} {name}={value}" for value in param["schema"]["enum"])
+                if required:
+                    required_queries[route] = required
             elif method not in ("parameters", "summary", "description", "servers") and not method.startswith("x-"):
                 raise ValueError(f"unsupported OpenAPI path item field: {method}")
-    return result, selectors
+    return result, selectors, required_queries
 
 
 def web_inventory(special):
@@ -492,7 +508,9 @@ def gated_tool(gate):
     raise ValueError(f"MCP catalog: missing name-derived {gate} tool")
 
 
-def verify_dispatch(contract):
+def verify_dispatch(contract, required_queries=None):
+    if required_queries is None:
+        _, _, required_queries = openapi_inventory()
     admin_tool = gated_tool("admin_only")
     dev_tool = gated_tool("dev_only")
     if admin_tool == dev_tool:
@@ -548,7 +566,8 @@ def verify_dispatch(contract):
         key = tool, action
         query = keys.split(",") if keys else []
         fields = [field.removesuffix("[]") for field in query]
-        if len(set(fields)) != len(fields) or any(
+        normalized = set(fields)
+        if len(normalized) != len(fields) or any(
             not re.fullmatch(r"[a-z][a-z0-9_]*", field)
             or field in {"cmd", "cursor", "page_limit"}
             for field in fields
@@ -574,10 +593,18 @@ def verify_dispatch(contract):
                 raise ValueError(f"{key}: adapter does not match action")
             adapters.add(target[1:])
         else:
-            route = f"GET {target.replace('?', ' ', 1)}"
+            path, separator, selector = target.partition("?")
+            base = f"GET {path}"
+            route = f"{base} {selector}" if separator else base
             aliases = {route, route.removesuffix("history") + "*"} if route.endswith(" view=history") else {route}
             if exposed.get(key, set()).isdisjoint(aliases):
                 raise ValueError(f"{key}: target does not match a classified GET")
+            if required := required_queries.get(base):
+                missing = required - normalized
+                if re.fullmatch(r"view=[a-z][a-z0-9_]*", selector):
+                    missing.discard("view")
+                if missing:
+                    raise ValueError(f"{key}: missing required OpenAPI query keys: {', '.join(sorted(missing))}")
         published[key] = target
     good = difference("MCP exposed reads", published, exposed)
     good &= difference("MCP adapters", adapter_inventory(), adapters)
@@ -622,7 +649,7 @@ def verify():
     if contract["version"] != 1:
         raise ValueError("unexpected contract version")
     axum, ui = api_inventory()
-    openapi, openapi_selectors = openapi_inventory()
+    openapi, openapi_selectors, required_queries = openapi_inventory()
     web, web_selectors = web_inventory(load(directory / "web-special.json"))
     osc, osc_selectors = osc_inventory()
     good = difference("Axum", axum.items(), (
@@ -667,7 +694,7 @@ def verify():
         for key, row in contract[section].items():
             verify_classification(row, key, key.split()[0])
     if good:
-        good = verify_dispatch(contract)
+        good = verify_dispatch(contract, required_queries)
     if good:
         good = rules.verify(contract, directory)
     if good:

@@ -20,6 +20,8 @@ mod key_writes;
 mod request_events;
 #[path = "mcp/source_writes.rs"]
 mod source_writes;
+#[path = "support/ui_session.rs"]
+mod ui_session;
 #[path = "mcp/uploads.rs"]
 mod uploads;
 #[path = "mcp/writes.rs"]
@@ -1259,6 +1261,180 @@ async fn business_reads_use_the_same_read_allowlist_on_both_audiences() {
             .await;
         assert_eq!(denied.status(), StatusCode::NOT_FOUND);
     }
+}
+
+#[tokio::test]
+async fn role_principal_reads_match_the_browser_for_both_audiences() {
+    let fixture = Fixture::start_with_source_store(true).await;
+    for (path, document) in [
+        (
+            "/source/Maintained/_meta",
+            r#"<project><person userid="alice" role="maintainer"/></project>"#,
+        ),
+        ("/source/Visible/_meta", "<project/>"),
+        (
+            "/source/Visible/maintained/_meta",
+            r#"<package><person userid="alice" role="maintainer"/></package>"#,
+        ),
+        ("/source/Visible/readonly/_meta", "<package/>"),
+        (
+            "/source/Hidden/_meta",
+            "<project><access><disable/></access></project>",
+        ),
+        ("/source/Hidden/pkg/_meta", "<package/>"),
+    ] {
+        fixture.put_project_as_admin(path, document).await;
+    }
+
+    let pool = fixture.db.db().pool();
+    sqlx::query(
+        "INSERT INTO users (login) VALUES
+         ('match_user-zulu'), ('match_user-bravo'), ('MATCH_user-alpha'), ('match-user-decoy')",
+    )
+    .execute(pool)
+    .await
+    .expect("seed role candidate users");
+    sqlx::query(
+        "INSERT INTO groups (title) VALUES
+         ('match_group-zulu'), ('match_group-delta'), ('MATCH_group-charlie'), ('match-group-decoy')",
+    )
+    .execute(pool)
+    .await
+    .expect("seed role candidate groups");
+
+    let bff = Api::new(
+        &ui_session::config(),
+        pool.clone(),
+        None,
+        backend::sources(&fixture.db),
+    )
+    .expect("assemble BFF on the fixture database")
+    .router();
+    let cookie = ui_session::cookie(pool, "alice").await;
+    let browser_get = |uri: String| {
+        bff.clone().oneshot(
+            Request::get(uri)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("browser GET"),
+        )
+    };
+
+    let client = fixture.tls.client(Some(fixture.tls.identity()));
+    for (mode, audience) in [("rw", RW_AUDIENCE), ("ro", RO_AUDIENCE)] {
+        let token = fixture.token(json!(audience));
+        for (action, scopes) in [
+            (
+                "get_project_role_principals",
+                [("Maintained", None), ("Visible", None), ("Hidden", None)],
+            ),
+            (
+                "get_package_role_principals",
+                [
+                    ("Visible", Some("maintained")),
+                    ("Visible", Some("readonly")),
+                    ("Hidden", Some("pkg")),
+                ],
+            ),
+        ] {
+            for ((project, package), status) in scopes.into_iter().zip([
+                StatusCode::OK,
+                StatusCode::FORBIDDEN,
+                StatusCode::NOT_FOUND,
+            ]) {
+                let mut browser = format!("/ui-api/v1/projects/{project}");
+                let mut mcp = format!(
+                    "/internal/mcp/v1/{mode}/read/obsr_meta_read/{action}?project={project}"
+                );
+                if let Some(package) = package {
+                    browser.push_str(&format!("/packages/{package}"));
+                    mcp.push_str(&format!("&package={package}"));
+                }
+                browser.push_str("/roles/principals");
+
+                if status != StatusCode::OK {
+                    let query = "kind=user&q=match%5F";
+                    let bff_response = browser_get(format!("{browser}?{query}"))
+                        .await
+                        .expect("BFF permission response");
+                    assert_eq!(bff_response.status(), status, "{browser}");
+                    let route = format!("{mcp}&{query}");
+                    let response = fixture.read(&client, &route, &token).await;
+                    assert_eq!(response.status(), bff_response.status(), "{route}");
+                    continue;
+                }
+
+                for (kind, items) in [
+                    ("user", ["MATCH_user-alpha", "match_user-bravo"]),
+                    ("group", ["MATCH_group-charlie", "match_group-delta"]),
+                ] {
+                    let query = format!("kind={kind}&q=MaTcH%5F&limit=2");
+                    let response = browser_get(format!("{browser}?{query}"))
+                        .await
+                        .expect("BFF candidate response");
+                    assert_eq!(response.status(), StatusCode::OK, "{browser}?{query}");
+                    let body = to_bytes(response.into_body(), 4096)
+                        .await
+                        .expect("BFF response body");
+                    let expected: Value = serde_json::from_slice(&body).expect("BFF candidates");
+                    assert_eq!(expected, json!({"items": items}));
+
+                    let route = format!("{mcp}&{query}");
+                    let full =
+                        read_role_principal_envelope(&fixture, &client, &route, &token).await;
+                    assert_eq!(full["data"], expected, "{route}");
+                    assert_eq!(full["truncated"], false, "{route}");
+
+                    let paged = format!("{route}&page_limit=1");
+                    let first =
+                        read_role_principal_envelope(&fixture, &client, &paged, &token).await;
+                    assert_eq!(first["data"], json!({"items": [&expected["items"][0]]}));
+                    assert_eq!(first["truncated"], true, "{paged}");
+                    let cursor = first["next_cursor"].as_str().expect("candidate cursor");
+                    let next = format!("{paged}&cursor={cursor}");
+                    let last = read_role_principal_envelope(&fixture, &client, &next, &token).await;
+                    assert_eq!(last["data"], json!({"items": [&expected["items"][1]]}));
+                    assert_eq!(last["truncated"], false, "{next}");
+                    assert!(last.get("next_cursor").is_none(), "{next}");
+                }
+
+                for query in [
+                    "q=match",
+                    "kind=user",
+                    "kind=person&q=match",
+                    "kind=user&q=%20%20",
+                    "kind=user&q=match&limit=0",
+                    "kind=group&q=match&limit=21",
+                ] {
+                    let response = browser_get(format!("{browser}?{query}"))
+                        .await
+                        .expect("BFF invalid query response");
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::BAD_REQUEST,
+                        "{browser}?{query}"
+                    );
+                    let route = format!("{mcp}&{query}");
+                    let rejected = fixture.read(&client, &route, &token).await;
+                    assert_eq!(rejected.status(), response.status(), "{route}");
+                }
+                let route = format!("{mcp}&kind=user&q=match&unknown=1");
+                let rejected = fixture.read(&client, &route, &token).await;
+                assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{route}");
+            }
+        }
+    }
+}
+
+async fn read_role_principal_envelope(
+    fixture: &Fixture,
+    client: &Client,
+    route: &str,
+    token: &str,
+) -> Value {
+    let response = fixture.read(client, route, token).await;
+    assert_eq!(response.status(), StatusCode::OK, "{route}");
+    response.json().await.expect("role principal envelope")
 }
 
 #[tokio::test]
