@@ -215,6 +215,8 @@ pub struct Snapshot {
     pub current_plan: Option<InstalledPlan>,
     /// Newest terminal plan task not yet superseded by an installed plan.
     pub ready_plan: Option<CompletedPlan>,
+    /// Whether the latest plan task is pending or running.
+    pub plan_active: bool,
     /// Pending or running resolve, potentially for superseded inputs.
     pub active_resolve: Option<ResolveTask>,
     /// The current unconsumed receipt, or the most recent completed resolve.
@@ -521,6 +523,7 @@ struct SnapshotRow {
     effective: Option<Json<EffectiveInput>>,
     current_plan: Option<Json<InstalledPlan>>,
     ready_plan: Option<Json<PlanRow>>,
+    plan_active: bool,
     active_resolve_id: Option<i64>,
     latest_plan_task_id: Option<i64>,
     active_resolve: Option<Json<ResolveTask>>,
@@ -553,6 +556,7 @@ impl SnapshotRow {
             effective: self.effective.map(|v| v.0),
             current_plan: self.current_plan.map(|v| v.0),
             ready_plan: self.ready_plan.map(|v| v.0.decode()).transpose()?,
+            plan_active: self.plan_active,
             active_resolve: self.active_resolve.map(|v| v.0),
             completed_resolve: self.completed_resolve.map(|v| v.0),
             resolve_consumable,

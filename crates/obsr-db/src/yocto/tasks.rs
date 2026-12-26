@@ -9,6 +9,29 @@ use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
 use crate::build::Target;
+use crate::wakeup::{self, Topic};
+
+const PLANNER_HINT_PREFIX: &str = "yocto:";
+
+/// Parses a planner dispatch hint into its architecture and repository ID.
+#[must_use]
+pub fn parse_planner_hint(hint: &str) -> Option<(&str, i64)> {
+    let (arch, id) = hint.strip_prefix(PLANNER_HINT_PREFIX)?.split_once(':')?;
+    if arch.is_empty() || id.starts_with('+') {
+        return None;
+    }
+    let id = id.parse().ok()?;
+    (id > 0).then_some((arch, id))
+}
+
+async fn notify_planner(
+    tx: &mut PgTransaction<'_>,
+    arch: &str,
+    repository_id: i64,
+) -> Result<(), sqlx::Error> {
+    let hint = format!("{PLANNER_HINT_PREFIX}{arch}:{repository_id}");
+    wakeup::notify(tx, Topic::Dispatch, &hint).await
+}
 
 /// An immutable input snapshot, addressed by its digest within a composition target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,6 +386,8 @@ pub async fn renew(
 
 /// Writes a terminal output for the exact live claim and releases its lease.
 ///
+/// Resolve and plan receipts wake the target's scheduler on commit.
+///
 /// # Errors
 ///
 /// Rejects a stale or expired lease, mismatched task kind, non-object output,
@@ -401,6 +426,9 @@ pub async fn complete(
     if updated.rows_affected() == 0 {
         return Err(TaskError::LeaseLost);
     }
+    if matches!(claim.kind, TaskKind::Resolve | TaskKind::Plan) {
+        notify_planner(tx, claim.target.arch.as_str(), claim.target.repository_id).await?;
+    }
     Ok(())
 }
 
@@ -421,29 +449,43 @@ pub async fn output(conn: &mut PgConnection, task_id: i64) -> Result<Option<Valu
 /// Requeues expired claims or cancels exhausted tasks using the database clock.
 ///
 /// Returns the number of claims reaped. A cancelled plan can be replaced by
-/// a new task for the same still-unfulfilled request.
+/// a new task for the same still-unfulfilled request. Cancelled resolve and
+/// plan tasks wake their target's scheduler on commit.
 ///
 /// # Errors
 ///
-/// Returns a database error if PostgreSQL cannot select or release expired claims.
+/// Returns a database error if PostgreSQL cannot recover expired claims or queue a wakeup.
 pub async fn reap_expired(tx: &mut PgTransaction<'_>, limit: u32) -> Result<u64, TaskError> {
-    let result = sqlx::query(
+    let reaped = sqlx::query_as::<_, (Option<i64>, Option<String>, i64)>(
         "WITH expired AS MATERIALIZED (
              SELECT id, attempt, lease_id FROM yocto_tasks
              WHERE state = 'running' AND lease_expires_at <= clock_timestamp()
              ORDER BY lease_expires_at, id LIMIT $1 FOR UPDATE SKIP LOCKED
+         ), reaped AS (
+             UPDATE yocto_tasks t
+             SET state = CASE WHEN t.attempt < t.max_attempts THEN 'pending' ELSE 'cancelled' END,
+                 lease_id = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
+             FROM expired e
+             WHERE t.id = e.id AND t.attempt = e.attempt AND t.lease_id = e.lease_id
+               AND t.lease_expires_at <= clock_timestamp()
+             RETURNING t.repository_id, t.arch,
+                       t.state = 'cancelled' AND t.kind IN ('resolve', 'plan') AS dispatch
          )
-         UPDATE yocto_tasks t
-         SET state = CASE WHEN t.attempt < t.max_attempts THEN 'pending' ELSE 'cancelled' END,
-             lease_id = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
-         FROM expired e
-         WHERE t.id = e.id AND t.attempt = e.attempt AND t.lease_id = e.lease_id
-           AND t.lease_expires_at <= clock_timestamp()",
+         SELECT CASE WHEN dispatch THEN repository_id END AS notify_repository_id,
+                CASE WHEN dispatch THEN arch END AS notify_arch, count(*)
+         FROM reaped GROUP BY notify_repository_id, notify_arch",
     )
     .bind(i64::from(limit))
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok(result.rows_affected())
+    let mut count = 0;
+    for (repository_id, arch, affected) in reaped {
+        count += affected as u64;
+        if let (Some(repository_id), Some(arch)) = (repository_id, arch) {
+            notify_planner(tx, &arch, repository_id).await?;
+        }
+    }
+    Ok(count)
 }
 
 pub(super) async fn require_live_target(

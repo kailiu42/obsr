@@ -7,8 +7,9 @@ use obsr_db::build::{
     jobs::{NewYoctoBuildJob, PgBuildJobs},
 };
 use obsr_db::testing::TestDb;
+use obsr_db::wakeup::{self, PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use obsr_db::yocto::{
-    domains,
+    domains, planning,
     plans::{self, PlanError, PlanIndex},
     projects, publications,
     tasks::{self, Completion, LeasedTask, TaskError, TaskKind, TaskLease},
@@ -19,9 +20,11 @@ use obsr_model::yocto::{
     YoctoRole, YoctoSchemaVersion,
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, PgTransaction};
+use sqlx::{PgConnection, PgPool, PgTransaction};
+use tokio::time::timeout;
 
 const LEASE: Duration = Duration::from_secs(30);
+const WAKEUP_DEADLINE: Duration = Duration::from_secs(5);
 
 #[path = "common/yocto_planning_cursor.rs"]
 mod planning_cursor;
@@ -112,11 +115,16 @@ async fn lease_fences_expiration_retries_and_replacement_with_the_same_attempt_n
     let pool = fixture.db().pool();
     let context = context(pool, &target).await;
     let generation = request(pool, &target).await;
+    let mut conn = pool.acquire().await.expect("read initial planning state");
+    assert!(!plan_active(&mut conn, &target).await, "no plan task yet");
     let task = start(pool, &epoch, &target, generation, context, 2).await;
+    assert!(plan_active(&mut conn, &target).await, "pending plan");
     let mut tx = pool.begin().await.expect("begin first planning claim");
     let first = claim(&mut tx, TaskKind::Plan).await.lease;
     assert_eq!(first.task_id, task);
     tx.commit().await.expect("commit first planning claim");
+    assert!(plan_active(&mut conn, &target).await, "running plan");
+    drop(conn);
 
     let mut blocker = pool.begin().await.expect("begin lease blocker");
     tasks::lock_lease(&mut blocker, first)
@@ -175,6 +183,7 @@ async fn lease_fences_expiration_retries_and_replacement_with_the_same_attempt_n
             .expect("requeue the first expired claim"),
         1,
     );
+    assert!(plan_active(&mut tx, &target).await, "requeued plan");
     let retry = claim(&mut tx, TaskKind::Plan).await.lease;
     assert_eq!(retry.task_id, first.task_id);
     assert_eq!(retry.attempt, first.attempt + 1);
@@ -200,6 +209,7 @@ async fn lease_fences_expiration_retries_and_replacement_with_the_same_attempt_n
             .expect("reap the exhausted retry"),
         1,
     );
+    assert!(!plan_active(&mut tx, &target).await, "cancelled plan");
     tx.commit().await.expect("commit exhausted planning task");
 
     let replacement = start(pool, &epoch, &target, generation, context, 1).await;
@@ -227,6 +237,7 @@ async fn lease_fences_expiration_retries_and_replacement_with_the_same_attempt_n
     )
     .await
     .expect("record the replacement task's parse failure");
+    assert!(!plan_active(&mut tx, &target).await, "completed plan");
     let ready = plans::ready_plan(&mut tx, &target)
         .await
         .expect("look up the completed replacement task")
@@ -271,6 +282,164 @@ async fn lease_fences_expiration_retries_and_replacement_with_the_same_attempt_n
         .await
         .expect("commit the replacement's failed plan");
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn planner_completion_hints_are_committed_and_fetch_stays_silent() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let bus = PgWakeupBus::connect(fixture.db()).await.unwrap();
+    let mut subscription = bus.subscribe(&[Topic::Dispatch]).await.unwrap();
+    let alt = other_arch(&target);
+    let fixed = context(pool, &target).await;
+    let alt_context = context(pool, &alt).await;
+    let generation = request(pool, &target).await;
+    start(pool, &epoch, &target, generation, fixed, 1).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    tasks::enqueue(&mut tx, TaskKind::Resolve, alt_context, attempts(1))
+        .await
+        .unwrap();
+    tasks::enqueue(&mut tx, TaskKind::Fetch, fixed, attempts(1))
+        .await
+        .unwrap();
+    let resolve = claim(&mut tx, TaskKind::Resolve).await.lease;
+    let plan = claim(&mut tx, TaskKind::Plan).await.lease;
+    let fetch = claim(&mut tx, TaskKind::Fetch).await.lease;
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    let result = json!({"resolved": "revision"});
+    tasks::complete(&mut tx, resolve, Completion::Succeeded(&result))
+        .await
+        .unwrap();
+    dispatch_sentinel(pool).await;
+    assert_dispatch(&mut subscription, "sentinel").await;
+    tx.rollback().await.unwrap();
+    dispatch_sentinel(pool).await;
+    assert_dispatch(&mut subscription, "sentinel").await;
+
+    let mut tx = pool.begin().await.unwrap();
+    tasks::complete(&mut tx, resolve, Completion::Succeeded(&result))
+        .await
+        .unwrap();
+    tasks::complete(
+        &mut tx,
+        plan,
+        Completion::Failed(&json!({"error": "invalid metadata"})),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_planner_dispatch(&mut subscription, &alt).await;
+    assert_planner_dispatch(&mut subscription, &target).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    let fetched = json!({"downloads": 2});
+    tasks::complete(&mut tx, fetch, Completion::Succeeded(&fetched))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        tasks::output(&mut pool.acquire().await.unwrap(), fetch.task_id)
+            .await
+            .unwrap(),
+        Some(fetched),
+    );
+    dispatch_sentinel(pool).await;
+    assert_dispatch(&mut subscription, "sentinel").await;
+    drop(bus);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn reap_hints_only_committed_cancellations_for_planner_tasks() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let bus = PgWakeupBus::connect(fixture.db()).await.unwrap();
+    let mut subscription = bus.subscribe(&[Topic::Dispatch]).await.unwrap();
+    let alt = other_arch(&target);
+    let fixed = context(pool, &target).await;
+    let alt_context = context(pool, &alt).await;
+    let generation = request(pool, &target).await;
+    start(pool, &epoch, &target, generation, fixed, 2).await;
+    let mut tx = pool.begin().await.unwrap();
+    tasks::enqueue(&mut tx, TaskKind::Resolve, alt_context, attempts(1))
+        .await
+        .unwrap();
+    tasks::enqueue(&mut tx, TaskKind::Fetch, fixed, attempts(1))
+        .await
+        .unwrap();
+    let plan = claim(&mut tx, TaskKind::Plan).await.lease;
+    let fetch = claim(&mut tx, TaskKind::Fetch).await.lease;
+    expire(&mut tx, plan).await;
+    expire(&mut tx, fetch).await;
+    assert_eq!(tasks::reap_expired(&mut tx, 2).await.unwrap(), 2);
+    tx.commit().await.unwrap();
+    dispatch_sentinel(pool).await;
+    assert_dispatch(&mut subscription, "sentinel").await;
+
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        tasks::claim(&mut tx, TaskKind::Fetch, 1, LEASE)
+            .await
+            .unwrap()
+            .is_empty(),
+    );
+    let retry = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(retry.task_id, plan.task_id);
+    let resolve = claim(&mut tx, TaskKind::Resolve).await.lease;
+    expire(&mut tx, retry).await;
+    expire(&mut tx, resolve).await;
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(tasks::reap_expired(&mut tx, 2).await.unwrap(), 2);
+    tx.rollback().await.unwrap();
+    dispatch_sentinel(pool).await;
+    assert_dispatch(&mut subscription, "sentinel").await;
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(tasks::reap_expired(&mut tx, 2).await.unwrap(), 2);
+    assert_eq!(tasks::reap_expired(&mut tx, 2).await.unwrap(), 0);
+    tx.commit().await.unwrap();
+    dispatch_sentinel(pool).await;
+    let mut cancelled = [
+        recv_dispatch(&mut subscription).await,
+        recv_dispatch(&mut subscription).await,
+    ];
+    cancelled.sort();
+    assert_eq!(
+        cancelled,
+        [
+            format!("yocto:aarch64:{}", alt.repository_id),
+            format!("yocto:x86_64:{}", target.repository_id),
+        ],
+    );
+    assert_dispatch(&mut subscription, "sentinel").await;
+    drop(bus);
+    fixture.close().await;
+}
+
+#[test]
+fn planner_hint_parser_ignores_unrelated_and_malformed_hints() {
+    assert_eq!(
+        tasks::parse_planner_hint("yocto:x86_64:42"),
+        Some(("x86_64", 42)),
+    );
+    for hint in [
+        "x86_64",
+        "yocto",
+        "yocto:x86_64",
+        "yocto::42",
+        "yocto:x86_64:0",
+        "yocto:x86_64:-1",
+        "yocto:x86_64:+1",
+        "yocto:x86_64:9223372036854775808",
+        "yocto:x86_64:42:extra",
+    ] {
+        assert_eq!(tasks::parse_planner_hint(hint), None, "{hint}");
+    }
 }
 
 #[tokio::test]
@@ -1010,6 +1179,49 @@ async fn context(pool: &PgPool, target: &Target) -> i64 {
         .expect("register the immutable planning context");
     tx.commit().await.expect("commit planning context");
     context
+}
+
+async fn plan_active(conn: &mut PgConnection, target: &Target) -> bool {
+    planning::snapshot(conn, target)
+        .await
+        .expect("read the planning snapshot")
+        .expect("target has a planning snapshot")
+        .plan_active
+}
+
+async fn dispatch_sentinel(pool: &PgPool) {
+    wakeup::notify(
+        &mut pool.acquire().await.expect("acquire sentinel connection"),
+        Topic::Dispatch,
+        "sentinel",
+    )
+    .await
+    .expect("send dispatch sentinel");
+}
+
+async fn recv_dispatch(subscription: &mut impl Subscription) -> String {
+    match timeout(WAKEUP_DEADLINE, subscription.recv())
+        .await
+        .expect("receive dispatch hint before deadline")
+    {
+        Some(Wakeup::Hint {
+            topic: Topic::Dispatch,
+            hint,
+        }) => hint,
+        other => panic!("expected dispatch hint, got {other:?}"),
+    }
+}
+
+async fn assert_dispatch(subscription: &mut impl Subscription, expected: &str) {
+    assert_eq!(recv_dispatch(subscription).await, expected);
+}
+
+async fn assert_planner_dispatch(subscription: &mut impl Subscription, target: &Target) {
+    let hint = recv_dispatch(subscription).await;
+    assert_eq!(
+        tasks::parse_planner_hint(&hint),
+        Some((target.arch.as_str(), target.repository_id)),
+    );
 }
 
 async fn request(pool: &PgPool, target: &Target) -> i64 {

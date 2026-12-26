@@ -31,6 +31,7 @@ use obsr_yocto::result::classify;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sqlx::{PgPool, PgTransaction};
+use time::OffsetDateTime;
 
 const ATTEMPTS: NonZeroU16 = NonZeroU16::new(3).expect("planner retry budget is nonzero");
 
@@ -81,7 +82,17 @@ impl fmt::Debug for YoctoOptions {
 pub(crate) enum Check {
     Traditional,
     SourceOnly,
-    Composition(Option<PrpaStateUpdate>),
+    Composition {
+        update: Option<PrpaStateUpdate>,
+        next: Recheck,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recheck {
+    Recover,
+    PollAfter(Duration),
+    Idle,
 }
 
 pub(crate) async fn check(
@@ -113,36 +124,39 @@ pub(crate) async fn check(
     // Context loading verifies the durable identities of their live referents.
     let input = context::load(&mut read, target, domain, &options.images).await?;
     let observed = planning::snapshot(&mut read, &target.target).await?;
-    let now = crate::clock(&mut read).await?.unix_timestamp();
+    let now = crate::clock(&mut read).await?;
     read.commit().await?;
     let mut input = match input {
         Ok(input) => input,
         Err(details) => return project_failure(pool, epoch, target, details).await,
     };
     let desired_digest = input.digest()?;
-    let matches_desired = observed
-        .as_ref()
-        .and_then(|view| view.desired.as_ref())
-        .is_some_and(|desired| desired.digest == desired_digest);
-
     // Reconcile newer input before considering previous resolve or plan receipts.
-    if !matches_desired {
-        let value = serde_json::to_value(&input)?;
-        return reconcile(
-            pool,
-            epoch,
-            target,
-            observed,
-            InputAction::Resolve(Input {
-                digest: &desired_digest,
-                inputs: &value,
-            }),
-            None,
-        )
-        .await;
-    }
-    let Some(view) = observed else {
-        return Ok(Check::Composition(None));
+    let view = match observed {
+        Some(view)
+            if view
+                .desired
+                .as_ref()
+                .is_some_and(|desired| desired.digest == desired_digest) =>
+        {
+            view
+        }
+        observed => {
+            let value = serde_json::to_value(&input)?;
+            return reconcile(
+                pool,
+                epoch,
+                target,
+                observed,
+                InputAction::Resolve(Input {
+                    digest: &desired_digest,
+                    inputs: &value,
+                }),
+                None,
+                None,
+            )
+            .await;
+        }
     };
     if let Some(ready) = &view.ready_plan {
         // A changed domain must never allow an older-domain result to become visible.
@@ -158,12 +172,12 @@ pub(crate) async fn check(
             )
             .await;
         }
-        let result = match &ready.receipt {
+        return match &ready.receipt {
             PlanReceipt::Failed(failure) => {
                 let state = planner_failure(failure);
                 let mut tx = pool.begin().await?;
                 plans::ingest(&mut tx, epoch, &target.target, ready.task_id, None).await?;
-                publish(tx, epoch, target, Some(state)).await?
+                publish(tx, epoch, target, Some(state), Recheck::Recover).await
             }
             PlanReceipt::Artifact(blob) => {
                 let plan = match ingest::prepare(options, storage, pool, &view, ready).await? {
@@ -175,12 +189,14 @@ pub(crate) async fn check(
                     .await?
                     .is_some_and(|project| project.domain_id == Some(domain))
                 {
-                    return Ok(Check::Composition(None));
+                    return Ok(Check::Composition {
+                        update: None,
+                        next: Recheck::Recover,
+                    });
                 }
-                install(tx, epoch, target, ready.task_id, blob, &plan).await?
+                install(tx, epoch, target, ready.task_id, blob, &plan).await
             }
         };
-        return Ok(result);
     }
 
     if view.resolve_consumable
@@ -200,6 +216,7 @@ pub(crate) async fn check(
                 Some(view),
                 InputAction::ResolveFailed(id),
                 Some(state),
+                None,
             )
             .await;
         }
@@ -222,6 +239,7 @@ pub(crate) async fn check(
                 },
             },
             None,
+            None,
         )
         .await;
     }
@@ -231,30 +249,37 @@ pub(crate) async fn check(
         .get(&Prp::new(target.project.clone(), target.repository.clone()))
         .copied()
         .unwrap_or(options.autorev_interval);
-    let poll = view.completed_resolve.as_ref().is_some_and(|receipt| {
-        receipt.input.digest == desired_digest
-            && (receipt.state == TaskState::Failed
-                || receipt
-                    .output
-                    .as_ref()
-                    .and_then(resolve_output)
-                    .is_some_and(|resolved| !resolved.revisions.is_empty()))
-            && receipt
-                .completed_unix_seconds
-                .is_some_and(|completed| poll_due(completed, now, interval))
-    });
-    let action = if poll {
-        InputAction::Poll
-    } else {
-        InputAction::Resume
+    let remaining = view
+        .completed_resolve
+        .as_ref()
+        .filter(|receipt| {
+            !interval.is_zero()
+                && receipt.input.digest == desired_digest
+                && (receipt.state == TaskState::Failed
+                    || receipt
+                        .output
+                        .as_ref()
+                        .and_then(resolve_output)
+                        .is_some_and(|resolved| !resolved.revisions.is_empty()))
+        })
+        .and_then(|receipt| receipt.completed_unix_seconds)
+        .map(|completed| poll_remaining(completed, now, interval));
+    let (action, future_poll) = match remaining {
+        Some(remaining) if remaining.is_zero() => (InputAction::Poll, None),
+        remaining => (InputAction::Resume, remaining),
     };
-    reconcile(pool, epoch, target, Some(view), action, None).await
+    reconcile(pool, epoch, target, Some(view), action, None, future_poll).await
 }
 
-fn poll_due(completed: i64, now: i64, interval: Duration) -> bool {
-    !interval.is_zero()
-        && u64::try_from(now.saturating_sub(completed))
-            .is_ok_and(|elapsed| elapsed >= interval.as_secs())
+fn poll_remaining(completed: i64, now: OffsetDateTime, interval: Duration) -> Duration {
+    let seconds = now.unix_timestamp();
+    let difference = Duration::from_secs(seconds.abs_diff(completed));
+    let fraction = Duration::from_nanos(u64::from(now.nanosecond()));
+    if seconds < completed {
+        interval.saturating_add(difference - fraction)
+    } else {
+        interval.saturating_sub(difference.saturating_add(fraction))
+    }
 }
 
 fn resolve_output(output: &Value) -> Option<YoctoResolveOutput> {
@@ -282,7 +307,11 @@ async fn reconcile(
     observed: Option<Snapshot>,
     action: InputAction<'_>,
     state: Option<PrpaStateUpdate>,
+    future_poll: Option<Duration>,
 ) -> Result<Check> {
+    let active = observed
+        .as_ref()
+        .is_some_and(|view| view.active_resolve.is_some() || view.plan_active);
     let mut tx = pool.begin().await?;
     let result = planning::reconcile(
         &mut tx,
@@ -293,9 +322,20 @@ async fn reconcile(
         ATTEMPTS,
     )
     .await?;
-    let state = match result {
-        Reconcile::Stale => None,
-        Reconcile::Unchanged => state,
+    let (state, next) = match result {
+        Reconcile::Stale => (None, Recheck::Recover),
+        Reconcile::Unchanged => {
+            let next = if active
+                || matches!(
+                    action,
+                    InputAction::ResolveFailed(_) | InputAction::Resolved { .. }
+                ) {
+                Recheck::Recover
+            } else {
+                future_poll.map_or(Recheck::Idle, Recheck::PollAfter)
+            };
+            (state, next)
+        }
         Reconcile::ResolveQueued(_) | Reconcile::PlanStarted(_) => {
             let mut update = PgPrpaState
                 .load(&mut tx, &target.target)
@@ -304,17 +344,19 @@ async fn reconcile(
                     || projection(RepoStateCode::Scheduling, None, BTreeMap::new()),
                     |row| row.content,
                 );
-            if !matches!(action, InputAction::Poll) || update.state == RepoStateCode::Broken {
-                update.state = RepoStateCode::Scheduling;
-                update.details = None;
-                update.dirty = false;
-                Some(update)
-            } else {
-                None
-            }
+            let state =
+                if !matches!(action, InputAction::Poll) || update.state == RepoStateCode::Broken {
+                    update.state = RepoStateCode::Scheduling;
+                    update.details = None;
+                    update.dirty = false;
+                    Some(update)
+                } else {
+                    None
+                };
+            (state, Recheck::Recover)
         }
     };
-    publish(tx, epoch, target, state).await
+    publish(tx, epoch, target, state, next).await
 }
 
 async fn reject(
@@ -342,8 +384,11 @@ async fn reject(
         }
     };
     match artifact {
-        Ok(_) => publish(tx, epoch, target, Some(broken(details))).await,
-        Err(PlanError::Superseded) => Ok(Check::Composition(None)),
+        Ok(_) => publish(tx, epoch, target, Some(broken(details)), Recheck::Recover).await,
+        Err(PlanError::Superseded) => Ok(Check::Composition {
+            update: None,
+            next: Recheck::Recover,
+        }),
         Err(error) => Err(error.into()),
     }
 }
@@ -368,7 +413,14 @@ async fn install(
     )
     .await?;
     let history = results::unit_results(&mut tx, &target.target).await?;
-    publish(tx, epoch, target, Some(plan_state(plan, plan_id, history))).await
+    publish(
+        tx,
+        epoch,
+        target,
+        Some(plan_state(plan, plan_id, history)),
+        Recheck::Recover,
+    )
+    .await
 }
 
 async fn project_failure(
@@ -377,22 +429,30 @@ async fn project_failure(
     target: &SchedulingTarget,
     details: &'static str,
 ) -> Result<Check> {
-    publish(pool.begin().await?, epoch, target, Some(broken(details))).await
+    publish(
+        pool.begin().await?,
+        epoch,
+        target,
+        Some(broken(details)),
+        Recheck::Idle,
+    )
+    .await
 }
 
 async fn publish(
     mut tx: PgTransaction<'_>,
     epoch: &SchedulerEpoch,
     target: &SchedulingTarget,
-    state: Option<PrpaStateUpdate>,
+    update: Option<PrpaStateUpdate>,
+    next: Recheck,
 ) -> Result<Check> {
-    if let Some(state) = &state {
+    if let Some(state) = &update {
         PgPrpaState
             .store_if_changed(&mut tx, epoch, &target.target, state)
             .await?;
     }
     tx.commit().await?;
-    Ok(Check::Composition(state))
+    Ok(Check::Composition { update, next })
 }
 
 fn projection(

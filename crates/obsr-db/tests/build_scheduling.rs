@@ -12,10 +12,12 @@ use obsr_db::build::scheduling::{
 use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
 use obsr_db::source::projects::LinkRevisionMode;
 use obsr_db::testing::TestDb;
+use obsr_db::yocto::projects::install_role;
 use obsr_model::types::{
     Arch, Attempt, BlockMode, BuildOutcome, FlagKind, FlagState, JobId, LinkedBuildMode,
     PackageName, ProjectKind, RebuildMode, RepoName, Rev, VRev,
 };
+use obsr_model::yocto::YoctoRole;
 use sqlx::{Connection, PgConnection};
 use time::OffsetDateTime;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
@@ -82,6 +84,52 @@ async fn bulk_reads_preserve_scheduler_inputs_and_filter_each_scope() {
     check_jobs(&mut tx, &fixture, &arch, &jobs).await;
     check_history(&mut tx, &arch).await;
     tx.rollback().await.expect("close read snapshot");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn scheduling_targets_read_yocto_roles_from_the_callers_snapshot() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut conn = pool.acquire().await.expect("acquire fixture connection");
+    let fixture = seed_targets(&mut conn).await;
+    drop(conn);
+    let arch = Arch::try_from("x86_64").expect("valid target architecture");
+    let mut reader = pool.begin().await.expect("begin scheduler snapshot");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *reader)
+        .await
+        .expect("configure a consistent read snapshot");
+    let original = list_scheduling_targets(&mut reader, &arch)
+        .await
+        .expect("read role-free targets");
+    assert_eq!(original.len(), 2);
+    assert!(original.iter().all(|target| target.yocto_role.is_none()));
+
+    let mut writer = pool.begin().await.expect("begin role installation");
+    install_role(&mut writer, fixture.project, YoctoRole::Composition)
+        .await
+        .expect("install composition role");
+    writer.commit().await.expect("commit role installation");
+
+    assert_eq!(
+        list_scheduling_targets(&mut reader, &arch)
+            .await
+            .expect("read pinned scheduling targets"),
+        original
+    );
+    reader.rollback().await.expect("close scheduler snapshot");
+
+    let mut conn = pool.acquire().await.expect("acquire fresh reader");
+    let targets = list_scheduling_targets(&mut conn, &arch)
+        .await
+        .expect("read current scheduling targets");
+    let mut expected = original;
+    for target in &mut expected {
+        target.yocto_role = Some(YoctoRole::Composition);
+    }
+    assert_eq!(targets, expected);
+    drop(conn);
     db.close().await;
 }
 

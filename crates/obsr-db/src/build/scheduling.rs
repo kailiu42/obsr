@@ -6,6 +6,7 @@ use obsr_model::types::{
     Arch, BlockMode, BuildOutcome, JobId, LinkedBuildMode, MultibuildName, PackageName,
     ProjectKind, ProjectName, Prp, RebuildMode, RepoName, Rev, SrcMd5, VRev, WaitReason,
 };
+use obsr_model::yocto::YoctoRole;
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
@@ -39,6 +40,8 @@ pub struct SchedulingTarget {
     pub project: ProjectName,
     /// Maintenance classification of the project.
     pub project_kind: ProjectKind,
+    /// Installed Yocto role of the project, if any.
+    pub yocto_role: Option<YoctoRole>,
     /// Repository storage shard of the owning project.
     pub repo_shard_id: i64,
     /// Name of the repository within the project.
@@ -218,12 +221,13 @@ pub async fn list_scheduling_targets(
     let targets = sqlx::query!(
         r#"SELECT repo.id AS repository_id, repo.name AS repository, repo.rebuild, repo.block,
                   repo.linkedbuild, project.id AS project_id, project.name AS project,
-                  project.kind AS project_kind, project.repo_shard_id,
+                  project.kind AS project_kind, project.repo_shard_id, yocto.role AS "yocto_role?",
                   ARRAY(SELECT arch FROM repository_architectures
                         WHERE repository_id = repo.id ORDER BY position) AS "architectures!"
            FROM repository_architectures ra
            JOIN repositories repo ON repo.id = ra.repository_id
            JOIN projects project ON project.id = repo.project_id
+           LEFT JOIN yocto_projects yocto ON yocto.project_id = project.id
            WHERE ra.arch = $1 AND project.deleted_at IS NULL
            ORDER BY repo.id"#,
         arch.as_str(),
@@ -272,6 +276,12 @@ pub async fn list_scheduling_targets(
                 project_id: row.project_id,
                 project: row.project.try_into()?,
                 project_kind: serde_json::from_value(row.project_kind.into())?,
+                yocto_role: row
+                    .yocto_role
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|_| BuildError::InvalidInput)?,
                 repo_shard_id: row.repo_shard_id,
                 repository: row.repository.try_into()?,
                 rebuild: row
