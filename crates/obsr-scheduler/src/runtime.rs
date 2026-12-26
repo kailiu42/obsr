@@ -13,11 +13,13 @@ use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, FailureStage, PgBu
 use obsr_db::build::prpa_state::{
     PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
 };
-use obsr_db::build::scheduling::{TargetJob, list_target_jobs};
+use obsr_db::build::scheduling::{SchedulingTarget, TargetJob, list_target_jobs};
 use obsr_db::build::{BuildError, SchedulerEpoch};
 use obsr_db::pool::Db;
 use obsr_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
+use obsr_db::yocto::tasks::parse_planner_hint;
 use obsr_model::types::{Arch, PackageCode, RepoStateCode};
+use obsr_model::yocto::YoctoRole;
 use obsr_storage_client::StorageClient;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -146,6 +148,7 @@ impl Scheduler {
         }
 
         let mut queue = Lookat::default();
+        let mut yocto_due = BTreeMap::new();
         enqueue_sweep(&state, &mut queue);
         let mut conflicts = ConflictStreaks::new();
         let origin = Instant::now();
@@ -167,6 +170,7 @@ impl Scheduler {
             report.update(&queue, &state, &buildavg);
             tokio::select! {
                 _ = poll.tick() => {
+                    enqueue_due_yocto(&mut yocto_due, &mut queue, origin.elapsed());
                     events_pending = true;
                     service_events_pending = true;
                     transfer_events_pending = true;
@@ -178,6 +182,7 @@ impl Scheduler {
                     let mut conn = pool.acquire().await?;
                     state.reload(&mut conn, &self.arch).await.context("reload scheduling targets")?;
                     conflicts.retain(|id| state.targets.contains_key(&id));
+                    yocto_due.retain(|&id, _| is_composition(&state, id));
                     checker.invalidate_links();
                     enqueue_sweep(&state, &mut queue);
                     checks_pending = true;
@@ -195,8 +200,12 @@ impl Scheduler {
                         transfer_events_pending = true;
                         yocto_events_pending = true;
                     }
-                    Some(Wakeup::Hint { topic: Topic::Dispatch, hint }) if hint == exhausted_hint => {
-                        exhausted_pending = true;
+                    Some(Wakeup::Hint { topic: Topic::Dispatch, hint }) => {
+                        if hint == exhausted_hint {
+                            exhausted_pending = true;
+                        } else if wake_yocto_hint(&state, &mut queue, &self.arch, &hint) {
+                            checks_pending = true;
+                        }
                     }
                     Some(Wakeup::Resync) => {
                         events_pending = true;
@@ -204,6 +213,8 @@ impl Scheduler {
                         transfer_events_pending = true;
                         yocto_events_pending = true;
                         exhausted_pending = true;
+                        wake_yocto_after_resync(&state, &mut queue);
+                        checks_pending = true;
                     }
                     None => anyhow::bail!("scheduler wakeup subscription closed"),
                     Some(_) => {}
@@ -211,6 +222,7 @@ impl Scheduler {
                 () = async {}, if events_pending => {
                     events_pending = events::process_batch(&consumer, epoch, &mut state, &mut queue, &checker, &mut buildavg).await?;
                     conflicts.retain(|id| state.targets.contains_key(&id));
+                    yocto_due.retain(|&id, _| is_composition(&state, id));
                     checks_pending = true;
                 }
                 () = async {}, if service_events_pending => {
@@ -234,21 +246,30 @@ impl Scheduler {
                         checks_pending = false;
                         continue;
                     };
+                    yocto_due.remove(&id);
                     let Some(target) = state.targets.get(&id) else {
                         continue;
                     };
                     report.update(&queue, &state, &buildavg);
                     let started = Instant::now();
-                    match yocto::check(pool, &self.storage, self.yocto.as_ref(), epoch, target).await {
+                    match self.check_yocto(epoch, target).await {
                         Ok(yocto::Check::Traditional) => {}
                         Ok(yocto::Check::SourceOnly) => continue,
-                        Ok(yocto::Check::Composition(update)) => {
+                        Ok(yocto::Check::Composition { update, next }) => {
                             if let Some(update) = update {
                                 state.set_state(id, update);
                             }
-                            // Recover terminal planner tasks even if no outbox hint arrives.
-                            queue.push(id, Priority::Low);
-                            queue.delay(id, origin.elapsed().as_secs() + YOCTO_RECOVERY.as_secs());
+                            match next {
+                                yocto::Recheck::Recover => {
+                                    queue.push(id, Priority::Low);
+                                    queue.delay(id, origin.elapsed().as_secs() + YOCTO_RECOVERY.as_secs());
+                                }
+                                yocto::Recheck::PollAfter(delay) => {
+                                    // Keep future polls out of the queue-age metric.
+                                    yocto_due.insert(id, origin.elapsed().saturating_add(delay));
+                                }
+                                yocto::Recheck::Idle => {}
+                            }
                             continue;
                         }
                         Err(error) => {
@@ -286,6 +307,7 @@ impl Scheduler {
                             if policy_changed {
                                 let mut conn = pool.acquire().await?;
                                 state.reload(&mut conn, &epoch.arch).await.context("reload stale publication inputs")?;
+                                yocto_due.retain(|&id, _| is_composition(&state, id));
                             }
                             if checked.created != 0 {
                                 score::refresh(pool, epoch).await.context("score new scheduling jobs")?;
@@ -325,6 +347,7 @@ impl Scheduler {
                             if matches!(retry, CheckRetry::Conflict(ConflictCause::Policy | ConflictCause::Snapshot)) {
                                 let mut conn = pool.acquire().await?;
                                 state.reload(&mut conn, &epoch.arch).await.context("reload scheduling targets after conflict")?;
+                                yocto_due.retain(|&id, _| is_composition(&state, id));
                             }
                             if state.targets.contains_key(&id) {
                                 retry.enqueue(&mut queue, id, origin.elapsed().as_secs());
@@ -332,6 +355,27 @@ impl Scheduler {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    async fn check_yocto(
+        &self,
+        epoch: &SchedulerEpoch,
+        target: &SchedulingTarget,
+    ) -> Result<yocto::Check> {
+        match target.yocto_role {
+            None => Ok(yocto::Check::Traditional),
+            Some(YoctoRole::Layer | YoctoRole::Bitbake) => Ok(yocto::Check::SourceOnly),
+            Some(YoctoRole::Composition) => {
+                yocto::check(
+                    self.db.pool(),
+                    &self.storage,
+                    self.yocto.as_ref(),
+                    epoch,
+                    target,
+                )
+                .await
             }
         }
     }
@@ -395,6 +439,42 @@ fn enqueue_sweep(state: &ArchState, queue: &mut Lookat) {
     for id in state.dependency_order() {
         queue.push(id, Priority::Low);
     }
+}
+
+fn is_composition(state: &ArchState, id: i64) -> bool {
+    state
+        .targets
+        .get(&id)
+        .is_some_and(|target| target.yocto_role == Some(YoctoRole::Composition))
+}
+
+fn wake_yocto_hint(state: &ArchState, queue: &mut Lookat, arch: &Arch, hint: &str) -> bool {
+    if let Some((hint_arch, id)) = parse_planner_hint(hint)
+        && hint_arch == arch.as_str()
+        && state.targets.contains_key(&id)
+    {
+        queue.wake(id, Priority::High);
+        return true;
+    }
+    false
+}
+
+fn wake_yocto_after_resync(state: &ArchState, queue: &mut Lookat) {
+    for (&id, target) in &state.targets {
+        if target.yocto_role == Some(YoctoRole::Composition) {
+            queue.wake(id, Priority::Low);
+        }
+    }
+}
+
+fn enqueue_due_yocto(due: &mut BTreeMap<i64, Duration>, queue: &mut Lookat, now: Duration) {
+    due.retain(|&id, ready| {
+        if *ready > now {
+            return true;
+        }
+        queue.push(id, Priority::Low);
+        false
+    });
 }
 
 async fn settle_exhausted(
@@ -750,7 +830,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration;
 
     use anyhow::Result;
@@ -760,18 +840,121 @@ mod tests {
     use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository};
     use obsr_db::testing::TestDb;
     use obsr_model::types::{MultibuildName, PackageCode};
+    use obsr_model::yocto::YoctoRole;
     use serde_json::json;
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
 
     use crate::conflict::{CheckConflict, ConflictCause, ConflictStreaks};
     use crate::status::SchedulerStatus;
+    use crate::yocto::Check;
 
     use super::fixtures::{Fixture, META, SRCMD5, empty_storage};
     use super::{
         ArchState, CheckRetry, Lookat, Priority, Scheduler, complete_check, empty_dirty_state,
-        settle_exhausted,
+        enqueue_due_yocto, settle_exhausted, wake_yocto_after_resync, wake_yocto_hint,
     };
+
+    #[test]
+    fn autorev_poll_joins_queue_only_when_due() {
+        let ready = Duration::from_secs(120);
+        let mut due = BTreeMap::from([(17, ready)]);
+        let mut queue = Lookat::default();
+
+        enqueue_due_yocto(&mut due, &mut queue, ready - Duration::from_millis(1));
+        assert!(queue.oldest_queued_at().is_none());
+        enqueue_due_yocto(&mut due, &mut queue, ready);
+        assert_eq!(queue.pop(0), Some(17));
+        enqueue_due_yocto(&mut due, &mut queue, ready);
+        assert_eq!(queue.pop(0), None);
+    }
+
+    #[tokio::test]
+    async fn yocto_hint_and_resync_wake_targets_from_recovery_delay() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let mut state = ArchState::default();
+        let mut conn = test.db().pool().acquire().await?;
+        let arch = &fixture.epoch.arch;
+        state.reload(&mut conn, arch).await?;
+        let id = fixture.target.repository_id;
+        let mut queue = Lookat::default();
+
+        wake_yocto_after_resync(&state, &mut queue);
+        assert_eq!(queue.pop(0), None, "traditional target is not woken");
+        state
+            .targets
+            .get_mut(&id)
+            .expect("fixture target")
+            .yocto_role = Some(YoctoRole::Composition);
+        queue.push(id, Priority::Low);
+        queue.delay(id, 10);
+        assert!(!wake_yocto_hint(
+            &state,
+            &mut queue,
+            arch,
+            &format!("yocto:aarch64:{id}")
+        ));
+        assert!(!wake_yocto_hint(
+            &state,
+            &mut queue,
+            arch,
+            &format!("yocto:{arch}:{}", id + 1)
+        ));
+        assert_eq!(queue.pop(0), None);
+        assert!(wake_yocto_hint(
+            &state,
+            &mut queue,
+            arch,
+            &format!("yocto:{arch}:{id}")
+        ));
+        assert_eq!(queue.len(Priority::High), 1);
+        assert_eq!(queue.pop(0), Some(id));
+
+        queue.push(id, Priority::Low);
+        queue.delay(id, 10);
+        wake_yocto_after_resync(&state, &mut queue);
+        assert_eq!(queue.pop(0), Some(id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn traditional_and_source_only_targets_bypass_yocto_database_access() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let temp = tempfile::tempdir()?;
+        let scheduler = Scheduler::new(
+            test.db().clone(),
+            empty_storage(temp.path())?,
+            fixture.epoch.arch.clone(),
+            temp.path().into(),
+            "test-scheduler".to_owned(),
+        );
+        let mut conn = test.db().pool().acquire().await?;
+        let mut state = ArchState::default();
+        state.reload(&mut conn, &fixture.epoch.arch).await?;
+        let target = state
+            .targets
+            .get_mut(&fixture.target.repository_id)
+            .expect("fixture target");
+        let epoch = fixture.epoch.clone();
+        drop(conn);
+        drop(fixture);
+        test.db().pool().close().await;
+
+        assert!(matches!(
+            scheduler.check_yocto(&epoch, target).await?,
+            Check::Traditional
+        ));
+        for role in [YoctoRole::Layer, YoctoRole::Bitbake] {
+            target.yocto_role = Some(role);
+            assert!(matches!(
+                scheduler.check_yocto(&epoch, target).await?,
+                Check::SourceOnly
+            ));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn status_reports_booting_running_and_standby_after_shutdown() -> Result<()> {

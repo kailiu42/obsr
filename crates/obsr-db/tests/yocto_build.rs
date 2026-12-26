@@ -18,7 +18,6 @@ use obsr_db::yocto::planning::{
     self, Input, InputAction, PlanReceipt, Reconcile, Snapshot, Version,
 };
 use obsr_db::yocto::plans::{self, PlanIndex};
-use obsr_db::yocto::projects;
 use obsr_db::yocto::results::{
     YoctoAppliedUnit, YoctoImport, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import,
     enqueue_wave, import_committed, job_units, reject_import, settle_lost, unit_results,
@@ -450,19 +449,12 @@ async fn composition_discovery_preserves_explicit_path_order() {
     .expect("seed a composition with explicit paths and a host system");
 
     let mut conn = f.pool().acquire().await.expect("acquire target reader");
-    let mut compositions = Vec::new();
-    for target in list_scheduling_targets(&mut conn, &f.target.arch)
+    let compositions: Vec<_> = list_scheduling_targets(&mut conn, &f.target.arch)
         .await
         .expect("discover targets for the scheduler architecture")
-    {
-        if projects::by_project(&mut conn, target.project_id)
-            .await
-            .expect("read target project role")
-            .is_some_and(|project| project.role == YoctoRole::Composition)
-        {
-            compositions.push(target);
-        }
-    }
+        .into_iter()
+        .filter(|target| target.yocto_role == Some(YoctoRole::Composition))
+        .collect();
     let [composition] = compositions.as_slice() else {
         panic!("only the configured composition belongs to the Yocto scheduler");
     };

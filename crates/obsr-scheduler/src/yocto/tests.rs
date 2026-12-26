@@ -121,7 +121,7 @@ impl Composition {
         &self,
         pool: &PgPool,
         epoch: &SchedulerEpoch,
-    ) -> Result<Option<PrpaStateUpdate>> {
+    ) -> Result<(Option<PrpaStateUpdate>, Recheck)> {
         match check(
             pool,
             &self.storage,
@@ -131,7 +131,7 @@ impl Composition {
         )
         .await?
         {
-            Check::Composition(update) => Ok(update),
+            Check::Composition { update, next } => Ok((update, next)),
             _ => anyhow::bail!("the composition must not run the traditional scheduler"),
         }
     }
@@ -184,37 +184,49 @@ async fn static_composition_resolves_once_then_does_not_poll() -> Result<()> {
     let fixture = Fixture::new(test.db()).await;
     let composition = Composition::new(pool, &fixture).await?;
 
-    let queued = composition
-        .check(pool, &fixture.epoch)
-        .await?
-        .context("queued resolve")?;
-    assert_eq!(queued.state, RepoStateCode::Scheduling);
-    assert!(composition.check(pool, &fixture.epoch).await?.is_none());
+    let (queued, next) = composition.check(pool, &fixture.epoch).await?;
+    assert_eq!(
+        queued.context("queued resolve")?.state,
+        RepoStateCode::Scheduling,
+    );
+    assert_eq!(next, Recheck::Recover);
+    assert_eq!(
+        composition.check(pool, &fixture.epoch).await?,
+        (None, Recheck::Recover),
+    );
     let resolved = complete(
         pool,
         TaskKind::Resolve,
         Completion::Succeeded(&json!({"schema_version": 1, "revisions": {}})),
     )
     .await?;
-    composition
-        .check(pool, &fixture.epoch)
-        .await?
-        .context("queued plan")?;
+    let (queued, next) = composition.check(pool, &fixture.epoch).await?;
+    assert_eq!(
+        queued.context("queued plan")?.state,
+        RepoStateCode::Scheduling,
+    );
+    assert_eq!(next, Recheck::Recover);
+    assert_eq!(
+        composition.check(pool, &fixture.epoch).await?,
+        (None, Recheck::Recover),
+    );
     let failed = complete(
         pool,
         TaskKind::Plan,
         Completion::Failed(&json!({"code": "missing_provider", "message": "virtual/kernel"})),
     )
     .await?;
-    let installed = composition
-        .check(pool, &fixture.epoch)
-        .await?
-        .context("installed plan result")?;
+    let (installed, next) = composition.check(pool, &fixture.epoch).await?;
+    let installed = installed.context("installed plan result")?;
     assert_eq!(installed.state, RepoStateCode::from("unresolvable"));
+    assert_eq!(next, Recheck::Recover);
     age_receipt(pool, resolved.lease.task_id).await?;
 
     for _ in 0..2 {
-        assert!(composition.check(pool, &fixture.epoch).await?.is_none());
+        assert_eq!(
+            composition.check(pool, &fixture.epoch).await?,
+            (None, Recheck::Idle),
+        );
     }
     let state = composition.snapshot(pool).await?;
     assert!(
@@ -241,6 +253,58 @@ async fn static_composition_resolves_once_then_does_not_poll() -> Result<()> {
 }
 
 #[tokio::test]
+async fn unusable_composition_is_idle_and_failed_resolve_recovers_once() -> Result<()> {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let fixture = Fixture::new(test.db()).await;
+    let mut composition = Composition::new(pool, &fixture).await?;
+
+    let result = check(
+        pool,
+        &composition.storage,
+        None,
+        &fixture.epoch,
+        &composition.target,
+    )
+    .await?;
+    let Check::Composition {
+        update: Some(update),
+        next: Recheck::Idle,
+    } = result
+    else {
+        anyhow::bail!("a composition without planner options must publish a failure and go idle");
+    };
+    assert_eq!(update.state, RepoStateCode::Broken);
+
+    composition.options.autorev_interval = Duration::ZERO;
+    assert_eq!(
+        composition.check(pool, &fixture.epoch).await?.1,
+        Recheck::Recover,
+    );
+    let failed = complete(
+        pool,
+        TaskKind::Resolve,
+        Completion::Failed(&json!({"code": "missing_provider"})),
+    )
+    .await?;
+    let (update, next) = composition.check(pool, &fixture.epoch).await?;
+    assert_eq!(
+        update.context("consumed failed resolve")?.state,
+        RepoStateCode::from("unresolvable"),
+    );
+    assert_eq!(next, Recheck::Recover);
+
+    age_receipt(pool, failed.lease.task_id).await?;
+    assert_eq!(
+        composition.check(pool, &fixture.epoch).await?,
+        (None, Recheck::Idle),
+    );
+    drop(fixture);
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_receipt() -> Result<()>
 {
     let test = TestDb::start().await;
@@ -252,11 +316,13 @@ async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_rec
     composition
         .check(pool, &fixture.epoch)
         .await?
+        .0
         .context("queued resolve")?;
     let initial = complete(pool, TaskKind::Resolve, Completion::Succeeded(&original)).await?;
     composition
         .check(pool, &fixture.epoch)
         .await?
+        .0
         .context("queued first plan")?;
     complete(
         pool,
@@ -267,17 +333,31 @@ async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_rec
     composition
         .check(pool, &fixture.epoch)
         .await?
+        .0
         .context("installed first plan result")?;
     let before = composition.snapshot(pool).await?;
     let published = composition.status(pool).await?;
     assert_eq!(published.content.state, RepoStateCode::from("unresolvable"));
 
     age_receipt(pool, initial.lease.task_id).await?;
-    assert!(composition.check(pool, &fixture.epoch).await?.is_none());
+    assert_eq!(
+        composition.check(pool, &fixture.epoch).await?,
+        (None, Recheck::Recover),
+    );
     let repeated = complete(pool, TaskKind::Resolve, Completion::Succeeded(&original)).await?;
     assert_ne!(repeated.lease.task_id, initial.lease.task_id);
-    assert!(composition.check(pool, &fixture.epoch).await?.is_none());
-    assert!(composition.check(pool, &fixture.epoch).await?.is_none());
+    assert_eq!(
+        composition.check(pool, &fixture.epoch).await?,
+        (None, Recheck::Recover),
+        "an unchanged receipt was still consumed",
+    );
+    let (update, next) = composition.check(pool, &fixture.epoch).await?;
+    assert!(update.is_none());
+    assert!(matches!(
+        next,
+        Recheck::PollAfter(remaining)
+            if !remaining.is_zero() && remaining <= composition.options.autorev_interval
+    ));
     let unchanged = composition.snapshot(pool).await?;
     assert_eq!(unchanged.state, before.state);
     assert_eq!(unchanged.effective, before.effective);
@@ -289,7 +369,10 @@ async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_rec
     assert_eq!(composition.status(pool).await?, published);
 
     age_receipt(pool, repeated.lease.task_id).await?;
-    assert!(composition.check(pool, &fixture.epoch).await?.is_none());
+    assert_eq!(
+        composition.check(pool, &fixture.epoch).await?,
+        (None, Recheck::Recover),
+    );
     let changed = json!({"schema_version": 1, "revisions": {"linux-yocto": NEXT_REVISION}});
     let polled = complete(pool, TaskKind::Resolve, Completion::Succeeded(&changed)).await?;
     let observed = composition.snapshot(pool).await?;
@@ -332,6 +415,7 @@ async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_rec
         Some(observed.clone()),
         action,
         None,
+        None,
     )
     .await
     .err()
@@ -343,12 +427,31 @@ async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_rec
     assert_eq!(composition.snapshot(pool).await?, observed);
     assert_eq!(composition.status(pool).await?, published);
 
-    let scheduling = composition
-        .check(pool, &successor.epoch)
-        .await?
-        .context("queued changed plan from persisted receipt")?;
+    let (scheduling, next) = composition.check(pool, &successor.epoch).await?;
+    let scheduling = scheduling.context("queued changed plan from persisted receipt")?;
     assert_eq!(scheduling.state, RepoStateCode::Scheduling);
-    assert!(composition.check(pool, &successor.epoch).await?.is_none());
+    assert_eq!(next, Recheck::Recover);
+    let stale = reconcile(
+        pool,
+        &successor.epoch,
+        &composition.target,
+        Some(observed),
+        action,
+        None,
+        None,
+    )
+    .await?;
+    assert!(matches!(
+        stale,
+        Check::Composition {
+            update: None,
+            next: Recheck::Recover,
+        },
+    ));
+    assert_eq!(
+        composition.check(pool, &successor.epoch).await?,
+        (None, Recheck::Recover),
+    );
     let after = composition.snapshot(pool).await?;
     assert_eq!(
         after.state.requested_generation,
@@ -375,14 +478,19 @@ async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_rec
 }
 
 #[test]
-fn poll_deadline_handles_disabled_polling_clock_skew_and_overflow() {
+fn poll_deadline_uses_remaining_time_and_handles_clock_skew_and_overflow() -> Result<()> {
     let interval = Duration::from_secs(60);
-    assert!(!poll_due(100, 159, interval));
-    assert!(poll_due(100, 160, interval));
-    assert!(!poll_due(100, 99, interval));
-    assert!(!poll_due(i64::MIN, i64::MAX, Duration::ZERO));
-    assert!(poll_due(i64::MIN, i64::MAX, interval));
-    assert!(!poll_due(i64::MAX, i64::MIN, interval));
+    let now = OffsetDateTime::from_unix_timestamp(159)? + time::Duration::milliseconds(250);
+    assert_eq!(
+        poll_remaining(100, now, interval),
+        Duration::from_millis(750),
+    );
+    let now = OffsetDateTime::from_unix_timestamp(160)?;
+    assert_eq!(poll_remaining(100, now, interval), Duration::ZERO);
+    assert_eq!(poll_remaining(161, now, interval), Duration::from_secs(61));
+    assert_eq!(poll_remaining(i64::MIN, now, interval), Duration::ZERO);
+    assert_eq!(poll_remaining(i64::MAX, now, Duration::MAX), Duration::MAX);
+    Ok(())
 }
 
 #[test]
@@ -437,6 +545,13 @@ async fn planner_recovery_installs_validated_units_once_and_rejects_a_late_attem
 
     let mut tx = pool.begin().await?;
     let crashed = claim(&mut tx, TaskKind::Plan).await?;
+    tx.commit().await?;
+    assert_eq!(
+        composition.check(pool, &fixture.epoch).await?,
+        (None, Recheck::Recover),
+    );
+
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE yocto_tasks SET lease_expires_at = clock_timestamp() - interval '1 second'
          WHERE id = $1",
@@ -481,7 +596,7 @@ async fn planner_recovery_installs_validated_units_once_and_rejects_a_late_attem
     }]});
     let validated = parse_plan(&serde_json::to_vec(&report)?, &context)?;
     for _ in 0..2 {
-        install(
+        let result = install(
             pool.begin().await?,
             &fixture.epoch,
             &composition.target,
@@ -490,6 +605,13 @@ async fn planner_recovery_installs_validated_units_once_and_rejects_a_late_attem
             &validated,
         )
         .await?;
+        assert!(matches!(
+            result,
+            Check::Composition {
+                update: Some(_),
+                next: Recheck::Recover,
+            },
+        ));
     }
     let installed = composition.snapshot(pool).await?;
     let plan = installed.current_plan.context("plan installed")?;

@@ -21,7 +21,7 @@ use obsr_model::events::{
     RepoScanV1, RepoWipeV1, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
 };
 use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
-use obsr_model::yocto::YoctoConfig;
+use obsr_model::yocto::{YoctoConfig, YoctoRole};
 use sqlx::{Connection as _, PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
 
@@ -281,7 +281,11 @@ async fn process<const N: usize>(
             dirty.retain(|id| state.targets.contains_key(id));
             dirty.extend(project_changes(state, &changed_projects));
             for &id in &dirty {
-                queue.push(id, Priority::High);
+                if state.targets[&id].yocto_role == Some(YoctoRole::Composition) {
+                    queue.wake(id, Priority::High);
+                } else {
+                    queue.push(id, Priority::High);
+                }
             }
         }
         for event in decoded {
@@ -535,14 +539,14 @@ async fn apply(
                 .collect();
             for id in ids {
                 let target = &state.targets[&id];
-                if let Some(project) =
-                    obsr_db::yocto::projects::by_project(tx, target.project_id).await?
-                {
-                    if project.role == obsr_model::yocto::YoctoRole::Composition {
+                match target.yocto_role {
+                    Some(YoctoRole::Composition) => {
                         obsr_db::yocto::plans::request(tx, &target.target).await?;
                         queue.wake(id, Priority::High);
+                        continue;
                     }
-                    continue;
+                    Some(YoctoRole::Layer | YoctoRole::Bitbake) => continue,
+                    None => {}
                 }
                 queue.push(id, Priority::High);
                 dirty.insert(id);

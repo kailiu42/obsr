@@ -9,9 +9,11 @@ use obsr_db::yocto::domains::{
     DomainError, ancestors, create_domain, delete, domain_by_name, list, set_parent, set_quota,
 };
 use obsr_db::yocto::projects;
+use obsr_model::events::{Event, EventPayload, ProjectChange, ProjectChangedV1};
 use obsr_model::scm::CredentialScope;
+use obsr_model::types::ProjectName;
 use obsr_model::yocto::YoctoRole;
-use sqlx::{PgPool, PgTransaction};
+use sqlx::{PgConnection, PgPool, PgTransaction};
 
 #[tokio::test]
 async fn domains_have_no_default_and_report_ancestors_nearest_first() {
@@ -99,14 +101,7 @@ async fn administration_lists_direct_project_counts_and_preserves_project_refere
     let fixture = TestDb::start().await;
     let pool = fixture.db().pool();
     let mut tx = pool.begin().await.expect("begin domain setup");
-    sqlx::query(
-        "INSERT INTO storage_shards (kind, name, internal_url, external_url, is_default)
-         VALUES ('src', 'default', 'http://src.test', 'https://src.test', true),
-                ('repo', 'default', 'http://repo.test', 'https://repo.test', true)",
-    )
-    .execute(&mut *tx)
-    .await
-    .expect("seed default shards");
+    seed_default_shards(&mut tx).await;
     let parent = create_domain(&mut tx, "parent", None)
         .await
         .expect("register parent");
@@ -231,6 +226,90 @@ async fn administration_lists_direct_project_counts_and_preserves_project_refere
 }
 
 #[tokio::test]
+async fn role_and_domain_changes_append_transactional_project_metadata_events() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut setup = pool.begin().await.expect("begin project setup");
+    seed_default_shards(&mut setup).await;
+    let name: ProjectName = "Composition".parse().expect("valid project name");
+    let project = PgProjects
+        .create(&mut setup, &name)
+        .await
+        .expect("create project")
+        .id;
+    let domain = domain_id(&mut setup, "trusted").await;
+    setup.commit().await.expect("commit project setup");
+
+    let mut tx = pool.begin().await.expect("begin rolled-back settings edit");
+    projects::install_role(&mut tx, project, YoctoRole::Composition)
+        .await
+        .expect("install role");
+    projects::set_domain(&mut tx, project, Some(domain))
+        .await
+        .expect("assign domain");
+    let mut observer = pool.acquire().await.expect("acquire outbox observer");
+    assert!(project_events(&mut observer).await.is_empty());
+    tx.rollback()
+        .await
+        .expect("roll back role and domain edits");
+    assert!(project_events(&mut observer).await.is_empty());
+    assert!(
+        projects::by_project(&mut observer, project)
+            .await
+            .expect("read rolled-back settings")
+            .is_none()
+    );
+
+    let event = Event::ProjectChangedV1(ProjectChangedV1::new(name, ProjectChange::Meta));
+    let expected = [event.clone(), event.clone(), event];
+    let mut tx = pool.begin().await.expect("begin role installation");
+    let installed = projects::install_role(&mut tx, project, YoctoRole::Composition)
+        .await
+        .expect("install role");
+    assert_eq!(
+        projects::install_role(&mut tx, project, YoctoRole::Composition)
+            .await
+            .expect("repeat installation"),
+        installed
+    );
+    assert_eq!(
+        projects::set_domain(&mut tx, project, None)
+            .await
+            .expect("clear an unassigned domain"),
+        installed
+    );
+    tx.commit().await.expect("commit role installation");
+    assert_eq!(project_events(&mut observer).await, expected[..1]);
+
+    let mut tx = pool.begin().await.expect("begin domain assignment");
+    let assigned = projects::set_domain(&mut tx, project, Some(domain))
+        .await
+        .expect("assign a domain");
+    assert_eq!(assigned.domain_id, Some(domain));
+    assert_eq!(
+        projects::set_domain(&mut tx, project, Some(domain))
+            .await
+            .expect("repeat an existing assignment"),
+        assigned
+    );
+    tx.commit().await.expect("commit domain assignment");
+    assert_eq!(project_events(&mut observer).await, expected[..2]);
+
+    let mut tx = pool.begin().await.expect("begin domain clear");
+    assert_eq!(
+        projects::set_domain(&mut tx, project, None)
+            .await
+            .expect("clear domain")
+            .domain_id,
+        None
+    );
+    tx.commit().await.expect("commit domain clear");
+    assert_eq!(project_events(&mut observer).await, expected);
+    drop(observer);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn domain_parent_edits_reject_self_and_multilevel_cycles() {
     let fixture = TestDb::start().await;
     let pool = fixture.db().pool();
@@ -316,11 +395,41 @@ async fn concurrent_mutual_parent_changes_cannot_both_commit() {
     fixture.close().await;
 }
 
+async fn seed_default_shards(conn: &mut PgConnection) {
+    sqlx::query(
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url, is_default)
+         VALUES ('src', 'default', 'http://src.test', 'https://src.test', true),
+                ('repo', 'default', 'http://repo.test', 'https://repo.test', true)",
+    )
+    .execute(conn)
+    .await
+    .expect("seed default shards");
+}
+
 async fn domain_id(tx: &mut PgTransaction<'_>, name: &str) -> i64 {
     create_domain(tx, name, None)
         .await
         .expect("register fixture domain")
         .id
+}
+
+async fn project_events(conn: &mut PgConnection) -> Vec<Event> {
+    let rows: Vec<(i16, serde_json::Value)> =
+        sqlx::query_as("SELECT version, payload FROM events WHERE kind = $1 ORDER BY id")
+            .bind(ProjectChangedV1::TYPE)
+            .fetch_all(conn)
+            .await
+            .expect("read project events");
+    rows.into_iter()
+        .map(|(version, payload)| {
+            Event::decode(
+                ProjectChangedV1::TYPE,
+                u16::try_from(version).expect("valid event version"),
+                payload,
+            )
+            .expect("decode project event")
+        })
+        .collect()
 }
 
 async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {

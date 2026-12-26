@@ -1,10 +1,12 @@
 //! Yocto role installation and trust-domain assignment for live projects.
 
+use obsr_model::events::{EventPayload, ProjectChange, ProjectChangedV1};
 use obsr_model::types::ProjectName;
 use obsr_model::yocto::YoctoRole;
 use sqlx::{PgConnection, PgTransaction};
 
 use super::domains::DomainError;
+use crate::events::{self, NewEvent};
 use crate::source::scm::{find_source, queue::ScmError};
 
 /// The Yocto settings for a live OBS project.
@@ -52,6 +54,9 @@ pub enum YoctoProjectError {
     /// The existing SCM registration could not be read.
     #[error(transparent)]
     Scm(#[from] ScmError),
+    /// The project change event could not be encoded.
+    #[error(transparent)]
+    Event(#[from] serde_json::Error),
     /// A database operation failed.
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -83,6 +88,7 @@ impl TryFrom<ProjectRow> for YoctoProject {
 
 /// Installs a role on a live project that has no live packages.
 ///
+/// A first installation also appends a project metadata change event in `tx`.
 /// Repeating an already installed role is idempotent, including after a sync.
 ///
 /// # Errors
@@ -96,7 +102,7 @@ pub async fn install_role(
     role: YoctoRole,
 ) -> Result<YoctoProject, YoctoProjectError> {
     require_read_committed(tx).await?;
-    lock_live(tx, project_id).await?;
+    let project_name = lock_live(tx, project_id).await?;
     if let Some(project) = by_project(tx, project_id).await? {
         return if project.role == role {
             Ok(project)
@@ -124,7 +130,9 @@ pub async fn install_role(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(YoctoProjectError::LivePackages)?;
-    project.try_into()
+    let project = project.try_into()?;
+    append_metadata_change(tx, project_name).await?;
+    Ok(project)
 }
 
 /// Reads the Yocto settings of a live project, if installed.
@@ -150,6 +158,8 @@ pub async fn by_project(
 
 /// Assigns or clears the trust domain of a live Yocto project.
 ///
+/// A changed assignment also appends a project metadata change event in `tx`.
+///
 /// # Errors
 ///
 /// Requires READ COMMITTED and a live project with an installed role. A
@@ -160,17 +170,43 @@ pub async fn set_domain(
     domain_id: Option<i64>,
 ) -> Result<YoctoProject, YoctoProjectError> {
     require_read_committed(tx).await?;
-    lock_live(tx, project_id).await?;
-    sqlx::query_as::<_, ProjectRow>(
-        "UPDATE yocto_projects SET domain_id = $2 WHERE project_id = $1
+    let project_name = lock_live(tx, project_id).await?;
+    let changed = sqlx::query_as::<_, ProjectRow>(
+        "UPDATE yocto_projects SET domain_id = $2
+         WHERE project_id = $1 AND domain_id IS DISTINCT FROM $2
          RETURNING project_id, role, domain_id, current_snapshot_id",
     )
     .bind(project_id)
     .bind(domain_id)
     .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(YoctoProjectError::NoRole)?
-    .try_into()
+    .await?;
+    if let Some(project) = changed {
+        let project = project.try_into()?;
+        append_metadata_change(tx, project_name).await?;
+        Ok(project)
+    } else {
+        by_project(tx, project_id)
+            .await?
+            .ok_or(YoctoProjectError::NoRole)
+    }
+}
+
+async fn append_metadata_change(
+    tx: &mut PgTransaction<'_>,
+    project: ProjectName,
+) -> Result<(), YoctoProjectError> {
+    let payload = serde_json::to_value(ProjectChangedV1::new(project, ProjectChange::Meta))?;
+    events::append(
+        tx,
+        &NewEvent {
+            kind: ProjectChangedV1::TYPE,
+            version: i16::try_from(ProjectChangedV1::VERSION)
+                .map_err(|_| YoctoProjectError::InvalidStoredValue)?,
+            payload: &payload,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// Checks a live composition's domain visibility of a live layer or BitBake project.

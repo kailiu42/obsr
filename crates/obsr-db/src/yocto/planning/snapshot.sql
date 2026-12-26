@@ -23,6 +23,7 @@ SELECT t.requested_generation, t.settle_seq, t.current_plan_id,
                               'output', ready.output)
        END AS ready_plan,
        recent.id AS latest_plan_task_id,
+       COALESCE(recent.state IN ('pending', 'running'), false) AS plan_active,
        active.id AS active_resolve_id,
        CASE WHEN $3 AND active.id IS NOT NULL THEN
            jsonb_build_object('task_id', active.id, 'attempt', active.attempt, 'state', active.state,
@@ -40,7 +41,7 @@ LEFT JOIN yocto_contexts desired ON desired.id = c.desired_context_id
 LEFT JOIN yocto_plans p ON p.id = t.current_plan_id
 LEFT JOIN yocto_contexts installed ON installed.id = p.context_id
 LEFT JOIN LATERAL (
-    SELECT q.id, q.context_id, q.generation, q.settled_at FROM yocto_tasks q
+    SELECT q.id, q.context_id, q.generation, q.settled_at, q.state FROM yocto_tasks q
     WHERE q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'plan'
     ORDER BY q.id DESC LIMIT 1
 ) recent ON true
