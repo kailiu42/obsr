@@ -145,7 +145,10 @@ fn lease_for(job: &ManagedJob) -> TaskLease {
 
 async fn live(pool: &PgPool, lease: TaskLease) -> Result<Option<LeasedTask>> {
     let mut tx = pool.begin().await?;
-    match tasks::lock_lease(&mut tx, lease).await {
+    let locked = tasks::lock_lease(&mut tx, lease).await;
+    // Release any row lock before returning; dropping the transaction defers rollback.
+    tx.rollback().await?;
+    match locked {
         Ok(claim) if claim.kind == TaskKind::Plan => Ok(Some(claim)),
         Ok(_) | Err(TaskError::LeaseLost) => Ok(None),
         Err(error) => Err(error.into()),
