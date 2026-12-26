@@ -31,13 +31,13 @@ use rustix::{
         mount_remount, unmount,
     },
     net::sockopt::{Timeout, set_socket_timeout},
-    process::{geteuid, getuid, setsid},
+    process::{Resource, geteuid, getrlimit, getuid, setrlimit, setsid},
     system::{RebootCommand, reboot},
 };
 
 use super::{
-    Outputs, StartContext, isolation, read_local_start, run_session, terminal, terminal_deadline,
-    terminal_exit,
+    ALPINE_NOFILE, Outputs, StartContext, isolation, read_local_start, run_session, terminal,
+    terminal_deadline, terminal_exit,
 };
 use crate::{
     core::{Budget, TrustedProfile},
@@ -52,6 +52,7 @@ const GUEST_RUNNER: &str = "/obsr/runner";
 const MODPROBE: &str = "/obsr/modprobe";
 const MKFS_EXT4: &str = "/obsr/mkfs.ext4";
 const TOOL_HELPER: &str = "--obsr-build-tool";
+pub(super) const ALPINE_TOOL_HELPER: &str = "--obsr-build-alpine-tool";
 pub(super) const PTY_HELPER: &str = "--obsr-build-pty";
 const TOOL_READY: u8 = 1;
 const BOOT_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,10 +107,16 @@ pub(super) enum ToolLauncher {
 }
 
 impl ToolLauncher {
-    pub(super) fn wrap(&self, command: &Command) -> Option<Command> {
-        match self {
-            Self::Direct => None,
-            Self::Guest(_) => Some(Self::wrap_as(GUEST_RUNNER, command, TOOL_HELPER)),
+    pub(super) fn wrap(&self, command: &Command, alpine: bool) -> Option<Command> {
+        match (self, alpine) {
+            (Self::Direct, false) => None,
+            (Self::Direct, true) => {
+                Some(Self::wrap_as("/proc/self/exe", command, ALPINE_TOOL_HELPER))
+            }
+            (Self::Guest(_), false) => Some(Self::wrap_as(GUEST_RUNNER, command, TOOL_HELPER)),
+            (Self::Guest(_), true) => {
+                Some(Self::wrap_as(GUEST_RUNNER, command, ALPINE_TOOL_HELPER))
+            }
         }
     }
 
@@ -159,7 +166,7 @@ fn exec_build_tool() -> Result<std::convert::Infallible> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().context("expected the guest build tool mode")?;
     ensure!(
-        mode == TOOL_HELPER || mode == PTY_HELPER,
+        mode == TOOL_HELPER || mode == ALPINE_TOOL_HELPER || mode == PTY_HELPER,
         "invalid helper mode"
     );
     let program = args.next().context("missing guest build tool path")?;
@@ -179,9 +186,22 @@ fn exec_build_tool() -> Result<std::convert::Infallible> {
     command.args(args);
     if mode == PTY_HELPER {
         exec_pty(command)
+    } else if mode == ALPINE_TOOL_HELPER {
+        exec_alpine_tool(&mut command)
     } else {
         Err(command.stdin(Stdio::null()).exec().into())
     }
+}
+
+pub(super) fn exec_alpine_tool(command: &mut Command) -> Result<std::convert::Infallible> {
+    ensure!(
+        std::process::id() != 1 && Path::new(command.get_program()).is_absolute(),
+        "Alpine tool helper requires a child and an absolute executable"
+    );
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = Some(ALPINE_NOFILE);
+    setrlimit(Resource::Nofile, limit).context("set Alpine tool nofile limit")?;
+    Err(command.stdin(Stdio::null()).exec().into())
 }
 
 pub(super) fn exec_pty(mut command: Command) -> Result<std::convert::Infallible> {

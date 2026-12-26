@@ -36,7 +36,7 @@ pub(super) const DEVICES: [(&str, u32, u32); 5] = [
 ];
 
 pub(super) fn link_process_descriptors(root: &Path) -> Result<()> {
-    // Bash process substitution in makepkg needs /dev/fd. Its target is
+    // Package shell tools use /dev/fd for process substitution. Its target is
     // always the private PID namespace's read-only proc mount.
     let link = root.join("dev/fd");
     let target = Path::new("/proc/self/fd");

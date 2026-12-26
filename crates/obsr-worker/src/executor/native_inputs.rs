@@ -73,6 +73,7 @@ pub(crate) fn build(
         v1::RecipeFormat::Rpm => (RecipeType::Spec, b"rpm"),
         v1::RecipeFormat::Debian => (RecipeType::Dsc, b"deb"),
         v1::RecipeFormat::Arch => (RecipeType::Arch, b"arch"),
+        v1::RecipeFormat::Alpine => (RecipeType::Apk, b"apk"),
         _ => bail!("unsupported native recipe format"),
     };
     ensure!(
@@ -469,6 +470,7 @@ fn options(
         v1::RecipeFormat::Rpm => b"buildengine.spec",
         v1::RecipeFormat::Debian => b"buildengine.dsc",
         v1::RecipeFormat::Arch => b"buildengine.arch",
+        v1::RecipeFormat::Alpine => b"buildengine.apk",
         _ => bail!("unsupported native recipe format"),
     };
     if let Some(warning) = config.warnings.first() {

@@ -33,9 +33,9 @@ use obsr_proto::builder::{
     },
 };
 use rustix::{
-    fs::{Gid, Mode, OFlags, Uid, chown, fcntl_getfl, fcntl_setfl, open, openat, syncfs},
+    fs::{Gid, Mode, OFlags, Uid, chown, fcntl_getfl, fcntl_setfl, open, openat, statfs, syncfs},
     io::fcntl_dupfd_cloexec,
-    process::{DumpableBehavior, set_dumpable_behavior},
+    process::{DumpableBehavior, Resource, getrlimit, set_dumpable_behavior},
 };
 use sha2::{Digest, Sha256};
 
@@ -45,6 +45,7 @@ use crate::{
     local::{LocalMode, LocalStart, RootStamp},
 };
 
+mod alpine;
 mod arch;
 #[doc(hidden)]
 pub mod archive;
@@ -92,6 +93,25 @@ const BUILD_UID: u32 = 399;
 const BUILD_GID: u32 = 399;
 const IO_BUFFER: usize = 32 * 1024;
 const ROOT_STAMP: &str = ".obsr-installed-root";
+const ALPINE_NOFILE: u64 = 1024;
+
+/// Exercise the APK v2 reader and bounded bootstrap extractor.
+///
+/// # Errors
+/// Rejects invalid APK framing, metadata or payload.
+#[doc(hidden)]
+pub fn fuzz_apk_archive(input: &[u8], root: &File, limits: archive::ArchiveLimits) -> Result<()> {
+    alpine::package::fuzz_archive(input, root, limits)
+}
+
+/// Exercise the pure APK v2 package metadata parser.
+///
+/// # Errors
+/// Rejects malformed UTF-8 or APK metadata.
+#[doc(hidden)]
+pub fn fuzz_apk_pkginfo(input: &[u8]) -> Result<()> {
+    crate::core::alpine::parse_pkginfo(std::str::from_utf8(input)?).map(|_| ())
+}
 
 /// Execute a single framed Start as PID 1 in a disposable OCI container.
 ///
@@ -229,6 +249,10 @@ pub fn dispatch_container_tool() -> Result<()> {
             let mut command = Command::new(program);
             command.args(args);
             guest::exec_pty(command).map(|never| match never {})
+        }
+        Some(arg) if arg == guest::ALPINE_TOOL_HELPER => {
+            let program = args.next().context("missing Alpine build tool path")?;
+            guest::exec_alpine_tool(Command::new(program).args(args)).map(|never| match never {})
         }
         Some(arg) if arg == pod::PROBE_ARG => pod::exec_capability_probe(args),
         _ => Ok(()),
@@ -464,9 +488,13 @@ fn run_session(
             heartbeat_interval,
         )
     };
-    let arch_install = spec.spec().format() == RecipeFormat::Arch && mode != Some(LocalMode::Build);
+    let format = spec.spec().format();
+    let arch_install = format == RecipeFormat::Arch && mode != Some(LocalMode::Build);
     let launcher =
         match preflight(spec.budget(), arch_install, &mut progress).and_then(|launcher| {
+            if format == RecipeFormat::Alpine {
+                alpine_preflight(root)?;
+            }
             progress()?;
             Ok(launcher)
         }) {
@@ -535,12 +563,12 @@ fn run_session(
             }
             Err(error) => return Err(error).context("create runtime lock directory"),
         }
-        if spec.spec().format() == RecipeFormat::Arch {
+        if matches!(format, RecipeFormat::Arch | RecipeFormat::Alpine) {
             isolation::link_process_descriptors(root)?;
         }
         context.materialize(mode)?;
         if mode != Some(LocalMode::Build) {
-            match spec.spec().format() {
+            match format {
                 RecipeFormat::Rpm => rpm::install(&mut context)?,
                 RecipeFormat::Debian => debian::install(&mut context)?,
                 RecipeFormat::Arch => {
@@ -551,6 +579,7 @@ fn run_session(
                     caps.set_current().context("drop Arch install capability")?;
                     installed?;
                 }
+                RecipeFormat::Alpine => alpine::install::install(&mut context)?,
                 _ => unreachable!("validated recipe format"),
             }
         }
@@ -558,22 +587,31 @@ fn run_session(
             context.prepare_identity()?;
             return context.end_phase();
         }
-        match spec.spec().format() {
-            RecipeFormat::Rpm => rpm::build(&mut context)?,
+        let alpine_expected = match format {
+            RecipeFormat::Rpm => {
+                rpm::build(&mut context)?;
+                None
+            }
             RecipeFormat::Debian => {
                 // Do not give package installation scripts a writable copy of
                 // the verified recipe or its attachments.
                 context.materialize_sources(&["SOURCES", "DEBS"])?;
                 debian::build(&mut context)?;
+                None
             }
             RecipeFormat::Arch => {
                 context.materialize_sources(&["SOURCES", "ARCHPKGS"])?;
                 arch::build(&mut context)?;
+                None
+            }
+            RecipeFormat::Alpine => {
+                context.materialize_sources(&["SOURCES", "APKS"])?;
+                Some(alpine::build(&mut context)?)
             }
             _ => unreachable!("validated recipe format"),
-        }
+        };
         context.phase(Phase::Collect)?;
-        let manifest = outputs::collect(&mut context, &credits)?;
+        let manifest = outputs::collect(&mut context, &credits, alpine_expected.as_ref())?;
         state.verified()?;
         context.phase(Phase::Finish)?;
         context.end_phase()?;
@@ -593,10 +631,22 @@ fn run_session(
                 logged?;
             }
         }
-        Outcome::try_from(context.report.outcome)
-            .ok()
-            .filter(|outcome| *outcome != Outcome::Unspecified)
-            .unwrap_or(Outcome::InfrastructureFailure)
+        if format == RecipeFormat::Alpine
+            && error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(libc::ENOSPC)
+                    || cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOSPC)
+            })
+        {
+            Outcome::Capacity
+        } else {
+            Outcome::try_from(context.report.outcome)
+                .ok()
+                .filter(|outcome| *outcome != Outcome::Unspecified)
+                .unwrap_or(Outcome::InfrastructureFailure)
+        }
     } else {
         Outcome::Success
     };
@@ -641,6 +691,23 @@ fn run_session(
     context.wire.send(Body::Finished(Finished {
         report: Some(context.report),
     }))?;
+    Ok(())
+}
+
+fn alpine_preflight(root: &Path) -> Result<()> {
+    // Follow the already authenticated root mount; temporary /run and /dev
+    // mounts are not the filesystem on which apk installs its database.
+    let kind = statfs(root)?.f_type as u32;
+    ensure!(
+        matches!(kind, 0xef53 | 0x5846_5342 | 0x9123_683e),
+        "native Alpine requires a block-backed ext4, XFS or Btrfs root"
+    );
+    ensure!(
+        getrlimit(Resource::Nofile)
+            .maximum
+            .is_none_or(|max| max >= ALPINE_NOFILE),
+        "native Alpine requires a hard nofile limit of at least {ALPINE_NOFILE}"
+    );
     Ok(())
 }
 
@@ -1164,7 +1231,8 @@ impl Context<'_> {
             .get_envs()
             .map(|(name, value)| (name.to_owned(), value.map(ToOwned::to_owned)))
             .collect();
-        let mut helper = self.launcher.wrap(command);
+        let alpine = self.spec.spec().format() == RecipeFormat::Alpine;
+        let mut helper = self.launcher.wrap(command, alpine);
         let command = helper.as_mut().unwrap_or(command);
         command
             .env_clear()
@@ -1268,6 +1336,7 @@ impl Context<'_> {
             RecipeFormat::Rpm => "rpm",
             RecipeFormat::Debian => "deb",
             RecipeFormat::Arch => "pkg.tar",
+            RecipeFormat::Alpine => "apk",
             _ => unreachable!("validated recipe format"),
         };
         if mode != Some(LocalMode::Build) {

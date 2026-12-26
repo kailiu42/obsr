@@ -659,6 +659,40 @@ fn arch_requires_a_pkgbuild_and_native_arch_or_any_dependency() {
     ));
 }
 
+#[test]
+fn alpine_accepts_service_apkbuild_but_rejects_non_native_or_non_apk_deps() {
+    let mut spec = debian_spec();
+    spec.format = v1::RecipeFormat::Alpine.into();
+    "_service:source:fetch:APKBUILD".clone_into(&mut spec.recipe);
+    spec.inputs
+        .as_mut()
+        .unwrap()
+        .sources
+        .as_mut()
+        .unwrap()
+        .entries[0]
+        .name
+        .clone_from(&spec.recipe);
+    add_dep(&mut spec, "libdemo", v1::DependencyFlags::default());
+    let dep = debian_dependency(&mut spec);
+    dep.binary = Some("libdemo-2.1-r3.apk".into());
+    dep.nevra.as_mut().unwrap().arch = Some("noarch".into());
+    assert_eq!(validate_spec(&spec).unwrap().recipe(), "APKBUILD");
+
+    debian_dependency(&mut spec).nevra.as_mut().unwrap().arch = Some("aarch64".into());
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Unsupported("non-native Alpine dependency"))
+    ));
+    let dep = debian_dependency(&mut spec);
+    dep.nevra.as_mut().unwrap().arch = Some("x86_64".into());
+    dep.binary = Some("libdemo-2.1-3.x86_64.rpm".into());
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Invalid("dependency filename extension"))
+    ));
+}
+
 fn file(id: u64, name: &str, size_bytes: u64, role: v1::FileRole) -> v1::FileEntry {
     v1::FileEntry {
         id,
