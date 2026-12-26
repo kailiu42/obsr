@@ -157,6 +157,9 @@ pub fn recipe_format(recipe: &str) -> Option<v1::RecipeFormat> {
     if basename == "PKGBUILD" {
         return Some(v1::RecipeFormat::Arch);
     }
+    if basename == "APKBUILD" {
+        return Some(v1::RecipeFormat::Alpine);
+    }
     let (name, extension) = basename.rsplit_once('.')?;
     if name.is_empty() {
         return None;
@@ -239,7 +242,10 @@ fn validate_start(
     let local = validate_identity(&spec)?;
     let format = match v1::RecipeFormat::try_from(spec.format) {
         Ok(
-            format @ (v1::RecipeFormat::Rpm | v1::RecipeFormat::Debian | v1::RecipeFormat::Arch),
+            format @ (v1::RecipeFormat::Rpm
+            | v1::RecipeFormat::Debian
+            | v1::RecipeFormat::Arch
+            | v1::RecipeFormat::Alpine),
         ) => format,
         _ => return Err(ValidationError::Unsupported("recipe format")),
     };
@@ -624,6 +630,9 @@ fn validate_dependency<'a>(
         if format == v1::RecipeFormat::Arch && arch != "any" && arch != target_arch {
             return Err(ValidationError::Unsupported("non-native Arch dependency"));
         }
+        if format == v1::RecipeFormat::Alpine && arch != "noarch" && arch != target_arch {
+            return Err(ValidationError::Unsupported("non-native Alpine dependency"));
+        }
     }
     if let Some(binary) = &dep.binary {
         identifier(binary, "dependency filename")?;
@@ -636,6 +645,7 @@ fn validate_dependency<'a>(
             }
             v1::RecipeFormat::Debian => binary.ends_with(".deb"),
             v1::RecipeFormat::Arch => is_arch_binary(binary),
+            v1::RecipeFormat::Alpine => binary.ends_with(".apk"),
             _ => unreachable!("validated recipe format"),
         };
         if !valid {

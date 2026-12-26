@@ -227,125 +227,315 @@ pub(super) fn extract_arch_tar(
 }
 
 fn extract_tar_payload(
-    mut input: impl Read,
+    input: impl Read,
     root: &File,
     remaining: &mut ArchiveLimits,
     mount_dirs: &[&str],
     arch: bool,
 ) -> io::Result<()> {
     let mut tree = Tree::new(root, remaining, mount_dirs);
-    let mut extensions = TarExtensions::default();
+    let mut tar = TarReader::new(input, TarFormat::Standard);
     let mut links = Vec::new();
-    let mut block = [0; 512];
-    loop {
-        input.read_exact(&mut block)?;
-        if block == [0; 512] {
-            if !extensions.is_empty() {
-                return Err(invalid("tar extension without a member"));
+    while let Some(member) = tar.next(tree.remaining)? {
+        let TarMember {
+            kind,
+            path,
+            size,
+            mode,
+            link,
+        } = member;
+        if arch && arch_metadata(&path) {
+            if !kind.is_file() {
+                return Err(invalid("Arch metadata must be a regular file"));
             }
-            input.read_exact(&mut block)?;
-            if block != [0; 512] {
-                return Err(invalid("invalid tar end marker"));
-            }
-            break;
-        }
-        let header = Header::from_byte_slice(&block);
-        let checksum: u32 = block[..148]
-            .iter()
-            .chain(&block[156..])
-            .map(|&b| u32::from(b))
-            .sum::<u32>()
-            + 8 * u32::from(b' ');
-        if header.cksum()? != checksum {
-            return Err(invalid("tar checksum mismatch"));
-        }
-        let kind = header.entry_type();
-        let header_size = header.entry_size()?;
-        match kind {
-            EntryType::GNULongName | EntryType::GNULongLink => {
-                tree.remaining.member(header_size)?;
-                let mut body = vec![0; bounded_size(header_size, MAX_PATH as u64 + 1)?];
-                input.read_exact(&mut body)?;
-                if body.pop() != Some(0) {
-                    return Err(invalid("unterminated GNU tar extension"));
+            tree.record(&path)?;
+            tar.skip(size)?;
+        } else if mount_dirs.iter().any(|mount| path == Path::new(mount)) && kind.is_dir() {
+            empty_body(size)?;
+            tree.record(&path)?;
+        } else if under_mount(&path, mount_dirs) {
+            return Err(invalid("archive cannot write to a runtime mount"));
+        } else {
+            match kind {
+                EntryType::Directory => {
+                    empty_body(size)?;
+                    tree.directory(&path, mode?)?;
                 }
-                let field = if kind == EntryType::GNULongName {
-                    &mut extensions.path
-                } else {
-                    &mut extensions.link
-                };
-                set_once(field, body)?;
-            }
-            EntryType::XHeader | EntryType::XGlobalHeader => {
-                tree.remaining.member(header_size)?;
-                let mut body = vec![0; bounded_size(header_size, MAX_PAX)?];
-                input.read_exact(&mut body)?;
-                extensions.pax(&body, kind == EntryType::XGlobalHeader)?;
-            }
-            _ => {
-                let current = std::mem::take(&mut extensions);
-                let size = current.size.unwrap_or(header_size);
-                tree.remaining.member(size)?;
-                let name = header.path_bytes();
-                let name = current.path.as_deref().unwrap_or(&name);
-                let path = member_path(name)?;
-                let directory = kind.is_dir() || (kind.is_file() && name.ends_with(b"/"));
-                if arch && arch_metadata(&path) {
-                    if !kind.is_file() || directory {
-                        return Err(invalid("Arch metadata must be a regular file"));
-                    }
-                    tree.record(&path)?;
-                    if io::copy(&mut (&mut input).take(size), &mut io::sink())? != size {
-                        return Err(invalid("truncated Arch metadata"));
-                    }
-                } else if mount_dirs.iter().any(|mount| path == Path::new(mount)) && directory {
+                EntryType::Regular | EntryType::Continuous => {
+                    let (parent, path) = tree.reserve(&path)?;
+                    file(&parent, leaf(&path)?, mode?, size, &mut tar.input)?;
+                }
+                EntryType::Symlink | EntryType::Link => {
                     empty_body(size)?;
-                    tree.record(&path)?;
-                } else if under_mount(&path, mount_dirs) {
-                    return Err(invalid("archive cannot write to a runtime mount"));
-                } else if directory {
-                    empty_body(size)?;
-                    tree.directory(&path, header.mode()?)?;
-                } else {
-                    match kind {
-                        EntryType::Regular | EntryType::Continuous => {
-                            let (parent, path) = tree.reserve(&path)?;
-                            file(&parent, leaf(&path)?, header.mode()?, size, &mut input)?;
+                    let target = link
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing tar link target"))?;
+                    let (parent, path) = tree.reserve(&path)?;
+                    if kind.is_symlink() {
+                        symlink(&parent, &path, target)?;
+                    } else {
+                        let target = member_path(target)?;
+                        if under_mount(&target, mount_dirs) || (arch && arch_metadata(&target)) {
+                            return Err(invalid("archive cannot hardlink to a reserved path"));
                         }
-                        EntryType::Symlink | EntryType::Link => {
-                            empty_body(size)?;
-                            let header_target = header.link_name_bytes();
-                            let target = current
-                                .link
-                                .as_deref()
-                                .or(header_target.as_deref())
-                                .ok_or_else(|| invalid("missing tar link target"))?;
-                            let (parent, path) = tree.reserve(&path)?;
-                            if kind.is_symlink() {
-                                symlink(&parent, &path, target)?;
-                            } else {
-                                let target = member_path(target)?;
-                                if under_mount(&target, mount_dirs)
-                                    || (arch && arch_metadata(&target))
-                                {
-                                    return Err(invalid(
-                                        "archive cannot hardlink to a reserved path",
-                                    ));
-                                }
-                                links.push((path, target));
-                            }
-                        }
-                        _ => return Err(invalid("unsupported tar member type")),
+                        links.push((path, target));
                     }
                 }
-                padding(&mut input, size, 512)?;
-                continue;
+                _ => return Err(invalid("unsupported tar member type")),
             }
         }
-        padding(&mut input, header_size, 512)?;
     }
-    tail(&mut input)?;
     tree.tar_links(links)
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum TarFormat {
+    Standard,
+    ApkData,
+    ApkSegment,
+}
+
+pub(super) struct TarReader<R> {
+    pub(super) input: R,
+    format: TarFormat,
+    extensions: TarExtensions,
+    preceding_size: u64,
+}
+
+pub(super) struct TarMember {
+    pub(super) kind: EntryType,
+    pub(super) path: PathBuf,
+    pub(super) size: u64,
+    mode: io::Result<u32>,
+    link: Option<Vec<u8>>,
+}
+
+impl TarMember {
+    fn link(&self) -> io::Result<&[u8]> {
+        self.link
+            .as_deref()
+            .ok_or_else(|| invalid("missing tar link target"))
+    }
+}
+
+impl<R: Read> TarReader<R> {
+    pub(super) fn new(input: R, format: TarFormat) -> Self {
+        Self {
+            input,
+            format,
+            extensions: TarExtensions::default(),
+            preceding_size: 0,
+        }
+    }
+
+    pub(super) fn skip(&mut self, size: u64) -> io::Result<()> {
+        if io::copy(&mut (&mut self.input).take(size), &mut io::sink())? != size {
+            return Err(invalid("truncated tar member"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn next(&mut self, remaining: &mut ArchiveLimits) -> io::Result<Option<TarMember>> {
+        padding(&mut self.input, self.preceding_size, 512)?;
+        let mut block = [0; 512];
+        loop {
+            // APK signature and control segments end at a record boundary but
+            // have no tar EOF marker. Read one byte first to distinguish a
+            // clean gzip EOF from an incomplete header.
+            if self.format == TarFormat::ApkSegment {
+                loop {
+                    match self.input.read(&mut block[..1]) {
+                        Ok(0) => {
+                            if !self.extensions.is_empty() {
+                                return Err(invalid("tar extension without a member"));
+                            }
+                            return Ok(None);
+                        }
+                        Ok(_) => break,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                self.input.read_exact(&mut block[1..])?;
+            } else {
+                self.input.read_exact(&mut block)?;
+            }
+            if block == [0; 512] {
+                if self.format == TarFormat::ApkSegment || !self.extensions.is_empty() {
+                    return Err(invalid("unexpected tar end marker"));
+                }
+                self.input.read_exact(&mut block)?;
+                if block != [0; 512] {
+                    return Err(invalid("invalid tar end marker"));
+                }
+                let padding = tail(&mut self.input)?;
+                if self.format == TarFormat::ApkData && !padding.is_multiple_of(512) {
+                    return Err(invalid("incomplete APK tar padding record"));
+                }
+                return Ok(None);
+            }
+            let header = Header::from_byte_slice(&block);
+            let checksum: u32 = block[..148]
+                .iter()
+                .chain(&block[156..])
+                .map(|&b| u32::from(b))
+                .sum::<u32>()
+                + 8 * u32::from(b' ');
+            if header.cksum()? != checksum {
+                return Err(invalid("tar checksum mismatch"));
+            }
+            let mut kind = header.entry_type();
+            let header_size = header.entry_size()?;
+            if self.format != TarFormat::Standard
+                && (header.as_ustar().is_none()
+                    || block[0] == 0
+                    || !matches!(block[156], b'0' | b'1' | b'2' | b'5' | b'7' | b'x')
+                    || header_size > u64::from(u32::MAX)
+                    || !apk_octal(&block[100..108])
+                    || !apk_octal(&block[108..116])
+                    || !apk_octal(&block[116..124])
+                    || !apk_octal(&block[124..136])
+                    || !apk_octal(&block[136..148])
+                    || !apk_octal(&block[329..337])
+                    || !apk_octal(&block[337..345]))
+            {
+                return Err(invalid("unsupported APK tar header"));
+            }
+            match kind {
+                EntryType::GNULongName | EntryType::GNULongLink => {
+                    remaining.member(header_size)?;
+                    let mut body = vec![0; bounded_size(header_size, MAX_PATH as u64 + 1)?];
+                    self.input.read_exact(&mut body)?;
+                    if body.pop() != Some(0) {
+                        return Err(invalid("unterminated GNU tar extension"));
+                    }
+                    let field = if kind == EntryType::GNULongName {
+                        &mut self.extensions.path
+                    } else {
+                        &mut self.extensions.link
+                    };
+                    set_once(field, body)?;
+                }
+                EntryType::XHeader | EntryType::XGlobalHeader => {
+                    remaining.member(header_size)?;
+                    let mut body = vec![0; bounded_size(header_size, MAX_PAX)?];
+                    self.input.read_exact(&mut body)?;
+                    self.extensions
+                        .pax(&body, kind == EntryType::XGlobalHeader)?;
+                    // apk-tools 2.14 ignores PAX size. Don't let a validator
+                    // and apk disagree about where the next header starts.
+                    if self.format != TarFormat::Standard && self.extensions.size.is_some() {
+                        return Err(invalid("PAX size is not supported in APKs"));
+                    }
+                }
+                _ => {
+                    let current = std::mem::take(&mut self.extensions);
+                    let size = current.size.unwrap_or(header_size);
+                    remaining.member(size)?;
+                    let header_name = header.path_bytes();
+                    let name = current.path.as_deref().unwrap_or(&header_name);
+                    let path = member_path(name)?;
+                    if self.format == TarFormat::ApkSegment && path.as_os_str().as_bytes() != name {
+                        return Err(invalid("non-canonical APK control path"));
+                    }
+                    if kind.is_file() && name.ends_with(b"/") {
+                        if self.format != TarFormat::Standard {
+                            return Err(invalid("APK regular file has a trailing slash"));
+                        }
+                        kind = EntryType::Directory;
+                    }
+                    self.preceding_size = size;
+                    return Ok(Some(TarMember {
+                        kind,
+                        path,
+                        size,
+                        mode: header.mode(),
+                        link: if matches!(kind, EntryType::Link | EntryType::Symlink) {
+                            current
+                                .link
+                                .or_else(|| header.link_name_bytes().map(Cow::into_owned))
+                        } else {
+                            None
+                        },
+                    }));
+                }
+            }
+            padding(&mut self.input, header_size, 512)?;
+        }
+    }
+}
+
+/// Validates an APK data tar before invoking native apk or publishing an artifact.
+pub(super) fn validate_apk_tar(
+    input: impl Read,
+    remaining: &mut ArchiveLimits,
+    protected: &[&str],
+    mut visit: impl FnMut(&Path, bool) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut tar = TarReader::new(input, TarFormat::ApkData);
+    let mut paths = HashMap::new();
+    while let Some(member) = tar.next(remaining)? {
+        let path = &member.path;
+        let kind = member.kind;
+        if under_mount(path, protected)
+            && !(kind.is_dir() && protected.iter().any(|dir| path == Path::new(dir)))
+        {
+            return Err(invalid("APK cannot write to a protected path"));
+        }
+        match kind {
+            EntryType::Directory => {
+                empty_body(member.size)?;
+                member.mode?;
+            }
+            EntryType::Regular | EntryType::Continuous => {
+                leaf(path)?;
+                member.mode?;
+                tar.skip(member.size)?;
+            }
+            EntryType::Symlink => {
+                leaf(path)?;
+                empty_body(member.size)?;
+                symlink_target(path, member.link()?)?;
+            }
+            EntryType::Link => {
+                leaf(path)?;
+                empty_body(member.size)?;
+                let target = member_path(member.link()?)?;
+                if under_mount(&target, protected)
+                    || !matches!(
+                        paths.get(&target),
+                        Some(EntryType::Regular | EntryType::Continuous | EntryType::Link)
+                    )
+                {
+                    return Err(invalid("APK hardlink must name a preceding regular file"));
+                }
+            }
+            _ => return Err(invalid("unsupported APK data member type")),
+        }
+        visit(path, kind.is_dir())?;
+        if paths.insert(member.path, kind).is_some() {
+            return Err(invalid("duplicate APK data member"));
+        }
+    }
+    for path in paths.keys() {
+        for parent in path.ancestors().skip(1) {
+            if let Some(kind) = paths.get(parent) {
+                if !kind.is_dir() {
+                    return Err(invalid("APK member descends through a non-directory"));
+                }
+                // That directory's ancestors will also be checked.
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apk_octal(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .skip_while(|&&byte| matches!(byte, b'0'..=b'7'))
+        .all(|&byte| matches!(byte, 0 | b' '))
 }
 
 fn arch_metadata(path: &Path) -> bool {
@@ -388,14 +578,14 @@ fn padding(input: &mut impl Read, size: u64, alignment: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn tail(input: &mut impl Read) -> io::Result<()> {
+fn tail(input: &mut impl Read) -> io::Result<usize> {
     // Reach EOF (also forcing a decoder to verify its footer), but cap record padding.
     let mut remaining = MAX_TAIL;
     let mut buffer = [0; 4096];
     loop {
         let len = buffer.len().min(remaining + 1);
         match input.read(&mut buffer[..len]) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return Ok(MAX_TAIL - remaining),
             Ok(n) if n <= remaining && buffer[..n].iter().all(|&b| b == 0) => remaining -= n,
             Ok(_) => return Err(invalid("unexpected data after archive end")),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -883,7 +1073,7 @@ fn file(
     Ok(())
 }
 
-fn symlink(parent: &OwnedFd, path: &Path, target: &[u8]) -> io::Result<()> {
+fn symlink_target<'a>(path: &Path, target: &'a [u8]) -> io::Result<(&'a Path, usize)> {
     let input = raw_path(target)?;
     let depth = path.components().count() - 1;
     let mut parents = 0;
@@ -902,6 +1092,11 @@ fn symlink(parent: &OwnedFd, path: &Path, target: &[u8]) -> io::Result<()> {
             _ => return Err(invalid("unsafe archive symlink target")),
         }
     }
+    Ok((input, depth))
+}
+
+fn symlink(parent: &OwnedFd, path: &Path, target: &[u8]) -> io::Result<()> {
+    let (input, depth) = symlink_target(path, target)?;
     let rewritten;
     let target = if input.is_absolute() {
         // Preserve package-root semantics even when the tree is inspected outside the sandbox.

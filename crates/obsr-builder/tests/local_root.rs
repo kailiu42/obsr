@@ -22,6 +22,8 @@
 #[allow(dead_code)] // This test uses the shared lock, extraction and metadata, not Docker replay.
 #[path = "fixtures/leap_patch/support.rs"]
 mod fixture;
+#[path = "local_root/native_alpine.rs"]
+mod native_alpine;
 #[path = "local_root/native_arch.rs"]
 mod native_arch;
 #[path = "local_root/native_debian.rs"]

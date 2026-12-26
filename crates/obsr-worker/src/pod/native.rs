@@ -147,10 +147,10 @@ pub(super) fn pack(
     let grant = ResourceGrant::decode(native.grant.as_slice())?;
     let charged = grant
         .charged
-        .context("missing native RPM resource charge")?;
+        .context("missing native Pod resource charge")?;
     ensure!(
         jobs == grant.jobs,
-        "native RPM Pod jobs disagree with resource grant"
+        "native Pod jobs disagree with resource grant"
     );
     let (max_output_bytes, max_output_files) = output_budget(native.output_bytes)?;
     let max_log_bytes = plan
@@ -162,7 +162,7 @@ pub(super) fn pack(
         })
         .checked_sub(marker.len() as u64)
         .filter(|&bytes| bytes != 0)
-        .context("native RPM log limit cannot accommodate the worker marker")?;
+        .context("native Pod log limit cannot accommodate the worker marker")?;
     let limits = wire::BuildLimits {
         budget: Some(wire::build_limits::Budget::Grant(wire::ResourceGrant {
             charged: Some(wire::ResourceVector {
@@ -263,10 +263,10 @@ fn build() -> Result<()> {
     let frame = driver::read_frame(&mut start)?;
     ensure!(
         frame.minor == PROTOCOL_MINOR && frame.seq == 1 && start.read(&mut [0])? == 0,
-        "invalid native RPM Pod Start framing"
+        "invalid native Pod Start framing"
     );
     let Some(Body::Start(start)) = frame.body else {
-        anyhow::bail!("expected native RPM Pod Start");
+        anyhow::bail!("expected native Pod Start");
     };
     let objects = open_phase_file(input, OBJECTS)?;
     let cancellation = Cancellation::default();
@@ -289,16 +289,16 @@ fn build() -> Result<()> {
                 .spec()
                 .limits
                 .as_ref()
-                .context("missing native RPM limits")?;
+                .context("missing native Pod limits")?;
             if spec.budget().disk_bytes != disk {
                 return Err(PreflightFailure(anyhow::anyhow!(
-                    "native RPM disk budget disagrees with work scratch"
+                    "native Pod disk budget disagrees with work scratch"
                 ))
                 .into());
             }
             if limits.max_output_bytes != bytes || limits.max_output_files != files {
                 return Err(PreflightFailure(anyhow::anyhow!(
-                    "native RPM result limits disagree with output scratch"
+                    "native Pod result limits disagree with output scratch"
                 ))
                 .into());
             }

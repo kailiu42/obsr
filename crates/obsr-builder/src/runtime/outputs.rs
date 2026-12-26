@@ -18,7 +18,7 @@ use obsr_proto::builder::v1::{
 use rustix::fs::{Dir, FileType, Mode, OFlags, open, openat};
 use sha2::{Digest, Sha256};
 
-use super::{Context, IO_BUFFER, arch as arch_packages, debian, rpm};
+use super::{Context, IO_BUFFER, alpine, arch as arch_packages, debian, rpm};
 use crate::core::{validate_manifest, validate_output_name};
 
 /// Verify staged products against the trusted recipe format and target architecture.
@@ -36,7 +36,7 @@ pub fn verify_artifacts(
 ) -> Result<()> {
     match format {
         RecipeFormat::Rpm => rpm::verify_rpm_artifacts(staging, manifest),
-        RecipeFormat::Debian | RecipeFormat::Arch => {
+        RecipeFormat::Debian | RecipeFormat::Arch | RecipeFormat::Alpine => {
             let dir = open(staging, dir_flags(), Mode::empty())?;
             let mut files = BTreeMap::new();
             for entry in &manifest.files {
@@ -51,10 +51,11 @@ pub fn verify_artifacts(
                     "duplicate staged artifact"
                 );
             }
-            let roles = if format == RecipeFormat::Arch {
-                arch_packages::roles(&mut files, arch, || Ok(()))?
-            } else {
-                debian::roles(&mut files, arch, || Ok(()))?
+            let roles = match format {
+                RecipeFormat::Debian => debian::roles(&mut files, arch, || Ok(()))?,
+                RecipeFormat::Arch => arch_packages::roles(&mut files, arch, || Ok(()))?,
+                RecipeFormat::Alpine => alpine::roles(&mut files, arch, None, || Ok(()))?,
+                _ => unreachable!("staged package format"),
             };
             for entry in &manifest.files {
                 ensure!(
@@ -69,7 +70,11 @@ pub fn verify_artifacts(
     }
 }
 
-pub(super) fn collect(context: &mut Context<'_>, credits: &super::Credits) -> Result<Manifest> {
+pub(super) fn collect(
+    context: &mut Context<'_>,
+    credits: &super::Credits,
+    alpine_expected: Option<&alpine::Expected>,
+) -> Result<Manifest> {
     let limits = context
         .spec
         .spec()
@@ -138,6 +143,39 @@ pub(super) fn collect(context: &mut Context<'_>, credits: &super::Credits) -> Re
                     &mut files,
                 )?;
                 arch_packages::roles(&mut files, &context.spec.spec().target_arch, || {
+                    context.check_running()?;
+                    context.heartbeat()
+                })
+            })()
+            .inspect_err(|_| {
+                context.report.outcome = obsr_proto::builder::v1::Outcome::RecipeFailure as i32
+            })?;
+            (None, roles)
+        }
+        RecipeFormat::Alpine => {
+            let arch = &context.spec.spec().target_arch;
+            let roles = (|| {
+                let packages = openat(&top, "APKS", dir_flags(), Mode::empty())?;
+                for entry in Dir::read_from(&packages)? {
+                    let entry = entry?;
+                    let name = entry.file_name().to_bytes();
+                    if !matches!(name, b"." | b"..") {
+                        ensure!(
+                            name == arch.as_bytes() && entry.file_type() == FileType::Directory,
+                            "unexpected entry in Alpine output root"
+                        );
+                    }
+                }
+                let packages = openat(&packages, arch.as_str(), dir_flags(), Mode::empty())?;
+                scan(
+                    &packages,
+                    Layout::Alpine,
+                    &mut max_files,
+                    &mut max_bytes,
+                    &mut files,
+                )?;
+                let expected = alpine_expected.context("missing Alpine package declarations")?;
+                alpine::roles(&mut files, arch, Some(expected), || {
                     context.check_running()?;
                     context.heartbeat()
                 })
@@ -244,6 +282,7 @@ enum Layout {
     RpmFlat,
     Debian,
     Arch,
+    Alpine,
 }
 
 fn scan(
@@ -281,10 +320,21 @@ fn scan(
         );
         let filename = name.to_str()?;
         validate_output_name(filename)?;
-        ensure!(
-            matches!(layout, Layout::Debian | Layout::Arch) || filename.ends_with(".rpm"),
-            "unexpected RPM output extension"
-        );
+        match layout {
+            Layout::RpmNested | Layout::RpmFlat => {
+                ensure!(
+                    filename.ends_with(".rpm"),
+                    "unexpected RPM output extension"
+                );
+            }
+            Layout::Alpine => {
+                ensure!(
+                    filename.ends_with(".apk"),
+                    "unexpected Alpine output extension"
+                );
+            }
+            Layout::Debian | Layout::Arch => {}
+        }
         *max_files = max_files
             .checked_sub(1)
             .context("too many output artifacts")?;
@@ -331,5 +381,34 @@ fn debian_output_rejects_a_directory_other_than_the_work_tree() -> Result<()> {
     )
     .expect_err("an unexpected subdirectory is not an artifact");
     assert_eq!(error.to_string(), "non-regular output entry");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn alpine_output_rejects_signing_files_index_and_package_symlinks() -> Result<()> {
+    for (name, symlink, diagnostic) in [
+        ("private.rsa", false, "extension"),
+        ("public.rsa.pub", false, "extension"),
+        ("APKINDEX.tar.gz", false, "extension"),
+        ("example-1-r0.apk", true, "non-regular output"),
+    ] {
+        let output = tempfile::tempdir()?;
+        if symlink {
+            std::os::unix::fs::symlink("missing", output.path().join(name))?;
+        } else {
+            File::create(output.path().join(name))?;
+        }
+        let directory = open(output.path(), dir_flags(), Mode::empty())?;
+        let error = scan(
+            &directory,
+            Layout::Alpine,
+            &mut 10,
+            &mut 4096,
+            &mut BTreeMap::new(),
+        )
+        .expect_err("only ordinary APK files can be staged");
+        assert!(error.to_string().contains(diagnostic), "{error:#}");
+    }
     Ok(())
 }

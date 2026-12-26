@@ -3,6 +3,8 @@
 //! Pure validation and state transitions shared by builder drivers.
 
 #[cfg(target_os = "linux")]
+pub(crate) mod alpine;
+#[cfg(target_os = "linux")]
 pub(crate) mod arch;
 pub mod debian;
 mod limits;

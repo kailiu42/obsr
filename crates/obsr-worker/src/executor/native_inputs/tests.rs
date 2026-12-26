@@ -382,6 +382,52 @@ fn packs_arch_pins_and_rejects_nonlocal_engine_options() -> Result<()> {
 }
 
 #[test]
+fn packs_alpine_pins_but_rejects_another_repository_or_engine() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut info, mut prepared) = debian_inputs(root.path(), b"pinned APK package")?;
+    let recipe = "_service:fetch:APKBUILD";
+    info.file = Some(recipe.into());
+    info.config = Some("Type: apk\nRepotype: apk\nBuildFlags: maxjobs:2\n".into());
+    prepared.sources[0].name = recipe.into();
+    let dep = &mut prepared.dependencies[0];
+    dep.arch = Some("noarch".parse()?);
+    dep.epoch = None;
+    dep.version = Some("1.0_rc1".into());
+    dep.release = Some("r3".into());
+    dep.binary = Some("libsample-1.0_rc1-r3.apk".parse()?);
+    let NativeInputs { start, objects } = pack(root.path(), &info, &prepared, 4096, 4096)?;
+    let validated = validate(
+        &start,
+        "job-42-shadow",
+        &profile(),
+        objects.as_file().metadata()?.len(),
+    )?;
+    assert_eq!(validated.spec().format(), v1::RecipeFormat::Alpine);
+    assert_eq!(validated.recipe(), "APKBUILD");
+    assert_eq!(validated.budget().jobs, 2);
+    let (_, dep) = validated
+        .recipe_dependencies()
+        .next()
+        .context("test dependency")?;
+    let pin = dep.nevra.as_ref().context("test Alpine pin")?;
+    assert_eq!(pin.arch.as_deref(), Some("noarch"));
+    assert_eq!(pin.release.as_deref(), Some("r3"));
+    assert_eq!(validated.bootstrap().vminstall, [dep.object_id]);
+
+    info.config = Some("Type: apk\nRepotype: apk deb\n".into());
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, 4096, 4096),
+        "APKBUILD requires explicit Repotype: apk",
+    );
+    info.config = Some("Type: apk\nRepotype: apk\nBuildFlags: buildengine.apk:0\n".into());
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, 4096, 4096),
+        "APKBUILD requires the native obs-build engine",
+    );
+    Ok(())
+}
+
+#[test]
 fn rejects_debian_input_with_conflicting_format_or_architecture() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (info, mut prepared) = debian_inputs(root.path(), b"not a deb")?;
