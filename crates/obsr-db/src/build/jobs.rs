@@ -599,6 +599,9 @@ pub trait BuildJobRepository: Sync {
     ) -> impl Future<Output = Result<u64, BuildError>> + Send;
 
     /// Cancels an unleased job or requests cancellation from the worker holding the lease.
+    ///
+    /// This can also cancel an attempt awaiting import. Use
+    /// [`PgBuildJobs::cancel_yocto`] to preserve committed Yocto results.
     fn cancel(
         &self,
         tx: &mut PgTransaction<'_>,

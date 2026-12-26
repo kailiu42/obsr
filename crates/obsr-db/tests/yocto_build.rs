@@ -6,8 +6,8 @@ use std::{
 };
 
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobState, CancelMode, CommitStatus, JobAttempt, JobLease,
-    PgBuildJobQueue, PgBuildJobs, ResultFile, YoctoBuildJob, YoctoCommit,
+    BuildJobRepository, BuildJobState, CancelMode, CancelOutcome, CommitStatus, JobAttempt,
+    JobLease, PgBuildJobQueue, PgBuildJobs, ResultFile, YoctoBuildJob, YoctoCommit,
 };
 use obsr_db::build::prpa_state::{
     PackStatusSnapshot, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
@@ -38,8 +38,9 @@ use obsr_model::yocto::{
 use serde_json::json;
 use sqlx::postgres::PgListener;
 use sqlx::{PgPool, PgTransaction};
+use time::OffsetDateTime;
 use tokio::sync::Barrier;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1257,6 +1258,252 @@ async fn cancellation_fences_results_except_for_the_requested_outcome() {
 }
 
 #[tokio::test]
+async fn yocto_cancel_fences_leadership_and_leaves_nonmatching_attempts_untouched() {
+    let f = Fixture::new().await;
+    let plan = f.install_plan(1, 0, &[("a", A), ("b", A)]).await;
+    let id = f
+        .enqueue_two_attempt_wave(plan, &[job("batch", &[unit("a")])])
+        .await;
+    let first = f.dispatch(id, LEASE).await;
+    let mut tx = f.pool().begin().await.expect("begin lease release");
+    PgBuildJobs
+        .release(&mut tx, first)
+        .await
+        .expect("release the first attempt");
+    tx.commit().await.expect("persist the release");
+    let current = f.dispatch(id, LeaseId::new(8)).await;
+    sqlx::query("UPDATE build_jobs SET updated_at = '-infinity' WHERE id = $1")
+        .bind(id.get())
+        .execute(f.pool())
+        .await
+        .expect("mark the current attempt's timestamp");
+
+    let other_repository = Target {
+        repository_id: sqlx::query_scalar(
+            "INSERT INTO repositories (project_id, name)
+             SELECT project_id, 'other' FROM repositories WHERE id = $1 RETURNING id",
+        )
+        .bind(f.target.repository_id)
+        .fetch_one(f.pool())
+        .await
+        .expect("create another repository"),
+        ..f.target.clone()
+    };
+    let other_arch = Target {
+        arch: "aarch64".parse().expect("valid target architecture"),
+        ..f.target.clone()
+    };
+    let other_epoch = SchedulerEpoch {
+        arch: other_arch.arch.clone(),
+        epoch: f.epoch.epoch,
+    };
+    sqlx::query(
+        "INSERT INTO leader_epochs (name, epoch, holder, acquired_at)
+         VALUES ($1, $2, 'scheduler', clock_timestamp())",
+    )
+    .bind(SchedulerEpoch::election_name(&other_epoch.arch))
+    .bind(other_epoch.epoch)
+    .execute(f.pool())
+    .await
+    .expect("seed the other architecture's scheduler epoch");
+    let stale = SchedulerEpoch {
+        epoch: f.epoch.epoch - 1,
+        ..f.epoch.clone()
+    };
+    for (epoch, target) in [(&f.epoch, &other_arch), (&stale, &f.target)] {
+        let mut tx = f.pool().begin().await.expect("begin fenced cancellation");
+        assert!(matches!(
+            PgBuildJobs
+                .cancel_yocto(&mut tx, epoch, target, current.job, None, CancelMode::Kill)
+                .await,
+            Err(BuildError::Fenced)
+        ));
+        tx.rollback().await.expect("end fenced cancellation");
+    }
+
+    let unpinned = unit("b");
+    for (epoch, target, job, unit) in [
+        (&f.epoch, &other_repository, current.job, None),
+        (&other_epoch, &other_arch, current.job, None),
+        (&f.epoch, &f.target, current.job, Some(&unpinned)),
+        (&f.epoch, &f.target, first.job, None),
+    ] {
+        let mut tx = f
+            .pool()
+            .begin()
+            .await
+            .expect("begin nonmatching cancellation");
+        assert_eq!(
+            PgBuildJobs
+                .cancel_yocto(&mut tx, epoch, target, job, unit, CancelMode::Kill)
+                .await
+                .expect("ignore the nonmatching cancellation"),
+            None
+        );
+        tx.commit().await.expect("end nonmatching cancellation");
+        let unchanged: bool =
+            sqlx::query_scalar("SELECT updated_at = '-infinity' FROM build_jobs WHERE id = $1")
+                .bind(id.get())
+                .fetch_one(f.pool())
+                .await
+                .expect("read the untouched timestamp");
+        assert!(unchanged);
+    }
+    let stored = f.stored_job(id).await;
+    assert_eq!(stored.job, current.job);
+    assert_eq!(stored.lease_id, Some(current.lease_id));
+    assert_eq!(stored.state, BuildJobState::Dispatched);
+    assert_eq!(stored.cancel_mode, None);
+
+    let mut tx = f
+        .pool()
+        .begin()
+        .await
+        .expect("begin dispatched cancellation");
+    for (requested, mode, changed) in [
+        (CancelMode::Kill, CancelMode::Kill, true),
+        (CancelMode::BadHost, CancelMode::Kill, false),
+        (CancelMode::Discard, CancelMode::Discard, true),
+    ] {
+        assert_eq!(
+            PgBuildJobs
+                .cancel_yocto(&mut tx, &f.epoch, &f.target, current.job, None, requested)
+                .await
+                .expect("keep the stronger cancellation mode"),
+            Some(CancelOutcome::Requested { mode, changed })
+        );
+    }
+    tx.commit().await.expect("persist the cancellation request");
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn yocto_cancel_wins_the_row_lock_and_fences_a_successful_result() {
+    let f = Fixture::new().await;
+    let lease = f.leased_batch(&["a"]).await;
+    let mut tx = f.pool().begin().await.expect("begin build start");
+    PgBuildJobs
+        .mark_started(&mut tx, lease)
+        .await
+        .expect("start the leased build");
+    tx.commit().await.expect("persist build start");
+
+    let mut cancel = f.pool().begin().await.expect("begin cancellation");
+    assert_eq!(
+        PgBuildJobs
+            .cancel_yocto(
+                &mut cancel,
+                &f.epoch,
+                &f.target,
+                lease.job,
+                None,
+                CancelMode::Kill,
+            )
+            .await
+            .expect("request a kill before committing the result"),
+        Some(CancelOutcome::Requested {
+            mode: CancelMode::Kill,
+            changed: true,
+        })
+    );
+    let mut commit = f.pool().begin().await.expect("begin result commit");
+    let waiter_pid = backend_pid(&mut commit).await;
+    let output = report(vec![success("a", A)]);
+    let submission = YoctoCommit {
+        output: Some(&output),
+        ..log_only(&BuildOutcome::Succeeded, &[])
+    };
+    let (result, ()) = timeout(DEADLINE, async {
+        tokio::join!(
+            PgBuildJobs.commit_yocto_result(&mut commit, f.repo_shard, lease, submission),
+            commit_after_lock_wait(f.pool(), cancel, waiter_pid)
+        )
+    })
+    .await
+    .expect("the result commit must wait for cancellation and then resume");
+    assert!(matches!(result, Err(BuildError::Fenced)));
+    commit.rollback().await.expect("end rejected result commit");
+
+    let stored = f.stored_job(lease.job.id).await;
+    assert_eq!(stored.state, BuildJobState::Building);
+    assert_eq!(stored.cancel_mode, Some(CancelMode::Kill));
+    assert_eq!(stored.committed_lease_id, None);
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn yocto_result_wins_the_row_lock_and_remains_importable_after_cancellation() {
+    let f = Fixture::new().await;
+    let lease = f.leased_batch(&["a"]).await;
+    let output = report(vec![success("a", A)]);
+    let manifest = [result_file("logfile", 4, signature(A))];
+    let submission = YoctoCommit {
+        output: Some(&output),
+        ..log_only(&BuildOutcome::Succeeded, &manifest)
+    };
+    let mut commit = f.pool().begin().await.expect("begin result commit");
+    assert_eq!(
+        PgBuildJobs
+            .commit_yocto_result(&mut commit, f.repo_shard, lease, submission)
+            .await
+            .expect("accept the successful result"),
+        CommitStatus::Accepted
+    );
+    let updated_at: OffsetDateTime =
+        sqlx::query_scalar("SELECT updated_at FROM build_jobs WHERE id = $1")
+            .bind(lease.job.id.get())
+            .fetch_one(&mut *commit)
+            .await
+            .expect("read the timestamp of the accepted result");
+    let mut cancel = f.pool().begin().await.expect("begin cancellation");
+    let waiter_pid = backend_pid(&mut cancel).await;
+    let (result, ()) = timeout(DEADLINE, async {
+        tokio::join!(
+            PgBuildJobs.cancel_yocto(
+                &mut cancel,
+                &f.epoch,
+                &f.target,
+                lease.job,
+                None,
+                CancelMode::Discard,
+            ),
+            commit_after_lock_wait(f.pool(), commit, waiter_pid)
+        )
+    })
+    .await
+    .expect("cancellation must wait for the result commit and then resume");
+    assert_eq!(result.expect("ignore the finished job"), None);
+    cancel.commit().await.expect("end ignored cancellation");
+
+    let mut conn = f.pool().acquire().await.expect("open result reader");
+    let (result, sqlx::types::Json(stored_manifest), unchanged): (
+        String,
+        sqlx::types::Json<Vec<ResultFile>>,
+        bool,
+    ) = sqlx::query_as("SELECT result, manifest, updated_at = $2 FROM build_jobs WHERE id = $1")
+        .bind(lease.job.id.get())
+        .bind(updated_at)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("read the preserved result and manifest");
+    assert_eq!(result, "succeeded");
+    assert_eq!(stored_manifest, manifest);
+    assert!(unchanged);
+
+    let [import]: [_; 1] = PgBuildJobs
+        .finished_yocto_imports(&mut conn, f.repo_shard, None, 10)
+        .await
+        .expect("discover the finished result")
+        .try_into()
+        .expect("exactly one import survives the cancellation");
+    assert_eq!(import.job, lease.job);
+    assert_eq!(import.committed_lease_id, lease.lease_id);
+    assert_eq!(import.target, f.target);
+    drop(conn);
+    f.db.close().await;
+}
+
+#[tokio::test]
 async fn rollback_allows_reacceptance_and_only_the_finished_commit_is_discoverable() {
     let f = Fixture::new().await;
     let lease = f.leased_batch(&["a"]).await;
@@ -1771,10 +2018,20 @@ async fn lost_discovery_lists_cancelled_and_exhausted_jobs_in_id_order() {
         .begin()
         .await
         .expect("begin immediate cancellation");
-    PgBuildJobs
-        .cancel(&mut tx, &f.epoch, cancelled, CancelMode::Discard)
-        .await
-        .expect("cancel the unleased job");
+    assert_eq!(
+        PgBuildJobs
+            .cancel_yocto(
+                &mut tx,
+                &f.epoch,
+                &f.target,
+                cancelled,
+                Some(&unit("c")),
+                CancelMode::Discard,
+            )
+            .await
+            .expect("cancel the unleased job"),
+        Some(CancelOutcome::Cancelled)
+    );
     tx.commit().await.expect("commit cancellation");
     assert_eq!(receive_hint(&mut listener).await, "job:x86_64");
     drop(listener);
@@ -2274,6 +2531,30 @@ impl Fixture {
         .await
         .expect("read the reconciled unit result")
     }
+}
+
+async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .expect("read the transaction's backend PID")
+}
+
+async fn commit_after_lock_wait(pool: &PgPool, mut blocker: PgTransaction<'_>, waiter_pid: i32) {
+    let blocker_pid = backend_pid(&mut blocker).await;
+    while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+        .bind(blocker_pid)
+        .bind(waiter_pid)
+        .fetch_one(pool)
+        .await
+        .expect("observe the waiting transaction's lock dependency")
+    {
+        sleep(Duration::from_millis(10)).await;
+    }
+    blocker
+        .commit()
+        .await
+        .expect("release the blocking row lock");
 }
 
 fn job<'a>(job_name: &'a str, units: &'a [MultibuildName]) -> YoctoWaveJob<'a> {
