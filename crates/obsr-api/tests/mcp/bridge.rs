@@ -24,6 +24,17 @@ use super::{Fixture, RO_AUDIENCE, RW_AUDIENCE};
 const VERSION: &str = "2026-07-28";
 const TOOL: &str = "obsr_instance_read";
 const DIAGNOSTICS: &str = "obsr_diag_read";
+const WRITE_TOOLS: &[&str] = &[
+    "obsr_artifact_write",
+    "obsr_build_evaluate",
+    "obsr_build_write",
+    "obsr_meta_write",
+    "obsr_project_write",
+    "obsr_resource_write",
+    "obsr_service_write",
+    "obsr_source_write",
+    "obsr_yocto_write",
+];
 const METADATA: &str = "/.well-known/oauth-protected-resource";
 // The browser-facing metadata requires HTTPS. The API's local signed IdP
 // fixture serves over HTTP and has a test-only opt-out from that requirement.
@@ -228,31 +239,75 @@ async fn dual_endpoint_binary() {
             .await,
         )
         .await;
-        let mut tools = listed["tools"].as_array().expect("tools array").clone();
-        assert_eq!(tools.len(), 12);
-        let cursor = listed["nextCursor"].as_str().expect("next tools page");
-        let next = result(
-            rpc(
-                &client,
-                &target,
-                authority,
-                Some(token),
-                "tools/list",
-                json!({"cursor": cursor}),
+        let rw = resource == RW_AUDIENCE;
+        let mut tools = Vec::new();
+        let mut page = listed;
+        for page_number in 1..=4 {
+            let entries = page["tools"].as_array().expect("tools array");
+            assert!((1..=12).contains(&entries.len()));
+            tools.extend_from_slice(entries);
+            let Some(cursor) = page["nextCursor"].as_str() else {
+                break;
+            };
+            assert!(page_number < 4, "catalog did not end");
+            assert_eq!(entries.len(), 12);
+            page = result(
+                rpc(
+                    &client,
+                    &target,
+                    authority,
+                    Some(token),
+                    "tools/list",
+                    json!({"cursor": cursor}),
+                )
+                .await,
             )
-            .await,
-        )
-        .await;
-        tools.extend_from_slice(next["tools"].as_array().expect("final tools page"));
-        assert_eq!(tools.len(), 14);
-        assert!(next["nextCursor"].is_null());
+            .await;
+        }
         assert!(tools.iter().any(|tool| tool["name"] == TOOL));
         assert!(tools.iter().all(|tool| tool["name"] != DIAGNOSTICS));
-        assert!(
-            tools
-                .iter()
-                .all(|tool| tool["annotations"]["readOnlyHint"] == true)
-        );
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("tool name"))
+            .collect();
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+        for tool in &tools {
+            let name = tool["name"].as_str().expect("tool name");
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                !name.ends_with("_write")
+            );
+            if name == "obsr_build_evaluate" {
+                assert_eq!(tool["annotations"]["idempotentHint"], true);
+            }
+        }
+        let write_tools: Vec<_> = names
+            .into_iter()
+            .filter(|name| name.ends_with("_write") || name.ends_with("_evaluate"))
+            .collect();
+        assert_eq!(write_tools, if rw { WRITE_TOOLS } else { &[] });
+
+        let conditional = rpc(
+            &client,
+            &target,
+            authority,
+            Some(token),
+            "tools/call",
+            json!({"name":"obsr_meta_write","arguments":{
+                "action":"put_project_meta","project":"Bridge","body":"<project/>"
+            }}),
+        )
+        .await;
+        if rw {
+            let error = result(conditional).await;
+            assert_eq!(error["isError"], true);
+            assert_eq!(
+                error["structuredContent"]["data"]["code"],
+                "precondition_required"
+            );
+        } else {
+            assert_eq!(rpc_error(conditional).await, -32602);
+        }
 
         for action in ["about", "current_principal"] {
             let called = result(
