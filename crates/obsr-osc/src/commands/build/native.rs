@@ -1,4 +1,4 @@
-//! Resolve public native RPM inputs and pin verified bytes for offline builds.
+//! Resolve public native inputs and pin verified bytes for offline builds.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -7,6 +7,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use obsr_builder::core::is_arch_binary;
 use obsr_builder::local::{
     Dependency, InputObject, InstallFlags, PublicInputs, PublicOrigin, Source,
 };
@@ -29,6 +30,58 @@ const FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK);
 const DIR_FLAGS: OFlags = FILE_FLAGS.union(OFlags::DIRECTORY);
+
+pub(super) const fn format(kind: recipe::Kind) -> &'static str {
+    match kind {
+        recipe::Kind::Rpm => "rpm",
+        recipe::Kind::Debian => "deb",
+        recipe::Kind::Arch => "arch",
+        recipe::Kind::Alpine => "apk",
+    }
+}
+
+pub(super) fn kind(format: &str) -> Result<recipe::Kind> {
+    match format {
+        "rpm" => Ok(recipe::Kind::Rpm),
+        "deb" => Ok(recipe::Kind::Debian),
+        "arch" => Ok(recipe::Kind::Arch),
+        "apk" => Ok(recipe::Kind::Alpine),
+        _ => bail!("unsupported native build format {format:?}"),
+    }
+}
+
+/// Translate repository architecture aliases to the native executor's host name.
+pub(super) fn architecture(kind: recipe::Kind, arch: &str) -> &str {
+    match (kind, arch) {
+        (recipe::Kind::Debian, "amd64") => "x86_64",
+        (recipe::Kind::Debian, "arm64") => "aarch64",
+        (recipe::Kind::Debian, "ppc64el") => "ppc64le",
+        (_, arch) => arch,
+    }
+}
+
+fn compatible_arch(kind: recipe::Kind, reported: &str, arch: &str) -> bool {
+    architecture(kind, reported) == arch
+        || reported == "noarch"
+        || matches!(
+            (kind, reported),
+            (recipe::Kind::Debian, "all") | (recipe::Kind::Arch, "any")
+        )
+}
+
+fn matches_binary(kind: recipe::Kind, name: &str) -> bool {
+    match kind {
+        recipe::Kind::Rpm => {
+            name.ends_with(".rpm")
+                && ![".src.rpm", ".nosrc.rpm", ".patch.rpm"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
+        recipe::Kind::Debian => name.ends_with(".deb"),
+        recipe::Kind::Arch => is_arch_binary(name),
+        recipe::Kind::Alpine => name.ends_with(".apk"),
+    }
+}
 
 pub(super) struct InputRequest<'a> {
     pub target: LogTarget<'a>,
@@ -112,12 +165,10 @@ pub(super) fn offline_metadata(path: &Path) -> Result<OfflineMetadata> {
 /// Resolve ordered, public build inputs without granting remote execution authority.
 pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
     let target = request.target;
+    let kind = request.recipe.kind();
+    let arch = architecture(kind, target.arch);
     ensure!(
-        request.recipe.kind() == recipe::Kind::Rpm,
-        "native local builds support only RPM recipes"
-    );
-    ensure!(
-        target.arch == super::host_arch() && target.arch == request.options.build_arch,
+        arch == super::host_arch() && arch == architecture(kind, request.options.build_arch),
         "native architecture {} does not match host architecture {}",
         target.arch,
         super::host_arch()
@@ -141,17 +192,19 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
     .object(config_file);
 
     let (dependencies, runscripts) = if let Some(remote) = request.options.remote {
-        let upload = recipe_upload(target, &recipe_name, &sources)?;
+        let upload = recipe_upload(kind, target, &recipe_name, &sources)?;
         let info = remote.build_info(target, Some(upload)).await?;
         check_auth_scope(request.authenticator, request.auth_scope).await?;
         let resolved = deps::BuildDependencies::parse(&info)?;
-        validate_buildinfo(resolved.info(), target.arch)?;
+        validate_buildinfo(resolved.info(), kind, arch)?;
         ensure!(
             resolved.info().build_dependencies.len() < MAX_INPUTS - sources.len(),
             "too many native input objects"
         );
-        let trusted = request.options.verify_signatures;
-        let prepared = resolved.prepare(request.options, recipe::Kind::Rpm).await?;
+        // Only RPM has an optional signature check. Archive formats always use
+        // their buildinfo header checksum, including with --no-verify.
+        let trusted = kind != recipe::Kind::Rpm || request.options.verify_signatures;
+        let prepared = resolved.prepare(request.options, kind).await?;
         check_auth_scope(request.authenticator, request.auth_scope).await?;
         if trusted && !prepared.packages().is_empty() {
             fs::create_dir_all(&objects)
@@ -161,7 +214,7 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
         let mut dependencies = Vec::with_capacity(prepared.packages().len());
         let mut runscripts = Vec::new();
         for package in prepared.packages() {
-            let (pin, file) = stage_package(package, target.arch, trusted.then_some(&objects))?;
+            let (pin, file) = stage_package(package, kind, arch, trusted.then_some(&objects))?;
             if pin.runscripts {
                 runscripts.push(pin.name.clone());
             }
@@ -228,7 +281,7 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
         repository: target.repository.to_owned(),
         package: request.package.to_owned(),
         flavor: request.flavor.map(str::to_owned),
-        architecture: target.arch.to_owned(),
+        architecture: arch.to_owned(),
         recipe: recipe_name,
         config: Some(config_object),
         sources,
@@ -252,6 +305,7 @@ fn identity(request: &InputRequest<'_>) -> [u8; 32] {
         request.auth_scope.as_bytes(),
         request.checkout.as_os_str().as_encoded_bytes(),
         request.recipe.path().as_os_str().as_encoded_bytes(),
+        format(request.recipe.kind()).as_bytes(),
         request.target.project.as_bytes(),
         request.target.repository.as_bytes(),
         request.target.arch.as_bytes(),
@@ -268,13 +322,13 @@ fn identity(request: &InputRequest<'_>) -> [u8; 32] {
     digest.finalize().into()
 }
 
-fn validate_buildinfo(info: &BuildInfo, arch: &str) -> Result<()> {
+fn validate_buildinfo(info: &BuildInfo, kind: recipe::Kind, arch: &str) -> Result<()> {
     for reported in [&info.arch, &info.legacy_arch, &info.hostarch]
         .into_iter()
         .flatten()
     {
         ensure!(
-            reported.as_str() == arch,
+            architecture(kind, reported.as_str()) == arch,
             "buildinfo architecture {reported} is incompatible with native architecture {arch}"
         );
     }
@@ -308,7 +362,7 @@ fn validate_buildinfo(info: &BuildInfo, arch: &str) -> Result<()> {
         let name = selection
             .name
             .as_deref()
-            .context("buildinfo RPM has no name")?;
+            .context("buildinfo dependency has no name")?;
         ensure!(names.insert(name), "duplicate native dependency {name}");
         if let Some(binary) = &selection.binary {
             ensure!(
@@ -316,12 +370,17 @@ fn validate_buildinfo(info: &BuildInfo, arch: &str) -> Result<()> {
                 "duplicate native dependency filename {binary}"
             );
         }
-        validate_selection(selection, name, arch)?;
+        validate_selection(selection, kind, name, arch)?;
     }
     Ok(())
 }
 
-fn validate_selection(selection: &BuildDependency, name: &str, arch: &str) -> Result<()> {
+fn validate_selection(
+    selection: &BuildDependency,
+    kind: recipe::Kind,
+    name: &str,
+    arch: &str,
+) -> Result<()> {
     ensure!(
         !name.starts_with("container:")
             && selection.annotation.is_none()
@@ -333,8 +392,9 @@ fn validate_selection(selection: &BuildDependency, name: &str, arch: &str) -> Re
             && selection
                 .binary
                 .as_ref()
-                .is_none_or(|value| value.as_str().ends_with(".rpm")),
-        "unsupported non-RPM dependency {name}"
+                .is_none_or(|value| matches_binary(kind, value.as_str())),
+        "unsupported {} dependency {name}",
+        format(kind)
     );
     ensure!(
         [
@@ -360,7 +420,7 @@ fn validate_selection(selection: &BuildDependency, name: &str, arch: &str) -> Re
     );
     if let Some(reported) = &selection.arch {
         ensure!(
-            reported.as_str() == arch || reported.as_str() == "noarch",
+            compatible_arch(kind, reported.as_str(), arch),
             "dependency {name} architecture {reported} is incompatible with native architecture {arch}"
         );
     }
@@ -432,7 +492,7 @@ fn collect_sources(checkout: &Path, recipe_path: &Path) -> Result<(String, Vec<S
         sources
             .iter()
             .any(|source| source.name == recipe && source.object.size_bytes != 0),
-        "native RPM recipe {recipe:?} is missing or empty"
+        "native recipe {recipe:?} is missing or empty"
     );
     Ok((recipe, sources))
 }
@@ -466,43 +526,65 @@ fn source_basename(name: &str) -> Result<&str> {
     }
 }
 
-fn recipe_upload(target: LogTarget<'_>, recipe_name: &str, sources: &[Source]) -> Result<Vec<u8>> {
+fn recipe_upload(
+    kind: recipe::Kind,
+    target: LogTarget<'_>,
+    recipe_name: &str,
+    sources: &[Source],
+) -> Result<Vec<u8>> {
     // The legacy archive helper reopens files by path. Give it a private snapshot
     // of only the recipe and its upload sidecars, never mutable checkout paths.
     let dir = tempfile::tempdir()?;
     let target_env = format!("_buildenv.{}.{}", target.repository, target.arch);
     let has_target_env = sources.iter().any(|source| source.name == target_env);
     let mut remaining = MAX_UPLOAD_BYTES;
+    let mut stage = |source: &Source| -> Result<()> {
+        remaining = remaining
+            .checked_sub(source.object.size_bytes)
+            .context("native recipe and upload sidecars exceed the upload limit")?;
+        let content = hash_file(
+            &source.object.file,
+            Some(source.object.size_bytes),
+            File::create(dir.path().join(&source.name))?,
+        )?;
+        ensure!(
+            content.sha256 == source.object.sha256,
+            "native upload source {:?} changed while preparing buildinfo",
+            source.name
+        );
+        Ok(())
+    };
+    let recipe = sources
+        .iter()
+        .find(|source| source.name == recipe_name)
+        .context("missing native recipe in the upload snapshot")?;
+    stage(recipe)?;
+    let recipe_path = dir.path().join(recipe_name);
+    let debian_sources = if kind == recipe::Kind::Debian {
+        recipe::debian_source_names(&recipe_path, &fs::read(&recipe_path)?)?
+    } else {
+        BTreeSet::new()
+    };
     for source in sources {
-        if source.name == recipe_name
-            || source.name.ends_with(".inc")
-            || source.name == "_service"
-            || (source.name == "_buildenv" && !has_target_env)
-            || source.name == target_env
+        if source.name != recipe_name
+            && (debian_sources.contains(&source.name)
+                || source.name.ends_with(".inc")
+                || source.name == "_service"
+                || (source.name == "_buildenv" && !has_target_env)
+                || source.name == target_env)
         {
-            remaining = remaining
-                .checked_sub(source.object.size_bytes)
-                .context("native recipe and upload sidecars exceed the upload limit")?;
-            let content = hash_file(
-                &source.object.file,
-                Some(source.object.size_bytes),
-                File::create(dir.path().join(&source.name))?,
-            )?;
-            ensure!(
-                content.sha256 == source.object.sha256,
-                "native upload source {:?} changed while preparing buildinfo",
-                source.name
-            );
+            stage(source)?;
         }
     }
-    let recipe = recipe::Recipes::explicit(dir.path().join(recipe_name))?
-        .select("", target.repository, Some(recipe::Kind::Rpm))?
-        .context("missing native RPM recipe in the upload snapshot")?;
+    let recipe = recipe::Recipes::explicit(recipe_path)?
+        .select("", target.repository, Some(kind))?
+        .context("missing native recipe in the upload snapshot")?;
     Ok(recipe.upload(target.repository, target.arch)?)
 }
 
 fn stage_package(
     package: &deps::PreparedDependency<'_>,
+    kind: recipe::Kind,
     arch: &str,
     cache: Option<&Path>,
 ) -> Result<(PackagePin, File)> {
@@ -512,40 +594,50 @@ fn stage_package(
         .file_name()
         .and_then(|name| name.to_str())
         .context("native dependency cache entry has no filename")?;
-    let binary_arch = binary
-        .strip_suffix(".rpm")
-        .and_then(|stem| stem.rsplit_once('.').map(|(_, arch)| arch))
-        .context("native dependency filename has no RPM architecture")?;
-    let declared_arch = selection
-        .arch
-        .as_ref()
-        .map_or(binary_arch, |value| value.as_str());
     ensure!(
-        declared_arch == binary_arch && (declared_arch == arch || declared_arch == "noarch"),
-        "RPM {binary} is incompatible with native architecture {arch}"
+        cache.is_none()
+            || kind != recipe::Kind::Rpm
+            || package.rpm_signature == deps::RpmSignature::Verified,
+        "refusing to cache an unverified RPM: {binary}"
     );
-    let mut staged = match cache {
-        Some(cache) => {
-            ensure!(
-                package.rpm_signature == deps::RpmSignature::Verified,
-                "refusing to cache an unverified RPM: {binary}"
-            );
-            NamedTempFile::new_in(cache)?
-        }
-        None => NamedTempFile::new()?,
+    let staging = match cache {
+        Some(cache) => tempfile::tempdir_in(cache)?,
+        None => tempfile::tempdir()?,
     };
+    // Archive verifiers need the original basename and compression suffix.
+    let staged = staging.path().join(binary);
     let file = open_regular(&package.path)?;
-    let content = hash_file(&file, None, staged.as_file_mut())
-        .with_context(|| format!("stage native RPM {binary}"))?;
-    package
-        .verify_copy(staged.path())
-        .with_context(|| format!("verify staged native RPM {binary}"))?;
-    let file = open_regular(staged.path())?;
+    let content = hash_file(&file, None, File::create(&staged)?)
+        .with_context(|| format!("stage native dependency {binary}"))?;
+    let verify = || -> Result<String> {
+        if kind != recipe::Kind::Rpm {
+            return Ok(package.verify_archived_copy(kind, &staged, arch, &content.sha256)?);
+        }
+        let binary_arch = binary
+            .strip_suffix(".rpm")
+            .and_then(|stem| stem.rsplit_once('.').map(|(_, arch)| arch))
+            .context("native dependency filename has no RPM architecture")?;
+        ensure!(
+            selection
+                .arch
+                .as_ref()
+                .is_none_or(|declared| declared.as_str() == binary_arch),
+            "RPM filename and buildinfo architecture disagree"
+        );
+        package.verify_copy(&staged)?;
+        Ok(binary_arch.to_owned())
+    };
+    let declared_arch =
+        verify().with_context(|| format!("verify staged native dependency {binary}"))?;
+    ensure!(
+        compatible_arch(kind, &declared_arch, arch),
+        "dependency {binary} is incompatible with native architecture {arch}"
+    );
+    let file = open_regular(&staged)?;
     if let Some(cache) = cache {
-        staged.as_file().sync_all()?;
-        staged
-            .persist(content.path(cache))
-            .with_context(|| format!("publish native RPM {binary}"))?;
+        file.sync_all()?;
+        fs::rename(&staged, content.path(cache))
+            .with_context(|| format!("publish native dependency {binary}"))?;
     }
     Ok((
         PackagePin {
@@ -553,7 +645,7 @@ fn stage_package(
             epoch: selection.epoch.clone(),
             version: selection.version.clone(),
             release: selection.release.clone(),
-            arch: declared_arch.to_owned(),
+            arch: declared_arch,
             binary: binary.to_owned(),
             hdrmd5: selection
                 .hdrmd5
@@ -580,7 +672,7 @@ fn decode_md5(text: &str) -> Result<[u8; 16]> {
     let chunks = text.as_bytes().as_chunks::<2>();
     ensure!(
         chunks.0.len() == 16 && chunks.1.is_empty(),
-        "invalid RPM hdrmd5 length"
+        "invalid dependency hdrmd5 length"
     );
     let mut digest = [0; 16];
     for (byte, pair) in digest.iter_mut().zip(chunks.0) {
@@ -619,7 +711,7 @@ fn open_cached_packages(
     }
     ensure!(
         failures.is_empty(),
-        "--offline cannot use these pinned native RPMs; rerun without --offline:\n{failures}"
+        "--offline cannot use these pinned native dependencies; rerun without --offline:\n{failures}"
     );
     Ok((dependencies, runscripts))
 }
@@ -803,10 +895,14 @@ mod tests {
             Qualification {
                 backend: BackendChoice::Podman,
                 profile: "podman:fixture".into(),
+                format: "rpm".into(),
+                revocation_key: String::new(),
             },
             Qualification {
                 backend: BackendChoice::Kvm,
                 profile: "kvm:fixture".into(),
+                format: "rpm".into(),
+                revocation_key: String::new(),
             },
         ];
         for order in [[0, 1], [1, 0]] {
@@ -814,7 +910,7 @@ mod tests {
             for index in order {
                 let profile = &profiles[index].profile;
                 save_lock(
-                    &profile_snapshot(target.path(), profile),
+                    &profile_snapshot(target.path(), "rpm", profile),
                     &Snapshot {
                         identity: [0; 32],
                         config: format!("Type: spec\n# {profile}"),

@@ -27,7 +27,7 @@ const TRAILER_LEN: usize = (HEADER_LEN + TRAILER.len() + 1).next_multiple_of(4);
 #[non_exhaustive]
 pub enum RecipeError {
     /// The path is not a supported recipe.
-    #[error("unsupported build recipe '{0}' (expected .spec, .dsc, or PKGBUILD)")]
+    #[error("unsupported build recipe '{0}' (expected .spec, .dsc, PKGBUILD, or APKBUILD)")]
     Unsupported(PathBuf),
     /// More than one recipe matches the requested package and repository.
     #[error("multiple build recipes found: {0}; specify a recipe explicitly")]
@@ -83,6 +83,8 @@ pub enum Kind {
     Debian,
     /// Arch PKGBUILD.
     Arch,
+    /// Alpine APKBUILD.
+    Alpine,
 }
 
 impl Kind {
@@ -94,6 +96,8 @@ impl Kind {
             Some(Self::Debian)
         } else if name == b"PKGBUILD" {
             Some(Self::Arch)
+        } else if name == b"APKBUILD" {
+            Some(Self::Alpine)
         } else {
             None
         }
@@ -113,6 +117,7 @@ impl Kind {
             Self::Rpm => ".spec",
             Self::Debian => ".dsc",
             Self::Arch => "PKGBUILD",
+            Self::Alpine => "APKBUILD",
         }
     }
 }
@@ -145,7 +150,7 @@ fn config_kind(arch: &str, text: &str) -> Result<Kind, RecipeError> {
     let mut recipe = Directive::Absent;
     let mut binary = Directive::Absent;
     let mut repository = Directive::Absent;
-    let mut preinstall = [Some(false); 3];
+    let mut preinstall = [Some(false); 4];
     let mut branches = Vec::new();
     let (mut active, mut raw_macros, mut continued) = (Some(true), false, false);
     for line in text.lines() {
@@ -240,10 +245,12 @@ fn config_kind(arch: &str, text: &str) -> Result<Kind, RecipeError> {
         return Err(RecipeError::InvalidConfig("missing %endif".into()));
     }
 
+    let binary = binary.get("Binarytype")?.map(|value| words(value).0);
     let kind = match recipe.get("Type")?.map(|value| words(value).0) {
         Some("spec") => Kind::Rpm,
         Some("dsc" | "deb") => Kind::Debian,
         Some("arch") => Kind::Arch,
+        Some("apk") => Kind::Alpine,
         Some(other) => {
             return Err(RecipeError::InvalidConfig(format!(
                 "unsupported Type: {other:?}"
@@ -251,8 +258,10 @@ fn config_kind(arch: &str, text: &str) -> Result<Kind, RecipeError> {
         }
         None => match preinstall {
             [Some(true), ..] => Kind::Rpm,
-            [Some(false), Some(true), _] => Kind::Debian,
-            [Some(false), Some(false), Some(true)] => Kind::Arch,
+            [Some(false), Some(true), ..] => Kind::Debian,
+            [Some(false), Some(false), Some(true), _] => Kind::Arch,
+            [Some(false), Some(false), Some(false), Some(true)] => Kind::Alpine,
+            [Some(false), Some(false), Some(false), _] if binary == Some("apk") => Kind::Alpine,
             _ => {
                 return Err(RecipeError::InvalidConfig(
                     "cannot determine effective Type".into(),
@@ -264,15 +273,19 @@ fn config_kind(arch: &str, text: &str) -> Result<Kind, RecipeError> {
         Kind::Rpm => ("rpm", "rpm-md"),
         Kind::Debian => ("deb", "debian"),
         Kind::Arch => ("arch", "arch"),
+        Kind::Alpine => ("apk", "apk"),
     };
-    if let Some(value) = binary.get("Binarytype")?
-        && words(value).0 != expected_binary
+    if let Some(value) = binary
+        && value != expected_binary
     {
         return Err(RecipeError::InvalidConfig(format!(
             "conflicting Binarytype: {value:?} (expected {expected_binary:?})"
         )));
     }
-    if let Some(value) = repository.get("Repotype")? {
+    let repository = repository
+        .get("Repotype")?
+        .filter(|value| !value.is_empty());
+    if let Some(value) = repository {
         for format in value.split_ascii_whitespace() {
             let format = format.split(':').next().unwrap_or_default();
             if format != expected_repo && !(kind == Kind::Rpm && format == "rpm-md-legacy") {
@@ -281,6 +294,10 @@ fn config_kind(arch: &str, text: &str) -> Result<Kind, RecipeError> {
                 )));
             }
         }
+    } else if kind == Kind::Alpine {
+        return Err(RecipeError::InvalidConfig(
+            "APK format requires explicit Repotype: apk".into(),
+        ));
     }
     Ok(kind)
 }
@@ -386,7 +403,7 @@ fn number(value: &str, macros: &BTreeMap<&str, Option<&str>>) -> Option<i64> {
 }
 
 fn update_preinstall(
-    packages: &mut [Option<bool>; 3],
+    packages: &mut [Option<bool>; 4],
     value: &str,
     active: Option<bool>,
     macros: &BTreeMap<&str, Option<&str>>,
@@ -404,7 +421,7 @@ fn update_preinstall(
             let (name, adding) = item
                 .strip_prefix('!')
                 .map_or((item, true), |name| (name, false));
-            for (package, present) in ["rpm", "debianutils", "pacman"]
+            for (package, present) in ["rpm", "debianutils", "pacman", "apk-tools"]
                 .into_iter()
                 .zip(&mut *packages)
             {
@@ -764,6 +781,36 @@ fn debian_sources(
     contents: &[u8],
     includes: &mut BTreeSet<PathBuf>,
 ) -> Result<(), RecipeError> {
+    for name in debian_source_names(recipe, contents)? {
+        let path = directory(recipe).join(name);
+        // A recipe reference must not follow a symlink outside its directory.
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                includes.insert(path);
+                if includes.len() >= MAX_MEMBERS {
+                    return Err(RecipeError::TooManyMembers);
+                }
+            }
+            Ok(_) => return Err(RecipeError::NotRegular(path)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(source) => return Err(io_error(&path, source)),
+        }
+    }
+    Ok(())
+}
+
+/// List the validated source basenames declared in Debian checksum fields.
+///
+/// This does not inspect the filesystem, so callers can use a staged recipe's bytes.
+///
+/// # Errors
+///
+/// Returns an error if a checksum entry or its source basename is invalid.
+pub fn debian_source_names(
+    recipe: &Path,
+    contents: &[u8],
+) -> Result<BTreeSet<String>, RecipeError> {
+    let mut names = BTreeSet::new();
     let mut checksum_section = false;
     for line in contents.split(|&byte| byte == b'\n') {
         if line.starts_with(b"-----BEGIN PGP SIGNATURE-----") {
@@ -813,22 +860,12 @@ fn debian_sources(
         if recipe.file_name() == Some(OsStr::new(name.as_str())) {
             return Err(RecipeError::InvalidName(recipe.to_owned()));
         }
-        let path = directory(recipe).join(name.as_str());
-        // Unlike direct user input, a reference in the recipe must not follow a
-        // symlink and add a file outside the source directory to the request.
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => {
-                includes.insert(path);
-                if includes.len() >= MAX_MEMBERS {
-                    return Err(RecipeError::TooManyMembers);
-                }
-            }
-            Ok(_) => return Err(RecipeError::NotRegular(path)),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(source) => return Err(io_error(&path, source)),
+        names.insert(name.into());
+        if names.len() >= MAX_MEMBERS {
+            return Err(RecipeError::TooManyMembers);
         }
     }
-    Ok(())
+    Ok(names)
 }
 
 fn directory(path: &Path) -> &Path {
@@ -916,6 +953,86 @@ fn append_header(body: &mut Vec<u8>, name: &str, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpine_buildconfig_requires_explicit_repository_and_rejects_conflicts() {
+        for config in [
+            "Type: apk\nRepotype: apk",
+            "Binarytype: apk\nRepotype: apk",
+            "Preinstall: apk-tools\nRepotype: apk",
+            "Preinstall: rpm !rpm apk-tools\n%ifarch x86_64\nRepotype: apk\n%endif",
+        ] {
+            assert_eq!(
+                Kind::from_config("x86_64", config.as_bytes()).unwrap(),
+                Kind::Alpine
+            );
+        }
+        for (config, expected) in [
+            ("Type: apk", "APK format requires explicit Repotype: apk"),
+            (
+                "Preinstall: apk-tools\nRepotype: apk\nRepotype:",
+                "APK format requires explicit Repotype: apk",
+            ),
+            (
+                "Type: apk\nBinarytype: rpm\nRepotype: apk",
+                "conflicting Binarytype: \"rpm\" (expected \"apk\")",
+            ),
+            (
+                "Type: apk\nRepotype: apk arch",
+                "conflicting Repotype: \"arch\" (expected \"apk\")",
+            ),
+        ] {
+            assert!(matches!(
+                Kind::from_config("x86_64", config.as_bytes()),
+                Err(RecipeError::InvalidConfig(reason)) if reason == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn alpine_selects_apkbuild_and_uploads_the_target_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let apkbuild = dir.path().join("APKBUILD");
+        for (name, body) in [
+            ("APKBUILD", "pkgname=patch\n"),
+            ("patch.spec", "Name: patch\n"),
+            ("settings.inc", "include Alpine settings"),
+            ("_service", "<services/>"),
+            ("_buildenv", "default configuration"),
+            ("_buildenv.standard.x86_64", "target configuration"),
+        ] {
+            fs::write(dir.path().join(name), body).unwrap();
+        }
+        for recipes in [
+            Recipes::explicit(apkbuild.clone()).unwrap(),
+            Recipes::discover(dir.path()).unwrap(),
+        ] {
+            let recipe = recipes
+                .select("patch", "standard", Some(Kind::Alpine))
+                .unwrap()
+                .unwrap();
+            assert_eq!(recipe.path(), apkbuild);
+            let upload = recipe.upload("standard", "x86_64").unwrap();
+            for payload in [
+                b"pkgname=patch\n".as_slice(),
+                b"include Alpine settings",
+                b"<services/>",
+                b"target configuration",
+            ] {
+                assert!(
+                    upload
+                        .windows(payload.len())
+                        .any(|window| window == payload)
+                );
+            }
+            let default = b"default configuration";
+            assert!(
+                !upload
+                    .windows(default.len())
+                    .any(|window| window == default)
+            );
+        }
+    }
 
     #[test]
     fn recipe_selection_prefers_precise_variants_and_reports_ambiguity() {

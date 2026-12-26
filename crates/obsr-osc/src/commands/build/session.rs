@@ -64,10 +64,32 @@ impl Runtime {
         expected_profile: String,
         mismatch: &'static str,
     ) -> Result<Self> {
+        Self::load_for_profile(context, backend, arch, expected_profile, mismatch, false).await
+    }
+
+    /// Reenter a registered root whose profile may predate four-format bootstrap.
+    pub(super) async fn load_registered(
+        context: &CliContext,
+        backend: BackendChoice,
+        arch: &str,
+        expected_profile: String,
+        mismatch: &'static str,
+    ) -> Result<Self> {
+        Self::load_for_profile(context, backend, arch, expected_profile, mismatch, true).await
+    }
+
+    async fn load_for_profile(
+        context: &CliContext,
+        backend: BackendChoice,
+        arch: &str,
+        expected_profile: String,
+        mismatch: &'static str,
+        allow_legacy_bootstrap: bool,
+    ) -> Result<Self> {
         let host_arch = super::host_arch();
         ensure!(
             arch == host_arch,
-            "the local RPM builder requires native architecture (requested {arch})"
+            "the native local builder requires the host architecture {host_arch} (requested {arch})"
         );
         match backend {
             BackendChoice::Kvm => {
@@ -94,7 +116,7 @@ impl Runtime {
                     .await
             }
             BackendChoice::Podman => {
-                let podman = Podman::load(arch)?;
+                let podman = Podman::load(arch, &expected_profile, allow_legacy_bootstrap)?;
                 ensure!(podman.id == expected_profile, "{mismatch}");
                 Ok(Self::Podman(podman))
             }
@@ -317,7 +339,7 @@ pub(super) struct Podman {
 }
 
 impl Podman {
-    fn load(arch: &str) -> Result<Self> {
+    fn load(arch: &str, expected_profile: &str, allow_legacy_bootstrap: bool) -> Result<Self> {
         ensure!(
             !geteuid().is_root(),
             "local Podman builds must run rootless"
@@ -373,19 +395,41 @@ impl Podman {
             ]),
             "read effective Podman UID and GID maps",
         )?;
-        let mut hash = Sha256::new();
-        hash.update(b"obsr-osc-podman-v1\0");
-        hash.update(image_digest);
-        hash.update(expected_runner);
-        hash.update(arch.as_bytes());
-        hash.update([0]);
-        hash.update(ID_MAP.as_bytes());
-        hash.update([0]);
-        hash.update(&maps.stdout);
-        let fingerprint: [u8; 32] = hash.finalize().into();
+        const BOOTSTRAP: &str = "obsr-oci-v2";
+        let fingerprint = |bootstrap: Option<&str>| -> [u8; 32] {
+            let mut hash = Sha256::new();
+            hash.update(b"obsr-osc-podman-v1\0");
+            hash.update(image_digest);
+            hash.update(expected_runner);
+            hash.update(arch.as_bytes());
+            hash.update([0]);
+            hash.update(ID_MAP.as_bytes());
+            hash.update([0]);
+            hash.update(&maps.stdout);
+            if let Some(bootstrap) = bootstrap {
+                hash.update([0]);
+                hash.update(bootstrap.as_bytes());
+            }
+            hash.finalize().into()
+        };
+        let profile_id = |fingerprint| format!("podman:{}", hex::encode(fingerprint));
+        let current = fingerprint(Some(BOOTSTRAP));
+        let current_id = profile_id(current);
+        let (id, bootstrap, fingerprint) =
+            if allow_legacy_bootstrap && current_id != expected_profile {
+                let legacy = fingerprint(None);
+                let legacy_id = profile_id(legacy);
+                if legacy_id == expected_profile {
+                    (legacy_id, "obsr-oci-rpm-v1", legacy)
+                } else {
+                    (current_id, BOOTSTRAP, current)
+                }
+            } else {
+                (current_id, BOOTSTRAP, current)
+            };
         let profile = LocalProfile::container(
             "obsr-local-podman-v1".into(),
-            "obsr-oci-rpm-v1".into(),
+            bootstrap.into(),
             image_digest,
             arch.into(),
             fingerprint,
@@ -396,7 +440,7 @@ impl Podman {
             tooling: Arc::new(tooling),
             image,
             profile,
-            id: format!("podman:{}", hex::encode(fingerprint)),
+            id,
         })
     }
 

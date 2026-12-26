@@ -6,9 +6,12 @@ use std::time::{Duration, Instant};
 use obsr_model::types::IsolationPolicy;
 use obsr_osc_core::api::{ApiClient, ApiError, RetryPolicy};
 use obsr_osc_core::config::Config;
+use obsr_osc_core::local_build::deps::{BuildDependencies, DependencyOptions};
+use obsr_osc_core::local_build::recipe::Kind;
 use obsr_osc_core::remote::Remote;
 use obsr_osc_core::remote::build::{LogTarget, ResultsQuery, validate_binary_name};
 use reqwest::StatusCode;
+use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio::time::timeout;
 use url::Url;
@@ -20,6 +23,152 @@ const MAX_DELAY: Duration = Duration::from_millis(40);
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const RESULT_PATH: &str = "/build/testproject/_result";
 const RESULT_XML: &[u8] = include_bytes!("data/upstream-wc/results_fixtures/result.xml");
+
+#[tokio::test]
+async fn alpine_dependencies_download_as_one_batch_and_report_offline_cache_damage() {
+    const LIST: &str = "/build/Alpine/standard/x86_64/busybox";
+    const BUSYBOX: &str = "busybox-1.37.0-r24.apk";
+    const BINSH: &str = "busybox-binsh-1.37.0-r24.apk";
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, url) = client(&server, &dir, 0);
+    let remote = Remote::new(&client, &url).unwrap();
+    Mock::given(method("GET"))
+        .and(path(LIST))
+        .and(|request: &Request| request.url.query().is_none())
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                "<binarylist><binary filename='{BUSYBOX}'/><binary filename='{BINSH}'/>\
+                 <binary filename='busybox-binsh-1.37.0-r25.apk'/></binarylist>"
+            ),
+            "application/xml",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut archive = Vec::new();
+    for (name, body) in [
+        (
+            BUSYBOX,
+            include_bytes!("../../obsr-solv/difftest/corpus/busybox-1.37.0-r24.apk").as_slice(),
+        ),
+        (
+            BINSH,
+            include_bytes!("../../obsr-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk")
+                .as_slice(),
+        ),
+        ("TRAILER!!!", &[]),
+    ] {
+        archive.extend_from_slice(b"070701");
+        for field in [
+            0,
+            0o100644,
+            0,
+            0,
+            1,
+            0,
+            body.len(),
+            0,
+            0,
+            0,
+            0,
+            name.len() + 1,
+            0,
+        ] {
+            archive.extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        archive.extend_from_slice(name.as_bytes());
+        archive.resize((archive.len() + 1).next_multiple_of(4), 0);
+        archive.extend_from_slice(body);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+    }
+    Mock::given(method("GET"))
+        .and(path(LIST))
+        .and(query_param("view", "cpio"))
+        .and(|request: &Request| {
+            request
+                .url
+                .query_pairs()
+                .filter(|(key, _)| key == "binary")
+                .map(|(_, name)| name)
+                .eq([BUSYBOX, BINSH])
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let deps = BuildDependencies::parse(
+        br#"<buildinfo><arch>x86_64</arch>
+        <bdep name="busybox" project="Alpine" repository="standard" package="busybox"
+              arch="x86_64" version="1.37.0" release="r24" preinstall="1"
+              hdrmd5="1a14a4e11916eec2f491772273b6c820"/>
+        <bdep name="busybox-binsh" project="Alpine" repository="standard" package="busybox"
+              arch="noarch" version="1.37.0" release="r24"
+              hdrmd5="68da2315549125ed1316d027f55e8150"/>
+        </buildinfo>"#,
+    )
+    .unwrap();
+    let offline = || DependencyOptions {
+        remote: None,
+        api_url: url.as_str(),
+        cache_dir: dir.path(),
+        build_arch: "x86_64",
+        verify_signatures: false,
+    };
+    let downloaded = deps
+        .prepare(
+            DependencyOptions {
+                remote: Some(&remote),
+                ..offline()
+            },
+            Kind::Alpine,
+        )
+        .await
+        .unwrap();
+    let list = downloaded.rpmlist().unwrap();
+    assert!(list.contains("/package-binaries/apk/"));
+    assert!(list.contains("preinstall: busybox\n"));
+    let staged = dir.path().join(BINSH);
+    let binsh = &downloaded.packages()[1];
+    std::fs::copy(&binsh.path, &staged).unwrap();
+    let digest = Sha256::digest(std::fs::read(&staged).unwrap()).into();
+    assert_eq!(
+        binsh
+            .verify_archived_copy(Kind::Alpine, &staged, "x86_64", &digest)
+            .unwrap(),
+        "noarch"
+    );
+    assert!(
+        binsh
+            .verify_archived_copy(Kind::Alpine, &staged, "x86_64", &[0; 32])
+            .unwrap_err()
+            .to_string()
+            .contains("SHA-256 mismatch")
+    );
+
+    assert_eq!(
+        deps.prepare(offline(), Kind::Alpine)
+            .await
+            .unwrap()
+            .rpmlist()
+            .unwrap(),
+        list
+    );
+    std::fs::remove_file(&downloaded.packages()[0].path).unwrap();
+    std::fs::write(&binsh.path, b"tampered").unwrap();
+    let error = deps
+        .prepare(offline(), Kind::Alpine)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Alpine/standard/x86_64/busybox/busybox:"));
+    assert!(
+        error.contains(
+            "Alpine/standard/x86_64/busybox/busybox-binsh: cached package SHA-256 mismatch"
+        )
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
 
 #[tokio::test]
 async fn build_isolation_fetches_each_current_policy_with_bearer_auth() {

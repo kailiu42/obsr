@@ -127,9 +127,49 @@ async fn explicit_native_backend_never_starts_legacy_without_replay_evidence() -
             error.contains("no current qualifying replay evidence"),
             "{error}"
         );
-        assert!(error.contains("OBSR_OSC_LOCAL_RPM_COMPARISONS"), "{error}");
+        assert!(
+            error.contains("OBSR_OSC_LOCAL_NATIVE_COMPARISONS"),
+            "{error}"
+        );
         assert!(!dir.path().join("argv").exists());
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn engine_selection_checks_legacy_migration_and_explicit_native() -> Result<()> {
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server)?;
+    for (args, message) in [
+        (
+            vec!["--engine", "native"],
+            "no current qualifying replay evidence",
+        ),
+        (
+            vec!["--engine", "legacy", "--backend", "podman"],
+            "--backend cannot be used with --engine legacy",
+        ),
+        (
+            vec!["--engine", "auto"],
+            "OBSR_OSC_LOCAL_RPM_COMPARISONS is obsolete",
+        ),
+        (vec!["--engine", "legacy"], "buildconfig"),
+    ] {
+        let mut child = command(&dir, &["build", "--offline", "standard", "x86_64"]);
+        child.args(&args);
+        if args != ["--engine", "native"] {
+            child.env("OBSR_OSC_LOCAL_RPM_COMPARISONS", "old.json");
+        }
+        let output = child.output().await?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success());
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(!dir.path().join("argv").exists());
+    }
+    server
+        .verify()
+        .expect("offline mode must not send a request");
     Ok(())
 }
 
@@ -773,6 +813,75 @@ async fn arch_prefers_the_configured_recipe_and_preserves_actual_package_suffixe
     );
     assert!(!dir.path().join("argv").exists());
     server.verify().expect("no HTTP in offline mode");
+    Ok(())
+}
+
+#[tokio::test]
+async fn alpine_downloads_validated_apks_and_reports_all_offline_damage() -> Result<()> {
+    const APKBUILD: &[u8] = b"pkgname=pkg\npkgver=1\npkgrel=0\narch=all\n";
+    const CONFIG: &[u8] = b"Type: apk\nRepotype: apk\nPreinstall: apk-tools\n";
+    const INFO: &[u8] = br#"<buildinfo><arch>x86_64</arch>
+        <bdep name="busybox" version="1.37.0" release="r24" arch="x86_64" project="Deps" repository="R" hdrmd5="1a14a4e11916eec2f491772273b6c820" preinstall="1"/>
+        <bdep name="busybox-binsh" version="1.37.0" release="r24" arch="noarch" project="Deps" repository="R" hdrmd5="68da2315549125ed1316d027f55e8150"/>
+    </buildinfo>"#;
+    const BUSYBOX: &[u8] = include_bytes!("../../obsr-solv/difftest/corpus/busybox-1.37.0-r24.apk");
+    const BINSH: &[u8] =
+        include_bytes!("../../obsr-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk");
+    let server = ScriptedServer::start(prep_steps(CONFIG, INFO, APKBUILD).into_iter().chain([
+        ScriptedStep::new(
+            "GET",
+            "/build/Deps/R/x86_64/_repository?view=cpio&binary=busybox&binary=busybox-binsh",
+            200,
+            cpio(&[("busybox.apk", BUSYBOX), ("busybox-binsh.apk", BINSH)]),
+        ),
+    ]))
+    .await;
+    let dir = setup(&server)?;
+    fs::write(dir.path().join("APKBUILD"), APKBUILD)?;
+    let output = command(&dir, &["build", "--engine", "legacy", "standard", "x86_64"])
+        .env("OBSR_OSC_LOCAL_NATIVE_COMPARISONS", "absent.json")
+        .output()
+        .await?;
+    assert_exit(&output, 0);
+    let list = assert_executor(&dir, "APKBUILD", CONFIG)?;
+    let (entries, _) = list.split_once("preinstall: ").context("rpmlist flags")?;
+    let paths = assert_downloads(
+        entries,
+        &[
+            ("busybox ", "busybox-1.37.0-r24.apk", BUSYBOX),
+            ("busybox-binsh ", "busybox-binsh-1.37.0-r24.apk", BINSH),
+        ],
+    )?;
+    assert!(
+        paths
+            .iter()
+            .all(|path| path.to_string_lossy().contains("/package-binaries/apk/")),
+        "{list}"
+    );
+
+    let output = command(&dir, &["build", "--offline", "--clean"])
+        .output()
+        .await?;
+    assert_exit(&output, 0);
+    assert_eq!(assert_executor(&dir, "APKBUILD", CONFIG)?, list);
+    fs::remove_file(dir.path().join("argv"))?;
+    fs::remove_file(paths[0])?;
+    fs::write(paths[1], b"not an APK")?;
+    let output = command(&dir, &["build", "--offline", "--no-verify"])
+        .output()
+        .await?;
+    assert_exit(&output, 1);
+    let stderr = String::from_utf8(output.stderr)?;
+    for failure in [
+        "_repository/busybox: ",
+        "_repository/busybox-binsh: cached package SHA-256 mismatch",
+    ] {
+        assert!(stderr.contains(failure), "{stderr}");
+    }
+    assert!(!dir.path().join("argv").exists());
+    server
+        .verify()
+        .expect("offline builds must not send requests");
     Ok(())
 }
 
