@@ -7,9 +7,11 @@ use crate::{
 };
 use obsr_proto::worker::v1::{
     BeginUploadRequest, BootFailure, CancelMode, CommitResultRequest, CommitResultStatus,
-    JobOutcome, ResourceTelemetry, ResultFile,
+    JobOutcome, ResourceTelemetry, ResultFile, YoctoBuildOutput,
 };
-use obsr_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
+use obsr_proto::{
+    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION,
+};
 use obsr_storage_client::worker::{DataPlaneError, UploadTarget};
 use std::{
     collections::BTreeMap,
@@ -39,18 +41,31 @@ pub(crate) enum Commit {
     Fenced { lease_id: u64 },
 }
 
-/// Project boot failures are `Failed` results with a distinct, diagnostics-only payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResultKind {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ResultKind<'a> {
     Outcome(JobOutcome),
     ProjectBootFailure(BootFailure),
+    Yocto {
+        outcome: JobOutcome,
+        output: Option<&'a YoctoBuildOutput>,
+    },
 }
 
-impl ResultKind {
+impl<'a> ResultKind<'a> {
     pub(crate) fn outcome(self) -> JobOutcome {
         match self {
-            Self::Outcome(outcome) => outcome,
+            Self::Outcome(outcome) | Self::Yocto { outcome, .. } => outcome,
             Self::ProjectBootFailure(_) => JobOutcome::Failed,
+        }
+    }
+
+    fn yocto_output(self) -> Option<&'a YoctoBuildOutput> {
+        match self {
+            Self::Yocto {
+                outcome: JobOutcome::Succeeded | JobOutcome::Failed,
+                output,
+            } => output,
+            _ => None,
         }
     }
 
@@ -58,20 +73,34 @@ impl ResultKind {
         matches!(
             self,
             Self::Outcome(JobOutcome::Succeeded | JobOutcome::Genbuildreqs | JobOutcome::Unchanged)
+        ) || self.yocto_output().is_some()
+    }
+
+    fn optional_meta(self) -> bool {
+        matches!(
+            self,
+            Self::Yocto {
+                outcome: JobOutcome::Failed,
+                output: None,
+            }
         )
     }
 
     pub(crate) fn allowed(self, mode: CancelMode) -> bool {
         match self {
-            Self::Outcome(outcome) => crate::slot::allowed(mode, outcome),
             Self::ProjectBootFailure(_) => mode == CancelMode::Unspecified,
+            _ if self.yocto_output().is_some() => mode == CancelMode::Unspecified,
+            _ => crate::slot::allowed(mode, self.outcome()),
         }
     }
 
     fn check_revision(self, revision: u32) -> Result<(), Failure> {
-        if matches!(self, Self::ProjectBootFailure(_)) && revision < PROJECT_BOOT_PROTOCOL_REVISION
-        {
-            // An ordinary FAILED result is not a replay of a ProjectBoot failure.
+        let minimum = match self {
+            Self::Outcome(_) => return Ok(()),
+            Self::ProjectBootFailure(_) => PROJECT_BOOT_PROTOCOL_REVISION,
+            Self::Yocto { .. } => YOCTO_PROTOCOL_REVISION,
+        };
+        if revision < minimum {
             return Err(Failure::Fenced);
         }
         Ok(())
@@ -85,7 +114,7 @@ fn classify(err: DataPlaneError) -> Failure {
     }
 }
 
-async fn begin(job: &Job, kind: ResultKind, mode: Mode) -> Result<UploadTarget, Problem> {
+async fn begin(job: &Job, kind: ResultKind<'_>, mode: Mode) -> Result<UploadTarget, Problem> {
     let (response, lease_id) = job
         .rpc_tracked(
             |connection| {
@@ -117,7 +146,7 @@ async fn begin(job: &Job, kind: ResultKind, mode: Mode) -> Result<UploadTarget, 
 
 async fn file(
     job: &Job,
-    kind: ResultKind,
+    kind: ResultKind<'_>,
     target: &mut UploadTarget,
     name: &str,
     path: &Path,
@@ -163,7 +192,7 @@ async fn file(
 
 pub(crate) async fn stage(
     job: &Job,
-    kind: ResultKind,
+    kind: ResultKind<'_>,
     files: &BTreeMap<String, PathBuf>,
     mode: Mode,
 ) -> Result<Vec<ResultFile>, Problem> {
@@ -172,7 +201,13 @@ pub(crate) async fn stage(
     let mut manifest = vec![file(job, kind, &mut target, "logfile", &log, mode).await?];
     if kind.outcome() != JobOutcome::Badhost {
         let meta = job.root.join(".build.meta");
-        manifest.push(file(job, kind, &mut target, "meta", &meta, mode).await?);
+        let missing = kind.optional_meta()
+            && tokio::fs::symlink_metadata(&meta)
+                .await
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        if !missing {
+            manifest.push(file(job, kind, &mut target, "meta", &meta, mode).await?);
+        }
     }
     if kind.includes_outputs() {
         for (name, path) in files {
@@ -184,7 +219,7 @@ pub(crate) async fn stage(
 
 pub(crate) async fn commit(
     job: &Job,
-    kind: ResultKind,
+    kind: ResultKind<'_>,
     files: &[ResultFile],
     telemetry: Option<&ResourceTelemetry>,
     mode: Mode,
@@ -222,7 +257,7 @@ pub(crate) async fn commit(
 struct CommitPayload<'a> {
     job_id: u64,
     attempt: u32,
-    kind: ResultKind,
+    kind: ResultKind<'a>,
     files: &'a [ResultFile],
     telemetry: Option<&'a ResourceTelemetry>,
 }
@@ -247,13 +282,14 @@ impl CommitPayload<'_> {
         };
         match self.kind {
             ResultKind::ProjectBootFailure(phase) => request.boot_failure = Some(phase.into()),
-            ResultKind::Outcome(_)
+            ResultKind::Outcome(_) | ResultKind::Yocto { .. }
                 if connection.revision >= RESOURCE_PROTOCOL_REVISION
                     && cancel == CancelMode::Unspecified =>
             {
                 request.telemetry = self.telemetry.cloned();
+                request.yocto_output = self.kind.yocto_output().cloned();
             }
-            ResultKind::Outcome(_) => {}
+            ResultKind::Outcome(_) | ResultKind::Yocto { .. } => {}
         }
         Ok(request)
     }
@@ -262,7 +298,142 @@ impl CommitPayload<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obsr_proto::worker::v1::{
+        YoctoBuildArtifact, YoctoFailed, YoctoSucceeded, YoctoUnitResult, yocto_unit_result,
+    };
     use tokio::time::Instant;
+
+    #[test]
+    fn partial_yocto_result_keeps_artifacts_and_report_on_replay() {
+        let artifact = YoctoBuildArtifact {
+            unit: "image".into(),
+            path: "artifacts/image.tar".into(),
+            sha256: "a".repeat(64),
+            size: 7,
+        };
+        let output = YoctoBuildOutput {
+            schema_version: 1,
+            units: vec![
+                YoctoUnitResult {
+                    unit: "image".into(),
+                    status: Some(yocto_unit_result::Status::Succeeded(YoctoSucceeded {
+                        actual_signature: "b".repeat(64),
+                    })),
+                },
+                YoctoUnitResult {
+                    unit: "other-image".into(),
+                    status: Some(yocto_unit_result::Status::Failed(YoctoFailed::default())),
+                },
+            ],
+            artifacts: vec![artifact.clone()],
+        };
+        let files = [
+            ResultFile {
+                name: "logfile".into(),
+                ..Default::default()
+            },
+            ResultFile {
+                name: artifact.path,
+                size: artifact.size,
+                sha256: artifact.sha256,
+                ..Default::default()
+            },
+        ];
+        let payload = CommitPayload {
+            job_id: 42,
+            attempt: 3,
+            kind: ResultKind::Yocto {
+                outcome: JobOutcome::Failed,
+                output: Some(&output),
+            },
+            files: &files,
+            telemetry: None,
+        };
+        let connection = LeaseConnection {
+            id: 123,
+            revision: YOCTO_PROTOCOL_REVISION,
+            deadline: Instant::now(),
+        };
+        assert!(payload.kind.includes_outputs());
+        let request = payload
+            .request(connection, CancelMode::Unspecified)
+            .unwrap();
+        assert_eq!(request.outcome(), JobOutcome::Failed);
+        assert_eq!(request.files, files);
+        assert_eq!(request.yocto_output.as_ref(), Some(&output));
+        assert!(request.boot_failure.is_none());
+        assert_eq!(
+            payload.request(
+                LeaseConnection {
+                    id: 124,
+                    ..connection
+                },
+                CancelMode::Unspecified,
+            ),
+            Ok(CommitResultRequest {
+                lease_id: 124,
+                ..request
+            }),
+        );
+        assert_eq!(
+            payload.request(connection, CancelMode::Kill),
+            Err(Failure::Fenced),
+        );
+    }
+
+    #[test]
+    fn yocto_diagnostics_still_require_yocto_revision() {
+        let files = [ResultFile {
+            name: "logfile".into(),
+            ..Default::default()
+        }];
+        let telemetry = ResourceTelemetry {
+            setup_wall_ms: Some(45),
+            ..Default::default()
+        };
+        for (outcome, cancel) in [
+            (JobOutcome::Failed, CancelMode::Unspecified),
+            (JobOutcome::Badhost, CancelMode::Unspecified),
+            (JobOutcome::Failed, CancelMode::Kill),
+            (JobOutcome::Badhost, CancelMode::Badhost),
+        ] {
+            let kind = ResultKind::Yocto {
+                outcome,
+                output: None,
+            };
+            let payload = CommitPayload {
+                job_id: 42,
+                attempt: 3,
+                kind,
+                files: &files,
+                telemetry: Some(&telemetry),
+            };
+            let connection = LeaseConnection {
+                id: 123,
+                revision: YOCTO_PROTOCOL_REVISION,
+                deadline: Instant::now(),
+            };
+            assert!(!kind.includes_outputs());
+            let request = payload.request(connection, cancel).unwrap();
+            assert_eq!(request.outcome(), outcome);
+            assert_eq!(request.files, files);
+            assert!(request.yocto_output.is_none());
+            assert_eq!(
+                request.telemetry.as_ref(),
+                (cancel == CancelMode::Unspecified).then_some(&telemetry),
+            );
+            assert_eq!(
+                payload.request(
+                    LeaseConnection {
+                        revision: YOCTO_PROTOCOL_REVISION - 1,
+                        ..connection
+                    },
+                    cancel,
+                ),
+                Err(Failure::Fenced),
+            );
+        }
+    }
 
     #[test]
     fn project_boot_failure_replays_on_the_current_lease_without_downgrading() {

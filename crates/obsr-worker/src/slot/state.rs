@@ -26,10 +26,10 @@ pub(super) fn strengthen(current: &mut CancelMode, next: CancelMode) -> bool {
     stronger
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Effect {
-    Stage(ResultKind),
-    Commit(ResultKind),
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Effect<'a> {
+    Stage(ResultKind<'a>),
+    Commit(ResultKind<'a>),
     Report(JobOutcome, bool),
 }
 
@@ -42,13 +42,13 @@ pub(super) enum Event {
     Mismatch,
 }
 
-pub(super) struct Publication {
+pub(super) struct Publication<'a> {
     informed: CancelMode,
-    pub effect: Effect,
+    pub effect: Effect<'a>,
 }
 
-impl Publication {
-    pub fn new(kind: ResultKind) -> Self {
+impl<'a> Publication<'a> {
+    pub fn new(kind: ResultKind<'a>) -> Self {
         Self {
             informed: CancelMode::Unspecified,
             effect: Effect::Stage(kind),
@@ -65,12 +65,23 @@ impl Publication {
             (Commit(kind), Event::Accepted) => Report(kind.outcome(), true),
             (_, Event::Mismatch) => Report(Badhost, false),
             // W4/W5: only a stronger cancellation can permit a different submission.
-            (_, Event::Cancel(mode)) if strengthen(&mut self.informed, mode) => match mode {
-                CancelMode::Kill => Stage(Outcome(Failed)),
-                CancelMode::Badhost => Stage(Outcome(Badhost)),
-                CancelMode::Discard => Report(Failed, false),
-                CancelMode::Unspecified => unreachable!(),
-            },
+            (Stage(kind) | Commit(kind), Event::Cancel(mode))
+                if strengthen(&mut self.informed, mode) =>
+            {
+                let replacement = |outcome| match kind {
+                    ResultKind::Yocto { .. } => ResultKind::Yocto {
+                        outcome,
+                        output: None,
+                    },
+                    _ => Outcome(outcome),
+                };
+                match mode {
+                    CancelMode::Kill => Stage(replacement(Failed)),
+                    CancelMode::Badhost => Stage(replacement(Badhost)),
+                    CancelMode::Discard => Report(Failed, false),
+                    CancelMode::Unspecified => unreachable!(),
+                }
+            }
             (Stage(kind), Event::Staged) => Commit(kind),
             (Stage(kind) | Commit(kind), Event::Fenced) => Report(kind.outcome(), false),
             _ => return,
@@ -81,7 +92,7 @@ impl Publication {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use obsr_proto::worker::v1::BootFailure;
+    use obsr_proto::worker::v1::{BootFailure, YoctoBuildOutput};
     use proptest::prelude::*;
 
     #[test]
@@ -110,6 +121,32 @@ mod tests {
         state.step(Event::Accepted);
         state.step(Event::Cancel(CancelMode::Discard));
         assert_eq!(state.effect, Effect::Report(JobOutcome::Failed, true));
+    }
+
+    #[test]
+    fn yocto_cancellation_replaces_an_unacknowledged_manifest_without_downgrading() {
+        let output = YoctoBuildOutput::default();
+        let original = ResultKind::Yocto {
+            outcome: JobOutcome::Failed,
+            output: Some(&output),
+        };
+        for (mode, outcome) in [
+            (CancelMode::Kill, JobOutcome::Failed),
+            (CancelMode::Badhost, JobOutcome::Badhost),
+        ] {
+            let mut state = Publication::new(original);
+            state.step(Event::Staged);
+            state.step(Event::Cancel(mode));
+            let replacement = ResultKind::Yocto {
+                outcome,
+                output: None,
+            };
+            assert_eq!(state.effect, Effect::Stage(replacement));
+            state.step(Event::Staged);
+            assert_eq!(state.effect, Effect::Commit(replacement));
+            state.step(Event::Cancel(CancelMode::Discard));
+            assert_eq!(state.effect, Effect::Report(JobOutcome::Failed, false));
+        }
     }
 
     proptest! {

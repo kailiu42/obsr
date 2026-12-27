@@ -73,6 +73,12 @@ impl Cgroups {
         Ok(groups)
     }
 
+    pub(crate) fn setup_yocto() -> Result<Self> {
+        // Direct rootless Podman does not use obs-build's host namespace handles.
+        Self::setup_at(VmType::Podman, &current_path()?)
+            .context("setting up the delegated cgroup v2 subtree for Yocto")
+    }
+
     fn setup_at(vm: VmType, current: &Path) -> Result<Self> {
         let root = if current.file_name() == Some(OsStr::new(SUPERVISOR)) {
             current.parent().context("no worker cgroup parent")?
@@ -172,6 +178,28 @@ impl Cgroups {
             cpu_quota,
             memory_bytes,
         })
+    }
+
+    pub(crate) fn create_yocto(
+        &self,
+        slot: u32,
+        cpu_millis: u64,
+        memory_bytes: u64,
+    ) -> Result<JobCgroup> {
+        let group = self.create(slot, Some(cpu_millis), Some(memory_bytes))?;
+        let limit = || -> Result<()> {
+            let quota = group.cpu_quota.context("missing Yocto CPU quota")?;
+            write_control(&group.path, "cpu.max", format!("{quota} {CPU_PERIOD_US}"))?;
+            write_control(&group.path, "memory.max", memory_bytes.to_string())?;
+            write_control(&group.path, "memory.swap.max", "0")?;
+            write_control(&group.path, "cgroup.subtree_control", "+cpu +memory +pids")?;
+            Ok(())
+        };
+        if let Err(error) = limit() {
+            remove_tree(&group.path).context("removing unconfigured Yocto cgroup")?;
+            return Err(error);
+        }
+        Ok(group)
     }
 
     /// Locate a previous attempt, without assuming its original quota.

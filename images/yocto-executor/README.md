@@ -87,6 +87,19 @@ the runner's numeric exit status on the serial console before shutting down.
 - `build` builds the passed targets together, keeping independent targets
   running if one fails. Optional `units` restricts which OBSR units the job
   may report. Artifact paths are relative to `/obsr/work/artifacts`.
+  With an explicit `units` list, build may also connect to a job-local Unix
+  stream at `/obsr/sockets/progress`. Each UTF-8 JSON line is
+  `{"unit":"recipe:native","completed":2,"total":5}`. Counts refer to the
+  unit's actual BitBake runqueue tasks, including final skips after an sstate
+  restore. The runner omits progress if it cannot determine the task counts
+  and drops updates instead of waiting for a reader. A final update may be
+  missing; use the stdout report for outcomes.
+  Build also collects BitBake task lifecycle messages and available task
+  output into bounded `/obsr/work/logs/<unit>.log` parts for the listed units.
+  A unit without attributed events has no part. These files are diagnostic,
+  including on partial failure; they do not replace stderr or change the
+  stdout report. Other modes and builds without `units` do not emit these
+  parts or connect to the progress socket.
 
 Exit zero means a complete report is available, not that every recipe or
 build unit succeeded. All four modes emit a single v1 JSON report on stdout; diagnostic
@@ -97,7 +110,7 @@ provider selection; skipped or aggregate targets are not included. The stdout
 report is unchanged, and jobs without `/obsr/out` do not write the sidecar file.
 Do not trust the runner, a recipe, or a produced path when
 importing reports or uploading files. Scope cache and source permissions outside
-the sandbox, and never expose a host socket or credentials to the job.
+the sandbox, and never expose host-service sockets or credentials to the job.
 
 ## Isolation and caches
 
@@ -147,7 +160,8 @@ OCI archive to the installation registry without changing its manifest
 digest; pin deployments to the resulting `repository@sha256:…` reference.
 The contract harness checks
 the exported files against that manifest, imports the OCI archive, and runs
-with the extracted BitBake snapshot mounted read-only. Before
+with the extracted BitBake snapshot mounted read-only and the fixture layer
+from `tests/meta-obsr-test`. Before
 testing offline, populate the repository's Cargo cache (`cargo fetch --locked`
 from the repository root) and seed the archive with
 `sh tests/seed-uninative.sh RELEASE DOWNLOAD_MIRROR`. Then run

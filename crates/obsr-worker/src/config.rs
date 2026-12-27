@@ -35,6 +35,7 @@ pub(crate) struct WorkerConfig {
     pub(crate) capacity: Option<Capacity>,
     pub(crate) kubernetes: Option<crate::kube::Kubernetes>,
     pub(crate) rollout: Option<crate::rollout::Config>,
+    pub(crate) yocto: Option<crate::yocto::Settings>,
     #[serde(default)]
     pub(crate) telemetry: Telemetry,
 }
@@ -440,6 +441,24 @@ impl WorkerConfig {
                 .any(|label| label == pesign::CAPABILITY),
             "worker.capabilities must not override the probed pesign followup capability"
         );
+        ensure!(
+            !self
+                .worker
+                .capabilities
+                .iter()
+                .any(|label| label == obsr_proto::YOCTO_CAPABILITY),
+            "worker.capabilities must not override the probed yocto capability"
+        );
+        if let Some(yocto) = &self.yocto {
+            ensure!(
+                self.build.vm_type == VmType::Podman
+                    && self.kubernetes.is_none()
+                    && self.build.native_kvm.is_none()
+                    && self.rollout.is_none(),
+                "yocto requires a dedicated rootless Podman worker"
+            );
+            yocto.validate()?;
+        }
         if let Some(capacity) = &self.capacity {
             ensure!(
                 capacity.cpu_millis != Some(0),
@@ -612,7 +631,7 @@ impl WorkerConfig {
                     .with_context(|| format!("invalid {field}"))?;
             }
         }
-        if self.kubernetes.is_none() {
+        if self.kubernetes.is_none() && self.yocto.is_none() {
             let executable = regular_file("build.obs_build", &self.build.obs_build)?;
             ensure!(
                 executable.permissions().mode() & 0o111 != 0,
@@ -650,8 +669,11 @@ impl WorkerConfig {
 
     /// Build the job transfer client with its own HTTPS trust and optional client identity.
     pub(crate) fn plane(&self) -> Result<WorkerDataPlane> {
-        let mut builder =
-            WorkerDataPlane::builder(self.storage.trusted()?).retry(self.storage.retry.policy());
+        self.plane_with_origins(self.storage.trusted()?)
+    }
+
+    pub(crate) fn plane_with_origins(&self, trusted: TrustedOrigins) -> Result<WorkerDataPlane> {
+        let mut builder = WorkerDataPlane::builder(trusted).retry(self.storage.retry.policy());
         let ca = self
             .storage
             .ca_file

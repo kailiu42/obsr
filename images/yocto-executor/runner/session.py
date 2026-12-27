@@ -269,6 +269,7 @@ class Session:
             "SOURCE_MIRROR_URL": f"file://{self.mirror}",
             "UNINATIVE_URL": "https://downloads.yoctoproject.org/releases/uninative/${UNINATIVE_VERSION}/",
             "BB_NUMBER_THREADS": str(min(jobs, 32)),
+            "BB_NUMBER_PARSE_THREADS": str(min(jobs, 32)),
             "PARALLEL_MAKE": f"-j {min(jobs, 16)}",
         }
 

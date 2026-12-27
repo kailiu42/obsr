@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from socketserver import UnixStreamServer
+from socketserver import StreamRequestHandler, UnixStreamServer
 import subprocess
 import sys
 from threading import Thread
@@ -28,6 +28,31 @@ class CacheHandler(SimpleHTTPRequestHandler):
 
     def log_message(self, _format, *_args):
         pass
+
+
+class ProgressHandler(StreamRequestHandler):
+    def handle(self):
+        self.server.frames.extend(self.rfile)
+
+
+@contextmanager
+def unix_server(directory, name, handler):
+    # Bind a relative address so a long checkout path cannot exceed sun_path.
+    cwd = Path.cwd()
+    try:
+        os.chdir(directory)
+        server = UnixStreamServer(name, handler)
+    finally:
+        os.chdir(cwd)
+    with server:
+        server.frames = []
+        serve = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        serve.start()
+        try:
+            yield server.frames
+        finally:
+            server.shutdown()
+            serve.join()
 
 
 class Contract:
@@ -95,7 +120,11 @@ class Contract:
     def execute(self):
         layer = self.snapshot(HERE / "meta-obsr-test", "layer-original")
         self.request["layers"][0]["commit"] = "a" * 40
-        baseline, _ = self.invoke("cold", layer)
+        socket_dir = self.scratch / "plan-sockets"
+        socket_dir.mkdir()
+        with unix_server(socket_dir, "progress", ProgressHandler) as records:
+            baseline, _ = self.invoke("cold", layer, socket_dir=socket_dir)
+        assert not records, records
         units = keyed(baseline)
         assert units.keys() >= {"obsr-leaf", "obsr-parent", "obsr-leaf:native", "obsr-leaf:lib32"}, units
         assert "obsr-leaf" in units["obsr-parent"]["dependencies"]
@@ -184,12 +213,28 @@ class Contract:
                     error=r"uninative SHA256 mismatch",
                     targets=["obsr-leaf:obsr_report"])
 
-        built, _ = self.invoke("partial", layer, "build",
-                               targets=[f"obsr-{name}:obsr_report"
-                                        for name in ("leaf", "fail", "blocked")])
+        socket_dir = self.scratch / "build-sockets"
+        socket_dir.mkdir()
+        with unix_server(socket_dir, "progress", ProgressHandler) as records:
+            built, _ = self.invoke(
+                "partial", layer, "build", socket_dir=socket_dir,
+                targets=[f"obsr-{name}:obsr_report" for name in ("leaf", "leaf-native", "fail", "blocked")],
+                units=["obsr-leaf:native", "obsr-fail", "obsr-blocked"],
+            )
         statuses = {unit["unit"]: unit["status"]["code"] for unit in built["units"]}
-        assert statuses == {"obsr-leaf": "succeeded", "obsr-fail": "failed",
+        assert statuses == {"obsr-leaf:native": "succeeded", "obsr-fail": "failed",
                             "obsr-blocked": "blocked"}, statuses
+        progress = [json.loads(line) for line in records]
+        assert all(frame["unit"] in statuses for frame in progress), progress
+        assert [frame["completed"] for frame in progress if frame["unit"] == "obsr-leaf:native"] == [
+            0, 1,
+        ], progress
+        assert all(frame["total"] == 1 for frame in progress), progress
+        assert all(frame["completed"] == 0 for frame in progress
+                   if frame["unit"] in {"obsr-fail", "obsr-blocked"}), progress
+        logs = self.scratch / "partial/logs"
+        assert {path.name for path in logs.iterdir()} == {"obsr-leaf:native.log", "obsr-fail.log"}
+        assert b"contract test failure" in (logs / "obsr-fail.log").read_bytes()
         self.image_build(layer)
 
         deployed, _ = self.invoke("deploy", layer, "build", targets=["obsr-deploy:deploy"])
@@ -262,30 +307,22 @@ class Contract:
         socket_dir = self.scratch / f"{producer}-sockets"
         socket_dir.mkdir()
         source = self.scratch / producer / "sstate-cache"
-        handler = partial(CacheHandler, directory=source)
-        # Bind a relative address so a long checkout path cannot exceed sun_path.
-        cwd = Path.cwd()
-        try:
-            os.chdir(socket_dir)
-            server = UnixStreamServer("sstate.sock", handler)
-        finally:
-            os.chdir(cwd)
-        with server:
-            serve = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
-            serve.start()
-            try:
-                yield socket_dir
-            finally:
-                server.shutdown()
-                serve.join()
+        with unix_server(socket_dir, "sstate.sock", partial(CacheHandler, directory=source)):
+            yield socket_dir
 
     def restore_sstate(self, layer, cold):
         with self.sstate_server("deploy") as socket_dir:
-            warm, log = self.invoke("sstate-restored", layer, "build", socket_dir=socket_dir,
-                                    cache={"sstate": {"unix": "sstate.sock"}},
-                                    targets=["obsr-deploy:deploy"])
+            with unix_server(socket_dir, "progress", ProgressHandler) as records:
+                warm, log = self.invoke("sstate-restored", layer, "build", socket_dir=socket_dir,
+                                        cache={"sstate": {"unix": "sstate.sock"}},
+                                        targets=["obsr-deploy:deploy"], units=["obsr-deploy"])
         assert re.search(r"obsr-deploy.*do_deploy_setscene.*Succeeded", log), log
         assert warm["artifacts"] == cold["artifacts"], warm
+        progress = [json.loads(line) for line in records]
+        assert progress[-1]["unit"] == "obsr-deploy", progress
+        assert progress[-1]["completed"] == progress[-1]["total"] > 0, progress
+        path = self.scratch / "sstate-restored/logs/obsr-deploy.log"
+        assert b"[do_deploy] setscene completed\n" in path.read_bytes()
 
     def autorev(self, stock):
         layer = self.snapshot(stock, "layer-git")

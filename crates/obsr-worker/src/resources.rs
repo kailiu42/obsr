@@ -17,11 +17,17 @@ use crate::{
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 const SUPERVISOR_MEMORY: u64 = 1024 * MIB;
+const YOCTO_OVERHEAD: ResourceVector = ResourceVector {
+    cpu_millis: 0,
+    memory_bytes: 128 * MIB,
+    disk_bytes: 256 * MIB,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Execution {
     Legacy,
     NativeKvm,
+    YoctoPodman,
 }
 
 pub(crate) struct Resources {
@@ -90,10 +96,16 @@ impl Resources {
         let default_memory = memory
             .saturating_sub(SUPERVISOR_MEMORY.max(memory / 20))
             .min(limits.memory_bytes.saturating_sub(SUPERVISOR_MEMORY));
-        let disk = statvfs(&build.root_dir).context("reading available build disk space")?;
+        let disk_path = config
+            .yocto
+            .as_ref()
+            .map_or(build.root_dir.as_path(), |settings| {
+                settings.workspace_dir.as_path()
+            });
+        let disk = statvfs(disk_path).context("reading available build disk space")?;
         let available = disk.f_bavail.saturating_mul(disk.f_frsize);
         let cache_growth =
-            if fs::metadata(&build.root_dir)?.dev() == fs::metadata(&config.cache.dir)?.dev() {
+            if fs::metadata(disk_path)?.dev() == fs::metadata(&config.cache.dir)?.dev() {
                 cache_growth
             } else {
                 0
@@ -104,6 +116,12 @@ impl Resources {
             .map_or(0, |rollout| rollout.capture_reserve(config));
         let disk_budget = available
             .saturating_sub(cache_growth)
+            .saturating_sub(
+                config
+                    .yocto
+                    .as_ref()
+                    .map_or(0, |settings| settings.disk_reserve_bytes),
+            )
             .saturating_sub(capture_reserve);
         let explicit = config.capacity.as_ref();
         let capacity = ResourceVector {
@@ -179,9 +197,10 @@ impl Resources {
                     .max(static_charge.memory_bytes),
                 ..static_charge
             });
-        if slots * u128::from(static_charge.cpu_millis) > u128::from(capacity.cpu_millis)
-            || slots * u128::from(worst.memory_bytes) > u128::from(capacity.memory_bytes)
-            || slots * u128::from(worst.disk_bytes) > u128::from(capacity.disk_bytes)
+        if config.yocto.is_none()
+            && (slots * u128::from(static_charge.cpu_millis) > u128::from(capacity.cpu_millis)
+                || slots * u128::from(worst.memory_bytes) > u128::from(capacity.memory_bytes)
+                || slots * u128::from(worst.disk_bytes) > u128::from(capacity.disk_bytes))
         {
             tracing::warn!(
                 slots,
@@ -192,7 +211,11 @@ impl Resources {
         }
         Ok(Self {
             capacity,
-            overhead,
+            overhead: if config.yocto.is_some() {
+                YOCTO_OVERHEAD
+            } else {
+                overhead
+            },
             static_charge,
             native,
             native_pod: None,
@@ -298,6 +321,29 @@ impl Resources {
         self.native.is_some()
     }
 
+    pub(crate) fn yocto_grant(&self, config: &WorkerConfig) -> ResourceGrant {
+        self.yocto_static_grant(config.worker.slots, config.worker.jobs)
+    }
+
+    fn yocto_static_grant(&self, slots: u32, jobs: u32) -> ResourceGrant {
+        let slots = u64::from(slots);
+        let cpu_share = self.capacity.cpu_millis / slots;
+        let jobs = jobs.min(u32::try_from((cpu_share / 1000).max(1)).unwrap_or(u32::MAX));
+        let cpu_limit_millis = cpu_share.min(u64::from(jobs) * 1000);
+        ResourceGrant {
+            charged: Some(subtract(
+                ResourceVector {
+                    cpu_millis: cpu_limit_millis,
+                    memory_bytes: self.capacity.memory_bytes / slots,
+                    disk_bytes: self.capacity.disk_bytes / slots,
+                },
+                YOCTO_OVERHEAD,
+            )),
+            jobs,
+            cpu_limit_millis,
+        }
+    }
+
     pub(crate) fn static_charge(&self, execution: Execution) -> ResourceVector {
         match execution {
             Execution::Legacy => self.static_charge,
@@ -307,6 +353,7 @@ impl Resources {
                     .expect("native execution was selected only for a configured native pool")
                     .static_charge
             }
+            Execution::YoctoPodman => unreachable!("Yocto uses an explicit or generated grant"),
         }
     }
 
@@ -362,6 +409,11 @@ impl Resources {
                     memory_bytes: native.memory_overhead,
                     ..self.overhead
                 }
+            }
+            Execution::YoctoPodman => {
+                // Reserve the enforced burst limit, not just the requested share.
+                charge.cpu_millis = charge.cpu_millis.max(grant.cpu_limit_millis);
+                YOCTO_OVERHEAD
             }
         };
         let available = subtract(self.capacity, overhead);
@@ -558,6 +610,40 @@ mod tests {
             memory_bytes,
             disk_bytes,
         }
+    }
+
+    #[test]
+    fn yocto_static_grants_fit_the_slot_share_including_executor_overhead() {
+        let capacity = vector(3500, 4096 * MIB, 8192 * MIB);
+        let resources = Resources::fixture(capacity, ResourceVector::default());
+        let grant = resources.yocto_static_grant(2, 8);
+        assert_eq!(
+            grant,
+            ResourceGrant {
+                charged: Some(vector(1000, 1920 * MIB, 3840 * MIB)),
+                jobs: 1,
+                cpu_limit_millis: 1000,
+            }
+        );
+        let charge = resources.charge(&grant, Execution::YoctoPodman).unwrap();
+        assert_eq!(charge, vector(1000, 2048 * MIB, 4096 * MIB));
+        assert!(fits(charge, resources.remaining([charge])));
+        assert!(!fits(charge, resources.remaining([charge, charge])));
+    }
+
+    #[test]
+    fn yocto_cpu_burst_limit_must_fit_even_if_its_nominal_charge_fits() {
+        let capacity = vector(1500, 4096 * MIB, 8192 * MIB);
+        let resources = Resources::fixture(capacity, ResourceVector::default());
+        let grant = ResourceGrant {
+            charged: Some(vector(1000, MIB, MIB)),
+            jobs: 2,
+            cpu_limit_millis: 2000,
+        };
+        assert_eq!(
+            resources.charge(&grant, Execution::YoctoPodman),
+            Err(RejectReason::ExceedsCapacity)
+        );
     }
 
     #[test]
