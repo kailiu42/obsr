@@ -128,10 +128,12 @@ function useCanWrite(project: string, sessionKey: string) {
         }),
       ),
     enabled: !!session.data?.user,
+    refetchOnMount: "always",
     retry: false,
   });
   return (
     !!session.data?.user &&
+    detail.isFetchedAfterMount &&
     !detail.isError &&
     !!detail.data?.permissions.rebuild &&
     !detail.data.locked
@@ -191,8 +193,11 @@ function Targets({
     project,
     sessionKey,
   );
+  const { denial, deny } = useAccessRevocation(project, sessionKey);
   const query = useQuery({
     ...yoctoPlansOptions(project, sessionKey),
+    enabled: !denial,
+    refetchOnMount: "always",
     refetchInterval(query) {
       if (isYoctoAccessError(query.state.error)) return false;
       const rows = query.state.data;
@@ -210,6 +215,11 @@ function Targets({
         : false;
     },
   });
+  const accessError = query.error;
+  useEffect(() => {
+    if (!denial && accessError && isYoctoAccessError(accessError))
+      deny(accessError);
+  }, [accessError, denial, deny]);
   const waiting = requests.some(
     (request) =>
       requestState(
@@ -223,9 +233,9 @@ function Targets({
       <p className="tw:text-muted-foreground">
         Choose a repository and architecture in {project}.
       </p>
-      {query.isError ? (
-        <p role="alert">{problemMessage(query.error)}</p>
-      ) : !query.data ? (
+      {denial || query.isError ? (
+        <p role="alert">{problemMessage(denial ?? query.error)}</p>
+      ) : !query.isFetchedAfterMount || !query.data ? (
         <p role="status">Loading build targets…</p>
       ) : !query.data.length ? (
         <p>No Yocto build targets are configured.</p>
@@ -283,6 +293,22 @@ function Targets({
   );
 }
 
+function useAccessRevocation(project: string, sessionKey: string) {
+  const client = useQueryClient();
+  const [denial, deny] = useState<Error>();
+  useEffect(() => {
+    if (!denial) return;
+    client.removeQueries({
+      queryKey: yoctoPlansOptions(project, sessionKey).queryKey,
+    });
+    client.removeQueries({
+      queryKey: [...keys.project(project), sessionKey],
+      exact: true,
+    });
+  }, [client, denial, project, sessionKey]);
+  return { denial, deny };
+}
+
 function BuildTarget({
   target,
   sessionKey,
@@ -298,13 +324,19 @@ function BuildTarget({
     sessionKey,
   );
   const request = requests.find((item) => sameTarget(item, target));
+  const { denial, deny } = useAccessRevocation(project, sessionKey);
   const query = useQuery({
     ...yoctoPlansOptions(project, sessionKey),
+    enabled: !denial,
+    refetchOnMount: "always",
     refetchInterval: (query) =>
       isYoctoAccessError(query.state.error) ? false : updateInterval,
   });
-  const row = query.data?.find((item) => sameTarget(item, target));
-  const plan = query.isError ? undefined : row?.installed?.id;
+  const row =
+    !denial && !query.isError && query.isFetchedAfterMount
+      ? query.data?.find((item) => sameTarget(item, target))
+      : undefined;
+  const plan = row?.installed?.id;
   const selected = useMemo(
     () =>
       plan === undefined ? undefined : { project, repository, arch, plan },
@@ -316,6 +348,13 @@ function BuildTarget({
     });
   }, [client, project, sessionKey]);
   const stream = useYoctoBuildStream(selected, sessionKey, refresh);
+  const accessError = isYoctoAccessError(query.error)
+    ? query.error
+    : stream.error;
+  useEffect(() => {
+    if (!denial && accessError && isYoctoAccessError(accessError))
+      deny(accessError);
+  }, [accessError, denial, deny]);
   const streamDenied = isYoctoAccessError(stream.error);
   const snapshot =
     stream.snapshot?.plan_id === plan ? stream.snapshot : undefined;
@@ -341,9 +380,11 @@ function BuildTarget({
           </p>
         )}
       </header>
-      {query.isError || streamDenied ? (
-        <p role="alert">{problemMessage(query.error ?? stream.error)}</p>
-      ) : !query.data ? (
+      {denial || query.isError || streamDenied ? (
+        <p role="alert">
+          {problemMessage(denial ?? query.error ?? stream.error)}
+        </p>
+      ) : !query.isFetchedAfterMount || !query.data ? (
         <p role="status">Loading build target…</p>
       ) : !row ? (
         <p role="alert">This Yocto build target is not available.</p>
@@ -380,6 +421,7 @@ function BuildTarget({
                 <p role="status">Live build updates are unavailable.</p>
               )}
               <InstalledPlan
+                onDenied={deny}
                 key={plan}
                 target={target}
                 sessionKey={sessionKey}
@@ -620,6 +662,7 @@ function InstalledPlan({
   snapshot,
   refresh,
   refreshBuild,
+  onDenied,
 }: {
   target: Target;
   sessionKey: string;
@@ -628,6 +671,7 @@ function InstalledPlan({
   snapshot?: Schema["YoctoBuildSnapshot"];
   refresh: () => void;
   refreshBuild: () => void;
+  onDenied: (error: Error) => void;
 }) {
   const client = useQueryClient();
   const [all, setAll] = useState(false);
@@ -726,6 +770,9 @@ function InstalledPlan({
     },
   });
   const readError = details.error ?? units.error;
+  useEffect(() => {
+    if (readError && isYoctoAccessError(readError)) onDenied(readError);
+  }, [onDenied, readError]);
   const currentConfirmation =
     confirm && units.data?.units.find((row) => row.unit === confirm.row.unit);
   const confirmAllowed =
