@@ -1727,6 +1727,58 @@ pub async fn cancel_package_job(
     cancel_matching(tx, epoch, target, package, Some(job_id), scope, mode).await
 }
 
+/// Requests Kill only for the specified attempt while it is still building.
+///
+/// Use a `READ COMMITTED` transaction so eligibility is checked on the locked row,
+/// including after waiting. For a Yocto job, `package` must be its only bound unit.
+/// Returns `None` without writing or notifying on a mismatch. A matching job
+/// returns [`CancelOutcome::Requested`], even when it already has an equal or
+/// stronger request. Any new request and its dispatch notification commit together.
+///
+/// # Errors
+///
+/// Returns [`BuildError::Fenced`] for a stale epoch, mismatched epoch architecture,
+/// or invalid job token. Propagates database and decoding errors.
+pub async fn kill_building_job(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    package: &MultibuildName,
+    job: JobAttempt,
+) -> Result<Option<CancelOutcome>, BuildError> {
+    epoch.fence_arch(tx, &target.arch).await?;
+    let (id, attempt) = job.db()?;
+    let (state, cancel_mode) = if let Some(row) =
+        lock_package_for_cancel(tx, target, package, Some(job.id), CancelScope::Live).await?
+    {
+        if row.attempt != attempt || BuildJobState::parse(&row.state)? != BuildJobState::Building {
+            return Ok(None);
+        }
+        (row.state, row.cancel_mode)
+    } else {
+        let Some(row) = yocto::lock_for_cancel(tx, target, id).await? else {
+            return Ok(None);
+        };
+        if row.attempt != attempt || BuildJobState::parse(&row.state)? != BuildJobState::Building {
+            return Ok(None);
+        }
+        let units = crate::yocto::results::job_units(tx, job.id).await?;
+        if !matches!(units.as_slice(), [unit] if &unit.unit == package) {
+            return Ok(None);
+        }
+        (row.state, row.cancel_mode)
+    };
+    cancel_locked(
+        tx,
+        (id, attempt),
+        &state,
+        cancel_mode.as_deref(),
+        CancelMode::Kill,
+    )
+    .await
+    .map(Some)
+}
+
 async fn cancel_matching(
     tx: &mut PgTransaction<'_>,
     epoch: &SchedulerEpoch,
@@ -1737,7 +1789,37 @@ async fn cancel_matching(
     mode: CancelMode,
 ) -> Result<Option<PackageCancel>, BuildError> {
     epoch.fence_arch(tx, &target.arch).await?;
-    let row = sqlx::query!(
+    let Some(row) = lock_package_for_cancel(tx, target, package, job_id, scope).await? else {
+        return Ok(None);
+    };
+    let job = from_db_attempt(row.id, row.attempt)?;
+    let outcome = cancel_locked(
+        tx,
+        (row.id, row.attempt),
+        &row.state,
+        row.cancel_mode.as_deref(),
+        mode,
+    )
+    .await?;
+    Ok(Some(PackageCancel { job, outcome }))
+}
+
+struct LockedPackageCancellation {
+    id: i64,
+    attempt: i32,
+    state: String,
+    cancel_mode: Option<String>,
+}
+
+async fn lock_package_for_cancel(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    package: &MultibuildName,
+    job_id: Option<JobId>,
+    scope: CancelScope,
+) -> Result<Option<LockedPackageCancellation>, BuildError> {
+    Ok(sqlx::query_as!(
+        LockedPackageCancellation,
         "SELECT id, attempt, state, cancel_mode FROM build_jobs
          WHERE repository_id = $1 AND arch = $2 AND package_name = $3
              AND kind = 'package'
@@ -1752,20 +1834,7 @@ async fn cancel_matching(
         job_id.map(JobId::get),
     )
     .fetch_optional(&mut **tx)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let job = from_db_attempt(row.id, row.attempt)?;
-    let outcome = cancel_locked(
-        tx,
-        (row.id, row.attempt),
-        &row.state,
-        row.cancel_mode.as_deref(),
-        mode,
-    )
-    .await?;
-    Ok(Some(PackageCancel { job, outcome }))
+    .await?)
 }
 
 async fn cancel_locked(

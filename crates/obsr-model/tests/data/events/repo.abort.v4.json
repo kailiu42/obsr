@@ -1,0 +1,7 @@
+{
+  "target": "home:alice/Factory/x86_64",
+  "repository_id": 42,
+  "package": "hello:extra",
+  "job_id": 4294967297,
+  "attempt": 2
+}

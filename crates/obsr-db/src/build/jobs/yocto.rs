@@ -78,6 +78,30 @@ pub struct FinishedYoctoImport {
     pub job_name: String,
 }
 
+pub(super) struct LockedYoctoCancellation {
+    pub(super) attempt: i32,
+    pub(super) state: String,
+    pub(super) cancel_mode: Option<String>,
+}
+
+pub(super) async fn lock_for_cancel(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    id: i64,
+) -> Result<Option<LockedYoctoCancellation>, BuildError> {
+    Ok(sqlx::query_as!(
+        LockedYoctoCancellation,
+        "SELECT attempt, state, cancel_mode FROM build_jobs
+             WHERE id = $1 AND repository_id = $2 AND arch = $3 AND kind = 'yocto_build'
+             FOR UPDATE",
+        id,
+        target.repository_id,
+        target.arch.as_str(),
+    )
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
 impl PgBuildJobs {
     /// Cancels the expected scheduled, dispatched, or building Yocto attempt.
     ///
@@ -101,17 +125,7 @@ impl PgBuildJobs {
     ) -> Result<Option<CancelOutcome>, BuildError> {
         epoch.fence_arch(tx, &target.arch).await?;
         let (id, attempt) = job.db()?;
-        let row = sqlx::query!(
-            "SELECT attempt, state, cancel_mode FROM build_jobs
-             WHERE id = $1 AND repository_id = $2 AND arch = $3 AND kind = 'yocto_build'
-             FOR UPDATE",
-            id,
-            target.repository_id,
-            target.arch.as_str(),
-        )
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some(row) = row else {
+        let Some(row) = lock_for_cancel(tx, target, id).await? else {
             return Ok(None);
         };
         if row.attempt != attempt

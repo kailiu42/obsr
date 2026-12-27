@@ -1,8 +1,8 @@
 use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
     LayerSyncedV1, ProjectChange, ProjectChangedV1, RepoAbortJob, RepoAbortV1, RepoAbortV2,
-    RepoAbortV3, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1, RepoWipeV1,
-    SourceChange, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
+    RepoAbortV3, RepoAbortV4, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1,
+    RepoWipeV1, SourceChange, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
     YoctoPlanRequestedV1,
 };
 use obsr_model::service::{ServiceMark, ServiceRunId};
@@ -286,17 +286,51 @@ fn repo_abort_v3() {
     );
 
     let payload: Value = serde_json::from_str(fixture).expect("valid v3 golden JSON");
-    for version in [1, 2] {
-        assert!(Event::decode("repo.abort", version, payload.clone()).is_err());
+    for version in [1, 2, 4] {
+        assert!(
+            Event::decode("repo.abort", version, payload.clone()).is_err(),
+            "v3 payload accepted at v{version}"
+        );
     }
     assert_eq!(
-        Event::decode("repo.abort", 4, payload.clone()).expect("preserve unsupported version"),
+        Event::decode("repo.abort", 5, payload.clone()).expect("preserve unsupported version"),
         Event::Unknown {
             event_type: "repo.abort".to_owned(),
-            version: 4,
+            version: 5,
             payload,
         }
     );
+}
+
+#[test]
+fn repo_abort_v4() {
+    assert_eq!(RepoAbortV4::VERSION, 4);
+    assert_golden(
+        "repo.abort",
+        include_str!("data/events/repo.abort.v4.json"),
+        RepoAbortV4::new(
+            target(),
+            42,
+            "hello:extra".parse().expect("valid build flavor"),
+            JobId::new(4_294_967_297),
+            Attempt::new(2),
+        ),
+        Event::RepoAbortV4,
+    );
+}
+
+#[test]
+fn repo_abort_v4_requires_all_fields() {
+    let golden: Value = serde_json::from_str(include_str!("data/events/repo.abort.v4.json"))
+        .expect("valid v4 golden JSON");
+    for field in ["target", "repository_id", "package", "job_id", "attempt"] {
+        let mut payload = golden.clone();
+        payload.as_object_mut().expect("object").remove(field);
+        assert!(
+            Event::decode("repo.abort", 4, payload).is_err(),
+            "v4 payload accepted without {field}"
+        );
+    }
 }
 
 #[test]
