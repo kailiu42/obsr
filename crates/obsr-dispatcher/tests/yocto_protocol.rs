@@ -8,7 +8,7 @@ use std::time::Duration;
 use common::{
     DEADLINE, Fixture, Replica, assign, assigned, failed_result, heartbeat, reply, resume,
 };
-use obsr_db::build::jobs::{BuildJobState, JobLease, PgBuildJobs, YoctoBuildJob};
+use obsr_db::build::jobs::{BuildJobState, JobLease, NewYoctoBuildJob, PgBuildJobs, YoctoBuildJob};
 use obsr_db::build::{Target, policies, resolve_target, sizing_pools, telemetry};
 use obsr_db::redis::{Redis, RedisOptions};
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
@@ -230,40 +230,74 @@ impl Composition {
             .revisions
             .insert("recipe-0".into(), execution.bitbake.commit.clone());
         edit(&mut execution);
-        let members: Vec<_> = units.iter().map(|unit| unit.unit.clone()).collect();
-        let jobs: Vec<_> = members
-            .iter()
-            .map(|unit| YoctoWaveJob {
-                job_name: unit.as_str(),
-                units: std::slice::from_ref(unit),
-                dispatch_score: 100.0,
-            })
-            .collect();
-        let jobs = enqueue_wave(
-            &mut tx,
-            arch_epoch,
-            &self.target,
-            &YoctoJobSpec {
-                version: YoctoSchemaVersion::V1,
-                plan_id,
-                mode: if count == 1 {
-                    YoctoJobMode::Batch
-                } else {
-                    YoctoJobMode::Precise
-                },
-                mode_reason: None,
-                execution: Some(execution),
-                inputs: vec![YoctoInputRef {
-                    domain: self.ancestor,
-                    kind: YoctoInputKind::Download,
-                    path: "foo.tar.gz".into(),
-                    sha256: B.parse()?,
-                }],
-                ignore_sstate: vec!["recipe-0".into()],
+        let spec = YoctoJobSpec {
+            version: YoctoSchemaVersion::V1,
+            plan_id,
+            mode: if count == 1 {
+                YoctoJobMode::Batch
+            } else {
+                YoctoJobMode::Precise
             },
-            &jobs,
-        )
-        .await?;
+            mode_reason: None,
+            execution: Some(execution),
+            inputs: vec![YoctoInputRef {
+                domain: self.ancestor,
+                kind: YoctoInputKind::Download,
+                path: "foo.tar.gz".into(),
+                sha256: B.parse()?,
+            }],
+            ignore_sstate: vec!["recipe-0".into()],
+        };
+        let jobs = if let [unit] = units.as_slice() {
+            enqueue_wave(
+                &mut tx,
+                arch_epoch,
+                &self.target,
+                &spec,
+                &[YoctoWaveJob {
+                    job_name: unit.unit.as_str(),
+                    units: std::slice::from_ref(&unit.unit),
+                    dispatch_score: 100.0,
+                }],
+            )
+            .await?
+        } else {
+            // These protocol tests need claimable slots, not scheduler wave bookkeeping.
+            let mut jobs = Vec::with_capacity(units.len());
+            for (index, unit) in units.iter().enumerate() {
+                let name = unit.unit.as_str();
+                let id = PgBuildJobs
+                    .create_yocto(
+                        &mut tx,
+                        arch_epoch,
+                        NewYoctoBuildJob {
+                            target: &self.target,
+                            slot: u32::try_from(index + 1)?,
+                            job_name: name,
+                            plan_digest: &digest,
+                            task_spec: &spec,
+                            dispatch_score: 100.0,
+                        },
+                    )
+                    .await?;
+                let inserted = sqlx::query(
+                    "INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
+                     SELECT $1, plan_id, unit, signature FROM yocto_plan_units
+                     WHERE plan_id = $2 AND unit = $3",
+                )
+                .bind(id.get())
+                .bind(plan_id)
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+                anyhow::ensure!(
+                    inserted.rows_affected() == 1,
+                    "expected one plan member for {name}"
+                );
+                jobs.push(id);
+            }
+            jobs
+        };
         tx.commit().await?;
         Ok(jobs)
     }
