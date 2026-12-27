@@ -540,6 +540,13 @@ fn yocto_plans_document_browser_guards_and_pagination() {
                 "{path}: {name}"
             );
         }
+        if let Some(direction) = query.iter().find(|p| p["name"] == "direction") {
+            let schema = resolve_schema(&api, &direction["schema"]);
+            let variants = schema["enum"].as_array().expect("graph directions");
+            for name in ["deps", "rdeps", "both"] {
+                assert!(variants.contains(&json!(name)));
+            }
+        }
         if let Some(limit) = query.iter().find(|p| p["name"] == "limit") {
             let schema = &limit["schema"];
             assert_eq!(schema["minimum"].as_f64(), Some(1.0), "{path}");
