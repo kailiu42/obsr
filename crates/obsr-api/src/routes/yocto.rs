@@ -192,14 +192,55 @@ struct WhyQuery {
 
 #[derive(Serialize)]
 #[serde(rename = "why")]
-struct Why {
+struct Why<'a> {
+    #[serde(rename = "direct", skip_serializing_if = "Vec::is_empty")]
+    direct: Vec<WhyDirectCause<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    direct: Option<bool>,
+    root: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    root: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    origin: Option<String>,
+    origin: Option<&'a str>,
     appends: WhyAppends,
+}
+
+#[derive(Serialize)]
+struct WhyDirectCause<'a> {
+    #[serde(rename = "@kind")]
+    kind: &'static str,
+    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(rename = "@layer", skip_serializing_if = "Option::is_none")]
+    layer: Option<&'a str>,
+    #[serde(rename = "@path", skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
+    #[serde(rename = "@unit", skip_serializing_if = "Option::is_none")]
+    unit: Option<&'a str>,
+}
+
+impl<'a> From<&'a yocto_plan::DirectCause> for WhyDirectCause<'a> {
+    fn from(cause: &'a yocto_plan::DirectCause) -> Self {
+        use yocto_plan::DirectCause;
+
+        let (kind, name, layer, path, unit) = match cause {
+            DirectCause::Variable { name } => ("variable", Some(name.as_str()), None, None, None),
+            DirectCause::File { layer, path } => (
+                "file",
+                None,
+                Some(layer.as_str()),
+                Some(path.as_str()),
+                None,
+            ),
+            DirectCause::Dependency { unit } => {
+                ("dependency", None, None, None, Some(unit.as_str()))
+            }
+        };
+        Self {
+            kind,
+            name,
+            layer,
+            path,
+            unit,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -255,13 +296,15 @@ async fn why(
         &query.package,
     )
     .await?;
-    let (direct, root, origin) = unit.reason.map_or((None, None, None), |reason| {
-        (Some(reason.direct), reason.root_unit, reason.origin)
-    });
+    let reason = unit.reason.as_ref();
     xml(&Why {
-        direct,
-        root,
-        origin,
+        direct: reason
+            .into_iter()
+            .flat_map(|reason| &reason.direct)
+            .map(WhyDirectCause::from)
+            .collect(),
+        root: reason.and_then(|reason| reason.root_unit.as_deref()),
+        origin: reason.and_then(|reason| reason.origin.as_deref()),
         appends: WhyAppends {
             items: unit
                 .appends

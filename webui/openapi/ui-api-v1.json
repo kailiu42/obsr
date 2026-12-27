@@ -10618,6 +10618,52 @@
           }
         }
       },
+      "YoctoDirectCause": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["name", "kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["variable"]
+              },
+              "name": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["layer", "path", "kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["file"]
+              },
+              "layer": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["unit", "kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["dependency"]
+              },
+              "unit": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
       "YoctoGraph": {
         "type": "object",
         "required": ["nodes", "edges", "truncated"],
@@ -11085,7 +11131,11 @@
         "required": ["direct"],
         "properties": {
           "direct": {
-            "type": "boolean"
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoDirectCause"
+            },
+            "description": "Immediate changes in the order recorded by the plan."
           },
           "origin": {
             "type": ["string", "null"]

@@ -11,7 +11,7 @@ use obsr_db::{
 use obsr_model::{
     scm::CommitSha,
     types::{Arch, MultibuildName, PackageCode, PackageName, ProjectName, RepoName, Sha256},
-    yocto::{YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoRole},
+    yocto::{LayerPath, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoRole},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
@@ -162,9 +162,39 @@ pub(crate) struct UnitPage {
 #[derive(Serialize, ToSchema)]
 #[schema(as = YoctoUnitReason)]
 pub(crate) struct Reason {
-    pub(crate) direct: bool,
+    /// Immediate changes in the order recorded by the plan.
+    pub(crate) direct: Vec<DirectCause>,
     pub(crate) root_unit: Option<String>,
     pub(crate) origin: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[schema(as = YoctoDirectCause)]
+pub(crate) enum DirectCause {
+    Variable {
+        name: String,
+    },
+    File {
+        #[schema(value_type = String)]
+        layer: ProjectName,
+        #[schema(value_type = String)]
+        path: LayerPath,
+    },
+    Dependency {
+        #[schema(value_type = String)]
+        unit: MultibuildName,
+    },
+}
+
+impl From<YoctoDirectCause> for DirectCause {
+    fn from(cause: YoctoDirectCause) -> Self {
+        match cause {
+            YoctoDirectCause::Variable { name } => Self::Variable { name },
+            YoctoDirectCause::File { layer, path } => Self::File { layer, path },
+            YoctoDirectCause::Dependency { unit } => Self::Dependency { unit },
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -784,10 +814,7 @@ fn unit_detail(
             origin: source,
         } = reason;
         Reason {
-            direct: root_unit.as_ref() == Some(&row.unit)
-                || direct
-                    .iter()
-                    .any(|cause| !matches!(cause, YoctoDirectCause::Dependency { .. })),
+            direct: direct.into_iter().map(DirectCause::from).collect(),
             root_unit: root_unit.map(|root| root.to_string()),
             origin: source.as_ref().map(origin),
         }

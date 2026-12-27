@@ -32,6 +32,7 @@ const MAINTAINER: &str = r#"<person userid="alice" role="maintainer"/>"#;
 const SOURCE_PROTECTED: &str = "<sourceaccess><disable/></sourceaccess>";
 const HIDDEN: &str = "<access><disable/></access>";
 const RECIPE: &str = "recipes/image.bb";
+const OTHER_RECIPE: &str = r#"recipes/other&"build".bb"#;
 const APPEND: &str = "recipes/image.bbappend";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -280,7 +281,7 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
         "layer",
         &[
             (RECIPE, "image", YoctoPackageKind::Recipe),
-            ("recipes/other.bb", "other", YoctoPackageKind::Recipe),
+            (OTHER_RECIPE, "other", YoctoPackageKind::Recipe),
             (APPEND, "image-append", YoctoPackageKind::Append),
         ]
         .map(|(path, name, kind)| layers::LayerEntry {
@@ -328,21 +329,32 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
         layer: "Recipes".parse().expect("fixture append layer"),
         path: APPEND.parse().expect("fixture append path"),
     });
+    let other = unit("other", OTHER_RECIPE);
+    image.dependencies.push(other.unit.clone());
     image.reason = Some(YoctoCause {
-        direct: vec![YoctoDirectCause::Variable {
-            name: "SRCREV".into(),
-        }],
+        direct: vec![
+            YoctoDirectCause::Variable {
+                name: "SRCREV".into(),
+            },
+            YoctoDirectCause::File {
+                layer: other.layer.clone(),
+                path: other.recipe_path.clone(),
+            },
+            YoctoDirectCause::Dependency {
+                unit: other.unit.clone(),
+            },
+        ],
         root_unit: Some(image.unit.clone()),
         origin: None,
     });
-    let units = [image, unit("other", "recipes/other.bb")];
+    let units = [image, other];
     let recipes_path = r#"<path project="Recipes" repository="layer"/>"#;
     composition(&api, "Alpha", "", recipes_path).await;
     let installed = install(&api, "Alpha", &inputs, &epoch, &units).await;
     composition(&api, "Hidden", HIDDEN, recipes_path).await;
-    install(&api, "Hidden", &inputs, &epoch, &units[..1]).await;
+    install(&api, "Hidden", &inputs, &epoch, &units).await;
     composition(&api, "Tail", "", recipes_path).await;
-    install(&api, "Tail", &inputs, &epoch, &units[..1]).await;
+    install(&api, "Tail", &inputs, &epoch, &units).await;
     composition(
         &api,
         "WithFrozen",
@@ -357,7 +369,7 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
         .push(
             json!({"project":"Frozen", "snapshot_id": frozen, "commit": COMMIT, "mount": "frozen"}),
         );
-    install(&api, "WithFrozen", &with_frozen, &epoch, &units[..1]).await;
+    install(&api, "WithFrozen", &with_frozen, &epoch, &units).await;
     let frozen_plan = "/ui-api/v1/projects/WithFrozen/yocto/plans/standard/x86_64";
     get(&api, frozen_plan, None)
         .await
@@ -476,9 +488,20 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     let last = body(&get(&api, &path, None).await, StatusCode::OK);
     assert_eq!(last["units"], json!([]));
     let unit_path = format!("{PLAN}/units/image");
-    get(&api, &unit_path, None)
-        .await
-        .assert_status(StatusCode::OK);
+    let detail = body(&get(&api, &unit_path, None).await, StatusCode::OK);
+    assert_eq!(
+        detail["reason"]["direct"],
+        json!([
+            {"kind": "variable", "name": "SRCREV"},
+            {"kind": "file", "layer": "Recipes", "path": OTHER_RECIPE},
+            {"kind": "dependency", "unit": "other"},
+        ])
+    );
+    assert_eq!(detail["reason"]["root_unit"], "image");
+    assert_eq!(
+        detail["appends"],
+        json!([{"layer": "Recipes", "path": APPEND, "commit": COMMIT}])
+    );
     for path in [
         format!("{unit_path}/graph"),
         format!("{unit_path}/sigdiff/do_compile"),
@@ -501,13 +524,27 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     let document = roxmltree::Document::parse(why.text()).expect("XML unit attribution");
     let attribution = document.root_element();
     assert_eq!(attribution.tag_name().name(), "why");
-    assert_eq!(
-        attribution
-            .children()
-            .find(|node| node.has_tag_name("direct"))
-            .and_then(|node| node.text()),
-        Some("true")
-    );
+    let mut direct = attribution
+        .children()
+        .filter(|node| node.has_tag_name("direct"));
+    let expected: [&[(&str, &str)]; 3] = [
+        &[("kind", "variable"), ("name", "SRCREV")],
+        &[
+            ("kind", "file"),
+            ("layer", "Recipes"),
+            ("path", OTHER_RECIPE),
+        ],
+        &[("kind", "dependency"), ("unit", "other")],
+    ];
+    for attributes in expected {
+        let node = direct.next().expect("direct cause element");
+        assert_eq!(node.attributes().len(), attributes.len());
+        for &(name, value) in attributes {
+            assert_eq!(node.attribute(name), Some(value));
+        }
+        assert!(node.children().next().is_none());
+    }
+    assert!(direct.next().is_none());
     assert_eq!(
         attribution
             .children()
