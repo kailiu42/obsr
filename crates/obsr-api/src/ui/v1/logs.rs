@@ -1,12 +1,12 @@
-//! Build log snapshots, resumable live output, and raw archived logs.
+//! Build log snapshots, resumable live output, and raw log downloads.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, convert::Infallible, time::Duration};
 
 use axum::{
     Extension, Json,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Response, sse::Event},
 };
 use futures_util::stream;
@@ -14,7 +14,7 @@ use obsr_backend::{BackendErrorKind, ByteRange, LogSelect, ResultQuery};
 use obsr_db::build::jobs::JobAttempt;
 use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -26,6 +26,7 @@ use crate::{
     source::invalid,
     ui::{
         UiError,
+        problem::Problem,
         sse::{
             Client,
             delta::{PackageCode, Snapshot},
@@ -39,6 +40,8 @@ const PAGE_BYTES: usize = 64 * 1024;
 // Leave room for the event name, retry, ID, JSON envelope and decimal offsets.
 const EVENT_TEXT_BYTES: usize = PAGE_BYTES - 256;
 const MAX_TAIL_BYTES: u64 = 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -316,25 +319,32 @@ async fn archive(
 
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-enum Archive {
+enum DownloadSelection {
     Last,
     LastSucceeded,
+    Current,
 }
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct DownloadQuery {
-    /// Defaults to the most recent completed build.
+    /// Defaults to `last`. `current` captures an active build from byte zero,
+    /// or selects `last` if there is no active build.
     #[param(inline)]
-    which: Option<Archive>,
+    which: Option<DownloadSelection>,
 }
 
-/// Stream the original archive bytes, without UTF-8 replacement.
+/// Download original log bytes, without UTF-8 replacement.
 #[utoipa::path(
     get, operation_id = "downloadBuildLog",
     path = "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/download",
     params(LogPath, DownloadQuery),
-    responses((status = 200, body = String, content_type = "text/plain; charset=utf-8")),
+    responses(
+        (status = 200, body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "Log or build target not found", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 413, description = "Live snapshot exceeds 64 MiB", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 503, description = "Build service unavailable or complete live snapshot could not be captured", body = Problem<'_>, content_type = "application/problem+json")
+    ),
     security((), ("sessionCookie" = []))
 )]
 async fn download(
@@ -344,16 +354,88 @@ async fn download(
     Query(query): Query<DownloadQuery>,
 ) -> Result<Response, UiError> {
     let target = Target::authorize(path, &state, &principal).await?;
-    let which = match query.which.unwrap_or(Archive::Last) {
-        Archive::Last => LogSelect::Last,
-        Archive::LastSucceeded => LogSelect::LastSucceeded,
+    let which = match query.which.unwrap_or(DownloadSelection::Last) {
+        DownloadSelection::Last => LogSelect::Last,
+        DownloadSelection::LastSucceeded => LogSelect::LastSucceeded,
+        DownloadSelection::Current => {
+            let snapshot = tokio::select! {
+                biased;
+                () = state.build_shutdown.cancelled() => return Err(build::live::unavailable().into()),
+                snapshot = timeout(SNAPSHOT_TIMEOUT, live_download(&state, &target)) => {
+                    snapshot.map_err(|_| build::live::unavailable())??
+                }
+            };
+            if let Some((body, len)) = snapshot {
+                return Ok(raw_download(body, len));
+            }
+            LogSelect::Last
+        }
     };
     let log = build::reads(&state)?
         .archived_log(&target.prpa, &target.package, which, None)
         .await?;
-    let mut response = Response::new(Body::from_stream(log.body));
+    Ok(raw_download(Body::from_stream(log.body), log.len))
+}
+
+async fn live_download(state: &AppState, target: &Target) -> Result<Option<(Body, u64)>, ApiError> {
+    let Some(probe) = target.live(state, 0, 0).await? else {
+        return Ok(None);
+    };
+    let end = probe.end.ok_or_else(build::live::unavailable)?;
+    if end == 0 {
+        return Ok(Some((Body::empty(), 0)));
+    }
+    if end > MAX_SNAPSHOT_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "log_snapshot_too_large",
+            "Live log snapshot exceeds 64 MiB",
+        ));
+    }
+    let page_count = end.div_ceil(PAGE_BYTES as u64) as u32;
+    let permit = state
+        .log_snapshot_pages
+        .clone()
+        .try_acquire_many_owned(page_count)
+        .map_err(|_| build::live::unavailable())?;
+
+    // Validate every page before setting the response status. The original end
+    // stays fixed even if the same attempt appends more bytes during collection.
+    let mut pages = Vec::with_capacity(page_count as usize);
+    let mut offset = 0;
+    while offset < end {
+        let len = (end - offset).min(PAGE_BYTES as u64) as usize;
+        let page = target
+            .live(state, offset, len)
+            .await?
+            .filter(|page| {
+                page.job == probe.job
+                    && page.offset == offset
+                    && page.data.len() == len
+                    && page.end.is_some_and(|current_end| current_end >= end)
+            })
+            .ok_or_else(build::live::unavailable)?;
+        // The backend may retain unused capacity from assembling this page.
+        let bytes = if page.data.capacity() > PAGE_BYTES {
+            Bytes::from(page.data.into_boxed_slice())
+        } else {
+            Bytes::from(page.data)
+        };
+        pages.push(bytes);
+        offset += len as u64;
+    }
+    let body = Body::from_stream(stream::iter(pages.into_iter().map(move |page| {
+        // Keep the reservation until the response body is dropped.
+        let _permit = &permit;
+        Ok::<_, Infallible>(page)
+    })));
+    Ok(Some((body, end)))
+}
+
+fn raw_download(body: Body, len: u64) -> Response {
+    let mut response = Response::new(body);
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(log.len));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -366,7 +448,7 @@ async fn download(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("sandbox"),
     );
-    Ok(response)
+    response
 }
 
 #[derive(Serialize, ToSchema)]

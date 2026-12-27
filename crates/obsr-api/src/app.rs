@@ -100,6 +100,7 @@ pub(crate) struct DiagnosticsBackend {
 
 pub(crate) struct StateInner {
     pub(crate) log_slots: Arc<Semaphore>,
+    pub(crate) log_snapshot_pages: Arc<Semaphore>,
     pub(crate) result_slots: Arc<Semaphore>,
     pub(crate) buildinfo_slots: Arc<Semaphore>,
     pub(crate) build_shutdown: CancellationToken,
@@ -215,6 +216,8 @@ impl Api {
             source_service_wakeups: None,
             inner: Arc::new(StateInner {
                 log_slots: Arc::new(Semaphore::new(128)),
+                // 128 MiB of buffered live downloads, in 64 KiB pages.
+                log_snapshot_pages: Arc::new(Semaphore::new(2048)),
                 result_slots: Arc::new(Semaphore::new(256)),
                 buildinfo_slots: Arc::new(Semaphore::new(BUILDINFO_SLOTS)),
                 build_shutdown,

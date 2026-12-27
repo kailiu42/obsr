@@ -2960,7 +2960,7 @@
     },
     "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/download": {
       "get": {
-        "summary": "Stream the original archive bytes, without UTF-8 replacement.",
+        "summary": "Download original log bytes, without UTF-8 replacement.",
         "operationId": "downloadBuildLog",
         "parameters": [
           {
@@ -2998,11 +2998,11 @@
           {
             "name": "which",
             "in": "query",
-            "description": "Defaults to the most recent completed build.",
+            "description": "Defaults to `last`. `current` captures an active build from byte zero,\nor selects `last` if there is no active build.",
             "required": false,
             "schema": {
               "type": "string",
-              "enum": ["last", "last_succeeded"]
+              "enum": ["last", "last_succeeded", "current"]
             }
           }
         ],
@@ -3012,6 +3012,36 @@
               "text/plain; charset=utf-8": {
                 "schema": {
                   "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Log or build target not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Live snapshot exceeds 64 MiB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Build service unavailable or complete live snapshot could not be captured",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
