@@ -1325,3 +1325,176 @@ gateway settlement and file capability execution. An absent environment is
 NOT RUN, not PASS; record why it was unavailable. Publish only approved redacted
 bundles. These results do not replace security signoff, RFC-0006 6B or
 RFC-0004 S9, and do not enable a profile.
+
+## Yocto precise rebuild acceptance (RFC-0005 §12 E2–E4)
+
+Run on an authorized disposable Yocto lab with pinned kirkstone and scarthgap
+stacks, KVM and Podman workers, and a reviewed OBSR-388 collector adapter. The
+runner does not provision OBSR, run a fallback collector, or infer passing
+observations when a backend or API is unavailable. Live nightly acceptance has
+not been verified.
+
+From the repository root on Linux with Bash, GNU coreutils and the workspace
+Rust toolchain:
+
+```bash
+qa=crates/obsr-compat-qa/e2e/yocto/precise.sh
+bash "$qa" live /path/to/reviewed-obsr-388-driver ./captures
+bash "$qa" --replay ./captures
+bash "$qa" --replay ./nightly-one ./nightly-two
+```
+
+`live` always attempts all six cells. It creates a new private `CAPTURES`
+directory (which must not already exist) and invokes the driver once per cell:
+
+```text
+DRIVER --case e2|e3|e4 --release kirkstone|scarthgap --backend kvm|podman \
+       --fixture ABSOLUTE_FIXTURE_DIRECTORY --output ABSOLUTE_CAPTURE_JSON
+```
+
+The driver runs noninteractively with its own temporary working directory and
+`TMPDIR`. It must write a nonempty regular JSON file of at most 16 MiB to
+`--output` and exit zero only after collecting complete evidence. The runner
+discards driver stdout/stderr, limits each invocation to
+`OBSR_QA_YOCTO_CELL_TIMEOUT` seconds (default 7200, range 1–86400, then a
+30-second TERM-to-KILL grace period), and removes its temporary directories.
+The driver must own timeout cleanup of submitted jobs and disposable
+resources; killing its local process does not cancel work on OBSR. Keep raw
+records, including private troubleshooting logs, in the driver's separately
+configured, access-controlled archive, not in the temporary work directory.
+A collection failure is nonzero and preserves completed projections in
+`CAPTURES` for diagnosis, but does not verify the incomplete matrix.
+
+Each complete capture directory has these six files:
+
+| Case | Capture files |
+| --- | --- |
+| E2 | `e2-kirkstone-kvm.json`, `e2-kirkstone-podman.json`, `e2-scarthgap-kvm.json`, `e2-scarthgap-podman.json` |
+| E3 | `e3-scarthgap-kvm.json` |
+| E4 | `e4-scarthgap-kvm.json` |
+
+Replay does not contact OBSR or invoke a driver. It validates all supplied
+directories in a single invocation of the local checker:
+
+```bash
+OBSR_QA_YOCTO_CAPTURES=/absolute/path/to/captures \
+    cargo test -p obsr-compat-qa --test yocto_precise check_captures -- --ignored --exact --nocapture
+```
+
+For multiple archives the environment variable is a colon-separated list of
+absolute paths on Linux; directory paths cannot contain colons. For nightly
+acceptance, link the distinct workflow runs in the acceptance report and
+review their raw records. Replaying or copying one capture does not establish
+that a second nightly ran.
+
+### Source and workload
+
+Start each case with a private Git layer copied from
+[`yocto/fixtures/precise/base`](yocto/fixtures/precise/base). Layer it over
+the pinned release and build `obsr-precise-image`. The leaf recipe depends on
+zlib's staged header and packages `/usr/share/obsr-precise-leaf/marker`
+into the image tar. For each cell reset the same disposable logical target
+between modes so the observed project/repository/arch/package identifiers
+match exactly; do not rewrite those identifiers in the projection. Keep
+warm inputs identical, with private cache clones and distinct attempts and
+working directories. Select precise using the scoped
+`scheduler.yocto.precise_overrides` opt-in and use batch as the control.
+Hold all other inputs fixed. Overlay only the
+selected case directory (`e2`, `e3`, or `e4`) on the layer and commit that
+single change; use the same before and after Git commits in both modes.
+Record the changed commit's actual Git parent list (`after_parents`): its
+only parent must be the before commit. Let the Git layer update trigger the
+changed runs, not a forced rebuild. Never
+apply the case overlays cumulatively.
+
+- **E2:** Collect an unchanged warm baseline in **both** modes. The one
+  changed commit edits only the leaf marker include; it does not edit the
+  image recipe. Read the marker from the built image, not the fixture or
+  plan: `leaf=baseline` before, `leaf=changed` after, each followed by one
+  newline. After deducting only positively identified fixed preparation
+  starts, changed precise ordinary task starts must be limited to the leaf
+  and image.
+- **E3:** The zlib `.bbappend` appends a shell no-op to `do_install`. It
+  changes the task signature but not installed bytes. Prove real execution,
+  compare equivalent exported zlib output, and show from a later completed
+  replan and its attempts that unaffected downstream did not execute.
+- **E4:** The other zlib `.bbappend` adds a guarded macro to the installed
+  `zlib.h`. This modifies the exported sysroot payload without replacing
+  upstream source or changing zlib's ABI. The leaf reads the staged header,
+  so an updated image can contain a second marker line `zlib-payload=2`.
+  Prove real zlib execution and changed output. Compare actual affected
+  downstream execution with batch and require real execution of at least
+  one affected downstream task without unrelated precise rebuilds.
+
+For E3 and E4, collect canonical task-level zlib output digests for each
+mode in the warm plan, after the first changed wave's result is imported
+and before replanning, and in the final plan. Keep the task-level dependency
+edges and input signatures: E4 compares the exact executed
+package/task/input sets against batch along the dependency closure of the
+zlib tasks whose measured output changed.
+
+### Collection and trust
+
+The adapter needs the public layer/config and plan trigger/poll operations
+(`osc yocto config`, `sync`, `plan`, `why`, or the corresponding
+`/source/{project}/_yocto` endpoints), versioned UI API plan/unit/graph and
+signature-diff views, and build results, logs and artifact reads below
+`/build/{project}` (including `_result` and per-unit `_log`). It also needs
+complete wave/attempt-correlated executor task starts and completion
+timestamps and access to the actual sysroot/image outputs. Where the
+deployment is missing those observations, fail the collection; do not
+substitute planner predictions or database snapshots for public observations
+and real execution records.
+
+Keep independently reviewable records for the Git parent/child and source
+sync, effective configuration and warm cache inputs, public plans with
+generations, task signatures and dependencies, actual replan boundaries,
+each executor attempt's ordinary task-start records and exit status, the
+complete full-unit terminal status inventories for both modes, and the
+bytes or manifests underlying output digests and image payload observations.
+Record actual wave mode and observed batch fallback reasons rather than
+assuming the requested mode ran. The batch reason values are
+`precise_disabled`, `cold_start`, `roots_over_threshold`,
+`global_config_changed`, and `precise_not_converged`. The first changed
+precise wave must actually run precise; if a later wave falls back to
+batch, record why. Preserve the independent dispatch-view attempt count,
+job and attempt identities, and log completeness for every wave.
+An unchanged baseline may have no job; record an observed zero and omit
+mode and fallback reason rather than manufacturing an attempt.
+Record starts with multiplicity, distinguishing fixed preparation by actual
+purpose and task/signature against the warm inputs. Include setscene starts
+in the raw start count but not in ordinary execution counts, and correlate
+each with its underlying planned task and signature. Do not normalize
+truncated, unknown, or unmatched log lines into zero starts. Record units
+served from cache as well as executed units; a result that lists only the
+jobs that ran cannot prove equivalent terminal statuses.
+
+Export only explicitly reviewed, redacted evidence in the checker's typed
+JSON format (version 1; see the [capture types](../tests/yocto_precise/oracle.rs)).
+Use the registered source commit on every wave and record the changed commit's
+actual parent list. Use a canonical input identity that includes the source
+commit but excludes execution mode and ephemeral build IDs. An attempted job
+must not disappear from the capture merely because its log is unavailable.
+The `environment` digest matches fixed paths, resources and the initial cache
+snapshot (not work-directory clone IDs). For E3 compare the warm and replanned
+downstream reuse identities (`reuse_input` for a native unihash, or the task
+input when no separate reuse identity is used).
+Treat credentials, auth headers, job capabilities, process
+environments, client and server configs, and unfiltered logs as private;
+do not attach or print them. Use only the normalized identifiers, measured
+values, digests and fixture payload fields needed by the checker. Replay
+checks consistency and behavior of that projection, not the adapter's
+authenticity or fidelity to the underlying records.
+
+For each changed run record wall elapsed time from the source change through
+terminal verification separately from executor-through-image time. The latter
+includes the measured executor intervals, inter-wave replan work, and time
+spent checking the downloaded image (reused if E3 did not rebuild it); it
+excludes initial planning, dispatch/queue waits, and artifact transfer. Use
+one correlated timebase and retain the
+stage boundaries and measured CPU and memory allocation. Report sorted
+samples, median and maximum separately by release, backend, mode and
+resource allocation. For changed precise scarthgap/Podman runs at 32 CPUs
+and 64 GiB, flag executor-through-image times over 180 seconds with their
+stage breakdown. A timing miss is not a functional failure, and the wall
+time is not compared to that budget.
