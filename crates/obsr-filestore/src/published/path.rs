@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use obsr_model::types::{Arch, MultibuildName};
+use obsr_model::types::{Arch, Attempt, JobId, MultibuildName};
 
 use crate::{
     StoreError,
@@ -212,6 +212,35 @@ impl PublishedPath {
     /// Fails for reserved names, noncanonical path segments, or deployment paths
     /// exceeding 1024 bytes or 32 components.
     pub fn yocto(arch: &Arch, unit: &MultibuildName, relative: &str) -> Result<Self, StoreError> {
+        Self::yocto_path(arch, unit, relative, None)
+    }
+
+    /// Constructs an attempt-specific destination for a retained Yocto artifact.
+    ///
+    /// The `=stale` namespace cannot be populated by a deployment path.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsafe components and invalid job or attempt IDs.
+    pub fn yocto_retained(
+        arch: &Arch,
+        unit: &MultibuildName,
+        job: JobId,
+        attempt: Attempt,
+        relative: &str,
+    ) -> Result<Self, StoreError> {
+        if job.get() <= 0 || attempt.get() == 0 {
+            return Err(StoreError::InvalidPath);
+        }
+        Self::yocto_path(arch, unit, relative, Some((job, attempt)))
+    }
+
+    fn yocto_path(
+        arch: &Arch,
+        unit: &MultibuildName,
+        relative: &str,
+        retained: Option<(JobId, Attempt)>,
+    ) -> Result<Self, StoreError> {
         let arch = arch.as_str();
         if !valid_component(arch)
             || arch == PUBLISHED
@@ -222,8 +251,11 @@ impl PublishedPath {
         {
             return Err(StoreError::InvalidPath);
         }
-        let build_start = arch.len() + unit.as_str().len() + 2;
-        let path = format!("{arch}/{unit}/{relative}");
+        let path = match retained {
+            Some((job, attempt)) => format!("{arch}/{unit}/=stale/{job}-{attempt}/{relative}"),
+            None => format!("{arch}/{unit}/{relative}"),
+        };
+        let build_start = path.len() - relative.len();
         let slash = relative
             .rfind('/')
             .map_or(build_start - 1, |index| build_start + index);

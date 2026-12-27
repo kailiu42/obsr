@@ -92,8 +92,8 @@ impl Archive {
         for (arch, manifest) in &archive.arches {
             let files = arch_files(arch, manifest)?;
             if verify_contents {
-                for (file, unit, _) in files.into_values() {
-                    let path = artifact_path(arch, unit, file)?;
+                for (file, unit, origin) in files.into_values() {
+                    let path = artifact_path(arch, unit, origin, file)?;
                     let stat = sealed.open_artifact(&path)?.metadata()?;
                     ensure!(
                         stat.len() == file.size,
@@ -166,21 +166,46 @@ fn is_feed(path: &str) -> bool {
         .is_some_and(|(dir, _)| matches!(dir, "rpm" | "ipk" | "deb"))
 }
 
-fn artifact_path(arch: &Arch, unit: &MultibuildName, file: &Artifact) -> Result<PublishedPath> {
+fn artifact_path(
+    arch: &Arch,
+    unit: &MultibuildName,
+    origin: &Origin,
+    file: &Artifact,
+) -> Result<PublishedPath> {
     let (prefix, relative) = file.path.split_once('/').context("missing artifact unit")?;
+    let (path, deploy) = if let Some(deploy) = retained_relative(relative) {
+        (
+            PublishedPath::yocto_retained(arch, unit, origin.job, origin.attempt, deploy)?,
+            deploy,
+        )
+    } else {
+        (PublishedPath::yocto(arch, unit, relative)?, relative)
+    };
     ensure!(
-        prefix == unit.as_str() && !is_feed(relative) && manifest::classify(relative) == file.kind,
+        prefix == unit.as_str()
+            && path
+                .as_str()
+                .split_once('/')
+                .is_some_and(|(_, relative)| relative == file.path)
+            && !is_feed(deploy)
+            && manifest::classify(deploy) == file.kind,
         "invalid Yocto artifact metadata for {}",
         file.path
     );
-    Ok(PublishedPath::yocto(arch, unit, relative)?)
+    Ok(path)
+}
+
+fn retained_relative(relative: &str) -> Option<&str> {
+    relative
+        .strip_prefix("=stale/")?
+        .split_once('/')
+        .map(|(_, deploy)| deploy)
 }
 
 type ArchFiles<'a> = BTreeMap<&'a str, (&'a Artifact, &'a MultibuildName, &'a Origin)>;
 
 fn arch_files<'a>(arch: &Arch, manifest: &'a ArchManifest) -> Result<ArchFiles<'a>> {
     let mut files = BTreeMap::new();
-    let mut units = BTreeMap::new();
     ensure!(
         manifest.contexts.get(&manifest.context.digest) == Some(&manifest.context),
         "missing current Yocto context"
@@ -231,14 +256,6 @@ fn arch_files<'a>(arch: &Arch, manifest: &'a ArchManifest) -> Result<ArchFiles<'
             .then(|| manifest::sbom(&context.release))
             .flatten();
         ensure!(target.sbom == sbom, "invalid Yocto SBOM metadata");
-        if let Some(previous) = units.insert(unit, (origin, &target.artifacts)) {
-            ensure!(
-                previous == (origin, &target.artifacts),
-                "conflicting Yocto artifact origins for aliases of {unit}"
-            );
-            // Aliases contribute the same files and origin to the served tree.
-            continue;
-        }
         ensure!(
             target
                 .artifacts
@@ -247,8 +264,22 @@ fn arch_files<'a>(arch: &Arch, manifest: &'a ArchManifest) -> Result<ArchFiles<'
             "unsorted or duplicate Yocto artifacts"
         );
         for file in &target.artifacts {
-            artifact_path(arch, unit, file)?;
-            files.insert(file.path.as_str(), (file, unit, origin));
+            ensure!(
+                target.stale
+                    || !file
+                        .path
+                        .split_once('/')
+                        .is_some_and(|(_, relative)| retained_relative(relative).is_some()),
+                "fresh Yocto artifact in retained namespace"
+            );
+            artifact_path(arch, unit, origin, file)?;
+            if let Some(previous) = files.insert(file.path.as_str(), (file, unit, origin)) {
+                ensure!(
+                    previous == (file, unit, origin),
+                    "conflicting Yocto artifact origins for {}",
+                    file.path
+                );
+            }
         }
     }
     ensure!(
