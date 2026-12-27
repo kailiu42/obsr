@@ -201,7 +201,8 @@ impl Composition {
         let mut policy = json!({
             "release": self.release,
             "key": key,
-            "targets": self.configured,
+            "targets": targets.iter().map(|(name, target)| (name, &target["unit"]))
+                .collect::<BTreeMap<_, _>>(),
         });
         policy.sort_all_objects();
         let policy_digest = digest(&serde_json::to_vec(&policy)?);

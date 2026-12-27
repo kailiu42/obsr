@@ -78,9 +78,18 @@ pub(super) struct ArchManifest {
 pub(super) struct PublishedTarget {
     #[serde(flatten)]
     pub(super) target: Target,
+    /// Present when the served result came from a different provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_unit: Option<MultibuildName>,
     pub(super) stale: bool,
     pub(super) sbom: Option<Sbom>,
     pub(super) artifacts: Vec<Artifact>,
+}
+
+impl PublishedTarget {
+    pub(super) fn served_unit(&self) -> Option<&MultibuildName> {
+        self.source_unit.as_ref().or(self.target.unit.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
