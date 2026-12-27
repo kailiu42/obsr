@@ -524,6 +524,14 @@ fn select_jobs<'a>(
         Decision::Converged => return Selection::Converged,
         Decision::BatchExhausted => return Selection::Exhausted,
         Decision::Batch(reason) => reason,
+        Decision::Precise(_) if impact.changed().iter().any(|unit| impact.is_forced(unit)) => {
+            // A unit's signature covers its tasks across all configured targets.
+            // The plan does not prove which tasks a singleton invocation covers.
+            // Keep the full target list before enqueue consumes the rebuild:
+            // a partial execution could otherwise be masked by the old success.
+            tracing::debug!("explicit Yocto rebuild requires the full configured target closure");
+            YoctoModeReason::PreciseNotConverged
+        }
         Decision::Precise(units) => {
             let mut configured = BTreeMap::<_, Vec<_>>::new();
             for target in targets {
@@ -544,14 +552,12 @@ fn select_jobs<'a>(
                     let targets = configured
                         .remove(name)
                         .or_else(|| native_target(unit).map(|target| vec![target]))?;
-                    let forced = impact.is_forced(name);
                     let mut downloads = uninative.clone();
                     let mut seen = BTreeSet::new();
                     let mut todo = vec![unit];
                     while let Some(member) = todo.pop() {
                         if seen.insert(&member.unit) {
-                            downloads
-                                .extend(required_downloads(member, forced && member.unit == *name));
+                            downloads.extend(required_downloads(member, false));
                             todo.extend(
                                 member.dependencies.iter().filter_map(|dep| plan.unit(dep)),
                             );
@@ -562,11 +568,7 @@ fn select_jobs<'a>(
                         targets: Some(targets),
                         batch_reason: None,
                         downloads,
-                        forced_pns: if forced {
-                            vec![unit.pn.clone()]
-                        } else {
-                            Vec::new()
-                        },
+                        forced_pns: Vec::new(),
                     })
                 })
                 .collect::<Option<Vec<_>>>();
@@ -845,6 +847,7 @@ pub(super) async fn probe_downloads(
 
 #[cfg(test)]
 mod tests {
+    use obsr_yocto::impact::History;
     use obsr_yocto::plan::{LayerSnapshot, PlanContext, parse_plan};
     use serde_json::json;
 
@@ -892,6 +895,67 @@ mod tests {
         for (job, target) in jobs.iter().zip(targets) {
             assert_eq!(job.targets.as_deref(), Some([target].as_slice()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_rebuild_preserves_all_targets_that_contribute_to_its_signature() -> Result<()> {
+        let targets = ["libfoo:do_fetch", "app:do_compile"].map(str::to_owned);
+        let libfoo: MultibuildName = "libfoo".parse()?;
+        let signature: Sha256 = "b".repeat(64).parse()?;
+        let context = PlanContext {
+            targets: targets.iter().cloned().collect(),
+            layers: BTreeMap::from([(
+                "Core".parse()?,
+                LayerSnapshot {
+                    commit: "a".repeat(40).parse()?,
+                    regular_files: ["libfoo.bb".parse()?, "app.bb".parse()?].into(),
+                },
+            )]),
+            ..PlanContext::default()
+        };
+        // app:do_compile also reaches libfoo:do_populate_sysroot.
+        let units = json!([
+            {
+                "unit": "libfoo", "pn": "libfoo", "kind": "recipe", "layer": "Core",
+                "recipe_path": "libfoo.bb", "signature": signature,
+            },
+            {
+                "unit": "app", "pn": "app", "kind": "recipe", "layer": "Core",
+                "recipe_path": "app.bb", "signature": signature, "dependencies": ["libfoo"],
+            },
+        ]);
+        let report = serde_json::to_vec(&json!({"schema_version": 1, "units": units}))?;
+        let plan = parse_plan(&report, &context)?;
+        let history = plan
+            .topological()
+            .map(|unit| {
+                (
+                    unit.unit.clone(),
+                    History {
+                        last_success: Some(signature.clone()),
+                        ..History::default()
+                    },
+                )
+            })
+            .collect();
+        let impact = impact::analyze(&plan, &history, &BTreeSet::from([libfoo.clone()]));
+        let decision = wave::decide(
+            &impact,
+            Some(wave::PreciseLimits::default()),
+            Baseline::Compatible,
+            Phase::Initial,
+            3,
+        );
+        let Selection::Jobs(jobs) = select_jobs(&plan, &impact, &targets, decision) else {
+            anyhow::bail!("same-signature explicit rebuild must enqueue");
+        };
+        let [job] = jobs.as_slice() else {
+            anyhow::bail!("explicit rebuild should produce a single batch job");
+        };
+        assert_eq!(job.units, [libfoo]);
+        assert_eq!(job.targets.as_deref().unwrap_or(&targets), targets);
+        assert_eq!(job.forced_pns, ["libfoo"]);
         Ok(())
     }
 }

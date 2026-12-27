@@ -515,7 +515,8 @@ Precise scheduling is opt-in per repository through
 Each entry is an object: `max_roots` defaults to `8`, `max_remaining` defaults
 to that entry's `max_roots`, and `max_waves` defaults to `3`. Both thresholds
 may be zero. Omit a repository to disable precise scheduling for it, or set
-its `max_waves` to `0`.
+its `max_waves` to `0`. Explicit rebuilds use the complete configured target
+list so all tasks contributing to the requested unit are rebuilt.
 
 ```yaml
 scheduler:
