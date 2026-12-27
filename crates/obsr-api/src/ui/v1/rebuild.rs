@@ -44,6 +44,20 @@ pub(crate) struct RebuildRequest {
     arch: Option<Arch>,
 }
 
+impl RebuildRequest {
+    pub(super) fn single_package(
+        package: MultibuildName,
+        repository: Option<RepoName>,
+        arch: Option<Arch>,
+    ) -> Self {
+        Self {
+            packages: vec![package],
+            repository,
+            arch,
+        }
+    }
+}
+
 /// A catalog entry and its current scheduler availability.
 #[derive(Debug, Serialize, ToSchema)]
 struct Architecture {

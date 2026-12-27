@@ -312,6 +312,80 @@ fn public_operations_and_stream_payloads_are_documented() {
 }
 
 #[test]
+fn package_build_control_requires_browser_guards_and_a_filter_object() {
+    let api = contract();
+    let base = "/ui-api/v1/projects/{project}/packages/{package}";
+    let schema_ref = "#/components/schemas/PackageBuildControlRequest";
+    for (suffix, id) in [
+        ("abortbuild", "abortPackageBuild"),
+        ("restartbuild", "restartPackageBuild"),
+        ("wipebinaries", "wipePackageBinaries"),
+    ] {
+        let op = &api["paths"][format!("{base}/{suffix}")]["post"];
+        assert_eq!(op["operationId"], id);
+        assert_eq!(op["security"], json!([{"sessionCookie": []}]), "{id}");
+        let parameters = op["parameters"].as_array().expect("route parameters");
+        for (location, name) in [
+            ("path", "project"),
+            ("path", "package"),
+            ("header", "X-CSRF-Token"),
+        ] {
+            assert!(
+                parameters.iter().any(|param| {
+                    param["in"] == location && param["name"] == name && param["required"] == true
+                }),
+                "{id}: missing required {location} parameter {name}"
+            );
+        }
+
+        let body = &op["requestBody"];
+        assert_eq!(body["required"], true, "{id}");
+        assert_eq!(
+            body["content"]["application/json"]["schema"]["$ref"], schema_ref,
+            "{id}"
+        );
+
+        let responses = &op["responses"];
+        let accepted = &responses["202"];
+        assert!(
+            accepted.is_object() && accepted.get("content").is_none(),
+            "{id}: acceptance must not return a body"
+        );
+        for status in ["400", "401", "403", "404", "503"] {
+            assert_eq!(
+                responses[status]["content"]["application/problem+json"]["schema"]["$ref"],
+                "#/components/schemas/Problem",
+                "{id}: {status}"
+            );
+        }
+        assert_eq!(
+            responses["default"]["$ref"], "#/components/responses/Problem",
+            "{id}"
+        );
+    }
+
+    let filters = &api["components"]["schemas"]["PackageBuildControlRequest"];
+    assert_eq!(filters["type"], "object");
+    assert_eq!(filters["additionalProperties"], false);
+    assert!(
+        filters
+            .get("required")
+            .is_none_or(|fields| fields.as_array().is_some_and(Vec::is_empty))
+    );
+    let properties = filters["properties"]
+        .as_object()
+        .expect("filter properties");
+    assert_eq!(properties.len(), 2);
+    for field in ["repository", "arch"] {
+        assert_eq!(
+            properties[field]["type"],
+            json!(["string", "null"]),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn source_service_contract_describes_acceptance_and_conditional_merge() {
     let api = contract();
     let base = "/ui-api/v1/projects/{project}/packages/{package}/services";

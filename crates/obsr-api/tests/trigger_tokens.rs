@@ -2135,6 +2135,13 @@ impl BuildCommands for BuildGate {
         panic!("rebuild trigger cannot abort a build");
     }
 
+    fn abort_running<'a>(
+        &'a self,
+        _: &'a BuildControlQuery,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        panic!("rebuild trigger cannot abort a running build");
+    }
+
     fn wipe<'a>(&'a self, _: &'a BuildControlQuery) -> BoxFuture<'a, Result<(), BackendError>> {
         panic!("rebuild trigger cannot wipe a build");
     }
