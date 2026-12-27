@@ -420,6 +420,13 @@
     "obsr-osc-core/src/remote/token:delete_token": {"source": {"calls": ["Method::DELETE, &[\"person\", login.as_str(), \"token\", &id.to_string()], &[], RequestBody::Empty,"], "methods": ["DELETE"]}, "routes": ["DELETE /person/{login}/token/{id}"]},
     "obsr-osc-core/src/remote/token:tokens": {"source": {"calls": ["Method::GET, &[\"person\", login.as_str(), \"token\"], &[], RequestBody::Empty,"], "methods": ["GET"]}, "routes": ["GET /person/{login}/token"]},
     "obsr-osc-core/src/remote/token:trigger_token": {"source": {"calls": ["url, credential.0"], "methods": []}, "routes": ["POST /trigger"]},
+    "obsr-osc-core/src/remote/yocto:yocto_attribution": {"source": {"calls": ["Method::GET, &[\"source\", project, \"_yocto\", \"why\"], &query[..len], RequestBody::Empty,"], "methods": ["GET"]}, "routes": ["GET /source/{project}/_yocto/why"]},
+    "obsr-osc-core/src/remote/yocto:yocto_config": {"source": {"calls": ["Method::GET, &[\"source\", project, \"_yocto\"], query.as_ref().map_or(&[], |query| &query[..]), RequestBody::Empty,"], "methods": ["GET"]}, "routes": ["GET /source/{project}/_yocto"]},
+    "obsr-osc-core/src/remote/yocto:yocto_history": {"source": {"calls": ["Method::GET, &[\"source\", project, \"_yocto\", \"history\"], &query, RequestBody::Empty,"], "methods": ["GET"]}, "routes": ["GET /source/{project}/_yocto/history"]},
+    "obsr-osc-core/src/remote/yocto:yocto_plan_status": {"source": {"calls": ["Method::GET, &[\"source\", project, \"_yocto\", \"plan\"], &query, RequestBody::Empty,"], "methods": ["GET"]}, "routes": ["GET /source/{project}/_yocto/plan"]},
+    "obsr-osc-core/src/remote/yocto:yocto_put": {"source": {"calls": ["Method::PUT, &[\"source\", project, \"_yocto\"], query.as_ref().map_or(&[], |query| &query[..]), RequestBody::bytes(body),"], "methods": ["PUT"]}, "routes": ["PUT /source/{project}/_yocto"]},
+    "obsr-osc-core/src/remote/yocto:yocto_sync_status": {"source": {"calls": ["Method::GET, &[\"source\", project, \"_yocto\", \"sync\"], &[], RequestBody::Empty,"], "methods": ["GET"]}, "routes": ["GET /source/{project}/_yocto/sync"]},
+    "obsr-osc-core/src/remote/yocto:yocto_trigger": {"source": {"calls": ["Method::POST, &[\"source\", project, \"_yocto\"], &query, RequestBody::Empty,"], "methods": ["POST"]}, "routes": ["POST /source/{project}/_yocto"]},
     "obsr-osc/src/commands/api:run": {"source": {"calls": ["method, url, &headers, &body, ui", "Method::PUT, url, &headers, &RequestBody::File(file.to_path_buf()), ui,"], "methods": ["GET", "GET", "PUT", "PUT"]}, "exclusion": "The generic osc api command permits arbitrary paths/methods; MCP exposes only typed operation and selector mappings."}
   },
   "variants": {
