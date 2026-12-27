@@ -509,6 +509,24 @@ fn yocto_plans_document_browser_guards_and_pagination() {
     let unit = format!("{units}/{{unit}}");
     let graph = format!("{unit}/graph");
     let sigdiff = format!("{unit}/sigdiff/{{task}}");
+    let unit_schema = resolve_schema(
+        &api,
+        &api["paths"][&unit]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+    );
+    let reason = resolve_schema(&api, &unit_schema["properties"]["reason"]["oneOf"][0]);
+    let direct = &reason["properties"]["direct"];
+    assert_eq!(direct["type"], "array");
+    let causes = resolve_schema(&api, &direct["items"]);
+    let tags: Vec<_> = causes["oneOf"]
+        .as_array()
+        .expect("typed direct causes")
+        .iter()
+        .map(|cause| &cause["properties"]["kind"]["enum"][0])
+        .collect();
+    assert_eq!(
+        tags,
+        [&json!("variable"), &json!("file"), &json!("dependency")]
+    );
     let compositions = "/ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions";
     for (path, query_fields) in [
         (root, &[][..]),
