@@ -63,6 +63,52 @@ const ARCHIVE_PATH: &str = "/v1/repo/Factory/standard/x86_64/sample:flavor/_log"
 static LIVE_LOG_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[tokio::test]
+async fn yocto_success_attempt() {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let expected = JobAttempt {
+        id: JobId::new(73),
+        attempt: Attempt::new(3),
+    };
+    for (response, expected) in [
+        (
+            ResponseTemplate::new(200)
+                .set_body_raw(r#"{"job_id":73,"attempt":3}"#, "application/json"),
+            Ok(Some(expected)),
+        ),
+        (ResponseTemplate::new(404), Ok(None)),
+        (
+            ResponseTemplate::new(503),
+            Err(BackendErrorKind::Unavailable),
+        ),
+    ] {
+        let _response = Mock::given(method("GET"))
+            .and(path(
+                "/v1/yocto/Factory/standard/x86_64/sample:flavor/success",
+            ))
+            .and(header("authorization", "Bearer facade-test-token"))
+            .respond_with(response)
+            .expect(1)
+            .mount_as_scoped(&shard)
+            .await;
+        let actual = fixture
+            .backend
+            .yocto_success_attempt(&fixture.prpa, &fixture.package)
+            .await;
+        assert_eq!(actual.map_err(|error| error.kind()), expected);
+    }
+
+    let unknown_target = "Unknown/standard/x86_64".parse().expect("valid target");
+    let error = fixture
+        .backend
+        .yocto_success_attempt(&unknown_target, &fixture.package)
+        .await
+        .expect_err("an unknown project is a routing failure, not a missing publication");
+    assert_eq!(error.kind(), BackendErrorKind::NotFound);
+    fixture.db.close().await;
+}
+
+#[tokio::test]
 async fn lists_pg_results_and_streams_package_ranges_and_full_repository_files() {
     let shard = MockServer::start().await;
     let fixture = Fixture::start(&shard).await;
