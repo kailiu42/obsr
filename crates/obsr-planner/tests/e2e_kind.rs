@@ -53,8 +53,8 @@
 //! `[["b",1],["b",1]]` (predict and failed) or `[["b",1],["a",2]]` (allocated).
 //! Keep the trailing newline. The test verifies the exact source digest before
 //! running the plan.
-//! These are native BitBake client probes, not package builds or changes to
-//! the existing non-feed cold/hot recipes.
+//! The native BitBake probe pings the relay before querying revisions on the
+//! same connection. It does not build packages or change the non-feed recipes.
 //!
 //! Each `worker_capability` file must contain a valid Worker job capability
 //! from this disposable cluster granting read and write for that release's
@@ -204,7 +204,7 @@ const PR_VERSION: &str = "obsr-kind-pr-1.0";
 const PR_ARCH: &str = "x86_64";
 const PREDICTED: &[(&str, i64)] = &[("b", 1), ("b", 1)];
 const ALLOCATED: &[(&str, i64)] = &[("b", 1), ("a", 2)];
-const PR_CHECKED: &str = "planner kind pr: native revisions checked";
+const PR_CHECKED: &str = "planner kind pr: native ping and revisions checked";
 const PR_UNAVAILABLE: &str = "PRservice 127.0.0.1:18585 not available";
 
 const PR_RECIPE: &str = r#"SUMMARY = "Disposable planner PR canary"
@@ -231,6 +231,8 @@ python () {
     async def probe():
         async with PRAsyncClient() as client:
             await client.connect_tcp(host, int(port))
+            if await client.ping() != {"alive": True}:
+                bb.fatal("planner kind pr: unexpected ping response")
             for checksum, revision in expected:
                 actual = await client.getPR("@VERSION@", "@ARCH@", checksum)
                 if type(actual) is not int or actual != revision:
@@ -239,7 +241,7 @@ python () {
                 bb.fatal("planner kind pr: relay was not read-only")
 
     asyncio.run(asyncio.wait_for(probe(), timeout=30))
-    bb.warn("planner kind pr: native revisions checked")
+    bb.warn("planner kind pr: native ping and revisions checked")
 }
 "#;
 
@@ -1611,13 +1613,20 @@ impl PrWorker {
                     .await
                     .map_err(reqwest::Error::without_url)?,
             );
+            stream
+                .write_all(b"PRSERVICE 1.0\n\n{\"ping\":{}}\n")
+                .await?;
+            let mut reply = String::new();
+            stream.read_line(&mut reply).await?;
+            ensure!(
+                serde_json::from_str::<Value>(&reply)? == json!({"alive": true}),
+                "Worker PR ping returned an unexpected reply in domain {domain}: {reply:?}"
+            );
             let request = json!({"get-pr": {
                 "version": PR_VERSION, "pkgarch": PR_ARCH, "checksum": checksum,
             }});
-            stream
-                .write_all(format!("PRSERVICE 1.0\n\n{request}\n").as_bytes())
-                .await?;
-            let mut reply = String::new();
+            stream.write_all(format!("{request}\n").as_bytes()).await?;
+            reply.clear();
             stream.read_line(&mut reply).await?;
             let value: Value = serde_json::from_str(&reply)?;
             ensure!(
