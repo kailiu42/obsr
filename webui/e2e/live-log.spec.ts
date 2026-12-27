@@ -214,6 +214,7 @@ for (const status of [403, 503] as const) {
     if (status === 403) await expect(confirm).toBeDisabled();
     else await expect(confirm).toBeEnabled();
     await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
     if (status === 403) await expect(abort).toHaveCount(0);
     else await expect(abort).toBeVisible();
     await expect(
