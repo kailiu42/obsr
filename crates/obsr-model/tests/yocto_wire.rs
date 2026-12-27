@@ -94,7 +94,8 @@ fn validates_yocto_dispatch_boundaries() {
         );
     }
     let mut wire = dispatch_spec_wire();
-    wire["execution"]["targets"] = json!(vec!["zlib"; 256]);
+    wire["execution"]["targets"] =
+        json!((0..256).map(|i| format!("image-{i}")).collect::<Vec<_>>());
     wire["execution"]["local_conf"] = json!("é".repeat(32_768));
     from_value::<YoctoJobSpec>(wire.clone())
         .expect("decodes")
@@ -107,6 +108,80 @@ fn validates_yocto_dispatch_boundaries() {
             .validate(),
         Err(YoctoJobSpecError::Input)
     );
+}
+
+#[test]
+fn validates_execution_tokens_mounts_and_ignore_sstate() {
+    use YoctoJobSpecError::{Distro, IgnoreSstate, LayerMount, Machine, Target};
+
+    let reject = |path: &str, value: Value, error| {
+        let mut wire = dispatch_spec_wire();
+        *wire.pointer_mut(path).expect("field exists in spec") = value;
+        assert_eq!(
+            from_value::<YoctoJobSpec>(wire)
+                .expect("decodes")
+                .validate(),
+            Err(error),
+            "field {path}"
+        );
+    };
+
+    for mount in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "-m",
+        "m\n",
+        &"m".repeat(256),
+        "second",
+    ] {
+        reject("/execution/layers/0/mount", json!(mount), LayerMount);
+    }
+    for (path, error) in [
+        ("/execution/machine", Machine),
+        ("/execution/distro", Distro),
+    ] {
+        for token in ["", "qemu:arm", ".poky", "pöký", "\tpoky", &"d".repeat(256)] {
+            reject(path, json!(token), error);
+        }
+    }
+    for target in ["", "/x", "meta/../x", "x/", "a b", "x\n", &"t".repeat(256)] {
+        reject("/execution/targets", json!([target]), Target);
+    }
+    reject("/execution/targets", json!(["zlib", "zlib"]), Target);
+    for pn in ["", "virtual/kernel", "zlib\n", &"z".repeat(256)] {
+        reject("/ignore_sstate", json!([pn]), IgnoreSstate);
+    }
+    reject("/ignore_sstate", json!(["zlib", "zlib"]), IgnoreSstate);
+
+    let pns = (0..=4096)
+        .map(|i| format!("recipe-{i}"))
+        .collect::<Vec<_>>();
+    reject("/ignore_sstate", json!(pns), IgnoreSstate);
+
+    let mut wire = dispatch_spec_wire();
+    wire["execution"]["layers"][0]["mount"] = json!("m".repeat(255));
+    wire["execution"]["layers"][1]["mount"] = json!(SIGNATURE);
+    wire["execution"]["machine"] = json!("_machine+v1.0");
+    wire["execution"]["distro"] = json!("+distro");
+    wire["execution"]["targets"] = json!([
+        "virtual/kernel",
+        "core-image-minimal:do_populate_sdk",
+        "mc:sdk/firmware",
+        "t".repeat(255)
+    ]);
+    wire["ignore_sstate"] = json!(&pns[..4096]);
+    from_value::<YoctoJobSpec>(wire.clone())
+        .expect("decodes")
+        .validate()
+        .expect("valid execution identifiers and PN limit");
+
+    wire["ignore_sstate"] = json!([]);
+    from_value::<YoctoJobSpec>(wire)
+        .expect("decodes")
+        .validate()
+        .expect("empty ignore_sstate is valid");
 }
 
 #[test]
