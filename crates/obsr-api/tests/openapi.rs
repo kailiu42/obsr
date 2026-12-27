@@ -489,6 +489,51 @@ fn package_scmsync_reuses_status_and_requires_browser_guards_for_writes() {
 }
 
 #[test]
+fn package_list_documents_optional_pagination_and_preserves_the_items_response() {
+    let api = contract();
+    let operation = &api["paths"]["/ui-api/v1/projects/{project}/packages"]["get"];
+    assert_eq!(operation["operationId"], "listPackages");
+
+    let parameters = operation["parameters"]
+        .as_array()
+        .expect("route parameters");
+    let query_schema = |name: &str| {
+        let parameter = parameters
+            .iter()
+            .find(|p| p["in"] == "query" && p["name"] == name)
+            .unwrap_or_else(|| panic!("missing query parameter {name}"));
+        assert_eq!(parameter["required"], false, "{name}");
+        resolve_schema(&api, &parameter["schema"])
+    };
+    assert_eq!(query_schema("q")["type"], "string");
+
+    let limit = query_schema("limit");
+    assert_eq!(limit["type"], "integer");
+    assert_eq!(limit["minimum"].as_f64(), Some(1.0));
+    assert_eq!(limit["maximum"].as_f64(), Some(500.0));
+    assert_eq!(limit["default"].as_i64(), Some(50));
+
+    let offset = query_schema("offset");
+    assert_eq!(offset["type"], "integer");
+    assert_eq!(offset["format"], "int64");
+    assert_eq!(offset["minimum"].as_f64(), Some(0.0));
+    assert_eq!(offset["default"].as_i64(), Some(0));
+
+    let schema = &operation["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(schema["$ref"], "#/components/schemas/PackageList");
+    let response = resolve_schema(&api, schema);
+    assert_eq!(response["type"], "object");
+    assert_eq!(response["required"], json!(["items"]));
+    let properties = &response["properties"];
+    let items = &properties["items"];
+    assert_eq!(items["type"], "array");
+    assert_eq!(items["items"]["$ref"], "#/components/schemas/SourceSummary");
+    for field in ["total", "project_total"] {
+        assert_eq!(properties[field]["type"], "integer", "{field}");
+    }
+}
+
+#[test]
 fn role_principal_search_documents_session_authentication_and_query_contract() {
     let api = contract();
     for (path, id, path_parameters) in [

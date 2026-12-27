@@ -2,13 +2,13 @@
 
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
 };
 use obsr_backend::source::{ReadOptions, SourceServiceError};
 use obsr_db::source::{
     meta::{RepositoryPathKind, RepositorySpec},
-    packages::{PackageRepository, PgPackages},
+    packages::{PackageRepository, PackageSummaryQuery, PgPackages},
     projects::{PageLimit, PgProjects, ProjectError, ProjectListQuery, ProjectRepository as _},
     revisions::{PgSources, RevisionSelector, SourceRepository, SourceRevision},
 };
@@ -225,15 +225,38 @@ pub(super) async fn project(
     }))
 }
 
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct PackageQuery {
+    /// Case-insensitive literal substring of the package name or title. Blank means no filter.
+    q: Option<String>,
+    /// Maximum number of packages to return in a page.
+    #[param(minimum = 1, maximum = 500, default = 50)]
+    limit: Option<u16>,
+    /// Number of matching packages to skip.
+    #[param(minimum = 0, default = 0)]
+    offset: Option<i64>,
+}
+
 #[derive(Serialize, ToSchema)]
 struct PackageList {
     items: Vec<SourceSummary>,
+    /// Number of matching live packages before pagination. Omitted without pagination.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = i64, required = false)]
+    total: Option<i64>,
+    /// Number of live packages before filtering or pagination. Omitted without pagination.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = i64, required = false)]
+    project_total: Option<i64>,
 }
 
 /// List live packages in a visible project.
+///
+/// Providing q, limit or offset enables pagination. Without them, returns all live packages.
 #[utoipa::path(
     get, path = "/ui-api/v1/projects/{project}/packages", operation_id = "listPackages",
-    params(("project" = String, Path)),
+    params(("project" = String, Path), PackageQuery),
     security((), ("sessionCookie" = [])),
     responses((status = 200, body = PackageList))
 )]
@@ -241,14 +264,41 @@ async fn packages(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
+    query: Result<Query<PackageQuery>, QueryRejection>,
 ) -> Result<Json<PackageList>, UiError> {
     let subject = state.authz.subject(&principal).await?;
     let scope = state.authz.project(&subject, &project).await?;
+    let Query(PackageQuery { q, limit, offset }) =
+        query.map_err(|_| invalid("package list query"))?;
+    let page = if q.is_some() || limit.is_some() || offset.is_some() {
+        let limit = PageLimit::new(limit.unwrap_or(50)).ok_or_else(|| invalid("limit"))?;
+        let offset = offset.unwrap_or(0);
+        if offset < 0 {
+            return Err(invalid("offset").into());
+        }
+        let q = q.as_deref();
+        if q.is_some_and(|q| q.contains('\0')) {
+            return Err(invalid("q").into());
+        }
+        Some(PackageSummaryQuery { q, limit, offset })
+    } else {
+        None
+    };
+
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let rows = PgPackages
-        .list_summaries(&mut conn, scope.id())
-        .await
-        .map_err(ApiError::internal)?;
+    let (rows, total, project_total) = if let Some(query) = page {
+        let page = PgPackages
+            .list_summaries_page(&mut conn, scope.id(), query)
+            .await
+            .map_err(ApiError::internal)?;
+        (page.items, Some(page.total), Some(page.project_total))
+    } else {
+        let rows = PgPackages
+            .list_summaries(&mut conn, scope.id())
+            .await
+            .map_err(ApiError::internal)?;
+        (rows, None, None)
+    };
     Ok(Json(PackageList {
         items: rows
             .into_iter()
@@ -257,6 +307,8 @@ async fn packages(
                 title: row.title,
             })
             .collect(),
+        total,
+        project_total,
     }))
 }
 
