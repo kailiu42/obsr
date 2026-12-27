@@ -136,6 +136,16 @@ ref = "openapi:GET /ui-api/v1/projects/{layer}/packages/{package}/yocto/composit
 entries = ["openapi:GET /ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions"]
 
 [[exclusions]]
+reason = "Yocto build progress and cache statistics are part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}"]
+
+[[exclusions]]
+reason = "The browser Yocto progress event stream is not a v1 MCP operation."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}/events"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}/events"]
+
+[[exclusions]]
 reason = "Yocto planning context is part of the HTTP API, not the v1 MCP tool contract."
 ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}"
 entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}"]
