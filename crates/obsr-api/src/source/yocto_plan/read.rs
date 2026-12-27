@@ -6,15 +6,18 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use obsr_backend::yocto::{PlanGraph, SigDiffs, YoctoArtifacts};
 use obsr_db::{
     build::Target,
-    yocto::views::{self, ConsumerCursor, PlanRef, PlanView},
+    yocto::{
+        projects,
+        views::{self, ConsumerCursor, PlanRef, PlanView, UnitHistoryRow, WaveCursor, WaveFilter},
+    },
 };
 use obsr_model::{
     scm::CommitSha,
-    types::{Arch, MultibuildName, PackageCode, PackageName, ProjectName, RepoName, Sha256},
+    types::{Arch, MultibuildName, PackageCode, PackageName, ProjectName, Prpa, RepoName, Sha256},
     yocto::{LayerPath, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoRole},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgTransaction};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use utoipa::{IntoParams, ToSchema};
 
@@ -22,7 +25,8 @@ use super::{PlanScope, require_role};
 use crate::{
     app::AppState,
     auth::Principal,
-    authz::{Denial, PackageRead, Subject},
+    authz::{Denial, LockMode, PackageRead, ProjectScope, Subject},
+    build::yocto::{LatestSuccess, Selection, Wave},
     error::ApiError,
     source::{
         invalid,
@@ -124,6 +128,7 @@ pub(crate) struct PlanDetail {
     failure: Option<Failure>,
     status_counts: Option<BTreeMap<String, u64>>,
     root_groups: Vec<RootGroup>,
+    waves: Vec<Wave>,
 }
 
 #[derive(Default, Deserialize, IntoParams)]
@@ -365,7 +370,11 @@ pub(crate) async fn detail(
     plan: Option<i64>,
 ) -> Result<PlanDetail, ApiError> {
     let (mut tx, actor) = read_snapshot(state, principal).await?;
-    let plan = target_plan(&mut tx, &actor, project, repository, arch, plan).await?;
+    let mut memo = ReferenceMemo::default();
+    let id = authorize_composition(&mut tx, &actor, &mut memo, project).await?;
+    let selection = select_plan(&mut tx, &actor, &mut memo, id, repository, arch, plan).await?;
+    let waves = visible_waves(&mut tx, &actor, &mut memo, &selection).await?;
+    let plan = selection.plan;
     let groups = views::root_groups(&mut tx, plan.id, SUMMARY_LIMIT)
         .await
         .map_err(ApiError::internal)?;
@@ -416,6 +425,7 @@ pub(crate) async fn detail(
                 origin: group.origin.as_ref().map(origin),
             })
             .collect(),
+        waves,
     })
 }
 
@@ -696,6 +706,22 @@ async fn target_plan(
 ) -> Result<PlanView, ApiError> {
     let mut memo = ReferenceMemo::default();
     let id = authorize_composition(conn, actor, &mut memo, project).await?;
+    Ok(
+        select_plan(conn, actor, &mut memo, id, repository, arch, plan)
+            .await?
+            .plan,
+    )
+}
+
+async fn select_plan(
+    conn: &mut PgConnection,
+    actor: &Subject,
+    memo: &mut ReferenceMemo,
+    id: i64,
+    repository: &RepoName,
+    arch: &Arch,
+    plan: Option<i64>,
+) -> Result<Selection, ApiError> {
     let selection = match plan {
         Some(id) if id > 0 => PlanRef::Id(id),
         Some(_) => return Err(invalid("plan")),
@@ -706,7 +732,310 @@ async fn target_plan(
         .map_err(ApiError::internal)?
         .pop()
         .ok_or_else(unknown_plan)?;
-    authorized_plan(conn, actor, &mut memo, &target.target, selection).await
+    let plan = authorized_plan(conn, actor, memo, &target.target, selection).await?;
+    Ok(Selection {
+        project_id: id,
+        target: target.target,
+        plan,
+    })
+}
+
+async fn composition_scope<'actor>(
+    conn: &mut PgConnection,
+    actor: &'actor Subject,
+    memo: &mut ReferenceMemo,
+    project: &ProjectName,
+) -> Result<Option<ProjectScope<'actor>>, ApiError> {
+    let scope = actor.project_snapshot(conn, project).await?;
+    let id = scope.id();
+    let role = projects::by_project(conn, id)
+        .await
+        .map_err(crate::source::yocto::project_error)?;
+    if !role.is_some_and(|settings| settings.role == YoctoRole::Composition) {
+        return Ok(None);
+    }
+    scope.source_access()?;
+    if !memo.current(conn, actor, id).await? {
+        return Err(references_forbidden());
+    }
+    Ok(Some(scope))
+}
+
+pub(crate) async fn build_snapshot(
+    state: &AppState,
+    principal: &Principal,
+    prpa: &Prpa,
+    plan: Option<i64>,
+    name: Option<&MultibuildName>,
+) -> Result<Option<(PgTransaction<'static>, Subject, Selection)>, ApiError> {
+    let (mut tx, actor) = read_snapshot(state, principal).await?;
+    let mut memo = ReferenceMemo::default();
+    let Some(scope) = composition_scope(&mut tx, &actor, &mut memo, prpa.project()).await? else {
+        return Ok(None);
+    };
+    let selected = select_plan(
+        &mut tx,
+        &actor,
+        &mut memo,
+        scope.id(),
+        prpa.repository(),
+        prpa.arch(),
+        plan,
+    )
+    .await?;
+    if let Some(name) = name {
+        require_unit(&mut tx, selected.plan.id, name).await?;
+    }
+    Ok(Some((tx, actor, selected)))
+}
+
+async fn require_unit(
+    conn: &mut PgConnection,
+    plan: i64,
+    name: &MultibuildName,
+) -> Result<views::UnitDetail, ApiError> {
+    views::unit(conn, plan, name)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(unknown_unit)
+}
+
+fn unknown_unit() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "unknown_unit", "Unit not found")
+}
+
+pub(crate) async fn authorize_build_control(
+    conn: &mut PgConnection,
+    actor: &Subject,
+    project: &ProjectName,
+    repositories: &[RepoName],
+    arches: &[Arch],
+    packages: &[MultibuildName],
+) -> Result<bool, ApiError> {
+    let mut memo = ReferenceMemo::default();
+    let Some(scope) = composition_scope(conn, actor, &mut memo, project).await? else {
+        return Ok(false);
+    };
+    let authorized = scope.modify(LockMode::Enforce)?;
+    let targets = scoped_targets(conn, authorized.target().id, repositories, arches).await?;
+    let mut pending: HashSet<_> = packages.iter().collect();
+    for target in targets
+        .into_iter()
+        .filter(|target| target.installed.is_some())
+    {
+        let plan =
+            authorized_plan(conn, actor, &mut memo, &target.target, PlanRef::Current).await?;
+        let mut found = Vec::new();
+        for &unit in &pending {
+            if views::unit(conn, plan.id, unit)
+                .await
+                .map_err(ApiError::internal)?
+                .is_some()
+            {
+                found.push(unit);
+            }
+        }
+        for unit in found {
+            pending.remove(unit);
+        }
+    }
+    if !pending.is_empty() {
+        return Err(unknown_unit());
+    }
+    Ok(true)
+}
+
+async fn scoped_targets(
+    conn: &mut PgConnection,
+    project_id: i64,
+    repositories: &[RepoName],
+    arches: &[Arch],
+) -> Result<Vec<views::TargetStatus>, ApiError> {
+    let repository = match repositories {
+        [one] => Some(one),
+        _ => None,
+    };
+    let arch = match arches {
+        [one] => Some(one),
+        _ => None,
+    };
+    let mut targets = views::targets(conn, project_id, repository, arch)
+        .await
+        .map_err(ApiError::internal)?;
+    targets.retain(|row| {
+        (repositories.is_empty() || repositories.contains(&row.repository))
+            && (arches.is_empty() || arches.contains(&row.target.arch))
+    });
+    Ok(targets)
+}
+
+pub(crate) async fn build_result_targets(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    repositories: &[RepoName],
+    arches: &[Arch],
+) -> Result<Option<(PgTransaction<'static>, Vec<views::TargetStatus>)>, ApiError> {
+    let (mut tx, actor) = read_snapshot(state, principal).await?;
+    let mut memo = ReferenceMemo::default();
+    let Some(scope) = composition_scope(&mut tx, &actor, &mut memo, project).await? else {
+        return Ok(None);
+    };
+    let targets = scoped_targets(&mut tx, scope.id(), repositories, arches).await?;
+    for row in &targets {
+        if row.installed.is_some() {
+            authorized_plan(&mut tx, &actor, &mut memo, &row.target, PlanRef::Current).await?;
+        }
+        if let Some(id) = row.prpa.as_ref().and_then(|status| status.plan_id)
+            && row.installed.as_ref().is_none_or(|plan| plan.id != id)
+        {
+            authorized_plan(&mut tx, &actor, &mut memo, &row.target, PlanRef::Id(id)).await?;
+        }
+    }
+    Ok(Some((tx, targets)))
+}
+
+pub(crate) async fn build_latest_success(
+    state: &AppState,
+    principal: &Principal,
+    prpa: &Prpa,
+    name: &MultibuildName,
+) -> Result<Option<LatestSuccess>, ApiError> {
+    let Some((mut tx, actor, selection)) =
+        build_snapshot(state, principal, prpa, None, Some(name)).await?
+    else {
+        return Ok(None);
+    };
+    let result = views::unit_history(
+        &mut tx,
+        selection.project_id,
+        &selection.target,
+        name,
+        None,
+        1,
+    )
+    .await
+    .map_err(ApiError::internal)?
+    .pop();
+    if let Some(row) = &result
+        && !history_visible(&mut tx, &actor, &mut ReferenceMemo::default(), row).await?
+    {
+        return Err(references_forbidden());
+    }
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(Some(LatestSuccess { selection, result }))
+}
+
+pub(crate) async fn build_history(
+    state: &AppState,
+    principal: &Principal,
+    prpa: &Prpa,
+    name: &MultibuildName,
+    limit: Option<usize>,
+) -> Result<Option<Vec<UnitHistoryRow>>, ApiError> {
+    let Some((mut tx, actor, selected)) =
+        build_snapshot(state, principal, prpa, None, Some(name)).await?
+    else {
+        return Ok(None);
+    };
+    let mut memo = ReferenceMemo::default();
+    let mut history = Vec::new();
+    let mut after = None;
+    let limit = limit.unwrap_or(usize::MAX);
+    while history.len() < limit {
+        let batch = (limit - history.len()).min(SUMMARY_LIMIT as usize) as u32;
+        let rows = views::unit_history(
+            &mut tx,
+            selected.project_id,
+            &selected.target,
+            name,
+            after.as_ref(),
+            batch,
+        )
+        .await
+        .map_err(ApiError::internal)?;
+        after = rows.last().map(UnitHistoryRow::cursor);
+        let done = rows.len() < batch as usize;
+        for row in rows {
+            if history_visible(&mut tx, &actor, &mut memo, &row).await? {
+                history.push(row);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(Some(history))
+}
+
+async fn history_visible(
+    conn: &mut PgConnection,
+    actor: &Subject,
+    memo: &mut ReferenceMemo,
+    row: &UnitHistoryRow,
+) -> Result<bool, ApiError> {
+    let Some(sources) = row
+        .provenance
+        .as_ref()
+        .and_then(|proof| proof.sources.as_ref())
+    else {
+        return Ok(false);
+    };
+    for source in [&sources.bitbake, &sources.core]
+        .into_iter()
+        .chain(&sources.layers)
+    {
+        if !matches!(memo.access(conn, actor, &source.project).await?, ReferenceAccess::Readable(id) if id == source.project_id)
+            || !memo
+                .frozen(conn, actor, &source.project, source.snapshot_id)
+                .await?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn visible_waves(
+    conn: &mut PgConnection,
+    actor: &Subject,
+    memo: &mut ReferenceMemo,
+    selected: &Selection,
+) -> Result<Vec<Wave>, ApiError> {
+    let mut filter = WaveFilter {
+        after: Some(WaveCursor {
+            generation: selected.plan.generation,
+            plan_id: selected.plan.id.saturating_add(1),
+        }),
+        limit: SUMMARY_LIMIT,
+    };
+    let mut waves = Vec::new();
+    loop {
+        let rows = views::plan_waves(conn, selected.project_id, &selected.target, &filter)
+            .await
+            .map_err(ApiError::internal)?;
+        let done = rows.len() < filter.limit as usize;
+        filter.after = rows.last().map(|row| row.cursor);
+        for row in rows {
+            if row.cursor.plan_id != selected.plan.id {
+                let Some(plan) =
+                    views::plan(conn, &selected.target, PlanRef::Id(row.cursor.plan_id))
+                        .await
+                        .map_err(ApiError::internal)?
+                else {
+                    continue;
+                };
+                if !frozen_visible(conn, actor, memo, &plan.context).await? {
+                    continue;
+                }
+            }
+            waves.push(Wave::load(conn, selected, row).await?);
+        }
+        if done {
+            return Ok(waves);
+        }
+    }
 }
 
 async fn authorized_plan(
@@ -769,10 +1098,7 @@ async fn load_unit(
 ) -> Result<(PlanView, views::UnitDetail), ApiError> {
     let (mut tx, actor) = read_snapshot(state, principal).await?;
     let plan = target_plan(&mut tx, &actor, project, repository, arch, None).await?;
-    let row = views::unit(&mut tx, plan.id, name)
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_unit", "Unit not found"))?;
+    let row = require_unit(&mut tx, plan.id, name).await?;
     tx.commit().await.map_err(ApiError::internal)?;
     Ok((plan, row))
 }

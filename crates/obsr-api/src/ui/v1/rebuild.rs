@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use obsr_backend::BuildControlQuery;
+use obsr_backend::{BuildControlAction, BuildControlQuery};
 use obsr_model::types::{Arch, MultibuildName, ProjectName, RepoName};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -19,7 +19,10 @@ use crate::{
     authz::{Denial, LockMode, Subject},
     build::{access::authorize_package_commands, control::commands},
     error::ApiError,
-    routes::{architecture_catalog, build::command::check_packages},
+    routes::{
+        architecture_catalog,
+        build::command::{check_packages, validate_control_packages},
+    },
     ui::{UiError, events, problem::Problem},
 };
 
@@ -102,6 +105,24 @@ pub(crate) async fn prepare_rebuild(
     project: ProjectName,
     request: RebuildRequest,
 ) -> Result<(i64, BuildControlQuery), ApiError> {
+    let (project_id, selection, _) = prepare_selection(
+        state,
+        subject,
+        project,
+        request,
+        BuildControlAction::Rebuild,
+    )
+    .await?;
+    Ok((project_id, selection))
+}
+
+pub(super) async fn prepare_selection(
+    state: &AppState,
+    subject: &Subject,
+    project: ProjectName,
+    request: RebuildRequest,
+    action: BuildControlAction,
+) -> Result<(i64, BuildControlQuery, bool), ApiError> {
     let scope = state.authz.project(subject, &project).await?;
     let project_id = match scope.modify(LockMode::Enforce) {
         Ok(authorized) => authorized.target().id,
@@ -117,13 +138,30 @@ pub(crate) async fn prepare_rebuild(
     if request.repository.is_some() || request.arch.is_some() {
         validate_target(state, &project, &request).await?;
     }
-    check_packages(state, project_id, &request.packages).await?;
+    let composition = if matches!(
+        action,
+        BuildControlAction::Rebuild | BuildControlAction::Abort
+    ) {
+        validate_control_packages(
+            state,
+            subject,
+            project_id,
+            &project,
+            request.repository.as_slice(),
+            request.arch.as_slice(),
+            &request.packages,
+        )
+        .await?
+    } else {
+        check_packages(state, project_id, &request.packages).await?;
+        false
+    };
 
     let mut selection = BuildControlQuery::new(project);
     selection.packages = request.packages;
     selection.repository = request.repository;
     selection.arch = request.arch;
-    Ok((project_id, selection))
+    Ok((project_id, selection, composition))
 }
 
 async fn validate_target(

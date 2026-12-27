@@ -26,8 +26,9 @@ use time::OffsetDateTime;
 use super::query::{Query, check_combinations};
 use crate::{
     app::AppState,
+    auth::Principal,
     authz::{Denial, Subject},
-    build::{access::source_package, target},
+    build::{access::source_package, target, yocto},
     error::ApiError,
     source::invalid,
     xml::backend_response,
@@ -38,19 +39,49 @@ const DEFAULT_LIMIT: u32 = 100;
 pub(crate) async fn package(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<(ProjectName, RepoName, Arch, MultibuildName)>, PathRejection>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let Path((project, repository, arch, package)) = path.map_err(|_| invalid("path"))?;
+    let prpa = Prpa::new(project, repository, arch);
+    let limit = Query::parse(raw.as_deref(), &["limit"], &[], &[])
+        .and_then(|query| limit(&query))
+        .map(|limit| limit.unwrap_or(DEFAULT_LIMIT));
+    // Authorization precedes reporting query errors on both package paths.
+    if let Some(rows) = yocto::history(
+        &state,
+        &principal,
+        &prpa,
+        &package,
+        Some(limit.as_ref().map_or(0, |&limit| limit as usize)),
+    )
+    .await?
+    {
+        limit?;
+        let entries = rows
+            .into_iter()
+            .rev()
+            .map(|row| {
+                Ok(BuildHistoryEntry {
+                    versrel: row.recipe_version,
+                    time: row
+                        .provenance
+                        .map(|proof| unix_time(proof.finished_at))
+                        .transpose()?,
+                    ..BuildHistoryEntry::default()
+                })
+            })
+            .collect::<Result<_, ApiError>>()?;
+        return backend_response(&BuildHistory { entries });
+    }
     let id = state
         .authz
-        .package(&subject, &project, &source_package(&package)?)
+        .package(&subject, prpa.project(), &source_package(&package)?)
         .await?
         .project()
         .id();
-    let query = Query::parse(raw.as_deref(), &["limit"], &[], &[])?;
-    let limit = limit(&query)?.unwrap_or(DEFAULT_LIMIT);
-    let prpa = Prpa::new(project, repository, arch);
+    let limit = limit?;
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let target = configured_target(&mut conn, id, &prpa).await?;
     let rows = history::package_history(&mut conn, &target, &package, limit)

@@ -10,14 +10,17 @@ use obsr_model::types::Prpa;
 
 use super::{
     binaries::{ListPath, with_visible_project},
-    query::Query,
+    query::{Query, unsupported},
     repository::check_target,
 };
-use crate::{app::AppState, authz::Subject, build, error::ApiError, source::invalid, xml};
+use crate::{
+    app::AppState, auth::Principal, authz::Subject, build, error::ApiError, source::invalid, xml,
+};
 
 pub(super) async fn get(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<ListPath>, PathRejection>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
@@ -26,6 +29,7 @@ pub(super) async fn get(
     respond(
         &state,
         &subject,
+        &principal,
         path,
         raw.as_deref(),
         legacy_osc(&headers),
@@ -37,6 +41,7 @@ pub(super) async fn get(
 pub(super) async fn post(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<ListPath>, PathRejection>,
     RawQuery(raw): RawQuery,
     request: Request,
@@ -45,6 +50,7 @@ pub(super) async fn post(
     respond(
         &state,
         &subject,
+        &principal,
         path,
         raw.as_deref(),
         legacy_osc(request.headers()),
@@ -56,6 +62,7 @@ pub(super) async fn post(
 async fn respond(
     state: &AppState,
     subject: &Subject,
+    principal: &Principal,
     path: ListPath,
     raw: Option<&str>,
     legacy: bool,
@@ -64,6 +71,12 @@ async fn respond(
     let prpa = Prpa::new(path.project, path.repository, path.arch);
     let (id, target) = if path.package.split(':').next() == Some("_repository") {
         let id = build::access::results(state, subject, prpa.project()).await?;
+        if build::yocto::select(state, principal, &prpa, None)
+            .await?
+            .is_some()
+        {
+            return Err(unsupported("_buildinfo"));
+        }
         if upload.is_none() {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -77,6 +90,12 @@ async fn respond(
             .package
             .parse()
             .map_err(|_| illegal_package(&path.package))?;
+        if build::yocto::select(state, principal, &prpa, Some(&package))
+            .await?
+            .is_some()
+        {
+            return Err(unsupported("_buildinfo"));
+        }
         let id = with_visible_project(
             state,
             subject,

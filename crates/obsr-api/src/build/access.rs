@@ -2,11 +2,13 @@
 
 use std::collections::HashSet;
 
-use obsr_db::build::binaries::Binary;
-use obsr_model::types::{MultibuildName, PackageName, ProjectName, Prpa};
+use obsr_db::{build::binaries::Binary, yocto::results::unit_artifacts};
+use obsr_model::types::{FileName, MultibuildName, PackageName, ProjectName, Prpa};
+use time::OffsetDateTime;
 
 use crate::{
     app::AppState,
+    auth::Principal,
     authz::{Denial, LockMode, PackageScope, Subject},
     error::ApiError,
     source::invalid,
@@ -41,6 +43,54 @@ pub(crate) fn package_source_access(scope: &PackageScope<'_>) -> Result<bool, Ap
         Err(Denial::SourceAccess) => Ok(false),
         Err(other) => Err(other.into()),
     }
+}
+
+pub(crate) struct YoctoBinary {
+    pub(crate) filename: FileName,
+    pub(crate) size: u64,
+    pub(crate) mtime: OffsetDateTime,
+}
+
+/// List committed, flat build filenames for an exact composition unit.
+/// `None` denotes a non-composition target, not an empty unit result.
+pub(crate) async fn yocto_package_files(
+    state: &AppState,
+    principal: &Principal,
+    target: &Prpa,
+    package: &MultibuildName,
+) -> Result<Option<Vec<YoctoBinary>>, ApiError> {
+    let Some(latest) = super::yocto::latest_success(state, principal, target, package).await?
+    else {
+        return Ok(None);
+    };
+    let subject = state.authz.subject(principal).await?;
+    let scope = state.authz.project(&subject, target.project()).await?;
+    if scope.id() != latest.selection.project_id {
+        return Err(ApiError::missing());
+    }
+    scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
+    let Some(result) = latest.result else {
+        return Ok(Some(Vec::new()));
+    };
+    let mtime = result.provenance.ok_or_else(ApiError::missing)?.finished_at;
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let artifacts = unit_artifacts(&mut conn, result.job, package)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Some(
+        artifacts
+            .into_iter()
+            .filter_map(|artifact| {
+                // Build URLs address a single filename, not an imported directory.
+                // Do not create basename aliases for nested artifacts.
+                Some(YoctoBinary {
+                    filename: artifact.path.try_into().ok()?,
+                    size: artifact.size,
+                    mtime,
+                })
+            })
+            .collect(),
+    ))
 }
 
 /// OBS filtersources applies the Debian allowlist to the whole directory,
