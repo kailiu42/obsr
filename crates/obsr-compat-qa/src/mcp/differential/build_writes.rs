@@ -487,20 +487,22 @@ async fn rebuild(
         Command::RebuildPackages => Surface::Web,
         _ => Surface::Xml,
     };
-    let (left, right) = tokio::join!(
-        command.apply(api, Surface::Mcp(tools), mcp),
-        command.apply(api, direct_surface, direct)
-    );
-    left?;
-    right?;
-    let (left, right) = tokio::join!(
-        rebuilt(api, mcp, &before[0]),
-        rebuilt(api, direct, &before[1])
-    );
+    // The disposable deployment can have a single build slot. Observe each
+    // result before triggering the other project so its deadline measures
+    // the rebuild, not time queued behind its comparison twin.
+    command.apply(api, Surface::Mcp(tools), mcp).await?;
+    let left = rebuilt(api, mcp, &before[0])
+        .await
+        .context("MCP rebuild fixture")?;
     ensure!(
-        left.context("MCP rebuild fixture")? == right.context("direct rebuild fixture")?,
-        "MCP and direct rebuild outcomes differ"
+        direct.jobs(api).await? == before[1],
+        "MCP rebuild changed the direct fixture history"
     );
+    command.apply(api, direct_surface, direct).await?;
+    let right = rebuilt(api, direct, &before[1])
+        .await
+        .context("direct rebuild fixture")?;
+    ensure!(left == right, "MCP and direct rebuild outcomes differ");
     Ok(())
 }
 
