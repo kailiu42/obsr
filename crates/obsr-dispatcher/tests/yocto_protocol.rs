@@ -39,7 +39,9 @@ use obsr_proto::worker::v1::{
     ResourceTelemetry, ResourceVector, YoctoBuildOutput,
 };
 use obsr_proto::yocto::validate_task;
-use obsr_proto::{RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
+use obsr_proto::{
+    MAX_MESSAGE_BYTES, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION,
+};
 use serde_json::json;
 use time::OffsetDateTime;
 use tokio::time::{sleep, timeout};
@@ -705,6 +707,81 @@ async fn missing_source_route_releases_the_lease_without_offering_the_job() -> a
             .await
             .is_err()
     );
+    drop((worker, replica));
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_assignment_releases_the_lease_without_offering_the_job() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    let jobs = composition.schedule(&fixture, 2).await?;
+    let (oversized, valid) = (jobs[0], jobs[1]);
+
+    // Simulate a job persisted without the scheduler's wire-size check. The
+    // cache paths alone exceed the message limit; every input is valid.
+    let sha256 = B.parse::<obsr_model::types::Sha256>()?;
+    let prefix = format!("fixture/{}/", "a".repeat(4000));
+    let inputs: Vec<_> = (0..=MAX_MESSAGE_BYTES / prefix.len())
+        .map(|index| YoctoInputRef {
+            domain: composition.ancestor,
+            kind: YoctoInputKind::Plan,
+            path: format!("{prefix}plan-{index}"),
+            sha256: sha256.clone(),
+        })
+        .collect();
+    sqlx::query(
+        "UPDATE build_jobs SET task_spec = jsonb_set(task_spec, '{inputs}', $2)
+         WHERE id = $1",
+    )
+    .bind(oversized.get())
+    .bind(sqlx::types::Json(inputs))
+    .execute(fixture.db().pool())
+    .await?;
+
+    let replica = fixture.replica(None).await;
+    let (mut worker, _) = replica
+        .connect(
+            WORKER_BEARER,
+            yocto_worker("dedicated", ExecutionClass::Kvm),
+        )
+        .await;
+    let mut claimed = lane_hooks(&replica.gateway).hold_next_claim();
+    ready(&worker).await?;
+    timeout(DEADLINE, claimed.entered()).await?;
+    let claim_state = || {
+        sqlx::query_as::<_, (String, i32, Option<i64>)>(
+            "SELECT state, attempt, lease_id FROM build_jobs WHERE id = $1",
+        )
+        .bind(oversized.get())
+        .fetch_one(fixture.db().pool())
+    };
+    let (state, active_attempt, lease_id) = claim_state().await?;
+    assert_eq!(state, "dispatched");
+    assert!(lease_id.is_some());
+    claimed.release();
+
+    // Wait on the committed lease state, without repeatedly decoding the input payload.
+    timeout(DEADLINE, async {
+        loop {
+            let (state, attempt, lease_id) = claim_state().await?;
+            if state == "scheduled" {
+                assert_eq!(attempt, active_attempt);
+                assert!(lease_id.is_none());
+                return Ok::<_, sqlx::Error>(());
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("oversized assignment released in time")?;
+
+    // The first reply after Ready is the valid offer, with no extra credit
+    // granted by the worker. It also proves the previous claim was handled.
+    let assignment = assigned(&mut worker).await;
+    assert_eq!(assignment.job_id, valid.get().cast_unsigned());
+
     drop((worker, replica));
     fixture.close().await;
     Ok(())

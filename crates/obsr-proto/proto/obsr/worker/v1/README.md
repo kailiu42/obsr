@@ -212,6 +212,12 @@ invalid task, the worker sends
 `RejectJob(REJECT_REASON_INVALID_GRANT)` before `JobStarted`; do not run the
 runner or call `CommitResult`.
 
+- The encoded `SessionResponse` carrying `AssignJob` must not exceed
+  `MAX_MESSAGE_BYTES` (16 MiB). The scheduler budgets for the longest
+  permitted storage URLs and the assignment envelope before enqueueing.
+  The dispatcher checks the exact response size before sending; if it is
+  too large, it releases the lease as `InvalidGrant` without sending the
+  assignment.
 - `schema_version` must be `1`, `plan_id` positive, and `mode` either `BATCH`
   or `PRECISE`. The `units` list must be nonempty, with nonempty, distinct
   entries. Units are OBS identifiers, not BitBake targets.

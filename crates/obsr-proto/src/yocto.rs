@@ -1,16 +1,21 @@
-//! Lexical and structural validation for Yocto worker assignments.
+//! Construction, sizing, and validation of Yocto worker assignments.
 
 use std::collections::HashSet;
 
-use obsr_model::yocto::YoctoExecution as FrozenExecution;
+use obsr_model::types::{MultibuildName, ProjectName};
+use obsr_model::yocto::{
+    YoctoExecution as FrozenExecution, YoctoInputKind as ModelInputKind, YoctoJobMode,
+    YoctoJobSpec, YoctoRelease as ModelRelease,
+};
+use prost::Message;
 use thiserror::Error;
 
-use crate::MAX_WORKER_ID_BYTES;
 use crate::capability::{IssueError, encoded_claims_len, valid_claims};
 use crate::worker::v1::{
-    CacheGrant, CapabilityClaims, LayerGrant, YoctoExecution, YoctoInputKind, YoctoLayerSnapshot,
-    YoctoMode, YoctoRelease, YoctoTask,
+    AssignJob, CacheGrant, CapabilityClaims, LayerGrant, YoctoBitbakeSnapshot, YoctoExecution,
+    YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoTask,
 };
+use crate::{MAX_MESSAGE_BYTES, MAX_WORKER_ID_BYTES};
 
 const DEFAULT_CORE_PROJECT: &str = "obsr:oe-core";
 const MAX_IDENTIFIER_BYTES: usize = 255;
@@ -21,6 +26,153 @@ const MAX_TARGETS: usize = 256;
 const MAX_LAYERS: usize = 256;
 const MAX_REVISIONS: usize = 4096;
 const MAX_DOMAINS: usize = 16;
+
+// Allow for the capability token, job identity, resource grant, and protobuf framing.
+const YOCTO_ASSIGN_RESERVE: usize = 16 * 1024;
+
+/// Maximum estimated protobuf size of a Yocto task before it is queued.
+pub const MAX_YOCTO_TASK_BYTES: usize = MAX_MESSAGE_BYTES - YOCTO_ASSIGN_RESERVE;
+
+/// A task estimate or complete assignment exceeded its protobuf size limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("Yocto message encodes to {encoded} bytes, exceeding the {limit}-byte limit")]
+pub struct YoctoTaskTooLarge {
+    /// Encoded size in bytes.
+    pub encoded: usize,
+    /// Applicable size limit in bytes.
+    pub limit: usize,
+}
+
+impl YoctoTaskTooLarge {
+    fn check(encoded: usize, limit: usize) -> Result<(), Self> {
+        if encoded > limit {
+            return Err(Self { encoded, limit });
+        }
+        Ok(())
+    }
+}
+
+/// Converts a stored job to the worker payload, resolving each snapshot's own source route.
+///
+/// # Errors
+///
+/// Returns an error if the execution context or a snapshot's storage route is missing.
+/// The caller must still validate the resulting task before sending it.
+pub fn task(
+    spec: YoctoJobSpec,
+    units: impl IntoIterator<Item = String>,
+    mut storage_url: impl FnMut(&ProjectName) -> Option<String>,
+) -> Result<YoctoTask, YoctoTaskError> {
+    let execution = spec.execution.ok_or(YoctoTaskError::MissingExecution)?;
+    let bitbake = execution.bitbake;
+    let url = storage_url(&bitbake.project).ok_or(YoctoTaskError::BitbakeStorageUrl)?;
+    let bitbake = YoctoBitbakeSnapshot {
+        project: bitbake.project.into(),
+        commit: bitbake.commit.as_str().to_owned(),
+        snapshot_id: bitbake.snapshot_id,
+        storage_url: url,
+    };
+    let layers = execution
+        .layers
+        .into_iter()
+        .map(|layer| {
+            let url = storage_url(&layer.project).ok_or(YoctoTaskError::LayerStorageUrl)?;
+            Ok(YoctoLayerSnapshot {
+                project: layer.project.into(),
+                commit: layer.commit.as_str().to_owned(),
+                snapshot_id: layer.snapshot_id,
+                mount: layer.mount,
+                subdir: layer
+                    .subdir
+                    .as_ref()
+                    .map_or_else(String::new, |path| path.as_str().to_owned()),
+                storage_url: url,
+            })
+        })
+        .collect::<Result<_, YoctoTaskError>>()?;
+    Ok(YoctoTask {
+        schema_version: spec.version.into(),
+        plan_id: spec.plan_id,
+        mode: match spec.mode {
+            YoctoJobMode::Batch => YoctoMode::Batch,
+            YoctoJobMode::Precise => YoctoMode::Precise,
+        }
+        .into(),
+        units: units.into_iter().collect(),
+        layers,
+        inputs: spec
+            .inputs
+            .into_iter()
+            .map(|input| YoctoInputRef {
+                domain: input.domain,
+                kind: match input.kind {
+                    ModelInputKind::Sstate => YoctoInputKind::Sstate,
+                    ModelInputKind::Download => YoctoInputKind::Download,
+                    ModelInputKind::Plan => YoctoInputKind::Plan,
+                    ModelInputKind::Attribution => YoctoInputKind::Attribution,
+                }
+                .into(),
+                path: input.path,
+                sha256: input.sha256.into(),
+            })
+            .collect(),
+        execution: Some(YoctoExecution {
+            release: match execution.release {
+                ModelRelease::Kirkstone => YoctoRelease::Kirkstone,
+                ModelRelease::Scarthgap => YoctoRelease::Scarthgap,
+            }
+            .into(),
+            executor_image: execution.executor_image,
+            context_digest: execution.context_digest.into(),
+            bitbake: Some(bitbake),
+            machine: execution.machine,
+            distro: execution.distro,
+            local_conf: execution.local_conf,
+            targets: execution.targets,
+            revisions: execution
+                .revisions
+                .into_iter()
+                .map(|(pn, commit)| (pn, commit.as_str().to_owned()))
+                .collect(),
+            core_project: execution.core_project.map(Into::into),
+            domain_chain: execution.domain_chain,
+        }),
+        ignore_sstate: spec.ignore_sstate,
+    })
+}
+
+/// Checks the task size assuming the largest permitted storage URL for every snapshot.
+///
+/// This estimates size only; the input spec is expected to be validated.
+///
+/// # Errors
+///
+/// Returns an error if the execution context is missing or the estimated task is too large.
+pub fn task_budget<'a>(
+    spec: &YoctoJobSpec,
+    units: impl IntoIterator<Item = &'a MultibuildName>,
+) -> Result<(), YoctoTaskError> {
+    let url = "x".repeat(MAX_STORAGE_URL_BYTES);
+    let wire = task(
+        spec.clone(),
+        units.into_iter().map(|unit| unit.as_str().to_owned()),
+        |_| Some(url.clone()),
+    )?;
+    YoctoTaskTooLarge::check(wire.encoded_len(), MAX_YOCTO_TASK_BYTES).map_err(Into::into)
+}
+
+/// Checks the exact encoded size of `AssignJob` inside its `SessionResponse`.
+///
+/// # Errors
+///
+/// Returns an error if the response exceeds the worker transport limit.
+pub fn check_assign(message: &AssignJob) -> Result<(), YoctoTaskTooLarge> {
+    // SessionResponse.message.assign_job is protobuf field 2 (session.proto).
+    YoctoTaskTooLarge::check(
+        prost::encoding::message::encoded_len(2, message),
+        MAX_MESSAGE_BYTES,
+    )
+}
 
 /// Builds the scoped worker claims for a frozen Yocto execution.
 ///
@@ -231,6 +383,9 @@ pub enum YoctoTaskError {
     /// A cache input digest is not a lowercase hexadecimal SHA-256.
     #[error("invalid Yocto cache input digest")]
     InputDigest,
+    /// The scheduler's task size estimate exceeded its budget.
+    #[error(transparent)]
+    TooLarge(#[from] YoctoTaskTooLarge),
 }
 
 /// Validates a decoded schema-1 Yocto task without changing its execution context.
@@ -528,8 +683,11 @@ fn is_cache_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::v1::{YoctoBitbakeSnapshot, YoctoInputRef};
+    use crate::worker::v1::{ResourceGrant, ResourceVector, SessionResponse, session_response};
     use YoctoTaskError as E;
+    use obsr_model::yocto::{
+        YoctoInputRef as ModelInputRef, YoctoLayerRef, YoctoSchemaVersion, YoctoSnapshotRef,
+    };
 
     fn layer(index: usize) -> YoctoLayerSnapshot {
         YoctoLayerSnapshot {
@@ -601,13 +759,10 @@ mod tests {
         });
     }
 
-    #[test]
-    fn grant_budget_enforces_independent_count_and_wire_limits() {
-        use obsr_model::yocto::{YoctoLayerRef, YoctoRelease as ModelRelease, YoctoSnapshotRef};
-
+    fn frozen_execution() -> FrozenExecution {
         let wire = task().execution.expect("fixture execution");
         let bitbake = wire.bitbake.expect("fixture BitBake snapshot");
-        let mut execution = FrozenExecution {
+        FrozenExecution {
             release: ModelRelease::Scarthgap,
             executor_image: wire.executor_image,
             context_digest: wire.context_digest.parse().expect("digest"),
@@ -624,7 +779,12 @@ mod tests {
             targets: wire.targets,
             revisions: Default::default(),
             domain_chain: wire.domain_chain,
-        };
+        }
+    }
+
+    #[test]
+    fn grant_budget_enforces_independent_count_and_wire_limits() {
+        let mut execution = frozen_execution();
         let layer = |name: String| YoctoLayerRef {
             project: name.parse().expect("project"),
             snapshot_id: 2,
@@ -641,6 +801,110 @@ mod tests {
             .map(|i| layer(format!("layer-{i}-{}", "x".repeat(185))))
             .collect();
         assert_eq!(grant_budget(&execution), Err(IssueError::TokenTooLong));
+    }
+
+    #[test]
+    fn task_budget_accepts_the_limit_and_rejects_one_more_byte() {
+        let units = ["sdk".parse().expect("unit")];
+        let mut execution = frozen_execution();
+        let layer = layer(0);
+        execution.layers.push(YoctoLayerRef {
+            project: layer.project.parse().expect("project"),
+            snapshot_id: layer.snapshot_id,
+            commit: layer.commit.parse().expect("commit"),
+            subdir: Some(layer.subdir.parse().expect("subdirectory")),
+            mount: layer.mount,
+        });
+        let mut spec = YoctoJobSpec {
+            version: YoctoSchemaVersion::V1,
+            plan_id: 49,
+            mode: YoctoJobMode::Batch,
+            mode_reason: None,
+            execution: Some(execution),
+            inputs: vec![ModelInputRef {
+                domain: 21,
+                kind: ModelInputKind::Sstate,
+                path: "x".repeat(MAX_YOCTO_TASK_BYTES - 8192),
+                sha256: "a1".repeat(32).parse().expect("digest"),
+            }],
+            ignore_sstate: Vec::new(),
+        };
+        let under = super::task(spec.clone(), ["sdk".into()], |_| {
+            Some("x".repeat(MAX_STORAGE_URL_BYTES))
+        })
+        .expect("task")
+        .encoded_len();
+        spec.inputs[0]
+            .path
+            .extend(std::iter::repeat_n('x', MAX_YOCTO_TASK_BYTES - under));
+        assert_eq!(task_budget(&spec, &units), Ok(()));
+        spec.inputs[0].path.push('x');
+        assert_eq!(
+            task_budget(&spec, &units),
+            Err(E::TooLarge(YoctoTaskTooLarge {
+                encoded: MAX_YOCTO_TASK_BYTES + 1,
+                limit: MAX_YOCTO_TASK_BYTES,
+            }))
+        );
+    }
+
+    #[test]
+    fn worst_case_assignment_envelope_fits_the_reserve() {
+        let mut task = YoctoTask {
+            units: vec!["x".repeat(MAX_YOCTO_TASK_BYTES - 8)],
+            ..Default::default()
+        };
+        let base = task.encoded_len();
+        task.units[0].extend(std::iter::repeat_n('x', MAX_YOCTO_TASK_BYTES - base));
+        assert_eq!(task.encoded_len(), MAX_YOCTO_TASK_BYTES);
+        let assignment = AssignJob {
+            job_id: u64::MAX,
+            attempt: u32::MAX,
+            lease_id: u64::MAX,
+            lease_expires_at: u64::MAX,
+            job_name: "x".repeat(MAX_IDENTIFIER_BYTES),
+            capability_token: "x".repeat(8 * 1024),
+            grant: Some(ResourceGrant {
+                charged: Some(ResourceVector {
+                    cpu_millis: u64::MAX,
+                    memory_bytes: u64::MAX,
+                    disk_bytes: u64::MAX,
+                }),
+                jobs: u32::MAX,
+                cpu_limit_millis: u64::MAX,
+            }),
+            yocto_task: Some(task),
+            buildinfo: Vec::new(),
+        };
+        let response = SessionResponse {
+            message: Some(session_response::Message::AssignJob(assignment)),
+        };
+        assert!(response.encoded_len() - MAX_YOCTO_TASK_BYTES <= YOCTO_ASSIGN_RESERVE);
+    }
+
+    #[test]
+    fn assignment_check_matches_the_encoded_response_at_the_limit() {
+        let mut reply = SessionResponse {
+            message: Some(session_response::Message::AssignJob(AssignJob {
+                yocto_task: Some(YoctoTask {
+                    units: vec!["x".repeat(MAX_MESSAGE_BYTES - 32)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        };
+        let spare = MAX_MESSAGE_BYTES - reply.encoded_len();
+        let Some(session_response::Message::AssignJob(assignment)) = &mut reply.message else {
+            panic!("fixture assignment");
+        };
+        let task = assignment.yocto_task.as_mut().expect("fixture task");
+        task.units[0].extend(std::iter::repeat_n('x', spare));
+        assert_eq!(check_assign(assignment), Ok(()));
+        assignment.yocto_task.as_mut().expect("fixture task").units[0].push('x');
+        let error = check_assign(assignment).expect_err("oversized response");
+        assert_eq!(error.limit, MAX_MESSAGE_BYTES);
+        assert_eq!(error.encoded, MAX_MESSAGE_BYTES + 1);
+        assert_eq!(error.encoded, reply.encode_to_vec().len());
     }
 
     fn execution(task: &mut YoctoTask) -> &mut YoctoExecution {
