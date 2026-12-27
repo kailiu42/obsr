@@ -427,13 +427,13 @@ async fn execute(
         None
     };
     let downloads = if claim.kind == TaskKind::Fetch {
-        let Some(downloads) = fetch::prepare(s, claim.context_id, inputs.domain_id).await? else {
+        let Some(downloads) = fetch::prepare(s, claim, inputs.domain_id).await? else {
             return Ok(Some(Outcome::failed("no_current_plan", None)));
         };
         if downloads.manifest.is_empty() {
             return Ok(Some(Outcome::Fetched {
                 domain: inputs.domain_id,
-                receipt: fetch::Receipt::default(),
+                receipt: downloads.receipt_without_downloads(),
             }));
         }
         Some(downloads)
