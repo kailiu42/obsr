@@ -136,7 +136,12 @@ impl CheckpointFeed {
 
 fn parts(format: Format, path: &str) -> Option<(&str, &str)> {
     let tail = path.strip_prefix(format.as_str())?.strip_prefix('/')?;
-    let (arch, basename) = tail.split_once('/')?;
+    let (arch, relative) = tail.split_once('/')?;
+    // IPK_HIERARCHICAL_FEED adds source directories, not public feed directories.
+    let basename = match format {
+        Format::Ipk => relative.rsplit('/').next()?,
+        Format::Rpm => relative,
+    };
     basename
         .rsplit_once('.')
         .is_some_and(|(_, ext)| ext == format.as_str())

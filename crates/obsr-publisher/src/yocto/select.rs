@@ -368,16 +368,19 @@ async fn key(conn: &mut PgConnection, repo: &Repository) -> Result<Option<Policy
 
 pub(crate) async fn needed(
     conn: &mut PgConnection,
+    area: &PublishArea,
     id: i64,
     repo: &Repository,
     composition: &Composition,
-    inputs: &PublishInputs,
-    digest: Option<&Sha256>,
-    serving: bool,
+    row: Option<&PublishedRepo>,
+    serving: Option<&PublishedRepo>,
 ) -> Result<Demand> {
-    if serving && PgPublishWithdrawals.has_pending(conn, id).await? {
+    if serving.is_some() && PgPublishWithdrawals.has_pending(conn, id).await? {
         return Ok(Demand::Publish);
     }
+    let empty = PublishInputs::new();
+    let inputs = row.map_or(&empty, |row| &row.inputs);
+    let digest = row.and_then(|row| row.policy_digest.as_ref());
     let key = key(conn, repo).await?;
     let checkpoints = Checkpoints::load(conn, id, repo, composition, key.as_ref(), false).await?;
     let participating = |arch: &Arch| {
@@ -386,7 +389,7 @@ pub(crate) async fn needed(
             && composition.project.domain_id.is_some()
             && live_publish(repo, arch, &[])
     };
-    if serving && inputs.keys().any(|arch| !participating(arch))
+    if serving.is_some() && inputs.keys().any(|arch| !participating(arch))
         || checkpoints.arches.iter().any(|(arch, ready)| {
             inputs
                 .get(arch)
@@ -406,6 +409,29 @@ pub(crate) async fn needed(
     {
         return Ok(Demand::Publish);
     }
+    // A grant or feed configuration can change without a new plan or any
+    // withdrawal row. Check the feed actually being served, not the latest
+    // plan: an incomplete round may be carrying an older feed and its grants.
+    if let Some(row) = serving
+        && let (_, Some(archive)) = previous_snapshot(area, id, row).await?
+    {
+        let mut grants = FeedGrants::default();
+        let format = composition.configured(repo).and_then(feed_format);
+        for feed in archive
+            .arches
+            .values()
+            .filter_map(|arch| arch.feed.as_ref())
+        {
+            if archive.domain_id != composition.project.domain_id
+                || Some(feed.format) != format
+                || !grants
+                    .allows(conn, repo.project_id, feed.source_projects()?)
+                    .await?
+            {
+                return Ok(Demand::Publish);
+            }
+        }
+    }
     ensure!(
         checkpoints.waiting.iter().all(|(arch, generation)| {
             inputs
@@ -415,6 +441,31 @@ pub(crate) async fn needed(
         "waiting for Yocto scheduler checkpoint for repository {id}"
     );
     Ok(Demand::Covered)
+}
+
+async fn previous_snapshot(
+    area: &PublishArea,
+    id: i64,
+    row: &PublishedRepo,
+) -> Result<(Option<SealedSnapshot>, Option<Archive>)> {
+    let Some(name) = &row.current_snapshot else {
+        return Ok((None, None));
+    };
+    let area = area.clone();
+    let name = name.parse()?;
+    let inputs = row.inputs.clone();
+    let digest = row.policy_digest.clone();
+    task::spawn_blocking(move || {
+        let snapshot = area.repository(id)?.snapshot(&name)?;
+        match Archive::read(&snapshot, &inputs, digest.as_ref(), false)? {
+            ArchiveOnDisk::Yocto(archive) => Ok((Some(snapshot), Some(archive))),
+            ArchiveOnDisk::Packages(bytes) => {
+                crate::select::manifest::Manifest::read(&bytes, &inputs, digest.as_ref())?;
+                Ok((None, None))
+            }
+        }
+    })
+    .await?
 }
 
 pub(crate) struct Selection {
@@ -511,25 +562,7 @@ pub(crate) async fn capture(
         .ok_or(RoundInvalidated("missing active Yocto signing key"))?;
     let checkpoints = Checkpoints::load(conn, id, &repo, &composition, Some(&key), true).await?;
     let withdrawals = PgPublishWithdrawals.list(conn, id, None).await?;
-    let (previous, old) = if let Some(name) = &row.current_snapshot {
-        let area = area.clone();
-        let name = name.parse()?;
-        let inputs = row.inputs.clone();
-        let digest = row.policy_digest.clone();
-        task::spawn_blocking(move || -> Result<_> {
-            let snapshot = area.repository(id)?.snapshot(&name)?;
-            match Archive::read(&snapshot, &inputs, digest.as_ref(), false)? {
-                ArchiveOnDisk::Yocto(archive) => Ok((Some(snapshot), Some(archive))),
-                ArchiveOnDisk::Packages(bytes) => {
-                    crate::select::manifest::Manifest::read(&bytes, &inputs, digest.as_ref())?;
-                    Ok((None, None))
-                }
-            }
-        })
-        .await??
-    } else {
-        (None, None)
-    };
+    let (previous, old) = previous_snapshot(area, id, &row).await?;
     ensure!(
         !checkpoints.arches.is_empty() || old.is_some(),
         "no finished Yocto architecture ready for publication"

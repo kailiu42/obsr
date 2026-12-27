@@ -12,8 +12,7 @@ use obsr_db::events::{Event, EventConsumer};
 use obsr_db::lease::Claim;
 use obsr_db::pool::Db;
 use obsr_db::publish::{
-    PgPublishedRepos, PublishError, PublishInputs, PublishState, PublishedRepo,
-    PublishedRepoRepository,
+    PgPublishedRepos, PublishError, PublishState, PublishedRepo, PublishedRepoRepository,
 };
 use obsr_db::search::projection::{PgSearchProjection, PublishedVersion};
 use obsr_db::storage::{PgStorageShards, ShardKind, StorageShardRepository};
@@ -282,12 +281,7 @@ impl Publisher {
         id: i64,
         row: Option<&PublishedRepo>,
     ) -> Result<Demand> {
-        let serving = row
-            .is_some_and(|r| r.current_snapshot.is_some() && r.state != PublishState::Unpublished);
-        let empty = PublishInputs::new();
-        let inputs = row.map_or(&empty, |r| &r.inputs);
-        let policy_digest = row.and_then(|r| r.policy_digest.as_ref());
-        round::needed(conn, id, self.shard_id, inputs, policy_digest, serving).await
+        round::needed(conn, &self.area, id, self.shard_id, row).await
     }
 
     #[cfg(feature = "testing")]
