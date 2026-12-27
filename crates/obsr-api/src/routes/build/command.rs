@@ -26,7 +26,7 @@ use crate::{
     },
     error::ApiError,
     routes::build::query::{Query, check_combinations, unsupported},
-    source::{backend_ok, invalid},
+    source::{backend_ok, invalid, yocto_plan::authorize_build_control},
     ui::events,
 };
 
@@ -151,7 +151,23 @@ pub(crate) async fn prepare(
                 "repository/arch/code",
                 &[repositories.len(), arches.len(), codes.len()],
             )?;
-            check_packages(state, project_id, &packages).await?;
+            if matches!(
+                action,
+                Command::Build(BuildControlAction::Rebuild | BuildControlAction::Abort)
+            ) {
+                validate_control_packages(
+                    state,
+                    subject,
+                    project_id,
+                    &project,
+                    &repositories,
+                    &arches,
+                    &packages,
+                )
+                .await?;
+            } else {
+                check_packages(state, project_id, &packages).await?;
+            }
             let action = if let Command::Build(action) = action {
                 action
             } else {
@@ -367,6 +383,30 @@ fn choices<T>(values: &[T]) -> impl Iterator<Item = Option<&T>> {
         .iter()
         .map(Some)
         .chain(values.is_empty().then_some(None))
+}
+
+/// Composition units come from the installed plans, not local source packages.
+pub(crate) async fn validate_control_packages(
+    state: &AppState,
+    subject: &Subject,
+    project_id: i64,
+    project: &ProjectName,
+    repositories: &[RepoName],
+    arches: &[Arch],
+    packages: &[MultibuildName],
+) -> Result<bool, ApiError> {
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(ApiError::internal)?;
+    let composition =
+        authorize_build_control(&mut tx, subject, project, repositories, arches, packages).await?;
+    tx.commit().await.map_err(ApiError::internal)?;
+    if !composition {
+        check_packages(state, project_id, packages).await?;
+    }
+    Ok(composition)
 }
 
 pub(crate) async fn check_packages(

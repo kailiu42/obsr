@@ -1,26 +1,34 @@
+#[path = "support/build_control.rs"]
+mod build_control;
 #[path = "support/source.rs"]
 pub mod support;
 
-use std::{num::NonZeroU16, time::Duration};
+use std::{num::NonZeroU16, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
+use build_control::{Call, FakeBuildControl};
+use obsr_backend::BuildControlQuery;
 use obsr_db::{
-    build::{SchedulerEpoch, Target},
+    build::{SchedulerEpoch, Target, jobs::JobAttempt},
     source::scm::{self, queue::PgScmQueue},
     yocto::{
         domains, layers,
         plans::{self, PlanIndex},
         projects,
+        results::{self, YoctoWaveJob},
         tasks::{self, Completion, TaskKind},
     },
 };
 use obsr_model::{
     scm::ScmUrl,
-    types::Sha256,
-    yocto::{YoctoAppend, YoctoCause, YoctoDirectCause, YoctoPackageKind, YoctoPlanUnit},
+    types::{Attempt, Sha256},
+    yocto::{
+        YoctoAppend, YoctoCause, YoctoDirectCause, YoctoJobMode, YoctoJobSpec, YoctoModeReason,
+        YoctoPackageKind, YoctoPlanUnit, YoctoSchemaVersion,
+    },
 };
 use serde_json::{Value, json};
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
@@ -35,6 +43,8 @@ const RECIPE: &str = "recipes/image.bb";
 const OTHER_RECIPE: &str = r#"recipes/other&"build".bb"#;
 const APPEND: &str = "recipes/image.bbappend";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const REBUILD_FROZEN: &str = "/ui-api/v1/projects/WithFrozen/rebuild";
+const ABORT_FROZEN: &str = "/ui-api/v1/projects/WithFrozen/packages/image%3Aqemux86/abortbuild";
 
 async fn meta(api: &SourceApi, name: &str, inner: &str) {
     api.call(
@@ -82,6 +92,18 @@ async fn get(api: &SourceApi, path: &str, cookie: Option<&str>) -> TestResponse 
 fn body(response: &TestResponse, status: StatusCode) -> Value {
     response.assert_status(status);
     serde_json::from_slice(&response.body).expect("JSON response")
+}
+
+fn build_post(path: &str, cookie: &str, csrf: Option<&str>, payload: Value) -> Request<Body> {
+    let mut request = Request::post(path)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(csrf) = csrf {
+        request = request.header("x-csrf-token", csrf);
+    }
+    request
+        .body(Body::from(payload.to_string()))
+        .expect("build command POST")
 }
 
 #[tokio::test]
@@ -269,7 +291,8 @@ async fn install(
 
 #[tokio::test]
 async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_disclosure() {
-    let api = SourceApi::start().await;
+    let control = Arc::new(FakeBuildControl::default());
+    let api = SourceApi::configured(None, |api, _| api.with_build_control(control.clone())).await;
     let admin = api.session(ADMIN).await;
     let alice = api.session(ALICE).await;
     let bob = api.session(BOB).await;
@@ -350,7 +373,77 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     let units = [image, other];
     let recipes_path = r#"<path project="Recipes" repository="layer"/>"#;
     composition(&api, "Alpha", "", recipes_path).await;
+    let prior = install(&api, "Alpha", &inputs, &epoch, &units).await;
+    let repository_id = sqlx::query_scalar(
+        "SELECT r.id FROM repositories r JOIN projects p ON p.id = r.project_id
+         WHERE p.name = 'Alpha' AND r.name = 'standard'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("find Alpha's wave target");
+    let target = Target {
+        repository_id,
+        arch: epoch.arch.clone(),
+    };
+    let names = units.each_ref().map(|unit| unit.unit.clone());
+    let mut spec = YoctoJobSpec {
+        version: YoctoSchemaVersion::V1,
+        plan_id: prior,
+        mode: YoctoJobMode::Batch,
+        mode_reason: Some(YoctoModeReason::ColdStart),
+        execution: Some(obsr_db::testing::yocto_execution()),
+        inputs: Vec::new(),
+        ignore_sstate: Vec::new(),
+    };
+    let mut tx = pool.begin().await.expect("begin first wave");
+    let first = results::enqueue_wave(
+        &mut tx,
+        &epoch,
+        &target,
+        &spec,
+        &[YoctoWaveJob {
+            job_name: "first-wave",
+            units: &names,
+            dispatch_score: 0.0,
+        }],
+    )
+    .await
+    .expect("enqueue batch wave")[0];
+    let attempt: i32 = sqlx::query_scalar(
+        "UPDATE build_jobs SET state = 'cancelled', finished_at = now() WHERE id = $1 RETURNING attempt",
+    ).bind(first.get()).fetch_one(&mut *tx).await.expect("cancel batch wave");
+    results::settle_lost(
+        &mut tx,
+        &epoch,
+        &target,
+        JobAttempt {
+            id: first,
+            attempt: Attempt::new(attempt.cast_unsigned()),
+        },
+        "fixture cancellation",
+    )
+    .await
+    .expect("settle cancelled wave");
+    tx.commit().await.expect("commit first wave");
     let installed = install(&api, "Alpha", &inputs, &epoch, &units).await;
+    spec.plan_id = installed;
+    spec.mode = YoctoJobMode::Precise;
+    spec.mode_reason = None;
+    let mut tx = pool.begin().await.expect("begin second wave");
+    let second = results::enqueue_wave(
+        &mut tx,
+        &epoch,
+        &target,
+        &spec,
+        &[YoctoWaveJob {
+            job_name: "second-wave",
+            units: &names[..1],
+            dispatch_score: 0.0,
+        }],
+    )
+    .await
+    .expect("enqueue precise wave")[0];
+    tx.commit().await.expect("commit second wave");
     composition(&api, "Hidden", HIDDEN, recipes_path).await;
     install(&api, "Hidden", &inputs, &epoch, &units).await;
     composition(&api, "Tail", "", recipes_path).await;
@@ -369,11 +462,101 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
         .push(
             json!({"project":"Frozen", "snapshot_id": frozen, "commit": COMMIT, "mount": "frozen"}),
         );
-    install(&api, "WithFrozen", &with_frozen, &epoch, &units).await;
+    let mut variant = unit("image", RECIPE);
+    variant.unit = "image:qemux86".parse().expect("variant identity");
+    install(&api, "WithFrozen", &with_frozen, &epoch, &[variant]).await;
     let frozen_plan = "/ui-api/v1/projects/WithFrozen/yocto/plans/standard/x86_64";
     get(&api, frozen_plan, None)
         .await
         .assert_status(StatusCode::OK);
+
+    let result_uri =
+        "/build/WithFrozen/_result?repository=standard&arch=x86_64&package=image:qemux86";
+    let exact_history = "/build/WithFrozen/standard/x86_64/image:qemux86/_history";
+    let buildinfo = "/build/WithFrozen/standard/x86_64/image:qemux86/_buildinfo";
+    let result = api.call(Method::GET, result_uri, Some(BOB), "").await;
+    result.assert_backend_wire_xml(StatusCode::OK);
+    support::xml::validate(&result.body, "buildresult.rng");
+    let doc = roxmltree::Document::parse(result.text()).expect("result XML");
+    assert!(doc.descendants().any(|node| {
+        node.has_tag_name("status") && node.attribute("package") == Some("image:qemux86")
+    }));
+    let history = api.call(Method::GET, exact_history, Some(BOB), "").await;
+    history.assert_backend_wire_xml(StatusCode::OK);
+    support::xml::validate(&history.body, "buildhistory.xsd");
+    api.call(Method::GET, buildinfo, Some(BOB), "")
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+
+    let session = get(&api, "/ui-api/v1/session", Some(&alice)).await;
+    let session = body(&session, StatusCode::OK);
+    let csrf = session["csrf_token"].as_str().expect("CSRF token");
+    let payload = json!({"repository": "standard", "arch": "x86_64"});
+    let rebuild_payload =
+        json!({"repository": "standard", "arch": "x86_64", "packages": ["image:qemux86"]});
+    let mut selection = BuildControlQuery::new("WithFrozen".parse().expect("fixture project"));
+    selection.repository = Some("standard".parse().expect("fixture repository"));
+    selection.arch = Some(epoch.arch.clone());
+    selection.packages = vec!["image:qemux86".parse().expect("fixture variant")];
+
+    let xml_rebuild = "/build/WithFrozen?cmd=rebuild&repository=standard&arch=x86_64\
+                       &package=image%3Aqemux86";
+    api.call(Method::POST, xml_rebuild, Some(BOB), "")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "execute_cmd_no_permission");
+    api.call(Method::POST, xml_rebuild, Some(ALICE), "")
+        .await
+        .assert_backend_ok();
+    api.call(
+        Method::POST,
+        "/build/WithFrozen?cmd=abortbuild&repository=standard&arch=x86_64",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_backend_ok();
+    let mut bulk = selection.clone();
+    bulk.packages.clear();
+    assert_eq!(
+        control.take_calls(),
+        [Call::Rebuild(selection.clone()), Call::Abort(bulk)]
+    );
+    api.call(
+        Method::POST,
+        "/build/WithFrozen?cmd=rebuild&repository=standard&arch=x86_64&package=image",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_error(StatusCode::NOT_FOUND, "unknown_unit");
+    let csrf_denied = api
+        .send(build_post(ABORT_FROZEN, &alice, None, payload.clone()))
+        .await;
+    assert_eq!(
+        body(&csrf_denied, StatusCode::FORBIDDEN)["code"],
+        "csrf_failed"
+    );
+    assert!(control.take_calls().is_empty());
+    api.send(build_post(
+        REBUILD_FROZEN,
+        &alice,
+        Some(csrf),
+        rebuild_payload,
+    ))
+    .await
+    .assert_status(StatusCode::ACCEPTED);
+    api.send(build_post(
+        ABORT_FROZEN,
+        &alice,
+        Some(csrf),
+        payload.clone(),
+    ))
+    .await
+    .assert_status(StatusCode::ACCEPTED);
+    assert_eq!(
+        control.take_calls(),
+        [Call::Rebuild(selection.clone()), Call::Abort(selection)]
+    );
     meta(
         &api,
         "WithFrozen",
@@ -394,12 +577,29 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     )
     .await;
 
+    api.call(Method::POST, xml_rebuild, Some(ALICE), "")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "yocto_references_forbidden");
+    let denied_abort = api
+        .send(build_post(ABORT_FROZEN, &alice, Some(csrf), payload))
+        .await;
+    assert_eq!(
+        body(&denied_abort, StatusCode::FORBIDDEN)["code"],
+        "yocto_references_forbidden"
+    );
+    assert!(control.take_calls().is_empty());
+
     let denied = get(&api, frozen_plan, Some(&bob)).await;
     assert_eq!(
         body(&denied, StatusCode::FORBIDDEN)["code"],
         "yocto_references_forbidden"
     );
     assert!(!denied.text().contains("Frozen"));
+    for path in [result_uri, exact_history, buildinfo] {
+        api.call(Method::GET, path, Some(BOB), "")
+            .await
+            .assert_error(StatusCode::FORBIDDEN, "yocto_references_forbidden");
+    }
     get(&api, frozen_plan, Some(&admin))
         .await
         .assert_status(StatusCode::OK);
@@ -454,9 +654,32 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     let listed = body(&get(&api, PLANS, None).await, StatusCode::OK);
     assert_eq!(listed[0]["installed"]["id"], installed);
     let detail = get(&api, PLAN, None).await;
+    let plan = body(&detail, StatusCode::OK);
+    assert_eq!(plan["context"]["autorev"]["image"], COMMIT);
+    let waves = plan["waves"].as_array().expect("wave list");
+    assert_eq!(waves.len(), 2);
+    assert_eq!(waves[0]["plan_id"], installed);
+    assert_eq!(waves[0]["total_units"], 1);
+    assert_eq!(waves[0]["settled_jobs"], 0);
+    assert_eq!(waves[0]["jobs"][0]["job_id"], second.get());
+    assert_eq!(waves[0]["jobs"][0]["mode"], "precise");
+    assert!(waves[0]["jobs"][0]["mode_reason"].is_null());
+    assert_eq!(waves[1]["plan_id"], prior);
+    assert_eq!(waves[1]["total_units"], 2);
+    assert_eq!(waves[1]["settled_jobs"], 1);
+    assert_eq!(waves[1]["settled_units"], 2);
+    assert_eq!(waves[1]["jobs"][0]["mode"], "batch");
+    assert_eq!(waves[1]["jobs"][0]["mode_reason"], "cold_start");
+    let prior_detail = body(
+        &get(&api, &format!("{PLAN}?plan={prior}"), None).await,
+        StatusCode::OK,
+    );
     assert_eq!(
-        body(&detail, StatusCode::OK)["context"]["autorev"]["image"],
-        COMMIT
+        prior_detail["waves"]
+            .as_array()
+            .expect("historical waves")
+            .len(),
+        1
     );
     assert!(!detail.text().contains("domain_id"));
     assert!(!detail.text().contains("local_conf"));
