@@ -33,6 +33,12 @@ pub trait BuildCommands: Send + Sync {
     fn abort<'a>(&'a self, query: &'a BuildControlQuery)
     -> BoxFuture<'a, Result<(), BackendError>>;
 
+    /// Cancels only the currently building attempts for one exact package or flavor.
+    fn abort_running<'a>(
+        &'a self,
+        query: &'a BuildControlQuery,
+    ) -> BoxFuture<'a, Result<(), BackendError>>;
+
     /// Removes the selected results without cancelling ongoing jobs.
     fn wipe<'a>(&'a self, query: &'a BuildControlQuery) -> BoxFuture<'a, Result<(), BackendError>>;
 
@@ -86,6 +92,13 @@ impl<T: BuildControl + PublishedRepos> BuildCommands for T {
         query: &'a BuildControlQuery,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(BuildControl::abort(self, query))
+    }
+
+    fn abort_running<'a>(
+        &'a self,
+        query: &'a BuildControlQuery,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(BuildControl::abort_running(self, query))
     }
 
     fn wipe<'a>(&'a self, query: &'a BuildControlQuery) -> BoxFuture<'a, Result<(), BackendError>> {

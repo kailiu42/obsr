@@ -11,6 +11,7 @@ use obsr_model::types::{Arch, MultibuildName, Prp, SysrqKey};
 pub enum Call {
     Rebuild(BuildControlQuery),
     Abort(BuildControlQuery),
+    AbortRunning(BuildControlQuery),
     Restart(BuildControlQuery),
     Wipe(BuildControlQuery),
     Sysrq(BuildControlQuery, SysrqKey),
@@ -71,6 +72,16 @@ impl BuildCommands for FakeBuildControl {
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
             self.record(Call::Abort(query.clone()));
+            Ok(())
+        })
+    }
+
+    fn abort_running<'a>(
+        &'a self,
+        query: &'a BuildControlQuery,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.record(Call::AbortRunning(query.clone()));
             Ok(())
         })
     }

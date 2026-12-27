@@ -7,6 +7,9 @@ pub mod real_builds;
 #[path = "support/source.rs"]
 pub mod support;
 
+#[path = "build_backend/ui_controls.rs"]
+mod ui_controls;
+
 use std::{
     fmt::Write as _,
     fs,

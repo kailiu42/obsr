@@ -1,5 +1,6 @@
 pub(super) mod assignments;
 pub(super) mod binaries;
+pub(super) mod build_control;
 pub(crate) mod commit;
 pub(super) mod components;
 pub(super) mod create;

@@ -280,6 +280,7 @@ struct PackagePermissions {
     source_access: bool,
     #[schema(required = false)]
     edit_sources: bool,
+    /// Allows rebuild, abort, restart and wipe operations; does not indicate build state.
     #[schema(required = false)]
     rebuild: bool,
     /// Passes the permission and lock checks; dependencies can still block deletion.

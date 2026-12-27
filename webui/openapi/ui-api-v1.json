@@ -1848,6 +1848,112 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/packages/{package}/abortbuild": {
+      "post": {
+        "summary": "Cancel only the selected package's running attempts, leaving queued builds alone.",
+        "operationId": "abortPackageBuild",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "description": "Exact package or multibuild flavor",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PackageBuildControlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Cancellation accepted; it may not have completed. No running attempt is a successful no-op."
+          },
+          "400": {
+            "description": "Invalid request or unknown architecture",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Build command or CSRF authorization failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, repository or package",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Build service unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/packages/{package}/blobs/{file}": {
       "put": {
         "summary": "Upload a source blob without changing the checked-in files.",
@@ -3393,6 +3499,112 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/packages/{package}/restartbuild": {
+      "post": {
+        "summary": "Discard active builds so the scheduler can dispatch replacements.",
+        "operationId": "restartPackageBuild",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "description": "Exact package or multibuild flavor",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PackageBuildControlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Restart accepted; it may not have completed. No active attempt is a successful no-op."
+          },
+          "400": {
+            "description": "Invalid request or unknown architecture",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Build command or CSRF authorization failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, repository or package",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Build service unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/packages/{package}/revisions": {
       "get": {
         "summary": "List committed source revisions, newest first.",
@@ -4145,6 +4357,112 @@
           },
           "409": {
             "description": "Source revision or service inputs changed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/wipebinaries": {
+      "post": {
+        "summary": "Remove the selected binaries without cancelling builds.",
+        "operationId": "wipePackageBinaries",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "description": "Exact package or multibuild flavor",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PackageBuildControlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Binary wipe accepted; build jobs are not cancelled."
+          },
+          "400": {
+            "description": "Invalid request or unknown architecture",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Build command or CSRF authorization failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, repository or package",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Build service unavailable; some targets may already have been wiped",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8635,6 +8953,21 @@
         },
         "additionalProperties": false
       },
+      "PackageBuildControlRequest": {
+        "type": "object",
+        "description": "Target filters for one package or flavor. Use `{}` to select all its targets.",
+        "properties": {
+          "arch": {
+            "type": ["string", "null"],
+            "description": "Limit the command to this configured architecture."
+          },
+          "repository": {
+            "type": ["string", "null"],
+            "description": "Limit the command to this configured repository."
+          }
+        },
+        "additionalProperties": false
+      },
       "PackageCode": {
         "type": "string",
         "enum": [
@@ -8731,7 +9064,8 @@
             "type": "boolean"
           },
           "rebuild": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Allows rebuild, abort, restart and wipe operations; does not indicate build state."
           },
           "source_access": {
             "type": "boolean"
