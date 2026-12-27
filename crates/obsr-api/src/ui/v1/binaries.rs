@@ -132,10 +132,7 @@ async fn list(
     {
         let mut binaries = Vec::with_capacity(files.files.len());
         for file in std::mem::take(&mut files.files) {
-            let mtime = files
-                .mtime(&state, &file)
-                .await?
-                .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+            let mtime = files.finished_at.unwrap_or(OffsetDateTime::UNIX_EPOCH);
             binaries.push(BuildBinary::new(file.filename, file.size, mtime));
         }
         return Ok(Json(binaries));

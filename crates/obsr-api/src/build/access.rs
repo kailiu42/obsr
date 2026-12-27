@@ -76,21 +76,6 @@ impl YoctoBinaries {
         let visible = file_filter(false, debian);
         self.files.retain(|file| visible(file.filename.as_str()));
     }
-
-    pub(crate) async fn mtime(
-        &self,
-        state: &AppState,
-        file: &YoctoBinary,
-    ) -> Result<Option<OffsetDateTime>, ApiError> {
-        if let Some(time) = self.finished_at {
-            return Ok(Some(time));
-        }
-        Ok(file
-            .head(yocto_backend(state)?, self.key()?)
-            .await?
-            .last_modified
-            .map(OffsetDateTime::from))
-    }
 }
 
 impl YoctoBinary {
@@ -199,12 +184,6 @@ pub(crate) async fn yocto_package_files(
     else {
         return Ok(None);
     };
-    let subject = state.authz.subject(principal).await?;
-    let scope = state.authz.project(&subject, target.project()).await?;
-    if scope.id() != latest.selection.project_id {
-        return Err(ApiError::missing());
-    }
-    scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
     let Some(result) = latest.result else {
         return Ok(Some(YoctoBinaries {
             files: Vec::new(),
@@ -222,7 +201,7 @@ pub(crate) async fn yocto_package_files(
             package.clone(),
             result.job,
         )),
-        finished_at: result.finished_at,
+        finished_at: Some(result.finished_at),
         files: artifacts
             .into_iter()
             .filter_map(|artifact| {

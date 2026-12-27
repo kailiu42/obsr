@@ -309,12 +309,11 @@ async fn yocto_list(
             reject_list_selectors(&query)?;
             let mut binaries = Vec::with_capacity(files.files.len());
             for file in std::mem::take(&mut files.files) {
-                let mtime = files.mtime(state, &file).await?;
                 binaries.push(Binary {
                     filename: file.filename,
                     md5: None,
                     size: Some(WireValue::Value(file.size)),
-                    mtime: mtime.map(wire_mtime),
+                    mtime: files.finished_at.map(wire_mtime),
                 });
             }
             return backend_response(&BinaryList {
@@ -356,9 +355,6 @@ async fn yocto_list(
     // available for opaque BitBake outputs; never label SHA-256 as an MD5.
     let mut binaries = Vec::with_capacity(files.files.len());
     for file in std::mem::take(&mut files.files) {
-        // The shard's exact-attempt HEAD is also the promotion check when
-        // reconciliation has no successful import timestamp.
-        files.mtime(state, &file).await?;
         binaries.push(BinaryVersion {
             name: file.filename,
             size_kib: (file.size >> 10) + u64::from((file.size & 1023) >= 512),

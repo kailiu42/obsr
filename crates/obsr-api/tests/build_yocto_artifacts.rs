@@ -14,6 +14,7 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
+use obsr_api::SseOptions;
 use obsr_backend::Backend;
 use obsr_db::{
     build::{SchedulerEpoch, Target},
@@ -50,9 +51,61 @@ const XML_TARGET: &str = "/build/Images/standard/x86_64";
 const UI_FLAVOR: &str =
     "/ui-api/v1/projects/Images/packages/image:qemux86/repositories/standard/x86_64/binaries";
 const REPOSITORY: &str = r#"<repository name="standard"><arch>x86_64</arch></repository>"#;
+const SHARD_TARGET: &str = "/v1/yocto/Images/standard/x86_64";
+const SERVICE_TOKEN: &str = "artifact-service";
+const FLAVOR: &str = "image:qemux86";
+
+async fn artifact_api(shard: &MockServer) -> (SourceApi, NamedTempFile) {
+    let mut token = NamedTempFile::new().expect("service token");
+    writeln!(token, "{SERVICE_TOKEN}").expect("write service token");
+    let api = SourceApi::configured(Some(&shard.uri()), |api, db| {
+        let backend = Arc::new(Backend::connect(db.clone(), token.path()).expect("build backend"));
+        api.with_worker_components(backend.clone())
+            .with_build_reads(backend)
+            .with_sse_options(SseOptions {
+                log_poll_interval: Duration::from_millis(10),
+                ..SseOptions::default()
+            })
+    })
+    .await;
+    (api, token)
+}
+
+fn published(unit: &str, attempt: Option<(i64, i32)>) -> Mock {
+    Mock::given(method("GET"))
+        .and(path(format!("{SHARD_TARGET}/{unit}/success")))
+        .and(has_header(
+            "authorization",
+            format!("Bearer {SERVICE_TOKEN}"),
+        ))
+        .respond_with(attempt.map_or_else(
+            || ResponseTemplate::new(404),
+            |(job_id, attempt)| {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"job_id": job_id, "attempt": attempt}))
+            },
+        ))
+}
+
+async fn archive_requests(shard: &MockServer) -> usize {
+    shard
+        .received_requests()
+        .await
+        .expect("recorded shard requests")
+        .iter()
+        .filter(|request| !request.url.path().ends_with("/success"))
+        .count()
+}
 
 fn digest() -> Sha256 {
     "a".repeat(64).parse().expect("fixture SHA-256")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!(
+        "{:x}",
+        axum::body::Bytes::copy_from_slice(&Hasher::digest(bytes))
+    )
 }
 
 async fn project(api: &SourceApi, name: &str, role: &str, inner: &str) {
@@ -117,7 +170,7 @@ async fn snapshot(api: &SourceApi, name: &str, role: &str) -> Value {
     json!({"project": name, "project_id": id, "snapshot_id": snapshot.snapshot.id, "commit": COMMIT})
 }
 
-async fn plan(api: &SourceApi, tool: &Value, core: &Value) -> (Target, i64) {
+async fn plan(api: &SourceApi, sources: &Value) -> (Target, i64) {
     project(api, "Images", "composition", REPOSITORY).await;
     let mut tx = api.db().pool().begin().await.expect("plan transaction");
     let (project, repository_id): (i64, i64) = sqlx::query_as(
@@ -147,7 +200,26 @@ async fn plan(api: &SourceApi, tool: &Value, core: &Value) -> (Target, i64) {
         .expect("assign domain");
     let target = Target {
         repository_id,
-        arch: epoch.arch.clone(),
+        arch: epoch.arch,
+    };
+    tx.commit().await.expect("commit target setup");
+    let plan = replan(api, &target, sources).await;
+    (target, plan)
+}
+
+async fn replan(api: &SourceApi, target: &Target, sources: &Value) -> i64 {
+    let mut tx = api.db().pool().begin().await.expect("plan transaction");
+    let domain_id: i64 = sqlx::query_scalar(
+        "SELECT y.domain_id FROM yocto_projects y JOIN repositories r ON r.project_id = y.project_id
+         WHERE r.id = $1",
+    )
+    .bind(target.repository_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("read composition domain");
+    let epoch = SchedulerEpoch {
+        arch: target.arch.clone(),
+        epoch: 1,
     };
     let pinned = |source: &Value| {
         json!({
@@ -156,23 +228,36 @@ async fn plan(api: &SourceApi, tool: &Value, core: &Value) -> (Target, i64) {
             "commit": source["commit"]
         })
     };
+    let layers: Vec<_> = sources["layers"]
+        .as_array()
+        .expect("layer list")
+        .iter()
+        .map(|source| {
+            let mut layer = pinned(source);
+            layer["mount"] = source["project"].clone();
+            layer
+        })
+        .collect();
     let inputs = json!({
-        "schema_version": 1, "domain_id": domain.id, "release": "kirkstone",
+        "schema_version": 1, "domain_id": domain_id, "release": "kirkstone",
         "executor_image": format!("sha256:{}", digest()),
-        "bitbake": pinned(tool), "core_project": "Core", "core_snapshot": pinned(core),
-        "layers": [], "machine": "qemux86", "distro": "poky", "targets": ["image"],
+        "bitbake": pinned(&sources["bitbake"]), "core_project": "Core",
+        "core_snapshot": pinned(&sources["core"]),
+        "layers": layers,
+        "machine": "qemux86", "distro": "poky", "targets": ["image"],
         "config_rev": 1, "local_conf": "", "revisions": {}
     });
-    let context = tasks::store_context(&mut tx, &target, &digest(), &inputs)
+    let context_digest = sha256_hex(inputs.to_string().as_bytes())
+        .parse()
+        .expect("fixture context digest");
+    let context = tasks::store_context(&mut tx, target, &context_digest, &inputs)
         .await
         .expect("store plan context");
-    let generation = plans::request(&mut tx, &target)
-        .await
-        .expect("request plan");
+    let generation = plans::request(&mut tx, target).await.expect("request plan");
     let task = plans::start_plan(
         &mut tx,
         &epoch,
-        &target,
+        target,
         generation,
         context,
         NonZeroU16::MIN,
@@ -214,7 +299,7 @@ async fn plan(api: &SourceApi, tool: &Value, core: &Value) -> (Target, i64) {
     let plan = plans::ingest(
         &mut tx,
         &epoch,
-        &target,
+        target,
         task,
         Some(PlanIndex {
             blob_sha256: &blob,
@@ -224,7 +309,7 @@ async fn plan(api: &SourceApi, tool: &Value, core: &Value) -> (Target, i64) {
     .await
     .expect("install plan");
     tx.commit().await.expect("commit plan");
-    (target, plan)
+    plan
 }
 
 async fn adopt(
@@ -234,13 +319,13 @@ async fn adopt(
     sources: Value,
     artifacts: &[(&str, &str, i64)],
 ) {
-    adopt_attempt(api, target, (job, 1), sources, artifacts).await;
+    adopt_attempt(api, target, (job, 1, "succeeded"), sources, artifacts).await;
 }
 
 async fn adopt_attempt(
     api: &SourceApi,
     (target, plan): &(Target, i64),
-    (job, attempt): (i64, i32),
+    (job, attempt, status): (i64, i32, &str),
     sources: Value,
     artifacts: &[(&str, &str, i64)],
 ) {
@@ -267,7 +352,7 @@ async fn adopt_attempt(
         sqlx::query(
             "INSERT INTO yocto_unit_history
              (repository_id, arch, job_id, attempt, unit, plan_id, expected_signature, status, adopted_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'succeeded', $8)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (job_id, attempt, unit) DO NOTHING",
         )
         .bind(target.repository_id)
@@ -277,6 +362,7 @@ async fn adopt_attempt(
         .bind(unit)
         .bind(plan)
         .bind(digest().as_str())
+        .bind(status)
         .bind(adopted)
         .execute(&mut *tx)
         .await
@@ -309,13 +395,14 @@ fn binaries(response: &TestResponse) -> BinaryList {
 }
 
 #[tokio::test]
-async fn adopted_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_back() {
-    let api = SourceApi::start().await;
+async fn published_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_back() {
+    let shard = MockServer::start().await;
+    let (api, _token) = artifact_api(&shard).await;
     let tool = snapshot(&api, "Tool", "bitbake").await;
     let core = snapshot(&api, "Core", "layer").await;
     let historical = snapshot(&api, "Historical", "layer").await;
-    let target = plan(&api, &tool, &core).await;
     let sources = json!({"bitbake":tool, "core":core, "layers":[]});
+    let target = plan(&api, &sources).await;
     adopt(
         &api,
         &target,
@@ -324,6 +411,15 @@ async fn adopted_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_bac
         &[("image:qemux86", "old.img", 2)],
     )
     .await;
+    let public = published(FLAVOR, Some((200, 1)))
+        .expect(2)
+        .mount_as_scoped(&shard)
+        .await;
+    published("image", Some((200, 1)))
+        .expect(1)
+        .mount(&shard)
+        .await;
+    published("empty", None).expect(1).mount(&shard).await;
     adopt(
         &api,
         &target,
@@ -398,6 +494,7 @@ async fn adopted_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_bac
                 .assert_status(StatusCode::FORBIDDEN);
         }
     }
+    drop(public);
 
     let mut restricted = sources;
     restricted["layers"] = json!([historical]);
@@ -410,6 +507,10 @@ async fn adopted_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_bac
         &[("image:qemux86", "private.img", 60)],
     )
     .await;
+    published(FLAVOR, Some((300, 1)))
+        .expect(6)
+        .mount(&shard)
+        .await;
     api.call(
         Method::PUT,
         "/source/Historical/_meta",
@@ -452,6 +553,7 @@ async fn adopted_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_bac
     let latest_visible = get(&api, &format!("{path}/_history?limit=1")).await;
     latest_visible.assert_backend_wire_xml(StatusCode::OK);
     assert_eq!(finished_at(&latest_visible), ["200"]);
+    assert_eq!(archive_requests(&shard).await, 0);
     api.close().await;
 }
 
@@ -460,22 +562,14 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
     const IMAGE: &[u8] = b"\0disk";
     const REPORT: &[u8] = &[b'x'; 600];
     const SHARD: &str = "/v1/yocto/Images/standard/x86_64/image:qemux86/42/2/artifact";
-    const TOKEN: &str = "artifact-service";
     const LAST_MODIFIED: &str = "Tue, 14 Nov 2023 22:13:20 GMT";
 
     let shard = MockServer::start().await;
-    let mut token = NamedTempFile::new().expect("service token");
-    writeln!(token, "{TOKEN}").expect("write service token");
-    let api = SourceApi::configured(Some(&shard.uri()), |api, db| {
-        api.with_worker_components(Arc::new(
-            Backend::connect(db.clone(), token.path()).expect("build backend"),
-        ))
-    })
-    .await;
+    let (api, _token) = artifact_api(&shard).await;
     let tool = snapshot(&api, "Tool", "bitbake").await;
     let core = snapshot(&api, "Core", "layer").await;
-    let target = plan(&api, &tool, &core).await;
     let sources = json!({"bitbake":tool, "core":core, "layers":[]});
+    let target = plan(&api, &sources).await;
     adopt(
         &api,
         &target,
@@ -487,7 +581,7 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
     adopt_attempt(
         &api,
         &target,
-        (42, 2),
+        (42, 2, "succeeded"),
         sources,
         &[
             ("image:qemux86", "disk.wic", IMAGE.len() as i64),
@@ -497,14 +591,16 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
         ],
     )
     .await;
-    let image_digest = format!(
-        "{:x}",
-        axum::body::Bytes::copy_from_slice(&Hasher::digest(IMAGE))
-    );
-    let report_digest = format!(
-        "{:x}",
-        axum::body::Bytes::copy_from_slice(&Hasher::digest(REPORT))
-    );
+    published(FLAVOR, Some((42, 2)))
+        .expect(12)
+        .mount(&shard)
+        .await;
+    published("image", Some((42, 2)))
+        .expect(1)
+        .mount(&shard)
+        .await;
+    let image_digest = sha256_hex(IMAGE);
+    let report_digest = sha256_hex(REPORT);
     for (name, digest) in [("disk.wic", &image_digest), ("report.txt", &report_digest)] {
         sqlx::query(
             "UPDATE yocto_import_artifacts SET sha256 = $1
@@ -521,7 +617,10 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
             .and(path(SHARD))
             .and(query_param("path", name))
             .and(query_param("sha256", digest))
-            .and(has_header("authorization", format!("Bearer {TOKEN}")))
+            .and(has_header(
+                "authorization",
+                format!("Bearer {SERVICE_TOKEN}"),
+            ))
     };
     let etag = format!("\"{image_digest}\"");
     let report_etag = format!("\"{report_digest}\"");
@@ -679,11 +778,7 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
             .assert_status(StatusCode::NOT_FOUND);
     }
     assert_eq!(
-        shard
-            .received_requests()
-            .await
-            .expect("recorded requests")
-            .len(),
+        archive_requests(&shard).await,
         10,
         "no artifact may fall back to another unit, retry, or shard route"
     );
