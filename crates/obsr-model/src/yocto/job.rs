@@ -1,7 +1,7 @@
 //! Stored Yocto job specifications and untrusted build result reports.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
 };
 
@@ -14,6 +14,9 @@ use super::{
 };
 use crate::scm::CommitSha;
 use crate::types::{MultibuildName, ProjectName, Sha256};
+
+const MAX_EXEC_IDENTIFIER_BYTES: usize = 255;
+const MAX_IGNORE_SSTATE: usize = 4096;
 
 /// Immutable execution inputs persisted with a Yocto build job.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -42,9 +45,13 @@ pub struct YoctoJobSpec {
 impl YoctoJobSpec {
     /// Checks execution inputs before persisting a new job.
     ///
+    /// Keep target, machine, distro, and mount checks aligned with
+    /// `obsr_proto::yocto::validate_task`.
+    ///
     /// # Errors
     ///
-    /// Rejects missing execution and invalid limits or cache references.
+    /// Rejects missing execution, invalid or duplicate identifiers where
+    /// uniqueness is required, invalid limits, and invalid cache references.
     pub fn validate(&self) -> Result<(), YoctoJobSpecError> {
         let execution = self
             .execution
@@ -64,6 +71,26 @@ impl YoctoJobSpec {
         }
         if !(1..=MAX_TARGETS).contains(&execution.targets.len()) {
             return Err(YoctoJobSpecError::Targets);
+        }
+        if !unique_valid(execution.targets.iter().map(String::as_str), exec_target) {
+            return Err(YoctoJobSpecError::Target);
+        }
+        if !exec_token(&execution.machine) {
+            return Err(YoctoJobSpecError::Machine);
+        }
+        if !exec_token(&execution.distro) {
+            return Err(YoctoJobSpecError::Distro);
+        }
+        if !unique_valid(
+            execution.layers.iter().map(|layer| layer.mount.as_str()),
+            exec_token,
+        ) {
+            return Err(YoctoJobSpecError::LayerMount);
+        }
+        if self.ignore_sstate.len() > MAX_IGNORE_SSTATE
+            || !unique_valid(self.ignore_sstate.iter().map(String::as_str), exec_token)
+        {
+            return Err(YoctoJobSpecError::IgnoreSstate);
         }
         if execution.local_conf.len() > MAX_CONF_BYTES {
             return Err(YoctoJobSpecError::LocalConf);
@@ -95,6 +122,40 @@ impl YoctoJobSpec {
     }
 }
 
+fn unique_valid<'a>(
+    mut values: impl ExactSizeIterator<Item = &'a str>,
+    valid: impl Fn(&str) -> bool,
+) -> bool {
+    if values.len() <= 1 {
+        return values.all(valid);
+    }
+    let mut seen = HashSet::with_capacity(values.len());
+    values.all(|value| valid(value) && seen.insert(value))
+}
+
+fn exec_token(value: &str) -> bool {
+    exec_identifier(value, b"")
+}
+
+fn exec_target(value: &str) -> bool {
+    exec_identifier(value, b":/")
+        && !value.ends_with('/')
+        && !value.split('/').any(|segment| segment == "..")
+}
+
+fn exec_identifier(value: &str, extra_tail: &[u8]) -> bool {
+    fn base(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+')
+    }
+
+    if value.len() > MAX_EXEC_IDENTIFIER_BYTES {
+        return false;
+    }
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(base)
+        && bytes.all(|byte| base(byte) || matches!(byte, b'.' | b'-') || extra_tail.contains(&byte))
+}
+
 /// Invalid pinned execution data for a new Yocto job.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
@@ -108,6 +169,21 @@ pub enum YoctoJobSpecError {
     /// The target count is outside the execution limit.
     #[error("invalid Yocto target count")]
     Targets,
+    /// A target is invalid or appears more than once.
+    #[error("invalid or duplicate Yocto target")]
+    Target,
+    /// The BitBake machine identifier is invalid.
+    #[error("invalid Yocto machine identifier")]
+    Machine,
+    /// The BitBake distribution identifier is invalid.
+    #[error("invalid Yocto distro identifier")]
+    Distro,
+    /// A layer mount name is invalid or appears more than once.
+    #[error("invalid or duplicate Yocto layer mount")]
+    LayerMount,
+    /// The PN list exceeds its limit or contains an invalid or duplicate PN.
+    #[error("invalid Yocto ignore_sstate list")]
+    IgnoreSstate,
     /// The literal configuration is larger than the execution limit.
     #[error("Yocto local.conf exceeds the size limit")]
     LocalConf,
