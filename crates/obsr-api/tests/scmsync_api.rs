@@ -13,7 +13,7 @@ use obsr_db::source::{
     projects::{PgProjects, ProjectRepository},
     scm::{
         self, ManagedSource,
-        queue::{PgScmQueue, RetryPolicy, ScmFailure},
+        queue::{PgScmQueue, RetryPolicy, ScmClaim, ScmFailure},
     },
 };
 use obsr_model::{
@@ -27,6 +27,8 @@ use time::OffsetDateTime;
 const PROJECT: &str = "/source/Layer";
 const META: &str = "/source/Layer/_meta";
 const PACKAGE: &str = "/source/Layer/example";
+const SYNC_STATUS: &str = "/source/Layer/_yocto/sync";
+const SYNC_REQUEST: &str = "/source/Layer/_yocto?cmd=sync";
 const UI: &str = "/ui-api/v1/projects/Layer";
 const URL: &str = "git@git.example.invalid:layers/meta.git?subdir=meta#main";
 const RECIPE: &[u8] = b"SUMMARY = 'test recipe'\n";
@@ -177,6 +179,183 @@ async fn publish_layer(api: &SourceApi) -> String {
         .to_string()
 }
 
+async fn get_sync_status(api: &SourceApi, path: &str, token: &str) -> TestResponse {
+    let response = api.call(Method::GET, path, Some(token), "").await;
+    assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+    response
+}
+
+async fn assert_sync_status(api: &SourceApi, path: &str, token: &str, expected: &str) {
+    let response = get_sync_status(api, path, token).await;
+    response.assert_api_wire_xml(StatusCode::OK);
+    assert_eq!(response.text().trim_end(), expected);
+}
+
+async fn claim_project_sync(queue: &PgScmQueue, project_id: i64) -> ScmClaim {
+    let claim = queue
+        .claim(1, Duration::from_secs(60), "scmsync-api-status")
+        .await
+        .expect("claim project sync")
+        .pop()
+        .expect("project SCM source is ready");
+    assert_eq!(claim.item.project_id, project_id);
+    assert_eq!(claim.item.package_id, None);
+    claim
+}
+
+#[tokio::test]
+async fn project_sync_status_tracks_coalescing_retries_and_completion() {
+    const PENDING: &str = r#"<sync state="pending"/>"#;
+    const RUNNING: &str = r#"<sync state="running"/>"#;
+    const IDLE: &str = r#"<sync state="idle"/>"#;
+
+    let api = SourceApi::start().await;
+    create_layer(&api).await;
+    configure_layer(&api).await;
+    assert_sync_status(&api, SYNC_STATUS, ALICE, PENDING).await;
+
+    let commit = publish_layer(&api).await;
+    assert_sync_status(&api, SYNC_STATUS, ALICE, IDLE).await;
+    let initial = configured_source(&api).await.expect("configured source");
+
+    for _ in 0..3 {
+        api.call(Method::POST, SYNC_REQUEST, Some(ALICE), "")
+            .await
+            .assert_ok();
+        assert_sync_status(&api, SYNC_STATUS, ALICE, PENDING).await;
+    }
+    let same_commit = publish_layer(&api).await;
+    assert_sync_status(&api, SYNC_STATUS, ALICE, IDLE).await;
+    assert_eq!(same_commit, commit);
+    let repeated = configured_source(&api).await.expect("configured source");
+    assert_eq!(repeated.synced_at, initial.synced_at);
+
+    let queue = PgScmQueue::new(api.db());
+    let terminal = RetryPolicy {
+        max_attempts: NonZeroU32::MIN,
+        delay: Duration::ZERO,
+    };
+    let retry_once = RetryPolicy {
+        max_attempts: NonZeroU32::new(2).expect("two attempts"),
+        delay: Duration::ZERO,
+    };
+
+    api.call(Method::POST, SYNC_REQUEST, Some(ALICE), "")
+        .await
+        .assert_ok();
+    let claim = claim_project_sync(&queue, initial.project_id).await;
+    assert_sync_status(&api, SYNC_STATUS, ALICE, RUNNING).await;
+    api.call(Method::POST, SYNC_REQUEST, Some(ALICE), "")
+        .await
+        .assert_ok();
+    assert_sync_status(&api, SYNC_STATUS, ALICE, RUNNING).await;
+    let mut tx = api
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("begin sync completion");
+    PgProjects
+        .lock(&mut tx, initial.project_id)
+        .await
+        .expect("lock project before finishing claim");
+    scm::queue::finish(
+        &mut tx,
+        &claim,
+        initial.current_commit.as_ref().expect("published commit"),
+    )
+    .await
+    .expect("finish check superseded by a follow-up");
+    tx.commit().await.expect("commit sync completion");
+    assert_sync_status(&api, SYNC_STATUS, ALICE, PENDING).await;
+
+    let claim = claim_project_sync(&queue, initial.project_id).await;
+    api.call(Method::POST, SYNC_REQUEST, Some(ALICE), "")
+        .await
+        .assert_ok();
+    assert_sync_status(&api, SYNC_STATUS, ALICE, RUNNING).await;
+    queue
+        .fail(&claim, ScmFailure::AccessDenied, &terminal)
+        .await
+        .expect("settle failure superseded by a follow-up");
+    assert_sync_status(&api, SYNC_STATUS, ALICE, PENDING).await;
+
+    let claim = claim_project_sync(&queue, initial.project_id).await;
+    assert_sync_status(&api, SYNC_STATUS, ALICE, RUNNING).await;
+    queue
+        .fail(&claim, ScmFailure::FetchFailed, &retry_once)
+        .await
+        .expect("schedule retry after transient failure");
+    assert_sync_status(&api, SYNC_STATUS, ALICE, PENDING).await;
+
+    let claim = claim_project_sync(&queue, initial.project_id).await;
+    assert_sync_status(&api, SYNC_STATUS, ALICE, RUNNING).await;
+    queue
+        .fail(&claim, ScmFailure::FetchFailed, &retry_once)
+        .await
+        .expect("exhaust retries");
+    assert_sync_status(
+        &api,
+        SYNC_STATUS,
+        ALICE,
+        r#"<sync state="failed" code="sync_failed"/>"#,
+    )
+    .await;
+    api.close().await;
+}
+
+#[tokio::test]
+async fn project_sync_status_uses_source_access_not_trigger_permission() {
+    const STATUS: &str = "/source/Protected/_yocto/sync";
+    const TRIGGER: &str = "/source/Protected/_yocto?cmd=sync";
+    const META: &str = "/source/Protected/_meta";
+    const PENDING: &str = r#"<sync state="pending"/>"#;
+
+    let api = SourceApi::start().await;
+    let missing = get_sync_status(&api, STATUS, BOB).await;
+    missing.assert_error(StatusCode::NOT_FOUND, "unknown_project");
+
+    let restricted = format!("<sourceaccess><disable/></sourceaccess><scmsync>{URL}</scmsync>");
+    api.call(
+        Method::PUT,
+        META,
+        Some(ADMIN),
+        format!("<project>{restricted}</project>"),
+    )
+    .await
+    .assert_ok();
+    get_sync_status(&api, STATUS, BOB)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "source_access_no_permission");
+
+    api.call(
+        Method::PUT,
+        META,
+        Some(ADMIN),
+        format!(r#"<project>{restricted}<person userid="bob" role="reader"/></project>"#),
+    )
+    .await
+    .assert_ok();
+    assert_sync_status(&api, STATUS, BOB, PENDING).await;
+    api.call(Method::POST, TRIGGER, Some(BOB), "")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "permission_denied");
+
+    api.call(
+        Method::PUT,
+        META,
+        Some(ADMIN),
+        format!("<project>{restricted}<access><disable/></access></project>"),
+    )
+    .await
+    .assert_ok();
+    assert_sync_status(&api, STATUS, ADMIN, PENDING).await;
+    let hidden = get_sync_status(&api, STATUS, BOB).await;
+    hidden.assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    assert_eq!(hidden.body, missing.body);
+    api.close().await;
+}
+
 #[tokio::test]
 async fn scmsync_meta_round_trips_and_ui_tracks_manual_sync() {
     let api = SourceApi::start().await;
@@ -317,6 +496,10 @@ async fn scmsync_meta_round_trips_and_ui_tracks_manual_sync() {
     api.call(Method::POST, "/source/Layer?cmd=lock", Some(ALICE), "")
         .await
         .assert_ok();
+    assert_sync_status(&api, SYNC_STATUS, ALICE, r#"<sync state="running"/>"#).await;
+    api.call(Method::POST, SYNC_REQUEST, Some(ALICE), "")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "locked");
     queue
         .fail(
             &claim,
@@ -328,6 +511,13 @@ async fn scmsync_meta_round_trips_and_ui_tracks_manual_sync() {
         )
         .await
         .expect("settle locked project failure");
+    assert_sync_status(
+        &api,
+        SYNC_STATUS,
+        ALICE,
+        r#"<sync state="failed" code="project_locked"/>"#,
+    )
+    .await;
     let failed = send(&api, alice.request(Method::GET, &project_status), None).await;
     let failed = document(&failed, StatusCode::OK);
     assert_eq!(failed["source"]["state"], "failed");
@@ -1127,6 +1317,8 @@ async fn layer_source_mutations_are_blocked_without_changing_packages_revisions_
 
 #[tokio::test]
 async fn scm_registration_protects_only_its_scope_without_a_yocto_role() {
+    const STATUS: &str = "/source/home:alice:managed/_yocto/sync";
+
     let api = SourceApi::start().await;
     api.call(
         Method::PUT,
@@ -1144,6 +1336,9 @@ async fn scm_registration_protects_only_its_scope_without_a_yocto_role() {
     )
     .await
     .assert_ok();
+    get_sync_status(&api, STATUS, ALICE)
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "no_scm_source");
     let mut tx = api.db().pool().begin().await.expect("fixture transaction");
     let project = PgProjects
         .get_by_name(
@@ -1158,6 +1353,7 @@ async fn scm_registration_protects_only_its_scope_without_a_yocto_role() {
         .await
         .expect("register source on existing project");
     tx.commit().await.expect("commit fixture");
+    assert_sync_status(&api, STATUS, ALICE, r#"<sync state="pending"/>"#).await;
     api.call(
         Method::POST,
         "/source/home:alice:managed/pkg?cmd=commit",
@@ -1188,6 +1384,9 @@ async fn scm_registration_protects_only_its_scope_without_a_yocto_role() {
         .await
         .expect("register package-specific source");
     tx.commit().await.expect("commit fixture");
+    get_sync_status(&api, STATUS, ALICE)
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "no_scm_source");
     api.call(
         Method::POST,
         "/source/home:alice:managed/pkg?cmd=commit",
@@ -1214,9 +1413,17 @@ async fn bitbake_accepts_scmsync_and_composition_does_not() {
     for (name, role) in [("engine", "bitbake"), ("image", "composition")] {
         let project = format!("/source/home:alice:{name}");
         let meta = format!("{project}/_meta");
+        let sync_status = format!("{project}/_yocto/sync");
+        let scmsync = || format!("<project><scmsync>{URL}</scmsync></project>");
         api.call(Method::PUT, &meta, Some(ALICE), "<project/>")
             .await
             .assert_ok();
+        if role == "composition" {
+            api.call(Method::PUT, &meta, Some(ALICE), scmsync())
+                .await
+                .assert_ok();
+            assert_sync_status(&api, &sync_status, ALICE, r#"<sync state="pending"/>"#).await;
+        }
         api.call(
             Method::POST,
             &format!("{project}/_yocto?cmd=setrole&role={role}"),
@@ -1225,14 +1432,16 @@ async fn bitbake_accepts_scmsync_and_composition_does_not() {
         )
         .await
         .assert_ok();
+        get_sync_status(&api, &sync_status, ALICE)
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "no_scm_source");
         let status = format!("/ui-api/v1/projects/home:alice:{name}/scmsync");
         let current = send(&api, alice.request(Method::GET, &status), None).await;
         assert_eq!(
             document(&current, StatusCode::OK)["can_edit"],
             role == "bitbake"
         );
-        let scmsync = format!("<project><scmsync>{URL}</scmsync></project>");
-        let set = api.call(Method::PUT, &meta, Some(ALICE), scmsync).await;
+        let set = api.call(Method::PUT, &meta, Some(ALICE), scmsync()).await;
         let sync = || async {
             api.call(
                 Method::POST,
@@ -1245,9 +1454,13 @@ async fn bitbake_accepts_scmsync_and_composition_does_not() {
         if role == "bitbake" {
             set.assert_ok();
             sync().await.assert_ok();
+            assert_sync_status(&api, &sync_status, ALICE, r#"<sync state="pending"/>"#).await;
             api.call(Method::PUT, &meta, Some(ALICE), "<project/>")
                 .await
                 .assert_ok();
+            get_sync_status(&api, &sync_status, ALICE)
+                .await
+                .assert_error(StatusCode::BAD_REQUEST, "no_scm_source");
             sync()
                 .await
                 .assert_error(StatusCode::BAD_REQUEST, "no_scm_source");

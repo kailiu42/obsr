@@ -1,4 +1,4 @@
-//! OBS XML endpoints for Yocto configuration, planning, and attribution.
+//! OBS XML endpoints for Yocto configuration, synchronization, planning, and attribution.
 
 use axum::{
     Extension, Router,
@@ -38,6 +38,7 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/source/{project}/_yocto/history", get(history))
         .route("/source/{project}/_yocto/plan", get(plan_status))
+        .route("/source/{project}/_yocto/sync", get(sync_status))
         .route("/source/{project}/_yocto/why", get(why))
 }
 
@@ -128,6 +129,32 @@ async fn command(
         None => return Err(invalid("cmd")),
     }
     Ok(api_ok())
+}
+
+#[derive(Serialize)]
+#[serde(rename = "sync")]
+struct SyncStatus {
+    #[serde(rename = "@state")]
+    state: &'static str,
+    #[serde(rename = "@code", skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
+}
+
+async fn sync_status(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<ProjectName>, PathRejection>,
+) -> impl IntoResponse {
+    let response = async {
+        let Path(project) = path.map_err(|_| invalid("project"))?;
+        let status = scm::project_sync_status(&state, &principal, &project).await?;
+        xml(&SyncStatus {
+            state: status.state,
+            code: status.code,
+        })
+    }
+    .await;
+    ([(header::CACHE_CONTROL, "no-store")], response)
 }
 
 #[derive(Serialize)]

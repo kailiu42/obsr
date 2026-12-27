@@ -2,7 +2,11 @@
 
 use axum::http::StatusCode;
 use obsr_backend::source::{SourceErrorKind, SourceServiceError};
-use obsr_db::{source::scm, yocto::projects};
+use obsr_db::{
+    source::scm::{self, ScmState},
+    transitions::StateMachine,
+    yocto::projects,
+};
 use obsr_model::{
     types::{PackageName, ProjectName},
     yocto::YoctoRole,
@@ -17,6 +21,7 @@ use crate::{
 };
 
 use super::meta::{PackageScmsync, package_scmsync, write_lock};
+use super::yocto;
 
 /// Changing or synchronizing a Git source requires authority over both scopes.
 pub(crate) fn authorize_package(
@@ -100,40 +105,77 @@ pub(crate) async fn ensure_writable_in(
     Ok(())
 }
 
+fn no_scm_source(package: bool) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "no_scm_source",
+        if package {
+            "The package has no synchronizable SCM source"
+        } else {
+            "The project has no synchronizable SCM source"
+        },
+    )
+}
+
 /// Queue only the exact registration after the caller has checked authorization.
 pub(crate) async fn queue_sync(
     tx: &mut PgTransaction<'_>,
     project_id: i64,
     package_id: Option<i64>,
 ) -> Result<(), ApiError> {
-    let missing = || {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "no_scm_source",
-            if package_id.is_some() {
-                "The package has no synchronizable SCM source"
-            } else {
-                "The project has no synchronizable SCM source"
-            },
-        )
-    };
     let role = project_role(tx, project_id).await?;
     if package_id.is_some() {
         if !matches!(
             package_scmsync(tx, project_id, role).await?,
             PackageScmsync::Writable
         ) {
-            return Err(missing());
+            return Err(no_scm_source(true));
         }
     } else if role == Some(YoctoRole::Composition) {
-        return Err(missing());
+        return Err(no_scm_source(false));
     }
     scm::request_sync(tx, project_id, package_id)
         .await
         .map_err(|error| match error {
-            scm::queue::ScmError::NotFound => missing(),
+            scm::queue::ScmError::NotFound => no_scm_source(package_id.is_some()),
             other => ApiError::internal(other),
         })
+}
+
+pub(crate) struct ProjectSyncStatus {
+    pub(crate) state: &'static str,
+    pub(crate) code: Option<&'static str>,
+}
+
+/// Read the direct registration and source policy in the same snapshot.
+pub(crate) async fn project_sync_status(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+) -> Result<ProjectSyncStatus, ApiError> {
+    let (mut tx, actor) = yocto::read_snapshot(state, principal).await?;
+    let scope = actor.project_snapshot(&mut tx, project).await?;
+    scope.source_access()?;
+    if project_role(&mut tx, scope.id()).await? == Some(YoctoRole::Composition) {
+        return Err(no_scm_source(false));
+    }
+    let source = scm::find_source(&mut tx, scope.id(), None)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| no_scm_source(false))?;
+    tx.commit().await.map_err(ApiError::internal)?;
+
+    // Retries and reruns can retain a diagnostic from an earlier attempt.
+    let code = (source.state == ScmState::Failed).then(|| {
+        match source.last_error.as_ref().map(|error| error.code.as_str()) {
+            Some("project_locked") => "project_locked",
+            _ => "sync_failed",
+        }
+    });
+    Ok(ProjectSyncStatus {
+        state: source.state.as_str(),
+        code,
+    })
 }
 
 /// Queue an interactive project request using fresh policy under the metadata lock.
