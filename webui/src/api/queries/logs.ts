@@ -36,6 +36,9 @@ export function logOptions(target: LogTarget) {
     ),
     queryFn: ({ signal }) =>
       readLog(target, { tail_bytes: 256 * 1024 }, signal),
+    // An explicit refresh starts a new stream from the fetched snapshot,
+    // even if the build has not applied the accepted command yet.
+    structuralSharing: false,
     // The stream owns updates while mounted; a background tail fetch would
     // replace the scrollback with just the last few KiB.
     refetchOnWindowFocus: false,
