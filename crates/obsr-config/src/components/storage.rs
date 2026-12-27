@@ -147,17 +147,7 @@ impl Validate for RepostoreConfig {
         self.storage.validate(issues);
         validate_http_endpoint(&self.signer_endpoint, "signer_endpoint", issues);
         if let Some(cache) = &self.plan_cache {
-            validate_base_url(&cache.endpoint, "plan_cache.endpoint", true, issues);
-            if cache.endpoint.path() != "/" {
-                issues.add("plan_cache.endpoint", "must use the root path");
-            }
-            if cache
-                .ca_file
-                .as_ref()
-                .is_some_and(|path| !path.is_absolute())
-            {
-                issues.add("plan_cache.ca_file", "must be an absolute path");
-            }
+            cache.validate_connection("plan_cache.endpoint", "plan_cache.ca_file", issues);
         }
         if let Some(evidence) = &self.evidence {
             evidence.validate_root(&self.storage.data_dir, issues);
@@ -174,6 +164,27 @@ pub struct RepostorePlanCacheConfig {
     pub endpoint: Url,
     /// Cache CA bundle in PEM format; defaults to the platform trust roots.
     pub ca_file: Option<PathBuf>,
+}
+
+impl RepostorePlanCacheConfig {
+    pub(super) fn validate_connection(
+        &self,
+        endpoint_field: &str,
+        ca_field: &str,
+        issues: &mut ValidationIssues,
+    ) {
+        validate_base_url(&self.endpoint, endpoint_field, true, issues);
+        if self.endpoint.path() != "/" {
+            issues.add(endpoint_field, "must use the root path");
+        }
+        if self
+            .ca_file
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            issues.add(ca_field, "must be an absolute path");
+        }
+    }
 }
 
 /// Settings for retaining evidence from accepted repository uploads in test deployments.

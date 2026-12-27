@@ -85,3 +85,9 @@ trigger_tokens:
 buildinfo:
   endpoints:
     x86_64: http://obsr-scheduler-x86-64.obsr.svc:9444/
+# Omit this section to disable reads of installed Yocto artifacts.
+yocto:
+  cache:
+    endpoint: https://cachestore.obsr.svc.cluster.local:8443/
+    # Omit ca_file to use the platform trust roots.
+    ca_file: /etc/obsr/ca/cache-ca.crt

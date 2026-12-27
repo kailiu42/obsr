@@ -100,9 +100,11 @@ tests:
           path: spec.ports
           value: [{name: https, port: 8443, targetPort: https}]
 
-  - it: configures capability verification, two separate service identities, and overrides
+  - it: grants only the API artifact reads through a separate identity
     templates: [templates/cachestore/config.yaml]
     values: [../ci/cachestore-values.yaml]
+    set:
+      api.enabled: true
     asserts:
       - equal:
           path: data["cachestore.yaml"]
@@ -125,11 +127,14 @@ tests:
               audience: ci-storage
               allowed_service_accounts:
                 - system:serviceaccount:obsr:check-scheduler
-                - system:serviceaccount:obsr:check-api
               token_review: &review
                 api_server: https://kubernetes.default.svc/
                 ca_file: /var/run/secrets/obsr/kubernetes/ca.crt
                 token_file: /var/run/secrets/obsr/kubernetes/token
+            artifact_read_auth:
+              audience: ci-storage
+              allowed_service_accounts: [system:serviceaccount:obsr:check-api]
+              token_review: *review
             fetch_auth:
               audience: ci-cache-fetch
               allowed_service_accounts: [system:serviceaccount:fetch-system:ci-fetch-supervisor]
@@ -148,6 +153,8 @@ tests:
   - it: restricts data access to client pods and egress to PG, DNS, and TokenReview
     templates: [templates/cachestore/networkpolicy.yaml]
     values: [../ci/cachestore-values.yaml]
+    set:
+      api.enabled: true
     asserts:
       - isKind:
           of: NetworkPolicy
@@ -165,9 +172,9 @@ tests:
                 - podSelector:
                     matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: scheduler}
                 - podSelector:
-                    matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: api}
-                - podSelector:
                     matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: repostore}
+                - podSelector: &apiPeer
+                    matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: api}
                 - namespaceSelector:
                     matchLabels: {kubernetes.io/metadata.name: fetch-system}
                   podSelector:
@@ -195,6 +202,7 @@ tests:
     templates: [templates/networkpolicy.yaml]
     values: [../ci/cachestore-values.yaml, ../ci/scheduler-values.yaml]
     set:
+      api.enabled: true
       global.domain: ci.example.test
       networkPolicy.egress.enabled: true
       scheduler.enabled: false
@@ -209,6 +217,56 @@ tests:
                 - podSelector:
                     matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: cachestore}
               ports: [{protocol: TCP, port: 8443}]
+
+  - it: withholds cache authorization and ingress when API Yocto is disabled
+    templates: &cacheAccessTemplates [templates/cachestore/config.yaml, templates/cachestore/networkpolicy.yaml]
+    values: [../ci/cachestore-values.yaml]
+    set:
+      api.enabled: true
+      api.yocto.enabled: false
+    asserts: &noApiCacheAccess
+      - notExists:
+          path: data["cachestore.yaml"]
+          parse: yaml
+          innerPath: storage.artifact_read_auth
+        template: templates/cachestore/config.yaml
+      - notContains:
+          path: data["cachestore.yaml"]
+          parse: yaml
+          innerPath: storage.service_auth.allowed_service_accounts
+          content: system:serviceaccount:obsr:check-api
+        template: templates/cachestore/config.yaml
+      - notContains:
+          path: spec.ingress[0].from
+          content: {podSelector: *apiPeer}
+        template: templates/cachestore/networkpolicy.yaml
+
+  - it: withholds cache authorization and ingress when the API is not deployed
+    templates: *cacheAccessTemplates
+    values: [../ci/cachestore-values.yaml]
+    asserts: *noApiCacheAccess
+
+  - it: does not grant cache egress when API Yocto is disabled
+    templates: [templates/networkpolicy.yaml]
+    values: [../ci/cachestore-values.yaml]
+    set:
+      api.enabled: true
+      api.yocto.enabled: false
+      networkPolicy.egress.enabled: true
+    documentSelector: &apiPolicy
+      path: metadata.name
+      value: check-api
+    asserts: &noCacheEgress
+      - notExists:
+          path: spec.egress
+
+  - it: does not grant cache egress when no cache is deployed
+    templates: [templates/networkpolicy.yaml]
+    set:
+      api.enabled: true
+      networkPolicy.egress.enabled: true
+    documentSelector: *apiPolicy
+    asserts: *noCacheEgress
 
   - it: binds TokenReview to the cache rather than to its callers
     templates: [templates/storage/auth.yaml]

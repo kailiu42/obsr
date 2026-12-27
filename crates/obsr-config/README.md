@@ -298,6 +298,15 @@ identities read access to source layers only. Set an explicit planner token
 same TokenReview and cache settings and defaults as `storage.service_auth`.
 Omit this section to disable planner access. Repostore does not support it.
 
+On cachestore, `storage.artifact_read_auth` optionally grants the listed
+identities GET and HEAD access to installed Yocto plan and attribution
+artifacts only. List the API service account here, not in `storage.service_auth`.
+The audience may match `storage.service_auth.audience` (the default audience
+is `obsr-storage`), but must differ from the fetch and planner audiences.
+The allowlist must not overlap with `storage.service_auth`, `storage.fetch_auth`,
+or `storage.planner_auth`. TokenReview and cache settings have the same defaults
+as `storage.service_auth`.
+
 ## Signer
 
 In [signer.yaml](samples/signer.yaml), set `signer.listen` to the RPC bind
@@ -388,6 +397,30 @@ Mount the API's service account token at the fixed path
 scheduler's buildinfo audience, and its service account must be on the
 scheduler's allowlist. If the top-level `buildinfo` section is omitted, GET
 and POST requests to `_buildinfo` return HTTP 503.
+
+### Yocto artifacts
+
+The optional top-level `yocto` section enables reads of installed Yocto plans
+and signature diffs. `yocto.cache.endpoint` must be an HTTPS origin: use the
+root path without credentials, query, or fragment. Set `yocto.cache.ca_file`
+to an absolute PEM CA bundle path to use a private CA; otherwise the platform
+trust roots are used. The API reads its projected service token from
+`/var/run/secrets/obsr/storage/token`. Its audience must match cachestore's
+`storage.artifact_read_auth.audience`, and the API's service account must be on
+that allowlist.
+
+All size limits are configured as integer byte counts.
+
+| Field under `yocto` | Default | Purpose |
+| --- | ---: | --- |
+| `graph_max_depth` | `3` | Plan graph query depth; allowed range is 1–16. |
+| `graph_max_nodes` | `200` | Plan graph query node limit; allowed range is 1–10,000. |
+| `sigdiff_max_bytes` | `262144` (256 KiB) | Bytes retained per signature diff; cannot exceed `diff_file_max_bytes`. |
+| `artifact_cache_bytes` | `67108864` (64 MiB) | In-memory budget shared equally by the plan and diff caches; `0` disables caching. |
+| `plan_max_bytes` | `16777216` (16 MiB) | Maximum decompressed plan size. |
+| `diff_archive_max_bytes` | `67108864` (64 MiB) | Maximum decompressed diff archive size; cannot exceed 256 MiB. |
+| `diff_file_max_bytes` | `1048576` (1 MiB) | Maximum file size within a diff archive. |
+| `diff_max_entries` | `16384` | Maximum number of files within a diff archive. |
 
 ### MCP cursor keys
 

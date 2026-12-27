@@ -149,6 +149,79 @@
       },
       "type": "object"
     },
+    "ApiYoctoConfig": {
+      "additionalProperties": false,
+      "description": "Cachestore connection and resource limits for reading Yocto artifacts.",
+      "properties": {
+        "artifact_cache_bytes": {
+          "default": 67108864,
+          "description": "Combined in-memory artifact cache budget in bytes; 0 disables caching.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache": {
+          "$ref": "#/$defs/RepostorePlanCacheConfig",
+          "description": "Cachestore HTTPS origin and trust roots for artifact reads."
+        },
+        "diff_archive_max_bytes": {
+          "default": 67108864,
+          "description": "Maximum decompressed diff archive size in bytes, at most 256 MiB.",
+          "format": "uint",
+          "maximum": 268435456,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "diff_file_max_bytes": {
+          "default": 1048576,
+          "description": "Maximum size in bytes of a single file in a diff archive.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "diff_max_entries": {
+          "default": 16384,
+          "description": "Maximum number of files in a diff archive.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "graph_max_depth": {
+          "default": 3,
+          "description": "Maximum depth of a bounded plan graph query.",
+          "format": "uint",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "graph_max_nodes": {
+          "default": 200,
+          "description": "Maximum number of nodes in a bounded plan graph query.",
+          "format": "uint",
+          "maximum": 10000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "plan_max_bytes": {
+          "default": 16777216,
+          "description": "Maximum decompressed plan size in bytes.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sigdiff_max_bytes": {
+          "default": 262144,
+          "description": "Maximum bytes retained per signature diff, at most `diff_file_max_bytes`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cache"
+      ],
+      "type": "object"
+    },
     "BuildInfoClientConfig": {
       "additionalProperties": false,
       "description": "Scheduler RPC destinations. The API uses the projected token at\n`/var/run/secrets/obsr/buildinfo/token` (`DEFAULT_BUILDINFO_TOKEN_PATH`).\nEach scheduler must include the API service account in `allowed_service_accounts`.",
@@ -759,6 +832,28 @@
       ],
       "type": "object"
     },
+    "RepostorePlanCacheConfig": {
+      "additionalProperties": false,
+      "description": "Trusted endpoint and TLS roots for repository reads of installed plans.",
+      "properties": {
+        "ca_file": {
+          "description": "Cache CA bundle in PEM format; defaults to the platform trust roots.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "Dedicated cachestore HTTPS origin.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "endpoint"
+      ],
+      "type": "object"
+    },
     "Secret": {
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
@@ -996,6 +1091,17 @@
         }
       ],
       "description": "Operation token encryption keys. Omit to leave token issuance and triggering disabled."
+    },
+    "yocto": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ApiYoctoConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Read installed Yocto artifacts from cachestore. Omit to disable these reads."
     }
   },
   "required": [

@@ -79,8 +79,10 @@ pub struct CacheStorageConfig {
     /// Worker capability verification keys; an empty list authorizes no workers.
     #[serde(default)]
     pub capability_keys: Vec<CapabilityPublicKeyConfig>,
-    /// Identity verification settings for in-cluster readers.
+    /// Identity verification settings for shared in-cluster readers.
     pub service_auth: ServiceAuthConfig,
+    /// Read-only identities for plan and attribution artifacts; absent disables this access.
+    pub artifact_read_auth: Option<ServiceAuthConfig>,
     /// Identity verification settings for download ingestion by fetch supervisors.
     pub fetch_auth: ServiceAuthConfig,
     /// Identity verification settings for planner routes; absent disables planner access.
@@ -109,6 +111,38 @@ impl Validate for CacheStorageConfig {
         validate_capability_keys(&self.capability_keys, "storage.capability_keys", issues);
         self.service_auth.validate("storage.service_auth", issues);
         self.fetch_auth.validate("storage.fetch_auth", issues);
+        if let Some(reader) = &self.artifact_read_auth {
+            reader.validate("storage.artifact_read_auth", issues);
+            if reader.audience == self.fetch_auth.audience
+                || self
+                    .planner_auth
+                    .as_ref()
+                    .is_some_and(|planner| reader.audience == planner.audience)
+            {
+                issues.add(
+                    "storage.artifact_read_auth.audience",
+                    "must not match the fetch or planner audience",
+                );
+            }
+            if [
+                Some(&self.service_auth),
+                Some(&self.fetch_auth),
+                self.planner_auth.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|auth| {
+                reader
+                    .allowed_service_accounts
+                    .iter()
+                    .any(|account| auth.allowed_service_accounts.contains(account))
+            }) {
+                issues.add(
+                    "storage.artifact_read_auth.allowed_service_accounts",
+                    "must not share identities with storage.service_auth, storage.fetch_auth, or storage.planner_auth",
+                );
+            }
+        }
         if self.fetch_auth.audience == self.service_auth.audience
             || self.fetch_auth.audience == STORAGE_AUDIENCE
         {

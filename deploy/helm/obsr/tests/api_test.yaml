@@ -48,6 +48,11 @@ tests:
           innerPath: mcp
         template: templates/api/configmap.yaml
       - notExists:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: yocto
+        template: templates/api/configmap.yaml
+      - notExists:
           path: spec.template.spec.containers[0].env
         template: templates/api/deployment.yaml
       - hasDocuments:
@@ -421,6 +426,122 @@ tests:
           innerPath: signer.endpoint
           value: http://signer.signing.svc:9443/
         template: templates/api/configmap.yaml
+
+  - it: configures the cache and mounts its CA while preserving configured artifact limits
+    templates: &cacheApiTemplates [templates/api/configmap.yaml, templates/api/deployment.yaml]
+    values: &cacheValues [../ci/cachestore-values.yaml]
+    set:
+      api.enabled: true
+      global.domain: ci.example.test
+      api.config.yocto.graph_max_nodes: 321
+      cachestore.tls.caSecret: ci-cache-ca
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: yocto
+          value:
+            graph_max_nodes: 321
+            cache:
+              endpoint: https://check-cachestore.obsr.svc:8443/
+              ca_file: /etc/obsr/secrets/cachestore-ca/ca.crt
+        template: templates/api/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: cache-ca
+            secret:
+              secretName: ci-cache-ca
+              items: [{key: ca.crt, path: ca.crt}]
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: cache-ca
+            mountPath: /etc/obsr/secrets/cachestore-ca
+            readOnly: true
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: storage-client-token
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken: {audience: ci-storage, path: token, expirationSeconds: 3600}
+        template: templates/api/deployment.yaml
+
+  - it: keeps explicit cache settings instead of the default endpoint and CA path
+    templates: [templates/api/configmap.yaml]
+    values: *cacheValues
+    set:
+      api.enabled: true
+      global.domain: ci.example.test
+      api.config.yocto.cache.endpoint: https://cache.internal.example.test:8443/
+      api.config.yocto.cache.ca_file: /etc/obsr/ca/ca.crt
+      cachestore.tls.caSecret: ci-cache-ca
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: yocto.cache
+          value:
+            endpoint: https://cache.internal.example.test:8443/
+            ca_file: /etc/obsr/ca/ca.crt
+
+  - it: uses system trust when no cache CA Secret is set
+    templates: *cacheApiTemplates
+    values: *cacheValues
+    set:
+      api.enabled: true
+      global.domain: ci.example.test
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: yocto.cache
+          value: {endpoint: "https://check-cachestore.obsr.svc:8443/"}
+        template: templates/api/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: cache-ca}
+        template: templates/api/deployment.yaml
+
+  - it: omits Yocto configuration and the cache CA when opted out
+    templates: *cacheApiTemplates
+    values: *cacheValues
+    set:
+      api.enabled: true
+      api.yocto.enabled: false
+      api.config.yocto.graph_max_nodes: 321
+      global.domain: ci.example.test
+      cachestore.tls.caSecret: ci-cache-ca
+    asserts: &noCacheApi
+      - notExists:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: yocto
+        template: templates/api/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: cache-ca}
+        template: templates/api/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          any: true
+          content: {name: cache-ca}
+        template: templates/api/deployment.yaml
+
+  - it: omits Yocto configuration and the cache CA without a deployed cache
+    templates: *cacheApiTemplates
+    set:
+      api.enabled: true
+      api.config.yocto.graph_max_nodes: 321
+      global.domain: ci.example.test
+      cachestore.tls.caSecret: ci-cache-ca
+    asserts: *noCacheApi
 
   - it: routes buildinfo to each same-release scheduler with a dedicated read-only token
     values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]

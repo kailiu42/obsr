@@ -119,6 +119,7 @@ token_file: {{ $directory }}/token
   {{- $_ := include "obsr.api.setWebClientSecrets" (dict "root" .root "config" $config) -}}
   {{- $_ := include "obsr.api.setPublicURLs" (dict "root" .root "public" $config.public) -}}
   {{- $_ := include "obsr.api.setMcp" (dict "root" .root "config" $config) -}}
+  {{- $_ := include "obsr.api.setYocto" (dict "root" .root "config" $config) -}}
 {{- end -}}
 {{- toYaml $config -}}
 {{- end -}}

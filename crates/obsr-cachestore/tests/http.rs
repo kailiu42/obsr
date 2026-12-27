@@ -57,6 +57,7 @@ const KEY: &str = "cache-fixture";
 const FETCH: &str = "fetch-supervisor";
 const SERVICE: &str = "trusted-control-plane";
 const PLANNER: &str = "trusted-planner";
+const ARTIFACT_READER: &str = "artifact-reader";
 const LIMIT: Duration = Duration::from_secs(5);
 
 struct Service(&'static str, AuthError);
@@ -147,6 +148,122 @@ fn lazy_pool() -> PgPool {
     PgPoolOptions::new()
         .connect_lazy("postgres://127.0.0.1/cachestore_routes_do_not_access_db")
         .expect("unused cache route pool")
+}
+
+#[tokio::test]
+async fn artifact_reader_is_limited_to_internal_plan_and_attribution_reads() {
+    let temp = tempfile::tempdir().expect("volume");
+    let keys = CapabilityKeyring::from_pem_entries([(KEY, PUBLIC_PEM)]).expect("test keys");
+    let app = router(
+        store(temp.path(), 0).await,
+        lazy_pool(),
+        CallerAuthenticator::new(keys, Service(SERVICE, AuthError::Forbidden))
+            // A Kubernetes TokenReview audience mismatch can be returned as status.error.
+            .with_fetch_service(Service(FETCH, AuthError::Unavailable))
+            .with_planner_service(Service(PLANNER, AuthError::Unavailable))
+            .with_artifact_reader(Service(ARTIFACT_READER, AuthError::InvalidToken)),
+        1024 * 1024,
+        BbservSessions::new(4),
+    );
+    let worker = token(&[(2, true, true)]);
+    let plan = b"plan body";
+    let diff = b"diff archive";
+    let plan_sha = hex::encode(Sha256::digest(plan));
+    let diff_sha = hex::encode(Sha256::digest(diff));
+    let plan_path = format!("/v1/cache-plan/2/plan/{plan_sha}.json.zst");
+    let diff_path = format!("/v1/cache-plan/2/attribution/{plan_sha}/diff-{diff_sha}.tar.zst");
+    let sstate_path = "/v1/cache/2/sstate/item";
+    let fetch_path = "/v1/cache-fetch/2/download/item";
+    for (path, credential, body) in [
+        (plan_path.as_str(), PLANNER, &plan[..]),
+        (diff_path.as_str(), PLANNER, &diff[..]),
+        (sstate_path, worker.as_str(), &b"sstate"[..]),
+        (fetch_path, FETCH, &b"tar"[..]),
+    ] {
+        assert_eq!(
+            request(&app, Method::PUT, path, credential, body, body)
+                .await
+                .status(),
+            StatusCode::CREATED,
+            "{path}"
+        );
+    }
+
+    for (path, body) in [(&plan_path, &plan[..]), (&diff_path, &diff[..])] {
+        let path = path.replacen("/cache-plan/", "/cache-internal/", 1);
+        for credential in [ARTIFACT_READER, SERVICE] {
+            let response = request(&app, Method::GET, &path, credential, b"", b"").await;
+            assert_eq!(response.status(), StatusCode::OK, "{credential} GET {path}");
+            assert_eq!(
+                to_bytes(response.into_body(), 1024)
+                    .await
+                    .expect("artifact body"),
+                body
+            );
+            let response = request(&app, Method::HEAD, &path, credential, b"", b"").await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{credential} HEAD {path}"
+            );
+            assert_eq!(response.headers()[REPR_DIGEST], digest(body));
+            assert_eq!(
+                response.headers()[header::CONTENT_LENGTH],
+                body.len().to_string()
+            );
+            assert!(
+                to_bytes(response.into_body(), 0)
+                    .await
+                    .expect("HEAD body")
+                    .is_empty()
+            );
+        }
+    }
+
+    let download_path = "/v1/cache-internal/2/download/item";
+    assert_eq!(
+        request(&app, Method::HEAD, download_path, SERVICE, b"", b"")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for (method, path) in [
+        (Method::HEAD, download_path),
+        (Method::GET, download_path),
+        (Method::HEAD, "/v1/cache-internal/2/sstate/item"),
+        (Method::GET, "/v1/cache-internal/2/sstate/item"),
+        (Method::GET, "/v1/cache-plan/2/sstate/item"),
+        (Method::GET, sstate_path),
+        (Method::PUT, sstate_path),
+        (Method::PUT, plan_path.as_str()),
+        (Method::PUT, fetch_path),
+    ] {
+        assert_eq!(
+            request(&app, method.clone(), path, ARTIFACT_READER, b"", b"")
+                .await
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{method} {path}"
+        );
+    }
+    for path in ["/v1/bbserv/2/hashequiv", "/v1/planner-bbserv/2/hashequiv"] {
+        let upgrade = Request::get(path)
+            .header(header::AUTHORIZATION, format!("Bearer {ARTIFACT_READER}"))
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, BBSERV_UPGRADE)
+            .header(BBSERV_DEADLINE, "0")
+            .body(Body::empty())
+            .expect("hashserv upgrade request");
+        assert_eq!(
+            app.clone()
+                .oneshot(upgrade)
+                .await
+                .expect("response")
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]

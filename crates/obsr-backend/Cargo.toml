@@ -27,11 +27,14 @@ bytes.workspace = true
 futures-util.workspace = true
 httpdate = "1"
 md-5.workspace = true
+moka.workspace = true
+obsr-config.workspace = true
 obsr-db = { workspace = true, features = ["redis"] }
 obsr-model.workspace = true
 obsr-source.workspace = true
-obsr-storage-client = { workspace = true, features = ["buildinfo", "sign"] }
+obsr-storage-client = { workspace = true, features = ["attribution", "buildinfo", "sign"] }
 reqwest = { workspace = true, features = ["stream"] }
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -39,18 +42,23 @@ sqlx.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 time = { workspace = true, features = ["serde", "formatting"] }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["fs", "sync"] }
 tokio-stream = { workspace = true, features = ["net"], optional = true }
 tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+axum.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
 obsr-source = { workspace = true, features = ["testing"] }
 obsr-storage-client = { workspace = true, features = ["sign-rpm", "sign-testing"] }
+rcgen.workspace = true
 redis.workspace = true
+rustls.workspace = true
+tar.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true
 wiremock.workspace = true
 
 [lints]

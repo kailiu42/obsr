@@ -4,6 +4,7 @@
 {{- $config := $context.configData | fromYaml -}}
 {{- $hasSigner := hasKey $config "signer" -}}
 {{- $hasBuildinfo := hasKey $config "buildinfo" -}}
+{{- $hasCacheCA := and (include "obsr.api.yoctoEnabled" .) .Values.cachestore.tls.caSecret -}}
 {{- $mcp := .Values.mcp -}}
 {{- $devDebug := and $mcp.enabled $mcp.devDebug.enabled -}}
 {{- $api := .Values.api -}}
@@ -62,6 +63,9 @@ spec:
           {{- include "obsr.adminProbes" $context | nindent 10 }}
           {{- include "obsr.volumeMounts" $context | nindent 10 }}
           {{- include "obsr.storageClientTokenMount" $context | nindent 12 }}
+          {{- if $hasCacheCA }}
+          {{- include "obsr.cachestore.caMount" $context | nindent 12 }}
+          {{- end }}
           {{- if $hasSigner }}
           {{- include "obsr.signer.tokenMount" $context | nindent 12 }}
           {{- end }}
@@ -80,6 +84,9 @@ spec:
           {{- end }}
       {{- include "obsr.volumes" $context | nindent 6 }}
       {{- include "obsr.storageClientTokenVolume" $context | nindent 8 }}
+      {{- if $hasCacheCA }}
+      {{- include "obsr.cachestore.caVolume" $context | nindent 8 }}
+      {{- end }}
       {{- if $hasSigner }}
       {{- include "obsr.signer.tokenVolume" $context | nindent 8 }}
       {{- end }}

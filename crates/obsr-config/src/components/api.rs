@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use url::{Host, Url};
 
+use super::storage::RepostorePlanCacheConfig;
 use crate::{
     Component, ComponentConfig, PrivateFileSecret, SecretFiles, Validate, ValidationIssues,
     sections::{
@@ -54,6 +55,8 @@ pub struct ApiConfig {
     pub signer: Option<SignerClientConfig>,
     /// On-demand build information. If omitted, `_buildinfo` GET and POST return HTTP 503.
     pub buildinfo: Option<BuildInfoClientConfig>,
+    /// Read installed Yocto artifacts from cachestore. Omit to disable these reads.
+    pub yocto: Option<ApiYoctoConfig>,
 }
 
 /// Connection to the signer for project key administration.
@@ -95,6 +98,9 @@ impl Validate for ApiConfig {
         }
         if let Some(client) = &self.buildinfo {
             client.validate(issues);
+        }
+        if let Some(yocto) = &self.yocto {
+            yocto.validate(issues);
         }
     }
 }
@@ -140,6 +146,100 @@ impl ApiConfig {
             }
         }
     }
+}
+
+const MAX_GRAPH_DEPTH: usize = 16;
+const MAX_GRAPH_NODES: usize = 10_000;
+const MAX_DIFF_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Cachestore connection and resource limits for reading Yocto artifacts.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ApiYoctoConfig {
+    /// Cachestore HTTPS origin and trust roots for artifact reads.
+    pub cache: RepostorePlanCacheConfig,
+    /// Maximum depth of a bounded plan graph query.
+    #[serde(default = "default_graph_max_depth")]
+    #[schemars(range(min = 1, max = MAX_GRAPH_DEPTH))]
+    pub graph_max_depth: usize,
+    /// Maximum number of nodes in a bounded plan graph query.
+    #[serde(default = "default_graph_max_nodes")]
+    #[schemars(range(min = 1, max = MAX_GRAPH_NODES))]
+    pub graph_max_nodes: usize,
+    /// Maximum bytes retained per signature diff, at most `diff_file_max_bytes`.
+    #[serde(default = "default_sigdiff_max_bytes")]
+    pub sigdiff_max_bytes: usize,
+    /// Combined in-memory artifact cache budget in bytes; 0 disables caching.
+    #[serde(default = "default_artifact_cache_bytes")]
+    pub artifact_cache_bytes: usize,
+    /// Maximum decompressed plan size in bytes.
+    #[serde(default = "default_plan_max_bytes")]
+    pub plan_max_bytes: usize,
+    /// Maximum decompressed diff archive size in bytes, at most 256 MiB.
+    #[serde(default = "default_diff_archive_max_bytes")]
+    #[schemars(range(max = MAX_DIFF_ARCHIVE_BYTES))]
+    pub diff_archive_max_bytes: usize,
+    /// Maximum size in bytes of a single file in a diff archive.
+    #[serde(default = "default_diff_file_max_bytes")]
+    pub diff_file_max_bytes: usize,
+    /// Maximum number of files in a diff archive.
+    #[serde(default = "default_diff_max_entries")]
+    pub diff_max_entries: usize,
+}
+
+impl Validate for ApiYoctoConfig {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        self.cache
+            .validate_connection("yocto.cache.endpoint", "yocto.cache.ca_file", issues);
+        if !(1..=MAX_GRAPH_DEPTH).contains(&self.graph_max_depth) {
+            issues.add("yocto.graph_max_depth", "must be between 1 and 16");
+        }
+        if !(1..=MAX_GRAPH_NODES).contains(&self.graph_max_nodes) {
+            issues.add("yocto.graph_max_nodes", "must be between 1 and 10000");
+        }
+        if self.sigdiff_max_bytes > self.diff_file_max_bytes {
+            issues.add(
+                "yocto.sigdiff_max_bytes",
+                "must not exceed yocto.diff_file_max_bytes",
+            );
+        }
+        if self.diff_archive_max_bytes > MAX_DIFF_ARCHIVE_BYTES {
+            issues.add("yocto.diff_archive_max_bytes", "must be at most 256 MiB");
+        }
+    }
+}
+
+const fn default_graph_max_depth() -> usize {
+    3
+}
+
+const fn default_graph_max_nodes() -> usize {
+    200
+}
+
+const fn default_sigdiff_max_bytes() -> usize {
+    256 * 1024
+}
+
+const fn default_artifact_cache_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+const fn default_plan_max_bytes() -> usize {
+    16 * 1024 * 1024
+}
+
+const fn default_diff_archive_max_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+const fn default_diff_file_max_bytes() -> usize {
+    1024 * 1024
+}
+
+const fn default_diff_max_entries() -> usize {
+    16_384
 }
 
 /// Separate mTLS listener for workloads, using the issuer in `oidc.issuer`.

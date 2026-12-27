@@ -163,6 +163,7 @@ expect_schema_error_args /scheduler/arches --set scheduler.enabled=true
 expect_schema_error_args /scheduler/arches --set-json 'scheduler.arches=["x86_64","x86_64"]'
 expect_schema_error /scheduler/buildinfo/maxConcurrency scheduler.buildinfo.maxConcurrency=0
 expect_schema_error /scheduler/buildinfo/maxConcurrency scheduler.buildinfo.maxConcurrency=4294967296
+expect_schema_error_args /api/yocto/enabled --set-string api.yocto.enabled=true
 
 fixtures="$chart_dir/ci"
 storage_values=(--values "$fixtures/storage-values.yaml")
@@ -546,6 +547,10 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" storage-ingress "${storage_values[@]}" \
     --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false --set publisher.enabled=true
   render_case "$version" "$render_dir" cachestore "${cachestore_values[@]}"
+  render_case "$version" "$render_dir" api-yocto "${gateway_values[@]}" "${cachestore_values[@]}" \
+    --set cachestore.tls.caSecret=ci-cache-ca
+  render_case "$version" "$render_dir" api-yocto-off "${gateway_values[@]}" "${cachestore_values[@]}" \
+    --set cachestore.tls.caSecret=ci-cache-ca --set api.yocto.enabled=false
   render_case "$version" "$render_dir" planner "${planner_values[@]}"
   render_case "$version" "$render_dir" scheduler "${scheduler_values[@]}"
   render_case "$version" "$render_dir" signer "${signer_values[@]}"
@@ -599,7 +604,8 @@ for version in 1.34.0 1.37.0; do
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     printf '\n==> Validate migration and API configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/gateway.yaml" admin check-migrate-config
-    for profile in gateway single scheduler dev dev-build dev-mcp mcp-{gateway,ingress-generic,ingress-traefik,single,readonly,none,dev-debug}; do
+    for profile in gateway single scheduler dev dev-build dev-mcp api-yocto api-yocto-off \
+      mcp-{gateway,ingress-generic,ingress-traefik,single,readonly,none,dev-debug}; do
       validate_config "$render_dir/$profile.yaml" api check-api-config
     done
     printf '\n==> Validate dispatcher configuration (Kubernetes %s)\n' "$version"

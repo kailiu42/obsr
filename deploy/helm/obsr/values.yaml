@@ -185,6 +185,9 @@ pesign:
 
 api:
   enabled: false
+  yocto:
+    # Grant read-only access to Yocto artifacts when API and cachestore are enabled.
+    enabled: true
   # See "OBS-compatible API" in README.md for the PostgreSQL connection budget.
   replicas: 2
   image: {}

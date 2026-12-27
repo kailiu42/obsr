@@ -224,6 +224,12 @@ async fn initialize(config: CachestoreConfig, checks: &Checks) -> Result<Running
             .context("configure cache planner TokenReview")?;
         auth = auth.with_planner_service(planner);
     }
+    if let Some(config) = storage.artifact_read_auth {
+        let reader = storage::load_service_verifier(config)
+            .await
+            .context("configure cache artifact reader TokenReview")?;
+        auth = auth.with_artifact_reader(reader);
+    }
     let tls = storage.tls.as_ref().map(load_tls).transpose()?;
     let db = Db::connect(&DbOptions::from(&config.database).application_name("cachestore"))
         .await
@@ -450,6 +456,10 @@ async fn serve_connection(
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../tests/role_config/mod.rs"]
+mod role_config;
+
 #[cfg(test)]
 mod tests {
     use std::{collections::VecDeque, future::poll_fn, task::Poll};
@@ -476,6 +486,81 @@ mod tests {
             }
             Accept::accept(&mut self.listener).await
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn starts_with_a_configured_artifact_reader() -> Result<()> {
+        use obsr_config::EnvSource;
+        use obsr_db::testing::TestDb;
+        use rcgen::{CertificateParams, KeyPair};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let db = TestDb::start().await;
+        let database = role_config::database(dir, &db.db().pool().connect_options())?;
+        let token = dir.join("token");
+        role_config::private_file(&token, b"fixture-token")?;
+        let ca = dir.join("ca.pem");
+        let reader_ca = dir.join("reader-ca.pem");
+        let pem = CertificateParams::default()
+            .self_signed(&KeyPair::generate()?)?
+            .pem();
+        tokio::fs::write(&ca, &pem).await?;
+        tokio::fs::write(&reader_ca, b"invalid certificate").await?;
+        let auth = |account: &str, audience: &str, ca_file: &std::path::Path| {
+            json!({
+                "allowed_service_accounts": [format!("system:serviceaccount:obsr:{account}")],
+                "audience": audience,
+                "token_review": {
+                    "api_server": "https://127.0.0.1:1/",
+                    "ca_file": ca_file,
+                    "token_file": token
+                }
+            })
+        };
+        let volume = dir.join("cache");
+        tokio::fs::create_dir(&volume).await?;
+        let path = dir.join("cachestore.yaml");
+        tokio::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "database": database,
+                "storage": {
+                    "listen": "127.0.0.1:0",
+                    "shard": "test",
+                    "internal_url": "http://cache/",
+                    "external_url": "https://cache.example.test/",
+                    "data_dir": volume,
+                    "service_auth": auth("scheduler", "obsr-storage", &ca),
+                    "fetch_auth": auth("fetch", "obsr-cache-fetch", &ca),
+                    "artifact_read_auth": auth("api", "obsr-storage", &reader_ca)
+                }
+            }))?,
+        )
+        .await?;
+        let options = LoadOptions {
+            file: FileSource::Path(path),
+            env: EnvSource::None,
+            ..LoadOptions::default()
+        };
+        let checks = Checks::new(&Health::new());
+        let Err(error) = initialize(load(&options)?, &checks).await else {
+            anyhow::bail!("startup accepted an invalid artifact reader CA");
+        };
+        assert_eq!(
+            error.to_string(),
+            "configure cache artifact reader TokenReview"
+        );
+
+        tokio::fs::write(reader_ca, pem).await?;
+        let running = initialize(load(&options)?, &checks).await?;
+        let client = TcpStream::connect(running.listener.local_addr()?).await?;
+        let (accepted, _) = running.listener.accept().await?;
+        drop((accepted, client, running));
+        db.close().await;
+        Ok(())
     }
 
     #[test]
