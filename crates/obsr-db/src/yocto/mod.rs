@@ -13,3 +13,4 @@ pub mod publications;
 pub mod rebuilds;
 pub mod results;
 pub mod tasks;
+pub mod views;
