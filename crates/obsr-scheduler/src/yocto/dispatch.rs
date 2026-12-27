@@ -1,4 +1,4 @@
-//! Turn a current, settled plan into one frozen keep-going build.
+//! Turn a current, settled plan into an atomic wave of frozen builds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
@@ -13,18 +13,26 @@ use obsr_db::yocto::{
     plans, projects, rebuilds,
     results::{self, YoctoWaveJob},
     tasks::{self, TaskKind},
+    views::{self, PlanWave, WaveFilter},
 };
-use obsr_model::types::{MultibuildName, PackageCode, RepoStateCode, Sha256};
+use obsr_model::types::{MultibuildName, PackageCode, Prp, RepoStateCode, Sha256};
 use obsr_model::yocto::{
-    LayerPath, YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobSpec, YoctoLayerRef,
-    YoctoModeReason, YoctoSnapshotRef,
+    LayerPath, YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec,
+    YoctoLayerRef, YoctoModeReason, YoctoPackageKind, YoctoPlanUnit, YoctoSchemaVersion,
+    YoctoSnapshotRef,
 };
 use obsr_proto::yocto::{YoctoTaskError, grant_budget, task_budget};
 use obsr_storage_client::{
     StorageClient,
     cache::{CacheClass, CacheKey},
 };
-use obsr_yocto::{batch, context::ContextInputs, impact, plan::ValidatedPlan, result::Activity};
+use obsr_yocto::{
+    context::ContextInputs,
+    impact::{self, Impact, UnitImpact},
+    plan::{TargetResolution, ValidatedPlan},
+    result::Activity,
+    wave::{self, Baseline, Decision, Phase},
+};
 use serde::Deserialize as _;
 use sqlx::{PgConnection, PgPool};
 
@@ -103,7 +111,29 @@ impl Dispatch<'_> {
         if fetch_pending(fetch) {
             return Ok(recover());
         }
-        let history = super::history(results::unit_results(&mut conn, target).await?);
+        let rows = results::unit_results(&mut conn, target).await?;
+        let preceding = views::plan_waves(
+            &mut conn,
+            self.target.project_id,
+            target,
+            &WaveFilter {
+                after: None,
+                limit: 1,
+            },
+        )
+        .await?
+        .pop();
+        if let Some(previous) = &preceding
+            && let Some(elapsed) = previous.elapsed
+        {
+            tracing::debug!(
+                plan_id = previous.cursor.plan_id,
+                mode = ?previous.mode,
+                reason = ?previous.mode_reason,
+                ?elapsed,
+                "Yocto wave settled"
+            );
+        }
         // This plan covers every request in the snapshot. If another request has
         // arrived since the snapshot, the fenced reconciliation below will retry.
         let rebuilds = rebuilds::pending_rebuilds(&mut conn, target)
@@ -111,92 +141,121 @@ impl Dispatch<'_> {
             .into_iter()
             .map(|(unit, _)| unit)
             .collect();
-        let impact = impact::analyze(plan, &history, &rebuilds);
-        let mut batch = batch::schedule(installed.id, &impact);
-        let failure = if let Some(batch) = &batch
-            && batch.ignore_sstate.is_empty()
-            && plans::dispatched_rounds(&mut conn, target, context_id).await?
-                >= i64::from(self.options.max_batch_rounds)
-        {
-            Some("batch did not converge")
+        let dispatch_history = plans::dispatch_history(&mut conn, target, context_id).await?;
+        let limits = self
+            .options
+            .precise_overrides
+            .get(&Prp::new(
+                self.target.project.clone(),
+                self.target.repository.clone(),
+            ))
+            .copied()
+            .filter(|limits| limits.max_waves != 0);
+        let last_success = if limits.is_some() {
+            match dispatch_history.last_success_context_id {
+                Some(id) if id == context_id => None,
+                Some(id) => tasks::context(&mut conn, id)
+                    .await?
+                    .map(|row| ContextInputs::deserialize(&row.inputs))
+                    .transpose()
+                    .map_err(|_| anyhow::anyhow!("invalid successful Yocto plan context"))?,
+                None => None,
+            }
         } else {
             None
         };
-        let execution = if batch.is_some() && failure.is_none() {
-            let chain = domain_chain(&mut conn, input.domain_id).await?;
-            Some(execution(input, installed.context_digest.clone(), chain))
+        let baseline = if dispatch_history.last_success_context_id == Some(context_id) {
+            Baseline::Compatible
         } else {
-            None
+            Baseline::compare(&input, last_success.as_ref())
+        };
+        let last_units: Vec<_> = preceding
+            .as_ref()
+            .filter(|wave| wave.mode == Some(YoctoJobMode::Precise))
+            .into_iter()
+            .flat_map(|wave| rows.iter().filter(|row| row.plan_id == wave.cursor.plan_id))
+            .map(|row| row.result.unit.clone())
+            .collect();
+        let history = super::history(rows);
+        let impact = impact::analyze(plan, &history, &rebuilds);
+        let phase = dispatch_phase(
+            &dispatch_history,
+            preceding.as_ref(),
+            limits.is_some(),
+            || {
+                last_units.iter().any(|name| {
+                    impact
+                        .state(name)
+                        .is_some_and(|state| state != UnitImpact::Changed)
+                })
+            },
+        );
+        let decision = wave::decide(
+            &impact,
+            limits,
+            baseline,
+            phase,
+            self.options.max_batch_rounds,
+        );
+        let selected = select_jobs(plan, &impact, &input.targets, decision);
+        let chain = if matches!(selected, Selection::Jobs(_)) {
+            domain_chain(&mut conn, input.domain_id).await?
+        } else {
+            Vec::new()
         };
         drop(conn);
-        let mut failure = failure;
-        if let (Some(batch), Some(execution)) = (&mut batch, execution) {
-            if grant_budget(&execution).is_err() {
-                failure = Some("exceeds capability limits");
-            } else {
-                let downloads = probe(
-                    self.options,
-                    &execution.domain_chain,
-                    required_downloads(plan, batch),
-                )
-                .await?;
-                let update = if fetch.is_none() && !downloads.missing.is_empty() {
-                    Some((
-                        waiting_for_fetch(plan, batch, &downloads.missing),
-                        Write::Fetch(execution.domain_chain),
-                    ))
+
+        let mut activity = BTreeMap::new();
+        let mut failure = None;
+        let write = match selected {
+            Selection::Converged => Write::Projection(plan),
+            Selection::Exhausted => {
+                failure = Some("batch did not converge");
+                Write::Projection(plan)
+            }
+            Selection::Jobs(jobs) => {
+                let execution = execution(input, installed.context_digest.clone(), chain);
+                if grant_budget(&execution).is_err() {
+                    failure = Some("exceeds capability limits");
+                    Write::Projection(plan)
                 } else {
-                    batch.spec.mode_reason = Some(YoctoModeReason::PreciseDisabled);
-                    batch.spec.execution = Some(execution);
-                    batch.spec.inputs = downloads.inputs;
-                    batch.spec.ignore_sstate = batch
-                        .ignore_sstate
+                    let paths = jobs
                         .iter()
-                        .filter_map(|unit| plan.unit(unit))
-                        .map(|unit| unit.pn.as_str())
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .map(str::to_owned)
+                        .flat_map(|job| job.downloads.values().copied())
                         .collect();
-                    batch.spec.validate()?;
-                    match task_budget(&batch.spec, batch.expected.keys()) {
-                        Ok(()) => Some((
-                            batch
-                                .expected
-                                .keys()
+                    let downloads = probe(self.options, &execution.domain_chain, paths).await?;
+                    if fetch.is_none() && !downloads.missing.is_empty() {
+                        activity = waiting_for_fetch(plan, &jobs, &downloads.missing);
+                        Write::Fetch(execution.domain_chain)
+                    } else if let Some(jobs) =
+                        freeze(installed.id, execution, jobs, downloads.inputs)?
+                    {
+                        activity.extend(jobs.iter().flat_map(|job| {
+                            job.units
+                                .iter()
                                 .cloned()
                                 .map(|unit| (unit, Activity::Queued))
-                                .collect(),
-                            Write::Enqueue {
-                                spec: &batch.spec,
-                                units: std::mem::take(&mut batch.expected).into_keys().collect(),
+                        }));
+                        Write::Enqueue {
+                            jobs,
+                            observation: Observation {
+                                roots: impact.roots().len(),
+                                remaining: impact.changed().len() - impact.changed_targets().len(),
+                                root_threshold: limits.map(|limits| limits.max_roots),
+                                remaining_threshold: limits.map(|limits| limits.max_remaining),
+                                phase,
                             },
-                        )),
-                        Err(YoctoTaskError::TooLarge(_)) => {
-                            failure = Some("exceeds worker message limit");
-                            None
                         }
-                        Err(err) => return Err(err.into()),
+                    } else {
+                        failure = Some("exceeds worker message limit");
+                        Write::Projection(plan)
                     }
-                };
-                if let Some((activity, write)) = update {
-                    let state = plan_state(plan, installed.id, &history, &activity);
-                    return self
-                        .apply(
-                            view,
-                            installed,
-                            context_id,
-                            DispatchWrite { state, write, next },
-                        )
-                        .await;
                 }
             }
-        }
-        let mut state = plan_state(plan, installed.id, &history, &BTreeMap::new());
-        if let Some(details) = failure
-            && let Some(batch) = &batch
-        {
-            for name in batch.expected.keys() {
+        };
+        let mut state = plan_state(plan, installed.id, &history, &activity);
+        if let Some(details) = failure {
+            for &name in impact.changed() {
                 if let Some(status) = state.packstatus.packages.get_mut(name) {
                     status.code = PackageCode::Failed;
                     status.details = Some(details.to_owned());
@@ -207,11 +266,7 @@ impl Dispatch<'_> {
             view,
             installed,
             context_id,
-            DispatchWrite {
-                state,
-                write: Write::Projection(plan),
-                next,
-            },
+            DispatchWrite { state, write, next },
         )
         .await
     }
@@ -250,9 +305,9 @@ impl Dispatch<'_> {
         let chain = match &write {
             Write::Projection(_) => None,
             Write::Fetch(chain) => Some(chain),
-            Write::Enqueue { spec, .. } => spec
-                .execution
-                .as_ref()
+            Write::Enqueue { jobs, .. } => jobs
+                .first()
+                .and_then(|job| job.spec.execution.as_ref())
                 .map(|execution| &execution.domain_chain),
         };
         if let Some(chain) = chain {
@@ -266,6 +321,7 @@ impl Dispatch<'_> {
                 return Ok(recover());
             }
         }
+        let mut observation = None;
         let next = match write {
             Write::Projection(plan) => {
                 if fetch_pending(latest_fetch(&mut tx, target, installed, context_id).await?) {
@@ -301,28 +357,73 @@ impl Dispatch<'_> {
                 tasks::enqueue(&mut tx, TaskKind::Fetch, context_id, attempts).await?;
                 Recheck::Recover
             }
-            Write::Enqueue { spec, units } => {
-                let name = format!("_yocto_build-{}", installed.id);
-                let ids = results::enqueue_wave(
-                    &mut tx,
-                    self.epoch,
-                    target,
-                    spec,
-                    &[YoctoWaveJob {
-                        job_name: &name,
-                        units: &units,
-                        dispatch_score: 0.0,
-                    }],
-                )
-                .await?;
-                state.lastcheck = Some(serde_json::json!({
-                    "yocto_plan_id": installed.id,
-                    "yocto_job_id": ids[0].get(),
-                }));
+            Write::Enqueue {
+                jobs,
+                observation: selected,
+            } => {
+                let first = jobs.first().context("empty Yocto wave")?;
+                let mode = first.spec.mode;
+                let reason = first.spec.mode_reason;
+                let ids = match mode {
+                    YoctoJobMode::Batch => {
+                        let name = format!("_yocto_build-{}", installed.id);
+                        results::enqueue_wave(
+                            &mut tx,
+                            self.epoch,
+                            target,
+                            &first.spec,
+                            &[wave_job(&name, first)],
+                        )
+                        .await?
+                    }
+                    YoctoJobMode::Precise => {
+                        let names: Vec<_> = (0..jobs.len())
+                            .map(|index| format!("_yocto_build-{}-{index}", installed.id))
+                            .collect();
+                        let wave: Vec<_> = names
+                            .iter()
+                            .zip(&jobs)
+                            .map(|(name, job)| (wave_job(name, job), &job.spec))
+                            .collect();
+                        results::enqueue_precise_wave(&mut tx, self.epoch, target, &wave).await?
+                    }
+                };
+                state.lastcheck = Some(match mode {
+                    YoctoJobMode::Batch => serde_json::json!({
+                        "yocto_plan_id": installed.id,
+                        "yocto_job_id": ids[0].get(),
+                    }),
+                    YoctoJobMode::Precise => serde_json::json!({
+                        "yocto_plan_id": installed.id,
+                        "yocto_job_ids": ids,
+                    }),
+                });
+                observation = Some((selected, mode, reason, jobs.len()));
                 Recheck::Recover
             }
         };
-        publish(tx, self.epoch, self.target, Some(state), next).await
+        let check = publish(tx, self.epoch, self.target, Some(state), next).await?;
+        if let Some((selected, mode, reason, jobs)) = observation {
+            let precise_reason = match (mode, selected.phase) {
+                (YoctoJobMode::Precise, Phase::Initial) => Some("initial_ready_roots"),
+                (YoctoJobMode::Precise, _) => Some("replanned_ready_frontier"),
+                _ => None,
+            };
+            tracing::info!(
+                plan_id = installed.id,
+                ?mode,
+                ?reason,
+                ?precise_reason,
+                roots = selected.roots,
+                remaining = selected.remaining,
+                root_threshold = ?selected.root_threshold,
+                remaining_threshold = ?selected.remaining_threshold,
+                phase = ?selected.phase,
+                jobs,
+                "Yocto wave enqueued"
+            );
+        }
+        Ok(check)
     }
 }
 
@@ -336,46 +437,287 @@ enum Write<'a> {
     Projection(&'a ValidatedPlan),
     Fetch(Vec<i64>),
     Enqueue {
-        spec: &'a YoctoJobSpec,
-        units: Vec<MultibuildName>,
+        jobs: Vec<FrozenJob>,
+        observation: Observation,
     },
 }
 
-fn required_downloads<'a>(
+struct Observation {
+    roots: usize,
+    remaining: usize,
+    root_threshold: Option<usize>,
+    remaining_threshold: Option<usize>,
+    phase: Phase,
+}
+
+fn dispatch_phase(
+    history: &plans::DispatchHistory,
+    preceding: Option<&PlanWave>,
+    enabled: bool,
+    progressed: impl FnOnce() -> bool,
+) -> Phase {
+    let rounds = history.rounds.unwrap_or(history.observed_rounds);
+    if rounds.batch_rounds > 0 || history.rounds.is_none() {
+        return Phase::Batch {
+            // Unknown pre-upgrade history cannot enable precise mode. Count
+            // only known batch dispatches against a bounded post-upgrade budget.
+            rounds: bounded_count(rounds.batch_rounds),
+            reason: preceding
+                .filter(|_| rounds.batch_rounds > 0)
+                .and_then(|wave| wave.mode_reason)
+                .unwrap_or(if enabled {
+                    YoctoModeReason::PreciseNotConverged
+                } else {
+                    YoctoModeReason::PreciseDisabled
+                }),
+        };
+    }
+    if rounds.precise_waves > 0 {
+        Phase::Precise {
+            waves: bounded_count(rounds.precise_waves),
+            progressed: progressed(),
+        }
+    } else {
+        Phase::Initial
+    }
+}
+
+fn bounded_count(count: i64) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+enum Selection<'a> {
+    Converged,
+    Exhausted,
+    Jobs(Vec<SelectedJob<'a>>),
+}
+
+struct SelectedJob<'a> {
+    units: Vec<MultibuildName>,
+    /// Use original configured targets for a batch.
+    targets: Option<Vec<String>>,
+    batch_reason: Option<YoctoModeReason>,
+    downloads: BTreeMap<&'a str, &'a LayerPath>,
+    forced_pns: Vec<String>,
+}
+
+struct FrozenJob {
+    units: Vec<MultibuildName>,
+    spec: YoctoJobSpec,
+}
+
+fn wave_job<'a>(name: &'a str, job: &'a FrozenJob) -> YoctoWaveJob<'a> {
+    YoctoWaveJob {
+        job_name: name,
+        units: &job.units,
+        dispatch_score: 0.0,
+    }
+}
+
+fn select_jobs<'a>(
     plan: &'a ValidatedPlan,
-    batch: &batch::Batch<'_>,
-) -> BTreeSet<&'a LayerPath> {
-    plan.output()
-        .units
+    impact: &Impact<'a>,
+    targets: &[String],
+    decision: Decision<'a>,
+) -> Selection<'a> {
+    let batch_reason = match decision {
+        Decision::Converged => return Selection::Converged,
+        Decision::BatchExhausted => return Selection::Exhausted,
+        Decision::Batch(reason) => reason,
+        Decision::Precise(_) if impact.changed().iter().any(|unit| impact.is_forced(unit)) => {
+            // A unit's signature covers its tasks across all configured targets.
+            // The plan does not prove which tasks a singleton invocation covers.
+            // Keep the full target list before enqueue consumes the rebuild:
+            // a partial execution could otherwise be masked by the old success.
+            tracing::debug!("explicit Yocto rebuild requires the full configured target closure");
+            YoctoModeReason::PreciseNotConverged
+        }
+        Decision::Precise(units) => {
+            let mut configured = BTreeMap::<_, Vec<_>>::new();
+            for target in targets {
+                if let Some(TargetResolution::Unit(unit)) = plan.targets().get(target) {
+                    configured.entry(unit).or_default().push(target.clone());
+                }
+            }
+            let uninative: BTreeMap<_, _> = plan
+                .topological()
+                .flat_map(|unit| unit.downloads.iter().map(|download| &download.filename))
+                .filter(|path| path.as_str().starts_with("uninative/"))
+                .map(|path| (path.as_str(), path))
+                .collect();
+            let jobs = units
+                .into_iter()
+                .map(|name| {
+                    let unit = plan.unit(name)?;
+                    let targets = configured
+                        .remove(name)
+                        .or_else(|| native_target(unit).map(|target| vec![target]))?;
+                    let mut downloads = uninative.clone();
+                    let mut seen = BTreeSet::new();
+                    let mut todo = vec![unit];
+                    while let Some(member) = todo.pop() {
+                        if seen.insert(&member.unit) {
+                            downloads.extend(required_downloads(member, false));
+                            todo.extend(
+                                member.dependencies.iter().filter_map(|dep| plan.unit(dep)),
+                            );
+                        }
+                    }
+                    Some(SelectedJob {
+                        units: vec![name.clone()],
+                        targets: Some(targets),
+                        batch_reason: None,
+                        downloads,
+                        forced_pns: Vec::new(),
+                    })
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(jobs) = jobs {
+                return Selection::Jobs(jobs);
+            }
+            YoctoModeReason::PreciseNotConverged
+        }
+    };
+    let downloads = plan
+        .topological()
+        .flat_map(|unit| required_downloads(unit, impact.is_forced(&unit.unit)))
+        .collect();
+    let forced_pns = impact
+        .changed()
         .iter()
-        .flat_map(|unit| {
-            let required =
-                !unit.missing_sstate.is_empty() || batch.ignore_sstate.contains(&unit.unit);
-            unit.downloads.iter().filter_map(move |download| {
-                let path = &download.filename;
-                (required || path.as_str().starts_with("uninative/")).then_some(path)
-            })
-        })
-        .collect()
+        .filter(|unit| impact.is_forced(unit))
+        .filter_map(|unit| plan.unit(unit))
+        .map(|unit| unit.pn.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    Selection::Jobs(vec![SelectedJob {
+        units: impact.changed().iter().map(|&unit| unit.clone()).collect(),
+        targets: None,
+        batch_reason: Some(batch_reason),
+        downloads,
+        forced_pns,
+    }])
+}
+
+fn native_target(unit: &YoctoPlanUnit) -> Option<String> {
+    // PN is BitBake's actual selector for a recipe, including native,
+    // nativesdk and multilib variants. It omits the multiconfig prefix and
+    // SDK task; require a configured binding rather than guessing either.
+    let flavor = unit
+        .unit
+        .as_str()
+        .split_once(':')
+        .map_or("", |(_, flavor)| flavor);
+    (unit.kind != YoctoPackageKind::Sdk && !flavor.starts_with("mc-") && !flavor.contains("-mc-"))
+        .then(|| unit.pn.clone())
+}
+
+fn required_downloads(
+    unit: &YoctoPlanUnit,
+    forced: bool,
+) -> impl Iterator<Item = (&str, &LayerPath)> {
+    unit.downloads.iter().filter_map(move |download| {
+        let path = &download.filename;
+        (forced || !unit.missing_sstate.is_empty() || path.as_str().starts_with("uninative/"))
+            .then_some((path.as_str(), path))
+    })
+}
+
+fn freeze(
+    plan_id: i64,
+    mut execution: YoctoExecution,
+    mut selected: Vec<SelectedJob<'_>>,
+    mut inputs: Vec<YoctoInputRef>,
+) -> Result<Option<Vec<FrozenJob>>> {
+    let last = selected.pop().context("empty Yocto wave")?;
+    let mut jobs = Vec::with_capacity(selected.len() + 1);
+    let mut add = |mut execution: YoctoExecution, job: SelectedJob<'_>, inputs| {
+        let mode = if let Some(targets) = job.targets {
+            execution.targets = targets;
+            YoctoJobMode::Precise
+        } else {
+            YoctoJobMode::Batch
+        };
+        let spec = YoctoJobSpec {
+            version: YoctoSchemaVersion::V1,
+            plan_id,
+            mode,
+            mode_reason: job.batch_reason,
+            execution: Some(execution),
+            inputs,
+            ignore_sstate: job.forced_pns,
+        };
+        spec.validate()?;
+        match task_budget(&spec, &job.units) {
+            Ok(()) => {
+                jobs.push(FrozenJob {
+                    spec,
+                    units: job.units,
+                });
+                Ok(true)
+            }
+            Err(YoctoTaskError::TooLarge(_)) => Ok(false),
+            Err(err) => Err(anyhow::Error::from(err)),
+        }
+    };
+    if last.targets.is_some() {
+        execution.targets.clear();
+    }
+    for job in selected {
+        let job_inputs = inputs
+            .iter()
+            .filter(|input| job.downloads.contains_key(input.path.as_str()))
+            .cloned()
+            .collect();
+        if !add(execution.clone(), job, job_inputs)? {
+            return Ok(None);
+        }
+    }
+    if last.targets.is_some() {
+        inputs.retain(|input| last.downloads.contains_key(input.path.as_str()));
+    }
+    if !add(execution, last, inputs)? {
+        return Ok(None);
+    }
+    Ok(Some(jobs))
 }
 
 fn waiting_for_fetch(
     plan: &ValidatedPlan,
-    batch: &batch::Batch<'_>,
+    jobs: &[SelectedJob<'_>],
     missing: &BTreeSet<String>,
 ) -> BTreeMap<MultibuildName, Activity<'static>> {
-    let uninative_missing = missing.iter().any(|path| path.starts_with("uninative/"));
-    plan.output()
-        .units
-        .iter()
-        .filter(|unit| {
-            (uninative_missing && batch.expected.contains_key(&unit.unit))
-                || unit
-                    .downloads
-                    .iter()
-                    .any(|download| missing.contains(download.filename.as_str()))
+    if let [batch] = jobs
+        && batch.targets.is_none()
+    {
+        let members = missing
+            .iter()
+            .any(|path| path.starts_with("uninative/"))
+            .then(|| batch.units.iter().collect::<BTreeSet<_>>());
+        return plan
+            .topological()
+            .filter(|unit| {
+                members
+                    .as_ref()
+                    .is_some_and(|units| units.contains(&unit.unit))
+                    || unit
+                        .downloads
+                        .iter()
+                        .any(|download| missing.contains(download.filename.as_str()))
+            })
+            .map(|unit| (unit.unit.clone(), Activity::Fetching))
+            .collect();
+    }
+    jobs.iter()
+        .filter(|job| job.downloads.keys().any(|&path| missing.contains(path)))
+        .flat_map(|job| {
+            job.units
+                .iter()
+                .cloned()
+                .map(|unit| (unit, Activity::Fetching))
         })
-        .map(|unit| (unit.unit.clone(), Activity::Fetching))
         .collect()
 }
 
@@ -501,4 +843,119 @@ pub(super) async fn probe_downloads(
         }
     }
     Ok(downloads)
+}
+
+#[cfg(test)]
+mod tests {
+    use obsr_yocto::impact::History;
+    use obsr_yocto::plan::{LayerSnapshot, PlanContext, parse_plan};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn precise_execution_preserves_configured_tasks_and_multiconfig() -> Result<()> {
+        let targets = ["image:do_populate_sdk", "mc:board:image:do_build"].map(str::to_owned);
+        let sdk: MultibuildName = "image:sdk".parse()?;
+        let board: MultibuildName = "image:mc-board".parse()?;
+        let context = PlanContext {
+            targets: targets.iter().cloned().collect(),
+            target_overrides: BTreeMap::from([
+                (targets[0].clone(), sdk.clone()),
+                (targets[1].clone(), board.clone()),
+            ]),
+            layers: BTreeMap::from([(
+                "Core".parse()?,
+                LayerSnapshot {
+                    commit: "a".repeat(40).parse()?,
+                    regular_files: ["image.bb".parse()?].into(),
+                },
+            )]),
+            ..PlanContext::default()
+        };
+        let units = [(&sdk, "sdk"), (&board, "image")].map(|(unit, kind)| {
+            json!({
+                "unit": unit, "pn": "image", "kind": kind, "layer": "Core",
+                "recipe_path": "image.bb", "signature": "b".repeat(64),
+            })
+        });
+        let report = serde_json::to_vec(&json!({"schema_version": 1, "units": units}))?;
+        let plan = parse_plan(&report, &context)?;
+        let impact = impact::analyze(&plan, &BTreeMap::new(), &BTreeSet::new());
+        let selected = select_jobs(
+            &plan,
+            &impact,
+            &targets,
+            Decision::Precise(vec![&sdk, &board]),
+        );
+        let Selection::Jobs(jobs) = selected else {
+            anyhow::bail!("changed configured targets should be executable");
+        };
+        assert_eq!(jobs.len(), 2);
+        for (job, target) in jobs.iter().zip(targets) {
+            assert_eq!(job.targets.as_deref(), Some([target].as_slice()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_rebuild_preserves_all_targets_that_contribute_to_its_signature() -> Result<()> {
+        let targets = ["libfoo:do_fetch", "app:do_compile"].map(str::to_owned);
+        let libfoo: MultibuildName = "libfoo".parse()?;
+        let signature: Sha256 = "b".repeat(64).parse()?;
+        let context = PlanContext {
+            targets: targets.iter().cloned().collect(),
+            layers: BTreeMap::from([(
+                "Core".parse()?,
+                LayerSnapshot {
+                    commit: "a".repeat(40).parse()?,
+                    regular_files: ["libfoo.bb".parse()?, "app.bb".parse()?].into(),
+                },
+            )]),
+            ..PlanContext::default()
+        };
+        // app:do_compile also reaches libfoo:do_populate_sysroot.
+        let units = json!([
+            {
+                "unit": "libfoo", "pn": "libfoo", "kind": "recipe", "layer": "Core",
+                "recipe_path": "libfoo.bb", "signature": signature,
+            },
+            {
+                "unit": "app", "pn": "app", "kind": "recipe", "layer": "Core",
+                "recipe_path": "app.bb", "signature": signature, "dependencies": ["libfoo"],
+            },
+        ]);
+        let report = serde_json::to_vec(&json!({"schema_version": 1, "units": units}))?;
+        let plan = parse_plan(&report, &context)?;
+        let history = plan
+            .topological()
+            .map(|unit| {
+                (
+                    unit.unit.clone(),
+                    History {
+                        last_success: Some(signature.clone()),
+                        ..History::default()
+                    },
+                )
+            })
+            .collect();
+        let impact = impact::analyze(&plan, &history, &BTreeSet::from([libfoo.clone()]));
+        let decision = wave::decide(
+            &impact,
+            Some(wave::PreciseLimits::default()),
+            Baseline::Compatible,
+            Phase::Initial,
+            3,
+        );
+        let Selection::Jobs(jobs) = select_jobs(&plan, &impact, &targets, decision) else {
+            anyhow::bail!("same-signature explicit rebuild must enqueue");
+        };
+        let [job] = jobs.as_slice() else {
+            anyhow::bail!("explicit rebuild should produce a single batch job");
+        };
+        assert_eq!(job.units, [libfoo]);
+        assert_eq!(job.targets.as_deref().unwrap_or(&targets), targets);
+        assert_eq!(job.forced_pns, ["libfoo"]);
+        Ok(())
+    }
 }

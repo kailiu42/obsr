@@ -10,3 +10,4 @@ mod digest;
 pub mod impact;
 pub mod plan;
 pub mod result;
+pub mod wave;

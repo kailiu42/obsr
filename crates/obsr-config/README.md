@@ -510,6 +510,25 @@ limits automatic batch waves for an unchanged context. `download_probe_concurren
 (default `16`) limits concurrent download lookups per target check. `fetch_attempts`
 (default `3`) limits lease attempts for a plan's single Fetch task.
 
+Precise scheduling is opt-in per repository through
+`scheduler.yocto.precise_overrides`, keyed by exact `project/repository`.
+Each entry is an object: `max_roots` defaults to `8`, `max_remaining` defaults
+to that entry's `max_roots`, and `max_waves` defaults to `3`. Both thresholds
+may be zero. Omit a repository to disable precise scheduling for it, or set
+its `max_waves` to `0`. Explicit rebuilds use the complete configured target
+list so all tasks contributing to the requested unit are rebuilt.
+
+```yaml
+scheduler:
+  yocto:
+    precise_overrides:
+      My:Project/standard: {}
+      My:Project/custom:
+        max_roots: 4
+        max_remaining: 6
+        max_waves: 2
+```
+
 `dispatcher.yocto.domain_concurrency.default` limits concurrently leased Yocto
 jobs to `1` per write domain by default. Set positive overrides in
 `dispatcher.yocto.domain_concurrency.overrides`, keyed by exact domain name.

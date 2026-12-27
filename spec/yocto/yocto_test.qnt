@@ -2,6 +2,7 @@ module yocto_test {
   import yocto_test_paths as Good
   import yocto_test_batch_limit as Limit
   import yocto_test_modes.*
+  import yocto_test_m3.*
   import yocto_test_mutants.*
 
   run yS1WorkerAttemptTest = Good::workerAttempt
@@ -314,6 +315,49 @@ module yocto_test_modes {
     .expect(X::quiet and X::safety and projection(X::s, 1))
     .then(xSecond.length().reps(i => X::takeEvent(xSecond.nth(i))))
     .expect(X::quiet and X::safety and projection(X::s, 2) and X::obsPreciseToBatch)
+}
+
+module yocto_test_m3 {
+  import yocto_bounds.SIM from "./yocto"
+  import yocto_core.* from "./yocto"
+  pure val M3 = SIM.with("packages", 4).with("maxWaves", 1).with("maxRounds", 2)
+  pure val BATCH = M3.with("modes", Set("batch"))
+  import yocto_model(C = M3, BUG = "none") as M from "./yocto"
+  import yocto_model(C = BATCH, BUG = "none") as B from "./yocto"
+
+  action plan = M::StartPlanAt.then(M::CommitPlanAt(M::s.planner.attempt))
+    .then(M::IngestPlanAt(M::s.epoch))
+  action batchPlan = B::StartPlanAt.then(B::CommitPlanAt(B::s.planner.attempt))
+    .then(B::IngestPlanAt(B::s.epoch))
+  pure def successfulM3Projection(x: State): bool = units(M3).forall(p =>
+    expected(x, p) == 1 and classifyIn(x, p, "none") == "succeeded")
+
+  run partialSettlementFallbackTest = M::InitAt(Set(), Set(), 0).then(plan)
+    .then(M::EnqueueWaveAt)
+    .expect(M::s.jobs.get(1).units == Set(1) and M::s.jobs.get(2).units == Set(4)
+      and M::s.preciseWaves.get(1) == 1 and M::s.batchRounds.get(1) == 0)
+    .then(M::ClaimAt(1)).then(M::BuildUnitAt(1, 1)).then(M::CommitAt(1, 1)).then(M::ImportAt(1, 1))
+    .then(plan)
+    .expect(not(can(M::s, at("EnqueueBatch", 1), M3, "none"))
+      and not(can(M::s, at("EnqueueWave", 1), M3, "none")))
+    .then(M::ClaimAt(2)).then(M::BuildUnitAt(2, 4)).then(M::CommitAt(2, 1)).then(M::ImportAt(2, 1))
+    .expect(not(can(M::s, at("EnqueueBatch", 1), M3, "none")))
+    .then(plan)
+    .expect(not(can(M::s, at("EnqueueWave", 1), M3, "none")))
+    .then(M::EnqueueBatchAt)
+    .expect(M::s.batchRounds.get(1) == 1 and M::s.preciseWaves.get(1) == 1
+      and M::s.jobs.get(3).units == Set(2, 3))
+    .then(M::ClaimAt(3)).then(M::BuildUnitAt(3, 2)).then(M::BuildUnitAt(3, 3))
+    .then(M::CommitAt(3, 1)).then(M::ImportAt(3, 1)).then(plan)
+    .expect(M::quiet and M::safety and successfulM3Projection(M::s)
+      and not(can(M::s, at("EnqueueWave", 1), M3, "none")))
+
+  run allBatchProjectionTest = B::InitAt(Set(), Set(), 0).then(batchPlan)
+    .then(B::EnqueueBatchAt).then(B::ClaimAt(1))
+    .then(B::BuildUnitAt(1, 1)).then(B::BuildUnitAt(1, 2))
+    .then(B::BuildUnitAt(1, 3)).then(B::BuildUnitAt(1, 4))
+    .then(B::CommitAt(1, 1)).then(B::ImportAt(1, 1)).then(batchPlan)
+    .expect(B::quiet and B::safety and successfulM3Projection(B::s))
 }
 
 module yocto_test_mutants {
