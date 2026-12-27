@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::env;
 use std::future::Future;
@@ -366,24 +367,26 @@ async fn plan(
         None => trigger.await?,
     };
     if let Some(deadline) = deadline {
-        let requested: HashMap<_, _> = receipt
+        let targets: HashMap<_, _> = receipt
             .iter()
             .map(|target| {
                 (
                     (target.repository.as_str(), target.arch.as_str()),
-                    target.generation,
+                    Cell::new(Some(target.generation)),
                 )
             })
             .collect();
+        let mut remaining = targets.len();
         loop {
             let statuses = deadline
                 .run(remote.yocto_plan_status(project, selection))
                 .await??;
-            let mut completed = 0;
             for status in statuses {
-                let Some(&generation) =
-                    requested.get(&(status.repository.as_str(), status.arch.as_str()))
-                else {
+                let target = (status.repository.as_str(), status.arch.as_str());
+                let Some(pending) = targets.get(&target) else {
+                    continue;
+                };
+                let Some(generation) = pending.get() else {
                     continue;
                 };
                 if status.installed.is_none_or(|id| id < generation) {
@@ -391,7 +394,10 @@ async fn plan(
                 }
                 // Active phases can mask a failed installed generation; wait for a terminal phase.
                 match status.phase {
-                    PlanPhase::Idle => completed += 1,
+                    PlanPhase::Idle => {
+                        pending.set(None);
+                        remaining -= 1;
+                    }
                     PlanPhase::Failed => bail!(
                         "Yocto planning failed for {}/{} (requested generation {})",
                         status.repository,
@@ -401,7 +407,7 @@ async fn plan(
                     PlanPhase::Resolving | PlanPhase::Planning => {}
                 }
             }
-            if completed == requested.len() {
+            if remaining == 0 {
                 break;
             }
             deadline.run(sleep(POLL_INTERVAL)).await?;

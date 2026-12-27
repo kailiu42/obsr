@@ -409,8 +409,7 @@ async fn plan_receipt_stays_fixed_and_every_target_must_finish() {
         post(SCOPED, RECEIPT),
         post(PLAN, RECEIPTS),
         get(PLAN_STATUS, r#"<yoctoplans><target repository="repo" arch="x86_64" requested="7" installed="6" phase="failed"/><target repository="other" arch="aarch64" requested="3" installed="3" phase="idle"/></yoctoplans>"#),
-        get(PLAN_STATUS, r#"<yoctoplans><target repository="repo" arch="x86_64" requested="8" installed="8" phase="idle"/><target repository="other" arch="aarch64" requested="5" installed="3" phase="planning"/></yoctoplans>"#),
-        get(PLAN_STATUS, r#"<yoctoplans><target repository="repo" arch="x86_64" requested="8" installed="8" phase="idle"/><target repository="other" arch="aarch64" requested="5" installed="4" phase="idle"/></yoctoplans>"#),
+        get(PLAN_STATUS, r#"<yoctoplans><target repository="other" arch="aarch64" requested="5" installed="5" phase="failed"/><target repository="repo" arch="x86_64" requested="8" installed="8" phase="idle"/></yoctoplans>"#),
     ])
     .await;
     let dir = sandbox(&server.uri());
