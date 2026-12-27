@@ -9,10 +9,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Response, sse::Event},
 };
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use obsr_backend::{BackendErrorKind, ByteRange, LogSelect, ResultQuery};
 use obsr_db::build::jobs::JobAttempt;
-use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
+use obsr_model::types::{Arch, MultibuildName, ProjectName, Prpa, RepoName};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep_until, timeout};
 use utoipa::{IntoParams, ToSchema};
@@ -21,7 +21,11 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     app::AppState,
     auth::Principal,
-    build::{self, LiveChunk},
+    build::{
+        self, LiveChunk,
+        logs::{Archive as LogArchive, wait_for_archive},
+        yocto,
+    },
     error::ApiError,
     source::invalid,
     ui::{
@@ -66,27 +70,29 @@ struct LogPath {
 struct Target {
     prpa: Prpa,
     package: MultibuildName,
-    source: PackageName,
 }
 
 impl Target {
-    async fn authorize(
-        path: LogPath,
+    fn new(path: LogPath) -> Self {
+        Self {
+            prpa: Prpa::new(path.project, path.repository, path.arch),
+            package: path.package,
+        }
+    }
+
+    async fn yocto_log(
+        &self,
         state: &AppState,
         principal: &Principal,
-    ) -> Result<Self, ApiError> {
-        let target = Self {
-            prpa: Prpa::new(path.project, path.repository, path.arch),
-            source: build::access::source_package(&path.package)?,
-            package: path.package,
-        };
-        target.check(state, principal).await?;
-        Ok(target)
+        which: LogSelect,
+    ) -> Result<Option<yocto::LogSelection>, ApiError> {
+        yocto::log_selection(state, principal, &self.prpa, &self.package, which).await
     }
 
     async fn check(&self, state: &AppState, principal: &Principal) -> Result<(), ApiError> {
         let subject = state.authz.subject(principal).await?;
-        build::access::log(state, &subject, &self.prpa, &self.source).await?;
+        let source = build::access::source_package(&self.package)?;
+        build::access::log(state, &subject, &self.prpa, &source).await?;
         Ok(())
     }
 
@@ -205,12 +211,40 @@ async fn log(
     Path(path): Path<LogPath>,
     Query(query): Query<LogQuery>,
 ) -> Result<Json<BuildLog>, UiError> {
-    let target = Target::authorize(path, &state, &principal).await?;
+    let target = Target::new(path);
+    let composition = target
+        .yocto_log(&state, &principal, LogSelect::Last)
+        .await?;
+    if composition.is_none() {
+        target.check(&state, &principal).await?;
+    }
     if query.offset.is_some() && query.tail_bytes.is_some() {
         return Err(invalid("offset and tail_bytes are mutually exclusive").into());
     }
     if query.tail_bytes.is_some_and(|tail| tail > MAX_TAIL_BYTES) {
         return Err(invalid("tail_bytes must not exceed 1048576").into());
+    }
+    let limit = query.tail_bytes.map_or(PAGE_BYTES, |tail| tail as usize);
+    if let Some(selection) = composition {
+        if let Some(job) = selection.pending {
+            return Ok(Json(BuildLog::page(
+                LogState::Live,
+                Some(job.attempt.get()),
+                0,
+                &[],
+                LogStatus::default(),
+            )));
+        }
+        let log = LogArchive::yocto(
+            &state,
+            &target.prpa,
+            &target.package,
+            LogSelect::Last,
+            selection.archived,
+        );
+        return Ok(Json(
+            archive(&log, query, limit, LogStatus::default()).await?,
+        ));
     }
     let mut scope = ResultQuery::new(target.prpa.project().clone());
     scope.repository = Some(target.prpa.repository().clone());
@@ -218,7 +252,6 @@ async fn log(
     scope.packages.push(target.package.clone());
     let results = build::reads(&state)?.status(&scope).await?;
     let job = target.status(&Snapshot::new(results)).unwrap_or_default();
-    let limit = query.tail_bytes.map_or(PAGE_BYTES, |tail| tail as usize);
     let mut live = if query.tail_bytes.is_some() {
         // Probe without downloading the head. A new attempt may replace this
         // one between the probe and the actual read, invalidating the offset.
@@ -269,21 +302,17 @@ async fn log(
             job,
         )));
     }
-    Ok(Json(archive(&state, &target, query, limit, job).await?))
+    let log = LogArchive::distribution(&state, &target.prpa, &target.package, LogSelect::Last);
+    Ok(Json(archive(&log, query, limit, job).await?))
 }
 
 async fn archive(
-    state: &AppState,
-    target: &Target,
+    archive: &LogArchive<'_>,
     query: LogQuery,
     limit: usize,
     job: LogStatus,
 ) -> Result<BuildLog, ApiError> {
-    let reads = build::reads(state)?;
-    let entry = match reads
-        .archived_log_entry(&target.prpa, &target.package, LogSelect::Last)
-        .await
-    {
+    let entry = match archive.entry().await {
         Ok(entry) => entry,
         Err(error) if matches!(error.kind(), BackendErrorKind::NotFound) => {
             return Ok(BuildLog::page(LogState::None, None, 0, &[], job));
@@ -299,9 +328,7 @@ async fn archive(
         start,
         end: start + len - 1,
     };
-    let log = reads
-        .archived_log(&target.prpa, &target.package, LogSelect::Last, Some(range))
-        .await?;
+    let log = archive.open(Some(range)).await?;
     let source_len = log
         .content_range
         .map_or(log.len, |range| range.complete_length);
@@ -353,11 +380,27 @@ async fn download(
     Path(path): Path<LogPath>,
     Query(query): Query<DownloadQuery>,
 ) -> Result<Response, UiError> {
-    let target = Target::authorize(path, &state, &principal).await?;
-    let which = match query.which.unwrap_or(DownloadSelection::Last) {
-        DownloadSelection::Last => LogSelect::Last,
+    let target = Target::new(path);
+    let download = query.which.unwrap_or(DownloadSelection::Last);
+    let which = match download {
+        DownloadSelection::Last | DownloadSelection::Current => LogSelect::Last,
         DownloadSelection::LastSucceeded => LogSelect::LastSucceeded,
-        DownloadSelection::Current => {
+    };
+    let archive = if let Some(selection) = target.yocto_log(&state, &principal, which).await? {
+        if matches!(download, DownloadSelection::Current) && selection.pending.is_some() {
+            // No unit bytes are available until the batch log has been imported.
+            return Ok(raw_download(Body::empty(), 0));
+        }
+        LogArchive::yocto(
+            &state,
+            &target.prpa,
+            &target.package,
+            which,
+            selection.archived,
+        )
+    } else {
+        target.check(&state, &principal).await?;
+        if matches!(download, DownloadSelection::Current) {
             let snapshot = tokio::select! {
                 biased;
                 () = state.build_shutdown.cancelled() => return Err(build::live::unavailable().into()),
@@ -368,12 +411,10 @@ async fn download(
             if let Some((body, len)) = snapshot {
                 return Ok(raw_download(body, len));
             }
-            LogSelect::Last
         }
+        LogArchive::distribution(&state, &target.prpa, &target.package, which)
     };
-    let log = build::reads(&state)?
-        .archived_log(&target.prpa, &target.package, which, None)
-        .await?;
+    let log = archive.open(None).await?;
     Ok(raw_download(Body::from_stream(log.body), log.len))
 }
 
@@ -515,6 +556,25 @@ impl Cursor {
         }
         event.json_data(data).map_err(ApiError::internal)
     }
+
+    fn archive_end(self, job: Option<JobAttempt>) -> Result<Event, ApiError> {
+        // Only a cursor for this exact archive can safely resume it.
+        let cursor = Self {
+            job,
+            offset: if job.is_some() && job == self.job {
+                self.offset
+            } else {
+                0
+            },
+        };
+        cursor.event(
+            "end",
+            LogEnd {
+                attempt: job.map(|job| job.attempt.get()),
+                offset: cursor.offset,
+            },
+        )
+    }
 }
 
 /// Follow a build. Events are status (LogStatus), chunk (LogChunk), restart
@@ -534,8 +594,28 @@ async fn events(
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
 ) -> Result<Response, UiError> {
-    let target = Target::authorize(path, &state, &principal).await?;
+    let target = Target::new(path);
     let cursor = Cursor::resume(&headers, query)?;
+    if let Some(selection) = target
+        .yocto_log(&state, &principal, LogSelect::Last)
+        .await?
+    {
+        let permit = state.sse.acquire(client)?;
+        let event = stream::once(async move {
+            let job = match selection.pending {
+                Some(job) => {
+                    wait_for_archive(&state, &principal, &target.prpa, &target.package, job)
+                        .await
+                        .ok()?
+                        .then_some(job)
+                }
+                None => selection.archived,
+            };
+            cursor.archive_end(job).ok()
+        });
+        return Ok(permit.response(event.filter_map(std::future::ready)));
+    }
+    target.check(&state, &principal).await?;
     let permit = state.sse.acquire(client)?;
     let results = state
         .hub

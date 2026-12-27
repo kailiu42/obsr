@@ -76,6 +76,16 @@ fn bad_offset(summary: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameter", summary)
 }
 
+pub(crate) fn log_permit(state: &AppState) -> Result<OwnedSemaphorePermit, ApiError> {
+    state.log_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "build_log_busy",
+            "Too many live log requests",
+        )
+    })
+}
+
 pub(crate) fn body(
     state: &AppState,
     reads: Arc<dyn BuildReads>,
@@ -89,13 +99,7 @@ pub(crate) fn body(
     if end == Some(cursor) {
         return Ok(Body::empty());
     }
-    let permit = state.log_slots.clone().try_acquire_owned().map_err(|_| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "build_log_busy",
-            "Too many live log requests",
-        )
-    })?;
+    let permit = log_permit(state)?;
     let snapshot = match mode {
         Mode::Snapshot => Some(Snapshot {
             deadline: Instant::now() + SNAPSHOT_WAIT,

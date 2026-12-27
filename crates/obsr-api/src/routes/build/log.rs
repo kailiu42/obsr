@@ -1,4 +1,7 @@
-use std::time::{Duration, UNIX_EPOCH};
+use std::{
+    io,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use axum::{
     Extension,
@@ -7,7 +10,9 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::Response,
 };
+use futures_util::{TryStreamExt, stream};
 use obsr_backend::{BackendErrorKind, ByteRange, LogSelect};
+use obsr_db::build::jobs::JobAttempt;
 use obsr_model::{
     types::{Arch, MultibuildName, ProjectName, Prpa, RepoName},
     xml::directory::{Directory, DirectoryEntry, DirectoryItem},
@@ -17,10 +22,13 @@ use serde::Deserialize;
 use super::query::{Query, unsupported};
 use crate::{
     app::AppState,
+    auth::Principal,
     authz::{Denial, Subject},
     build::{
         BuildReadError, BuildReads, access,
         live::{self, Mode, Offsets},
+        logs::{Archive, wait_for_archive},
+        yocto,
     },
     error::ApiError,
     mcp::{PIN_HEADER, PureRead},
@@ -43,6 +51,7 @@ pub(crate) struct LogPath {
 pub(crate) async fn get(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
+    Extension(principal): Extension<Principal>,
     pure: Option<Extension<PureRead>>,
     path: Result<Path<LogPath>, PathRejection>,
     RawQuery(raw): RawQuery,
@@ -50,27 +59,41 @@ pub(crate) async fn get(
     let Path(path) = path.map_err(|_| invalid("path"))?;
     let target = Prpa::new(path.project, path.repository, path.arch);
     let package = path.package;
-    let source = access::source_package(&package)?;
-    access::log(&state, &subject, &target, &source)
-        .await
-        .map_err(|denial| match denial {
-            Denial::BinaryDownload => ApiError::new(
-                StatusCode::FORBIDDEN,
-                "download_binary_no_permission",
-                format!(
-                    "No permission to download binaries from package {package}, project {}",
-                    target.project()
-                ),
-            ),
-            other => other.into(),
-        })?;
-
     let query = Query::parse(
         raw.as_deref(),
         &["start", "end", "view"],
         &[],
         &["nostream", "last", "lastsucceeded"],
-    )?;
+    );
+    let which = if query
+        .as_ref()
+        .is_ok_and(|query| query.flag("lastsucceeded"))
+    {
+        LogSelect::LastSucceeded
+    } else {
+        LogSelect::Last
+    };
+    let composition = yocto::log_selection(&state, &principal, &target, &package, which).await?;
+    let source = if composition.is_none() {
+        let source = access::source_package(&package)?;
+        access::log(&state, &subject, &target, &source)
+            .await
+            .map_err(|denial| match denial {
+                Denial::BinaryDownload => ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "download_binary_no_permission",
+                    format!(
+                        "No permission to download binaries from package {package}, project {}",
+                        target.project()
+                    ),
+                ),
+                other => other.into(),
+            })?;
+        Some(source)
+    } else {
+        None
+    };
+    let query = query?;
     let entry = match query.one("view") {
         Some("entry") => true,
         Some(_) => return Err(unsupported("log view")),
@@ -80,8 +103,30 @@ pub(crate) async fn get(
         start: offset(&query, "start")?.unwrap_or(0),
         end: offset(&query, "end")?,
     };
+    if let Some(selection) = composition {
+        if !entry
+            && pure.is_none()
+            && !query.flag("last")
+            && !query.flag("nostream")
+            && which == LogSelect::Last
+            && let Some(job) = selection.pending
+        {
+            return follow_yocto(state, principal, target, package, offsets, job);
+        }
+        let archive = Archive::yocto(&state, &target, &package, which, selection.archived);
+        let mut response = archived(&archive, &package, offsets, entry).await?;
+        if pure.is_some()
+            && let Some(job) = selection.archived
+        {
+            pin_attempt(&mut response, job)?;
+        }
+        return Ok(response);
+    }
+
     // Source diagnostics apply only when start is omitted or literally zero.
-    if matches!(query.one("start"), None | Some("0")) {
+    if let Some(source) = source
+        && matches!(query.one("start"), None | Some("0"))
+    {
         let message = if pure.is_some() {
             state
                 .sources
@@ -109,11 +154,6 @@ pub(crate) async fn get(
     }
 
     let reads = state.builds.as_ref().ok_or_else(live::unavailable)?;
-    let which = if query.flag("lastsucceeded") {
-        LogSelect::LastSucceeded
-    } else {
-        LogSelect::Last
-    };
     if !query.flag("last") && which == LogSelect::Last && pure.is_some() {
         let snapshot = live_snapshot(reads.as_ref(), &target, &package, offsets, entry);
         let response = tokio::select! {
@@ -150,18 +190,48 @@ pub(crate) async fn get(
         }
     }
 
-    if entry {
-        let info = reads
-            .archived_log_entry(&target, &package, which)
+    let archive = Archive::distribution(&state, &target, &package, which);
+    archived(&archive, &package, offsets, entry).await
+}
+
+fn follow_yocto(
+    state: AppState,
+    principal: Principal,
+    target: Prpa,
+    package: MultibuildName,
+    offsets: Offsets,
+    job: JobAttempt,
+) -> Result<Response, ApiError> {
+    let permit = live::log_permit(&state)?;
+    let stream = stream::once(async move {
+        let _permit = permit;
+        let body = if wait_for_archive(&state, &principal, &target, &package, job)
             .await
-            .map_err(|error| archive_error(&package, error, entry))?;
-        let mtime = info
-            .last_modified
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |elapsed| elapsed.as_secs());
-        return log_entry(info.len, Some(mtime));
-    }
-    archived(reads.as_ref(), &target, &package, which, offsets).await
+            .map_err(stream_error)?
+        {
+            let archive = Archive::yocto(&state, &target, &package, LogSelect::Last, Some(job));
+            archived(&archive, &package, offsets, false)
+                .await
+                .map_err(stream_error)?
+                .into_body()
+        } else {
+            Body::empty()
+        };
+        Ok::<_, axum::Error>(body.into_data_stream())
+    });
+    Ok(text(
+        Body::from_stream(stream.try_flatten()),
+        PLAIN_TEXT_CONTENT_TYPE,
+        None,
+    ))
+}
+
+fn stream_error(error: ApiError) -> axum::Error {
+    axum::Error::new(io::Error::other(format!(
+        "Yocto build log: {} ({})",
+        error.code(),
+        error.status(),
+    )))
 }
 
 /// Capture only bytes already present in one active attempt. The MCP download
@@ -222,16 +292,17 @@ async fn live_snapshot(
         Body::from(chunk.data)
     };
     let mut response = text(body, PLAIN_TEXT_CONTENT_TYPE, Some(len));
+    pin_attempt(&mut response, probe.job)?;
+    Ok(Some(response))
+}
+
+fn pin_attempt(response: &mut Response, job: JobAttempt) -> Result<(), ApiError> {
     response.headers_mut().insert(
         PIN_HEADER,
-        HeaderValue::from_str(&format!(
-            "{}:{}",
-            probe.job.id.get(),
-            probe.job.attempt.get()
-        ))
-        .map_err(ApiError::internal)?,
+        HeaderValue::from_str(&format!("{}:{}", job.id, job.attempt))
+            .map_err(ApiError::internal)?,
     );
-    Ok(Some(response))
+    Ok(())
 }
 
 fn offset(query: &Query, name: &str) -> Result<Option<i64>, ApiError> {
@@ -242,17 +313,27 @@ fn offset(query: &Query, name: &str) -> Result<Option<i64>, ApiError> {
 }
 
 async fn archived(
-    reads: &dyn BuildReads,
-    target: &Prpa,
+    archive: &Archive<'_>,
     package: &MultibuildName,
-    which: LogSelect,
     offsets: Offsets,
+    entry: bool,
 ) -> Result<Response, ApiError> {
+    if entry {
+        let info = archive
+            .entry()
+            .await
+            .map_err(|error| archive_error(package, error, true))?;
+        let mtime = info
+            .last_modified
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |elapsed| elapsed.as_secs());
+        return log_entry(info.len, Some(mtime));
+    }
     let range = if offsets.start == 0 && offsets.end.is_none() {
         None
     } else {
-        let size = reads
-            .archived_log_entry(target, package, which)
+        let size = archive
+            .entry()
             .await
             .map_err(|error| archive_error(package, error, false))?
             .len;
@@ -279,8 +360,8 @@ async fn archived(
             end: end - 1,
         })
     };
-    let log = reads
-        .archived_log(target, package, which, range)
+    let log = archive
+        .open(range)
         .await
         .map_err(|error| archive_error(package, error, false))?;
     Ok(text(

@@ -38,6 +38,33 @@ pub(super) fn unavailable(names: &[impl std::fmt::Display]) -> DownloadBody {
     Box::pin(stream::iter(Tail::new(Bytes::from(errors)).map(Ok)))
 }
 
+/// Encode a pinned member without buffering its payload.
+pub(super) fn member(name: &str, size: u64, mtime: u32, body: DownloadBody) -> DownloadBody {
+    let header = member_header(name, size, mtime);
+    let pad = Bytes::from_static(&ZEROES[..padding(size)]);
+    let padding = (!pad.is_empty()).then_some(Ok(pad));
+    Box::pin(
+        stream::iter([Ok(header)])
+            .chain(body)
+            .chain(stream::iter(padding)),
+    )
+}
+
+fn member_header(name: &str, len: u64, mtime: u32) -> Bytes {
+    let (size, high, low) = if len >= u64::from(u32::MAX) {
+        (u32::MAX, (len >> 32) as u32, len as u32)
+    } else {
+        (len as u32, 0, 0)
+    };
+    let name_len = name.len() + 1;
+    let pad = padding((HEADER_LEN + name_len) as u64);
+    let zeros = "\0\0\0";
+    Bytes::from(format!(
+        "07070100000000000081a4000000000000000000000001{mtime:08x}{size:08x}0000000000000000{high:08x}{low:08x}{name_len:08x}00000000{name}\0{}",
+        &zeros[..pad]
+    ))
+}
+
 struct Merger<S> {
     batches: Pin<Box<S>>,
     shard: Option<Shard>,
@@ -217,15 +244,7 @@ impl Tail {
         let header = if errors.is_empty() {
             Bytes::new()
         } else {
-            let (size, high, low) = if len >= u64::from(u32::MAX) {
-                (u32::MAX, (len >> 32) as u32, len as u32)
-            } else {
-                (len as u32, 0, 0)
-            };
-            // A regular file (0644), one link, zero mtime, name length eight.
-            Bytes::from(format!(
-                "07070100000000000081a400000000000000000000000100000000{size:08x}0000000000000000{high:08x}{low:08x}0000000800000000.errors\0\0\0"
-            ))
+            member_header(".errors", len, 0)
         };
         Self([
             header,
