@@ -11,17 +11,18 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use md5::{Digest as _, Md5};
 use reqwest::{Method, StatusCode, header};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::{
     process::Command,
     sync::{Mutex, MutexGuard},
 };
+use uuid::Uuid;
 
 use super::{
     auth::{Audience, Authority, BffSession, Identity, Role, access_near_expiry},
-    client::Client,
+    client::{Client, Reply},
     egress::Trace,
     lifecycle::{ARCH, REPO, Tools},
     report,
@@ -1459,6 +1460,17 @@ async fn mcp_revision(
 const CONFIG: &str = "# Differential fixture project configuration\n";
 const AFTER_PROJECT_TITLE: &str = "Differential updated project";
 const AFTER_PACKAGE_TITLE: &str = "Differential updated package";
+const META_TOOL: &str = "obsr_meta_write";
+const PROJECT_META_PUT: &str = "put_project_meta";
+const PROJECT_META_WRITE_ROUTE: &str = "/internal/mcp/v1/rw/write/obsr_meta_write/put_project_meta";
+const STALE_CODE: &str = "precondition_failed";
+const RACE_TITLES: [&str; 2] = ["Differential race A", "Differential race B"];
+
+fn project_meta(project: &str, title: &str) -> String {
+    format!(
+        r#"<project name="{project}"><title>{title}</title><description>Disposable comparison fixture</description><repository name="{REPO}"><arch>{ARCH}</arch></repository></project>"#
+    )
+}
 
 fn updated_meta(project: &str, package: bool) -> String {
     if package {
@@ -1466,10 +1478,213 @@ fn updated_meta(project: &str, package: bool) -> String {
             r#"<package name="{PACKAGE}" project="{project}"><title>{AFTER_PACKAGE_TITLE}</title><description>Disposable comparison fixture</description></package>"#
         )
     } else {
-        format!(
-            r#"<project name="{project}"><title>{AFTER_PROJECT_TITLE}</title><description>Disposable comparison fixture</description><repository name="{REPO}"><arch>{ARCH}</arch></repository></project>"#
-        )
+        project_meta(project, AFTER_PROJECT_TITLE)
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct ConditionalRace {
+    winner_trace: Uuid,
+    rejected_trace: Uuid,
+    readback_title: String,
+}
+
+enum RaceOutcome {
+    Success,
+    Stale,
+}
+
+fn race_outcome(reply: &Reply) -> Result<RaceOutcome> {
+    let result = &reply.body["result"];
+    let structured = &result["structuredContent"];
+    let data = &structured["data"];
+    ensure!(
+        reply.status == StatusCode::OK
+            && reply.body.get("error").is_none()
+            && structured["truncated"] == false
+            && data.is_object(),
+        "conditional write did not return a complete MCP tool result (HTTP {})",
+        reply.status
+    );
+    match result.get("isError") {
+        Some(flag)
+            if flag == true
+                && data["code"] == STALE_CODE
+                && data.get("outcome").is_none()
+                && structured
+                    .get("upstream_status")
+                    .is_none_or(|status| status.as_u64() == Some(412)) =>
+        {
+            Ok(RaceOutcome::Stale)
+        }
+        None | Some(Value::Bool(false))
+            if data.get("code").is_none() && data.get("outcome").is_none() =>
+        {
+            Ok(RaceOutcome::Success)
+        }
+        _ => bail!("conditional write result was neither success nor a typed stale rejection"),
+    }
+}
+
+fn race_winner(replies: [&Reply; 2]) -> Result<usize> {
+    match (race_outcome(replies[0])?, race_outcome(replies[1])?) {
+        (RaceOutcome::Success, RaceOutcome::Stale) => Ok(0),
+        (RaceOutcome::Stale, RaceOutcome::Success) => Ok(1),
+        _ => {
+            bail!("conditional write race did not produce exactly one success and one stale error")
+        }
+    }
+}
+
+fn race_trace(reply: &Reply) -> Result<Uuid> {
+    let trace = reply.trace()?;
+    ensure!(
+        !trace.is_nil()
+            && reply.body["result"]["structuredContent"]["trace_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                == Some(trace),
+        "conditional write result is missing matching trace evidence"
+    );
+    Ok(trace)
+}
+
+fn race_readback(bytes: &[u8], project: &str, winner_title: &str) -> Result<String> {
+    let doc = roxmltree::Document::parse(std::str::from_utf8(bytes)?)?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("project") && root.attribute("name") == Some(project),
+        "conditional write readback identifies the wrong project"
+    );
+    let mut titles = root.children().filter(|node| node.has_tag_name("title"));
+    let title = titles
+        .next()
+        .and_then(|node| node.text())
+        .context("conditional write readback is missing its project title")?;
+    ensure!(
+        title == winner_title && titles.next().is_none(),
+        "public API did not read back the conditional write winner"
+    );
+    Ok(title.to_owned())
+}
+
+async fn race_project_meta(
+    api: &Api<'_>,
+    first: &Tools<'_>,
+    second: &Tools<'_>,
+    project: &str,
+) -> Result<ConditionalRace> {
+    let revision = mcp_revision(first, project, false, "get_project_meta").await?;
+    let [left, right] = RACE_TITLES.map(|title| {
+        json!({"action": PROJECT_META_PUT, "project": project, "if_match": revision,
+            "body": project_meta(project, title)})
+    });
+    // Separate Tools instances avoid serializing the calls on the token refresh lock.
+    // Do not retry either contender: a retry cannot serve as race evidence.
+    let (left, right) = tokio::join!(first.reply(META_TOOL, left), second.reply(META_TOOL, right));
+    let (left, right) = (left?, right?);
+    let replies = [&left, &right];
+    let winner = race_winner(replies)?;
+    let winner_trace = race_trace(replies[winner])?;
+    let rejected_trace = race_trace(replies[1 - winner])?;
+    ensure!(
+        winner_trace != rejected_trace,
+        "conditional write race reused a trace ID"
+    );
+    let current = api.get(&format!("/source/{project}/_meta")).await?;
+    let readback_title = race_readback(&current.bytes, project, RACE_TITLES[winner])?;
+    Ok(ConditionalRace {
+        winner_trace,
+        rejected_trace,
+        readback_title,
+    })
+}
+
+fn race_upstream_statuses(race: &ConditionalRace, logs: impl io::BufRead) -> Result<[u64; 2]> {
+    let traces = [race.winner_trace, race.rejected_trace];
+    ensure!(
+        traces[0] != traces[1] && traces.iter().all(|trace| !trace.is_nil()),
+        "conditional write race requires two distinct trace IDs"
+    );
+    ensure!(
+        RACE_TITLES.contains(&race.readback_title.as_str()),
+        "conditional write race is missing winner readback"
+    );
+    let expected = [
+        u64::from(StatusCode::OK.as_u16()),
+        u64::from(StatusCode::PRECONDITION_FAILED.as_u16()),
+    ];
+    let mut observed = [None; 2];
+    for line in logs.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let event: Value = serde_json::from_str(&line).context("invalid API audit JSONL")?;
+        let fields = &event["fields"];
+        if fields["message"] != "MCP internal request"
+            || fields["route"] == "/internal/mcp/v1/rw/principal"
+        {
+            continue;
+        }
+        let Some(trace) = fields["request_id"]
+            .as_str()
+            .and_then(|id| id.parse::<Uuid>().ok())
+        else {
+            continue;
+        };
+        let Some(index) = traces.iter().position(|id| *id == trace) else {
+            continue;
+        };
+        ensure!(
+            fields["method"] == "POST"
+                && fields["route"] == PROJECT_META_WRITE_ROUTE
+                && fields["outcome"] == "completed",
+            "conditional write trace {trace} did not complete the expected API request"
+        );
+        let status = fields["status"].as_u64().with_context(|| {
+            format!("conditional write trace {trace} has no numeric API status")
+        })?;
+        ensure!(
+            status == expected[index],
+            "conditional write trace {trace} returned API status {status}, expected {}",
+            expected[index]
+        );
+        ensure!(
+            observed[index].replace(status).is_none(),
+            "conditional write trace {trace} has duplicate API completions"
+        );
+    }
+    let [Some(winner), Some(rejected)] = observed else {
+        bail!("conditional write race is missing one or both API completions");
+    };
+    Ok([winner, rejected])
+}
+
+pub(super) fn verify_conditional_race(report: &Path, logs: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct DifferentialReport {
+        conditional_race: ConditionalRace,
+    }
+    let file = fs::File::open(report.join("differential-both.json"))?;
+    let DifferentialReport {
+        conditional_race: race,
+    } = serde_json::from_reader(io::BufReader::new(file))
+        .context("missing or malformed conditional write race observation")?;
+    // The MCP write envelope exposes a typed error code, not the upstream
+    // HTTP status. Prove the numeric status separately from the API audit.
+    let logs =
+        fs::File::open(logs).context("open API audit JSONL for the conditional write race")?;
+    let [winner_status, rejected_status] = race_upstream_statuses(&race, io::BufReader::new(logs))?;
+    report::write(
+        report,
+        "conditional-race-verified.json",
+        &json!({
+            "winner_trace": race.winner_trace, "rejected_trace": race.rejected_trace,
+            "winner_upstream_status": winner_status, "rejected_upstream_status": rejected_status,
+            "rejected_code": STALE_CODE, "readback_title": race.readback_title,
+        }),
+    )
 }
 
 async fn amend_meta(
@@ -1488,7 +1703,7 @@ async fn amend_meta(
         )
     } else {
         (
-            "put_project_meta",
+            PROJECT_META_PUT,
             "get_project_meta",
             String::new(),
             AFTER_PROJECT_TITLE,
@@ -1499,7 +1714,7 @@ async fn amend_meta(
     if package {
         args["package"] = json!(PACKAGE);
     }
-    tools.call("obsr_meta_write", args).await?;
+    tools.call(META_TOOL, args).await?;
     let path = format!("/ui-api/v1/projects/{b}{suffix}/meta");
     let edit = json!({"content": updated_meta(b, package)}).to_string();
     api.conditional(Method::PUT, &path, &path, Some(("application/json", &edit)))
@@ -1684,13 +1899,14 @@ async fn create_direct(api: &Api<'_>, project: &str) -> Result<()> {
 async fn write_twins(
     api: &Api<'_>,
     endpoints: (&Tools<'_>, &Tools<'_>),
-    a: &str,
-    b: &str,
+    race_probe: (&Tools<'_>, &mut Option<ConditionalRace>),
+    [a, b]: [&str; 2],
     osc: Option<&Osc<'_>>,
     evidence: &mut BTreeMap<String, Evidence>,
     traces: &mut Vec<Trace>,
 ) -> Result<()> {
     let (tools, _) = endpoints;
+    let (race_tools, race_evidence) = race_probe;
     tools
         .call(
             "obsr_project_write",
@@ -1715,6 +1931,13 @@ async fn write_twins(
         "create_package",
         assert_meta(api, a, b, true, "Differential package").await,
     );
+    let race_error = match race_project_meta(api, tools, race_tools, a).await {
+        Ok(race) => {
+            *race_evidence = Some(race);
+            None
+        }
+        Err(error) => Some(error),
+    };
     let expected = direct_commit(api, b, 0, SOURCE).await?;
     let actual = mcp_commit(tools, a, 0, SOURCE).await?;
     let expected_md5 = crate::checksum::lowercase_hex(&Md5::digest(SOURCE.as_bytes()));
@@ -1927,7 +2150,10 @@ async fn write_twins(
         "write differential fixtures: {}",
         errors.join("; ")
     );
-    Ok(())
+    match race_error {
+        Some(error) => Err(error.context("project metadata conditional write race")),
+        None => Ok(()),
+    }
 }
 
 async fn remove_project(api: &Api<'_>, project: &str) -> Result<()> {
@@ -2067,6 +2293,7 @@ pub(super) async fn run(
         linked: linked.as_ref().is_some_and(Result::is_ok),
         signing_key,
     };
+    let mut conditional_race = None;
     let writes_ready = if readonly {
         None
     } else {
@@ -2091,12 +2318,13 @@ pub(super) async fn run(
             async {
                 let rw_token = authority.human(Role::Admin, Audience::ReadWrite).await?;
                 let rw = Tools::new(client, rw_token.token(), "/");
+                let race_peer = Tools::new(client, rw_token.token(), "/");
                 create_direct(&api, &twin_name).await?;
                 write_twins(
                     &api,
                     (&rw, &ro),
-                    &mcp_name,
-                    &twin_name,
+                    (&race_peer, &mut conditional_race),
+                    [&mcp_name, &twin_name],
                     osc.as_ref(),
                     &mut evidence,
                     &mut traces,
@@ -2208,6 +2436,7 @@ pub(super) async fn run(
             "artifact_reads_requiring_fixture_evidence": evidence.keys()
                 .filter(|action| is_artifact_matrix_action(action)).collect::<Vec<_>>(),
             "native_diagnostics_requiring_fixture_evidence": native,
+            "conditional_race": conditional_race,
             "operations": evidence,
             "read_details": read_details,
         }),
@@ -2245,6 +2474,99 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn race_reply(status: StatusCode, result: Value) -> Reply {
+        Reply {
+            status,
+            headers: header::HeaderMap::new(),
+            body: json!({"result": result}),
+        }
+    }
+
+    #[test]
+    fn conditional_write_race_requires_exactly_one_typed_stale_tool_error() -> Result<()> {
+        let success = race_reply(
+            StatusCode::OK,
+            json!({"structuredContent": {"data": {}, "truncated": false}}),
+        );
+        let stale_result = json!({
+            "isError": true,
+            "structuredContent": {"data": {"code": STALE_CODE}, "truncated": false},
+        });
+        let stale = race_reply(StatusCode::OK, stale_result.clone());
+        assert_eq!(race_winner([&success, &stale])?, 0);
+        assert_eq!(race_winner([&stale, &success])?, 1);
+        assert!(race_winner([&success, &success]).is_err());
+        assert!(race_winner([&stale, &stale]).is_err());
+        assert!(
+            race_winner([
+                &success,
+                &race_reply(StatusCode::PRECONDITION_FAILED, stale_result.clone()),
+            ])
+            .is_err()
+        );
+        for (pointer, value) in [
+            ("/isError", json!(false)),
+            ("/structuredContent/data/code", json!("timeout")),
+            ("/structuredContent/truncated", json!(true)),
+        ] {
+            let mut untyped = stale_result.clone();
+            *untyped.pointer_mut(pointer).context("missing test field")? = value;
+            assert!(race_winner([&success, &race_reply(StatusCode::OK, untyped)]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_write_readback_rejects_the_loser_and_wrong_project() -> Result<()> {
+        let [winner, loser] = RACE_TITLES;
+        let actual = project_meta("fixture", winner);
+        assert_eq!(race_readback(actual.as_bytes(), "fixture", winner)?, winner);
+        assert!(race_readback(actual.as_bytes(), "fixture", loser).is_err());
+        assert!(race_readback(actual.as_bytes(), "other", winner).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_write_upstream_requires_one_matching_completion_per_trace() -> Result<()> {
+        let race = ConditionalRace {
+            winner_trace: Uuid::from_u128(1),
+            rejected_trace: Uuid::from_u128(2),
+            readback_title: RACE_TITLES[0].to_owned(),
+        };
+        let event = |trace: Uuid, route: &str, status: Value| {
+            json!({
+                "fields": {"message": "MCP internal request", "request_id": trace,
+                    "method": "POST", "route": route, "status": status, "outcome": "completed"},
+            })
+        };
+        let winner = event(race.winner_trace, PROJECT_META_WRITE_ROUTE, json!(200));
+        let rejected = event(race.rejected_trace, PROJECT_META_WRITE_ROUTE, json!(412));
+        let mut cancelled = rejected.clone();
+        cancelled["fields"]["outcome"] = json!("cancelled");
+        let valid = format!("{rejected}\n{winner}\n");
+        assert_eq!(race_upstream_statuses(&race, valid.as_bytes())?, [200, 412]);
+        for bad in [
+            winner.to_string(),
+            format!("{valid}{rejected}"),
+            format!("{winner}\n{cancelled}"),
+            format!(
+                "{winner}\n{}",
+                event(race.rejected_trace, PROJECT_META_WRITE_ROUTE, json!(409))
+            ),
+            format!(
+                "{winner}\n{}",
+                event(race.rejected_trace, PROJECT_META_WRITE_ROUTE, json!("412"))
+            ),
+            format!(
+                "{winner}\n{}",
+                event(race.rejected_trace, "/unexpected", json!(412))
+            ),
+        ] {
+            assert!(race_upstream_statuses(&race, bad.as_bytes()).is_err());
+        }
+        Ok(())
+    }
 
     fn json_representation(bytes: &str) -> Representation {
         Representation {

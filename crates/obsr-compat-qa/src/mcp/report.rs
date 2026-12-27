@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const PHASES: &[&str] = &[
     "both",
+    "cancel-stream",
+    "conditional-race",
+    "write-deadline",
     "both-prepare",
     "both-verify-expiration",
     "readonly",

@@ -1,10 +1,15 @@
-use std::time::Duration;
+mod cancellation;
+
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, header};
 use serde_json::{Value, json};
 
-use super::client::{Client, Events, Reply, VERSION};
+use super::{
+    auth::Authority,
+    client::{Client, Events, Reply, VERSION},
+};
 
 const DISCOVERY: &str = "/.well-known/oauth-protected-resource";
 const DISCOVERY_RO: &str = "/.well-known/oauth-protected-resource/readonly";
@@ -689,12 +694,23 @@ async fn catalog(client: &Client, path: &str, token: &str) -> Result<()> {
     bail!("{path}: tools/list exceeded the page bound")
 }
 
-async fn open_stream(client: &Client, path: &str, token: &str) -> Result<Response> {
-    let mut body = envelope("tools/call", VERSION, about());
-    body["params"]["_meta"]["progressToken"] = json!(PROGRESS);
+pub(super) async fn cancel_stream(client: &Client, auth: &Authority, report: &Path) -> Result<()> {
+    cancellation::run(client, auth, report).await
+}
+
+async fn open_stream(
+    client: &Client,
+    path: &str,
+    token: &str,
+    tool: &str,
+    params: Value,
+    progress_token: &str,
+) -> Result<Response> {
+    let mut body = envelope("tools/call", VERSION, params);
+    body["params"]["_meta"]["progressToken"] = json!(progress_token);
     let response = request(client, path, "tools/call", VERSION)?
         .bearer_auth(token)
-        .header("mcp-name", INSTANCE)
+        .header("mcp-name", tool)
         .json(&body)
         .send()
         .await?;
@@ -708,7 +724,7 @@ async fn open_stream(client: &Client, path: &str, token: &str) -> Result<Respons
 }
 
 async fn stream(client: &Client, path: &str, token: &str) -> Result<()> {
-    let mut response = open_stream(client, path, token).await?;
+    let mut response = open_stream(client, path, token, INSTANCE, about(), PROGRESS).await?;
     let trace = trace_header(response.headers())?.to_owned();
     let mut events = Events::default();
     let mut progress = false;
@@ -746,19 +762,6 @@ async fn stream(client: &Client, path: &str, token: &str) -> Result<()> {
         }
     }
     ensure!(completed, "{path}: SSE ended without a final result");
-
-    let mut response = open_stream(client, path, token).await?;
-    let trace = trace_header(response.headers())?.to_owned();
-    let event = Events::default()
-        .next(&mut response)
-        .await?
-        .context("missing progress before disconnect")?;
-    ensure!(
-        event["method"] == "notifications/progress",
-        "{path}: no progress before disconnect"
-    );
-    drop(response);
-    tracing::info!(trace_id = %trace, endpoint = path, "compat-qa disconnected MCP SSE");
     Ok(())
 }
 

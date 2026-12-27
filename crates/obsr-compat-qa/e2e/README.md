@@ -76,9 +76,16 @@ Use `mcp.sh compare` to exercise the MCP, Web API and osc operation
 comparisons on synthetic fixtures without running the build or fault
 phases. The report still lists any operation without a passing comparison.
 
-Use `mcp.sh controls` for the Gateway Host check and business comparisons
-that require an RPM build root and worker. It does not run the Debian build
-or the fault matrix.
+Use `mcp.sh controls` for the Gateway Host check, request lifecycle checks,
+and business comparisons that require an RPM build root and worker. It does
+not run the Debian build or the fault matrix.
+
+The request lifecycle checks require evidence of in-flight SSE cancellation
+on both endpoints, a late write reply without automatic replay, and one
+winner from two concurrent writes using the same validator. The aggregate
+report requires all three results. The delay fixtures run only in the
+harness-owned Kind cluster. Use `mcp.sh request-lifecycle` to run just the
+cancellation and write-timeout checks without a worker or build root.
 
 Share only `target/compat/mcp/report`, or the directory selected by
 `OBSR_MCP_REPORT_DIR`. Reports distinguish catalog matches from exercised

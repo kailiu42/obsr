@@ -12,6 +12,7 @@ mod protocol;
 mod report;
 mod sdk;
 mod transfer;
+mod write_deadline;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -45,6 +46,10 @@ pub(crate) enum Command {
     },
     /// Exercise Gateway rejection of an unrecognized HTTP Host.
     GatewayHost,
+    /// Verify cancellation while a real read is still waiting upstream.
+    CancelStream,
+    /// Verify the unknown outcome of a delivered write whose reply times out.
+    WriteDeadline,
     /// Verify actual read-only upstream requests against captured trace IDs.
     Egress {
         #[arg(long, value_enum)]
@@ -97,6 +102,13 @@ pub(crate) async fn execute(command: Command, root: &Path, report: &Path) -> Res
             phase.observe("unrecognized-host", protocol::gateway_host(&client).await);
             phase.finish(report)
         }
+        Command::CancelStream => {
+            let ca = std::env::var_os("OBSR_MCP_CA").map(PathBuf::from);
+            let client = Client::new(&required("OBSR_MCP_URL")?, ca.as_deref())?;
+            let authority = Authority::from_env()?;
+            protocol::cancel_stream(&client, &authority, report).await
+        }
+        Command::WriteDeadline => write_deadline::run(report).await,
         Command::Compare { readonly } => {
             let ca = std::env::var_os("OBSR_MCP_CA").map(PathBuf::from);
             let client = Client::new(&required("OBSR_MCP_URL")?, ca.as_deref())?;
@@ -120,14 +132,28 @@ pub(crate) async fn execute(command: Command, root: &Path, report: &Path) -> Res
                 (result, traces) => result.and(traces),
             }
         }
-        Command::Egress { phase } => egress::verify(
-            report,
-            match phase {
-                ReadStage::Both => "both",
-                ReadStage::Readonly => "readonly",
-            },
-            &PathBuf::from(required("OBSR_MCP_EGRESS_LOG")?),
-        ),
+        Command::Egress { phase } => {
+            let logs = PathBuf::from(required("OBSR_MCP_EGRESS_LOG")?);
+            let result = egress::verify(
+                report,
+                match phase {
+                    ReadStage::Both => "both",
+                    ReadStage::Readonly => "readonly",
+                },
+                &logs,
+            );
+            if matches!(phase, ReadStage::Both) {
+                let mut race = report::Phase::new("conditional-race".to_owned());
+                race.observe(
+                    "independent-precondition-status",
+                    differential::verify_conditional_race(report, &logs),
+                );
+                let race = race.finish(report);
+                result.and(race)
+            } else {
+                result
+            }
+        }
         Command::NativeEgress { phase } => native::verify(
             report,
             match phase {
