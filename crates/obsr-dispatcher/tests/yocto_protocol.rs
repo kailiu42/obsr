@@ -10,6 +10,7 @@ use common::{
 };
 use obsr_db::build::jobs::{BuildJobState, JobLease, PgBuildJobs, YoctoBuildJob};
 use obsr_db::build::{Target, policies, resolve_target, sizing_pools, telemetry};
+use obsr_db::redis::{Redis, RedisOptions};
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use obsr_db::storage::{
@@ -44,6 +45,7 @@ use obsr_proto::{
 };
 use serde_json::json;
 use time::OffsetDateTime;
+use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 use tonic::Code;
 
@@ -474,10 +476,12 @@ async fn progress_requires_revision_three_and_the_exact_capability() -> anyhow::
 async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() -> anyhow::Result<()>
 {
     let fixture = Fixture::start().await;
+    let redis = TestRedis::start().await;
+    let cache = redis.redis();
     let composition = Composition::create(&fixture).await?;
     let typed = composition.schedule(&fixture, 1).await?[0];
-    let replica = fixture.replica(None).await;
-    let successor = fixture.replica(None).await;
+    let replica = fixture.replica(Some(cache.clone())).await;
+    let successor = fixture.replica(Some(cache.clone())).await;
     let mut profile = yocto_worker("dedicated", ExecutionClass::Kata);
     profile.hardware.as_mut().unwrap().disk = FREE.disk_bytes;
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
@@ -529,16 +533,16 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     started(&worker, &assignment).await?;
     fixture.advance_to_renewal(&assignment);
     worker
-        .send(Request::JobProgress(JobProgress {
-            job_id: assignment.job_id,
-            attempt: assignment.attempt,
-            lease_id: assignment.lease_id,
-            unit: "recipe:slot-0".into(),
-            sequence: 1,
-            completed: 1,
-            total: 2,
-        }))
+        .send(Request::JobProgress(progress_report(&assignment, 5)))
         .await?;
+    let original_sample = wait_for_progress(cache, &assignment, 5).await?;
+    assert_eq!(original_sample["unit"], "recipe:slot-0");
+    assert!(original_sample.get("sstate").is_none());
+    assert_eq!(
+        original_sample["expires_at_ms"].as_i64().unwrap()
+            - original_sample["sampled_at_ms"].as_i64().unwrap(),
+        30_000
+    );
     assert!(
         timeout(Duration::from_millis(50), worker.recv())
             .await
@@ -570,6 +574,18 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
         ..assignment.clone()
     };
     scoped(&fixture, &composition, &current)?;
+    assert!(read_progress(cache, &current).await?.is_none());
+    worker2
+        .send(Request::JobProgress(JobProgress {
+            sstate_hits: Some(4),
+            sstate_queries: Some(7),
+            ..progress_report(&current, 1)
+        }))
+        .await?;
+    assert_eq!(
+        wait_for_progress(cache, &current, 1).await?["sstate"],
+        json!({"hits": 4, "queries": 7})
+    );
     assert_eq!(
         submit(&successor, &assignment, failed_result(&assignment))
             .await
@@ -584,6 +600,9 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
         panic!("Yocto worker must receive cancellation");
     };
     assert_eq!(cancelled.mode(), CancelMode::Discard);
+    worker2
+        .send(Request::JobProgress(progress_report(&current, 2)))
+        .await?;
     worker2
         .send(Request::JobFinished(JobFinished {
             job_id: current.job_id,
@@ -603,7 +622,110 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
         }
     })
     .await??;
+    assert_eq!(
+        read_progress(cache, &current).await?.unwrap()["sequence"],
+        1
+    );
     drop((worker, worker2, replica, successor));
+    redis.close().await;
+    fixture.close().await;
+    Ok(())
+}
+
+fn progress_report(assignment: &AssignJob, sequence: u64) -> JobProgress {
+    JobProgress {
+        job_id: assignment.job_id,
+        attempt: assignment.attempt,
+        lease_id: assignment.lease_id,
+        unit: "recipe:slot-0".into(),
+        sequence,
+        completed: 1,
+        total: 2,
+        ..JobProgress::default()
+    }
+}
+
+async fn read_progress(
+    cache: &Redis,
+    assignment: &AssignJob,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let key = format!(
+        "{}:{}:{}",
+        assignment.job_id, assignment.attempt, assignment.lease_id
+    );
+    cache
+        .get_cache("yocto-progress", 1, &key)
+        .await?
+        .map(|value| serde_json::from_slice(&value))
+        .transpose()
+        .map_err(Into::into)
+}
+
+async fn wait_for_progress(
+    cache: &Redis,
+    assignment: &AssignJob,
+    sequence: u64,
+) -> anyhow::Result<serde_json::Value> {
+    timeout(DEADLINE, async {
+        loop {
+            if let Some(value) = read_progress(cache, assignment).await?
+                && value["sequence"] == sequence
+            {
+                return Ok(value);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn progress_with_a_stalled_redis_does_not_gate_renewal_or_commit() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let redis = Redis::new(
+        format!("redis://{}/", listener.local_addr()?),
+        RedisOptions {
+            command_timeout: Duration::from_secs(2),
+            ..RedisOptions::default()
+        },
+    )?;
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    composition.schedule(&fixture, 1).await?;
+    let replica = fixture.replica(Some(redis)).await;
+    let (mut worker, _) = replica
+        .connect(
+            WORKER_BEARER,
+            yocto_worker("slow-redis", ExecutionClass::Kvm),
+        )
+        .await;
+    let assignment = assign(&mut worker).await;
+    started(&worker, &assignment).await?;
+    fixture.advance_to_renewal(&assignment);
+    for sequence in 1..=10 {
+        worker
+            .send(Request::JobProgress(progress_report(&assignment, sequence)))
+            .await?;
+    }
+    // Accept the TCP connection without answering Redis. Keep it open until
+    // both the control response and the terminal commit have succeeded.
+    let (stalled, _) = timeout(DEADLINE, listener.accept()).await??;
+    worker.send(heartbeat(&assignment)).await?;
+    let Reply::LeaseRenewed(renewed) = reply(&mut worker).await else {
+        panic!("the Redis backlog must not prevent lease renewal");
+    };
+    assert_eq!(renewed.lease_id, assignment.lease_id);
+    assert_eq!(
+        submit(
+            &replica,
+            &assignment,
+            diagnostics(&assignment, JobOutcome::Badhost)
+        )
+        .await?,
+        CommitResultStatus::Accepted
+    );
+
+    drop((worker, replica, stalled));
     fixture.close().await;
     Ok(())
 }
@@ -898,14 +1020,27 @@ async fn submit(
 #[tokio::test]
 async fn badhost_requeues_without_output_and_excludes_the_reporting_worker() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
+    let redis = TestRedis::start().await;
+    let cache = redis.redis();
     let composition = Composition::create(&fixture).await?;
     let id = composition.schedule(&fixture, 1).await?[0];
-    let replica = fixture.replica(None).await;
+    let replica = fixture.replica(Some(cache.clone())).await;
     let (mut worker, _) = replica
         .connect(WORKER_BEARER, yocto_worker("bad", ExecutionClass::Kvm))
         .await;
     let first = assign(&mut worker).await;
     started(&worker, &first).await?;
+    worker
+        .send(Request::JobProgress(JobProgress {
+            sstate_hits: Some(3),
+            sstate_queries: Some(5),
+            ..progress_report(&first, 1)
+        }))
+        .await?;
+    assert_eq!(
+        wait_for_progress(cache, &first, 1).await?["sstate"]["hits"],
+        3
+    );
     for outcome in [JobOutcome::Succeeded, JobOutcome::Unchanged] {
         assert_eq!(
             submit(&replica, &first, diagnostics(&first, outcome))
@@ -955,6 +1090,19 @@ async fn badhost_requeues_without_output_and_excludes_the_reporting_worker() -> 
     let next = assign(&mut replacement).await;
     assert_eq!(next.job_id, first.job_id);
     assert_eq!(next.attempt, first.attempt + 1);
+    assert!(read_progress(cache, &next).await?.is_none());
+    started(&replacement, &next).await?;
+    replacement
+        .send(Request::JobProgress(JobProgress {
+            sstate_hits: Some(0),
+            sstate_queries: Some(0),
+            ..progress_report(&next, 1)
+        }))
+        .await?;
+    assert_eq!(
+        wait_for_progress(cache, &next, 1).await?["sstate"],
+        json!({"hits": 0, "queries": 0})
+    );
     let mut failed = diagnostics(&next, JobOutcome::Failed);
     failed.files.push(obsr_proto::worker::v1::ResultFile {
         name: "meta".into(),
@@ -966,6 +1114,7 @@ async fn badhost_requeues_without_output_and_excludes_the_reporting_worker() -> 
     );
     assert_eq!(yocto_job(&fixture, id).await?.state, BuildJobState::Failed);
     drop((worker, replacement, replica));
+    redis.close().await;
     fixture.close().await;
     Ok(())
 }

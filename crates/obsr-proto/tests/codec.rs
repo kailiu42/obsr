@@ -319,6 +319,8 @@ fn job_progress_wire_branch_is_unknown_to_legacy_readers() {
             sequence: 3,
             completed: 5,
             total: 8,
+            sstate_hits: None,
+            sstate_queries: None,
         })),
     };
     assert_eq!(
@@ -330,6 +332,24 @@ fn job_progress_wire_branch_is_unknown_to_legacy_readers() {
     let legacy = legacy::SessionRequest::decode(encoded.as_slice())
         .expect("legacy reader skips the JobProgress branch");
     assert_eq!(legacy.message, None);
+}
+
+#[test]
+fn job_progress_sstate_fields_preserve_revision_three_wire_compatibility() {
+    let legacy = b"\x08\x13\x10\x02\x18\x14\x22\x01f\x28\x03\x30\x05\x38\x08";
+    let mut progress = JobProgress::decode(&legacy[..]).expect("decode revision 3 JobProgress");
+    assert_eq!(
+        (progress.sstate_hits, progress.sstate_queries),
+        (None, None)
+    );
+
+    for (hits, queries, wire_fields) in [(3, 5, b"\x40\x03\x48\x05"), (0, 0, b"\x40\x00\x48\x00")] {
+        progress.sstate_hits = Some(hits);
+        progress.sstate_queries = Some(queries);
+        assert_additive_wire_fields::<_, legacy::JobProgressRev3>(&progress, legacy, wire_fields);
+    }
+    // In particular, the current encoder must not drop explicit zeros.
+    round_trip(progress);
 }
 
 #[test]
@@ -1211,6 +1231,8 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
     let progress = SessionRequest {
         message: Some(RequestMessage::JobProgress(JobProgress {
             unit: SECRET.into(),
+            sstate_hits: Some(3),
+            sstate_queries: Some(5),
             ..Default::default()
         })),
     };
@@ -1399,6 +1421,24 @@ mod legacy {
         telemetry: Option<ResourceTelemetry>,
         #[prost(enumeration = "BootFailure", optional, tag = "7")]
         boot_failure: Option<i32>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct JobProgressRev3 {
+        #[prost(uint64, tag = "1")]
+        job_id: u64,
+        #[prost(uint32, tag = "2")]
+        attempt: u32,
+        #[prost(uint64, tag = "3")]
+        lease_id: u64,
+        #[prost(string, tag = "4")]
+        unit: String,
+        #[prost(uint64, tag = "5")]
+        sequence: u64,
+        #[prost(uint64, tag = "6")]
+        completed: u64,
+        #[prost(uint64, tag = "7")]
+        total: u64,
     }
 
     #[derive(Clone, PartialEq, Message)]

@@ -48,6 +48,8 @@ mod repository_binaries;
 mod repository_downloads;
 #[path = "facade/worker_status.rs"]
 mod worker_status;
+#[path = "facade/yocto_progress.rs"]
+mod yocto_progress;
 
 const TARGET: &str = "Factory/standard/x86_64";
 const PACKAGE: &str = "sample:flavor";
