@@ -156,6 +156,11 @@ message JobProgress {
   uint64 sequence = 5;
   uint64 completed = 6;
   uint64 total = 7;
+  // Native BitBake sstate counts, cumulative across units and leases of the
+  // same job attempt. Report both together or omit both when unknown. An
+  // explicit zero is a measured count; a zero pair means no queries.
+  optional uint64 sstate_hits = 8;
+  optional uint64 sstate_queries = 9;
 }
 
 // Requires negotiated revision 2 or later. Send before JobStarted, instead

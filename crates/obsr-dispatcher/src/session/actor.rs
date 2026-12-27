@@ -40,7 +40,7 @@ use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
 use crate::matching::JobLane;
 use crate::wakeup::{self, Hint};
-use crate::{Gateway, capability, logs, matching, pesign, unavailable, yocto};
+use crate::{Gateway, capability, logs, matching, pesign, unavailable, yocto, yocto_progress};
 
 use super::worker_build;
 
@@ -290,36 +290,63 @@ impl Assignment {
             return None;
         }
         self.cancel = Some(strongest);
+        if let Some(progress) = &mut self.progress {
+            progress.publication = None;
+        }
         Some(strongest)
     }
 }
 
 struct YoctoProgress {
     units: HashSet<String>,
-    latest: Option<JobProgress>,
+    sequence: Option<u64>,
+    sstate: Option<yocto_progress::Sstate>,
+    publication: Option<yocto_progress::Publication>,
 }
 
 impl YoctoProgress {
     fn new(units: impl IntoIterator<Item = String>) -> Self {
         Self {
             units: units.into_iter().collect(),
-            latest: None,
+            sequence: None,
+            sstate: None,
+            publication: None,
         }
     }
 
-    fn record(&mut self, expected: JobLease, report: JobProgress) -> bool {
+    fn record(
+        &mut self,
+        expected: JobLease,
+        report: JobProgress,
+    ) -> Option<yocto_progress::Sample> {
         if lease::from_wire(report.job_id, report.attempt, report.lease_id) != Some(expected)
             || report.completed > report.total
-            || self
-                .latest
-                .as_ref()
-                .is_some_and(|latest| report.sequence <= latest.sequence)
+            || self.sequence.is_some_and(|last| report.sequence <= last)
             || !self.units.contains(&report.unit)
         {
-            return false;
+            return None;
         }
-        self.latest = Some(report);
-        true
+        self.sequence = Some(report.sequence);
+        let sstate = report
+            .sstate_hits
+            .zip(report.sstate_queries)
+            .map(|(hits, queries)| yocto_progress::Sstate { hits, queries })
+            .filter(|new| {
+                new.hits <= new.queries
+                    && self
+                        .sstate
+                        .is_none_or(|old| new.hits >= old.hits && new.queries >= old.queries)
+            });
+        if let Some(sstate) = sstate {
+            self.sstate = Some(sstate);
+        }
+        Some(yocto_progress::Sample {
+            unit: report.unit,
+            sequence: report.sequence,
+            completed: report.completed,
+            total: report.total,
+            sstate,
+        })
     }
 }
 
@@ -1098,15 +1125,22 @@ impl Actor<'_> {
         let Some(assignment) = self.assignments.get_mut(&id) else {
             return;
         };
-        // Session-local, best-effort telemetry only. It never touches lease
-        // deadlines, heartbeat freshness, the database or the control outbox.
+        // Only the separate publisher touches Redis. Progress never changes
+        // lease deadlines, heartbeat freshness, the database or the outbox.
+        let now = self.gateway.0.clock.now();
         if let Some(progress) = &mut assignment.progress
             && assignment.phase == Phase::Running
             && assignment.cancel.is_none()
-            && self.gateway.0.clock.now() < assignment.deadline
-            && progress.record(assignment.lease, report)
+            && now < assignment.deadline
+            && let Some(sample) = progress.record(assignment.lease, report)
         {
             metrics::counter!("obsr_dispatcher_yocto_progress_total").increment(1);
+            if let Some(publisher) = &self.gateway.0.yocto_progress {
+                let publication = progress
+                    .publication
+                    .get_or_insert_with(|| publisher.publication(assignment.lease, self.stop));
+                publication.offer(sample, now, assignment.deadline);
+            }
         }
     }
 
@@ -1499,8 +1533,18 @@ mod tests {
             sequence: 4,
             completed: 1,
             total: 2,
+            sstate_hits: Some(2),
+            sstate_queries: Some(4),
         };
-        assert!(progress.record(lease, first.clone()));
+        assert_eq!(
+            progress
+                .record(lease, first.clone())
+                .unwrap()
+                .sstate
+                .unwrap()
+                .hits,
+            2
+        );
         let newer = JobProgress {
             sequence: 7,
             ..first.clone()
@@ -1531,15 +1575,50 @@ mod tests {
                 ..first.clone()
             },
         ] {
-            assert!(!progress.record(lease, invalid));
+            assert!(progress.record(lease, invalid).is_none());
         }
-        assert_eq!(progress.latest, Some(first));
         let second = JobProgress {
             unit: "dependency".into(),
-            ..newer
+            ..newer.clone()
         };
-        assert!(progress.record(lease, second.clone()));
-        assert_eq!(progress.latest, Some(second));
+        assert_eq!(progress.record(lease, second).unwrap().unit, "dependency");
+        for (index, (sstate_hits, sstate_queries)) in [
+            (None, None),
+            (Some(2), None),
+            (None, Some(4)),
+            (Some(7), Some(6)),
+            (Some(1), Some(5)),
+            (Some(2), Some(3)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sample = progress
+                .record(
+                    lease,
+                    JobProgress {
+                        sequence: 8 + index as u64,
+                        sstate_hits,
+                        sstate_queries,
+                        ..newer.clone()
+                    },
+                )
+                .unwrap();
+            assert!(sample.sstate.is_none());
+        }
+        assert_eq!(progress.sstate.unwrap().queries, 4);
+        let sample = progress
+            .record(
+                lease,
+                JobProgress {
+                    sequence: 14,
+                    sstate_hits: Some(4),
+                    sstate_queries: Some(7),
+                    ..newer
+                },
+            )
+            .unwrap();
+        assert_eq!(sample.sstate.unwrap().hits, 4);
     }
 
     #[test]

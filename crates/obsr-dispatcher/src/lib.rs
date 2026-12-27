@@ -30,6 +30,7 @@ pub mod testing;
 pub mod upload;
 mod wakeup;
 mod yocto;
+mod yocto_progress;
 
 use std::{fmt::Display, sync::Arc};
 
@@ -66,6 +67,7 @@ struct Inner {
     claims: dispatch::Coordinator,
     sizing: sizing::Sizing,
     yocto_caps: YoctoDomainCaps,
+    yocto_progress: Option<yocto_progress::Publisher>,
 }
 
 /// External services and key material used by a dispatcher replica.
@@ -122,6 +124,13 @@ impl Gateway {
             default: caps.default,
             overrides: std::mem::take(&mut caps.overrides),
         };
+        let yocto_progress = redis.as_ref().map(|redis| {
+            yocto_progress::Publisher::start(
+                redis.clone(),
+                dependencies.clock.clone(),
+                shutdown.clone(),
+            )
+        });
         let gateway = Self(Arc::new(Inner {
             db,
             redis,
@@ -138,6 +147,7 @@ impl Gateway {
             claims: dispatch::Coordinator::default(),
             sizing,
             yocto_caps,
+            yocto_progress,
         }));
         wakeup::start(&gateway).await?;
         if let Err(error) = sizing::refresh_pools(&gateway).await {
