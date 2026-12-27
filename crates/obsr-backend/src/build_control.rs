@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use obsr_db::build::jobs::{
-    BuildJobRepository, ControlJob, PgBuildJobs, notify_sysrq, yocto_control_jobs,
+    BuildJobRepository, BuildJobState, ControlJob, PgBuildJobs, notify_sysrq, yocto_control_jobs,
 };
 use obsr_db::build::meta::{BuildMetaRepository, PgBuildMeta};
 use obsr_db::build::prpa_state::{
@@ -21,8 +21,8 @@ use obsr_db::events::{self, NewEvent};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::yocto::{projects, results};
 use obsr_model::events::{
-    AbortMode, EventPayload, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1,
-    RepoWipeV1,
+    AbortMode, EventPayload, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoAbortV4,
+    RepoRebuildV1, RepoWipeV1,
 };
 use obsr_model::types::{Arch, MultibuildName, PackageCode, ProjectName, Prpa, RepoName, SysrqKey};
 use obsr_model::yocto::YoctoRole;
@@ -129,6 +129,21 @@ pub trait BuildControl: Send + Sync {
     ///
     /// Returns an error if target resolution or event append fails.
     fn abort(
+        &self,
+        query: &BuildControlQuery,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Requests cancellation of the attempts currently building one exact package or flavor.
+    ///
+    /// A composition job is eligible only if it was assigned that unit alone. All matching
+    /// attempts are queued atomically, and no match is a successful no-op. The scheduler
+    /// rechecks each attempt before cancelling it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless exactly one package or flavor is selected without `code` or
+    /// `lastbuild`, or if target resolution, job lookup, or event append fails.
+    fn abort_running(
         &self,
         query: &BuildControlQuery,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
@@ -287,6 +302,64 @@ impl BuildControl for Backend {
                 event.arch = Some(prpa.arch().clone());
                 event.package = package.cloned();
                 append(&mut tx, &event).await?;
+            }
+        }
+        tx.commit().await.map_err(BuildError::from)?;
+        Ok(())
+    }
+
+    async fn abort_running(&self, query: &BuildControlQuery) -> Result<(), BackendError> {
+        let ([package], None, false) = (query.packages.as_slice(), &query.code, query.lastbuild)
+        else {
+            return Err(BackendError::build_control_running_scope());
+        };
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .map_err(BuildError::from)?;
+        let targets = targets(&mut tx, query).await?;
+        let composition = !targets.is_empty() && project_is_composition(&mut tx, query).await?;
+        for (prpa, target) in targets {
+            if composition {
+                if composition_selection(&mut tx, &target, query)
+                    .await?
+                    .is_empty()
+                {
+                    continue;
+                }
+                for job in yocto_control_jobs(&mut tx, &target, Some(package), i64::MAX).await? {
+                    if job.state != BuildJobState::Building {
+                        continue;
+                    }
+                    let units = results::job_units(&mut tx, job.job.id).await?;
+                    if let [member] = units.as_slice()
+                        && &member.unit == package
+                    {
+                        let event = RepoAbortV4::new(
+                            prpa.clone(),
+                            target.repository_id,
+                            package.clone(),
+                            job.job.id,
+                            job.job.attempt,
+                        );
+                        append(&mut tx, &event).await?;
+                    }
+                }
+                continue;
+            }
+            for job in PgBuildJobs.building_jobs(&mut tx, &target).await? {
+                if &job.package_name == package {
+                    let event = RepoAbortV4::new(
+                        prpa.clone(),
+                        target.repository_id,
+                        job.package_name,
+                        job.job.id,
+                        job.job.attempt,
+                    );
+                    append(&mut tx, &event).await?;
+                }
             }
         }
         tx.commit().await.map_err(BuildError::from)?;

@@ -21,7 +21,8 @@ use obsr_db::testing::{expire_build_job_lease, yocto_execution};
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus, notify};
 use obsr_db::yocto::projects::install_role;
 use obsr_model::events::{
-    AbortMode, Event, EventPayload, RepoAbortV1, RepoAbortV3, RepoRebuildV1, RepoWipeV1,
+    AbortMode, Event, EventPayload, RepoAbortV1, RepoAbortV3, RepoAbortV4, RepoRebuildV1,
+    RepoWipeV1,
 };
 use obsr_model::types::{PackageCode, RepoStateCode, Sha256, WaitReason};
 use obsr_model::xml::result::{
@@ -77,6 +78,15 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
     .bind(leader.epoch.epoch)
     .fetch_one(&mut *tx)
     .await?;
+    let task_spec = YoctoJobSpec {
+        version: YoctoSchemaVersion::V1,
+        plan_id,
+        mode: YoctoJobMode::Batch,
+        mode_reason: None,
+        execution: Some(yocto_execution()),
+        inputs: Vec::new(),
+        ignore_sstate: Vec::new(),
+    };
     let batch = PgBuildJobs
         .create_yocto(
             &mut tx,
@@ -86,15 +96,7 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
                 slot: 0,
                 job_name: "yocto-batch",
                 plan_digest: &digest,
-                task_spec: &YoctoJobSpec {
-                    version: YoctoSchemaVersion::V1,
-                    plan_id,
-                    mode: YoctoJobMode::Batch,
-                    mode_reason: None,
-                    execution: Some(yocto_execution()),
-                    inputs: Vec::new(),
-                    ignore_sstate: Vec::new(),
-                },
+                task_spec: &task_spec,
                 dispatch_score: 0.0,
             },
         )
@@ -156,7 +158,7 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
         [Event::RepoRebuildV1(event.clone())],
     );
 
-    query.packages = vec![outside_job];
+    query.packages = vec![outside_job.clone()];
     assert!(
         fixture
             .backend
@@ -192,9 +194,92 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
         [Event::RepoAbortV3(event.clone())],
     );
 
+    let mut tx = pool.begin().await?;
+    let shared = dispatch_yocto_fixture_job(&mut tx, batch).await?;
+    PgBuildJobs.mark_started(&mut tx, shared).await?;
+    let sole = PgBuildJobs
+        .create_yocto(
+            &mut tx,
+            &leader.epoch,
+            NewYoctoBuildJob {
+                target: &fixture.target,
+                slot: 1,
+                job_name: "yocto-sole",
+                plan_digest: &digest,
+                task_spec: &YoctoJobSpec {
+                    mode: YoctoJobMode::Precise,
+                    ..task_spec
+                },
+                dispatch_score: 0.0,
+            },
+        )
+        .await?;
+    sqlx::query(
+        "INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
+         SELECT $1, plan_id, unit, signature FROM yocto_plan_units WHERE plan_id = $2 AND unit = $3",
+    )
+    .bind(sole.get())
+    .bind(plan_id)
+    .bind(outside_job.as_str())
+    .execute(&mut *tx)
+    .await?;
+    let sole_lease = dispatch_yocto_fixture_job(&mut tx, sole).await?;
+    tx.commit().await?;
+
+    let before = abort_event_count(&fixture).await?;
+    query.packages = vec![first];
+    fixture.backend.abort_running(&query).await?;
+    assert_eq!(abort_event_count(&fixture).await?, before, "shared job");
+    query.packages = vec![outside_job.clone()];
+    fixture.backend.abort_running(&query).await?;
+    assert_eq!(
+        abort_event_count(&fixture).await?,
+        before,
+        "dispatched sole job"
+    );
+
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_started(&mut tx, sole_lease).await?;
+    tx.commit().await?;
+    fixture.backend.abort_running(&query).await?;
+    assert_eq!(
+        wait_for_events(&abort_outbox).await?,
+        [Event::RepoAbortV4(RepoAbortV4::new(
+            fixture.prpa.clone(),
+            fixture.target.repository_id,
+            outside_job,
+            sole,
+            sole_lease.job.attempt,
+        ))],
+    );
+
     drop(leader);
     fixture.db.close().await;
     Ok(())
+}
+
+async fn dispatch_yocto_fixture_job(
+    tx: &mut sqlx::PgTransaction<'_>,
+    job: JobId,
+) -> Result<JobLease> {
+    // The ordinary dispatcher does not claim typed Yocto work.
+    let (attempt, lease_id): (i32, i64) = sqlx::query_as(
+        "UPDATE build_jobs SET state = 'dispatched', attempt = attempt + 1,
+             lease_id = nextval('build_job_lease_seq'),
+             lease_expires_at = clock_timestamp() + interval '1 minute',
+             worker_id = 'worker', session_id = 'session', host_arch = arch,
+             dispatched_at = clock_timestamp()
+         WHERE id = $1 AND state = 'scheduled'
+         RETURNING attempt, lease_id",
+    )
+    .bind(job.get())
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(JobLease::from_wire(
+        job.get().try_into()?,
+        attempt.try_into()?,
+        lease_id.try_into()?,
+    )?)
 }
 
 #[tokio::test]
@@ -992,6 +1077,144 @@ async fn wipe_announces_success_and_cancellation_commands_only_enqueue_events() 
 }
 
 #[tokio::test]
+async fn abort_running_binds_exact_flavors_and_targets_to_building_attempts() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let pool = fixture.db.db().pool();
+    let outbox = consumer::<RepoAbortV4>(&fixture).await?;
+    let other_repo = "Factory/other/x86_64".parse::<Prpa>()?;
+    let other_arch = "Factory/standard/aarch64".parse::<Prpa>()?;
+    let mut tx = pool.begin().await?;
+    let project = PgProjects
+        .get_by_name(&mut tx, fixture.prpa.project())
+        .await?
+        .context("fixture project")?;
+    let mut meta = PgProjects.load_meta(&mut tx, project.id).await?;
+    let mut repo = meta.children.repositories[0].clone();
+    repo.name = other_repo.repository().clone();
+    meta.children.repositories.push(repo);
+    meta.children.repositories[0]
+        .architectures
+        .push(other_arch.arch().clone());
+    PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+    let repo_target = resolve_target(&mut tx, &other_repo)
+        .await?
+        .context("second repository target")?;
+    let arch_target = resolve_target(&mut tx, &other_arch)
+        .await?
+        .context("second architecture target")?;
+    tx.commit().await?;
+
+    let leader = Lead::acquire(&fixture).await?;
+    let arch_leader = Lead::acquire_target(&fixture, &arch_target).await?;
+    let base = "sample".parse()?;
+    let sibling = "sample:other".parse()?;
+    let finished = "finished".parse()?;
+    let dispatched = "dispatched".parse()?;
+    let scheduled = "scheduled".parse()?;
+    let missing = "missing".parse()?;
+    leader.enqueue(&fixture, &fixture.package, false, 1).await?;
+    let first = claim(&fixture).await?;
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.release(&mut tx, first).await?;
+    tx.commit().await?;
+    let current = claim(&fixture).await?;
+    assert_eq!(current.job.id, first.job.id);
+    assert_ne!(current.job.attempt, first.job.attempt);
+
+    let mut running = Vec::new();
+    for package in [&base, &sibling] {
+        leader.enqueue(&fixture, package, false, 1).await?;
+        running.push(claim(&fixture).await?);
+    }
+    leader
+        .enqueue_target(&fixture, &repo_target, &fixture.package, false, 1)
+        .await?;
+    let repo_lease = claim(&fixture).await?;
+    arch_leader
+        .enqueue_target(&fixture, &arch_target, &fixture.package, false, 1)
+        .await?;
+    let arch_lease = claim_target(&fixture, &arch_target).await?;
+    running.extend([current, repo_lease, arch_lease]);
+    let mut tx = pool.begin().await?;
+    for lease in running {
+        PgBuildJobs.mark_started(&mut tx, lease).await?;
+    }
+    tx.commit().await?;
+
+    leader.enqueue(&fixture, &finished, false, 1).await?;
+    finish(&fixture, claim(&fixture).await?, &BuildOutcome::Succeeded).await?;
+    leader.enqueue(&fixture, &dispatched, false, 1).await?;
+    claim(&fixture).await?;
+    leader.enqueue(&fixture, &scheduled, false, 1).await?;
+
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    for package in [finished, dispatched, scheduled, missing] {
+        query.packages = vec![package];
+        fixture.backend.abort_running(&query).await?;
+    }
+    for (packages, code, lastbuild) in [
+        (vec![], None, false),
+        (vec![fixture.package.clone(), sibling], None, false),
+        (vec![fixture.package.clone(); 2], None, false),
+        (
+            vec![fixture.package.clone()],
+            Some(PackageCode::Building),
+            false,
+        ),
+        (vec![fixture.package.clone()], None, true),
+    ] {
+        query.packages = packages;
+        query.code = code;
+        query.lastbuild = lastbuild;
+        assert_eq!(
+            fixture
+                .backend
+                .abort_running(&query)
+                .await
+                .unwrap_err()
+                .kind(),
+            BackendErrorKind::InvalidInput,
+        );
+    }
+    assert_eq!(abort_event_count(&fixture).await?, 0);
+
+    let expected = |prpa: &Prpa, target: &Target, lease: JobLease| {
+        Event::RepoAbortV4(RepoAbortV4::new(
+            prpa.clone(),
+            target.repository_id,
+            fixture.package.clone(),
+            lease.job.id,
+            lease.job.attempt,
+        ))
+    };
+    let primary = expected(&fixture.prpa, &fixture.target, current);
+    let repository = expected(&other_repo, &repo_target, repo_lease);
+    let architecture = expected(&other_arch, &arch_target, arch_lease);
+    query.packages = vec![fixture.package.clone()];
+    query.lastbuild = false;
+    fixture.backend.abort_running(&query).await?;
+    let events = wait_for_events(&outbox).await?;
+    assert_eq!(events.len(), 3);
+    for event in [&primary, &repository, &architecture] {
+        assert!(events.contains(event), "missing {event:?} in {events:?}");
+    }
+
+    query.repository = Some(other_repo.repository().clone());
+    fixture.backend.abort_running(&query).await?;
+    assert_eq!(wait_for_events(&outbox).await?, [repository]);
+    query.repository = None;
+    query.arch = Some(other_arch.arch().clone());
+    fixture.backend.abort_running(&query).await?;
+    assert_eq!(wait_for_events(&outbox).await?, [architecture]);
+
+    drop(arch_leader);
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn sysrq_notifies_only_selected_building_attempts() -> Result<()> {
     let shard = MockServer::start().await;
     let fixture = Fixture::start(&shard).await;
@@ -1668,7 +1891,11 @@ struct Lead {
 
 impl Lead {
     async fn acquire(fixture: &Fixture) -> Result<Self> {
-        let arch = fixture.prpa.arch();
+        Self::acquire_target(fixture, &fixture.target).await
+    }
+
+    async fn acquire_target(fixture: &Fixture, target: &Target) -> Result<Self> {
+        let arch = &target.arch;
         let leadership = LeaderElector::new(fixture.db.db())
             .acquire(&SchedulerEpoch::election_name(arch), "build-facade-test")
             .await?
@@ -1730,6 +1957,18 @@ impl Lead {
         sign: bool,
         bcnt: i32,
     ) -> Result<JobId> {
+        self.enqueue_target(fixture, &fixture.target, package, sign, bcnt)
+            .await
+    }
+
+    async fn enqueue_target(
+        &self,
+        fixture: &Fixture,
+        target: &Target,
+        package: &MultibuildName,
+        sign: bool,
+        bcnt: i32,
+    ) -> Result<JobId> {
         let mut tx = fixture.db.db().pool().begin().await?;
         let id = PgBuildJobs
             .create(
@@ -1738,7 +1977,7 @@ impl Lead {
                 NewBuildJob {
                     recipe_type: None,
                     recipe_max_jobs: None,
-                    target: &fixture.target,
+                    target,
                     package_name: package,
                     job_name: &format!("{package}-{bcnt}"),
                     srcmd5: &SOURCE.parse()?,
@@ -1761,7 +2000,11 @@ impl Lead {
 }
 
 async fn claim(fixture: &Fixture) -> Result<JobLease> {
-    let arch = fixture.prpa.arch();
+    claim_target(fixture, &fixture.target).await
+}
+
+async fn claim_target(fixture: &Fixture, target: &Target) -> Result<JobLease> {
+    let arch = &target.arch;
     Ok(PgBuildJobQueue::new(fixture.db.db())
         .claim(
             &BuildJobSelector {
@@ -1792,6 +2035,15 @@ async fn finish(fixture: &Fixture, lease: JobLease, outcome: &BuildOutcome) -> R
 async fn consumer<E: EventPayload>(fixture: &Fixture) -> Result<EventConsumer> {
     Ok(
         EventConsumer::register(fixture.db.db().pool(), E::TYPE, Some(&[E::TYPE.to_owned()]))
+            .await?,
+    )
+}
+
+async fn abort_event_count(fixture: &Fixture) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = $1")
+            .bind(RepoAbortV4::TYPE)
+            .fetch_one(fixture.db.db().pool())
             .await?,
     )
 }
