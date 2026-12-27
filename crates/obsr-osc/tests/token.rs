@@ -1,6 +1,7 @@
-use std::process::Output;
+use std::process::{Output, Stdio};
 
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -24,8 +25,9 @@ fn sandbox(server: &MockServer) -> TempDir {
     dir
 }
 
-async fn invoke(dir: &TempDir, oidc: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_osc"))
+fn token_command(dir: &TempDir, oidc: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_osc"));
+    command
         .env_clear()
         .env("HOME", dir.path())
         .env("XDG_STATE_HOME", dir.path().join("state"))
@@ -35,10 +37,38 @@ async fn invoke(dir: &TempDir, oidc: &str, args: &[&str]) -> Output {
         .current_dir(dir.path())
         .arg("token")
         .args(args)
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    command
+}
+
+async fn invoke(dir: &TempDir, oidc: &str, args: &[&str]) -> Output {
+    token_command(dir, oidc, args)
         .output()
         .await
         .expect("run osc token")
+}
+
+async fn invoke_stdin(dir: &TempDir, args: &[&str], input: &[u8]) -> Output {
+    let mut child = token_command(dir, OIDC, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn osc token");
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    #[cfg(target_os = "linux")]
+    for entry in ["cmdline", "environ"] {
+        let pid = child.id().expect("osc pid");
+        let bytes = std::fs::read(format!("/proc/{pid}/{entry}")).expect("read process metadata");
+        assert!(
+            !bytes
+                .windows(SECRET.len())
+                .any(|part| part == SECRET.as_bytes())
+        );
+    }
+    stdin.write_all(input).await.expect("write token to pipe");
+    drop(stdin);
+    child.wait_with_output().await.expect("wait for osc token")
 }
 
 async fn respond(server: &MockServer, verb: &str, route: &str, response: ResponseTemplate) {
@@ -512,4 +542,144 @@ async fn token_trigger_rejects_display_mask_and_never_echoes_malformed_receipts(
     assert_safe(&output);
     let requests = requests(&server, 1).await;
     assert_trigger(&requests[0], None);
+}
+
+#[tokio::test]
+async fn token_trigger_stdin_sends_only_the_token_and_native_selectors() {
+    let server = MockServer::start().await;
+    let dir = sandbox(&server);
+    let config = dir.path().join("oscrc");
+    let original_config = std::fs::read(&config).expect("read oscrc");
+    respond(
+        &server,
+        "POST",
+        "/trigger",
+        ResponseTemplate::new(200).set_body_string(OK),
+    )
+    .await;
+
+    let hyphen = format!("-{SECRET}");
+    let boundary = format!("{SECRET:->4096}");
+    for (secret, ending) in [(&hyphen, ""), (&hyphen, "\n"), (&boundary, "\r\n")] {
+        let input = format!("{secret}{ending}");
+        let output = invoke_stdin(
+            &dir,
+            &["--trigger-stdin", "P", "pkg", "--repo", "source"],
+            input.as_bytes(),
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(0));
+        assert_safe(&output);
+    }
+    let sent = requests(&server, 3).await;
+    for (request, secret) in sent.iter().zip([&hyphen, &hyphen, &boundary]) {
+        assert_trigger_with_secret(
+            request,
+            Some("project=P&package=pkg&repository=source"),
+            secret,
+        );
+    }
+    assert!(std::fs::read(&config).expect("read oscrc") == original_config);
+    assert!(!dir.path().join("state").exists());
+}
+
+#[tokio::test]
+async fn token_trigger_stdin_rejects_invalid_input_without_sending_or_echoing() {
+    let server = MockServer::start().await;
+    let dir = sandbox(&server);
+    for input in [
+        String::new(),
+        "\r\n".into(),
+        "********".into(),
+        format!(" {SECRET}"),
+        format!("{SECRET}\t"),
+        format!("{SECRET}\r"),
+        format!("{SECRET}\0"),
+        format!("{SECRET}é"),
+        format!("{SECRET}\n\n"),
+        format!("{SECRET}\nother"),
+        format!("{SECRET:->4097}\r\n"),
+    ] {
+        let output = invoke_stdin(&dir, &["--trigger-stdin"], input.as_bytes()).await;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_safe(&output);
+    }
+    requests(&server, 0).await;
+}
+
+#[tokio::test]
+async fn token_trigger_stdin_validates_arguments_before_waiting_for_eof() {
+    let server = MockServer::start().await;
+    let dir = sandbox(&server);
+    for extra in [
+        &["--trigger", "legacy"][..],
+        &["--create"],
+        &["--delete", "1"],
+        &["P"],
+    ] {
+        let mut args = vec!["--trigger-stdin"];
+        args.extend(extra);
+        let mut child = token_command(&dir, OIDC, &args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn osc token");
+        let stdin = child.stdin.take().expect("stdin pipe");
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+                .await
+                .expect("invalid arguments must not wait for stdin EOF")
+                .expect("wait for osc token");
+        drop(stdin);
+        assert_eq!(output.status.code(), Some(2));
+        assert_safe(&output);
+    }
+    requests(&server, 0).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn token_trigger_stdin_reports_read_failure_without_a_request() {
+    let server = MockServer::start().await;
+    let dir = sandbox(&server);
+    let unreadable = std::fs::File::open(dir.path()).expect("open directory");
+    let output = token_command(&dir, OIDC, &["--trigger-stdin"])
+        .stdin(Stdio::from(unreadable))
+        .output()
+        .await
+        .expect("run osc token");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("could not read the operation token from stdin")
+    );
+    assert_safe(&output);
+    requests(&server, 0).await;
+}
+
+#[tokio::test]
+async fn token_trigger_stdin_keeps_reflected_credentials_out_of_diagnostics() {
+    for status in [200, 302, 401] {
+        let server = MockServer::start().await;
+        let external = MockServer::start().await;
+        let dir = sandbox(&server);
+        respond(
+            &server,
+            "POST",
+            "/trigger",
+            ResponseTemplate::new(status)
+                .insert_header("location", format!("{}/?token={SECRET}", external.uri()))
+                .insert_header("x-opensuse-errorcode", SECRET)
+                .set_body_string(format!("<{SECRET}/>")),
+        )
+        .await;
+        let output = invoke_stdin(&dir, &["--trigger-stdin"], SECRET.as_bytes()).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_safe(&output);
+        assert_trigger(&requests(&server, 1).await[0], None);
+        requests(&external, 0).await;
+    }
 }
