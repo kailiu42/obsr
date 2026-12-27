@@ -64,7 +64,7 @@ export function DeleteFileButton({
       {canDelete && (
         <DialogTrigger
           aria-label={`Delete ${filename}`}
-          render={<Button type="button" size="sm" variant="destructive" />}
+          render={<Button type="button" variant="destructive-outline" />}
         >
           Delete
         </DialogTrigger>
@@ -171,7 +171,7 @@ function DeleteFileForm({
           {stale && canDelete && (
             <Button
               type="button"
-              variant="secondary"
+              variant="outline"
               disabled={busy}
               onClick={() => void reload()}
             >

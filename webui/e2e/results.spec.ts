@@ -1,6 +1,7 @@
 import type { Schema } from "../src/api/client";
 import { matrix } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
+import { computedColors } from "./support/visual";
 
 const monitor = "/project/monitor/Factory";
 const log = "/package/live_build_log/Factory/hello/standard/x86_64";
@@ -107,6 +108,13 @@ for (const { surface, url, pkg } of [
       await page.goto(url);
       const originalUrl = page.url();
       const button = page.getByRole("button", { name: "Refresh", exact: true });
+      const { border } = await computedColors(page, {
+        border: "--button-outline",
+      });
+      await expect(button).toHaveCSS("border-top-color", border);
+      await expect(button).toHaveCSS("border-top-width", "1px");
+      await expect(button).toHaveCSS("border-top-style", "solid");
+      await expect(button).toHaveCSS("height", "36px");
       await expectStatus("building");
       await button.click();
       await expect(button).toBeDisabled();

@@ -318,6 +318,19 @@ for (const visual of visualCases) {
       await auditVisual(page, info, visual, "delete-project-confirmation", {
         fullPage: false,
       });
+      const confirm = dialog.getByRole("button", {
+        name: "Delete project",
+        exact: true,
+      });
+      await expect(confirm).toBeDisabled();
+      await dialog.getByLabel("Type Factory to confirm").fill("Factory");
+      await expect(confirm).toBeEnabled();
+      const { fill, text } = await computedColors(page, {
+        fill: "--destructive",
+        text: "--destructive-foreground",
+      });
+      await expect(confirm).toHaveCSS("background-color", fill);
+      await expect(confirm).toHaveCSS("color", text);
     });
 
     for (const [name, surface, content] of configurationTabs) {

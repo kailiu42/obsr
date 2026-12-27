@@ -237,8 +237,6 @@ export function SourceServices({
                 <Button
                   type="button"
                   variant={canMerge ? "outline" : "default"}
-                  className={canMerge ? "build-action-outline" : undefined}
-                  size="sm"
                   disabled={writesBlocked}
                   onClick={() => void submit({ kind: "run" })}
                 >
@@ -249,7 +247,6 @@ export function SourceServices({
               {canMerge && !waiting && (
                 <Button
                   type="button"
-                  size="sm"
                   disabled={writesBlocked || revision == null || !mark}
                   onClick={() => {
                     if (revision != null && mark) {
@@ -268,8 +265,6 @@ export function SourceServices({
               <Button
                 type="button"
                 variant="outline"
-                className="build-action-outline"
-                size="sm"
                 disabled={busy || isFetching}
                 onClick={() => void refresh()}
               >

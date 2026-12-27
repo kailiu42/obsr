@@ -327,7 +327,6 @@ function RepositoryFields({
         <Button
           type="button"
           variant="outline"
-          size="sm"
           onClick={() => {
             const path = newPath();
             onChange((current) => ({
@@ -339,7 +338,7 @@ function RepositoryFields({
           Add path
         </Button>
       </fieldset>
-      <Button type="button" variant="destructive" size="sm" onClick={onRemove}>
+      <Button type="button" variant="destructive-outline" onClick={onRemove}>
         Remove repository
       </Button>
     </fieldset>
@@ -498,7 +497,7 @@ function PathFields({
           />
         </div>
       </div>
-      <Button type="button" variant="outline" size="sm" onClick={onRemove}>
+      <Button type="button" variant="destructive-outline" onClick={onRemove}>
         Remove path
       </Button>
     </fieldset>

@@ -177,8 +177,7 @@ export function ConfirmSourceChange({
         render={
           <Button
             type="button"
-            size="sm"
-            variant="outline"
+            variant="destructive-outline"
             disabled={disabled}
           />
         }

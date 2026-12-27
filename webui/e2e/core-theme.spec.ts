@@ -1,7 +1,19 @@
-import { idleServices, log, matrix } from "../src/test/fixtures/p1";
+import {
+  idleServices,
+  log,
+  matrix,
+  pkg,
+  project,
+} from "../src/test/fixtures/p1";
 import { expectHighlight } from "./support/editor";
-import { expect, test } from "./support/mockApi";
-import { auditVisual, pinTheme, visualCases } from "./support/visual";
+import { checkA11y, expect, test } from "./support/mockApi";
+import {
+  auditVisual,
+  computedColors,
+  contrastRatio,
+  pinTheme,
+  visualCases,
+} from "./support/visual";
 
 const source = "/projects/Factory/packages/hello/files/hello.spec";
 const logPage = "/package/live_build_log/Factory/hello/standard/x86_64";
@@ -17,6 +29,160 @@ for (const visual of visualCases) {
     test.beforeEach(async ({ page }) => {
       await pinTheme(page, visual.theme);
     });
+
+    for (const resource of [
+      {
+        name: "project",
+        path: "/project/show/Factory",
+        api: "/ui-api/v1/projects/Factory",
+        fixture: project,
+        primary: "Create Package",
+        alternative: "Create Subproject",
+      },
+      {
+        name: "package",
+        path: "/package/show/Factory/hello",
+        api: "/ui-api/v1/projects/Factory/packages/hello",
+        fixture: pkg,
+        primary: "Add File",
+        alternative: null,
+      },
+    ] as const) {
+      test(`${resource.name} overview action hierarchy`, async ({ page }) => {
+        await page.route(
+          (url) => url.pathname === resource.api,
+          (route) =>
+            route.fulfill({
+              json: {
+                ...resource.fixture,
+                permissions: { ...resource.fixture.permissions, delete: true },
+              },
+            }),
+        );
+        await page.goto(resource.path);
+        const main = page.getByRole("main");
+        const primary = main.getByRole("link", {
+          name: resource.primary,
+          exact: true,
+        });
+        const rebuild = main.getByRole("button", {
+          name: "Trigger Rebuild",
+          exact: true,
+        });
+        const danger = main.getByRole("button", {
+          name: `Delete ${resource.name}`,
+          exact: true,
+        });
+        const neutral = resource.alternative
+          ? [
+              main.getByRole("link", {
+                name: resource.alternative,
+                exact: true,
+              }),
+              rebuild,
+            ]
+          : [rebuild];
+        const { width } = visual.options.viewport;
+        const rows = new Set<number>();
+        for (const action of [primary, ...neutral, danger]) {
+          await expect(action).toBeVisible();
+          const {
+            x,
+            y,
+            height,
+            width: actionWidth,
+          } = (await action.boundingBox())!;
+          expect(height).toBe(36);
+          expect(x).toBeGreaterThanOrEqual(0);
+          expect(x + actionWidth).toBeLessThanOrEqual(width);
+          rows.add(Math.round(y));
+        }
+        if (width === 1280) expect(rows.size).toBe(1);
+        else if (resource.name === "project") {
+          expect(rows.size).toBeGreaterThan(1);
+        }
+        expect(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= window.innerWidth,
+          ),
+        ).toBe(true);
+
+        const colors = await computedColors(page, {
+          primary: "--primary",
+          primaryText: "--primary-foreground",
+          neutral: "--foreground",
+          border: "--button-outline",
+          danger: "--destructive",
+          focus: "--focus",
+          surface: "--background",
+        });
+        await expect(primary).toHaveCSS("background-color", colors.primary);
+        await expect(primary).toHaveCSS("color", colors.primaryText);
+        for (const action of neutral) {
+          await expect(action).toHaveCSS("color", colors.neutral);
+          await expect(action).toHaveCSS("border-top-color", colors.border);
+          await expect(action).toHaveCSS("border-top-width", "1px");
+          await expect(action).toHaveCSS("border-top-style", "solid");
+        }
+        await expect(danger).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+        await expect(danger).toHaveCSS("color", colors.danger);
+        await expect(danger).toHaveCSS("border-top-color", colors.danger);
+        await expect(danger).toHaveCSS("border-top-width", "1px");
+        await expect(danger).toHaveCSS("border-top-style", "solid");
+        expect(
+          await contrastRatio(
+            page,
+            colors.border,
+            colors.surface,
+            colors.surface,
+          ),
+        ).toBeGreaterThanOrEqual(3);
+        await checkA11y(page);
+
+        if (width === 1280) {
+          await rebuild.focus();
+          await page.keyboard.press("Tab");
+          await expect(danger).toBeFocused();
+          expect(
+            await danger.evaluate((el) => el.matches(":focus-visible")),
+          ).toBe(true);
+          await expect
+            .poll(() => danger.evaluate((el) => getComputedStyle(el).boxShadow))
+            .toContain(colors.focus);
+          expect(
+            await contrastRatio(
+              page,
+              colors.focus,
+              colors.surface,
+              colors.surface,
+            ),
+          ).toBeGreaterThanOrEqual(3);
+
+          for (const action of [primary, ...neutral, danger]) {
+            const paint = () =>
+              action.evaluate((el) => {
+                const style = getComputedStyle(el);
+                return {
+                  foreground: style.color,
+                  background: style.backgroundColor,
+                };
+              });
+            const normal = await paint();
+            await action.hover();
+            const hovered = await paint();
+            expect(hovered.background).not.toBe(normal.background);
+            expect(
+              await contrastRatio(
+                page,
+                hovered.foreground,
+                hovered.background,
+                colors.surface,
+              ),
+            ).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+      });
+    }
 
     test("homepage and theme menu", async ({ page }, info) => {
       await page.goto("/");
