@@ -1,5 +1,6 @@
 //! Atomic Yocto wave creation and result settlement for a composition target.
 
+mod artifacts;
 mod import;
 pub(crate) mod submission;
 
@@ -16,6 +17,7 @@ use crate::build::{BuildError, SchedulerEpoch, Target};
 use crate::pool;
 use crate::transitions::StateMachine as _;
 
+pub use artifacts::{YoctoArtifact, unit_artifacts};
 pub use import::{
     YoctoImportHandle, YoctoImportPlan, YoctoImportStart, YoctoImportView, begin_import,
     import_committed,

@@ -8,7 +8,7 @@ use obsr_db::testing::TestDb;
 use obsr_db::yocto::plans;
 use obsr_db::yocto::results::{
     YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import, enqueue_wave,
-    import_committed,
+    import_committed, unit_artifacts,
 };
 use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName, Sha256};
 use obsr_model::yocto::{
@@ -21,6 +21,86 @@ use sqlx::{PgPool, PgTransaction};
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const LEASE: LeaseId = LeaseId::new(71);
+
+#[tokio::test]
+async fn unit_artifacts_reads_only_the_requested_job_attempt_and_unit_in_path_order() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let composition = Composition::seed(pool, "ArtifactReads").await;
+    let plan = composition.plan(pool, &[("core", A), ("other", A)]).await;
+    let mut conn = pool.acquire().await.expect("acquire the artifact reader");
+    sqlx::query(
+        "INSERT INTO yocto_unit_history (repository_id, arch, job_id, attempt, unit,
+                                         plan_id, expected_signature, status)
+         SELECT $1, $2, job_id, attempt, unit, $3, $4, 'succeeded'
+         FROM (VALUES (71, 1, 'core'), (71, 1, 'other'), (71, 2, 'core'), (72, 1, 'core'))
+              AS history(job_id, attempt, unit)",
+    )
+    .bind(composition.target.repository_id)
+    .bind(composition.target.arch.as_str())
+    .bind(plan)
+    .bind(A)
+    .execute(&mut *conn)
+    .await
+    .expect("seed history for the artifact owners");
+    sqlx::query(
+        "INSERT INTO yocto_import_artifacts (job_id, attempt, unit, path, sha256, size)
+         VALUES (71, 1, 'core', 'deploy/z.bin', $1, 42),
+                (71, 1, 'other', 'deploy/other.bin', $2, 12),
+                (71, 2, 'core', 'deploy/a.bin', $2, 50),
+                (72, 1, 'core', 'deploy/a.bin', $2, 60),
+                (71, 1, 'core', 'deploy/a.bin', $1, 0),
+                (71, 1, 'core', 'deploy/m.bin', $2, 5000000001)",
+    )
+    .bind(A)
+    .bind(B)
+    .execute(&mut *conn)
+    .await
+    .expect("seed shuffled artifact metadata");
+    let job = JobAttempt {
+        id: JobId::new(71),
+        attempt: Attempt::new(1),
+    };
+    let core = unit("core");
+    let artifacts = unit_artifacts(&mut conn, job, &core)
+        .await
+        .expect("read committed artifact metadata");
+    assert_eq!(
+        artifacts
+            .iter()
+            .map(|artifact| (
+                artifact.path.as_str(),
+                artifact.sha256.as_str(),
+                artifact.size
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("deploy/a.bin", A, 0),
+            ("deploy/m.bin", B, 5_000_000_001),
+            ("deploy/z.bin", A, 42),
+        ]
+    );
+    assert!(
+        unit_artifacts(&mut conn, job, &unit("missing"))
+            .await
+            .expect("read artifacts for a missing unit")
+            .is_empty()
+    );
+    for (id, attempt) in [(0, 1), (-1, 1), (71, u32::MAX)] {
+        assert!(matches!(
+            unit_artifacts(
+                &mut conn,
+                JobAttempt {
+                    id: JobId::new(id),
+                    attempt: Attempt::new(attempt),
+                },
+                &core,
+            )
+            .await,
+            Err(BuildError::Fenced)
+        ));
+    }
+}
 
 #[tokio::test]
 async fn discovery_is_shard_local_unlocked_and_rescans_late_smaller_jobs() {

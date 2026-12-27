@@ -1,58 +1,103 @@
 //! Plan retention references for immutable publication snapshots.
 
-use sqlx::PgTransaction;
+use obsr_model::types::Arch;
+use sqlx::{Acquire, PgTransaction};
 
-use super::plans::lock_target;
-use crate::build::Target;
+use super::plans::{PlanError, lock_repository_targets};
+use crate::pool;
 
-/// Pins a plan before making a snapshot that references it visible.
+/// Replaces a repository's plan pins with exactly those of the served snapshot.
 ///
-/// Pass the publication transaction so a rollback does not leave an orphan pin.
-/// Repeating the same pin for the same snapshot is harmless.
+/// Pass `None` to withdraw all references. A snapshot can reference several
+/// plans for one architecture when it carries forward older build results.
+/// Repeated `(arch, plan_id)` pairs are harmless.
+///
+/// Locks every configured Yocto target in architecture order until the
+/// publication transaction ends. Call before taking the `publish-request`
+/// transaction-level advisory lock and never while holding an individual
+/// target lock. A target added after enumeration cannot be pinned by this call.
 ///
 /// # Errors
 ///
-/// Returns an error for a missing plan, a plan outside the target, an invalid
-/// snapshot name, or another database failure.
-pub async fn pin(
+/// Requires READ COMMITTED. Returns [`PlanError::InvalidPublication`] for an
+/// invalid snapshot or a plan not belonging to a locked target. On error the
+/// savepoint is rolled back without changing the outer transaction's pins.
+pub async fn retain(
     tx: &mut PgTransaction<'_>,
-    target: &Target,
-    plan_id: i64,
-    snapshot: &str,
-) -> Result<(), sqlx::Error> {
-    lock_target(tx, target).await?;
-    sqlx::query(
-        "INSERT INTO yocto_plan_publication_refs (plan_id, repository_id, arch, snapshot)
-         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    repository_id: i64,
+    served: Option<(&str, &[(Arch, i64)])>,
+) -> Result<(), PlanError> {
+    let mut savepoint = tx.begin().await?;
+    let result = replace(&mut savepoint, repository_id, served).await;
+    pool::finish(savepoint, result).await
+}
+
+async fn replace(
+    tx: &mut PgTransaction<'_>,
+    repository_id: i64,
+    served: Option<(&str, &[(Arch, i64)])>,
+) -> Result<(), PlanError> {
+    let locked = lock_repository_targets(tx, repository_id).await?;
+    let Some((snapshot, refs)) = served else {
+        sqlx::query("DELETE FROM yocto_plan_publication_refs WHERE repository_id = $1")
+            .bind(repository_id)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(());
+    };
+    if !valid_snapshot(snapshot)
+        || refs.iter().any(|(arch, _)| {
+            locked
+                .binary_search_by(|a| a.as_str().cmp(arch.as_str()))
+                .is_err()
+        })
+    {
+        return Err(PlanError::InvalidPublication);
+    }
+    let (arches, plan_ids): (Vec<_>, Vec<_>) =
+        refs.iter().map(|(arch, id)| (arch.as_str(), *id)).unzip();
+    let valid: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM unnest($2::text[], $3::bigint[]) AS wanted(arch, plan_id)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM yocto_plans p
+                 WHERE p.id = wanted.plan_id AND p.repository_id = $1 AND p.arch = wanted.arch
+             )
+         )",
     )
-    .bind(plan_id)
-    .bind(target.repository_id)
-    .bind(target.arch.as_str())
+    .bind(repository_id)
+    .bind(&arches)
+    .bind(&plan_ids)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !valid {
+        return Err(PlanError::InvalidPublication);
+    }
+    sqlx::query(
+        "WITH wanted AS (
+             SELECT * FROM unnest($3::text[], $4::bigint[]) AS pairs(arch, plan_id)
+         ), removed AS (
+             DELETE FROM yocto_plan_publication_refs r WHERE r.repository_id = $1
+             AND (r.snapshot <> $2 OR NOT EXISTS (
+                 SELECT 1 FROM wanted w WHERE w.arch = r.arch AND w.plan_id = r.plan_id
+             ))
+         )
+         INSERT INTO yocto_plan_publication_refs (repository_id, snapshot, arch, plan_id)
+         SELECT $1, $2, arch, plan_id FROM wanted ON CONFLICT DO NOTHING",
+    )
+    .bind(repository_id)
     .bind(snapshot)
+    .bind(&arches)
+    .bind(&plan_ids)
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Releases all plan pins for a snapshot that is no longer retained.
-///
-/// # Errors
-///
-/// Returns a database error if the deletion fails.
-pub async fn release(
-    tx: &mut PgTransaction<'_>,
-    target: &Target,
-    snapshot: &str,
-) -> Result<u64, sqlx::Error> {
-    lock_target(tx, target).await?;
-    Ok(sqlx::query(
-        "DELETE FROM yocto_plan_publication_refs
-         WHERE repository_id = $1 AND arch = $2 AND snapshot = $3",
-    )
-    .bind(target.repository_id)
-    .bind(target.arch.as_str())
-    .bind(snapshot)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected())
+fn valid_snapshot(snapshot: &str) -> bool {
+    // Match the table constraint without sending invalid PostgreSQL text (NUL).
+    let mut bytes = snapshot.bytes();
+    snapshot.len() <= 255
+        && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }

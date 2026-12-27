@@ -1,7 +1,8 @@
 #![cfg(feature = "testing")]
 
-use std::{num::NonZeroU16, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU16, time::Duration};
 
+use obsr_db::advisory;
 use obsr_db::build::{
     BuildError, SchedulerEpoch, Target,
     jobs::{NewYoctoBuildJob, PgBuildJobs},
@@ -898,6 +899,62 @@ async fn invalid_artifact_rejection_replays_but_conflicts_and_stale_writes_do_no
 }
 
 #[tokio::test]
+async fn context_ids_omit_missing_pruned_and_other_target_plans() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let old_context = context(pool, &target).await;
+    let old = install(pool, &epoch, &target, old_context, "a").await;
+    let alt = other_arch(&target);
+
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin context lookup fixture setup");
+    let current_context =
+        tasks::store_context(&mut tx, &target, &digest("e"), &json!({"config": 4}))
+            .await
+            .expect("register a different context for the primary target");
+    let alt_epoch = set_epoch(&mut tx, &alt, 1).await;
+    let (_, other) = add_composition(&mut tx, "OtherComposition").await;
+    tx.commit().await.expect("commit context lookup fixture");
+
+    let current = install(pool, &epoch, &target, current_context, "b").await;
+    let alt_context = context(pool, &alt).await;
+    let alt_plan = install(pool, &alt_epoch, &alt, alt_context, "c").await;
+    let other_context = context(pool, &other).await;
+    let other_plan = install(pool, &epoch, &other, other_context, "d").await;
+    let plan_ids = [current, alt_plan, current, old, other_plan, -1];
+
+    let mut tx = pool.begin().await.expect("begin plan context lookup");
+    assert_eq!(
+        plans::context_ids(&mut tx, &target, &plan_ids)
+            .await
+            .expect("read retained contexts for the exact target"),
+        BTreeMap::from([(old, old_context), (current, current_context)]),
+    );
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(0))
+            .await
+            .expect("prune the sole noncurrent plan"),
+        1,
+    );
+    assert_eq!(
+        plans::context_ids(&mut tx, &target, &plan_ids)
+            .await
+            .expect("read the same plans after pruning"),
+        BTreeMap::from([(current, current_context)]),
+    );
+    assert!(
+        plans::context_ids(&mut tx, &target, &[])
+            .await
+            .expect("look up no plans")
+            .is_empty()
+    );
+    tx.commit().await.expect("commit plan pruning");
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn retention_preserves_references_and_confirms_only_matching_actual_signatures() {
     let (fixture, target, epoch) = setup().await;
     let pool = fixture.db().pool();
@@ -921,9 +978,13 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
     let retained_arch = install(pool, &alt_epoch, &alt, alt_context, "a").await;
 
     let mut tx = pool.begin().await.expect("begin retention reference setup");
-    publications::pin(&mut tx, &target, published, "snapshot-1")
-        .await
-        .expect("pin the published plan");
+    publications::retain(
+        &mut tx,
+        target.repository_id,
+        Some(("snapshot-1", &[(target.arch.clone(), published)])),
+    )
+    .await
+    .expect("retain the published plan");
     let pending_job = reference_job(&mut tx, &epoch, &target, unsettled, 1).await;
     let result_job = reference_job(&mut tx, &epoch, &target, result_plan, 2).await;
     sqlx::query("UPDATE build_jobs SET state = 'cancelled' WHERE id IN ($1, $2)")
@@ -1000,9 +1061,9 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
         ],
         "only the old unreferenced plans {old} and {old_arch} should be deleted",
     );
-    publications::release(&mut tx, &target, "snapshot-1")
+    publications::retain(&mut tx, target.repository_id, None)
         .await
-        .expect("release the published plan's pin");
+        .expect("release the published plan when withdrawing the repository");
     mark_settled(&mut tx, pending_job).await;
     assert_eq!(
         plans::prune(&mut tx, target.repository_id, Some(0))
@@ -1025,6 +1086,297 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
         "the durable settlement receipt must outlive its plan"
     );
     tx.commit().await.expect("commit retention cleanup");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn publication_retention_replaces_the_exact_repository_plan_set() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let alt = other_arch(&target);
+    let mut tx = pool.begin().await.expect("begin publication fixture setup");
+    let alt_epoch = set_epoch(&mut tx, &alt, 1).await;
+    let (_, other) = add_composition(&mut tx, "OtherComposition").await;
+    tx.commit().await.expect("commit publication fixture");
+
+    let context_id = context(pool, &target).await;
+    let first = install(pool, &epoch, &target, context_id, "a").await;
+    let second = install(pool, &epoch, &target, context_id, "b").await;
+    let current = install(pool, &epoch, &target, context_id, "c").await;
+    let alt_context = context(pool, &alt).await;
+    let alt_plan = install(pool, &alt_epoch, &alt, alt_context, "d").await;
+    let other_context = context(pool, &other).await;
+    let other_plan = install(pool, &epoch, &other, other_context, "e").await;
+
+    let repo = target.repository_id;
+    let mut tx = pool.begin().await.expect("begin retention updates");
+    publications::retain(
+        &mut tx,
+        other.repository_id,
+        Some(("snapshot-1", &[(other.arch.clone(), other_plan)])),
+    )
+    .await
+    .expect("retain the other repository's plan under the same snapshot name");
+    for served in [
+        [
+            (target.arch.clone(), second),
+            (alt.arch.clone(), alt_plan),
+            (target.arch.clone(), first),
+            (target.arch.clone(), second),
+        ],
+        [
+            (target.arch.clone(), first),
+            (target.arch.clone(), second),
+            (alt.arch.clone(), alt_plan),
+            (alt.arch.clone(), alt_plan),
+        ],
+    ] {
+        publications::retain(&mut tx, repo, Some(("snapshot-1", &served)))
+            .await
+            .expect("retain the same set regardless of ordering and duplicates");
+        assert_publication_refs(
+            &mut tx,
+            repo,
+            &[
+                ("snapshot-1", alt.arch.as_str(), alt_plan),
+                ("snapshot-1", target.arch.as_str(), first),
+                ("snapshot-1", target.arch.as_str(), second),
+            ],
+        )
+        .await;
+    }
+    assert_eq!(
+        plans::prune(&mut tx, repo, Some(0))
+            .await
+            .expect("prune with both old primary plans still served"),
+        0,
+    );
+
+    publications::retain(
+        &mut tx,
+        repo,
+        Some(("snapshot-1", &[(target.arch.clone(), second)])),
+    )
+    .await
+    .expect("shrink the set without changing its snapshot name");
+    assert_publication_refs(
+        &mut tx,
+        repo,
+        &[("snapshot-1", target.arch.as_str(), second)],
+    )
+    .await;
+    assert_eq!(
+        plans::prune(&mut tx, repo, Some(0))
+            .await
+            .expect("prune the old plan that disappeared from the served set"),
+        1,
+    );
+    assert_eq!(
+        remaining(&mut tx).await,
+        [second, current, alt_plan, other_plan],
+    );
+
+    publications::retain(
+        &mut tx,
+        repo,
+        Some(("snapshot-2", &[(alt.arch.clone(), alt_plan)])),
+    )
+    .await
+    .expect("replace the previous snapshot's references");
+    assert_publication_refs(
+        &mut tx,
+        repo,
+        &[("snapshot-2", alt.arch.as_str(), alt_plan)],
+    )
+    .await;
+    publications::retain(&mut tx, repo, Some(("snapshot-2", &[])))
+        .await
+        .expect("clear the references when a served snapshot contains no plans");
+    assert_publication_refs(&mut tx, repo, &[]).await;
+    assert_publication_refs(
+        &mut tx,
+        other.repository_id,
+        &[("snapshot-1", other.arch.as_str(), other_plan)],
+    )
+    .await;
+    tx.commit().await.expect("commit exact retention updates");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn invalid_publication_updates_preserve_refs_and_leave_the_transaction_usable() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let alt = other_arch(&target);
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin invalid publication fixture");
+    let alt_epoch = set_epoch(&mut tx, &alt, 1).await;
+    let (_, other) = add_composition(&mut tx, "OtherComposition").await;
+    tx.commit()
+        .await
+        .expect("commit invalid publication fixture");
+
+    let context_id = context(pool, &target).await;
+    let original = install(pool, &epoch, &target, context_id, "a").await;
+    let replacement = install(pool, &epoch, &target, context_id, "b").await;
+    let alt_context = context(pool, &alt).await;
+    let alt_plan = install(pool, &alt_epoch, &alt, alt_context, "c").await;
+    let other_context = context(pool, &other).await;
+    let other_plan = install(pool, &epoch, &other, other_context, "d").await;
+
+    let repo = target.repository_id;
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin invalid publication updates");
+    publications::retain(
+        &mut tx,
+        repo,
+        Some(("served", &[(target.arch.clone(), original)])),
+    )
+    .await
+    .expect("retain the currently served plan");
+    let expected = [("served", target.arch.as_str(), original)];
+    let candidate = (target.arch.clone(), replacement);
+    let oversized = "a".repeat(256);
+    for bad_snapshot in ["", "../snapshot", "nul\0byte", "snápshot", &oversized] {
+        assert!(
+            matches!(
+                publications::retain(
+                    &mut tx,
+                    repo,
+                    Some((bad_snapshot, std::slice::from_ref(&candidate))),
+                )
+                .await,
+                Err(PlanError::InvalidPublication),
+            ),
+            "unexpected result for snapshot {bad_snapshot:?}",
+        );
+        assert_publication_refs(&mut tx, repo, &expected).await;
+    }
+
+    let unknown_arch = "riscv64"
+        .parse()
+        .expect("valid but unconfigured architecture");
+    for invalid in [
+        (alt.arch.clone(), -1),
+        (target.arch.clone(), alt_plan),
+        (target.arch.clone(), other_plan),
+        (unknown_arch, replacement),
+    ] {
+        let pairs = [candidate.clone(), invalid];
+        assert!(
+            matches!(
+                publications::retain(&mut tx, repo, Some(("replacement", &pairs))).await,
+                Err(PlanError::InvalidPublication),
+            ),
+            "unexpected result for invalid plan reference {:?}",
+            pairs[1],
+        );
+        assert_publication_refs(&mut tx, repo, &expected).await;
+    }
+
+    sqlx::query(
+        "ALTER TABLE yocto_plan_publication_refs
+         ADD CONSTRAINT refuse_snapshot CHECK (snapshot <> 'blocked')",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("force a PostgreSQL write error for an otherwise valid snapshot");
+    let refs = std::slice::from_ref(&candidate);
+    let Err(PlanError::Database(sqlx::Error::Database(error))) =
+        publications::retain(&mut tx, repo, Some(("blocked", refs))).await
+    else {
+        panic!("expected PostgreSQL to reject the write");
+    };
+    assert_eq!(error.constraint(), Some("refuse_snapshot"));
+    assert_publication_refs(&mut tx, repo, &expected).await;
+
+    publications::retain(&mut tx, repo, Some(("replacement", refs)))
+        .await
+        .expect("replace the snapshot after the failed updates");
+    assert_publication_refs(
+        &mut tx,
+        repo,
+        &[("replacement", target.arch.as_str(), replacement)],
+    )
+    .await;
+    tx.commit()
+        .await
+        .expect("commit after failed retention updates");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn publication_locks_all_targets_in_arch_order_before_the_publish_request() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let alt = other_arch(&target);
+    request(pool, &alt).await;
+    let context_id = context(pool, &target).await;
+    let plan = install(pool, &epoch, &target, context_id, "a").await;
+    let repo = target.repository_id;
+    let request_key = repo.to_string();
+
+    let mut first_arch_guard = pool.begin().await.expect("begin first arch lock guard");
+    advisory::xact_lock(
+        &mut first_arch_guard,
+        "yocto-target",
+        &format!("{repo}:{}", alt.arch),
+    )
+    .await
+    .expect("lock the lexically first architecture");
+    let first_pid = publication_backend_pid(&mut first_arch_guard).await;
+
+    let mut settlement = pool.begin().await.expect("begin settlement transaction");
+    advisory::xact_lock(
+        &mut settlement,
+        "yocto-target",
+        &format!("{repo}:{}", target.arch),
+    )
+    .await
+    .expect("settlement locks the primary target");
+    let settlement_pid = publication_backend_pid(&mut settlement).await;
+
+    let mut publication = pool.begin().await.expect("begin publication transaction");
+    let publication_pid = publication_backend_pid(&mut publication).await;
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            async {
+                publications::retain(
+                    &mut publication,
+                    repo,
+                    Some(("published", &[(target.arch.clone(), plan)])),
+                )
+                .await
+                .expect("retain even while settlement follows the target-to-request lock order");
+                advisory::xact_lock(&mut publication, "publish-request", &request_key)
+                    .await
+                    .expect("publisher locks the request after all targets");
+                publication.commit().await.expect("commit publication");
+            },
+            async {
+                // The alternate architecture is not served, but must be locked first.
+                wait_for_publication_blocker(pool, first_pid, publication_pid).await;
+                first_arch_guard.commit().await.expect("release first arch");
+                wait_for_publication_blocker(pool, settlement_pid, publication_pid).await;
+                advisory::xact_lock(&mut settlement, "publish-request", &request_key)
+                    .await
+                    .expect("settlement locks the request while publication waits on its target");
+                settlement.commit().await.expect("commit settlement");
+            },
+        );
+    })
+    .await
+    .expect("observe ordered lock waits and complete both transactions");
+
+    let mut tx = pool.begin().await.expect("read committed publication");
+    assert_publication_refs(&mut tx, repo, &[("published", target.arch.as_str(), plan)]).await;
+    tx.commit()
+        .await
+        .expect("finish reading publication references");
     fixture.close().await;
 }
 
@@ -1629,4 +1981,42 @@ async fn remaining(tx: &mut PgTransaction<'_>) -> Vec<i64> {
         .fetch_all(&mut **tx)
         .await
         .expect("read plan IDs remaining after retention")
+}
+
+async fn assert_publication_refs(
+    tx: &mut PgTransaction<'_>,
+    repository_id: i64,
+    expected: &[(&str, &str, i64)],
+) {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT snapshot, arch, plan_id FROM yocto_plan_publication_refs
+         WHERE repository_id = $1 ORDER BY snapshot, arch, plan_id",
+    )
+    .bind(repository_id)
+    .fetch_all(&mut **tx)
+    .await
+    .expect("read the repository's publication references");
+    assert!(
+        rows.iter()
+            .map(|(snapshot, arch, plan)| (snapshot.as_str(), arch.as_str(), *plan))
+            .eq(expected.iter().copied()),
+        "expected publication references {expected:?}, got {rows:?}",
+    );
+}
+
+async fn publication_backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .expect("read the transaction's PostgreSQL backend PID")
+}
+
+async fn wait_for_publication_blocker(pool: &PgPool, blocker: i32, publication: i32) {
+    while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+        .bind(blocker)
+        .bind(publication)
+        .fetch_one(pool)
+        .await
+        .expect("observe the publisher's PostgreSQL lock wait")
+    {}
 }

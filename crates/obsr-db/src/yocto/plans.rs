@@ -1,7 +1,9 @@
 //! Composition planning requests, atomic index installation, and retention.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 
+use futures_util::TryStreamExt as _;
 use obsr_model::types::Sha256;
 use obsr_model::yocto::YoctoPlanUnit;
 use serde_json::{Value, json};
@@ -82,6 +84,9 @@ pub enum PlanError {
     /// Stored plan, task receipt, or target data could not be read.
     #[error("invalid stored Yocto plan value")]
     InvalidStoredValue,
+    /// The publication snapshot or its plan references are invalid.
+    #[error("invalid Yocto publication snapshot or plan references")]
+    InvalidPublication,
     /// The target or planning task failed validation.
     #[error(transparent)]
     Task(#[from] TaskError),
@@ -538,11 +543,58 @@ async fn store_units(
     Ok(())
 }
 
+/// Maps existing plans for the target to their context IDs.
+///
+/// Plans from other targets and missing plans (including pruned plans) are omitted.
+///
+/// # Errors
+///
+/// Returns a database error if the plans cannot be read.
+pub async fn context_ids(
+    conn: &mut PgConnection,
+    target: &Target,
+    plan_ids: &[i64],
+) -> Result<BTreeMap<i64, i64>, PlanError> {
+    if plan_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut ids = BTreeMap::new();
+    let mut rows = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT id, context_id FROM yocto_plans
+         WHERE repository_id = $1 AND arch = $2 AND id = ANY($3::bigint[])",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(plan_ids)
+    .fetch(conn);
+    while let Some((plan_id, context_id)) = rows.try_next().await? {
+        ids.insert(plan_id, context_id);
+    }
+    Ok(ids)
+}
+
+/// Locks the repository's currently configured Yocto targets in architecture order.
+pub(super) async fn lock_repository_targets(
+    tx: &mut PgTransaction<'_>,
+    repository_id: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    require_read_committed(tx).await?;
+    let arches: Vec<String> =
+        sqlx::query_scalar("SELECT arch FROM yocto_targets WHERE repository_id = $1 ORDER BY arch")
+            .bind(repository_id)
+            .fetch_all(&mut **tx)
+            .await?;
+    for arch in &arches {
+        lock_arch(tx, repository_id, arch).await?;
+    }
+    Ok(arches)
+}
+
 /// Prunes plans older than the newest `keep` plans in a repository, across its arches.
 ///
 /// If no override is supplied, keeps the newest [`DEFAULT_RETENTION`] plans.
 /// Current plans and plans referenced by an unsettled job, a current unit result,
-/// or a publication remain. This does not delete cachestore objects or task receipts.
+/// or a served publication remain. This does not delete cachestore objects or task receipts.
 /// Run pruning before acquiring any individual target lock in the transaction.
 ///
 /// # Errors
@@ -554,15 +606,7 @@ pub async fn prune(
     repository_id: i64,
     keep: Option<u32>,
 ) -> Result<u64, PlanError> {
-    require_read_committed(tx).await?;
-    let arches: Vec<String> =
-        sqlx::query_scalar("SELECT arch FROM yocto_targets WHERE repository_id = $1 ORDER BY arch")
-            .bind(repository_id)
-            .fetch_all(&mut **tx)
-            .await?;
-    for arch in &arches {
-        lock_arch(tx, repository_id, arch).await?;
-    }
+    let arches = lock_repository_targets(tx, repository_id).await?;
     // An architecture added concurrently may be ranked, but cannot be deleted
     // because it was not among the targets locked above.
     let deleted = sqlx::query(
