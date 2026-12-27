@@ -5,6 +5,9 @@ import { computedColors } from "./support/visual";
 
 const monitor = "/project/monitor/Factory";
 const log = "/package/live_build_log/Factory/hello/standard/x86_64";
+const refreshedDetails = "nothing provides pkgconfig(liburing) needed by hello";
+const liveDetails = "nothing provides pkgconfig(libseccomp) needed by hello";
+const additionalDetails = "nothing provides pkgconfig(libcap) needed by hello";
 
 for (const { surface, url, pkg } of [
   {
@@ -25,8 +28,12 @@ for (const { surface, url, pkg } of [
 ]) {
   test(`refreshes ${surface} with one snapshot GET and resumes live updates`, async ({
     page,
+    context,
   }) => {
     const overview = surface === "project summary";
+    if (surface === "filtered monitor") {
+      await page.setViewportSize({ width: 390, height: 844 });
+    }
     const reads: { view: string | null; pkg: string | null }[] = [];
     let documents = 0;
     page.on("request", (request) => {
@@ -49,14 +56,19 @@ for (const { surface, url, pkg } of [
       });
       const read = reads.length;
       if (read === 2) await refresh;
-      const status =
-        read === 1 ? "building" : read === 2 ? "failed" : "succeeded";
+      const status = read === 1 ? "building" : "unresolvable";
       await route.fulfill({
         json: {
           cursor: `snapshot-${read}`,
           targets: [matrix.targets[0]!],
           rows: [
-            { package: "hello", details: {}, codes: [status] },
+            {
+              package: "hello",
+              details: {
+                "0": read === 1 ? "Building hello.spec" : refreshedDetails,
+              },
+              codes: [status],
+            },
             ...(pkg
               ? []
               : [{ package: "other", details: {}, codes: ["succeeded"] }]),
@@ -80,8 +92,8 @@ for (const { surface, url, pkg } of [
           package: "hello",
           repository: "standard",
           arch: "x86_64",
-          code: "succeeded",
-          details: "Live update",
+          code: "unresolvable",
+          details: `${liveDetails}\n${additionalDetails}`,
         } satisfies Schema["ResultEvent"];
         body = `id: after-live\nevent: result\ndata: ${JSON.stringify(change)}\n\n`;
       }
@@ -89,17 +101,16 @@ for (const { surface, url, pkg } of [
     });
 
     const badge = (status: string) =>
-      page.getByRole("link", {
-        name: `${status}: hello standard x86_64 build log`,
+      page.getByRole("button", {
+        name: `${status}: hello standard x86_64 build status details`,
         exact: true,
       });
     async function expectStatus(status: string) {
       await expect(badge(status)).toBeVisible();
       if (overview) {
-        const count = status === "succeeded" ? 2 : 1;
         await expect(
           page.getByRole("link", {
-            name: `${count} ${status}: standard x86_64`,
+            name: `1 ${status}: standard x86_64`,
           }),
         ).toBeVisible();
       }
@@ -116,6 +127,13 @@ for (const { surface, url, pkg } of [
       await expect(button).toHaveCSS("border-top-style", "solid");
       await expect(button).toHaveCSS("height", "36px");
       await expectStatus("building");
+      await badge("building").click();
+      await expect(
+        page.getByRole("heading", { name: "Build status details" }),
+      ).toBeVisible();
+      await expect(
+        page.getByText("Building hello.spec", { exact: true }),
+      ).toBeVisible();
       await button.click();
       await expect(button).toBeDisabled();
       await expect(
@@ -123,7 +141,11 @@ for (const { surface, url, pkg } of [
       ).toBeVisible();
       await expectStatus("building");
       finishRefresh();
-      await expectStatus("failed");
+      await expectStatus("unresolvable");
+      const panel = page.getByRole("region", { name: "Build status details" });
+      await expect(panel.getByRole("listitem")).toContainText(
+        "pkgconfig(liburing)",
+      );
       await expect(button).toBeEnabled();
       expect(reads).toEqual([
         { view: "matrix", pkg },
@@ -132,9 +154,41 @@ for (const { surface, url, pkg } of [
       expect(documents).toBe(1);
 
       publish();
-      await expectStatus("succeeded");
+      await expect(panel.getByRole("listitem")).toHaveCount(2);
+      await expect(panel.getByRole("listitem").nth(0)).toContainText(
+        "pkgconfig(libseccomp)",
+      );
+      await expect(panel.getByRole("listitem").nth(1)).toContainText(
+        "pkgconfig(libcap)",
+      );
+      await expect(panel.getByText(/pkgconfig\(liburing\)/)).toHaveCount(0);
+      await expectStatus("unresolvable");
       expect(reads).toHaveLength(2);
       if (surface === "filtered monitor") {
+        await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+        await panel
+          .getByRole("button", { name: "Copy original details" })
+          .click();
+        await expect
+          .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+          .toBe(`${liveDetails}\n${additionalDetails}`);
+        await panel
+          .getByRole("button", { name: "Close details" })
+          .press("Enter");
+        const status = badge("unresolvable");
+        await expect(status).toBeFocused();
+        await expect(page.getByRole("tooltip")).toContainText(liveDetails);
+        await page.getByLabel("Package name").focus();
+        await expect(page.getByRole("tooltip")).toHaveCount(0);
+        await status.hover();
+        await expect(page.getByRole("tooltip")).toContainText(
+          additionalDetails,
+        );
+        await status.press("Enter");
+        await expect(
+          panel.getByRole("heading", { name: "Missing dependencies" }),
+        ).toBeVisible();
+        await checkA11y(page);
         await expect(page).toHaveURL(originalUrl);
         await expect(
           page.getByLabel("Repository", { exact: true }),
@@ -179,18 +233,24 @@ test("virtualizes 5,000 packages and patches one build without fetching another 
   });
   await page.goto(monitor);
   await expect(page.getByText("5000 of 5000 packages")).toBeVisible();
-  const cell = page.locator(`a[href="${log}"]`);
-  await expect(cell).toHaveAccessibleName(/^building:/);
+  const initial = page.getByRole("link", {
+    name: "building: hello standard x86_64 build log",
+  });
+  const cell = page.getByRole("button", {
+    name: /: hello standard x86_64 build status details$/,
+  });
+  await expect(initial).toHaveAttribute("href", log);
   expect(await page.getByRole("row").count()).toBeLessThan(200);
-  const otherCells = page.locator(
-    `a[href*="/live_build_log/"]:not([href="${log}"])`,
-  );
+  const otherCells = page.getByRole("link", {
+    name: /^succeeded: .* build log$/,
+  });
   const before = await otherCells.allInnerTexts();
   expect(before).toContain("succeeded");
   publish();
   await expect(cell).toHaveAccessibleName(/^failed:/);
-  await expect(cell).toHaveAccessibleDescription("Missing file");
   expect(await otherCells.allInnerTexts()).toEqual(before);
+  await cell.click();
+  await expect(page.getByText("Missing file", { exact: true })).toBeVisible();
   expect(documents).toBe(1);
   expect(snapshots).toBe(1);
   await checkA11y(page);
@@ -238,37 +298,81 @@ test("filters on visible target columns and restores all filters from the URL", 
   await expect(page.getByText("5000 of 5000 packages")).toBeVisible();
 });
 
-test("links target counts to the monitor and package results to the matching log", async ({
+test("opens package and target status on a narrow project page without changing the count links", async ({
   page,
+  context,
 }) => {
+  const details = `${refreshedDetails}\n${liveDetails}`;
+  const targetDetails = "repository metadata is being republished";
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/results?*", (route) =>
+    route.fulfill({
+      json: {
+        ...matrix,
+        targets: [{ ...matrix.targets[0]!, details: targetDetails }],
+        rows: [
+          {
+            package: "hello",
+            codes: ["unresolvable"],
+            details: { "0": details },
+          },
+        ],
+      } satisfies Schema["ResultMatrix"],
+    }),
+  );
   await page.goto("/project/show/Factory");
   const packages = page.getByRole("table", { name: "Packages" });
-  const status = packages.getByRole("link", {
-    name: "1 building / 4: hello build results",
+  const status = packages.getByRole("button", {
+    name: "unresolvable: hello standard x86_64 build status details",
   });
-  await expect(status).toHaveAccessibleDescription(
-    "standard / x86_64: building; standard / aarch64: succeeded; testing / x86_64: succeeded; testing / aarch64: succeeded",
-  );
+  await status.hover();
+  await expect(page.getByRole("tooltip")).toContainText(refreshedDetails);
+  await page.mouse.move(0, 0);
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
   await packages.getByRole("link", { name: "hello", exact: true }).focus();
   await page.keyboard.press("Tab");
   await expect(status).toBeFocused();
+  await expect(page.getByRole("tooltip")).toContainText(liveDetails);
   await page.keyboard.press("Enter");
-  await expect(page.getByLabel("Package name")).toHaveValue("hello");
-  await expect(page.getByText("1 of 5000 packages")).toBeVisible();
-  await page.goBack();
-  await page.getByRole("link", { name: "1 building: standard x86_64" }).click();
-  await expect(page.getByText("1 of 5000 packages")).toBeVisible();
+  const panel = page.getByRole("region", { name: "Build status details" });
+  await expect(
+    panel.getByRole("heading", { name: "Build status details" }),
+  ).toBeFocused();
+  await expect(
+    panel.getByRole("heading", { name: "Missing dependencies" }),
+  ).toBeVisible();
+  await expect(panel.getByRole("listitem").nth(0)).toContainText(
+    "pkgconfig(liburing)",
+  );
+  await expect(panel.getByRole("listitem").nth(1)).toContainText(
+    "pkgconfig(libseccomp)",
+  );
+  await page.getByRole("button", { name: "Copy original details" }).click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe(details);
+  await expect(
+    page.getByRole("link", { name: "Live Build Log" }),
+  ).toHaveAttribute("href", log);
+  await checkA11y(page);
+  await page.getByRole("button", { name: "Close details" }).press("Enter");
+  await expect(status).toBeFocused();
+  await page
+    .getByRole("button", { name: /standard x86_64 target status details$/ })
+    .click();
+  await expect(page.getByText(targetDetails, { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Close details" }).click();
+  await page
+    .getByRole("link", { name: "1 unresolvable: standard x86_64" })
+    .click();
+  await expect(page.getByLabel("Status", { exact: true })).toHaveValue(
+    "unresolvable",
+  );
   await expect(page.getByLabel("Repository", { exact: true })).toHaveValue(
     "standard",
   );
   await expect(page.getByLabel("Architecture")).toHaveValue("x86_64");
-  await page.getByRole("link", { name: "hello", exact: true }).click();
-  await expect(
-    page.getByRole("link", {
-      name: "building: hello standard x86_64 build log",
-    }),
-  ).toHaveAttribute("href", log);
 });
 
 test("keeps future codes visible and filterable and renders null cells without links", async ({
@@ -337,6 +441,7 @@ test("keeps future codes visible and filterable and renders null cells without l
   const emptyCell = hello.getByRole("cell", { name: "No result", exact: true });
   await expect(emptyCell).toBeVisible();
   await expect(emptyCell.getByRole("link")).toHaveCount(0);
+  await expect(emptyCell.getByRole("button")).toHaveCount(0);
   await status.selectOption(code);
   await expect(page.getByText("1 of 2 packages")).toBeVisible();
 });

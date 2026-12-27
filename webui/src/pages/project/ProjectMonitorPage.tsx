@@ -7,6 +7,10 @@ import {
 import { useId, useMemo } from "react";
 import type { Schema } from "../../api/client";
 import { BuildLogBadge, BuildStatusBadge } from "../../build/BuildStatusBadge";
+import {
+  BuildStatusDetails,
+  BuildStatusDetailsScope,
+} from "../../build/BuildStatusDetails";
 import { ResultsHeading } from "../../build/ResultsHeading";
 import { sourcePackageName } from "../../build/sourcePackage";
 import { buildCodes, buildStatuses } from "../../build/status";
@@ -229,15 +233,23 @@ export function ProjectMonitorPage() {
           </dl>
         </details>
       </div>
-      {filtered.length > 0 && (
-        <div className="core-panel monitor-matrix">
-          <VirtualTable
-            label="Build results"
-            data={filtered}
-            columns={columns}
-          />
-        </div>
-      )}
+      <BuildStatusDetailsScope
+        key={project}
+        project={project}
+        targets={targets}
+        rows={rows}
+      >
+        <BuildStatusDetails />
+        {filtered.length > 0 && (
+          <div className="core-panel monitor-matrix">
+            <VirtualTable
+              label="Build results"
+              data={filtered}
+              columns={columns}
+            />
+          </div>
+        )}
+      </BuildStatusDetailsScope>
     </section>
   );
 }

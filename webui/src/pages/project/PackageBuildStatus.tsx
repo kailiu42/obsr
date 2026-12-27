@@ -1,7 +1,11 @@
 import { Link } from "@tanstack/react-router";
 import { memo } from "react";
 import type { Schema } from "../../api/client";
-import { BuildLogBadge, BuildStatusBadge } from "../../build/BuildStatusBadge";
+import {
+  BuildLogBadge,
+  BuildStatusBadge,
+  BuildStatusTrigger,
+} from "../../build/BuildStatusBadge";
 
 const priority = new Map(
   [
@@ -65,31 +69,42 @@ export const PackageBuildStatus = memo(function PackageBuildStatus({
     );
   if (!row) return <span className="core-muted">No result</span>;
   const { worst, count } = summarize(row.codes);
-  const description = targets
-    .map(
-      ({ repository, arch }, column) =>
-        `${repository} / ${arch}: ${row.codes[column] ?? "No result"}`,
-    )
-    .join("; ");
+  const summary = targets
+    .flatMap(({ repository, arch }, column) => {
+      const details = row.details[column]?.trim();
+      return details ? [`${repository} / ${arch}: ${details}`] : [];
+    })
+    .join("\n");
   const label = worst ? `${count} ${worst} / ${targets.length}` : "No result";
   return (
-    <Link
-      className="build-status-link"
-      to="/project/monitor/$project"
-      params={{ project }}
-      search={{ package: row.package }}
-      aria-label={`${label}: ${row.package} build results`}
-      aria-description={description}
-      title={description}
-    >
+    <>
       {worst ? (
         <>
-          <BuildStatusBadge code={worst} count={count} />
+          {summary ? (
+            <BuildStatusTrigger
+              code={worst}
+              count={count}
+              details={summary}
+              label={`${label}: ${row.package} build status details`}
+              selection={{ package: row.package }}
+            />
+          ) : (
+            <BuildStatusBadge code={worst} count={count} />
+          )}
           <span className="core-muted"> / {targets.length}</span>
         </>
       ) : (
-        label
-      )}
-    </Link>
+        <span className="core-muted">{label}</span>
+      )}{" "}
+      <Link
+        className="body-link"
+        to="/project/monitor/$project"
+        params={{ project }}
+        search={{ package: row.package }}
+        aria-label={`Monitor: ${row.package} build results`}
+      >
+        Monitor
+      </Link>
+    </>
   );
 });
