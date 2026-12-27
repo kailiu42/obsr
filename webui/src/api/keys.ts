@@ -1,5 +1,6 @@
 const packageBinaries = (project: string, pkg: string) =>
   ["project", project, "package", pkg, "binaries"] as const;
+const packages = (project: string) => ["project", project, "packages"] as const;
 
 export const keys = {
   configuration: () => ["configuration"] as const,
@@ -30,7 +31,9 @@ export const keys = {
   ) => ["project", project, "package", pkg, "content", name, rev] as const,
   projects: (q: string, all: boolean) => ["projects", q, all] as const,
   project: (project: string) => ["project", project, "overview"] as const,
-  packages: (project: string) => ["project", project, "packages"] as const,
+  packages,
+  packagePage: (project: string, q: string, page: number, pageSize: number) =>
+    [...packages(project), q, page, pageSize] as const,
   package: (project: string, pkg: string) =>
     ["project", project, "package", pkg, "overview"] as const,
   scmsync: (project: string, pkg?: string) =>
