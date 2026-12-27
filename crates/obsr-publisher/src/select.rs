@@ -230,7 +230,7 @@ pub(super) struct LinkedSelection {
     pub(super) format: RepoFormat,
     pub(super) policy_digest: Option<Sha256>,
     pub(super) metadata: Option<Metadata>,
-    pub(super) yocto: Option<yocto::Publication>,
+    pub(super) yocto: Option<yocto::StagedPublication>,
     pub(super) applied: Vec<AppliedWithdrawal>,
     pub(super) served_empty: bool,
     pub(super) signing_key: Option<PolicyKey>,

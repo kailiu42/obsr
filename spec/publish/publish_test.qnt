@@ -161,6 +161,30 @@ module publish_test {
       and snapshotPackages(original) == Set(2) and snapshotCompanions(original) == Set(2)
       and snapshotPackages(dir) == Set() and snapshotCompanions(dir) == Set())
   }
+  run feedInputBatchWithdrawalTest = {
+    // Abstract one complete feed as input 1. A partial replacement closure
+    // contributes no feed input: input 2 advances only the image projection.
+    val advanced = publishedOne.concat(signedImport(2)).concat(sealAt(1))
+      .concat(seqFor(1, ["Switch", "LockLoss"])).concat(seqFor(2, ["Acquire", "RecoverPub"]))
+    val withdraw = advanced.append(withdrawal(1))
+      .concat(seqFor(2, ["Begin", "Stage", "Meta", "SignMeta", "Seal", "Switch", "Flip", "Ack"]))
+    val images = replay(TLC, advanced)
+    val removed = replay(TLC, withdraw)
+    val delayed = replay(TLC, withdraw.append(at("Flip", 1)))
+    val unfenced = replay(broken("flip_unlocked"), withdraw.append(at("Flip", 1)))
+    val prior = images.last.pub
+    val latest = removed.last.pub
+    val oldDir = prior.snapshots.get(prior.current)
+    val newDir = latest.snapshots.get(latest.current)
+    assert(good(images) and prior.current > 1 and prior.current == prior.pg
+      and snapshotPackages(prior.snapshots.get(1)) == Set(1)
+      and snapshotPackages(oldDir) == ids
+      and good(removed) and latest.current > prior.current and latest.current == latest.pg
+      and snapshotPackages(newDir) == Set(2) and newDir.owner == 2
+      and latest.pgApplied == Set(1) and not(latest.pending)
+      and good(delayed) and delayed.last.pub.current == latest.current
+      and unfenced.legal and not(ps6(unfenced.last.pub)))
+  }
   run unpublishClearsWithdrawalsAndFencesStaleSwitchTest = {
     val t = replay(TLC, withdrawalAck.concat(sealAt(1)).append(at("Unpublish", 2))
       .append(at("Switch", 1)).append(at("Flip", 2)))

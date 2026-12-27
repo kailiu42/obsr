@@ -4425,6 +4425,7 @@ dependencies = [
  "regex",
  "roxmltree",
  "rpm",
+ "rpm-version",
  "ruzstd",
  "serde",
  "serde_json",

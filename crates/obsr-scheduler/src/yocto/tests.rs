@@ -169,6 +169,22 @@ impl Composition {
             .context("missing durable planning state")
     }
 
+    async fn set_config(&self, pool: &PgPool, content: &str) -> Result<()> {
+        let mut tx = pool.begin().await?;
+        config::commit(
+            &mut tx,
+            self.target.project_id,
+            NewYoctoConfig {
+                content,
+                user_login: &"scheduler".parse()?,
+                comment: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn status(&self, pool: &PgPool) -> Result<PrpaState> {
         let mut conn = pool.acquire().await?;
         PgPrpaState
@@ -1101,7 +1117,8 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
     let units = || {
         vec![
             planned_unit("kernel", "linux", &["boot"]),
-            planned_unit("boot", "boot", &[]),
+            planned_unit("boot", "boot", &["base"]),
+            planned_unit("base", "base", &[]),
         ]
     };
     initialize(pool, &composition, epoch).await?;
@@ -1139,6 +1156,7 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
     ));
     assert!(publication_events(pool).await?.is_empty());
     let report: YoctoBuildOutput = serde_json::from_value(json!({"schema_version":1,"units":[
+        {"unit":"base","status":{"code":"succeeded","actual_signature":DIGEST}},
         {"unit":"boot","status":{"code":"succeeded","actual_signature":DIGEST}},
         {"unit":"kernel","status":{"code":"succeeded","actual_signature":DIGEST}}
     ]}))?;
@@ -1174,6 +1192,12 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
     import
         .apply(
             &[
+                YoctoAppliedUnit {
+                    unit: "base".parse()?,
+                    state: YoctoResultState::Succeeded,
+                    actual_signature: Some(DIGEST.parse()?),
+                    details: None,
+                },
                 YoctoAppliedUnit {
                     unit: "boot".parse()?,
                     state: YoctoResultState::Succeeded,
@@ -1286,6 +1310,7 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
     assert_eq!(first["key"]["id"], current_key);
     assert_eq!(first["targets"]["virtual/kernel"]["state"], "succeeded");
     assert!(first["targets"].get("boot").is_none());
+    assert!(first.get("feed").is_none());
     let origin = &first["targets"]["virtual/kernel"]["origin"];
     assert_eq!(
         *origin,
@@ -1298,18 +1323,9 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
         }),
     );
 
-    let mut tx = pool.begin().await?;
-    config::commit(
-        &mut tx,
-        project,
-        NewYoctoConfig {
-            content: &CONFIG.replace("distro: poky", "distro: poky-next"),
-            user_login: &"scheduler".parse()?,
-            comment: None,
-        },
-    )
-    .await?;
-    tx.commit().await?;
+    composition
+        .set_config(pool, &CONFIG.replace("distro: poky", "distro: poky-next"))
+        .await?;
     initialize(pool, &composition, epoch).await?;
     check().await?;
     assert_eq!(
@@ -1343,8 +1359,72 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
     );
     assert_eq!(
         publication_events(pool).await?,
-        [expected_event.clone(), expected_event]
+        [expected_event.clone(), expected_event.clone()]
     );
+
+    composition
+        .set_config(
+            pool,
+            &format!(
+                "{CONFIG}conf: 'PACKAGE_CLASSES = \"package_deb\"'\n\
+                 feed: {{enabled: true, format: rpm}}\n"
+            ),
+        )
+        .await?;
+    initialize(pool, &composition, epoch).await?;
+    let (feed_view, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
+    let input = frozen_context(pool, &feed_view).await?;
+    assert_eq!(
+        input.local_conf,
+        "PACKAGE_CLASSES = \"package_deb\"\nPACKAGE_CLASSES = \"package_rpm\"\n"
+    );
+    // A newer config may arrive before the scheduler has reconciled it.
+    composition
+        .set_config(
+            pool,
+            &format!("{CONFIG}feed: {{enabled: false, format: ipk}}\n"),
+        )
+        .await?;
+    let check_feed = || {
+        dispatch.run(
+            &feed_view,
+            input.clone(),
+            &plan,
+            Recheck::Idle,
+            dispatch::probe_downloads,
+        )
+    };
+    check_feed().await?;
+    check_feed().await?;
+    assert_eq!(publication_events(pool).await?.len(), 3);
+
+    // An existing same-generation checkpoint without feed evidence must be repaired.
+    sqlx::query(
+        "UPDATE prpa_state SET lastcheck = lastcheck #- '{publication,feed}'
+         WHERE repository_id = $1 AND arch = $2",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .execute(pool)
+    .await?;
+    check_feed().await?;
+    let checkpoint = composition
+        .status(pool)
+        .await?
+        .content
+        .lastcheck
+        .context("feed plan")?;
+    let checkpoint = &checkpoint["publication"];
+    assert_ne!(checkpoint["policy_digest"], next["policy_digest"]);
+    let feed = &checkpoint["feed"];
+    assert_eq!(feed["format"], "rpm");
+    assert_eq!(feed["complete"], true);
+    assert_eq!(feed["units"].as_object().context("closure")?.len(), 3);
+    for name in ["base", "boot", "kernel"] {
+        assert_eq!(feed["units"][name]["unit"], name);
+        assert_eq!(feed["units"][name]["origin"], *origin);
+    }
+    assert_eq!(publication_events(pool).await?, vec![expected_event; 4]);
     drop(fixture);
     test.close().await;
     Ok(())
@@ -1360,6 +1440,12 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
     let epoch = &fixture.epoch;
     let mut composition = Composition::new(pool, &fixture).await?;
     composition.options.max_batch_rounds = 1;
+    composition
+        .set_config(
+            pool,
+            &format!("{CONFIG}feed: {{enabled: true, format: ipk}}\n"),
+        )
+        .await?;
     publication_key(pool, composition.target.project_id, None).await?;
     let target = &composition.target.target;
     let dispatch = composition.dispatcher(pool, epoch);
@@ -1375,6 +1461,14 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
         )
         .await?;
     let job = composition.job(pool).await?;
+    assert_eq!(
+        job.task_spec
+            .execution
+            .as_ref()
+            .context("worker context")?
+            .local_conf,
+        "PACKAGE_CLASSES = \"package_ipk\"\n"
+    );
     let lease = assign(pool, job.job.id).await?;
     let (building, _) = composition.check(pool, epoch).await?;
     assert_eq!(
@@ -1480,6 +1574,14 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
         lastcheck["publication"]["targets"]["virtual/kernel"],
         json!({"unit": "kernel", "state": "blocked", "details": "waiting for adapter", "origin": null}),
     );
+    let feed = &lastcheck["publication"]["feed"];
+    assert_eq!(feed["format"], "ipk");
+    assert_eq!(feed["complete"], false);
+    assert_eq!(feed["units"]["boot"]["origin"]["job"], json!(job.job.id));
+    for name in ["adapter", "broken:board", "kernel"] {
+        assert!(feed["units"][name].is_object());
+        assert!(feed["units"][name]["origin"].is_null());
+    }
     for (name, code) in [
         ("boot", PackageCode::Succeeded),
         ("broken:board", PackageCode::Failed),

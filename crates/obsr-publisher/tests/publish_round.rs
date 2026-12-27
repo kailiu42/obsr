@@ -10,6 +10,9 @@ mod unsupported_policy;
 #[cfg(feature = "testing")]
 #[path = "publish_round/yocto.rs"]
 mod yocto;
+#[cfg(feature = "testing")]
+#[path = "publish_round/yocto_feed.rs"]
+mod yocto_feed;
 
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;

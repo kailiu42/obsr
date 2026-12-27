@@ -137,6 +137,12 @@ in separate steps, so a dispatch failure does not stop signing or publishing.
 The transition export comparison also runs without the `mbt` feature:
 `cargo test -p obsr-publisher --test transitions_drift`.
 
+The publisher replay fixture imports generic RPMs for two build
+architectures. It can replay the pointer and selective-withdrawal sequence
+from the Yocto feed witness, but it does not represent a Yocto plan, a feed
+closure, or its package files. Those behaviors use real Yocto checkpoints
+and package samples in `publish_round`.
+
 ## M1: dispatch
 
 PostgreSQL owns the job state and write fences. The dispatcher replicas
@@ -400,6 +406,18 @@ as its publication input. P7 commits the complete set of referenced plans
 (including any stale targets) together with the pointer and withdrawals;
 whole-repository `Unpublish` drops the references in its pointer transaction.
 
+**Yocto package feeds (OBSR-392).** For each repository and build
+architecture, P3 treats the ready dependency closure as one indivisible
+input group, independent of image and SDK selection. A failed, skipped,
+or missing unit prevents a replacement feed: keep the entire previous
+feed if it is still authorized, or publish no feed if there is none.
+Images can advance without advancing the feed, and a disabled or
+withdrawn feed cannot be carried forward. P4–P6 generate, sign, and seal
+the complete feed indexes with the rest of the snapshot. P7 rechecks the
+closure and withdrawals before the existing generation CAS; P8 derives
+`current` from that same committed snapshot. There is no separate feed
+pointer or additional publication transition.
+
 **Request ordering.** The scheduler commits `repo.finished` V2 in the
 same transaction as the `finished` architecture state (`EnvImport`).
 The producer, `Unpublish` and `Begin` take the `publish-request` transaction
@@ -496,6 +514,14 @@ late writeback, and cover the six `sign_tasks` and eight
 reachability observation, not an invariant. The `TransitionExport` v1
 file contains those two tables in database export order; `build_jobs`
 is checked by P-S8 and exported only by M1.
+
+`feedInputBatchWithdrawalTest` maps one opaque input to the last whole
+feed and the other to newer images. A partial closure supplies no
+replacement feed input. The witness checks that the new projection
+retains the complete group (P-S2), the fenced replacement commits its
+withdrawal (P-S4), and a delayed `Flip` cannot expose the withdrawn feed
+again (P-S6). The model does not compare package versions; tests using
+real RPM and ipk packages check that separately from snapshot generations.
 
 The normative instances have no `BUGS` enabled. The mutant checks and
 counterexample tests exercise these implementation requirements:
