@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use obsr_db::build::jobs::{BuildJobRepository, FinishedYoctoImport, JobAttempt, PgBuildJobs};
+use obsr_db::build::jobs::{
+    BuildJobRepository, FinishedYoctoImport, JobAttempt, JobLease, PgBuildJobs,
+};
 use obsr_db::build::{BuildError, SchedulerEpoch, Target};
 use obsr_db::testing::TestDb;
 use obsr_db::yocto::plans;
@@ -10,6 +12,7 @@ use obsr_db::yocto::results::{
     YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import, enqueue_wave,
     import_committed, unit_artifacts,
 };
+use obsr_db::yocto::views::{HistorySource, HistorySources, ViewError, unit_history};
 use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName, Sha256};
 use obsr_model::yocto::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoSchemaVersion,
@@ -17,9 +20,11 @@ use obsr_model::yocto::{
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, PgTransaction};
+use time::OffsetDateTime;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const LEASE: LeaseId = LeaseId::new(71);
 
 #[tokio::test]
@@ -760,10 +765,477 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
             ("dep".into(), "succeeded".into(), batch.id.get(), None),
         ]
     );
+    // This older fixture context has no source pins. The import should keep
+    // the timing and digest without claiming it can authorize the history.
+    let mut conn = pool.acquire().await.expect("read incomplete history");
+    let page = unit_history(
+        &mut conn,
+        composition.id,
+        &composition.target,
+        &unit("other"),
+        None,
+        1,
+    )
+    .await
+    .expect("read the adopted success with incomplete context");
+    let [row] = page.as_slice() else {
+        panic!("one successful result");
+    };
+    let provenance = row.provenance.as_ref().expect("known attempt facts");
+    assert_eq!(provenance.plan_digest, signature(B));
+    assert_eq!(provenance.config_rev, None);
+    assert_eq!(provenance.sources, None);
+    drop(conn);
     db.close().await;
 }
 
+#[tokio::test]
+async fn successful_flavors_keep_original_import_proof_after_retention() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut composition = Composition::seed(pool, "History").await;
+    let tool = history_source(pool, &composition, "Tool", "", A).await;
+    let core = history_source(pool, &composition, "Core", "", A).await;
+    let original = history_source(pool, &composition, "Layer", "layers/demo", A).await;
+    let old_context = history_context(pool, &composition, &tool, &core, &original, C, 1).await;
+    composition.context = old_context;
+    let units = [
+        ("image:small", A),
+        ("image:large", A),
+        ("image:broken", A),
+        ("image:stale", A),
+    ];
+    let old = composition.plan(pool, &units).await;
+    sqlx::query(
+        "UPDATE yocto_plan_units SET recipe_path = CASE WHEN unit = 'image:large'
+             THEN 'layers/demo-other/recipes/core.bb' ELSE 'layers/demo/recipes/core.bb' END
+         WHERE plan_id = $1",
+    )
+    .bind(old)
+    .execute(pool)
+    .await
+    .expect("pin the original recipe under the snapshot subdir");
+    let id = composition
+        .enqueue(
+            pool,
+            old,
+            &[&["image:small", "image:large", "image:broken", "image:stale"]],
+        )
+        .await[0];
+    let first_lease = JobLease {
+        job: JobAttempt {
+            id,
+            attempt: Attempt::new(1),
+        },
+        lease_id: LeaseId::new(70),
+    };
+    let mut tx = pool.begin().await.expect("begin first assignment");
+    dispatch_fixture(&mut tx, first_lease).await;
+    PgBuildJobs
+        .release(&mut tx, first_lease)
+        .await
+        .expect("release the first attempt for retry");
+    tx.commit().await.expect("commit first attempt release");
+    let job = finish_attempt(pool, id, false, 2).await;
+    let finished: OffsetDateTime =
+        sqlx::query_scalar("SELECT finished_at FROM build_jobs WHERE id = $1")
+            .bind(id.get())
+            .fetch_one(pool)
+            .await
+            .expect("read the worker's actual finish time");
+
+    // A new live owner of the layer's name must never stand in for the
+    // archived owner of the original job's snapshot.
+    sqlx::query("UPDATE projects SET deleted_at = clock_timestamp() WHERE id = $1")
+        .bind(original.project_id)
+        .execute(pool)
+        .await
+        .expect("archive the original layer");
+    let replacement = history_source(pool, &composition, "Layer", "layers/demo", B).await;
+    composition.context =
+        history_context(pool, &composition, &tool, &core, &replacement, B, 2).await;
+    let current = composition.plan(pool, &units[..3]).await;
+    sqlx::query("UPDATE yocto_plans SET blob_sha256 = $2 WHERE id = $1")
+        .bind(current)
+        .bind(A)
+        .execute(pool)
+        .await
+        .expect("give the current plan a different graph digest");
+
+    let report = output(
+        vec![
+            succeeded("image:small", A),
+            succeeded("image:large", A),
+            succeeded("image:stale", A),
+            YoctoUnitResult {
+                unit: unit("image:broken"),
+                status: YoctoUnitStatus::Failed {
+                    actual_signature: None,
+                    details: Some("compile failed".into()),
+                },
+            },
+        ],
+        vec![artifact("image:small", "deploy/small.bin")],
+    );
+    let mut tx = pool.begin().await.expect("begin partial adoption");
+    assert!(matches!(
+        begin_import(
+            &mut tx,
+            composition.shard,
+            &composition.target,
+            first_lease.job,
+            first_lease.lease_id,
+            &report
+        )
+        .await,
+        Err(BuildError::Fenced)
+    ));
+    let YoctoImportStart::Pending(handle) = composition.begin(&mut tx, job, &report).await else {
+        panic!("the retried attempt is ready to import");
+    };
+    assert_eq!(handle.view().pinned_plan.id, old);
+    assert_eq!(
+        handle.view().current_plan.as_ref().map(|plan| plan.id),
+        Some(current)
+    );
+    handle
+        .apply(
+            &[
+                decision("image:small", YoctoResultState::Succeeded, Some(A), None),
+                decision("image:large", YoctoResultState::Succeeded, Some(A), None),
+                decision("image:broken", YoctoResultState::Failed, None, None),
+            ],
+            &report.artifacts,
+        )
+        .await
+        .expect("import the compatible flavors and the failed result");
+    tx.commit().await.expect("commit partial adoption");
+
+    let mut conn = pool.acquire().await.expect("read imported history");
+    let small = unit("image:small");
+    let page = unit_history(
+        &mut conn,
+        composition.id,
+        &composition.target,
+        &small,
+        None,
+        10,
+    )
+    .await
+    .expect("read the exact flavor");
+    let [row] = page.as_slice() else {
+        panic!("one matching history row");
+    };
+    assert_eq!(row.job, job);
+    assert_eq!(row.plan_id, old);
+    assert_eq!(row.expected_signature, signature(A));
+    assert_eq!(row.actual_signature, Some(signature(A)));
+    assert_eq!(row.recipe_version.as_deref(), Some("1.2"));
+    assert!(row.adopted_at.is_some_and(|adopted| adopted >= finished));
+    let proof = row.provenance.as_ref().expect("attempt metadata");
+    assert_eq!(proof.finished_at, finished);
+    assert_eq!(proof.plan_digest, signature(B));
+    assert_eq!(proof.config_rev, Some(1));
+    assert_eq!(
+        proof.sources,
+        Some(HistorySources {
+            bitbake: tool,
+            core,
+            layers: vec![original],
+        })
+    );
+    let large = unit_history(
+        &mut conn,
+        composition.id,
+        &composition.target,
+        &unit("image:large"),
+        None,
+        10,
+    )
+    .await
+    .expect("read the second successful flavor");
+    let [large] = large.as_slice() else {
+        panic!("the large flavor was also adopted");
+    };
+    assert_eq!(large.cursor(), row.cursor());
+    assert_eq!(large.provenance, row.provenance);
+    assert_eq!(large.recipe_version, None);
+    for name in ["image", "image:broken", "image:stale"] {
+        assert!(
+            unit_history(
+                &mut conn,
+                composition.id,
+                &composition.target,
+                &unit(name),
+                None,
+                10
+            )
+            .await
+            .expect("read an unadopted or unsuccessful flavor")
+            .is_empty()
+        );
+    }
+    let sources: Value = sqlx::query_scalar(
+        "SELECT sources FROM yocto_history_provenance WHERE job_id = $1 AND attempt = 2",
+    )
+    .bind(id.get())
+    .fetch_one(&mut *conn)
+    .await
+    .expect("read stored source proof");
+    assert_eq!(
+        sources["layers"][0]
+            .as_object()
+            .expect("source object")
+            .len(),
+        4
+    );
+    assert!(!sources.to_string().contains("secret"));
+    drop(conn);
+
+    let mut tx = pool.begin().await.expect("begin retention");
+    sqlx::query("DELETE FROM yocto_unit_results WHERE plan_id = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await
+        .expect("release old current-result pins");
+    assert_eq!(
+        plans::prune(&mut tx, composition.target.repository_id, Some(1))
+            .await
+            .expect("prune the original plan"),
+        1
+    );
+    sqlx::query("DELETE FROM yocto_contexts WHERE id = $1")
+        .bind(old_context)
+        .execute(&mut *tx)
+        .await
+        .expect("prune the pinned context");
+    tx.commit().await.expect("commit plan retention");
+
+    let mut tx = pool.begin().await.expect("begin post-prune replay");
+    assert!(matches!(
+        composition.begin(&mut tx, job, &report).await,
+        YoctoImportStart::Replay
+    ));
+    let cutoff = sqlx::query_scalar("SELECT clock_timestamp() + interval '1 day'")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read retention cutoff");
+    assert_eq!(
+        PgBuildJobs
+            .purge_terminal(&mut tx, cutoff)
+            .await
+            .expect("purge the job"),
+        1
+    );
+    tx.commit().await.expect("commit terminal job retention");
+    let mut conn = pool.acquire().await.expect("read retained history");
+    assert_eq!(
+        unit_history(
+            &mut conn,
+            composition.id,
+            &composition.target,
+            &small,
+            None,
+            10
+        )
+        .await
+        .expect("history survives replay and retention"),
+        page
+    );
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn history_keyset_crosses_equal_times_and_legacy_rows_without_leaking_scope() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let composition = Composition::seed(pool, "PagedHistory").await;
+    let other = Composition::seed(pool, "OtherHistory").await;
+    let mut conn = pool.acquire().await.expect("acquire the history reader");
+    sqlx::query("INSERT INTO yocto_targets (repository_id, arch) VALUES ($1, 'aarch64')")
+        .bind(composition.target.repository_id)
+        .execute(&mut *conn)
+        .await
+        .expect("seed a second architecture");
+    sqlx::query(
+        "WITH timed AS (
+             INSERT INTO yocto_history_provenance
+                 (repository_id, arch, job_id, attempt, adopted_at, finished_at, plan_id, plan_digest)
+             SELECT $1, 'x86_64', job_id, attempt, TIMESTAMPTZ '2026-01-02 00:00:00+00',
+                    TIMESTAMPTZ '2026-01-01 00:00:00+00', 1, $2
+             FROM (VALUES (10, 1), (10, 2), (11, 1)) AS batch(job_id, attempt)
+             RETURNING repository_id, arch, job_id, attempt, adopted_at
+         )
+         INSERT INTO yocto_unit_history
+             (repository_id, arch, job_id, attempt, adopted_at, unit,
+              plan_id, expected_signature, status)
+         SELECT repository_id, arch, job_id, attempt, adopted_at, 'image:small', 1, $2, 'succeeded'
+         FROM timed
+         UNION ALL
+         SELECT repository_id, arch, job_id, attempt, NULL, unit, 1, $2, status
+         FROM (VALUES ($1::bigint, 'x86_64', 100, 1, 'image:small', 'succeeded'),
+                      ($1, 'x86_64', 100, 0, 'image:small', 'succeeded'),
+                      ($1, 'x86_64', 101, 1, 'image:large', 'succeeded'),
+                      ($1, 'x86_64', 102, 1, 'image:small', 'finished'),
+                      ($1, 'aarch64', 103, 1, 'image:small', 'succeeded'),
+                      ($3::bigint, 'x86_64', 104, 1, 'image:small', 'succeeded'))
+             AS legacy(repository_id, arch, job_id, attempt, unit, status)",
+    )
+    .bind(composition.target.repository_id)
+    .bind(A)
+    .bind(other.target.repository_id)
+    .execute(&mut *conn)
+    .await
+    .expect("seed equal-time, legacy and out-of-scope history");
+
+    let name = unit("image:small");
+    let mut after = None;
+    for (id, attempt) in [(11, 1), (10, 2), (10, 1), (100, 1), (100, 0)] {
+        let page = unit_history(
+            &mut conn,
+            composition.id,
+            &composition.target,
+            &name,
+            after.as_ref(),
+            1,
+        )
+        .await
+        .expect("read the next history row");
+        let [row] = page.as_slice() else {
+            panic!("one row for this keyset position");
+        };
+        assert_eq!((row.job.id.get(), row.job.attempt.get()), (id, attempt));
+        if id == 100 {
+            assert_eq!(row.adopted_at, None);
+            assert_eq!(row.recipe_version, None);
+            assert_eq!(row.provenance, None);
+        } else {
+            assert!(row.adopted_at.is_some());
+            assert_eq!(
+                row.provenance.as_ref().expect("timed provenance").sources,
+                None
+            );
+        }
+        after = Some(row.cursor());
+    }
+    assert!(
+        unit_history(
+            &mut conn,
+            composition.id,
+            &composition.target,
+            &name,
+            after.as_ref(),
+            1
+        )
+        .await
+        .expect("read after the final legacy row")
+        .is_empty()
+    );
+    assert!(
+        unit_history(&mut conn, composition.id, &other.target, &name, None, 10)
+            .await
+            .expect("deny a target under another project ID")
+            .is_empty()
+    );
+    assert!(matches!(
+        unit_history(
+            &mut conn,
+            composition.id,
+            &composition.target,
+            &name,
+            None,
+            0
+        )
+        .await,
+        Err(ViewError::InvalidInput)
+    ));
+    drop(conn);
+    db.close().await;
+}
+
+async fn history_source(
+    pool: &PgPool,
+    composition: &Composition,
+    name: &str,
+    subdir: &str,
+    digest: &str,
+) -> HistorySource {
+    let commit = &digest[..40];
+    let (project_id, snapshot_id) = sqlx::query_as(
+        "WITH source AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT $2, src_shard_id, repo_shard_id FROM projects WHERE id = $1
+             RETURNING id
+         ), snapshot AS (
+             INSERT INTO yocto_layer_snapshots (project_id, commit_sha, subdir, manifest_sha256)
+             SELECT id, $3, $4, $5 FROM source RETURNING id, project_id
+         ), entry AS (
+             INSERT INTO yocto_layer_entries (snapshot_id, path, package_name, kind, version)
+             SELECT id, 'recipes/core.bb', 'image', 'recipe', $6 FROM snapshot
+         ) SELECT project_id, id FROM snapshot",
+    )
+    .bind(composition.id)
+    .bind(name)
+    .bind(commit)
+    .bind(subdir)
+    .bind(digest)
+    .bind(if digest == A { "1.2" } else { "9.9" })
+    .fetch_one(pool)
+    .await
+    .expect("seed the pinned source snapshot and indexed version");
+    HistorySource {
+        project: name.parse().expect("fixture source project name"),
+        project_id,
+        snapshot_id,
+        commit: commit.parse().expect("fixture source commit"),
+    }
+}
+
+async fn history_context(
+    pool: &PgPool,
+    composition: &Composition,
+    tool: &HistorySource,
+    core: &HistorySource,
+    layer: &HistorySource,
+    digest: &str,
+    revision: i64,
+) -> i64 {
+    let source = |source: &HistorySource, subdir: Option<&str>| {
+        json!({
+            "project": source.project,
+            "snapshot_id": source.snapshot_id,
+            "commit": source.commit,
+            "subdir": subdir,
+        })
+    };
+    let mut layer_input = source(layer, Some("layers/demo"));
+    layer_input["mount"] = json!("secret-mount");
+    let inputs = json!({
+        "schema_version": YoctoSchemaVersion::V1,
+        "bitbake": source(tool, None),
+        "core_project": core.project,
+        "core_snapshot": source(core, None),
+        "layers": [layer_input],
+        "local_conf": "secret-config",
+        "executor_image": "secret-image",
+        "config_rev": revision,
+    });
+    sqlx::query_scalar(
+        "INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
+         VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(composition.target.repository_id)
+    .bind(composition.target.arch.as_str())
+    .bind(digest)
+    .bind(inputs)
+    .fetch_one(pool)
+    .await
+    .expect("seed the original planning inputs")
+}
+
 struct Composition {
+    id: i64,
     target: Target,
     shard: i64,
     context: i64,
@@ -772,7 +1244,7 @@ struct Composition {
 
 impl Composition {
     async fn seed(pool: &PgPool, name: &str) -> Self {
-        let (repository_id, shard): (i64, i64) = sqlx::query_as(
+        let (repository_id, shard, id): (i64, i64, i64) = sqlx::query_as(
             "WITH shards AS (
                  INSERT INTO storage_shards (kind, name, internal_url, external_url)
                  VALUES ('src', $1, 'https://src.invalid', 'https://src.invalid'),
@@ -793,7 +1265,8 @@ impl Composition {
              ), target AS (
                  INSERT INTO yocto_targets (repository_id, arch)
                  SELECT id, 'x86_64' FROM repository RETURNING repository_id
-             ) SELECT target.repository_id, project.repo_shard_id FROM target CROSS JOIN project",
+             ) SELECT target.repository_id, project.repo_shard_id, project.id
+               FROM target CROSS JOIN project",
         )
         .bind(name)
         .fetch_one(pool)
@@ -827,6 +1300,7 @@ impl Composition {
         .await
         .expect("seed the planning context");
         Self {
+            id,
             target,
             shard,
             context,
@@ -931,17 +1405,23 @@ impl Composition {
 }
 
 async fn finish(pool: &PgPool, id: JobId, signing: bool) -> JobAttempt {
+    finish_attempt(pool, id, signing, 1).await
+}
+
+async fn finish_attempt(pool: &PgPool, id: JobId, signing: bool, attempt: u32) -> JobAttempt {
+    let job = JobAttempt {
+        id,
+        attempt: Attempt::new(attempt),
+    };
     let mut tx = pool.begin().await.expect("begin fixture worker commit");
-    sqlx::query(
-        "UPDATE build_jobs SET state = 'dispatched', attempt = 1, lease_id = $2,
-             lease_expires_at = clock_timestamp() + interval '1 minute', session_id = 'worker',
-             worker_id = 'worker', host_arch = arch, dispatched_at = clock_timestamp() WHERE id = $1",
+    dispatch_fixture(
+        &mut tx,
+        JobLease {
+            job,
+            lease_id: LEASE,
+        },
     )
-    .bind(id.get())
-    .bind(LEASE.get() as i64)
-    .execute(&mut *tx)
-    .await
-    .expect("assign the fixture worker lease");
+    .await;
     sqlx::query(
         "UPDATE build_jobs SET state = $3, lease_id = NULL, lease_expires_at = NULL,
              session_id = NULL, committed_lease_id = $2, committed_at = clock_timestamp(),
@@ -955,10 +1435,21 @@ async fn finish(pool: &PgPool, id: JobId, signing: bool) -> JobAttempt {
     .await
     .expect("commit the fixture worker result");
     tx.commit().await.expect("commit fixture job changes");
-    JobAttempt {
-        id,
-        attempt: Attempt::new(1),
-    }
+    job
+}
+
+async fn dispatch_fixture(tx: &mut PgTransaction<'_>, lease: JobLease) {
+    sqlx::query(
+        "UPDATE build_jobs SET state = 'dispatched', attempt = $3, lease_id = $2,
+             lease_expires_at = clock_timestamp() + interval '1 minute', session_id = 'worker',
+             worker_id = 'worker', host_arch = arch, dispatched_at = clock_timestamp() WHERE id = $1",
+    )
+    .bind(lease.job.id.get())
+    .bind(i64::try_from(lease.lease_id.get()).expect("fixture lease fits"))
+    .bind(i32::try_from(lease.job.attempt.get()).expect("fixture attempt fits"))
+    .execute(&mut **tx)
+    .await
+    .expect("assign the fixture worker lease");
 }
 
 async fn ordinary_job(pool: &PgPool, composition: &Composition, job: JobAttempt) -> JobAttempt {

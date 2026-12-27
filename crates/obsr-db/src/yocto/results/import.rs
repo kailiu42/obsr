@@ -2,9 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use obsr_model::types::{LeaseId, Sha256};
-use obsr_model::yocto::{YoctoBuildArtifact, YoctoBuildOutput, YoctoUnitStatus};
+use obsr_model::scm::CommitSha;
+use obsr_model::types::{LeaseId, ProjectName, Sha256};
+use obsr_model::yocto::{
+    LayerPath, YoctoBuildArtifact, YoctoBuildOutput, YoctoSchemaVersion, YoctoUnitStatus,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::types::Json;
 use sqlx::{Acquire as _, PgConnection, PgTransaction};
 
 use super::submission::Submission;
@@ -261,7 +266,15 @@ impl YoctoImportHandle<'_> {
         let tx = &mut self.tx;
         write_results(tx, self.target, self.job, self.attempt, units).await?;
         if !units.is_empty() {
-            write_history(tx, self.target, self.job, self.attempt, units).await?;
+            write_history(
+                tx,
+                self.target,
+                self.job,
+                self.attempt,
+                &self.view.pinned_plan,
+                units,
+            )
+            .await?;
             write_artifacts(tx, self.job, self.attempt, artifacts).await?;
             for unit in units {
                 let payload = json!({
@@ -391,34 +404,93 @@ fn matches_report(unit: &YoctoAppliedUnit, status: &YoctoUnitStatus) -> bool {
     }
 }
 
+// Parse only the pinned fields needed for source proof and indexed versions.
+// This transient SQL input is never stored as history.
+#[derive(Deserialize, Serialize)]
+struct PinnedSources {
+    schema_version: YoctoSchemaVersion,
+    bitbake: PinnedSource,
+    core_snapshot: PinnedSource,
+    core_project: Option<ProjectName>,
+    layers: Vec<PinnedSource>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PinnedSource {
+    project: ProjectName,
+    snapshot_id: i64,
+    commit: CommitSha,
+    subdir: Option<LayerPath>,
+}
+
+impl PinnedSources {
+    fn from_inputs(inputs: &Value) -> Option<Self> {
+        let sources = Self::deserialize(inputs).ok()?;
+        // Scheduler ingest uses the override as the recipe's report name, or
+        // obsr:oe-core when absent. An explicit alias for a different owner
+        // is not authorization proof, and ambiguous layers cannot give a
+        // recipe version.
+        if sources
+            .core_project
+            .as_ref()
+            .is_some_and(|project| project != &sources.core_snapshot.project)
+        {
+            return None;
+        }
+        let core = sources
+            .core_project
+            .as_ref()
+            .map_or("obsr:oe-core", ProjectName::as_str);
+        let mut projects = BTreeSet::from([core]);
+        sources
+            .layers
+            .iter()
+            .all(|layer| projects.insert(layer.project.as_str()))
+            .then_some(sources)
+    }
+}
+
 async fn write_history(
     tx: &mut PgTransaction<'_>,
     target: &Target,
     job: JobAttempt,
     attempt: i32,
+    pinned_plan: &YoctoImportPlan,
     units: &[YoctoAppliedUnit],
 ) -> Result<(), BuildError> {
-    sqlx::query(
-        "INSERT INTO yocto_unit_history (repository_id, arch, job_id, attempt, unit,
-             plan_id, expected_signature, actual_signature, status, details)
-         SELECT repository_id, arch, job_id, job_attempt, unit,
-                plan_id, expected_signature, actual_signature, status, details
-         FROM yocto_unit_results
-         WHERE repository_id = $1 AND arch = $2 AND job_id = $3 AND job_attempt = $4
-           AND unit = ANY($5)",
+    let inputs: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+             'schema_version', inputs->'schema_version', 'config_rev', inputs->'config_rev',
+             'bitbake', inputs->'bitbake', 'core_project', inputs->'core_project',
+             'core_snapshot', inputs->'core_snapshot', 'layers', inputs->'layers')
+         FROM yocto_contexts WHERE id = $1",
     )
-    .bind(target.repository_id)
-    .bind(target.arch.as_str())
-    .bind(job.id.get())
-    .bind(attempt)
-    .bind(
-        units
-            .iter()
-            .map(|unit| unit.unit.as_str())
-            .collect::<Vec<_>>(),
-    )
-    .execute(&mut **tx)
+    .bind(pinned_plan.context_id)
+    .fetch_one(&mut **tx)
     .await?;
+    let config_rev = inputs["config_rev"].as_i64().filter(|rev| *rev > 0);
+    let sources = PinnedSources::from_inputs(&inputs);
+    let plan_digest = pinned_plan
+        .blob_sha256
+        .as_ref()
+        .ok_or(BuildError::Conflict)?;
+    sqlx::query(include_str!("write_history.sql"))
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .bind(job.id.get())
+        .bind(attempt)
+        .bind(
+            units
+                .iter()
+                .map(|unit| unit.unit.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(pinned_plan.id)
+        .bind(sources.map(Json))
+        .bind(plan_digest.as_str())
+        .bind(config_rev)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
@@ -455,4 +527,30 @@ async fn write_artifacts(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pinned_source_proof_cannot_hide_an_alias_or_choose_between_duplicate_layers() {
+        let commit = "a".repeat(40);
+        let layer = json!({"project": "Extra", "snapshot_id": 3, "commit": commit});
+        let mut inputs = json!({
+            "schema_version": 1,
+            "bitbake": {"project": "BitBake", "snapshot_id": 1, "commit": commit},
+            "core_snapshot": {"project": "obsr:oe-core", "snapshot_id": 2, "commit": commit},
+            "core_project": "obsr:oe-core",
+            "layers": [layer]
+        });
+        assert!(PinnedSources::from_inputs(&inputs).is_some());
+
+        inputs["core_project"] = json!("OtherCore");
+        assert!(PinnedSources::from_inputs(&inputs).is_none());
+
+        inputs["core_project"] = Value::Null;
+        inputs["layers"] = json!([layer, {"project": "Extra", "snapshot_id": 4, "commit": commit}]);
+        assert!(PinnedSources::from_inputs(&inputs).is_none());
+    }
 }

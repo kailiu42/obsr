@@ -27,6 +27,7 @@ use obsr_db::yocto::results::{
     unsettled_lost,
 };
 use obsr_db::yocto::tasks::{self, Completion, TaskKind};
+use obsr_db::yocto::views::unit_history;
 use obsr_model::types::{
     Attempt, BuildOutcome, FailureResolution, JobId, LeaseId, MultibuildName, RepoStateCode,
     ResourceTelemetry, ResourceVector, RetryState, Sha256,
@@ -1428,6 +1429,14 @@ async fn yocto_cancel_wins_the_row_lock_and_fences_a_successful_result() {
     assert_eq!(stored.state, BuildJobState::Building);
     assert_eq!(stored.cancel_mode, Some(CancelMode::Kill));
     assert_eq!(stored.committed_lease_id, None);
+    let mut conn = f.pool().acquire().await.expect("open history reader");
+    assert!(
+        unit_history(&mut conn, f.project_id, &f.target, &unit("a"), None, 1)
+            .await
+            .expect("read history after cancellation won")
+            .is_empty()
+    );
+    drop(conn);
     f.db.close().await;
 }
 
@@ -1499,6 +1508,43 @@ async fn yocto_result_wins_the_row_lock_and_remains_importable_after_cancellatio
     assert_eq!(import.job, lease.job);
     assert_eq!(import.committed_lease_id, lease.lease_id);
     assert_eq!(import.target, f.target);
+
+    let mut tx = f.pool().begin().await.expect("begin result import");
+    let YoctoImportStart::Pending(handle) = begin_import(
+        &mut tx,
+        f.repo_shard,
+        &import.target,
+        import.job,
+        import.committed_lease_id,
+        &output,
+    )
+    .await
+    .expect("open the import that survived cancellation") else {
+        panic!("the result has not been imported yet");
+    };
+    handle
+        .apply(
+            &[applied("a", YoctoResultState::Succeeded, Some(A), None)],
+            &[],
+        )
+        .await
+        .expect("adopt the preserved result");
+    let name = unit("a");
+    assert!(
+        unit_history(&mut conn, f.project_id, &f.target, &name, None, 2)
+            .await
+            .expect("read history before commit")
+            .is_empty()
+    );
+    tx.commit()
+        .await
+        .expect("publish adopted history atomically");
+    let [record]: [_; 1] = unit_history(&mut conn, f.project_id, &f.target, &name, None, 2)
+        .await
+        .expect("read history after import")
+        .try_into()
+        .expect("exactly one adopted result");
+    assert_eq!(record.job, lease.job);
     drop(conn);
     f.db.close().await;
 }
@@ -2208,6 +2254,7 @@ async fn a_stored_v1_fingerprint_replays_before_live_membership_checks() {
 
 struct Fixture {
     db: TestDb,
+    project_id: i64,
     target: Target,
     repo_shard: i64,
     epoch: SchedulerEpoch,
@@ -2218,7 +2265,7 @@ impl Fixture {
     async fn new() -> Self {
         let db = TestDb::start().await;
         let pool = db.db().pool();
-        let repository_id = sqlx::query_scalar(
+        let (repository_id, project_id) = sqlx::query_as(
             "WITH shards AS (
                  INSERT INTO storage_shards (kind, name, internal_url, external_url)
                  VALUES ('src', 'main', 'https://src.example', 'https://src.example'),
@@ -2231,12 +2278,13 @@ impl Fixture {
              ), composition AS (
                  INSERT INTO yocto_projects (project_id, role) SELECT id, 'composition' FROM project
              ), repo AS (
-                 INSERT INTO repositories (project_id, name) SELECT id, 'standard' FROM project RETURNING id
+                 INSERT INTO repositories (project_id, name) SELECT id, 'standard' FROM project
+                 RETURNING id, project_id
              ), configured AS (
                  INSERT INTO repository_architectures (repository_id, arch, position)
                  SELECT id, 'x86_64', 0 FROM repo
              ) INSERT INTO yocto_targets (repository_id, arch)
-               SELECT id, 'x86_64' FROM repo RETURNING repository_id",
+               SELECT id, 'x86_64' FROM repo RETURNING repository_id, (SELECT project_id FROM repo)",
         )
         .fetch_one(pool)
         .await
@@ -2274,6 +2322,7 @@ impl Fixture {
         .expect("store the fixture planning context");
         Self {
             db,
+            project_id,
             target,
             repo_shard,
             epoch,

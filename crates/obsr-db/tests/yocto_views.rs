@@ -4,6 +4,10 @@ use std::{collections::BTreeMap, num::NonZeroU16, time::Duration};
 
 use obsr_db::build::{
     SchedulerEpoch, Target,
+    jobs::{
+        BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease, PgBuildJobs,
+        YoctoCommit,
+    },
     prpa_state::{
         PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
     },
@@ -13,13 +17,20 @@ use obsr_db::yocto::{
     planning::TaskState,
     plans::{self, PlanIndex},
     projects,
+    results::{self, YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob},
     tasks::{self, Completion, TaskKind, TaskLease},
-    views::{self, PlanRef, RootGroup, UnitFilter, UnitRow, ViewError},
+    views::{
+        self, JobUnitFilter, PlanRef, RootGroup, UnitFilter, UnitRow, ViewError,
+        WaveAdoptionCounts, WaveFilter, WaveJobFilter, WaveJobs, WaveRetention,
+    },
 };
-use obsr_model::types::{PackageCode, RepoStateCode, Sha256};
+use obsr_model::types::{
+    Attempt, BuildOutcome, JobId, LeaseId, MultibuildName, PackageCode, RepoStateCode, Sha256,
+};
 use obsr_model::yocto::{
-    YoctoAppend, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoPackageKind, YoctoPlanUnit,
-    YoctoRole, YoctoSchemaVersion,
+    YoctoAppend, YoctoBuildOutput, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoJobMode,
+    YoctoJobSpec, YoctoModeReason, YoctoPackageKind, YoctoPlanUnit, YoctoRole, YoctoSchemaVersion,
+    YoctoUnitResult, YoctoUnitStatus,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, PgTransaction};
@@ -693,6 +704,693 @@ async fn repeatable_read_keeps_plan_and_unit_pages_visible_across_pruning() {
     changing.commit().await.unwrap();
     stable.commit().await.unwrap();
     db.close().await;
+}
+
+#[tokio::test]
+async fn waves_page_real_batches_and_match_only_the_settled_attempt() {
+    use YoctoResultState::{Blocked, Failed, Finished, Succeeded};
+
+    let (db, project, target, epoch) = setup().await;
+    let pool = db.db().pool();
+    let ctx = store_context(pool, &target, "a", &inputs()).await;
+    let members = ["z", "d", "b", "a", "c"].map(|name| recipe(name, None));
+    let (first, _) = install(pool, &epoch, &target, ctx, Some(&members)).await;
+    let selection = PlanRef::Id(first);
+    let wave_page = WaveFilter {
+        after: None,
+        limit: 1,
+    };
+    let job_page = WaveJobFilter {
+        after: None,
+        limit: 1,
+    };
+    let mut read = pool.acquire().await.unwrap();
+    assert_eq!(
+        views::wave_jobs(&mut read, project, &target, PlanRef::Current, &job_page)
+            .await
+            .unwrap(),
+        WaveJobs::NotDispatched { plan_id: first },
+    );
+    assert!(
+        views::plan_waves(&mut read, project, &target, &wave_page)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let units: Vec<_> = members.iter().map(|member| member.unit.clone()).collect();
+    let [id] = enqueue_view_wave(pool, &epoch, &target, first, &[&units], None).await[..] else {
+        panic!("expected one batch job");
+    };
+    sqlx::query("UPDATE build_jobs SET max_attempts = 2 WHERE id = $1")
+        .bind(id.get())
+        .execute(pool)
+        .await
+        .unwrap();
+    let lease = dispatch_view_job(pool, id).await;
+    let jobs = view_jobs(&mut read, project, &target, selection, &job_page).await;
+    let [job] = jobs.as_slice() else {
+        panic!("expected one job");
+    };
+    assert_eq!(job.job, lease.job);
+    assert_eq!(job.state, BuildJobState::Dispatched);
+    assert_eq!(job.active_lease, Some(lease));
+    assert_eq!(job.mode, YoctoJobMode::Batch);
+    assert_eq!(job.mode_reason, None);
+    let mut tx = pool.begin().await.unwrap();
+    PgBuildJobs.release(&mut tx, lease).await.unwrap();
+    tx.commit().await.unwrap();
+    let retry = dispatch_view_job(pool, id).await;
+    assert_eq!(retry.job.attempt, Attempt::new(2));
+    assert_ne!(retry.lease_id, lease.lease_id);
+    assert_eq!(
+        view_jobs(&mut read, project, &target, selection, &job_page).await[0].active_lease,
+        Some(retry)
+    );
+
+    let (superseding, _) = install(pool, &epoch, &target, ctx, Some(&members[1..])).await;
+    let decisions = [
+        ("a", Succeeded),
+        ("b", Failed),
+        ("c", Blocked),
+        ("d", Finished),
+    ];
+    let output = YoctoBuildOutput {
+        schema_version: YoctoSchemaVersion::V1,
+        units: decisions
+            .iter()
+            .copied()
+            .chain([("z", Succeeded)])
+            .map(|(name, state)| YoctoUnitResult {
+                unit: name.parse().unwrap(),
+                status: match state {
+                    Succeeded | Finished => YoctoUnitStatus::Succeeded {
+                        actual_signature: digest("e"),
+                    },
+                    Failed => YoctoUnitStatus::Failed {
+                        actual_signature: None,
+                        details: None,
+                    },
+                    Blocked => YoctoUnitStatus::Blocked {
+                        dependency: "b".parse().unwrap(),
+                    },
+                },
+            })
+            .collect(),
+        artifacts: Vec::new(),
+    };
+    // Seed previous-attempt evidence for an unadopted unit; matching on job
+    // alone would incorrectly adopt it and inflate the wave counts.
+    sqlx::query(
+        "INSERT INTO yocto_unit_history (repository_id, arch, job_id, attempt, unit,
+             plan_id, expected_signature, status)
+         VALUES ($1, $2, $3, 1, 'z', $4, $5, 'failed')",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(id.get())
+    .bind(first)
+    .bind(digest("e").as_str())
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let shard = commit_view_job(pool, retry, &output).await;
+    let jobs = view_jobs(&mut read, project, &target, selection, &job_page).await;
+    assert_eq!(jobs[0].state, BuildJobState::Finished);
+    assert_eq!(jobs[0].active_lease, None);
+    assert_eq!(jobs[0].settlement, None);
+    let applied: Vec<_> = decisions
+        .iter()
+        .copied()
+        .map(|(name, state)| YoctoAppliedUnit {
+            unit: name.parse().unwrap(),
+            state,
+            actual_signature: matches!(state, Succeeded | Finished).then(|| digest("e")),
+            details: (state == Blocked).then(|| "b".into()),
+        })
+        .collect();
+    import_view_job(pool, &target, retry, shard, &output, &applied).await;
+    assert_eq!(
+        view_jobs(&mut read, project, &target, selection, &job_page).await[0].settlement,
+        Some(retry.job)
+    );
+
+    let mut unit_page = JobUnitFilter {
+        after: None,
+        limit: 2,
+    };
+    for expected in [
+        &[("a", Some(Succeeded)), ("b", Some(Failed))][..],
+        &[("c", Some(Blocked)), ("d", Some(Finished))][..],
+        &[("z", None)][..],
+        &[][..],
+    ] {
+        let rows = views::job_units(&mut read, project, &target, selection, id, &unit_page)
+            .await
+            .unwrap()
+            .unwrap();
+        let found: Vec<_> = rows
+            .iter()
+            .map(|row| (row.unit.as_str(), row.adoption))
+            .collect();
+        assert_eq!(found.as_slice(), expected);
+        assert!(rows.iter().all(|row| row.expected_signature == digest("e")));
+        unit_page.after = rows.last().map(|row| row.unit.clone());
+    }
+    let (latest, _) = install(pool, &epoch, &target, ctx, Some(&members[3..4])).await;
+    let [zero] = enqueue_view_wave(
+        pool,
+        &epoch,
+        &target,
+        latest,
+        &[&units[3..4]],
+        Some(YoctoModeReason::ColdStart),
+    )
+    .await[..] else {
+        panic!("expected one batch job");
+    };
+    let zero_lease = dispatch_view_job(pool, zero).await;
+    let zero_output = YoctoBuildOutput {
+        units: output.units[..1].to_vec(),
+        ..output
+    };
+    let shard = commit_view_job(pool, zero_lease, &zero_output).await;
+    install(pool, &epoch, &target, ctx, None).await;
+    import_view_job(pool, &target, zero_lease, shard, &zero_output, &[]).await;
+    assert_eq!(
+        view_jobs(&mut read, project, &target, PlanRef::Id(latest), &job_page).await[0].mode_reason,
+        Some(YoctoModeReason::ColdStart),
+    );
+
+    let newest = views::plan_waves(&mut read, project, &target, &wave_page)
+        .await
+        .unwrap();
+    assert_eq!(newest[0].cursor.plan_id, latest);
+    assert_eq!(newest[0].retention, WaveRetention::Complete);
+    assert_eq!(newest[0].assigned_units, 1);
+    assert_eq!(newest[0].settled_jobs, 1);
+    assert_eq!(newest[0].adoption, WaveAdoptionCounts::default());
+    let older = views::plan_waves(
+        &mut read,
+        project,
+        &target,
+        &WaveFilter {
+            after: Some(newest[0].cursor),
+            ..wave_page
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(older[0].cursor.plan_id, first);
+    assert_eq!(older[0].assigned_units, 5);
+    assert_eq!(older[0].settled_jobs, 1);
+    assert_eq!(
+        older[0].adoption,
+        WaveAdoptionCounts {
+            succeeded: 1,
+            failed: 1,
+            blocked: 1,
+            finished: 1
+        }
+    );
+    assert!(
+        views::plan_waves(
+            &mut read,
+            project,
+            &target,
+            &WaveFilter {
+                after: Some(older[0].cursor),
+                ..wave_page
+            }
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        views::job_units(
+            &mut read,
+            project,
+            &target,
+            PlanRef::Id(latest),
+            id,
+            &unit_page,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        views::wave_jobs(
+            &mut read,
+            project,
+            &target,
+            PlanRef::Id(superseding),
+            &job_page
+        )
+        .await
+        .unwrap(),
+        WaveJobs::NotDispatched {
+            plan_id: superseding
+        },
+    );
+    let mut fixture = pool.begin().await.unwrap();
+    let other_project = add_project(&mut fixture, "Other", Some(YoctoRole::Composition)).await;
+    let other_repo = add_repository(&mut fixture, project, "other").await;
+    fixture.commit().await.unwrap();
+    let wrong_arch = Target {
+        arch: "aarch64".parse().unwrap(),
+        ..target
+    };
+    for (project_id, wrong_target) in [
+        (project, &wrong_arch),
+        (project, &other_repo),
+        (other_project, &target),
+    ] {
+        assert!(
+            views::plan_waves(&mut read, project_id, wrong_target, &wave_page)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            views::wave_jobs(&mut read, project_id, wrong_target, selection, &job_page)
+                .await
+                .unwrap(),
+            WaveJobs::MissingPlan,
+        );
+        assert!(
+            views::job_units(
+                &mut read,
+                project_id,
+                wrong_target,
+                selection,
+                id,
+                &unit_page
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+    for limit in [0, views::MAX_PAGE + 1] {
+        assert!(matches!(
+            views::plan_waves(
+                &mut read,
+                project,
+                &target,
+                &WaveFilter { limit, ..wave_page }
+            )
+            .await,
+            Err(ViewError::InvalidInput)
+        ));
+        assert!(matches!(
+            views::wave_jobs(
+                &mut read,
+                project,
+                &target,
+                selection,
+                &WaveJobFilter { limit, ..job_page }
+            )
+            .await,
+            Err(ViewError::InvalidInput)
+        ));
+        assert!(matches!(
+            views::job_units(
+                &mut read,
+                project,
+                &target,
+                selection,
+                id,
+                &JobUnitFilter { limit, after: None }
+            )
+            .await,
+            Err(ViewError::InvalidInput)
+        ));
+    }
+    drop(read);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
+    let (db, project, target, epoch) = setup().await;
+    let pool = db.db().pool();
+    let ctx = store_context(pool, &target, "a", &inputs()).await;
+    let members = ["a", "b"].map(|name| recipe(name, None));
+    let (first, _) = install(pool, &epoch, &target, ctx, Some(&members)).await;
+    let jobs = enqueue_view_wave(
+        pool,
+        &epoch,
+        &target,
+        first,
+        &[
+            std::slice::from_ref(&members[0].unit),
+            std::slice::from_ref(&members[1].unit),
+        ],
+        None,
+    )
+    .await;
+    let (a, b) = (jobs[0], jobs[1]);
+    let selection = PlanRef::Id(first);
+    let mut read = pool.acquire().await.unwrap();
+    let job_page = WaveJobFilter {
+        after: None,
+        limit: 1,
+    };
+    let wave_page = WaveFilter {
+        after: None,
+        limit: 1,
+    };
+    let first_page = view_jobs(&mut read, project, &target, PlanRef::Current, &job_page).await;
+    assert_eq!(first_page[0].job.id, a);
+    assert_eq!(first_page[0].mode, YoctoJobMode::Precise);
+    assert_eq!(first_page[0].mode_reason, None);
+    let second_page = WaveJobFilter {
+        after: Some(a),
+        ..job_page
+    };
+    assert_eq!(
+        view_jobs(&mut read, project, &target, selection, &second_page).await[0]
+            .job
+            .id,
+        b
+    );
+    assert!(
+        view_jobs(
+            &mut read,
+            project,
+            &target,
+            selection,
+            &WaveJobFilter {
+                after: Some(b),
+                ..job_page
+            }
+        )
+        .await
+        .is_empty()
+    );
+    let mut legacy = pool.begin().await.unwrap();
+    sqlx::query("UPDATE yocto_plans SET dispatched_job_count = NULL WHERE id = $1")
+        .bind(first)
+        .execute(&mut *legacy)
+        .await
+        .unwrap();
+    let legacy_waves = views::plan_waves(&mut legacy, project, &target, &wave_page)
+        .await
+        .unwrap();
+    assert_eq!(legacy_waves[0].retention, WaveRetention::Unknown);
+    assert_eq!(legacy_waves[0].dispatched_jobs, None);
+    legacy.rollback().await.unwrap();
+
+    let lease = dispatch_view_job(pool, b).await;
+    sqlx::query("UPDATE build_jobs SET state = 'building', lease_expires_at = clock_timestamp() - interval '1 sec' WHERE id = $1")
+        .bind(b.get()).execute(pool).await.unwrap();
+    let expired = view_jobs(&mut read, project, &target, selection, &second_page).await;
+    assert_eq!(expired[0].state, BuildJobState::Building);
+    assert_eq!(expired[0].job, lease.job);
+    assert_eq!(expired[0].active_lease, None);
+    sqlx::query("UPDATE build_jobs SET lease_expires_at = clock_timestamp() + interval '1 hour' WHERE id = $1")
+        .bind(b.get()).execute(pool).await.unwrap();
+    assert_eq!(
+        view_jobs(&mut read, project, &target, selection, &second_page).await[0].active_lease,
+        Some(lease)
+    );
+    let mut tx = pool.begin().await.unwrap();
+    PgBuildJobs
+        .cancel_yocto(
+            &mut tx,
+            &epoch,
+            &target,
+            lease.job,
+            None,
+            CancelMode::Discard,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    let cancelled = view_jobs(&mut read, project, &target, selection, &second_page).await;
+    assert_eq!(cancelled[0].state, BuildJobState::Building);
+    assert_eq!(cancelled[0].cancel_mode, Some(CancelMode::Discard));
+    assert!(cancelled[0].cancel_requested_at.is_some());
+    assert_eq!(cancelled[0].active_lease, None);
+
+    let (next, _) = install(pool, &epoch, &target, ctx, Some(&[])).await;
+    let mut tx = pool.begin().await.unwrap();
+    let a_attempt = JobAttempt {
+        id: a,
+        attempt: Attempt::new(0),
+    };
+    PgBuildJobs
+        .cancel_yocto(
+            &mut tx,
+            &epoch,
+            &target,
+            a_attempt,
+            None,
+            CancelMode::Discard,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    results::settle_lost(&mut tx, &epoch, &target, a_attempt, "cancelled")
+        .await
+        .unwrap();
+    assert_eq!(
+        PgBuildJobs
+            .purge_terminal(
+                &mut tx,
+                time::OffsetDateTime::now_utc() + time::Duration::hours(1)
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    let partial = views::plan_waves(&mut read, project, &target, &wave_page)
+        .await
+        .unwrap();
+    assert_eq!(partial[0].retention, WaveRetention::PartiallyPruned);
+    assert_eq!(partial[0].dispatched_jobs, Some(2));
+    assert_eq!(partial[0].retained_jobs, 1);
+    assert_eq!(partial[0].assigned_units, 1);
+    assert_eq!(
+        view_jobs(&mut read, project, &target, selection, &job_page).await[0]
+            .job
+            .id,
+        b
+    );
+    let unit_page = JobUnitFilter {
+        after: None,
+        limit: 1,
+    };
+    assert!(
+        views::job_units(&mut read, project, &target, selection, a, &unit_page)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    PgBuildJobs.release(&mut tx, lease).await.unwrap();
+    results::settle_lost(&mut tx, &epoch, &target, lease.job, "cancelled")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let settled = views::plan_waves(&mut read, project, &target, &wave_page)
+        .await
+        .unwrap();
+    assert_eq!(settled[0].retention, WaveRetention::PartiallyPruned);
+    assert_eq!(settled[0].settled_jobs, 1);
+    assert_eq!(settled[0].adoption, WaveAdoptionCounts::default());
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        PgBuildJobs
+            .purge_terminal(
+                &mut tx,
+                time::OffsetDateTime::now_utc() + time::Duration::hours(1)
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        views::wave_jobs(&mut read, project, &target, selection, &job_page)
+            .await
+            .unwrap(),
+        WaveJobs::Dispatched {
+            plan_id: first,
+            retention: WaveRetention::AllJobsPruned,
+            jobs: Vec::new()
+        },
+    );
+    let pruned = views::plan_waves(&mut read, project, &target, &wave_page)
+        .await
+        .unwrap();
+    assert_eq!(pruned[0].retention, WaveRetention::AllJobsPruned);
+    assert_eq!(pruned[0].dispatched_jobs, Some(2));
+    assert_eq!(pruned[0].settled_jobs, 0);
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(1))
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        views::wave_jobs(&mut read, project, &target, selection, &job_page)
+            .await
+            .unwrap(),
+        WaveJobs::MissingPlan
+    );
+    assert_eq!(
+        views::wave_jobs(&mut read, project, &target, PlanRef::Current, &job_page)
+            .await
+            .unwrap(),
+        WaveJobs::NotDispatched { plan_id: next },
+    );
+    assert!(
+        views::plan_waves(&mut read, project, &target, &wave_page)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(read);
+    db.close().await;
+}
+
+async fn enqueue_view_wave(
+    pool: &PgPool,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    plan_id: i64,
+    batches: &[&[MultibuildName]],
+    mode_reason: Option<YoctoModeReason>,
+) -> Vec<JobId> {
+    let names: Vec<_> = (0..batches.len())
+        .map(|index| format!("view-wave-{plan_id}-{index}"))
+        .collect();
+    let jobs: Vec<_> = batches
+        .iter()
+        .zip(&names)
+        .map(|(&units, job_name)| YoctoWaveJob {
+            job_name,
+            units,
+            dispatch_score: 0.0,
+        })
+        .collect();
+    let precise = batches.len() > 1;
+    let spec = YoctoJobSpec {
+        version: YoctoSchemaVersion::V1,
+        plan_id,
+        mode: if precise {
+            YoctoJobMode::Precise
+        } else {
+            YoctoJobMode::Batch
+        },
+        mode_reason,
+        execution: Some(obsr_db::testing::yocto_execution()),
+        inputs: Vec::new(),
+        ignore_sstate: Vec::new(),
+    };
+    let mut tx = pool.begin().await.expect("begin wave enqueue");
+    let ids = results::enqueue_wave(&mut tx, epoch, target, &spec, &jobs)
+        .await
+        .expect("enqueue the view's wave");
+    tx.commit().await.expect("commit the wave");
+    ids
+}
+
+async fn dispatch_view_job(pool: &PgPool, id: JobId) -> JobLease {
+    let (attempt, lease): (i32, i64) = sqlx::query_as(
+        "UPDATE build_jobs SET state = 'dispatched', attempt = attempt + 1,
+             lease_id = nextval('build_job_lease_seq'), session_id = 'view-session',
+             lease_expires_at = clock_timestamp() + interval '1 hour',
+             worker_id = 'view-worker', host_arch = arch
+         WHERE id = $1 AND state = 'scheduled' RETURNING attempt, lease_id",
+    )
+    .bind(id.get())
+    .fetch_one(pool)
+    .await
+    .expect("assign a live lease to the scheduled job");
+    JobLease {
+        job: JobAttempt {
+            id,
+            attempt: Attempt::new(attempt.cast_unsigned()),
+        },
+        lease_id: LeaseId::new(lease.cast_unsigned()),
+    }
+}
+
+async fn view_jobs(
+    conn: &mut sqlx::PgConnection,
+    project: i64,
+    target: &Target,
+    selection: PlanRef,
+    page: &WaveJobFilter,
+) -> Vec<views::WaveJobRow> {
+    let WaveJobs::Dispatched { jobs, .. } =
+        views::wave_jobs(conn, project, target, selection, page)
+            .await
+            .expect("page the selected wave")
+    else {
+        panic!("expected a dispatched wave");
+    };
+    jobs
+}
+
+async fn commit_view_job(pool: &PgPool, lease: JobLease, output: &YoctoBuildOutput) -> i64 {
+    let shard = sqlx::query_scalar("SELECT repo_shard_id FROM build_jobs WHERE id = $1")
+        .bind(lease.job.id.get())
+        .fetch_one(pool)
+        .await
+        .expect("read the job's repository shard");
+    let mut tx = pool.begin().await.expect("begin worker result commit");
+    PgBuildJobs
+        .commit_yocto_result(
+            &mut tx,
+            shard,
+            lease,
+            YoctoCommit {
+                outcome: &BuildOutcome::Succeeded,
+                manifest: &[],
+                output: Some(output),
+                telemetry: None,
+                resolution: None,
+            },
+        )
+        .await
+        .expect("accept the worker's report");
+    tx.commit().await.expect("persist the worker result");
+    shard
+}
+
+async fn import_view_job(
+    pool: &PgPool,
+    target: &Target,
+    lease: JobLease,
+    shard: i64,
+    output: &YoctoBuildOutput,
+    applied: &[YoctoAppliedUnit],
+) {
+    let mut tx = pool.begin().await.expect("begin result import");
+    let YoctoImportStart::Pending(handle) =
+        results::begin_import(&mut tx, shard, target, lease.job, lease.lease_id, output)
+            .await
+            .expect("open the job's committed report")
+    else {
+        panic!("expected a pending import");
+    };
+    handle
+        .apply(applied, &[])
+        .await
+        .expect("apply the chosen unit adoptions");
+    tx.commit().await.expect("commit the unit adoptions");
 }
 
 async fn setup() -> (TestDb, i64, Target, SchedulerEpoch) {
