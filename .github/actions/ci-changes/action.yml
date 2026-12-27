@@ -20,6 +20,9 @@ outputs:
   release:
     description: Whether to build and verify release archives
     value: ${{ steps.plan.outputs.release }}
+  rust_tests:
+    description: Whether to run the heavy Rust test partitions
+    value: ${{ steps.plan.outputs.rust_tests }}
 
 runs:
   using: composite
@@ -34,7 +37,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        gates='["helm","proto","kani","fuzz","release"]'
+        gates='["helm","proto","kani","fuzz","release","rust_tests"]'
         targets='["admin","backend","publisher","api","mcp","webui","service-runner","source-services","planner"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" --argjson targets "$targets" '
