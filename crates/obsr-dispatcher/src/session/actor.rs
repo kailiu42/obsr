@@ -502,13 +502,13 @@ impl Actor<'_> {
                             && assignment.lease.job.attempt == hint.job.attempt
                             && assignment.phase == Phase::Running
                         {
-                            send(
+                            send_sysrq(
                                 self.outbox,
-                                Response::Sysrq(Sysrq {
+                                Sysrq {
                                     job_id: wire_id(hint.job.id),
                                     attempt: hint.job.attempt.get(),
                                     key: hint.key.as_str().to_owned(),
-                                }),
+                                },
                             )
                             .await?;
                         }
@@ -1466,6 +1466,19 @@ async fn send(outbox: &Outbox, message: Response) -> Result<(), Status> {
         .map_err(|_| Status::unavailable("worker is disconnected"))
 }
 
+async fn send_sysrq(outbox: &Outbox, command: Sysrq) -> Result<(), Status> {
+    let (job_id, attempt) = (command.job_id, command.attempt);
+    send(outbox, Response::Sysrq(command)).await?;
+    tracing::info!(
+        event = "sysrq_dispatch",
+        stage = "queued_to_worker_stream",
+        job_id,
+        attempt,
+        "SysRq queued to the local Worker stream outbox"
+    );
+    Ok(())
+}
+
 async fn send_cancel(
     outbox: &Outbox,
     job_id: u64,
@@ -1485,7 +1498,63 @@ async fn send_cancel(
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use tracing::Subscriber;
+    use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt};
+
     use super::*;
+
+    #[test]
+    fn sysrq_dispatch_is_logged_only_after_successful_outbox_send() {
+        struct CountEvents(Arc<AtomicUsize>);
+
+        impl<S: Subscriber> Layer<S> for CountEvents {
+            fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+                if event.fields().any(|field| field.name() == "event") {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountEvents(Arc::clone(&count)));
+        tracing::subscriber::with_default(subscriber, || {
+            let (outbox, mut receiver) = mpsc::channel(1);
+            outbox.try_send(Ok(SessionResponse::default())).unwrap();
+            let command = Sysrq {
+                job_id: 42,
+                attempt: 3,
+                key: "t".into(),
+            };
+            let mut ctx = Context::from_waker(Waker::noop());
+            let mut sending = std::pin::pin!(send_sysrq(&outbox, command.clone()));
+
+            assert!(sending.as_mut().poll(&mut ctx).is_pending());
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+
+            receiver.try_recv().unwrap().unwrap();
+            assert!(matches!(
+                sending.as_mut().poll(&mut ctx),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(
+                receiver.try_recv().unwrap().unwrap().message,
+                Some(Response::Sysrq(command.clone()))
+            );
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+
+            drop(receiver);
+            let mut sending = std::pin::pin!(send_sysrq(&outbox, command));
+            let Poll::Ready(Err(status)) = sending.as_mut().poll(&mut ctx) else {
+                panic!("sending to a disconnected worker must fail");
+            };
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        });
+    }
 
     #[test]
     fn yocto_protocol_progress_only_keeps_new_samples_for_assigned_units_and_lease() {
