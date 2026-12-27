@@ -1,5 +1,6 @@
 import type { Route } from "@playwright/test";
 import type { Schema } from "../src/api/client";
+import { anonymous, authenticated } from "../src/test/fixtures";
 import { liveLog } from "../src/test/fixtures/logs";
 import { checkA11y, expect, test } from "./support/mockApi";
 
@@ -23,6 +24,210 @@ function sse(name: string, data: unknown, id?: string) {
 
 function bytes(text: string) {
   return new TextEncoder().encode(text).length;
+}
+
+const target = { repository: "standard", arch: "x86_64" };
+const flavor = "hello:debug";
+const flavorPage = logPage.replace(
+  "/hello/",
+  `/${encodeURIComponent(flavor)}/`,
+);
+const flavorLogPath = logPath.replace("/hello/", `/${flavor}/`);
+const flavorLog = (url: URL) =>
+  decodeURIComponent(url.pathname) === flavorLogPath;
+
+test("restarts the exact flavor and replaces stale log lines with the new attempt", async ({
+  page,
+  writes,
+}) => {
+  writes.seedFactory();
+  writes.seedBuild("Factory", flavor, target, "building");
+  const oldText = "Previous worker output\n";
+  const newText = "Replacement worker output\n";
+  let readReplacement = false;
+  const endpoint = `/ui-api/v1/projects/Factory/packages/${flavor}/restartbuild`;
+  await page.route(
+    (url) => decodeURIComponent(url.pathname) === endpoint,
+    async (route) => {
+      readReplacement = true;
+      await route.fallback();
+    },
+  );
+  await page.route(flavorLog, (route) => {
+    const text = readReplacement ? newText : oldText;
+    return route.fulfill({
+      json: {
+        ...liveLog,
+        attempt: readReplacement ? 2 : 1,
+        text,
+        start_offset: 0,
+        end_offset: bytes(text),
+        truncated_before: false,
+      } satisfies Schema["BuildLog"],
+    });
+  });
+  await page.route(
+    (url) => decodeURIComponent(url.pathname) === `${flavorLogPath}/events`,
+    (route) =>
+      route.fulfill({
+        contentType: "text/event-stream",
+        body: ": connected\n\n",
+      }),
+  );
+  await page.goto(flavorPage);
+  await expect(page.getByText(oldText.trim(), { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Restart build" }).click();
+  const dialog = page.getByRole("dialog", { name: "Restart build" });
+  await expect(dialog).toContainText(
+    "hello:debug in Factory for standard / x86_64",
+  );
+  await dialog.getByRole("button", { name: "Restart build" }).click();
+  await expect(
+    page.getByText("Request accepted. The operation may still be in progress."),
+  ).toBeVisible();
+  await expect(page.getByText(newText.trim(), { exact: true })).toBeVisible();
+  await expect(page.getByText(oldText.trim(), { exact: true })).toHaveCount(0);
+  expect(writes.buildRequests).toEqual([
+    {
+      project: "Factory",
+      packageName: flavor,
+      action: "restartbuild",
+      body: target,
+      csrf: authenticated.csrf_token,
+    },
+  ]);
+});
+
+test("a live status change blocks an already open abort confirmation", async ({
+  page,
+  writes,
+}) => {
+  writes.seedFactory();
+  writes.seedBuild("Factory", "hello", target, "building");
+  await page.route(
+    (url) => url.pathname === logPath,
+    (route) => route.fulfill({ json: liveLog }),
+  );
+  let stream: Route | undefined;
+  await page.route(
+    (url) => url.pathname === `${logPath}/events`,
+    (route) => {
+      stream = route;
+    },
+  );
+  await page.goto(logPage);
+  await page.getByRole("button", { name: "Abort build" }).click();
+  const dialog = page.getByRole("dialog", { name: "Abort build" });
+  await expect.poll(() => stream !== undefined).toBe(true);
+  await stream!.fulfill({
+    contentType: "text/event-stream",
+    body: sse("status", succeeded),
+  });
+  await expect(dialog.getByRole("alert")).toContainText(
+    "no longer reported as running",
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Abort build" }),
+  ).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("button", { name: "Abort build" })).toHaveCount(
+    0,
+  );
+  await expect(page.getByRole("button", { name: "Restart build" })).toHaveCount(
+    0,
+  );
+  await expect(page.getByRole("button", { name: "Wipe binaries" })).toHaveCount(
+    0,
+  );
+  expect(writes.buildRequests).toEqual([]);
+});
+
+for (const visitor of ["anonymous", "read-only"] as const) {
+  test(`${visitor} visitors can read a running log without build controls`, async ({
+    page,
+    writes,
+  }) => {
+    // In the anonymous case the package response would otherwise permit writes.
+    writes.seedFactory();
+    if (visitor === "anonymous") {
+      await page.route("/ui-api/v1/session", (route) =>
+        route.fulfill({ json: anonymous }),
+      );
+    } else {
+      writes.revokeBuildPermission("Factory", "hello");
+    }
+    await page.route(
+      (url) => url.pathname === logPath,
+      (route) => route.fulfill({ json: liveLog }),
+    );
+    await page.goto(logPage);
+    await expect(
+      page.getByRole("heading", { name: "Build Log" }),
+    ).toBeVisible();
+    await expect(page.getByText("builder-1")).toBeVisible();
+    for (const name of ["Abort build", "Restart build", "Wipe binaries"]) {
+      await expect(page.getByRole("button", { name, exact: true })).toHaveCount(
+        0,
+      );
+    }
+    expect(writes.buildRequests).toEqual([]);
+  });
+}
+
+for (const status of [403, 503] as const) {
+  test(`a ${status} on live abort reports the failure without claiming success`, async ({
+    page,
+    writes,
+  }) => {
+    writes.seedFactory();
+    writes.seedBuild("Factory", flavor, target, "building");
+    writes.failBuildControl(status);
+    await page.route(flavorLog, (route) => route.fulfill({ json: liveLog }));
+    await page.route(
+      (url) => decodeURIComponent(url.pathname) === `${flavorLogPath}/events`,
+      (route) =>
+        route.fulfill({
+          contentType: "text/event-stream",
+          body: ": connected\n\n",
+        }),
+    );
+    const endpoint = `/ui-api/v1/projects/Factory/packages/${flavor}/abortbuild`;
+    await page.route(
+      (url) => decodeURIComponent(url.pathname) === endpoint,
+      (route) => {
+        if (status === 403) writes.revokeBuildPermission("Factory", "hello");
+        return route.fallback();
+      },
+    );
+    await page.goto(flavorPage);
+    const abort = page.getByRole("button", { name: "Abort build" });
+    await abort.click();
+    const dialog = page.getByRole("dialog", { name: "Abort build" });
+    const confirm = dialog.getByRole("button", { name: "Abort build" });
+    await confirm.click();
+    await expect(dialog.getByRole("alert")).toContainText(
+      status === 403
+        ? "You do not have permission to perform this action."
+        : "The service is temporarily unavailable.",
+    );
+    if (status === 403) await expect(confirm).toBeDisabled();
+    else await expect(confirm).toBeEnabled();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    if (status === 403) await expect(abort).toHaveCount(0);
+    else await expect(abort).toBeVisible();
+    await expect(
+      page.getByText("Request accepted.", { exact: false }),
+    ).toHaveCount(0);
+    expect(writes.buildRequests).toEqual([
+      {
+        project: "Factory",
+        packageName: flavor,
+        action: "abortbuild",
+        body: target,
+        csrf: authenticated.csrf_token,
+      },
+    ]);
+  });
 }
 
 test("follows streamed batches, pauses on scroll, resumes by event ID and reports completion", async ({
