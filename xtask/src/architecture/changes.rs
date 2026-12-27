@@ -78,6 +78,12 @@ pub(super) fn select<'a>(
             path.split('/').all(|part| !matches!(part, "" | "." | "..")),
             "invalid repository path: {path:?}"
         );
+        if !(path.starts_with("webui/")
+            || matches!(path, "README.md" | "CONTRIBUTING.md")
+            || (path.starts_with("docs/") && path.ends_with(".md")))
+        {
+            reasons.entry("rust_tests").or_insert(path);
+        }
         let file = Path::new(path);
         let member = file.ancestors().find_map(|dir| members.get(dir));
         let affected =
@@ -174,6 +180,7 @@ pub(super) fn select<'a>(
         kani: reasons.contains_key("kani"),
         fuzz: reasons.contains_key("fuzz"),
         release: reasons.contains_key("release"),
+        rust_tests: reasons.contains_key("rust_tests"),
         reasons,
     })
 }

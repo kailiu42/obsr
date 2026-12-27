@@ -385,14 +385,20 @@ async fn withdrawing_before_the_first_round_leaves_a_fence_and_repeated_requests
 }
 
 #[tokio::test]
-async fn reads_published_directories_and_conditional_byte_ranges_through_the_project_shard()
+async fn reads_yocto_feed_metadata_and_conditional_byte_ranges_through_the_project_shard()
 -> Result<()> {
     let shard = MockServer::start().await;
     let fixture = Fixture::start(&shard).await;
     let backend = &fixture.backend;
     let prp = fixture.prpa.prp();
-    let names = ["repodata".parse()?, "repomd.xml".parse()?];
-    let root = "/v1/published/Factory/standard/repodata";
+    let names = [
+        "x86_64".parse()?,
+        "feed".parse()?,
+        "core2-64".parse()?,
+        "repodata".parse()?,
+        "repomd.xml".parse()?,
+    ];
+    let root = "/v1/published/Factory/standard/x86_64/feed/core2-64/repodata";
     Mock::given(method("GET"))
         .and(path(root))
         .and(header("authorization", "Bearer facade-test-token"))
@@ -401,13 +407,14 @@ async fn reads_published_directories_and_conditional_byte_ranges_through_the_pro
         ])))
         .mount(&shard)
         .await;
-    let entries = backend.list(prp, &names[..1]).await?;
+    let entries = backend.list(prp, &names[..4]).await?;
     assert!(
         matches!(&entries[..], [entry] if entry.name == "repomd.xml" && !entry.directory && entry.size == 6)
     );
     let file = format!("{root}/repomd.xml");
     Mock::given(method("GET"))
         .and(path(file.as_str()))
+        .and(header("authorization", "Bearer facade-test-token"))
         .and(header("range", "bytes=1-3"))
         .and(header("if-none-match", "\"old\""))
         .respond_with(
@@ -434,6 +441,7 @@ async fn reads_published_directories_and_conditional_byte_ranges_through_the_pro
     assert_eq!(body(download).await, b"xml");
     Mock::given(method("GET"))
         .and(path(file))
+        .and(header("authorization", "Bearer facade-test-token"))
         .and(header("if-none-match", "\"new\""))
         .respond_with(ResponseTemplate::new(304).insert_header("etag", "\"new\""))
         .mount(&shard)

@@ -86,6 +86,70 @@ pub struct HistorySource {
     pub commit: CommitSha,
 }
 
+/// Original status written by import, not the current publication state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitAttemptStatus {
+    /// The import recorded a successful result.
+    Succeeded,
+    /// The import recorded a finished result.
+    Finished,
+}
+
+/// Retained history for one exact unit and job attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitAttemptHistory {
+    /// Original pinned plan ID, even if that plan was pruned.
+    pub plan_id: i64,
+    /// Original status, unchanged by later promotion or imports.
+    pub status: UnitAttemptStatus,
+    /// Original attempt metadata, absent on legacy rows.
+    pub provenance: Option<HistoryProvenance>,
+}
+
+/// Reads the original history for an exact unit (including flavor) and attempt.
+///
+/// Only `succeeded` and `finished` rows in the requested live composition
+/// match. The lookup does not consult current results or require the original
+/// job or plan to still exist.
+///
+/// This view does not prove publication. Before disclosing published output,
+/// callers must independently verify publication for the same attempt and
+/// authorize the composition and all historical sources. Missing provenance
+/// or missing source proof does not authorize disclosure.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or the stored provenance is malformed.
+pub async fn unit_attempt_history(
+    conn: &mut PgConnection,
+    project_id: i64,
+    target: &Target,
+    name: &MultibuildName,
+    job: JobAttempt,
+) -> Result<Option<UnitAttemptHistory>, ViewError> {
+    let row = sqlx::query(include_str!("attempt_history.sql"))
+        .bind(project_id)
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .bind(name.as_str())
+        .bind(job.id.get())
+        .bind(i64::from(job.attempt.get()))
+        .fetch_optional(conn)
+        .await?;
+    row.map(|row| {
+        Ok(UnitAttemptHistory {
+            plan_id: row.try_get("plan_id")?,
+            status: if row.try_get("succeeded")? {
+                UnitAttemptStatus::Succeeded
+            } else {
+                UnitAttemptStatus::Finished
+            },
+            provenance: read_provenance(&row, row.try_get("adopted_at")?)?,
+        })
+    })
+    .transpose()
+}
+
 /// Lists adopted successes for the exact unit at a composition target.
 ///
 /// Results sort by adoption time descending, then job ID and attempt
@@ -124,16 +188,6 @@ pub async fn unit_history(
 fn read_row(row: &PgRow) -> Result<UnitHistoryRow, ViewError> {
     let attempt: i32 = row.try_get("attempt")?;
     let adopted_at: Option<OffsetDateTime> = row.try_get("adopted_at")?;
-    let provenance = if adopted_at.is_some() {
-        Some(HistoryProvenance {
-            finished_at: row.try_get("finished_at")?,
-            plan_digest: decode_text(row.try_get("plan_digest")?)?,
-            config_rev: row.try_get("config_rev")?,
-            sources: decode_optional_json(row, "sources")?,
-        })
-    } else {
-        None
-    };
     Ok(UnitHistoryRow {
         job: JobAttempt {
             id: JobId::new(row.try_get("job_id")?),
@@ -147,6 +201,21 @@ fn read_row(row: &PgRow) -> Result<UnitHistoryRow, ViewError> {
             .map(decode_text)
             .transpose()?,
         recipe_version: row.try_get("recipe_version")?,
-        provenance,
+        provenance: read_provenance(row, adopted_at)?,
     })
+}
+
+fn read_provenance(
+    row: &PgRow,
+    adopted_at: Option<OffsetDateTime>,
+) -> Result<Option<HistoryProvenance>, ViewError> {
+    if adopted_at.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(HistoryProvenance {
+        finished_at: row.try_get("finished_at")?,
+        plan_digest: decode_text(row.try_get("plan_digest")?)?,
+        config_rev: row.try_get("config_rev")?,
+        sources: decode_optional_json(row, "sources")?,
+    }))
 }

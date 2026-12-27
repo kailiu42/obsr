@@ -14,8 +14,8 @@ use obsr_db::sign::{PgSigningKeys, SigningKeyRepository};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use obsr_db::yocto::{config, planning, plans, projects, results, tasks, views};
 use obsr_filestore::{PublishArea, PublishedPath, SealedSnapshot, StagedSnapshot};
-use obsr_model::types::{Arch, MultibuildName, RepoStateCode, Sha256};
-use obsr_model::yocto::{YoctoConfig, YoctoRole};
+use obsr_model::types::{Arch, MultibuildName, ProjectName, RepoStateCode, Sha256};
+use obsr_model::yocto::{YoctoConfig, YoctoFeedFormat, YoctoRole};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256 as Hasher};
@@ -26,11 +26,13 @@ use crate::policy::{PolicyKey, RepoFormat};
 use crate::round::RoundInvalidated;
 use crate::select::{Demand, LinkedSelection, Repository, SelectionFence, applies, live_publish};
 
+use super::feed::{Candidate, CheckpointFeed, Feed};
 use super::manifest::{
     ArchManifest, Artifact, Checkpoint, Format, Kind, PublishedTarget, classify, hash_file, sbom,
 };
 use super::{
-    Archive, ArchiveOnDisk, arch_files, artifact_path, is_feed, policy_digest, retained_relative,
+    Archive, ArchiveOnDisk, StagedPublication, arch_files, artifact_path, is_feed, policy_digest,
+    retained_relative,
 };
 
 #[derive(PartialEq, Eq)]
@@ -68,6 +70,13 @@ impl Composition {
             .as_ref()
             .filter(|config| config.repositories.contains_key(repo.prp.repository()))
     }
+}
+
+fn feed_format(config: &YoctoConfig) -> Option<YoctoFeedFormat> {
+    config
+        .feed
+        .filter(|feed| feed.enabled)
+        .map(|feed| feed.format)
 }
 
 #[derive(PartialEq, Eq)]
@@ -123,17 +132,22 @@ impl Checkpoints {
             let Some(raw) = lastcheck.get("publication") else {
                 continue;
             };
-            if state.content.state != RepoStateCode::Finished
-                || lastcheck.get("yocto_plan_id").is_none()
-            {
+            if lastcheck.get("yocto_plan_id").is_none() {
                 continue;
             }
             let checkpoint = Checkpoint::deserialize(raw)
                 .with_context(|| format!("invalid Yocto publication checkpoint for {id}/{arch}"))?;
-            if &checkpoint.key != key
+            if !(state.content.state == RepoStateCode::Finished
+                || state.content.state == RepoStateCode::from("unresolvable")
+                    && checkpoint.feed.as_ref().is_some_and(|feed| !feed.complete))
+                || &checkpoint.key != key
                 || checkpoint.context.release != config.release.as_str()
                 || checkpoint.context.machine != *machine
                 || checkpoint.context.distro != config.distro
+                || checkpoint
+                    .feed
+                    .as_ref()
+                    .is_some_and(|feed| Some(feed.format) != feed_format(config))
                 || checkpoint.targets.len() != config.targets.len()
                 || !config
                     .targets
@@ -227,6 +241,9 @@ fn checkpoint_digest(checkpoint: &Checkpoint) -> Result<Sha256> {
         "release": checkpoint.context.release,
         "targets": mapping,
     });
+    if let Some(feed) = &checkpoint.feed {
+        policy["feed"] = json!(feed.format);
+    }
     policy.sort_all_objects();
     Ok(hex::encode(Hasher::digest(serde_json::to_vec(&policy)?)).parse()?)
 }
@@ -238,9 +255,31 @@ async fn verify_jobs(
     domain: i64,
     checkpoint: &Checkpoint,
 ) -> Result<Vec<results::YoctoStoredUnit>> {
-    let units: BTreeSet<_> = checkpoint
-        .targets
-        .values()
+    if let Some(feed) = &checkpoint.feed {
+        ensure!(
+            feed.units
+                .iter()
+                .all(|(unit, result)| result.unit.as_ref() == Some(unit))
+                && (!feed.complete
+                    || !feed.units.is_empty()
+                        && feed.units.values().all(|unit| unit.origin.is_some())
+                        && checkpoint.targets.values().all(|target| {
+                            target.unit.as_ref().is_some_and(|unit| {
+                                feed.units.get(unit).is_some_and(|result| {
+                                    result.origin == target.origin && result.origin.is_some()
+                                })
+                            })
+                        })),
+            "invalid Yocto feed closure checkpoint"
+        );
+    }
+    let recorded = || {
+        checkpoint
+            .targets
+            .values()
+            .chain(checkpoint.feed.iter().flat_map(|feed| feed.units.values()))
+    };
+    let units: BTreeSet<_> = recorded()
         .filter_map(|target| target.unit.as_ref())
         .collect();
     let jobs: Vec<_> = results::unit_results(conn, target)
@@ -249,9 +288,7 @@ async fn verify_jobs(
         .filter(|job| units.contains(&job.result.unit))
         .collect();
     let by_unit: BTreeMap<_, _> = jobs.iter().map(|job| (&job.result.unit, job)).collect();
-    let origin_plans: BTreeSet<_> = checkpoint
-        .targets
-        .values()
+    let origin_plans: BTreeSet<_> = recorded()
         .filter_map(|target| target.origin.as_ref().map(|origin| origin.plan_id))
         .collect();
     let ids =
@@ -268,7 +305,7 @@ async fn verify_jobs(
         digests.insert(id, context.digest);
     }
     let mut checked = BTreeSet::new();
-    for result in checkpoint.targets.values() {
+    for result in recorded() {
         let Some(origin) = &result.origin else {
             ensure!(
                 result.state != "succeeded",
@@ -331,16 +368,19 @@ async fn key(conn: &mut PgConnection, repo: &Repository) -> Result<Option<Policy
 
 pub(crate) async fn needed(
     conn: &mut PgConnection,
+    area: &PublishArea,
     id: i64,
     repo: &Repository,
     composition: &Composition,
-    inputs: &PublishInputs,
-    digest: Option<&Sha256>,
-    serving: bool,
+    row: Option<&PublishedRepo>,
+    serving: Option<&PublishedRepo>,
 ) -> Result<Demand> {
-    if serving && PgPublishWithdrawals.has_pending(conn, id).await? {
+    if serving.is_some() && PgPublishWithdrawals.has_pending(conn, id).await? {
         return Ok(Demand::Publish);
     }
+    let empty = PublishInputs::new();
+    let inputs = row.map_or(&empty, |row| &row.inputs);
+    let digest = row.and_then(|row| row.policy_digest.as_ref());
     let key = key(conn, repo).await?;
     let checkpoints = Checkpoints::load(conn, id, repo, composition, key.as_ref(), false).await?;
     let participating = |arch: &Arch| {
@@ -349,7 +389,7 @@ pub(crate) async fn needed(
             && composition.project.domain_id.is_some()
             && live_publish(repo, arch, &[])
     };
-    if serving && inputs.keys().any(|arch| !participating(arch))
+    if serving.is_some() && inputs.keys().any(|arch| !participating(arch))
         || checkpoints.arches.iter().any(|(arch, ready)| {
             inputs
                 .get(arch)
@@ -369,6 +409,29 @@ pub(crate) async fn needed(
     {
         return Ok(Demand::Publish);
     }
+    // A grant or feed configuration can change without a new plan or any
+    // withdrawal row. Check the feed actually being served, not the latest
+    // plan: an incomplete round may be carrying an older feed and its grants.
+    if let Some(row) = serving
+        && let (_, Some(archive)) = previous_snapshot(area, id, row).await?
+    {
+        let mut grants = FeedGrants::default();
+        let format = composition.configured(repo).and_then(feed_format);
+        for feed in archive
+            .arches
+            .values()
+            .filter_map(|arch| arch.feed.as_ref())
+        {
+            if archive.domain_id != composition.project.domain_id
+                || Some(feed.format) != format
+                || !grants
+                    .allows(conn, repo.project_id, feed.source_projects()?)
+                    .await?
+            {
+                return Ok(Demand::Publish);
+            }
+        }
+    }
     ensure!(
         checkpoints.waiting.iter().all(|(arch, generation)| {
             inputs
@@ -378,6 +441,31 @@ pub(crate) async fn needed(
         "waiting for Yocto scheduler checkpoint for repository {id}"
     );
     Ok(Demand::Covered)
+}
+
+async fn previous_snapshot(
+    area: &PublishArea,
+    id: i64,
+    row: &PublishedRepo,
+) -> Result<(Option<SealedSnapshot>, Option<Archive>)> {
+    let Some(name) = &row.current_snapshot else {
+        return Ok((None, None));
+    };
+    let area = area.clone();
+    let name = name.parse()?;
+    let inputs = row.inputs.clone();
+    let digest = row.policy_digest.clone();
+    task::spawn_blocking(move || {
+        let snapshot = area.repository(id)?.snapshot(&name)?;
+        match Archive::read(&snapshot, &inputs, digest.as_ref(), false)? {
+            ArchiveOnDisk::Yocto(archive) => Ok((Some(snapshot), Some(archive))),
+            ArchiveOnDisk::Packages(bytes) => {
+                crate::select::manifest::Manifest::read(&bytes, &inputs, digest.as_ref())?;
+                Ok((None, None))
+            }
+        }
+    })
+    .await?
 }
 
 pub(crate) struct Selection {
@@ -391,6 +479,7 @@ pub(crate) struct Selection {
 struct ArchSources {
     fresh: BTreeMap<MultibuildName, JobAttempt>,
     relocated: BTreeSet<String>,
+    feed: Option<Candidate>,
 }
 
 pub(crate) struct Fence {
@@ -401,7 +490,63 @@ pub(crate) struct Fence {
     old_inputs: PublishInputs,
     old_digest: Option<Sha256>,
     withdrawals: Vec<Withdrawal>,
+    feed_grants: FeedGrants,
     key: PolicyKey,
+}
+
+#[derive(Default)]
+struct FeedGrants {
+    observed: BTreeMap<ProjectName, bool>,
+}
+
+impl FeedGrants {
+    async fn visible(
+        conn: &mut PgConnection,
+        composition: i64,
+        name: &ProjectName,
+    ) -> Result<bool> {
+        let Some(project) = PgProjects.get_by_name(conn, name).await? else {
+            return Ok(false);
+        };
+        Ok(projects::can_consume(conn, composition, project.id).await?)
+    }
+
+    async fn allows(
+        &mut self,
+        conn: &mut PgConnection,
+        composition: i64,
+        sources: BTreeSet<ProjectName>,
+    ) -> Result<bool> {
+        for name in sources {
+            let visible = match self.observed.entry(name) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let visible = Self::visible(conn, composition, entry.key()).await?;
+                    *entry.insert(visible)
+                }
+            };
+            if !visible {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn recheck(&self, tx: &mut PgTransaction<'_>, composition: i64) -> Result<()> {
+        for (name, &visible) in &self.observed {
+            if let Some(project) = PgProjects.get_by_name(tx, name).await? {
+                match PgProjects.lock(tx, project.id).await {
+                    Ok(_) | Err(ProjectError::NotFound) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            ensure!(
+                Self::visible(tx, composition, name).await? == visible,
+                RoundInvalidated("Yocto feed source domain grant changed")
+            );
+        }
+        Ok(())
+    }
 }
 
 pub(crate) async fn capture(
@@ -417,25 +562,7 @@ pub(crate) async fn capture(
         .ok_or(RoundInvalidated("missing active Yocto signing key"))?;
     let checkpoints = Checkpoints::load(conn, id, &repo, &composition, Some(&key), true).await?;
     let withdrawals = PgPublishWithdrawals.list(conn, id, None).await?;
-    let (previous, old) = if let Some(name) = &row.current_snapshot {
-        let area = area.clone();
-        let name = name.parse()?;
-        let inputs = row.inputs.clone();
-        let digest = row.policy_digest.clone();
-        task::spawn_blocking(move || -> Result<_> {
-            let snapshot = area.repository(id)?.snapshot(&name)?;
-            match Archive::read(&snapshot, &inputs, digest.as_ref(), false)? {
-                ArchiveOnDisk::Yocto(archive) => Ok((Some(snapshot), Some(archive))),
-                ArchiveOnDisk::Packages(bytes) => {
-                    crate::select::manifest::Manifest::read(&bytes, &inputs, digest.as_ref())?;
-                    Ok((None, None))
-                }
-            }
-        })
-        .await??
-    } else {
-        (None, None)
-    };
+    let (previous, old) = previous_snapshot(area, id, &row).await?;
     ensure!(
         !checkpoints.arches.is_empty() || old.is_some(),
         "no finished Yocto architecture ready for publication"
@@ -445,17 +572,35 @@ pub(crate) async fn capture(
     let mut arches = BTreeMap::new();
     let mut sources = BTreeMap::new();
     let mut stamps = BTreeMap::new();
+    let mut feed_grants = FeedGrants::default();
     let mut ready = checkpoints.arches;
     let domain_id = composition.project.domain_id;
     let mut old = old.filter(|old| old.domain_id == domain_id);
     if let Some(config) = composition.configured(&repo) {
+        let format = feed_format(config);
         for arch in &repo.architectures {
             if !live_publish(&repo, arch, &[]) {
                 continue;
             }
             let previous_generation = row.inputs.get(arch).copied();
-            let old_arch = old.as_mut().and_then(|old| old.arches.remove(arch));
+            let mut old_arch = old.as_mut().and_then(|old| old.arches.remove(arch));
             let old_policy = old.as_mut().and_then(|old| old.policies.remove(arch));
+            if let Some(manifest) = &mut old_arch {
+                manifest.feed = manifest.feed.take().filter(|feed| {
+                    Some(feed.format) == format
+                        && manifest
+                            .key_fingerprint
+                            .eq_ignore_ascii_case(&key.fingerprint)
+                        && !feed_withdrawn(&withdrawals, arch, feed)
+                });
+                if let Some(feed) = &manifest.feed
+                    && !feed_grants
+                        .allows(conn, repo.project_id, feed.source_projects()?)
+                        .await?
+                {
+                    manifest.feed = None;
+                }
+            }
             if let Some(ready) = ready.remove(arch) {
                 let checkpoint = ready.checkpoint;
                 stamps.insert(arch.clone(), ready.stamp);
@@ -470,15 +615,25 @@ pub(crate) async fn capture(
                 {
                     let generation = checkpoint.input_generation;
                     let policy = checkpoint.policy_digest.clone();
-                    let (manifest, arch_sources) = capture_arch(
+                    let (manifest, mut arch_sources) = capture_arch(
                         conn,
-                        arch,
+                        &BuildTarget {
+                            repository_id: id,
+                            arch: arch.clone(),
+                        },
                         checkpoint,
-                        old_arch.as_ref().zip(previous_generation),
+                        old_arch.zip(previous_generation),
                         &withdrawals,
                         &key,
                     )
                     .await?;
+                    if let Some(feed) = &arch_sources.feed
+                        && !feed_grants
+                            .allows(conn, repo.project_id, feed.source_projects()?)
+                            .await?
+                    {
+                        arch_sources.feed = None;
+                    }
                     sources.insert(arch.clone(), arch_sources);
                     inputs.insert(arch.clone(), generation);
                     policies.insert(arch.clone(), policy);
@@ -523,6 +678,7 @@ pub(crate) async fn capture(
             old_inputs: row.inputs,
             old_digest: row.policy_digest,
             withdrawals,
+            feed_grants,
             key: key.clone(),
         },
         key,
@@ -542,6 +698,54 @@ fn withdrawn(
     })
 }
 
+fn feed_withdrawn(withdrawals: &[Withdrawal], arch: &Arch, feed: &Feed) -> bool {
+    withdrawn(withdrawals, arch, feed.generation, None)
+        || feed
+            .origins
+            .keys()
+            .any(|unit| withdrawn(withdrawals, arch, feed.generation, Some(unit)))
+}
+
+async fn eligible_feed(
+    conn: &mut PgConnection,
+    target: &BuildTarget,
+    feed: &CheckpointFeed,
+    generation: i64,
+    withdrawals: &[Withdrawal],
+) -> Result<bool> {
+    if !feed.complete || withdrawn(withdrawals, &target.arch, generation, None) {
+        return Ok(false);
+    }
+    let mut generations = BTreeMap::new();
+    for withdrawal in withdrawals.iter().filter(|w| w.arch == target.arch) {
+        let affected = feed.units.iter().filter(|(unit, _)| {
+            withdrawal
+                .package_name
+                .as_ref()
+                .is_none_or(|name| name == *unit)
+        });
+        for (_, unit) in affected {
+            let origin = unit
+                .origin
+                .as_ref()
+                .context("missing completed feed origin")?;
+            let built = match generations.entry(origin.plan_id) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let plan = views::plan(conn, target, views::PlanRef::Id(origin.plan_id))
+                        .await?
+                        .context("missing feed origin plan")?;
+                    *entry.insert(plan.generation)
+                }
+            };
+            if built <= withdrawal.full_generation {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn trim_contexts(manifest: &mut ArchManifest) {
     let mut used = BTreeSet::from([&manifest.context.digest]);
     used.extend(manifest.targets.values().filter_map(|target| {
@@ -556,19 +760,28 @@ fn trim_contexts(manifest: &mut ArchManifest) {
 
 async fn capture_arch(
     conn: &mut PgConnection,
-    arch: &Arch,
+    build: &BuildTarget,
     checkpoint: Checkpoint,
-    previous: Option<(&ArchManifest, i64)>,
+    previous: Option<(ArchManifest, i64)>,
     withdrawals: &[Withdrawal],
     key: &PolicyKey,
 ) -> Result<(ArchManifest, ArchSources)> {
+    let arch = &build.arch;
     let Checkpoint {
         context,
         mut contexts,
         targets,
         input_generation,
+        feed,
         ..
     } = checkpoint;
+    let feed = if let Some(feed) = feed
+        && eligible_feed(conn, build, &feed, input_generation, withdrawals).await?
+    {
+        Some(feed.capture(conn, input_generation, &contexts).await?)
+    } else {
+        None
+    };
     let mut out = BTreeMap::<String, PublishedTarget>::new();
     let mut fresh = BTreeMap::<MultibuildName, (String, JobAttempt)>::new();
     for (name, mut target) in targets {
@@ -613,11 +826,11 @@ async fn capture_arch(
                 .then(|| sbom(release))
                 .flatten();
             (false, format, artifacts)
-        } else if let Some((old, generation)) = previous
+        } else if let Some((old, generation)) = &previous
             && unit.is_some()
             && let Some(prior) = old.targets.get(&name)
             && let Some(served) = prior.served_unit()
-            && !withdrawn(withdrawals, arch, generation, Some(served))
+            && !withdrawn(withdrawals, arch, *generation, Some(served))
             && let Some(origin) = &prior.target.origin
         {
             let context = &old.contexts[&origin.context_digest];
@@ -681,11 +894,16 @@ async fn capture_arch(
             }
         }
     }
+    let (old_feed, feed_watermarks) = previous
+        .map(|(old, _)| (old.feed, old.feed_watermarks))
+        .unwrap_or_default();
     let mut manifest = ArchManifest {
         context,
         contexts,
         targets: out,
         key_fingerprint: key.fingerprint.clone(),
+        feed: old_feed,
+        feed_watermarks,
     };
     trim_contexts(&mut manifest);
     Ok((
@@ -696,6 +914,7 @@ async fn capture_arch(
                 .map(|(unit, (_, job))| (unit, job))
                 .collect(),
             relocated,
+            feed,
         },
     ))
 }
@@ -735,6 +954,7 @@ impl Fence {
             withdrawals == self.withdrawals,
             RoundInvalidated("Yocto withdrawals changed")
         );
+        self.feed_grants.recheck(tx, self.repo.project_id).await?;
         let latest =
             Checkpoints::load(tx, id, &self.repo, &self.composition, Some(&self.key), true).await?;
         ensure!(
@@ -751,13 +971,14 @@ impl Fence {
 
 impl Selection {
     pub(crate) fn link(
-        self,
+        mut self,
         area: &PublishArea,
         id: i64,
         directory: &StagedSnapshot,
     ) -> Result<LinkedSelection> {
         self.archive.validate()?;
-        for (arch, manifest) in &self.archive.arches {
+        let mut feeds = BTreeMap::new();
+        for (arch, manifest) in &mut self.archive.arches {
             let mut readers = BTreeMap::new();
             let sources = self.sources.get(arch);
             for (file, unit, origin) in arch_files(arch, manifest)?.into_values() {
@@ -803,12 +1024,30 @@ impl Selection {
                     }
                 }
             }
+            if let Some(candidate) = self
+                .sources
+                .get_mut(arch)
+                .and_then(|source| source.feed.take())
+            {
+                let (feed, prepared) =
+                    candidate.stage(area, id, directory, arch, &mut manifest.feed_watermarks)?;
+                manifest.feed = Some(feed);
+                feeds.insert(arch.clone(), prepared);
+            } else if let Some(feed) = &manifest.feed {
+                feed.carry(
+                    arch,
+                    directory,
+                    self.previous
+                        .as_ref()
+                        .context("missing carried Yocto feed snapshot")?,
+                )?;
+            }
         }
-        directory.write_manifest(&serde_json::to_vec(&self.archive)?)?;
         let served_empty = self.archive.arches.values().all(|arch| {
             arch.targets
                 .values()
                 .all(|target| target.artifacts.is_empty())
+                && arch.feed.as_ref().is_none_or(|feed| feed.files.is_empty())
         });
         let applied = self
             .fence
@@ -821,18 +1060,12 @@ impl Selection {
                 seq: w.seq,
             })
             .collect();
-        let Archive {
-            inputs,
-            policy_digest,
-            arches,
-            ..
-        } = self.archive;
         Ok(LinkedSelection {
-            inputs,
-            policy_digest: Some(policy_digest),
+            inputs: self.archive.inputs.clone(),
+            policy_digest: Some(self.archive.policy_digest.clone()),
             format: RepoFormat::Yocto,
             metadata: None,
-            yocto: Some(super::Publication { arches }),
+            yocto: Some(StagedPublication::new(self.archive, feeds)),
             applied,
             served_empty,
             signing_key: Some(self.key),

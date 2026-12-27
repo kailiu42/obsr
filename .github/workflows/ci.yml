@@ -30,8 +30,10 @@ jobs:
       proto: ${{ steps.plan.outputs.proto }}
       kani: ${{ steps.plan.outputs.kani }}
       fuzz: ${{ steps.plan.outputs.fuzz }}
+      rust_tests: ${{ steps.plan.outputs.rust_tests }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &merge-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -85,8 +87,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --features "$CI_TEST_FEATURES" -- -D warnings
 
   test-api:
+    needs: changes
+    if: &run-full-tests ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust_tests != 'false') }}
     runs-on: &test-runner ubuntu-24.04
     env: &test-env
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
       OBSR_REQUIRE_CREATEREPO_C: '1'
       OBSR_REQUIRE_XMLLINT: '1'
       PROPTEST_RNG_SEED: '1'
@@ -115,6 +121,8 @@ jobs:
           cargo test --locked -p obsr-api --test mcp bridge::dual_endpoint_binary -- --ignored --exact
 
   test-backend:
+    needs: changes
+    if: *run-full-tests
     runs-on: *test-runner
     env: *test-env
     steps:
@@ -125,10 +133,41 @@ jobs:
       - *test-images
       # The workspace run also enabled this feature via API dev-dependencies.
       - run: >-
-          cargo test --locked -p obsr-backend -p obsr-backend-server -p obsr-db
+          cargo test --locked -p obsr-backend -p obsr-backend-server
           --features obsr-backend/testing
 
+  test-db:
+    needs: changes
+    if: *run-full-tests
+    runs-on: *test-runner
+    env: *test-env
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-deps
+      - *test-cache
+      - *test-images
+      # Both features were unified into the former backend + DB shard.
+      - run: cargo test --locked -p obsr-db --features obsr-db/testing,obsr-db/redis
+
+  test-storage:
+    needs: changes
+    if: *run-full-tests
+    runs-on: *test-runner
+    env: *test-env
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-deps
+      - *test-cache
+      - *test-images
+      - run: >-
+          cargo test --locked -p obsr-source -p obsr-scheduler -p obsr-publisher
+          --features "$CI_TEST_FEATURES,obsr-source/testing"
+
   test-rest:
+    needs: changes
+    if: *run-full-tests
     runs-on: *test-runner
     env: *test-env
     steps:
@@ -141,29 +180,66 @@ jobs:
       - name: Self-test image pulls
         run: bash .github/scripts/pull-test-images-test.sh
       - *test-images
-      # Keep source's workspace test feature after excluding API and backend.
+      # The former rest shard also enabled buildinfo through obsr-scheduler.
       - run: >-
           cargo test --locked --workspace
           --exclude obsr-api --exclude obsr-backend --exclude obsr-backend-server --exclude obsr-db
-          --features "$CI_TEST_FEATURES,obsr-source/testing"
+          --exclude obsr-source --exclude obsr-scheduler --exclude obsr-publisher
+          --features obsr-storage-client/buildinfo
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
       - run: cargo run -p obsr-compat-qa --locked -- mcp inventory
+
+  test-ui-contracts:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.rust_tests == 'false' }}
+    runs-on: *test-runner
+    env: *test-env
+    steps:
+      - *merge-checkout
+      - name: Check for frontend files included in Rust contracts
+        id: contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          diff=$(mktemp)
+          trap 'rm -f "$diff"' EXIT
+          git diff --name-only --no-renames -z HEAD^1 HEAD -- > "$diff"
+          openapi=false
+          headers=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              webui/openapi/ui-api-v1.json) openapi=true ;;
+              webui/security-headers.json) headers=true ;;
+            esac
+          done < "$diff"
+          printf 'openapi=%s\nheaders=%s\n' "$openapi" "$headers" >> "$GITHUB_OUTPUT"
+      - name: Install Rust contract test tools
+        if: &has-ui-contract steps.contracts.outputs.openapi == 'true' || steps.contracts.outputs.headers == 'true'
+        run: |
+          rustup toolchain install
+          bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: *has-ui-contract
+      - run: cargo test --locked -p obsr-api --test openapi
+        if: steps.contracts.outputs.openapi == 'true'
+      - run: cargo test --locked -p obsr-webui
+        if: steps.contracts.outputs.headers == 'true'
 
   test:
     name: test
     if: ${{ always() }}
-    needs: [test-api, test-backend, test-rest]
+    needs: [changes, test-api, test-backend, test-db, test-storage, test-rest, test-ui-contracts]
     runs-on: *test-runner
     steps:
-      - name: Require every test shard to pass
+      - *test-checkout
+      - name: Self-test the shard result gate
+        run: bash .github/scripts/test-gate-test.sh
+      - name: Require the selected test shards to pass
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           SHARD_RESULTS: ${{ toJSON(needs) }}
-        run: |
-          jq -e '
-            keys == ["test-api", "test-backend", "test-rest"] and
-            all(.[]; .result == "success")
-          ' <<< "$SHARD_RESULTS"
+        run: jq -e --arg event "$EVENT_NAME" -f .github/scripts/test-gate.jq <<< "$SHARD_RESULTS"
 
   kani:
     needs: changes

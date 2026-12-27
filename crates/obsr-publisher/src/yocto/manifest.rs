@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256 as Hasher};
 
 use crate::policy::PolicyKey;
 
+use super::feed::{CheckpointFeed, Feed, Watermarks};
+
 const MANIFEST: &str = "build-manifest.json";
 const CHECKSUMS: &str = "sha256sums";
 const SIGNATURE: &str = "sha256sums.asc";
@@ -28,6 +30,8 @@ pub(super) struct Checkpoint {
     pub(super) context: ContextSummary,
     pub(super) contexts: BTreeMap<Sha256, ContextSummary>,
     pub(super) targets: BTreeMap<String, Target>,
+    #[serde(default)]
+    pub(super) feed: Option<CheckpointFeed>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -72,6 +76,10 @@ pub(super) struct ArchManifest {
     pub(super) contexts: BTreeMap<Sha256, ContextSummary>,
     pub(super) targets: BTreeMap<String, PublishedTarget>,
     pub(super) key_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) feed: Option<Feed>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) feed_watermarks: Watermarks,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -186,6 +194,8 @@ struct BuildManifest<'a> {
     context: &'a ContextSummary,
     contexts: &'a BTreeMap<Sha256, ContextSummary>,
     targets: &'a BTreeMap<String, PublishedTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feed: Option<&'a Feed>,
     signing: Signing<'a>,
 }
 
@@ -219,6 +229,7 @@ fn write_arch(dir: &Path, manifest: &ArchManifest) -> Result<()> {
             context: &manifest.context,
             contexts: &manifest.contexts,
             targets: &manifest.targets,
+            feed: manifest.feed.as_ref(),
             signing: Signing {
                 key_fingerprint: &manifest.key_fingerprint,
                 checksums: CHECKSUMS,
@@ -249,6 +260,15 @@ fn write_arch(dir: &Path, manifest: &ArchManifest) -> Result<()> {
     let mut checksums = BufWriter::new(File::create_new(dir.join(CHECKSUMS))?);
     for (path, digest) in hashes {
         writeln!(checksums, "{digest}  {path}")?;
+    }
+    if let Some(feed) = &manifest.feed {
+        for file in &feed.files {
+            writeln!(
+                checksums,
+                "{}  feed/{}/{}",
+                file.sha256, file.package_arch, file.relative
+            )?;
+        }
     }
     checksums.flush()?;
     Ok(())

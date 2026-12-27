@@ -20,8 +20,9 @@ use crate::{
 };
 
 use super::{
-    MANIFEST, PrpDir, PublishArea, PublishedPath, SnapshotName, TREE, ensure_directory,
-    path::debian_build_binary_parts,
+    MANIFEST, PrpDir, PublishArea, PublishedFormat, PublishedKind, PublishedPath, SnapshotName,
+    TREE, ensure_directory,
+    path::{debian_build_binary_parts, yocto_build_location},
 };
 
 /// A pinned, read-only package directory from the current build view.
@@ -200,10 +201,29 @@ impl BuildReader {
     ///
     /// # Errors
     ///
-    /// Fails if the artifact is missing, is not a regular file, or crosses a filesystem.
+    /// Fails if the path lacks a build location, or if the build entry is missing,
+    /// is not a regular file, or crosses a filesystem.
     pub fn open_artifact(&self, path: &PublishedPath) -> Result<File, StoreError> {
+        self.open_build_location(path.build_location()?)
+    }
+
+    /// Opens a Yocto deployment file by its original build-relative path.
+    ///
+    /// The caller must verify the Yocto job marker before opening artifacts.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the path is invalid, missing, is not a regular file, or crosses
+    /// a filesystem.
+    pub fn open_yocto_artifact(&self, relative: &str) -> Result<File, StoreError> {
+        self.open_build_location(yocto_build_location(relative)?)
+    }
+
+    fn open_build_location(
+        &self,
+        (parent, name): (Option<&str>, &str),
+    ) -> Result<File, StoreError> {
         let device = self.area.0.device;
-        let (parent, name) = path.build_location();
         let dir = open_artifact_parent(&self.dir, parent, device)?;
         open_regular(dir.as_ref().unwrap_or(&self.dir), name, device)
     }
@@ -362,11 +382,49 @@ impl StagedSnapshot {
     ///
     /// # Errors
     ///
-    /// Fails for a different volume, missing or unsafe entries, a size mismatch,
-    /// an existing destination, or a filesystem error.
+    /// Fails when the path does not identify a build source, for a different volume,
+    /// missing or unsafe entries, a size mismatch, an existing destination, or a
+    /// filesystem error.
     pub fn link_build(
         &self,
         source: &BuildReader,
+        path: &PublishedPath,
+        size: u64,
+    ) -> Result<File, StoreError> {
+        self.link_build_location(source, path.build_location()?, path, size)
+    }
+
+    /// Links a checked Yocto build artifact into its native feed without renaming it.
+    ///
+    /// The caller must verify the Yocto job marker and verify the hash of the
+    /// returned pinned file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source path is invalid, the destination is not a Yocto feed
+    /// package with the matching basename, the size differs, or the link cannot
+    /// safely be created.
+    pub fn link_yocto_feed(
+        &self,
+        source: &BuildReader,
+        relative: &str,
+        path: &PublishedPath,
+        size: u64,
+    ) -> Result<File, StoreError> {
+        let location = yocto_build_location(relative)?;
+        if path.format() != PublishedFormat::Yocto
+            || path.kind() != PublishedKind::Package
+            || path.filename() != location.1
+        {
+            return Err(StoreError::InvalidPath);
+        }
+        self.link_build_location(source, location, path, size)
+    }
+
+    fn link_build_location(
+        &self,
+        source: &BuildReader,
+        location: (Option<&str>, &str),
         path: &PublishedPath,
         size: u64,
     ) -> Result<File, StoreError> {
@@ -377,7 +435,7 @@ impl StagedSnapshot {
         {
             return Err(StoreError::CrossDevice);
         }
-        self.link(&source.dir, path.build_location(), path, size)
+        self.link(&source.dir, location, path, size)
     }
 
     /// Carries over an artifact at the same typed path from an earlier snapshot.

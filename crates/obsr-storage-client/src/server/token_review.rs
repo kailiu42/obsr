@@ -478,30 +478,54 @@ mod tests {
     ) {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().expect("credential directory");
-        let verifier = verifier(&server, &dir, Limits::DEFAULT).await;
+        let verifier = verifier(
+            &server,
+            &dir,
+            Limits {
+                max_in_flight: 1,
+                ..Limits::DEFAULT
+            },
+        )
+        .await;
         Mock::given(matchers::method("POST"))
             .respond_with(response)
             .expect(if retry { 2 } else { 1 })
             .mount(&server)
             .await;
 
-        // Drive every caller to its first suspension before letting any review finish.
-        let mut burst = std::pin::pin!(join_all((0..64).map(|_| verifier.verify("same-token"))));
-        assert!(poll!(&mut burst).is_pending());
-        for result in burst.await {
-            assert_eq!(result, outcome);
-        }
-        assert!(
+        let flight_count = || {
             verifier
                 .inner
                 .state
                 .lock()
                 .expect("review state")
                 .flights
-                .is_empty()
+                .len()
+        };
+        // Hold the only permit until every caller has joined the same flight.
+        let permit = verifier.inner.permits.try_acquire().expect("review permit");
+        let mut burst: [_; 64] = std::array::from_fn(|_| verifier.verify("same-token"));
+        for future in &mut burst {
+            assert!(poll!(future.as_mut()).is_pending());
+        }
+        assert_eq!(flight_count(), 1);
+        drop(permit);
+
+        for result in join_all(burst).await {
+            assert_eq!(result, outcome);
+        }
+        assert_eq!(flight_count(), 0);
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .expect("request recording enabled")
+                .len(),
+            1
         );
         if retry {
             assert_eq!(verifier.verify("same-token").await, outcome);
+            assert_eq!(flight_count(), 0);
         }
     }
 

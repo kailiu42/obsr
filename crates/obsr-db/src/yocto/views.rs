@@ -12,7 +12,8 @@ mod waves;
 
 pub use consumers::{ConsumerCursor, ConsumerMatch, LayerConsumer, layer_consumers};
 pub use history::{
-    HistoryCursor, HistoryProvenance, HistorySource, HistorySources, UnitHistoryRow, unit_history,
+    HistoryCursor, HistoryProvenance, HistorySource, HistorySources, UnitAttemptHistory,
+    UnitAttemptStatus, UnitHistoryRow, unit_attempt_history, unit_history,
 };
 pub use units::{RootGroup, UnitDetail, UnitFilter, UnitRow, root_groups, unit, units};
 pub use waves::{

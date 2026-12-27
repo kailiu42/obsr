@@ -1,32 +1,14 @@
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 
-use anyhow::Context as _;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_storage_client::sign::openpgp::{Detached, SigParams};
-use obsr_storage_client::sign::rpm::{RpmHeaders, format, header_signature};
-use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
-use pgp::crypto::hash::HashAlgorithm;
-use pgp::crypto::public_key::PublicKeyAlgorithm;
-use pgp::packet::{Packet, PacketParser, SignatureType, SignatureVersion};
-use rpm::{
-    Header, HeaderEntry, IndexData, IndexSignatureTag as Tag, LEAD_SIZE, PackageMetadata,
-    RpmFormat, SignatureHeaderBuilder,
-};
+use obsr_storage_client::sign::rpm::RpmHeaders;
 
 use super::steps::StepError;
 
-const LEGACY_PAYLOAD_TAGS: [Tag; 3] = [
-    Tag::RPMSIGTAG_MD5,
-    Tag::RPMSIGTAG_PAYLOADSIZE,
-    Tag::RPMSIGTAG_LONGARCHIVESIZE,
-];
-
 #[derive(Debug)]
 pub(super) struct RpmFile {
-    lead: [u8; LEAD_SIZE as usize],
-    metadata: PackageMetadata,
-    pub(super) header: Vec<u8>,
+    pub(super) headers: RpmHeaders,
     pub(super) payload: File,
 }
 
@@ -42,167 +24,38 @@ pub(super) struct RpmIdentity<'a> {
 
 impl RpmFile {
     pub(super) fn read(mut file: File, file_len: u64) -> Result<Self, StepError> {
-        let RpmHeaders {
-            lead,
-            metadata,
-            header,
-        } = RpmHeaders::read(&mut file, file_len).map_err(read_error)?;
         Ok(Self {
-            lead,
-            metadata,
-            header,
+            headers: RpmHeaders::read(&mut file, file_len).map_err(read_error)?,
             payload: file,
         })
     }
 
     pub(super) fn build_time(&self) -> Result<u64, StepError> {
-        self.metadata
+        self.headers
+            .metadata
             .get_build_time()
             .map_err(|_| StepError::permanent("RPM header has no valid build time"))
     }
 
     pub(super) fn identity(&self) -> Result<RpmIdentity<'_>, StepError> {
-        let rpm = &self.metadata;
+        let rpm = &self.headers.metadata;
         let invalid = |_| StepError::permanent("invalid RPM identity in pesign result");
-        let epoch = match rpm.get_epoch() {
-            Ok(value) => value,
-            Err(rpm::Error::TagNotFound(_)) => 0,
-            Err(error) => return Err(invalid(error)),
-        };
         Ok(RpmIdentity {
             name: rpm.get_name().map_err(invalid)?,
-            epoch,
+            epoch: self.headers.epoch().map_err(invalid)?,
             version: rpm.get_version().map_err(invalid)?,
             release: rpm.get_release().map_err(invalid)?,
             arch: rpm.get_arch().map_err(invalid)?,
-            source: rpm.is_source_package(),
+            source: self.headers.is_source_package(),
         })
     }
 
     pub(super) fn already_signed(&self, key: &Detached<SigParams>, created: u32) -> bool {
-        header_signature(&self.metadata)
-            .is_some_and(|signature| verifies(&signature, key.public_key(), created, &self.header))
+        self.headers.verifies_signature(key.public_key(), created)
     }
 
     pub(super) fn signed_prefix(&mut self, signature: Vec<u8>) -> Result<Vec<u8>, StepError> {
-        validate_signature(&signature)?;
-        let format = format(&self.metadata);
-        let builder =
-            SignatureHeaderBuilder::from_existing(&self.metadata.signature).map_err(|error| {
-                StepError::permanent(format!("cannot read old RPM signature header: {error}"))
-            })?;
-        let unsigned = builder
-            .format(format)
-            .clear_signatures()
-            .calculate_digests(&self.header)
-            .build()
-            .context("building RPM signature header")
-            .map_err(StepError::retry)?;
-        self.metadata.signature =
-            signature_header(unsigned, &self.metadata.signature, format, signature)?;
-        let prefix_len = self.metadata.get_package_segment_offsets().header as usize;
-        let mut writer = PrefixWriter {
-            bytes: Vec::with_capacity(prefix_len),
-            len: prefix_len,
-        };
-        self.metadata
-            .write(&mut writer)
-            .context("encoding RPM signature header")
-            .map_err(StepError::retry)?;
-        writer.bytes[..self.lead.len()].copy_from_slice(&self.lead);
-        Ok(writer.bytes)
-    }
-}
-
-fn validate_signature(bytes: &[u8]) -> Result<(), StepError> {
-    let mut packets = PacketParser::new(bytes);
-    if let Some(Ok(Packet::Signature(sig))) = packets.next()
-        && packets.into_inner().is_empty()
-        && sig.version() == SignatureVersion::V4
-        && sig.typ() == Some(SignatureType::Binary)
-        && sig.hash_alg() == Some(HashAlgorithm::Sha256)
-        && sig
-            .config()
-            .is_some_and(|config| config.pub_alg == PublicKeyAlgorithm::RSA)
-    {
-        return Ok(());
-    }
-    Err(StepError::permanent(
-        "expected one v4 binary RSA/SHA-256 signature",
-    ))
-}
-
-fn signature_header(
-    unsigned: Header<Tag>,
-    original: &Header<Tag>,
-    format: RpmFormat,
-    signature: Vec<u8>,
-) -> Result<Header<Tag>, StepError> {
-    let openpgp = HeaderEntry::new(
-        Tag::RPMSIGTAG_OPENPGP.into(),
-        IndexData::StringArray(vec![STANDARD.encode(&signature)]),
-    );
-    let rsa = (format == RpmFormat::V4)
-        .then(|| HeaderEntry::new(Tag::RPMSIGTAG_RSA.into(), IndexData::Bin(signature)));
-    // Header and payload bytes are unchanged. Keep legacy integrity metadata for packages
-    // predating the payload digest in the main header; the builder drops these tags.
-    let preserved = LEGACY_PAYLOAD_TAGS.into_iter().filter_map(|tag| {
-        original
-            .entry(tag)
-            .ok()
-            .map(|data| HeaderEntry::new(tag.into(), data))
-    });
-    let entries = unsigned
-        .get_all_entries()
-        .context("reading rebuilt RPM tags")
-        .map_err(StepError::retry)?;
-    Ok(Header::from_entries(
-        entries
-            .into_iter()
-            .filter(|(tag, _)| *tag != u32::from(Tag::HEADER_SIGNATURES))
-            .map(|(tag, data)| HeaderEntry::new(tag, data))
-            .chain(preserved)
-            .chain([openpgp])
-            .chain(rsa),
-        Tag::HEADER_SIGNATURES,
-    ))
-}
-
-pub(super) fn verifies(bytes: &[u8], key: &SignedPublicKey, created: u32, data: &[u8]) -> bool {
-    let Ok(mut packets) = DetachedSignature::from_bytes_many(bytes) else {
-        return false;
-    };
-    let Some(Ok(detached)) = packets.next() else {
-        return false;
-    };
-    detached.signature.version() == SignatureVersion::V4
-        && detached.signature.typ() == Some(SignatureType::Binary)
-        && detached.signature.hash_alg() == Some(HashAlgorithm::Sha256)
-        && detached
-            .signature
-            .created()
-            .is_some_and(|time| time.as_secs() == created)
-        && packets.next().is_none()
-        && detached.verify(&key.primary_key, data).is_ok()
-}
-
-// The RPM crate exposes the aligned signature header through PackageMetadata::write only.
-// Drop its re-serialized main header: the original bytes are the ones we verified and sign.
-struct PrefixWriter {
-    bytes: Vec<u8>,
-    len: usize,
-}
-
-impl Write for PrefixWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let available = self.len - self.bytes.len();
-        self.bytes
-            .extend_from_slice(&bytes[..bytes.len().min(available)]);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.headers.signed_prefix(signature).map_err(read_error)
     }
 }
 
@@ -216,13 +69,18 @@ fn read_error(error: io::Error) -> StepError {
 
 #[cfg(test)]
 mod tests {
-    use rpm::IndexTag;
-    use std::io::{Read as _, Seek as _};
+    use std::io::{Read as _, Seek as _, Write as _};
 
     use obsr_storage_client::sign::proto::SignatureType as WireType;
+    use obsr_storage_client::sign::rpm::verifies;
     use obsr_storage_client::sign::testing::TestSigner;
+    use pgp::composed::{Deserializable as _, SignedPublicKey};
     use proptest::prelude::*;
     use proptest::test_runner::{Config, TestRunner};
+    use rpm::{
+        Header, HeaderEntry, IndexSignatureTag as Tag, IndexTag, LEAD_SIZE, PackageMetadata,
+        RpmFormat, SignatureHeaderBuilder,
+    };
 
     use super::*;
 
@@ -270,12 +128,13 @@ mod tests {
     #[test]
     fn v6_writes_only_the_modern_signature() -> anyhow::Result<()> {
         let mut rpm = fixture("fixture-1")?;
-        rpm.metadata.signature = SignatureHeaderBuilder::new()
+        rpm.headers.metadata.signature = SignatureHeaderBuilder::new()
             .format(RpmFormat::V6)
-            .calculate_digests(&rpm.header)
+            .calculate_digests(&rpm.headers.header)
             .build()?;
         let prefix = rpm.signed_prefix(SIGNATURE.to_vec())?;
-        let rebuilt = PackageMetadata::parse(&mut prefix.as_slice().chain(rpm.header.as_slice()))?;
+        let rebuilt =
+            PackageMetadata::parse(&mut prefix.as_slice().chain(rpm.headers.header.as_slice()))?;
         assert!(rebuilt.signature.entry_is_present(Tag::RPMSIGTAG_OPENPGP));
         assert!(!rebuilt.signature.entry_is_present(Tag::RPMSIGTAG_RSA));
         assert!(!rebuilt.signature.entry_is_present(Tag::RPMSIGTAG_SHA1));
@@ -288,7 +147,7 @@ mod tests {
     #[test]
     fn rejects_invalid_packets_before_replacing_signature_header() -> anyhow::Result<()> {
         let mut rpm = fixture("fixture-1")?;
-        let original = rpm.metadata.signature.get_all_entries()?;
+        let original = rpm.headers.metadata.signature.get_all_entries()?;
         let mut dsa = SIGNATURE.to_vec();
         dsa[4] = 17; // DSA has two MPIs.
         dsa.extend([0, 1, 1]);
@@ -306,7 +165,7 @@ mod tests {
                 rpm.signed_prefix(packet),
                 Err(StepError::Permanent(_))
             ));
-            assert_eq!(rpm.metadata.signature.get_all_entries()?, original);
+            assert_eq!(rpm.headers.metadata.signature.get_all_entries()?, original);
         }
         Ok(())
     }
@@ -375,16 +234,25 @@ mod tests {
         let key = client
             .prepare("Test", WireType::Binary, Some(created))
             .await?;
-        let signature = key.digest(&rpm.header)?.sign(&client).await?.to_binary()?;
+        let signature = key
+            .digest(&rpm.headers.header)?
+            .sign(&client)
+            .await?
+            .to_binary()?;
         let mut output = rpm.signed_prefix(signature)?;
-        output.extend_from_slice(&rpm.header);
+        output.extend_from_slice(&rpm.headers.header);
         rpm.payload.read_to_end(&mut output)?;
         let rebuilt = PackageMetadata::parse(&mut output.as_slice())?;
-        assert_eq!(rebuilt.header_bytes()?, rpm.header);
+        assert_eq!(rebuilt.header_bytes()?, rpm.headers.header);
         let (public, _) = SignedPublicKey::from_string(signer.public_key())?;
         let signatures = rebuilt.raw_signatures()?;
         assert_eq!(signatures.len(), 1);
-        assert!(verifies(&signatures[0], &public, created, &rpm.header));
+        assert!(verifies(
+            &signatures[0],
+            &public,
+            created,
+            &rpm.headers.header
+        ));
         Ok(())
     }
 
@@ -428,7 +296,7 @@ mod tests {
                 let len = input.metadata()?.len();
                 let mut rpm = RpmFile::read(input, len)?;
                 let mut output = rpm.signed_prefix(signature.clone())?;
-                output.extend_from_slice(&rpm.header);
+                output.extend_from_slice(&rpm.headers.header);
                 rpm.payload.read_to_end(&mut output)?;
                 prop_assert_eq!(&output[..lead.len()], &lead);
                 let rebuilt = PackageMetadata::parse(&mut output.as_slice())?;
@@ -444,7 +312,11 @@ mod tests {
                     .signature
                     .get_entry_data_as_binary(Tag::RPMSIGTAG_RSA)?;
                 prop_assert_eq!(legacy, signature.as_slice());
-                for tag in LEGACY_PAYLOAD_TAGS {
+                for tag in [
+                    Tag::RPMSIGTAG_MD5,
+                    Tag::RPMSIGTAG_PAYLOADSIZE,
+                    Tag::RPMSIGTAG_LONGARCHIVESIZE,
+                ] {
                     prop_assert_eq!(
                         rebuilt.signature.entry(tag).ok(),
                         original.signature.entry(tag).ok()

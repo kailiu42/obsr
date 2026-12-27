@@ -292,6 +292,83 @@ fn yocto_paths_preserve_deployment_directories_and_reject_unsafe_names() -> Test
 }
 
 #[test]
+fn yocto_feed_paths_are_scoped_by_build_and_package_architecture() -> TestResult {
+    let arch = "x86_64".parse()?;
+    for (relative, kind) in [
+        ("demo-1.0-r0.core2_64.rpm", PublishedKind::Package),
+        ("demo_1.0-r0_core2-64.ipk", PublishedKind::Package),
+        ("Packages", PublishedKind::YoctoArtifact),
+        ("Packages.gz", PublishedKind::YoctoArtifact),
+        ("Packages.sig", PublishedKind::Signature),
+        ("repodata/repomd.xml", PublishedKind::YoctoArtifact),
+        ("repodata/repomd.xml.asc", PublishedKind::Signature),
+        ("repodata/repomd.xml.key", PublishedKind::YoctoArtifact),
+        (
+            "repodata/updates/123abc-primary.xml.gz",
+            PublishedKind::YoctoArtifact,
+        ),
+    ] {
+        let path = PublishedPath::yocto_feed(&arch, "core2-64", relative)?;
+        assert_eq!(path.as_str(), format!("x86_64/feed/core2-64/{relative}"));
+        assert_eq!(path.filename(), relative.rsplit('/').next().unwrap());
+        assert_eq!(path.format(), PublishedFormat::Yocto);
+        assert_eq!(path.kind(), kind);
+    }
+
+    for package_arch in [
+        "",
+        ".",
+        "..",
+        "../all",
+        "core2/64",
+        r"core2\64",
+        "core2\n64",
+        "core2%2f64",
+        ".temp",
+        &"x".repeat(256),
+    ] {
+        assert!(
+            matches!(
+                PublishedPath::yocto_feed(&arch, package_arch, "Packages"),
+                Err(StoreError::InvalidPath)
+            ),
+            "{package_arch:?}"
+        );
+    }
+    for relative in [
+        "",
+        "/Packages",
+        "Packages/",
+        "Packages.asc",
+        "sample.deb",
+        ".rpm",
+        "repomd.xml",
+        "nested/demo.ipk",
+        "repodata",
+        "repodata/",
+        "repodata//primary.xml.gz",
+        "repodata/./repomd.xml",
+        "repodata/../Packages",
+        "repodata/.private/data.xml",
+        "repodata/a\nb.xml",
+        "repodata/a\0b.xml",
+        "repodata/%2e%2e/Packages",
+        r"repodata\repomd.xml",
+        &format!("repodata/{}x", "x/".repeat(31)),
+        &format!("repodata/{}x", format!("{}/", "x".repeat(255)).repeat(4)),
+    ] {
+        assert!(
+            matches!(
+                PublishedPath::yocto_feed(&arch, "all", relative),
+                Err(StoreError::InvalidPath)
+            ),
+            "{relative:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn debian_binary_remaps_preserve_suffixes_and_debug_classification() -> TestResult {
     use PublishedFormat::Debian;
     use PublishedKind::{Package, SourceOrDebug};
@@ -706,6 +783,88 @@ async fn nested_yocto_artifact_access_never_follows_parent_symlinks() -> TestRes
         second.link_snapshot(&sealed, &path, 4),
         Err(StoreError::UnexpectedEntry)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn yocto_feed_links_confined_build_packages_into_the_served_tree() -> TestResult {
+    let (root, volume, area) = initialize().await?;
+    let arch = "x86_64".parse()?;
+    let unit = "core-image-minimal".parse()?;
+    let filename = "demo-1.0-r0.core2_64.rpm";
+    let relative = format!("rpm/core2_64/{filename}");
+    let feed = PublishedPath::yocto_feed(&arch, "core2_64", filename)?;
+    let signed = PublishedPath::yocto_feed(&arch, "core2_64", "repodata/repomd.xml.asc")?;
+    let build = root.path().join("build/41/x86_64/core-image-minimal");
+    fs::create_dir_all(build.join("deploy/core2_64"))?;
+    fs::write(build.join(".job"), b"601/3/1")?;
+    fs::write(build.join("deploy/core2_64").join(filename), b"rpm")?;
+    symlink("deploy", build.join("rpm"))?;
+
+    let reader = area.build_package(REPO, &arch, &unit)?;
+    assert!(reader.matches_yocto_job(JobId::new(601), Attempt::new(3))?);
+    let repo = area.repository(REPO)?;
+    let name = FIRST.parse()?;
+    let stage = repo.stage(&name)?;
+    assert!(matches!(
+        reader.open_yocto_artifact(".job"),
+        Err(StoreError::InvalidPath)
+    ));
+    assert!(matches!(
+        reader.open_yocto_artifact(&relative),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert!(matches!(
+        stage.link_yocto_feed(&reader, &relative, &feed, 3),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    fs::remove_file(build.join("rpm"))?;
+    fs::rename(build.join("deploy"), build.join("rpm"))?;
+    let inode = reader.open_yocto_artifact(&relative)?.metadata()?.ino();
+    assert!(matches!(
+        stage.link_build(&reader, &feed, 3),
+        Err(StoreError::InvalidPath)
+    ));
+    assert!(matches!(
+        stage.link_yocto_feed(&reader, &relative, &feed, 4),
+        Err(StoreError::UnexpectedEntry)
+    ));
+
+    let arch_root = stage.tree_path().join("x86_64");
+    let outside = root.path().join("not-served");
+    fs::create_dir_all(&arch_root)?;
+    fs::create_dir(&outside)?;
+    symlink(&outside, arch_root.join("feed"))?;
+    assert!(matches!(
+        stage.link_yocto_feed(&reader, &relative, &feed, 3),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert!(fs::read_dir(&outside)?.next().is_none());
+    fs::remove_file(arch_root.join("feed"))?;
+    assert_eq!(
+        stage
+            .link_yocto_feed(&reader, &relative, &feed, 3)?
+            .metadata()?
+            .ino(),
+        inode
+    );
+    let metadata = stage.tree_path().join(signed.as_str());
+    fs::create_dir(metadata.parent().ok_or("expected a metadata directory")?)?;
+    fs::write(metadata, b"signature")?;
+    stage.write_manifest(b"not for downloads")?;
+    stage.seal()?;
+    repo.lock().await?.set_current(Some(&name))?;
+
+    let directory = "x86_64/feed/core2_64".parse()?;
+    let PublishedEntry::Directory(entries) = volume.open_published(REPO, Some(&directory)).await?
+    else {
+        return Err("expected the feed directory".into());
+    };
+    assert!(matches!(&entries[..], [package, repodata]
+            if package.name == filename && !package.directory && package.size == 3
+                && repodata.name == "repodata" && repodata.directory));
+    assert_eq!(download(&volume, feed.as_str()).await?.ino(), inode);
+    assert_eq!(download(&volume, signed.as_str()).await?.len(), 9);
     Ok(())
 }
 

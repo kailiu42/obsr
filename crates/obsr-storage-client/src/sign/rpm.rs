@@ -1,9 +1,23 @@
-//! Bounded RPM header parsing shared by shard signing and snapshot verification.
+//! Bounded RPM header parsing, signature replacement, and verification.
 
-use rpm::{IndexSignatureTag as Tag, IndexTag, LEAD_SIZE, PackageMetadata, RpmFormat};
 use std::borrow::Cow;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
+use pgp::crypto::hash::HashAlgorithm;
+use pgp::crypto::public_key::PublicKeyAlgorithm;
+use pgp::packet::{Packet, PacketParser, SignatureType, SignatureVersion};
+use rpm::{
+    Header, HeaderEntry, IndexData, IndexSignatureTag as Tag, IndexTag, LEAD_SIZE, PackageMetadata,
+    RpmFormat, SignatureHeaderBuilder,
+};
+
+const LEGACY_PAYLOAD_TAGS: [Tag; 3] = [
+    Tag::RPMSIGTAG_MD5,
+    Tag::RPMSIGTAG_PAYLOADSIZE,
+    Tag::RPMSIGTAG_LONGARCHIVESIZE,
+];
 const INDEX_HEADER_BYTES: usize = 16;
 const INDEX_ENTRY_BYTES: usize = 16;
 const RPM_HEADER_MAGIC: [u8; 4] = [0x8e, 0xad, 0xe8, 1];
@@ -66,6 +80,177 @@ impl RpmHeaders {
             metadata,
             header,
         })
+    }
+
+    /// Returns the package epoch, defaulting to zero only if the tag is absent.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid epoch tag.
+    pub fn epoch(&self) -> Result<u32, rpm::Error> {
+        match self.metadata.get_epoch() {
+            Err(rpm::Error::TagNotFound(_)) => Ok(0),
+            value => value,
+        }
+    }
+
+    /// Classifies a source RPM without allocating its potentially large directory table.
+    #[must_use]
+    pub fn is_source_package(&self) -> bool {
+        let header = &self.metadata.header;
+        if header.entry_is_present(IndexTag::RPMTAG_SOURCEPACKAGE) {
+            return true;
+        }
+        if header.entry_is_present(IndexTag::RPMTAG_SOURCERPM) {
+            return false;
+        }
+        // Older source RPMs put all files in one empty directory. Inspect
+        // its index and the first byte instead of decoding the string array.
+        let Some((intro, body)) = self.header.split_first_chunk::<INDEX_HEADER_BYTES>() else {
+            return false;
+        };
+        let len = (word(intro, 8) as usize).saturating_mul(INDEX_ENTRY_BYTES);
+        let Some((indexes, store)) = body.split_at_checked(len) else {
+            return false;
+        };
+        indexes
+            .as_chunks::<INDEX_ENTRY_BYTES>()
+            .0
+            .iter()
+            .find(|entry| word(*entry, 0) == u32::from(IndexTag::RPMTAG_DIRNAMES))
+            .is_some_and(|entry| {
+                matches!(word(entry, 4), 6 | 8 | 9)
+                    && word(entry, 12) == 1
+                    && store.get(word(entry, 8) as usize) == Some(&0)
+            })
+    }
+
+    /// Check the embedded signature against the expected key and signing time.
+    #[must_use]
+    pub fn verifies_signature(&self, key: &SignedPublicKey, created: u32) -> bool {
+        header_signature(&self.metadata)
+            .is_some_and(|signature| verifies(&signature, key, created, &self.header))
+    }
+
+    /// Installs the packet in the signature header and serializes the lead and
+    /// aligned signature header only. Append the original main header and payload.
+    ///
+    /// # Errors
+    /// Returns invalid data for an invalid packet or original signature header,
+    /// or an error if the replacement header cannot be encoded.
+    pub fn signed_prefix(&mut self, signature: Vec<u8>) -> io::Result<Vec<u8>> {
+        validate_signature(&signature)?;
+        let format = format(&self.metadata);
+        let builder = SignatureHeaderBuilder::from_existing(&self.metadata.signature)
+            .map_err(|error| malformed(format!("cannot read old RPM signature header: {error}")))?;
+        let unsigned = builder
+            .format(format)
+            .clear_signatures()
+            .calculate_digests(&self.header)
+            .build()
+            .map_err(|error| io::Error::other(format!("building RPM signature header: {error}")))?;
+        self.metadata.signature =
+            signature_header(unsigned, &self.metadata.signature, format, signature)?;
+        let prefix_len = self.metadata.get_package_segment_offsets().header as usize;
+        let mut writer = PrefixWriter {
+            bytes: Vec::with_capacity(prefix_len),
+            len: prefix_len,
+        };
+        self.metadata
+            .write(&mut writer)
+            .map_err(|error| io::Error::other(format!("encoding RPM signature header: {error}")))?;
+        writer.bytes[..self.lead.len()].copy_from_slice(&self.lead);
+        Ok(writer.bytes)
+    }
+}
+
+fn validate_signature(bytes: &[u8]) -> io::Result<()> {
+    let mut packets = PacketParser::new(bytes);
+    if let Some(Ok(Packet::Signature(sig))) = packets.next()
+        && packets.into_inner().is_empty()
+        && sig.version() == SignatureVersion::V4
+        && sig.typ() == Some(SignatureType::Binary)
+        && sig.hash_alg() == Some(HashAlgorithm::Sha256)
+        && sig
+            .config()
+            .is_some_and(|config| config.pub_alg == PublicKeyAlgorithm::RSA)
+    {
+        return Ok(());
+    }
+    Err(malformed("expected one v4 binary RSA/SHA-256 signature"))
+}
+
+fn signature_header(
+    unsigned: Header<Tag>,
+    original: &Header<Tag>,
+    format: RpmFormat,
+    signature: Vec<u8>,
+) -> io::Result<Header<Tag>> {
+    let openpgp = HeaderEntry::new(
+        Tag::RPMSIGTAG_OPENPGP.into(),
+        IndexData::StringArray(vec![STANDARD.encode(&signature)]),
+    );
+    let rsa = (format == RpmFormat::V4)
+        .then(|| HeaderEntry::new(Tag::RPMSIGTAG_RSA.into(), IndexData::Bin(signature)));
+    // Header and payload bytes are unchanged. Keep legacy integrity metadata for packages
+    // predating the payload digest in the main header; the builder drops these tags.
+    let preserved = LEGACY_PAYLOAD_TAGS.into_iter().filter_map(|tag| {
+        original
+            .entry(tag)
+            .ok()
+            .map(|data| HeaderEntry::new(tag.into(), data))
+    });
+    let entries = unsigned
+        .get_all_entries()
+        .map_err(|error| io::Error::other(format!("reading rebuilt RPM tags: {error}")))?;
+    Ok(Header::from_entries(
+        entries
+            .into_iter()
+            .filter(|(tag, _)| *tag != u32::from(Tag::HEADER_SIGNATURES))
+            .map(|(tag, data)| HeaderEntry::new(tag, data))
+            .chain(preserved)
+            .chain([openpgp])
+            .chain(rsa),
+        Tag::HEADER_SIGNATURES,
+    ))
+}
+
+/// Check a detached RPM signature packet against the exact main header bytes.
+#[must_use]
+pub fn verifies(bytes: &[u8], key: &SignedPublicKey, created: u32, data: &[u8]) -> bool {
+    let Ok(mut packets) = DetachedSignature::from_bytes_many(bytes) else {
+        return false;
+    };
+    let Some(Ok(detached)) = packets.next() else {
+        return false;
+    };
+    detached.signature.version() == SignatureVersion::V4
+        && detached.signature.typ() == Some(SignatureType::Binary)
+        && detached.signature.hash_alg() == Some(HashAlgorithm::Sha256)
+        && detached
+            .signature
+            .created()
+            .is_some_and(|time| time.as_secs() == created)
+        && packets.next().is_none()
+        && detached.verify(&key.primary_key, data).is_ok()
+}
+
+// The RPM crate exposes the aligned signature header through PackageMetadata::write only.
+// Drop its re-serialized main header: the original bytes are the ones we verified and sign.
+struct PrefixWriter {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl Write for PrefixWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let available = self.len - self.bytes.len();
+        self.bytes
+            .extend_from_slice(&bytes[..bytes.len().min(available)]);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

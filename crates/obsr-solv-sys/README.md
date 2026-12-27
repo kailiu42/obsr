@@ -6,8 +6,8 @@ it in safe Rust.
 
 ## Building
 
-`build.rs` compiles `vendor/libsolv` (0.7.42, unmodified; see
-[`vendor/PROVENANCE`](vendor/PROVENANCE)) with the same options as
+`build.rs` compiles `vendor/libsolv` (0.7.42 plus minimal patches in
+`vendor/patches/`; see [`vendor/PROVENANCE`](vendor/PROVENANCE)) with the same options as
 perl-BSSolv's bundled build, plus libsolv's own `qsort_r`. bindgen generates the
 bindings at build time.
 
@@ -63,11 +63,16 @@ Miri and run under ASan with both Rust and C code instrumented.
 ## Untrusted input
 
 Package headers (rpm, deb, arch, apk) and dependency strings are fuzzed under
-ASan/UBSan on every pull request. Fuzzing found one defect in libsolv's
-package path, still present in 0.7.42: its zstd reader (`solv_xfopen.c`,
-`zstdread`) loops forever on a stream that ends inside a frame, so a truncated
-`.pkg.tar.zst` hung `repo_add_arch_pkg`. The shim now walks the zstd frame
-headers (without decompressing) and rejects incomplete files first.
+ASan/UBSan on every pull request. Fuzzing found two defects in libsolv 0.7.42's
+package path:
+- Its zstd reader (`solv_xfopen.c`, `zstdread`) loops forever on a stream that
+  ends inside a frame, so a truncated `.pkg.tar.zst` hung `repo_add_arch_pkg`.
+  The shim now walks the zstd frame headers (without decompressing) and rejects
+  incomplete files first.
+- `repo_add_rpm` (`ext/repo_rpmdb.c`) leaked `state.rpmhead` on early-return
+  error paths after `headfromfp` allocated it (both `headfromfp` failure paths
+  and main-header short-read/magic/bounds failures after a valid signature
+  header). This is fixed by `vendor/patches/0001-rpm-header-cleanup.patch`.
 
 Treat `.solv` bytes as a trusted cache that OBSR wrote itself. Fuzzing
 libsolv's `repo_add_solv` found these defects on malformed input. The status is

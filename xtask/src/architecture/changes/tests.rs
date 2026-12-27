@@ -190,9 +190,66 @@ fn preserves_first_reason_across_nul_delimited_paths() -> Result<()> {
 }
 
 #[test]
+fn rust_tests_skip_only_known_frontend_and_documentation_paths() -> Result<()> {
+    let (workspace, plan) = fixture();
+    for (input, reason) in [
+        ("webui/src/app.ts\0webui/package-lock.json\0", None),
+        (
+            "README.md\0CONTRIBUTING.md\0docs/overview.md\0docs/guide/setup.md\0",
+            None,
+        ),
+        (
+            "webui/openapi/ui-api-v1.json\0webui/security-headers.json\0",
+            None,
+        ),
+        ("webui/src/app.ts\0docs/overview.md\0", None),
+        (
+            "docs/overview.md\0webui/src/app.ts\0Cargo.lock\0crates/obsr-api/src/lib.rs\0",
+            Some("Cargo.lock"),
+        ),
+        ("docs/diagram.svg\0", Some("docs/diagram.svg")),
+        ("README.md.bak\0", Some("README.md.bak")),
+        ("webui-old/src/app.ts\0", Some("webui-old/src/app.ts")),
+        ("other/README.md\0", Some("other/README.md")),
+    ] {
+        let result = select(&workspace, &plan, input)?;
+        assert_eq!(result.rust_tests, reason.is_some(), "{input:?}");
+        assert_eq!(
+            result.reasons.get("rust_tests").copied(),
+            reason,
+            "{input:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_tests_run_for_cross_directory_renames_in_no_renames_diff() -> Result<()> {
+    let (workspace, plan) = fixture();
+    // With --no-renames both the old and new paths are present.
+    for input in [
+        "crates/obsr-api/README.md\0webui/README.md\0",
+        "webui/README.md\0crates/obsr-api/README.md\0",
+    ] {
+        let result = select(&workspace, &plan, input)?;
+        assert!(result.rust_tests, "{input:?}");
+        assert_eq!(result.reasons["rust_tests"], "crates/obsr-api/README.md");
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_invalid_paths_even_after_a_full_run_trigger() {
     let (workspace, plan) = fixture();
-    for input in ["", "\0", "/abs", "Cargo.lock\0\0", "a/../b", "../x"] {
+    for input in [
+        "",
+        "\0",
+        "/abs",
+        "Cargo.lock\0\0",
+        "webui/src/app.ts\0docs/../outside.md\0",
+        "a/../b",
+        "../x",
+    ] {
         assert!(select(&workspace, &plan, input).is_err(), "{input:?}");
     }
 }

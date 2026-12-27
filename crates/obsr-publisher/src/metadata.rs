@@ -19,13 +19,12 @@ static ARCHIVE_WRITERS: Semaphore = Semaphore::const_new(2);
 
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Debug)]
 pub(crate) enum SigningTargets {
     Repomd,
     Release,
     Arch(Vec<PathBuf>),
     Apk(ApkPublicKey, Vec<PathBuf>),
-    Yocto(Vec<PathBuf>),
+    Yocto(crate::yocto::StagedPublication, PathBuf),
 }
 
 pub(crate) struct Metadata {
@@ -92,30 +91,42 @@ impl Metadata {
     }
 
     async fn rpm_md(&self, tree: &Path, createrepo: &Path) -> Result<()> {
-        let mut command = Command::new(createrepo);
+        let mut command = rpm_command(createrepo);
         command
-            .kill_on_drop(true)
-            .args([
-                "-q",
-                "--error-exit-val",
-                "--no-database",
-                "--unique-md-filenames",
-                "--checksum=sha256",
-                "--general-compress-type=gz",
-                "--changelog-limit",
-                "20",
-                "--repo",
-            ])
+            .arg("--repo")
             .arg(format!("obsrepository://{}/{}", self.instance, self.prp));
         if let Some(previous) = &self.previous_tree {
             // createrepo_c's metadata locator appends repodata/repomd.xml.
             command.args(["--update", "--update-md-path"]).arg(previous);
         }
-        let status = timeout(GENERATION_TIMEOUT, command.arg(tree).status())
-            .await
-            .context("createrepo_c timed out")?
-            .context("running createrepo_c")?;
-        ensure!(status.success(), "createrepo_c failed: {status}");
-        Ok(())
+        run_rpm(command, tree).await
     }
+}
+
+pub(crate) async fn rpm_feed(tree: &Path, createrepo: &Path) -> Result<()> {
+    run_rpm(rpm_command(createrepo), tree).await
+}
+
+fn rpm_command(createrepo: &Path) -> Command {
+    let mut command = Command::new(createrepo);
+    command.kill_on_drop(true).args([
+        "-q",
+        "--error-exit-val",
+        "--no-database",
+        "--unique-md-filenames",
+        "--checksum=sha256",
+        "--general-compress-type=gz",
+        "--changelog-limit",
+        "20",
+    ]);
+    command
+}
+
+async fn run_rpm(mut command: Command, tree: &Path) -> Result<()> {
+    let status = timeout(GENERATION_TIMEOUT, command.arg(tree).status())
+        .await
+        .context("createrepo_c timed out")?
+        .context("running createrepo_c")?;
+    ensure!(status.success(), "createrepo_c failed: {status}");
+    Ok(())
 }

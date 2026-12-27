@@ -4,7 +4,7 @@ use std::io::Read as _;
 
 use obsr_db::yocto::config::{self, NewYoctoConfig};
 use obsr_db::yocto::{domains, projects};
-use obsr_model::yocto::YoctoRole;
+use obsr_model::yocto::{YoctoFeed, YoctoRole};
 use serde_json::Value;
 use sqlx::PgTransaction;
 
@@ -58,34 +58,43 @@ pub struct Composition {
     release: &'static str,
     domain_id: i64,
     configured: BTreeMap<String, String>,
+    config_rev: i64,
+    feed: Option<YoctoFeed>,
 }
 
 impl Composition {
     pub async fn start(release: &'static str, configured: &[(&str, &str)]) -> Result<Self> {
+        Self::start_with_feed(release, configured, None).await
+    }
+
+    pub async fn start_with_feed(
+        release: &'static str,
+        configured: &[(&str, &str)],
+        feed: Option<YoctoFeed>,
+    ) -> Result<Self> {
         let fixture = Fixture::start_with_arches(&[X86]).await?;
+        let configured = configured
+            .iter()
+            .map(|&(name, unit)| (name.into(), unit.into()))
+            .collect::<BTreeMap<_, _>>();
         let mut tx = fixture.db().pool().begin().await?;
         let domain = domains::create_domain(&mut tx, "publisher-test", None).await?;
         PgPackages.soft_delete(&mut tx, fixture.package_id).await?;
         projects::install_role(&mut tx, fixture.project_id, YoctoRole::Composition).await?;
         projects::set_domain(&mut tx, fixture.project_id, Some(domain.id)).await?;
-        let targets =
-            serde_json::to_string(&configured.iter().map(|&(name, _)| name).collect::<Vec<_>>())?;
-        let content = format!(
-            "version: 1\nrelease: {release}\nbitbake: {{ project: BitBake }}\n\
-             distro: poky\nrepositories: {{ standard: {{ machine: qemux86-64 }} }}\n\
-             targets: {targets}\n"
-        );
-        let revision = config::commit(
-            &mut tx,
-            fixture.project_id,
-            NewYoctoConfig {
-                content: &content,
-                user_login: &"scheduler".parse()?,
-                comment: None,
-            },
-        )
-        .await?;
-        assert_eq!(revision.rev, 1);
+        if feed.is_some() {
+            for (name, role) in [
+                ("BitBake", YoctoRole::Bitbake),
+                ("Meta:Test", YoctoRole::Layer),
+            ] {
+                let source = PgProjects.create(&mut tx, &name.parse()?).await?;
+                projects::install_role(&mut tx, source.id, role).await?;
+                projects::set_domain(&mut tx, source.id, Some(domain.id)).await?;
+            }
+        }
+        let config_rev =
+            Self::commit_config(&mut tx, fixture.project_id, release, &configured, feed).await?;
+        assert_eq!(config_rev, 1);
         sqlx::query("INSERT INTO yocto_targets (repository_id, arch) VALUES ($1, $2)")
             .bind(fixture.id)
             .bind(X86)
@@ -102,11 +111,61 @@ impl Composition {
             fingerprint,
             release,
             domain_id: domain.id,
-            configured: configured
-                .iter()
-                .map(|&(name, unit)| (name.into(), unit.into()))
-                .collect(),
+            configured,
+            config_rev,
+            feed,
         })
+    }
+
+    async fn commit_config(
+        tx: &mut PgTransaction<'_>,
+        project_id: i64,
+        release: &str,
+        configured: &BTreeMap<String, String>,
+        feed: Option<YoctoFeed>,
+    ) -> Result<i64> {
+        let targets = serde_json::to_string(&configured.keys().collect::<Vec<_>>())?;
+        let mut content = format!(
+            "version: 1\nrelease: {release}\nbitbake: {{ project: BitBake }}\n\
+             distro: poky\nrepositories: {{ standard: {{ machine: qemux86-64 }} }}\n\
+             targets: {targets}\n"
+        );
+        if let Some(feed) = feed {
+            use std::fmt::Write as _;
+            writeln!(
+                content,
+                "feed: {{enabled: {}, format: {}}}",
+                feed.enabled,
+                feed.format.as_str()
+            )?;
+        }
+        let revision = config::commit(
+            tx,
+            project_id,
+            NewYoctoConfig {
+                content: &content,
+                user_login: &"scheduler".parse()?,
+                comment: None,
+            },
+        )
+        .await?;
+        Ok(revision.rev)
+    }
+
+    pub async fn set_feed(&mut self, feed: YoctoFeed) -> Result<()> {
+        let mut tx = self.fixture.db().pool().begin().await?;
+        let rev = Self::commit_config(
+            &mut tx,
+            self.fixture.project_id,
+            self.release,
+            &self.configured,
+            Some(feed),
+        )
+        .await?;
+        tx.commit().await?;
+        self.config_rev = rev;
+        self.feed = Some(feed);
+        Ok(())
     }
 
     pub fn view(&self, unit: &str) -> PathBuf {
@@ -119,7 +178,12 @@ impl Composition {
         let epoch = f.leaders[X86].epoch();
         let mut tx = f.db().pool().begin().await?;
         let bitbake = json!({"project": "BitBake", "commit": COMMIT, "subdir": null});
-        let layers = json!([{"project": "Meta:Test", "commit": COMMIT, "subdir": "meta"}]);
+        let layer = json!({"project": "Meta:Test", "commit": COMMIT, "subdir": "meta"});
+        let layers = if self.feed.is_some() {
+            json!([{"project": "obsr:oe-core", "commit": COMMIT, "subdir": null}, layer])
+        } else {
+            json!([layer])
+        };
         let context_digest = digest(format!("context {generation}").as_bytes());
         let context = json!({
             "digest": context_digest,
@@ -130,7 +194,7 @@ impl Composition {
             "layers": layers,
         });
         let inputs = json!({
-            "config_rev": 1,
+            "config_rev": self.config_rev,
             "domain_id": self.domain_id,
             "release": self.release,
             "machine": "qemux86-64",
@@ -209,9 +273,18 @@ impl Composition {
             "targets": targets.iter().map(|(name, target)| (name, &target["unit"]))
                 .collect::<BTreeMap<_, _>>(),
         });
+        let feed = self.feed.filter(|feed| feed.enabled).map(|feed| {
+            let format = feed.format.as_str();
+            policy["feed"] = json!(format);
+            json!({
+                "format": format,
+                "complete": receipts.values().all(|unit| !unit["origin"].is_null()),
+                "units": receipts,
+            })
+        });
         policy.sort_all_objects();
         let policy_digest = digest(&serde_json::to_vec(&policy)?);
-        let checkpoint = json!({
+        let mut checkpoint = json!({
             "yocto_plan_id": plan_id,
             "publication": {
                 "format": "yocto",
@@ -223,6 +296,9 @@ impl Composition {
                 "targets": targets,
             },
         });
+        if let Some(feed) = feed {
+            checkpoint["publication"]["feed"] = feed;
+        }
         PgPrpaState
             .store_if_changed(
                 &mut tx,

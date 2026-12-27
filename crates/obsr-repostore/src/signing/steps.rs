@@ -24,6 +24,7 @@ use obsr_model::types::{MultibuildName, ProjectName};
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::dataplane::validate_result_name;
 use obsr_storage_client::sign::openpgp::{Detached, SigParams, Signed};
+use obsr_storage_client::sign::rpm;
 use obsr_storage_client::sign::{SignClient, proto::SignatureType};
 use obsr_storage_client::v1::CommitFile;
 use pgp::types::KeyDetails as _;
@@ -37,7 +38,7 @@ use crate::{Repostore, RepostoreHandle};
 
 use super::breaker::Observation;
 pub use super::outputs::{WrittenOutputs, complete_with_outputs, write_arch_outputs};
-use super::rpm::{self, RpmFile};
+use super::rpm::RpmFile;
 use super::select::{self, Artifact, Batch};
 
 #[cfg(any(test, feature = "mbt"))]
@@ -463,7 +464,7 @@ impl Prepared {
     /// Original RPM header bytes, excluding lead, signature header, and payload.
     #[must_use]
     pub fn header(&self) -> &[u8] {
-        &self.rpm.header
+        &self.rpm.headers.header
     }
 
     /// Fetch authoritative parameters for this header and matched task key.
@@ -703,7 +704,7 @@ async fn write_signed_rpm(
         .await
         .map_err(StepError::retry)?;
     writer
-        .write_bytes(file.rpm.header.into())
+        .write_bytes(file.rpm.headers.header.into())
         .await
         .map_err(StepError::retry)?;
     let mut payload = tokio::fs::File::from_std(file.rpm.payload);

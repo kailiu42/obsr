@@ -9,7 +9,7 @@ use obsr_db::build::{Target, TargetInfo, describe_target, resolve_target};
 use obsr_db::config::{ConfigurationRepository, PgConfiguration};
 use obsr_db::pool::Db;
 use obsr_db::publish::{
-    AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishInputs,
+    AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishInputs, PublishState,
     PublishWithdrawalRepository, PublishedRepo, PublishedRepoRepository, Withdrawal,
 };
 use obsr_db::search::projection::PgSearchProjection;
@@ -189,12 +189,15 @@ pub(crate) enum Demand {
 
 pub(crate) async fn needed(
     conn: &mut PgConnection,
+    area: &PublishArea,
     id: i64,
     shard_id: i64,
-    inputs: &PublishInputs,
-    published_policy_digest: Option<&Sha256>,
-    serving: bool,
+    row: Option<&PublishedRepo>,
 ) -> Result<Demand> {
+    let empty = PublishInputs::new();
+    let inputs = row.map_or(&empty, |row| &row.inputs);
+    let serving =
+        row.filter(|row| row.state != PublishState::Unpublished && row.current_snapshot.is_some());
     let Some(repo) = repository(conn, id, inputs).await? else {
         return Ok(Demand::Covered);
     };
@@ -202,20 +205,12 @@ pub(crate) async fn needed(
         return Ok(Demand::Covered);
     }
     if let Some(composition) = yocto::composition(conn, &repo).await? {
-        return yocto::needed(
-            conn,
-            id,
-            &repo,
-            &composition,
-            inputs,
-            published_policy_digest,
-            serving,
-        )
-        .await;
+        return yocto::needed(conn, area, id, &repo, &composition, row, serving).await;
     }
+    let published_policy_digest = row.and_then(|row| row.policy_digest.as_ref());
     let checkpoints =
         Checkpoints::load(conn, id, &repo.architectures, published_policy_digest).await?;
-    if serving && PgPublishWithdrawals.has_pending(conn, id).await? {
+    if serving.is_some() && PgPublishWithdrawals.has_pending(conn, id).await? {
         return Ok(Demand::Publish);
     }
     if !checkpoints.needed(id, &repo.architectures, inputs, published_policy_digest)? {
@@ -230,7 +225,7 @@ pub(super) struct LinkedSelection {
     pub(super) format: RepoFormat,
     pub(super) policy_digest: Option<Sha256>,
     pub(super) metadata: Option<Metadata>,
-    pub(super) yocto: Option<yocto::Publication>,
+    pub(super) yocto: Option<yocto::StagedPublication>,
     pub(super) applied: Vec<AppliedWithdrawal>,
     pub(super) served_empty: bool,
     pub(super) signing_key: Option<PolicyKey>,

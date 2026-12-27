@@ -5,14 +5,18 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use obsr_db::publish::PublishInputs;
-use obsr_filestore::{PublishedPath, SealedSnapshot};
-use obsr_model::types::{Arch, MultibuildName, Sha256};
+use obsr_filestore::{PublishedPath, SealedSnapshot, StagedSnapshot};
+use obsr_model::types::{Arch, MultibuildName, ProjectName, Sha256};
+use obsr_storage_client::sign::SignClient;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256 as Hasher};
 
+mod feed;
 mod manifest;
 mod select;
 
+use crate::{policy::PolicyKey, sign};
+use feed::Prepared;
 use manifest::{ArchManifest, Artifact, Format, Kind, Origin};
 pub(super) use select::{Fence, Selection, capture, composition, needed};
 
@@ -21,10 +25,6 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
-    pub(crate) fn write(&self, tree: &Path) -> Result<Vec<PathBuf>> {
-        manifest::write(tree, &self.arches)
-    }
-
     pub(crate) fn pins(&self) -> Vec<(Arch, i64)> {
         self.arches
             .iter()
@@ -33,11 +33,72 @@ impl Publication {
                     .targets
                     .values()
                     .filter_map(|target| target.target.origin.as_ref())
+                    .chain(manifest.feed.iter().flat_map(|feed| feed.origins.values()))
                     .map(|origin| (arch.clone(), origin.plan_id))
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+}
+
+pub(crate) struct StagedPublication {
+    archive: Archive,
+    fresh: BTreeMap<Arch, Prepared>,
+}
+
+impl StagedPublication {
+    fn new(archive: Archive, fresh: BTreeMap<Arch, Prepared>) -> Self {
+        Self { archive, fresh }
+    }
+
+    pub(crate) async fn meta(self, tree: PathBuf) -> Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            for (arch, feed) in &self.fresh {
+                feed.meta(&tree.join(arch.as_str()).join("feed"))?;
+            }
+            Ok(self)
+        })
+        .await?
+    }
+
+    pub(crate) async fn sign(
+        mut self,
+        directory: &StagedSnapshot,
+        project: &ProjectName,
+        key: &PolicyKey,
+        signer: &SignClient,
+        createrepo: &Path,
+    ) -> Result<sign::Identity> {
+        let tree = directory.tree_path();
+        for (arch, prepared) in self.fresh {
+            let manifest = self
+                .archive
+                .arches
+                .get_mut(&arch)
+                .context("missing feed architecture")?;
+            let feed = manifest.feed.take().context("missing staged feed")?;
+            manifest.feed = Some(
+                prepared
+                    .finish(
+                        feed,
+                        tree.join(arch.as_str()).join("feed"),
+                        project,
+                        key,
+                        signer,
+                        createrepo,
+                    )
+                    .await?,
+            );
+        }
+        let (tree, archive, paths) = tokio::task::spawn_blocking(move || {
+            self.archive.validate()?;
+            let paths = manifest::write(&tree, &self.archive.arches)?;
+            Ok::<_, anyhow::Error>((tree, serde_json::to_vec(&self.archive)?, paths))
+        })
+        .await??;
+        directory.write_manifest(&archive)?;
+        sign::yocto(signer, project, &tree, paths).await
     }
 }
 
@@ -101,6 +162,16 @@ impl Archive {
                         path.as_str()
                     );
                 }
+                if let Some(feed) = &manifest.feed {
+                    for file in &feed.files {
+                        let path = file.path(arch)?;
+                        ensure!(
+                            sealed.open_artifact(&path)?.metadata()?.len() == file.size,
+                            "wrong size for sealed {}",
+                            path.as_str()
+                        );
+                    }
+                }
             }
         }
         Ok(ArchiveOnDisk::Yocto(archive))
@@ -121,6 +192,11 @@ impl Archive {
                 !first.is_empty() && fingerprints.all(|key| key == first),
                 "inconsistent Yocto snapshot key"
             );
+        }
+        for (arch, generation) in &self.inputs {
+            if let Some(feed) = &self.arches[arch].feed {
+                feed.validate(arch, *generation)?;
+            }
         }
         Ok(())
     }

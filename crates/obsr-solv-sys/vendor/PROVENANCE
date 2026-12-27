@@ -5,7 +5,11 @@ Release: 0.7.42 (tag 0.7.42)
 Commit: 3256b93366b5b80d20dd200eb3eb013477aea48d
 License: BSD-3-Clause; see libsolv/LICENSE.BSD and upstream file notices.
 
-The libsolv directory is the unmodified git archive of the pinned commit.
+The libsolv directory is the git archive of the pinned commit with the
+minimal patches in vendor/patches/ applied by update-libsolv.sh:
+- 0001-rpm-header-cleanup.patch: free state.rpmhead on early-return error
+  paths in repo_add_rpm (signature/main headfromfp failures and main header
+  validation failures after reading the signature header).
 The crate builds it offline; the updater is only for intentional refreshes.
 
 The native shim follows the Build Service conventions from Perl-BSSolv
