@@ -19,7 +19,13 @@ use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
-use crate::{app::AppState, auth::Principal, authz::Subject, error::ApiError, source::yocto_plan};
+use crate::{
+    app::AppState,
+    auth::Principal,
+    authz::Subject,
+    error::ApiError,
+    source::yocto_plan::{self, BuildAccess},
+};
 
 pub(crate) use yocto_plan::{
     build_history as history, build_latest_success as latest_success,
@@ -33,13 +39,12 @@ pub(crate) struct Selection {
 }
 
 pub(crate) struct LatestSuccess {
-    pub(crate) selection: Selection,
     pub(crate) result: Option<Success>,
 }
 
 pub(crate) struct Success {
     pub(crate) job: JobAttempt,
-    pub(crate) finished_at: Option<OffsetDateTime>,
+    pub(crate) finished_at: OffsetDateTime,
 }
 
 pub(crate) struct LogSelection {
@@ -96,7 +101,7 @@ pub(crate) async fn snapshot(
     prpa: &Prpa,
     plan: Option<i64>,
 ) -> Result<(PgTransaction<'static>, Subject, Selection), ApiError> {
-    yocto_plan::build_snapshot(state, principal, prpa, plan, None)
+    yocto_plan::build_snapshot(state, principal, prpa, plan, None, BuildAccess::Read)
         .await?
         .ok_or_else(ApiError::missing)
 }
@@ -108,7 +113,7 @@ pub(crate) async fn select(
     name: Option<&MultibuildName>,
 ) -> Result<Option<Selection>, ApiError> {
     let Some((tx, _, selected)) =
-        yocto_plan::build_snapshot(state, principal, prpa, None, name).await?
+        yocto_plan::build_snapshot(state, principal, prpa, None, name, BuildAccess::Read).await?
     else {
         return Ok(None);
     };

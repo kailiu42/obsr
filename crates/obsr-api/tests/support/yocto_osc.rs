@@ -1,5 +1,6 @@
 //! Runs the upstream client against the real API on loopback. The import worker
-//! is not needed: the fixture supplies adopted DB rows and serves shard bytes.
+//! is not needed: the fixture supplies adopted DB rows, published success
+//! metadata, and shard bytes.
 
 use std::{
     env, fs,
@@ -436,9 +437,18 @@ async fn seed_adoption(
 
 async fn seed_repo(digest: &str) -> MockServer {
     let shard = MockServer::start().await;
-    let attempt = format!("/v1/yocto/{PROJECT}/{REPOSITORY}/{ARCH}/{UNIT}/{JOB}/{ATTEMPT}");
+    let unit_path = format!("/v1/yocto/{PROJECT}/{REPOSITORY}/{ARCH}/{UNIT}");
+    let attempt = format!("{unit_path}/{JOB}/{ATTEMPT}");
     let logfile = format!("{attempt}/log");
     let auth = format!("Bearer {SERVICE_TOKEN}");
+    Mock::given(method("GET"))
+        .and(path(format!("{unit_path}/success")))
+        .and(header("authorization", auth.as_str()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"job_id": JOB, "attempt": ATTEMPT})),
+        )
+        .mount(&shard)
+        .await;
     for slot in ["last", "succeeded"] {
         Mock::given(method("HEAD"))
             .and(path(logfile.as_str()))

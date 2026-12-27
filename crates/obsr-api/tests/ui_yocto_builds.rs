@@ -200,32 +200,45 @@ fn epoch(target: &Target) -> SchedulerEpoch {
 }
 
 async fn enqueue(pool: &PgPool, target: &Target, plan_id: i64) -> Result<Vec<JobId>> {
+    let mut execution = yocto_execution();
+    execution.context_digest = "b".repeat(64).parse()?;
+    execution.targets = vec!["linux-native".into()];
     let spec = YoctoJobSpec {
         version: YoctoSchemaVersion::V1,
         plan_id,
         mode: YoctoJobMode::Precise,
         mode_reason: None,
-        execution: Some(yocto_execution()),
+        execution: Some(execution.clone()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
     };
+    execution.targets = vec!["image".into()];
+    let image_spec = YoctoJobSpec {
+        execution: Some(execution),
+        ..spec.clone()
+    };
     let mut tx = pool.begin().await?;
-    let jobs = results::enqueue_wave(
+    let jobs = results::enqueue_precise_wave(
         &mut tx,
         &epoch(target),
         target,
-        &spec,
         &[
-            YoctoWaveJob {
-                job_name: "progress-linux",
-                units: &[RECIPE.parse()?],
-                dispatch_score: 0.0,
-            },
-            YoctoWaveJob {
-                job_name: "progress-image",
-                units: &[OTHER.parse()?],
-                dispatch_score: 0.0,
-            },
+            (
+                YoctoWaveJob {
+                    job_name: "progress-linux",
+                    units: &[RECIPE.parse()?],
+                    dispatch_score: 0.0,
+                },
+                &spec,
+            ),
+            (
+                YoctoWaveJob {
+                    job_name: "progress-image",
+                    units: &[OTHER.parse()?],
+                    dispatch_score: 0.0,
+                },
+                &image_spec,
+            ),
         ],
     )
     .await?;

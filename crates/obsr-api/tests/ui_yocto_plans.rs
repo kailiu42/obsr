@@ -429,17 +429,22 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     spec.plan_id = installed;
     spec.mode = YoctoJobMode::Precise;
     spec.mode_reason = None;
+    let execution = spec.execution.as_mut().expect("fixture execution");
+    execution.context_digest = digest("b");
+    execution.targets = vec!["image".into()];
     let mut tx = pool.begin().await.expect("begin second wave");
-    let second = results::enqueue_wave(
+    let second = results::enqueue_precise_wave(
         &mut tx,
         &epoch,
         &target,
-        &spec,
-        &[YoctoWaveJob {
-            job_name: "second-wave",
-            units: &names[..1],
-            dispatch_score: 0.0,
-        }],
+        &[(
+            YoctoWaveJob {
+                job_name: "second-wave",
+                units: &names[..1],
+                dispatch_score: 0.0,
+            },
+            &spec,
+        )],
     )
     .await
     .expect("enqueue precise wave")[0];

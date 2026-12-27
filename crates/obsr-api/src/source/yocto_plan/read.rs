@@ -8,11 +8,14 @@ use obsr_backend::{
     yocto::{PlanGraph, SigDiffs, YoctoArtifacts},
 };
 use obsr_db::{
-    build::Target,
+    build::{Target, jobs::JobAttempt},
     yocto::{
         projects,
         results::{self, YoctoResultState, YoctoStoredUnit},
-        views::{self, ConsumerCursor, PlanRef, PlanView, UnitHistoryRow, WaveCursor, WaveFilter},
+        views::{
+            self, ConsumerCursor, HistoryProvenance, PlanRef, PlanView, UnitHistoryRow, WaveCursor,
+            WaveFilter,
+        },
     },
 };
 use obsr_model::{
@@ -30,7 +33,10 @@ use crate::{
     app::AppState,
     auth::Principal,
     authz::{Denial, LockMode, PackageRead, ProjectScope, Subject},
-    build::yocto::{LatestSuccess, LogSelection, Selection, Success, Wave, pending_log},
+    build::{
+        access::yocto_backend,
+        yocto::{LatestSuccess, LogSelection, Selection, Success, Wave, pending_log},
+    },
     error::ApiError,
     source::{
         invalid,
@@ -765,18 +771,28 @@ async fn composition_scope<'actor>(
     Ok(Some(scope))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BuildAccess {
+    Read,
+    Download,
+}
+
 pub(crate) async fn build_snapshot(
     state: &AppState,
     principal: &Principal,
     prpa: &Prpa,
     plan: Option<i64>,
     name: Option<&MultibuildName>,
+    access: BuildAccess,
 ) -> Result<Option<(PgTransaction<'static>, Subject, Selection)>, ApiError> {
     let (mut tx, actor) = read_snapshot(state, principal).await?;
     let mut memo = ReferenceMemo::default();
     let Some(scope) = composition_scope(&mut tx, &actor, &mut memo, prpa.project()).await? else {
         return Ok(None);
     };
+    if matches!(access, BuildAccess::Download) {
+        scope.download_binaries(Some(prpa.repository()), Some(prpa.arch()))?;
+    }
     let selected = select_plan(
         &mut tx,
         &actor,
@@ -905,15 +921,21 @@ pub(crate) async fn build_latest_success(
     prpa: &Prpa,
     name: &MultibuildName,
 ) -> Result<Option<LatestSuccess>, ApiError> {
-    let Some((mut tx, actor, selection)) =
-        build_snapshot(state, principal, prpa, None, Some(name)).await?
+    let Some((tx, _, selection)) = build_snapshot(
+        state,
+        principal,
+        prpa,
+        None,
+        Some(name),
+        BuildAccess::Download,
+    )
+    .await?
     else {
         return Ok(None);
     };
-    let current = recorded_unit(&mut tx, &selection.target, name).await?;
-    let result = successful_attempt(&mut tx, &actor, &selection, name, current.as_ref()).await?;
     tx.commit().await.map_err(ApiError::internal)?;
-    Ok(Some(LatestSuccess { selection, result }))
+    let result = published_attempt(state, principal, prpa, name, &selection).await?;
+    Ok(Some(LatestSuccess { result }))
 }
 
 pub(crate) async fn build_log_selection(
@@ -923,29 +945,38 @@ pub(crate) async fn build_log_selection(
     name: &MultibuildName,
     which: LogSelect,
 ) -> Result<Option<LogSelection>, ApiError> {
-    let Some((mut tx, actor, selection)) =
-        build_snapshot(state, principal, prpa, None, Some(name)).await?
+    let Some((mut tx, actor, selection)) = build_snapshot(
+        state,
+        principal,
+        prpa,
+        None,
+        Some(name),
+        BuildAccess::Download,
+    )
+    .await?
     else {
         return Ok(None);
     };
-    let scope = actor.project_snapshot(&mut tx, prpa.project()).await?;
-    scope.download_binaries(Some(prpa.repository()), Some(prpa.arch()))?;
-    let pending = if which == LogSelect::Last {
-        pending_log(&mut tx, &selection, name).await?
-    } else {
-        None
-    };
-    let current = recorded_unit(&mut tx, &selection.target, name).await?;
-    let archived = match (&current, which) {
-        (Some(row), LogSelect::Last) if row.result.state != YoctoResultState::Succeeded => {
-            authorize_recorded_plan(&mut tx, &actor, &selection, row.plan_id).await?;
-            Some(row.job)
+    let mut pending = None;
+    if which == LogSelect::Last {
+        pending = pending_log(&mut tx, &selection, name).await?;
+        if let Some(row) = recorded_unit(&mut tx, &selection.target, name).await? {
+            if row.result.state == YoctoResultState::Succeeded {
+                authorized_attempt(&mut tx, &actor, &selection, name, row.job).await?;
+            } else {
+                authorize_recorded_plan(&mut tx, &actor, &selection, row.plan_id).await?;
+            }
+            tx.commit().await.map_err(ApiError::internal)?;
+            return Ok(Some(LogSelection {
+                archived: Some(row.job),
+                pending,
+            }));
         }
-        _ => successful_attempt(&mut tx, &actor, &selection, name, current.as_ref())
-            .await?
-            .map(|success| success.job),
-    };
+    }
     tx.commit().await.map_err(ApiError::internal)?;
+    let archived = published_attempt(state, principal, prpa, name, &selection)
+        .await?
+        .map(|success| success.job);
     Ok(Some(LogSelection { archived, pending }))
 }
 
@@ -961,44 +992,59 @@ async fn recorded_unit(
         .find(|row| &row.result.unit == unit))
 }
 
-async fn successful_attempt(
+async fn published_attempt(
+    state: &AppState,
+    principal: &Principal,
+    prpa: &Prpa,
+    name: &MultibuildName,
+    previous: &Selection,
+) -> Result<Option<Success>, ApiError> {
+    // RepoStore can resolve the published attempt after reconciled results are
+    // replaced. Do not hold a PG connection across this routed HTTP request.
+    let Some(job) = yocto_backend(state)?
+        .yocto_success_attempt(prpa, name)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let (mut tx, actor, selection) = build_snapshot(
+        state,
+        principal,
+        prpa,
+        None,
+        Some(name),
+        BuildAccess::Download,
+    )
+    .await?
+    .filter(|(_, _, selected)| {
+        selected.project_id == previous.project_id && selected.target == previous.target
+    })
+    .ok_or_else(ApiError::missing)?;
+    let success = authorized_attempt(&mut tx, &actor, &selection, name, job).await?;
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(Some(success))
+}
+
+async fn authorized_attempt(
     conn: &mut PgConnection,
     actor: &Subject,
     selection: &Selection,
     name: &MultibuildName,
-    current: Option<&YoctoStoredUnit>,
-) -> Result<Option<Success>, ApiError> {
-    let result = views::unit_history(conn, selection.project_id, &selection.target, name, None, 1)
-        .await
-        .map_err(ApiError::internal)?
-        .pop();
-    let newer = |current: &YoctoStoredUnit| {
-        result.as_ref().is_none_or(|row| {
-            (current.job.id.get(), current.job.attempt.get())
-                > (row.job.id.get(), row.job.attempt.get())
-        })
-    };
-    if let Some(current) =
-        current.filter(|row| row.result.state == YoctoResultState::Succeeded && newer(row))
-    {
-        // Reconciliation can promote a `finished` row without changing the
-        // immutable history. RepoStore independently checks that it published it.
-        authorize_recorded_plan(conn, actor, selection, current.plan_id).await?;
-        return Ok(Some(Success {
-            job: current.job,
-            finished_at: None,
-        }));
-    }
-    let Some(row) = result else {
-        return Ok(None);
-    };
-    if !history_visible(conn, actor, &mut ReferenceMemo::default(), &row).await? {
+    job: JobAttempt,
+) -> Result<Success, ApiError> {
+    let proof =
+        views::unit_attempt_history(conn, selection.project_id, &selection.target, name, job)
+            .await
+            .map_err(ApiError::internal)?
+            .and_then(|row| row.provenance)
+            .ok_or_else(references_forbidden)?;
+    if !history_visible(conn, actor, &mut ReferenceMemo::default(), Some(&proof)).await? {
         return Err(references_forbidden());
     }
-    Ok(Some(Success {
-        job: row.job,
-        finished_at: row.provenance.map(|proof| proof.finished_at),
-    }))
+    Ok(Success {
+        job,
+        finished_at: proof.finished_at,
+    })
 }
 
 async fn authorize_recorded_plan(
@@ -1028,7 +1074,7 @@ pub(crate) async fn build_history(
     limit: Option<usize>,
 ) -> Result<Option<Vec<UnitHistoryRow>>, ApiError> {
     let Some((mut tx, actor, selected)) =
-        build_snapshot(state, principal, prpa, None, Some(name)).await?
+        build_snapshot(state, principal, prpa, None, Some(name), BuildAccess::Read).await?
     else {
         return Ok(None);
     };
@@ -1051,7 +1097,7 @@ pub(crate) async fn build_history(
         after = rows.last().map(UnitHistoryRow::cursor);
         let done = rows.len() < batch as usize;
         for row in rows {
-            if history_visible(&mut tx, &actor, &mut memo, &row).await? {
+            if history_visible(&mut tx, &actor, &mut memo, row.provenance.as_ref()).await? {
                 history.push(row);
             }
         }
@@ -1067,13 +1113,9 @@ async fn history_visible(
     conn: &mut PgConnection,
     actor: &Subject,
     memo: &mut ReferenceMemo,
-    row: &UnitHistoryRow,
+    proof: Option<&HistoryProvenance>,
 ) -> Result<bool, ApiError> {
-    let Some(sources) = row
-        .provenance
-        .as_ref()
-        .and_then(|proof| proof.sources.as_ref())
-    else {
+    let Some(sources) = proof.and_then(|proof| proof.sources.as_ref()) else {
         return Ok(false);
     };
     for source in [&sources.bitbake, &sources.core]
