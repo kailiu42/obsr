@@ -143,13 +143,7 @@ function ScopedBuildControls({
             key={command}
             id={`${id}-${command}`}
             disabled={pending}
-            render={
-              <Button
-                type="button"
-                variant="outline"
-                className="build-action-outline"
-              />
-            }
+            render={<Button type="button" variant="outline" />}
           >
             {labels[command]}
           </DialogTrigger>
@@ -196,13 +190,7 @@ function ScopedBuildControls({
             <DialogClose
               ref={cancelButton}
               disabled={mutation.isPending}
-              render={
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="build-action-outline"
-                />
-              }
+              render={<Button type="button" variant="outline" />}
             >
               Cancel
             </DialogClose>
