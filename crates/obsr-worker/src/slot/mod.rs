@@ -328,6 +328,7 @@ pub(crate) struct RpcFailure {
     pub failure: Failure,
     pub lease_id: Option<u64>,
     pub superseded: bool,
+    pub grpc_code: Option<Code>,
 }
 
 impl From<Failure> for RpcFailure {
@@ -336,6 +337,7 @@ impl From<Failure> for RpcFailure {
             failure,
             lease_id: None,
             superseded: false,
+            grpc_code: None,
         }
     }
 }
@@ -437,10 +439,11 @@ impl Job {
             .await?;
         response
             .map(|response| (response, lease_id))
-            .map_err(|_| RpcFailure {
+            .map_err(|code| RpcFailure {
                 failure: Failure::Outcome(JobOutcome::Failed),
                 lease_id: Some(lease_id),
                 superseded: false,
+                grpc_code: Some(code),
             })
     }
 
@@ -478,19 +481,20 @@ impl Job {
                 .map_err(|_| Failure::Fenced)?;
             (connection, request)
         };
-        let sent_failure = |failure| RpcFailure {
+        let sent_failure = |failure, grpc_code| RpcFailure {
             failure,
             lease_id: Some(connection.id),
             superseded: false,
+            grpc_code,
         };
         let superseded = || RpcFailure {
             superseded: true,
-            ..sent_failure(Failure::Retry)
+            ..sent_failure(Failure::Retry, None)
         };
         // The longest live-log segment lasts sixty seconds.
         let response = timeout(Duration::from_secs(75), send(client, req))
             .await
-            .map_err(|_| sent_failure(Failure::Retry))?;
+            .map_err(|_| sent_failure(Failure::Retry, None))?;
         let response = match response {
             // A certificate is local build input, not the acknowledgment of
             // a server-side operation; discard replies from superseded leases.
@@ -500,23 +504,28 @@ impl Job {
                     return Err(superseded());
                 }
                 if Instant::now() >= connection.deadline {
-                    return Err(sent_failure(Failure::Fenced));
+                    return Err(sent_failure(Failure::Fenced, None));
                 }
                 Ok(response.into_inner())
             }
             Ok(response) => Ok(response.into_inner()),
             Err(_) if *self.lease.borrow() != Some(connection) => return Err(superseded()),
-            Err(status) => match status.code() {
-                Code::FailedPrecondition | Code::PermissionDenied => {
-                    return Err(sent_failure(Failure::Fenced));
+            Err(status) => {
+                let code = status.code();
+                match code {
+                    Code::FailedPrecondition | Code::PermissionDenied => {
+                        return Err(sent_failure(Failure::Fenced, Some(code)));
+                    }
+                    Code::Unavailable
+                    | Code::DeadlineExceeded
+                    | Code::Unknown
+                    | Code::Cancelled
+                    | Code::Unauthenticated => {
+                        return Err(sent_failure(Failure::Retry, Some(code)));
+                    }
+                    _ => Err(code),
                 }
-                Code::Unavailable
-                | Code::DeadlineExceeded
-                | Code::Unknown
-                | Code::Cancelled
-                | Code::Unauthenticated => return Err(sent_failure(Failure::Retry)),
-                code => Err(code),
-            },
+            }
         };
         Ok((response, connection.id))
     }

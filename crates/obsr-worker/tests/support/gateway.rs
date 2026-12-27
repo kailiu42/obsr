@@ -174,6 +174,14 @@ pub(crate) enum CertificateReply {
     },
 }
 
+pub(crate) enum ResolveReply {
+    Error(Status),
+    Held {
+        entered: oneshot::Sender<()>,
+        reply: oneshot::Receiver<Status>,
+    },
+}
+
 #[derive(Debug)]
 pub(crate) struct Published {
     pub(crate) request: CommitResultRequest,
@@ -192,6 +200,8 @@ struct Journal {
     commits: VecDeque<CommitReply>,
     certificate_replies: VecDeque<CertificateReply>,
     certificate_requests: Vec<(u64, u32, u64, u64)>,
+    resolve_replies: VecDeque<ResolveReply>,
+    resolve_requests: Vec<(u64, u32, u64, u64)>,
     sequence: Vec<Observation>,
     logs: BTreeMap<u64, Vec<u8>>,
     starts: BTreeMap<u64, usize>,
@@ -309,6 +319,22 @@ impl GatewayServer {
             .lock()
             .expect("gateway journal")
             .certificate_requests
+            .clone()
+    }
+
+    pub(crate) fn script_resolve(&self, replies: impl IntoIterator<Item = ResolveReply>) {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .resolve_replies
+            .extend(replies);
+    }
+
+    pub(crate) fn resolve_requests(&self) -> Vec<(u64, u32, u64, u64)> {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .resolve_requests
             .clone()
     }
 
@@ -528,16 +554,31 @@ impl WorkerGateway for Gateway {
         &self,
         request: Request<ResolveInputsRequest>,
     ) -> Result<Response<ResolveInputsResponse>, Status> {
-        self.authorize_job(&request, request.get_ref().job_id)
+        let ResolveInputsRequest { job_id, attempt } = *request.get_ref();
+        let (access, capability) = self
+            .authorize_job(&request, job_id)
             .ok_or_else(|| Status::unauthenticated("invalid input credentials"))?;
+        let (reply, untrusted_input) = {
+            let mut journal = self.journal.lock().expect("gateway journal");
+            journal
+                .resolve_requests
+                .push((job_id, attempt, access, capability));
+            (
+                journal.resolve_replies.pop_front(),
+                journal.untrusted_input.clone(),
+            )
+        };
+        match reply {
+            Some(ResolveReply::Error(status)) => return Err(status),
+            Some(ResolveReply::Held { entered, reply }) => {
+                entered.send(()).expect("observe pending ResolveInputs RPC");
+                return Err(reply.await.expect("release pending ResolveInputs RPC"));
+            }
+            None => {}
+        }
         let mut inputs = self.inputs.clone();
-        if let Some(url) = &self
-            .journal
-            .lock()
-            .expect("gateway journal")
-            .untrusted_input
-        {
-            inputs.sources[0].url.clone_from(url);
+        if let Some(url) = untrusted_input {
+            inputs.sources[0].url = url;
         }
         Ok(Response::new(inputs))
     }
