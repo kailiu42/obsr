@@ -81,6 +81,7 @@
     "GET /source/{project}/_yocto": {"handler": "routes/yocto.rs:read", "tool": "obsr_yocto_read", "action": "get_config", "effect": "read", "audiences": ["ro", "rw"], "permission": "project_or_domain_visibility", "availability": "exposed"},
     "GET /source/{project}/_yocto/history": {"handler": "routes/yocto.rs:history", "tool": "obsr_yocto_read", "action": "config_history", "effect": "read", "audiences": ["ro", "rw"], "permission": "project_or_domain_visibility", "availability": "exposed"},
     "GET /source/{project}/_yocto/plan": {"handler": "routes/yocto.rs:plan_status", "exclusion": "Yocto planning status is part of the HTTP API, not the v1 MCP tool contract."},
+    "GET /source/{project}/_yocto/sync": {"handler": "routes/yocto.rs:sync_status", "exclusion": "Yocto synchronization status is part of the HTTP API, not the v1 MCP tool contract."},
     "GET /source/{project}/_yocto/why": {"handler": "routes/yocto.rs:why", "exclusion": "Yocto unit attribution is part of the HTTP API, not the v1 MCP tool contract."},
     "GET /source/{project}/{package}": {"handler": "routes/files.rs:package", "tool": "obsr_source_read", "action": "directory", "effect": "read", "audiences": ["ro", "rw"], "permission": "source_visibility", "availability": "exposed"},
     "GET /source/{project}/{package}/_attribute": {"handler": "routes/attributes/instances.rs:show", "tool": "obsr_meta_read", "action": "show_package_attributes", "effect": "read", "audiences": ["ro", "rw"], "permission": "object_visibility", "availability": "exposed"},
