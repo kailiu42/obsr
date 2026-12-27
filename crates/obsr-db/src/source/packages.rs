@@ -2,6 +2,7 @@
 
 use std::future::Future;
 
+use futures_util::TryStreamExt;
 use obsr_model::scm::ScmUrl;
 use obsr_model::types::{NameError, PackageName, ProjectName};
 use sqlx::{PgConnection, PgTransaction};
@@ -54,6 +55,28 @@ pub struct PackageSummary {
     pub name: PackageName,
     /// Display title, which may be empty.
     pub title: String,
+}
+
+/// Filters and bounds for a page of live package summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageSummaryQuery<'a> {
+    /// Case-insensitive literal substring of the name or title. Blank means no filter.
+    pub q: Option<&'a str>,
+    /// Maximum number of summaries to return.
+    pub limit: PageLimit,
+    /// Number of matching packages to skip; must be nonnegative.
+    pub offset: i64,
+}
+
+/// Live package summaries and counts from the same database snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageSummaryPage {
+    /// The requested page, ordered by name and then by ID.
+    pub items: Vec<PackageSummary>,
+    /// Number of live packages matching the filter, before pagination.
+    pub total: i64,
+    /// Number of live packages in the project, before filtering or pagination.
+    pub project_total: i64,
 }
 
 /// A page of live package names in bytewise order.
@@ -141,6 +164,9 @@ pub enum PackageError {
     /// A row contained invalid metadata.
     #[error("invalid stored package metadata")]
     InvalidMetadata,
+    /// The requested page offset was negative.
+    #[error("package summary page offset must be nonnegative")]
+    InvalidOffset,
     /// Other database errors.
     #[error(transparent)]
     Database(sqlx::Error),
@@ -216,6 +242,23 @@ pub trait PackageRepository: Sync {
         conn: &mut PgConnection,
         project_id: i64,
     ) -> impl Future<Output = Result<Vec<PackageSummary>, PackageError>> + Send;
+
+    /// Lists a page of live package summaries within a live project.
+    ///
+    /// The caller must check access to the project. Missing and archived
+    /// projects return an empty page with zero counts. An out-of-range page
+    /// returns no items but retains both counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageError::InvalidOffset`] for a negative offset, or an
+    /// error if the query fails or a returned package name is invalid.
+    fn list_summaries_page(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+        query: PackageSummaryQuery<'_>,
+    ) -> impl Future<Output = Result<PackageSummaryPage, PackageError>> + Send;
 
     /// Locks a live package for writes, after locking its project against deletion.
     fn lock(
@@ -424,6 +467,64 @@ impl PackageRepository for PgPackages {
             })
         })
         .collect()
+    }
+
+    async fn list_summaries_page(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+        query: PackageSummaryQuery<'_>,
+    ) -> Result<PackageSummaryPage, PackageError> {
+        if query.offset < 0 {
+            return Err(PackageError::InvalidOffset);
+        }
+        let search = query.q.map(str::trim).filter(|q| !q.is_empty());
+        let mut rows = sqlx::query!(
+            r#"WITH candidates AS (
+                   SELECT p.id, p.name, p.title,
+                          ($2::text IS NULL
+                           OR strpos(lower(p.name), lower($2 COLLATE "C")) > 0
+                           OR strpos(lower(p.title COLLATE "und-x-icu"),
+                                     lower($2 COLLATE "und-x-icu")) > 0) AS matched
+                   FROM packages p
+                   JOIN projects j ON j.id = p.project_id
+                   WHERE p.project_id = $1 AND p.deleted_at IS NULL AND j.deleted_at IS NULL
+               ), counts AS (
+                   SELECT count(*) FILTER (WHERE matched) AS total, count(*) AS project_total
+                   FROM candidates
+               ), page AS (
+                   SELECT id, name, title FROM candidates WHERE matched
+                   ORDER BY name, id LIMIT $3 OFFSET $4
+               )
+               SELECT counts.total AS "total!", counts.project_total AS "project_total!",
+                      page.name AS "name?", page.title AS "title?"
+               FROM counts LEFT JOIN page ON true
+               ORDER BY page.name, page.id"#,
+            project_id,
+            search,
+            i64::from(query.limit.get()),
+            query.offset,
+        )
+        .fetch(conn);
+
+        // The aggregate supplies one row even when the page has no items.
+        let mut row = rows.try_next().await?.ok_or(sqlx::Error::RowNotFound)?;
+        let mut page = PackageSummaryPage {
+            items: Vec::new(),
+            total: row.total,
+            project_total: row.project_total,
+        };
+        while let Some((name, title)) = row.name.zip(row.title) {
+            page.items.push(PackageSummary {
+                name: name.try_into()?,
+                title,
+            });
+            let Some(next) = rows.try_next().await? else {
+                break;
+            };
+            row = next;
+        }
+        Ok(page)
     }
 
     async fn lock(&self, tx: &mut PgTransaction<'_>, id: i64) -> Result<Package, PackageError> {

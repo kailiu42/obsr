@@ -1,6 +1,8 @@
 #![cfg(feature = "testing")]
 
-use obsr_db::source::packages::{PackageMetaSpec, PackageRepository, PgPackages};
+use obsr_db::source::packages::{
+    PackageError, PackageMetaSpec, PackageRepository, PackageSummaryQuery, PgPackages,
+};
 use obsr_db::source::projects::{
     PageLimit, PgProjects, ProjectError, ProjectListQuery, ProjectMetaSpec, ProjectPage,
     ProjectRepository, ProjectViewer, validate_exclude_pattern,
@@ -33,6 +35,20 @@ async fn project(tx: &mut PgTransaction<'_>, name: &str, title: &str) -> i64 {
         .await
         .expect("title");
     p.id
+}
+
+async fn package(tx: &mut PgTransaction<'_>, project_id: i64, name: &str, title: &str) -> i64 {
+    let pkg = PgPackages
+        .create(tx, project_id, &name.parse().expect("name"))
+        .await
+        .expect("create package");
+    let mut spec = PackageMetaSpec::default();
+    spec.fields.title = title.into();
+    PgPackages
+        .replace_meta(tx, pkg.id, &spec)
+        .await
+        .expect("package title");
+    pkg.id
 }
 
 fn query(limit: u16) -> ProjectListQuery<'static> {
@@ -225,19 +241,10 @@ async fn summaries_follow_live_packages_and_their_owning_project() {
         (id, "B", "", false),
         (other, "other", "", false),
     ] {
-        let pkg = PgPackages
-            .create(&mut tx, owner, &name.parse().expect("name"))
-            .await
-            .expect("create package");
-        let mut spec = PackageMetaSpec::default();
-        spec.fields.title = title.into();
-        PgPackages
-            .replace_meta(&mut tx, pkg.id, &spec)
-            .await
-            .expect("package title");
+        let pkg_id = package(&mut tx, owner, name, title).await;
         if archive {
             PgPackages
-                .soft_delete(&mut tx, pkg.id)
+                .soft_delete(&mut tx, pkg_id)
                 .await
                 .expect("archive package");
         }
@@ -267,4 +274,162 @@ async fn summaries_follow_live_packages_and_their_owning_project() {
             .expect("restored"),
         live
     );
+}
+
+fn package_query(q: Option<&str>, limit: u16, offset: i64) -> PackageSummaryQuery<'_> {
+    PackageSummaryQuery {
+        q,
+        limit: PageLimit::new(limit).expect("limit"),
+        offset,
+    }
+}
+
+async fn assert_package_page(
+    conn: &mut PgConnection,
+    project_id: i64,
+    query: PackageSummaryQuery<'_>,
+    expected_items: &[(&str, &str)],
+    expected_counts: (i64, i64),
+) {
+    let PackageSummaryQuery { q, limit, offset } = query;
+    let page = PgPackages
+        .list_summaries_page(conn, project_id, query)
+        .await
+        .expect("package page");
+    let items: Vec<_> = page
+        .items
+        .iter()
+        .map(|pkg| (pkg.name.as_str(), pkg.title.as_str()))
+        .collect();
+    let context = (project_id, q, limit, offset);
+    assert_eq!(items, expected_items, "{context:?}");
+    assert_eq!(
+        (page.total, page.project_total),
+        expected_counts,
+        "{context:?}"
+    );
+}
+
+#[tokio::test]
+async fn package_pages_only_count_live_packages_in_live_owning_projects() {
+    let db = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin");
+    let id = project(&mut tx, "Factory", "").await;
+    let other = project(&mut tx, "Other", "").await;
+    let empty = project(&mut tx, "Empty", "").await;
+    let old = package(&mut tx, id, "shared", "old tools").await;
+    let gone = package(&mut tx, id, "gone", "archived tools").await;
+    for pkg_id in [old, gone] {
+        PgPackages
+            .soft_delete(&mut tx, pkg_id)
+            .await
+            .expect("archive package");
+    }
+    package(&mut tx, id, "shared", "new tools").await;
+    package(&mut tx, id, "B", "more tools").await;
+    package(&mut tx, id, "misc", "unrelated").await;
+    package(&mut tx, other, "shared", "other tools").await;
+
+    for (owner, items, counts) in [
+        (
+            id,
+            [("B", "more tools"), ("shared", "new tools")].as_slice(),
+            (2, 3),
+        ),
+        (other, [("shared", "other tools")].as_slice(), (1, 1)),
+    ] {
+        assert_package_page(
+            &mut tx,
+            owner,
+            package_query(Some("tools"), 500, 0),
+            items,
+            counts,
+        )
+        .await;
+    }
+
+    PgProjects.soft_delete(&mut tx, id).await.expect("archive");
+    for owner in [id, -1, empty] {
+        assert_package_page(&mut tx, owner, package_query(None, 500, 0), &[], (0, 0)).await;
+    }
+}
+
+#[tokio::test]
+async fn package_page_counts_do_not_follow_limit_or_offset() {
+    let db = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin");
+    let id = project(&mut tx, "Factory", "").await;
+    package(&mut tx, id, "zeta", "Tools for Z").await;
+    package(&mut tx, id, "Alpha", "Tools for A").await;
+    package(&mut tx, id, "misc", "unrelated").await;
+
+    assert!(PageLimit::new(0).is_none());
+    assert!(PageLimit::new(501).is_none());
+    assert!(matches!(
+        PgPackages
+            .list_summaries_page(&mut tx, id, package_query(Some("tools"), 1, -1))
+            .await,
+        Err(PackageError::InvalidOffset)
+    ));
+    for (offset, items) in [
+        (0, [("Alpha", "Tools for A")].as_slice()),
+        (1, [("zeta", "Tools for Z")].as_slice()),
+        (2, [].as_slice()),
+        (i64::MAX, [].as_slice()),
+    ] {
+        assert_package_page(
+            &mut tx,
+            id,
+            package_query(Some("tools"), 1, offset),
+            items,
+            (2, 3),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn package_page_search_matches_literal_name_or_title_once() {
+    let db = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin");
+    let id = project(&mut tx, "Factory", "").await;
+    let all = [
+        ("Needle-bin", "Name only"),
+        ("blank", ""),
+        ("dual-needle", "Needle in both"),
+        ("path", r"a\b"),
+        ("percent", "100%"),
+        ("title-only", "A NeEdLe Édition"),
+        ("underscore", "build_path"),
+    ];
+    for (name, title) in all {
+        package(&mut tx, id, name, title).await;
+    }
+
+    for (term, items) in [
+        (
+            " \tnEeDlE\n ",
+            [
+                ("Needle-bin", "Name only"),
+                ("dual-needle", "Needle in both"),
+                ("title-only", "A NeEdLe Édition"),
+            ]
+            .as_slice(),
+        ),
+        ("édition", [("title-only", "A NeEdLe Édition")].as_slice()),
+        ("%", [("percent", "100%")].as_slice()),
+        ("_", [("underscore", "build_path")].as_slice()),
+        (r"\", [("path", r"a\b")].as_slice()),
+        ("not found", [].as_slice()),
+        (" \t\n ", all.as_slice()),
+    ] {
+        assert_package_page(
+            &mut tx,
+            id,
+            package_query(Some(term), 500, 0),
+            items,
+            (items.len() as i64, 7),
+        )
+        .await;
+    }
 }
