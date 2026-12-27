@@ -386,17 +386,20 @@ impl Api {
         .await
     }
 
+    pub(crate) fn seed_cache(&self, key: &CacheKey, bytes: impl Into<Bytes>) {
+        self.state
+            .lock()
+            .expect("fake API state")
+            .cache
+            .insert(cache_path(key), bytes.into());
+    }
+
     pub(crate) fn cached(&self, key: &CacheKey) -> Option<Bytes> {
         self.state
             .lock()
             .expect("fake API state")
             .cache
-            .get(&format!(
-                "{}/{}/{}",
-                key.domain(),
-                key.class().as_str(),
-                key.path().as_str()
-            ))
+            .get(&cache_path(key))
             .cloned()
     }
 }
@@ -554,6 +557,19 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
         if !authorized(&parts.headers, CACHE_TOKEN) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
+        if parts.method == Method::HEAD {
+            return match state.cache.get(key) {
+                Some(bytes) => (
+                    [
+                        ("content-length", bytes.len().to_string()),
+                        ("repr-digest", representation_digest(bytes)),
+                    ],
+                    (),
+                )
+                    .into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
+        }
         if parts.method != Method::PUT {
             return StatusCode::NOT_FOUND.into_response();
         }
@@ -694,6 +710,15 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+fn cache_path(key: &CacheKey) -> String {
+    format!(
+        "{}/{}/{}",
+        key.domain(),
+        key.class().as_str(),
+        key.path().as_str()
+    )
 }
 
 fn representation_digest(bytes: &[u8]) -> String {

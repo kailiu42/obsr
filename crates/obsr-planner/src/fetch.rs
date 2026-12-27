@@ -16,7 +16,7 @@ use obsr_db::{
         domains,
         downloads::{self, MAX_FAILURE_MESSAGE_BYTES, MAX_FAILURE_PN_BYTES, MAX_FETCH_FAILURES},
         plans,
-        tasks::TaskLease,
+        tasks::{self, LeasedTask, TaskLease},
     },
 };
 use obsr_model::{
@@ -49,19 +49,43 @@ type Manifest = BTreeMap<String, Vec<YoctoDownloadRequirement>>;
 pub(crate) struct FetchPlan {
     pub(crate) manifest: Manifest,
     objects: BTreeMap<LayerPath, PlannedDownload>,
+    suspect: BTreeSet<String>,
+}
+
+impl FetchPlan {
+    fn failures(&self) -> Failures<'_> {
+        let mut failures = Failures::default();
+        for pn in &self.suspect {
+            failures.record(
+                pn,
+                "SCM mirror object already exists but is requested again for this plan; it may lack required revisions and cannot be replaced",
+            );
+        }
+        failures
+    }
+
+    pub(crate) fn receipt_without_downloads(&self) -> Receipt {
+        Receipt {
+            failures: self.failures().finish(),
+            ..Receipt::default()
+        }
+    }
 }
 
 pub(crate) async fn prepare(
     s: &Services,
-    context_id: i64,
+    claim: &LeasedTask,
     domain: i64,
 ) -> Result<Option<FetchPlan>> {
-    let source = {
+    let (source, refetch) = {
         let mut conn = s.pool.acquire().await?;
-        plans::fetch_source(&mut conn, context_id).await?
-    };
-    let Some(source) = source else {
-        return Ok(None);
+        let Some(source) = plans::fetch_source(&mut conn, claim.context_id).await? else {
+            return Ok(None);
+        };
+        let refetch =
+            tasks::fetch_succeeded_since_plan(&mut conn, source.plan_id, claim.lease.task_id)
+                .await?;
+        (source, refetch)
     };
     let digest = source.blob_sha256;
     let key = CacheKey::new(domain, CacheClass::Plan, &format!("{digest}.json.zst"))?;
@@ -86,7 +110,7 @@ pub(crate) async fn prepare(
     })
     .await??;
     Ok(Some(
-        missing_manifest(plan.output(), domain, |key| async move {
+        missing_manifest(plan.output(), domain, refetch, |key| async move {
             Ok(s.cache.head_download(&key, &s.cache_credential).await?)
         })
         .await?,
@@ -96,6 +120,7 @@ pub(crate) async fn prepare(
 async fn missing_manifest<F>(
     plan: &YoctoPlanOutput,
     domain: i64,
+    refetch: bool,
     head: impl Fn(CacheKey) -> F,
 ) -> Result<FetchPlan>
 where
@@ -138,10 +163,17 @@ where
         }
     }
     drop(in_flight);
-    objects.retain(|name, _| !present.contains(name));
     let mut manifest = Manifest::new();
+    let mut suspect = BTreeSet::new();
     for (pn, item) in entries() {
-        if !objects.contains_key(&item.filename) {
+        if present.contains(&item.filename) {
+            // HEAD proves existence, not that an immutable SCM mirror contains its revisions.
+            if refetch
+                && objects[&item.filename].object_path != item.filename
+                && !suspect.contains(pn)
+            {
+                suspect.insert(pn.clone());
+            }
             continue;
         }
         // The planner embeds uninative in each affected target's downloads;
@@ -152,7 +184,12 @@ where
             downloads.push(item.clone());
         }
     }
-    Ok(FetchPlan { manifest, objects })
+    objects.retain(|name, _| !present.contains(name));
+    Ok(FetchPlan {
+        manifest,
+        objects,
+        suspect,
+    })
 }
 
 async fn cache_digest(
@@ -346,8 +383,10 @@ async fn publish_report<U>(
         bool,
     ) -> BoxFuture<'a, Result<Publication, CacheError>>,
 ) -> Result<Receipt> {
-    let FetchPlan { manifest, objects } = plan;
-    let mut failures = Failures::default();
+    let FetchPlan {
+        manifest, objects, ..
+    } = plan;
+    let mut failures = plan.failures();
     let mut downloads = Vec::new();
     for (pn, message) in report.failures {
         if let Some((pn, _)) = manifest.get_key_value(pn.as_str()) {
@@ -634,7 +673,7 @@ mod tests {
             sha256: "a".repeat(64).parse()?,
             size: 128,
         };
-        let result = missing_manifest(&plan, 12, |key| {
+        let result = missing_manifest(&plan, 12, true, |key| {
             assert_eq!(key.domain(), 12);
             assert!(heads.borrow_mut().insert(key.path().as_str().to_owned()));
             future::ready(Ok(matches!(
@@ -645,6 +684,7 @@ mod tests {
         })
         .await?;
         assert_eq!(heads.into_inner().len(), 4);
+        assert!(result.receipt_without_downloads().failures.is_empty());
         assert_eq!(
             serde_json::to_value(result.manifest)?,
             json!({"": [native], "one": [missing], "two": [wrong_cached]})
@@ -679,7 +719,7 @@ mod tests {
         let lookup = |key: CacheKey| future::ready(Ok(objects.borrow().get(key.path()).cloned()));
         let mut written = Vec::new();
         for (graph, content) in [(&old, "d"), (&next, "e")] {
-            let planned = missing_manifest(graph, 9, lookup).await?;
+            let planned = missing_manifest(graph, 9, false, lookup).await?;
             assert_eq!(planned.manifest.len(), 2);
             let sha256: Sha256 = content.repeat(64).parse()?;
             let staged = HashMap::from([(
@@ -733,12 +773,20 @@ mod tests {
         for (object, digest) in written {
             assert_eq!(objects.borrow()[&object].sha256, digest);
         }
-        assert!(missing_manifest(&old, 9, lookup).await?.manifest.is_empty());
+        let first = missing_manifest(&old, 9, false, lookup).await?;
+        assert!(first.manifest.is_empty());
+        assert!(first.receipt_without_downloads().failures.is_empty());
+        let repeat = missing_manifest(&next, 9, true, lookup).await?;
+        assert!(repeat.manifest.is_empty());
+        let failures = repeat.receipt_without_downloads().failures;
+        assert_eq!(
+            failures.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["main", "stable"]
+        );
         assert!(
-            missing_manifest(&next, 9, lookup)
-                .await?
-                .manifest
-                .is_empty()
+            failures
+                .values()
+                .all(|message| message.contains("may lack required revisions"))
         );
         Ok(())
     }
@@ -816,7 +864,11 @@ mod tests {
         };
         let receipt = publish_report(
             2,
-            &FetchPlan { manifest, objects },
+            &FetchPlan {
+                manifest,
+                objects,
+                suspect: BTreeSet::from(["cached-scm".into()]),
+            },
             (report, &staged),
             &[Observation {
                 host: "cdn.example".into(),
@@ -845,6 +897,10 @@ mod tests {
         assert_eq!(
             receipt.failures,
             BTreeMap::from([
+                (
+                    "cached-scm".into(),
+                    "SCM mirror object already exists but is requested again for this plan; it may lack required revisions and cannot be replaced".into()
+                ),
                 (
                     "conflict".into(),
                     "download mirror contains different content".into()
@@ -891,6 +947,7 @@ mod tests {
                     .map(|pn| (pn.clone(), requirements.clone()))
                     .collect(),
                 objects: BTreeMap::new(),
+                suspect: BTreeSet::new(),
             };
             // In the overflow cases the first key is discovered later from the
             // missing files, while the last retained key must make room for the summary.

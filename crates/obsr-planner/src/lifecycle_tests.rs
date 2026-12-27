@@ -3,16 +3,19 @@ use std::{io::Read as _, num::NonZeroU16};
 use obsr_db::{
     build::{SchedulerEpoch, Target},
     testing::TestDb,
-    yocto::{plans, projects},
+    yocto::{planning::TaskState, plans, projects},
 };
-use obsr_model::yocto::{YoctoRelease, YoctoRole, YoctoSchemaVersion};
+use obsr_model::yocto::{LayerPath, YoctoRelease, YoctoRole, YoctoSchemaVersion};
 use obsr_storage_client::cache::AttributionKind;
 use obsr_yocto::{
     context::BitbakeInput,
     plan::{PlanLimits, parse_installed_graph},
 };
 use reqwest::{Method, StatusCode};
-use ruzstd::decoding::StreamingDecoder;
+use ruzstd::{
+    decoding::StreamingDecoder,
+    encoding::{CompressionLevel, compress_to_vec},
+};
 use sqlx::{Connection as _, PgConnection};
 
 use super::*;
@@ -821,6 +824,109 @@ async fn invalid_domain_and_executor_fail_without_creating_jobs() -> Result<()> 
         assert_eq!(task_state(pool, id).await?, "failed");
     }
     assert!(api.created_jobs().is_empty());
+    running.stop().await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_fetch_reports_cached_scm_mirrors_without_creating_jobs() -> Result<()> {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let api = Api::start().await?;
+    seed_catalog(pool, &api).await?;
+    let (domain, tool) = domain(pool, "Build").await?;
+    let target = target(pool, "Composition", domain).await?;
+    let (plan_task, context) = enqueue_plan(pool, &target, &inputs(domain, tool)).await?;
+
+    let mirror: LayerPath = "git2_git.example.project.tar.gz".parse()?;
+    let scm = json!({
+        "filename": mirror,
+        "source_uri": "git://git.example/project;branch=main",
+        "revisions": [{"revision": "a".repeat(40), "branch": "main"}],
+    });
+    let archive_bytes = b"ordinary archive".as_slice();
+    let ordinary = json!({
+        "filename": "archive.tar",
+        "source_uri": "https://cdn.example/archive.tar",
+        "sha256": hex::encode(Hasher::digest(archive_bytes)),
+    });
+    let unit = |name: &str, pn: &str, download: &Value| {
+        json!({
+            "unit": name, "pn": pn, "kind": "recipe", "layer": "obsr:oe-core",
+            "recipe_path": format!("meta/{pn}.bb"), "signature": "c".repeat(64),
+            "downloads": [download],
+        })
+    };
+    let plan = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "units": [
+            unit("kernel:main", "kernel", &scm),
+            unit("kernel-tools", "kernel-tools", &scm),
+            unit("archive", "archive", &ordinary),
+        ],
+    }))?;
+    let graph = parse_installed_graph(&plan, &PlanLimits::default())?;
+    let objects = graph.output().download_objects()?;
+    api.seed_cache(
+        &CacheKey::planned_download(domain, &objects[&mirror])?,
+        b"existing mirror".as_slice(),
+    );
+    api.seed_cache(
+        &CacheKey::new(domain, CacheClass::Download, "archive.tar")?,
+        archive_bytes,
+    );
+    let compressed = compress_to_vec(plan.as_slice(), CompressionLevel::Fastest);
+    let digest: Sha256 = hex::encode(Hasher::digest(&compressed)).parse()?;
+    api.seed_cache(
+        &CacheKey::new(domain, CacheClass::Plan, &format!("{digest}.json.zst"))?,
+        compressed,
+    );
+    let lease = claim(pool).await?.lease;
+    let mut tx = pool.begin().await?;
+    tasks::complete(
+        &mut tx,
+        lease,
+        Completion::Planned {
+            blob_sha256: &digest,
+            stats: &json!({}),
+        },
+    )
+    .await?;
+    plans::ingest(
+        &mut tx,
+        &epoch(&target),
+        &target,
+        plan_task,
+        Some(plans::PlanIndex {
+            blob_sha256: &digest,
+            units: &graph.output().units,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let running = api.run(api.online_services(db.db()).await?).await?;
+    let diagnostic = "SCM mirror object already exists but is requested again for this plan; it may lack required revisions and cannot be replaced";
+    let mut previous = plan_task;
+    for expected in [
+        json!({"downloads": 0}),
+        json!({
+            "downloads": 0,
+            "failures": {"kernel": diagnostic, "kernel-tools": diagnostic},
+        }),
+    ] {
+        let mut tx = pool.begin().await?;
+        let id = tasks::enqueue(&mut tx, TaskKind::Fetch, context, NonZeroU16::MIN).await?;
+        tx.commit().await?;
+        assert_eq!(output_for(pool, id).await?, expected);
+        assert_eq!(
+            tasks::latest_fetch(&mut *pool.acquire().await?, &target, context, previous).await?,
+            Some((id, TaskState::Succeeded))
+        );
+        assert!(api.created_jobs().is_empty());
+        previous = id;
+    }
     running.stop().await?;
     db.close().await;
     Ok(())
