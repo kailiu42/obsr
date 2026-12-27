@@ -919,6 +919,91 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn oversized_inputs_fail_the_batch_without_enqueueing() -> Result<()> {
+    use std::collections::BTreeSet;
+
+    async fn probe(
+        _: &YoctoOptions,
+        domains: &[i64],
+        _: BTreeSet<&LayerPath>,
+    ) -> Result<dispatch::Downloads> {
+        let sha256: Sha256 = DIGEST.parse()?;
+        // Distinct sstate keys whose paths alone exceed the 16 MiB wire limit.
+        let inputs = (0..120_000)
+            .map(|id| YoctoInputRef {
+                domain: domains[0],
+                kind: YoctoInputKind::Sstate,
+                path: format!(
+                    "00/00/sstate:linux-yocto:qemux86_64-poky-linux:6.1.0:r0:qemux86_64:11:{id:064x}_package_write_rpm.tar.zst"
+                ),
+                sha256: sha256.clone(),
+            })
+            .collect();
+        Ok(dispatch::Downloads {
+            inputs,
+            missing: BTreeSet::new(),
+        })
+    }
+
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let fixture = Fixture::new(test.db()).await;
+    let epoch = &fixture.epoch;
+    let composition = Composition::new(pool, &fixture).await?;
+    initialize(pool, &composition, epoch).await?;
+    let (view, plan) = install_fixture_plan(
+        pool,
+        &composition,
+        epoch,
+        vec![
+            planned_unit("kernel", "linux-yocto", &["boot"]),
+            planned_unit("boot", "boot", &[]),
+        ],
+    )
+    .await?;
+    composition
+        .dispatcher(pool, epoch)
+        .run(
+            &view,
+            frozen_context(pool, &view).await?,
+            &plan,
+            Recheck::Idle,
+            probe,
+        )
+        .await?;
+
+    let target = &composition.target.target;
+    let enqueued: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND kind = 'yocto_build')",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_one(pool)
+    .await?;
+    assert!(!enqueued);
+    let state = composition.status(pool).await?.content;
+    for unit in ["kernel", "boot"] {
+        let status = &state.packstatus.packages[&unit.parse::<MultibuildName>()?];
+        assert_eq!(status.code, PackageCode::Failed);
+        assert_eq!(
+            status.details.as_deref(),
+            Some("exceeds worker message limit")
+        );
+    }
+    assert!(
+        state
+            .lastcheck
+            .context("missing lastcheck")?
+            .get("yocto_job_id")
+            .is_none()
+    );
+    drop(fixture);
+    test.close().await;
+    Ok(())
+}
+
 fn partial_plan() -> Vec<Value> {
     vec![
         planned_unit(

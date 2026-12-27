@@ -19,6 +19,7 @@ use obsr_model::yocto::{
     LayerPath, YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobSpec, YoctoLayerRef,
     YoctoModeReason, YoctoSnapshotRef,
 };
+use obsr_proto::yocto::{YoctoTaskError, grant_budget, task_budget};
 use obsr_storage_client::{
     StorageClient,
     cache::{CacheClass, CacheKey},
@@ -128,7 +129,7 @@ impl Dispatch<'_> {
         drop(conn);
         let mut failure = failure;
         if let (Some(batch), Some(execution)) = (&mut batch, execution) {
-            if obsr_proto::yocto::grant_budget(&execution).is_err() {
+            if grant_budget(&execution).is_err() {
                 failure = Some("exceeds capability limits");
             } else {
                 let downloads = probe(
@@ -137,18 +138,12 @@ impl Dispatch<'_> {
                     required_downloads(plan, batch),
                 )
                 .await?;
-                let (activity, write) = if fetch.is_none() && !downloads.missing.is_empty() {
-                    (
+                let update = if fetch.is_none() && !downloads.missing.is_empty() {
+                    Some((
                         waiting_for_fetch(plan, batch, &downloads.missing),
                         Write::Fetch(execution.domain_chain),
-                    )
+                    ))
                 } else {
-                    let activity = batch
-                        .expected
-                        .keys()
-                        .cloned()
-                        .map(|unit| (unit, Activity::Queued))
-                        .collect();
                     batch.spec.mode_reason = Some(YoctoModeReason::PreciseDisabled);
                     batch.spec.execution = Some(execution);
                     batch.spec.inputs = downloads.inputs;
@@ -162,23 +157,37 @@ impl Dispatch<'_> {
                         .map(str::to_owned)
                         .collect();
                     batch.spec.validate()?;
-                    (
-                        activity,
-                        Write::Enqueue {
-                            spec: &batch.spec,
-                            units: std::mem::take(&mut batch.expected).into_keys().collect(),
-                        },
-                    )
+                    match task_budget(&batch.spec, batch.expected.keys()) {
+                        Ok(()) => Some((
+                            batch
+                                .expected
+                                .keys()
+                                .cloned()
+                                .map(|unit| (unit, Activity::Queued))
+                                .collect(),
+                            Write::Enqueue {
+                                spec: &batch.spec,
+                                units: std::mem::take(&mut batch.expected).into_keys().collect(),
+                            },
+                        )),
+                        Err(YoctoTaskError::TooLarge(_)) => {
+                            failure = Some("exceeds worker message limit");
+                            None
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
                 };
-                let state = plan_state(plan, installed.id, &history, &activity);
-                return self
-                    .apply(
-                        view,
-                        installed,
-                        context_id,
-                        DispatchWrite { state, write, next },
-                    )
-                    .await;
+                if let Some((activity, write)) = update {
+                    let state = plan_state(plan, installed.id, &history, &activity);
+                    return self
+                        .apply(
+                            view,
+                            installed,
+                            context_id,
+                            DispatchWrite { state, write, next },
+                        )
+                        .await;
+                }
             }
         }
         let mut state = plan_state(plan, installed.id, &history, &BTreeMap::new());

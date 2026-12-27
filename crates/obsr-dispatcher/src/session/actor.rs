@@ -22,6 +22,7 @@ use obsr_proto::worker::v1::{
     LeaseRenewed, Ready, RejectJob, RejectReason, SessionRequest, SessionResponse, SlotState,
     Sysrq, UpgradeRequired, Welcome,
 };
+use obsr_proto::yocto::check_assign;
 use obsr_proto::{
     PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION,
 };
@@ -1021,19 +1022,34 @@ impl Actor<'_> {
                 .await?;
             return Ok(());
         };
-        let progress = Some(Box::new(YoctoProgress::new(task.units.iter().cloned())));
+        let message = AssignJob {
+            job_id: wire_id(lease.job.id),
+            attempt: lease.job.attempt.get(),
+            lease_id: lease.lease_id.get(),
+            lease_expires_at: wire_time(deadline)?,
+            job_name: claim.item.job_name,
+            capability_token,
+            grant: admission.grant().map(wire_grant),
+            yocto_task: Some(task),
+            buildinfo: Vec::new(),
+        };
+        if let Err(error) = check_assign(&message) {
+            tracing::warn!(
+                job = ?lease.job,
+                encoded = error.encoded,
+                limit = error.limit,
+                "oversized Yocto assignment"
+            );
+            self.release(lease, Some(RejectReason::InvalidGrant))
+                .await?;
+            return Ok(());
+        }
+        let progress = message
+            .yocto_task
+            .as_ref()
+            .map(|task| Box::new(YoctoProgress::new(task.units.iter().cloned())));
         self.offer(
-            AssignJob {
-                job_id: wire_id(lease.job.id),
-                attempt: lease.job.attempt.get(),
-                lease_id: lease.lease_id.get(),
-                lease_expires_at: wire_time(deadline)?,
-                job_name: claim.item.job_name,
-                capability_token,
-                grant: admission.grant().map(wire_grant),
-                yocto_task: Some(task),
-                buildinfo: Vec::new(),
-            },
+            message,
             Assignment {
                 lease,
                 deadline,
