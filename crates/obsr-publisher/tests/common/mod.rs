@@ -1,5 +1,8 @@
 //! Real scheduler, index, volume and signer inputs shared by round and replay tests.
 
+#[cfg(feature = "testing")]
+pub mod yocto;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;

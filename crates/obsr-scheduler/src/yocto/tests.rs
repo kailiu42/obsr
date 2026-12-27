@@ -1,4 +1,5 @@
 use anyhow::Context as _;
+use obsr_db::advisory;
 use obsr_db::build::{
     BuildError, ReaperEpoch,
     jobs::{
@@ -9,14 +10,19 @@ use obsr_db::build::{
     scheduling::list_scheduling_targets,
 };
 use obsr_db::leader::LeaderElector;
+use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
+use obsr_db::source::{
+    meta::FlagSpec,
+    projects::{PgProjects, ProjectRepository},
+};
 use obsr_db::testing::{TestDb, expire_build_job_lease, terminate_advisory_lock_holder};
 use obsr_db::yocto::{
     config::{self, NewYoctoConfig},
     domains, rebuilds,
     tasks::{self, Completion, LeasedTask, TaskKind},
 };
-use obsr_model::events::{AbortMode, RepoAbortJob, RepoAbortV3};
-use obsr_model::types::{Attempt, BuildOutcome, JobId, LeaseId, Prpa};
+use obsr_model::events::{AbortMode, RepoAbortJob, RepoAbortV3, RepoFinishedV2};
+use obsr_model::types::{Attempt, BuildOutcome, FlagKind, FlagState, JobId, LeaseId, Prpa};
 use obsr_model::yocto::{
     LayerPath, YoctoBuildOutput, YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoModeReason,
 };
@@ -1017,6 +1023,333 @@ fn partial_plan() -> Vec<Value> {
     ]
 }
 
+async fn publication_key(
+    pool: &PgPool,
+    project: i64,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<i64> {
+    let mut tx = pool.begin().await?;
+    let key = PgSigningKeys
+        .create_or_replace(
+            &mut tx,
+            Some(project),
+            &NewSigningKey {
+                fingerprint: SOURCE_COMMIT,
+                algorithm: "RSA",
+                key_size: 4096,
+                user_id: "fixture",
+                public_key: "fixture",
+                ssl_certificate: None,
+                expires_at,
+            },
+            &WrappedSecret::new("fixture".into(), vec![1]),
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(key.id)
+}
+
+async fn publication_flag(
+    pool: &PgPool,
+    target: &SchedulingTarget,
+    disabled: Option<FlagKind>,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let mut meta = PgProjects.load_meta(&mut tx, target.project_id).await?;
+    meta.children.flags = disabled
+        .map(|kind| FlagSpec {
+            kind,
+            state: FlagState::Disable,
+            repository: (kind != FlagKind::Access).then(|| target.repository.clone()),
+            arch: (kind != FlagKind::Access).then(|| target.target.arch.clone()),
+        })
+        .into_iter()
+        .collect();
+    PgProjects
+        .replace_meta(&mut tx, target.project_id, &meta)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn publication_events(pool: &PgPool) -> Result<Vec<RepoFinishedV2>> {
+    let rows: Vec<(i16, Value)> = sqlx::query_as(
+        "SELECT version, payload FROM events WHERE kind = 'repo.finished' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|(version, value)| {
+            assert_eq!(version, 2);
+            Ok(serde_json::from_value(value)?)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn settled_targets_announce_each_generation_with_exact_attempt_provenance() -> Result<()> {
+    use results::{YoctoAppliedUnit, YoctoImportStart};
+
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let fixture = Fixture::new(test.db()).await;
+    let epoch = &fixture.epoch;
+    let composition = Composition::new(pool, &fixture).await?;
+    let target = &composition.target.target;
+    let project = composition.target.project_id;
+    let dispatch = composition.dispatcher(pool, epoch);
+    let units = || {
+        vec![
+            planned_unit("kernel", "linux", &["boot"]),
+            planned_unit("boot", "boot", &[]),
+        ]
+    };
+    initialize(pool, &composition, epoch).await?;
+    let mut initial_units = units();
+    initial_units[0]["signature"] = json!(format!("{:064x}", 1));
+    let (view, plan) = install_fixture_plan(pool, &composition, epoch, initial_units).await?;
+    let input = frozen_context(pool, &view).await?;
+    let source_plan = view.current_plan.as_ref().context("original plan")?;
+    dispatch
+        .run(
+            &view,
+            input.clone(),
+            &plan,
+            Recheck::Idle,
+            dispatch::probe_downloads,
+        )
+        .await?;
+    let job = composition.job(pool).await?;
+    let lease = assign(pool, job.job.id).await?;
+    let key = publication_key(pool, project, None).await?;
+    assert!(matches!(
+        dispatch
+            .run(
+                &view,
+                input,
+                &plan,
+                Recheck::Idle,
+                dispatch::probe_downloads
+            )
+            .await?,
+        Check::Composition {
+            update: None,
+            next: Recheck::Recover,
+        },
+    ));
+    assert!(publication_events(pool).await?.is_empty());
+    let report: YoctoBuildOutput = serde_json::from_value(json!({"schema_version":1,"units":[
+        {"unit":"boot","status":{"code":"succeeded","actual_signature":DIGEST}},
+        {"unit":"kernel","status":{"code":"succeeded","actual_signature":DIGEST}}
+    ]}))?;
+    let mut tx = pool.begin().await?;
+    PgBuildJobs
+        .commit_yocto_result(
+            &mut tx,
+            job.repo_shard_id,
+            lease,
+            YoctoCommit {
+                outcome: &BuildOutcome::Succeeded,
+                manifest: &[],
+                output: Some(&report),
+                telemetry: None,
+                resolution: None,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    let mut tx = pool.begin().await?;
+    let YoctoImportStart::Pending(import) = results::begin_import(
+        &mut tx,
+        job.repo_shard_id,
+        target,
+        lease.job,
+        lease.lease_id,
+        &report,
+    )
+    .await?
+    else {
+        anyhow::bail!("first import should not replay");
+    };
+    import
+        .apply(
+            &[
+                YoctoAppliedUnit {
+                    unit: "boot".parse()?,
+                    state: YoctoResultState::Succeeded,
+                    actual_signature: Some(DIGEST.parse()?),
+                    details: None,
+                },
+                YoctoAppliedUnit {
+                    unit: "kernel".parse()?,
+                    // Its actual signature doesn't match the pinned plan.
+                    state: YoctoResultState::Finished,
+                    actual_signature: Some(DIGEST.parse()?),
+                    details: None,
+                },
+            ],
+            &[],
+        )
+        .await?;
+    tx.commit().await?;
+    composition.check(pool, epoch).await?;
+    assert!(publication_events(pool).await?.is_empty());
+
+    let (view, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
+    let input = frozen_context(pool, &view).await?;
+    let check = || {
+        dispatch.run(
+            &view,
+            input.clone(),
+            &plan,
+            Recheck::Idle,
+            dispatch::probe_downloads,
+        )
+    };
+    for kind in [
+        FlagKind::Publish,
+        FlagKind::Access,
+        FlagKind::BinaryDownload,
+    ] {
+        publication_flag(pool, &composition.target, Some(kind)).await?;
+        check().await?;
+        let lastcheck = composition
+            .status(pool)
+            .await?
+            .content
+            .lastcheck
+            .context("plan")?;
+        assert!(lastcheck.get("publication").is_none(), "{kind}");
+        assert!(publication_events(pool).await?.is_empty(), "{kind}");
+    }
+    publication_flag(pool, &composition.target, None).await?;
+    publication_key(pool, project, Some(OffsetDateTime::UNIX_EPOCH)).await?;
+    check().await?;
+    assert!(publication_events(pool).await?.is_empty());
+    let current_key = publication_key(pool, project, None).await?;
+    assert_ne!(key, current_key);
+
+    let mut replay = pool.begin().await?;
+    assert!(matches!(
+        results::begin_import(
+            &mut replay,
+            job.repo_shard_id,
+            target,
+            lease.job,
+            lease.lease_id,
+            &report,
+        )
+        .await?,
+        YoctoImportStart::Replay
+    ));
+    let serializes = async {
+        // Wait until the scheduler is actually contending on the import lock.
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks
+             WHERE locktype = 'advisory' AND NOT granted
+               AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *replay)
+        .await?
+        {}
+        advisory::xact_lock(
+            &mut replay,
+            "publish-request",
+            &target.repository_id.to_string(),
+        )
+        .await?;
+        replay.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(check(), serializes)
+    })
+    .await??;
+    check().await?;
+    let first = composition.status(pool).await?.content;
+    assert_eq!(first.state, RepoStateCode::Finished);
+    let first = first.lastcheck.context("settled plan")?;
+    let first = &first["publication"];
+    let expected_event = RepoFinishedV2::new(
+        Prpa::new(
+            composition.target.project.clone(),
+            composition.target.repository.clone(),
+            target.arch.clone(),
+        ),
+        target.repository_id.try_into()?,
+        None,
+    );
+    assert_eq!(
+        publication_events(pool).await?,
+        std::slice::from_ref(&expected_event)
+    );
+    assert_eq!(first["key"]["id"], current_key);
+    assert_eq!(first["targets"]["virtual/kernel"]["state"], "succeeded");
+    assert!(first["targets"].get("boot").is_none());
+    let origin = &first["targets"]["virtual/kernel"]["origin"];
+    assert_eq!(
+        *origin,
+        json!({
+            "plan_id": source_plan.id,
+            "context_digest": source_plan.context_digest,
+            "job": lease.job.id,
+            "attempt": lease.job.attempt,
+            "signature": DIGEST,
+        }),
+    );
+
+    let mut tx = pool.begin().await?;
+    config::commit(
+        &mut tx,
+        project,
+        NewYoctoConfig {
+            content: &CONFIG.replace("distro: poky", "distro: poky-next"),
+            user_login: &"scheduler".parse()?,
+            comment: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    initialize(pool, &composition, epoch).await?;
+    check().await?;
+    assert_eq!(
+        publication_events(pool).await?,
+        std::slice::from_ref(&expected_event)
+    );
+    let (next, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
+    dispatch
+        .run(
+            &next,
+            frozen_context(pool, &next).await?,
+            &plan,
+            Recheck::Idle,
+            dispatch::probe_downloads,
+        )
+        .await?;
+    let next = composition
+        .status(pool)
+        .await?
+        .content
+        .lastcheck
+        .context("new plan")?;
+    let next = &next["publication"];
+    assert!(next["input_generation"].as_i64() > first["input_generation"].as_i64());
+    assert_eq!(next["policy_digest"], first["policy_digest"]);
+    assert_eq!(next["context"]["distro"], "poky-next");
+    assert_eq!(next["targets"]["virtual/kernel"]["origin"], *origin);
+    assert_eq!(
+        next["contexts"][source_plan.context_digest.as_str()]["distro"],
+        "poky"
+    );
+    assert_eq!(
+        publication_events(pool).await?,
+        [expected_event.clone(), expected_event]
+    );
+    drop(fixture);
+    test.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap() -> Result<()> {
     use results::{YoctoAppliedUnit, YoctoImportStart};
@@ -1027,6 +1360,7 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
     let epoch = &fixture.epoch;
     let mut composition = Composition::new(pool, &fixture).await?;
     composition.options.max_batch_rounds = 1;
+    publication_key(pool, composition.target.project_id, None).await?;
     let target = &composition.target.target;
     let dispatch = composition.dispatcher(pool, epoch);
     initialize(pool, &composition, epoch).await?;
@@ -1140,6 +1474,12 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
         )
         .await?;
     let state = composition.status(pool).await?.content;
+    let lastcheck = state.lastcheck.as_ref().context("finished plan")?;
+    assert_eq!(state.state, RepoStateCode::Finished);
+    assert_eq!(
+        lastcheck["publication"]["targets"]["virtual/kernel"],
+        json!({"unit": "kernel", "state": "blocked", "details": "waiting for adapter", "origin": null}),
+    );
     for (name, code) in [
         ("boot", PackageCode::Succeeded),
         ("broken:board", PackageCode::Failed),

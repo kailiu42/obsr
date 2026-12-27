@@ -23,7 +23,7 @@ use obsr_filestore::{
 };
 use obsr_model::types::{
     Arch, Attempt, FileName, FlagKind, FlagState, JobId, MultibuildName, PackageCode, PackageName,
-    Producer, Prp, Prpa, Sha256,
+    Producer, ProjectName, Prp, Prpa, Sha256,
 };
 use obsr_storage_client::sign::apk::ApkPublicKey;
 use regex::RegexSet;
@@ -33,6 +33,7 @@ use tokio::task;
 use crate::metadata::{Metadata, apk};
 use crate::policy::{PolicyKey, PublicationPolicy, RepoFormat};
 use crate::round::RoundInvalidated;
+use crate::yocto;
 
 mod checkpoints;
 mod debian;
@@ -49,11 +50,11 @@ use manifest::{
 };
 
 #[derive(PartialEq, Eq)]
-struct Repository {
-    project_id: i64,
-    prp: Prp,
+pub(super) struct Repository {
+    pub(super) project_id: i64,
+    pub(super) prp: Prp,
     title: String,
-    architectures: Vec<Arch>,
+    pub(super) architectures: Vec<Arch>,
     flags: Vec<FlagSpec>,
     has_paths: bool,
 }
@@ -94,7 +95,7 @@ async fn identify(
     Ok(None)
 }
 
-async fn repository(
+pub(super) async fn repository(
     conn: &mut PgConnection,
     id: i64,
     inputs: &PublishInputs,
@@ -200,6 +201,18 @@ pub(crate) async fn needed(
     if PgSearchProjection.repo_shard(conn, id).await? != Some(shard_id) {
         return Ok(Demand::Covered);
     }
+    if let Some(composition) = yocto::composition(conn, &repo).await? {
+        return yocto::needed(
+            conn,
+            id,
+            &repo,
+            &composition,
+            inputs,
+            published_policy_digest,
+            serving,
+        )
+        .await;
+    }
     let checkpoints =
         Checkpoints::load(conn, id, &repo.architectures, published_policy_digest).await?;
     if serving && PgPublishWithdrawals.has_pending(conn, id).await? {
@@ -216,14 +229,20 @@ pub(super) struct LinkedSelection {
     pub(super) inputs: PublishInputs,
     pub(super) format: RepoFormat,
     pub(super) policy_digest: Option<Sha256>,
-    pub(super) metadata: Metadata,
+    pub(super) metadata: Option<Metadata>,
+    pub(super) yocto: Option<yocto::Publication>,
     pub(super) applied: Vec<AppliedWithdrawal>,
     pub(super) served_empty: bool,
     pub(super) signing_key: Option<PolicyKey>,
     pub(super) fence: SelectionFence,
 }
 
-pub(crate) struct Selection {
+pub(crate) enum Selection {
+    Packages(Box<PackageSelection>),
+    Yocto(Box<yocto::Selection>),
+}
+
+pub(crate) struct PackageSelection {
     manifest: Manifest,
     verification_key: Option<String>,
     previous: Option<SealedSnapshot>,
@@ -232,10 +251,15 @@ pub(crate) struct Selection {
     metadata: Metadata,
     applied: Vec<AppliedWithdrawal>,
     signing_key: Option<PolicyKey>,
-    fence: SelectionFence,
+    fence: PackageFence,
 }
 
-pub(super) struct SelectionFence {
+pub(super) enum SelectionFence {
+    Packages(Box<PackageFence>),
+    Yocto(Box<yocto::Fence>),
+}
+
+pub(super) struct PackageFence {
     repo: Repository,
     vote: Option<PublicationPolicy>,
     withdrawal_source: Option<String>,
@@ -254,10 +278,36 @@ struct PackagePermission {
 
 impl SelectionFence {
     pub(super) fn project_id(&self) -> i64 {
-        self.repo.project_id
+        self.repo().project_id
+    }
+
+    pub(super) fn project(&self) -> &ProjectName {
+        self.repo().prp.project()
+    }
+
+    fn repo(&self) -> &Repository {
+        match self {
+            Self::Packages(fence) => &fence.repo,
+            Self::Yocto(fence) => &fence.repo,
+        }
     }
 
     pub(super) async fn recheck(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+        inputs: &PublishInputs,
+        current: &PublishedRepo,
+    ) -> Result<()> {
+        match self {
+            Self::Packages(fence) => fence.recheck(tx, id, inputs, current).await,
+            Self::Yocto(fence) => fence.recheck(tx, id, inputs, current).await,
+        }
+    }
+}
+
+impl PackageFence {
+    async fn recheck(
         &self,
         tx: &mut PgTransaction<'_>,
         id: i64,
@@ -280,7 +330,8 @@ impl SelectionFence {
             Err(error) => return Err(error.into()),
         }
         ensure!(
-            repository(tx, id, inputs).await?.as_ref() == Some(&self.repo),
+            repository(tx, id, inputs).await?.as_ref() == Some(&self.repo)
+                && yocto::composition(tx, &self.repo).await?.is_none(),
             RoundInvalidated("repository configuration changed")
         );
         // Project/package metadata writers use these rows to serialize
@@ -384,6 +435,11 @@ async fn capture_selection(
     let repo = repository(&mut tx, id, &row.inputs)
         .await?
         .context("repository is no longer configured")?;
+    if let Some(composition) = yocto::composition(&mut tx, &repo).await? {
+        let selection = yocto::capture(&mut tx, area, id, repo, composition, row).await?;
+        tx.commit().await?;
+        return Ok(Selection::Yocto(Box::new(selection)));
+    }
     let config = PgConfiguration.get(&mut tx).await?;
     let mut withdrawals = PgPublishWithdrawals.list(&mut tx, id, None).await?;
     let force_withdrawal = match mode {
@@ -768,7 +824,7 @@ async fn capture_selection(
         }),
     };
     tx.commit().await?;
-    Ok(Selection {
+    Ok(Selection::Packages(Box::new(PackageSelection {
         manifest,
         verification_key,
         previous,
@@ -777,7 +833,7 @@ async fn capture_selection(
         applied,
         metadata,
         signing_key,
-        fence: SelectionFence {
+        fence: PackageFence {
             repo,
             vote,
             withdrawal_source,
@@ -787,7 +843,7 @@ async fn capture_selection(
             permissions,
             paths,
         },
-    })
+    })))
 }
 
 async fn signing_keys(
@@ -809,7 +865,10 @@ async fn signing_keys(
         .transpose()?
         .cloned();
     let requires_verification = match format {
-        PublishedFormat::RpmMd | PublishedFormat::Arch | PublishedFormat::Apk => true,
+        PublishedFormat::RpmMd
+        | PublishedFormat::Arch
+        | PublishedFormat::Apk
+        | PublishedFormat::Yocto => true,
         PublishedFormat::Debian => policy.is_none(),
     };
     let verification_key = if requires_verification {
@@ -847,7 +906,7 @@ async fn signing_keys(
     Ok((signing_key, verification_key))
 }
 
-fn applies(withdrawal: &Withdrawal, inputs: &PublishInputs) -> bool {
+pub(super) fn applies(withdrawal: &Withdrawal, inputs: &PublishInputs) -> bool {
     inputs
         .get(&withdrawal.arch)
         .is_some_and(|&generation| generation <= withdrawal.full_generation)
@@ -1081,7 +1140,7 @@ fn base_package(package: &MultibuildName) -> &str {
 }
 
 // Match the scheduler's repository > architecture > disable precedence.
-fn live_publish(repo: &Repository, arch: &Arch, package: &[FlagSpec]) -> bool {
+pub(super) fn live_publish(repo: &Repository, arch: &Arch, package: &[FlagSpec]) -> bool {
     let enabled = |flags: &[FlagSpec], kind, inherited| {
         flags
             .iter()
@@ -1170,6 +1229,20 @@ fn result_reader(
 }
 
 impl Selection {
+    pub(super) fn link(
+        self,
+        area: &PublishArea,
+        id: i64,
+        directory: &StagedSnapshot,
+    ) -> Result<LinkedSelection> {
+        match self {
+            Self::Packages(selection) => selection.link(area, id, directory),
+            Self::Yocto(selection) => selection.link(area, id, directory),
+        }
+    }
+}
+
+impl PackageSelection {
     pub(super) fn link(
         mut self,
         area: &PublishArea,
@@ -1383,11 +1456,12 @@ impl Selection {
             inputs: self.manifest.inputs,
             format: self.manifest.format,
             policy_digest: self.manifest.policy_digest,
-            metadata: self.metadata,
+            metadata: Some(self.metadata),
+            yocto: None,
             applied: self.applied,
             served_empty,
             signing_key: self.signing_key,
-            fence: self.fence,
+            fence: SelectionFence::Packages(Box::new(self.fence)),
         })
     }
 }

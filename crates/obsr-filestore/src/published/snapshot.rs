@@ -148,13 +148,6 @@ impl BuildReader {
     ///
     /// Fails if the marker is missing, is not a regular file, or cannot be read.
     pub fn matches_job(&self, job: JobId, attempt: Attempt) -> Result<bool, StoreError> {
-        // A signed i64, slash and unsigned u32 use no more than 31 ASCII bytes.
-        const MAX_MARKER_LEN: usize = 31;
-        let mut expected = [0; MAX_MARKER_LEN];
-        let mut remaining = expected.as_mut_slice();
-        write!(remaining, "{job}/{attempt}")?;
-        let len = MAX_MARKER_LEN - remaining.len();
-        let mut actual = [0; MAX_MARKER_LEN];
         let device = self.area.0.device;
         match entry_stat(&self.dir, PACKAGE_SUCCESS_TRANSFER, device) {
             Ok(_) => return Ok(false),
@@ -165,12 +158,31 @@ impl BuildReader {
             Err(StoreError::NotFound) => open_regular(&self.dir, ".job", device)?,
             result => result?,
         };
-        match file.read_exact(&mut actual[..len]) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
-            Err(error) => return Err(error.into()),
+        Ok(job_prefix_matches(&mut file, job, attempt)? && file.read(&mut [0])? == 0)
+    }
+
+    /// Checks the Yocto import marker, whose final field is the winning lease ID.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the marker is missing, is not a regular file, or cannot be read.
+    pub fn matches_yocto_job(&self, job: JobId, attempt: Attempt) -> Result<bool, StoreError> {
+        let mut file = open_regular(&self.dir, ".job", self.area.0.device)?;
+        if !job_prefix_matches(&mut file, job, attempt)? {
+            return Ok(false);
         }
-        Ok(actual[..len] == expected[..len] && file.read(&mut [0])? == 0)
+        // Slash, positive i64, and one extra byte to detect an oversized marker.
+        let mut tail = [0; 21];
+        let mut remaining = tail.as_mut_slice();
+        io::copy(&mut file.take(21), &mut remaining)?;
+        let len = 21 - remaining.len();
+        let Some(lease) = tail[..len].strip_prefix(b"/") else {
+            return Ok(false);
+        };
+        Ok(lease.len() <= 19
+            && lease.iter().all(u8::is_ascii_digit)
+            && std::str::from_utf8(lease)
+                .is_ok_and(|lease| lease.parse::<i64>().is_ok_and(|lease| lease > 0)))
     }
 
     /// Reads the transfer identity marker from this pinned directory, if present.
@@ -190,7 +202,10 @@ impl BuildReader {
     ///
     /// Fails if the artifact is missing, is not a regular file, or crosses a filesystem.
     pub fn open_artifact(&self, path: &PublishedPath) -> Result<File, StoreError> {
-        open_regular(&self.dir, path.build_filename(), self.area.0.device)
+        let device = self.area.0.device;
+        let (parent, name) = path.build_location();
+        let dir = open_artifact_parent(&self.dir, parent, device)?;
+        open_regular(dir.as_ref().unwrap_or(&self.dir), name, device)
     }
 
     /// Opens a Debian binary by its build basename before its canonical destination is known.
@@ -204,6 +219,34 @@ impl BuildReader {
     pub fn open_debian_binary(&self, filename: &str) -> Result<File, StoreError> {
         debian_build_binary_parts(filename).ok_or(StoreError::InvalidPath)?;
         open_regular(&self.dir, filename, self.area.0.device)
+    }
+}
+
+fn open_artifact_parent(
+    root: &OwnedFd,
+    parent: Option<&str>,
+    device: Dev,
+) -> Result<Option<OwnedFd>, StoreError> {
+    parent
+        .map(|parent| {
+            walk(root, Some(parent), |dir, component| {
+                open_child(dir, component, device)
+            })
+        })
+        .transpose()
+}
+
+fn job_prefix_matches(file: &mut File, job: JobId, attempt: Attempt) -> Result<bool, StoreError> {
+    // A signed i64, slash and unsigned u32 use no more than 31 ASCII bytes.
+    let mut expected = [0; 31];
+    let mut remaining = expected.as_mut_slice();
+    write!(remaining, "{job}/{attempt}")?;
+    let len = 31 - remaining.len();
+    let mut actual = [0; 31];
+    match file.read_exact(&mut actual[..len]) {
+        Ok(()) => Ok(actual[..len] == expected[..len]),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -334,7 +377,7 @@ impl StagedSnapshot {
         {
             return Err(StoreError::CrossDevice);
         }
-        self.link(&source.dir, path.build_filename(), path, size)
+        self.link(&source.dir, path.build_location(), path, size)
     }
 
     /// Carries over an artifact at the same typed path from an earlier snapshot.
@@ -360,18 +403,24 @@ impl StagedSnapshot {
         {
             return Err(StoreError::InvalidPath);
         }
-        let dir = open_child(&source.tree, path.directory(), device)?;
-        self.link(&dir, path.filename(), path, size)
+        self.link(
+            &source.tree,
+            (Some(path.directory()), path.filename()),
+            path,
+            size,
+        )
     }
 
     fn link(
         &self,
-        source: &OwnedFd,
-        source_name: &str,
+        source_root: &OwnedFd,
+        (parent, source_name): (Option<&str>, &str),
         path: &PublishedPath,
         size: u64,
     ) -> Result<File, StoreError> {
         let device = self.repo.device();
+        let source = open_artifact_parent(source_root, parent, device)?;
+        let source = source.as_ref().unwrap_or(source_root);
         let file = fs::openat(
             source,
             source_name,
@@ -385,7 +434,9 @@ impl StagedSnapshot {
         {
             return Err(StoreError::UnexpectedEntry);
         }
-        let dest = ensure_directory(&self.tree, path.directory(), device)?;
+        let dest = walk(&self.tree, Some(path.directory()), |dir, component| {
+            ensure_directory(dir, component, device)
+        })?;
         let dest_name = path.filename();
         fs::linkat(source, source_name, &dest, dest_name, AtFlags::empty())?;
         let linked = entry_stat(&dest, dest_name, device)?;
@@ -457,7 +508,9 @@ impl SealedSnapshot {
     /// Fails if a component is missing or unsafe, or the artifact is not a regular file.
     pub fn open_artifact(&self, path: &PublishedPath) -> Result<File, StoreError> {
         let device = self.repo.device();
-        let dir = open_child(&self.tree, path.directory(), device)?;
+        let dir = walk(&self.tree, Some(path.directory()), |dir, component| {
+            open_child(dir, component, device)
+        })?;
         open_regular(dir, path.filename(), device)
     }
 

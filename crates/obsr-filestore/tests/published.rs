@@ -230,6 +230,68 @@ fn artifact_paths_keep_formats_and_metadata_namespaces_separate() -> TestResult 
 }
 
 #[test]
+fn yocto_paths_preserve_deployment_directories_and_reject_unsafe_names() -> TestResult {
+    let arch: Arch = "x86_64".parse()?;
+    let unit: MultibuildName = "core-image-minimal:sdk".parse()?;
+    let relative = "images/qemux86-64/core-image-minimal.wic.zst";
+    let path = PublishedPath::yocto(&arch, &unit, relative)?;
+    assert_eq!(
+        path.as_str(),
+        "x86_64/core-image-minimal:sdk/images/qemux86-64/core-image-minimal.wic.zst"
+    );
+    assert_eq!(path.filename(), "core-image-minimal.wic.zst");
+    assert_eq!(path.format(), PublishedFormat::Yocto);
+    assert_eq!(path.kind(), PublishedKind::YoctoArtifact);
+    assert_eq!(
+        PublishedPath::yocto(&arch, &unit, "sdk.sh")?.as_str(),
+        "x86_64/core-image-minimal:sdk/sdk.sh"
+    );
+
+    for invalid in [
+        "",
+        "/images/disk.wic.zst",
+        "images/./disk.wic.zst",
+        "images/../disk.wic.zst",
+        "images//disk.wic.zst",
+        "images/",
+        "images/disk\nname",
+        "images/disk\0name",
+        "images/disk name",
+        r"images/disk\name",
+        ".job",
+        ".success-job",
+        ".success-transfer/file",
+        "logfile",
+        "meta/file",
+        &"x".repeat(256),
+        &format!("{}x", "x/".repeat(32)),
+        &format!("{}xx", format!("{}/", "x".repeat(255)).repeat(4)),
+    ] {
+        assert!(
+            matches!(
+                PublishedPath::yocto(&arch, &unit, invalid),
+                Err(StoreError::InvalidPath)
+            ),
+            "{invalid:?}"
+        );
+    }
+    for reserved in [
+        "feed",
+        "build-manifest.json",
+        "sha256sums",
+        "sha256sums.asc",
+    ] {
+        let unit = reserved.parse()?;
+        assert!(PublishedPath::yocto_unit_reserved(&unit), "{reserved}");
+        assert!(matches!(
+            PublishedPath::yocto(&arch, &unit, relative),
+            Err(StoreError::InvalidPath)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn debian_binary_remaps_preserve_suffixes_and_debug_classification() -> TestResult {
     use PublishedFormat::Debian;
     use PublishedKind::{Package, SourceOrDebug};
@@ -530,6 +592,120 @@ async fn build_link_rejects_other_volumes_and_symlinked_destinations() -> TestRe
     fs::remove_file(destination_dir)?;
     stage.link_build(&local, &path, 3)?;
     assert_eq!(fs::read(stage.tree_path().join(path.as_str()))?, b"apk");
+    Ok(())
+}
+
+#[tokio::test]
+async fn yocto_sparse_artifacts_are_pinned_and_carried_without_copying() -> TestResult {
+    let (root, volume, area) = initialize().await?;
+    let arch = "x86_64".parse()?;
+    let unit = "core-image-minimal".parse()?;
+    let relative = "images/qemux86-64/rootfs.wic.zst";
+    let path = PublishedPath::yocto(&arch, &unit, relative)?;
+    let build = root.path().join("build/41/x86_64/core-image-minimal");
+    fs::create_dir_all(build.join("images/qemux86-64"))?;
+    fs::write(build.join(".success-job"), b"601/3")?;
+    let artifact = build.join(relative);
+    let size = u64::from(u32::MAX) + 1;
+    fs::File::create(&artifact)?.set_len(size)?;
+    let ino = fs::metadata(&artifact)?.ino();
+    let reader = area.build_package(REPO, &arch, &unit)?;
+    assert!(reader.matches_job(JobId::new(601), Attempt::new(3))?);
+    assert_eq!(reader.open_artifact(&path)?.metadata()?.ino(), ino);
+
+    let repo = area.repository(REPO)?;
+    let first = repo.stage(&FIRST.parse()?)?;
+    assert!(matches!(
+        first.link_build(&reader, &path, size - 1),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    let file = first.link_build(&reader, &path, size)?;
+    assert_eq!(file.metadata()?.ino(), ino);
+    assert_eq!(file.metadata()?.len(), size);
+    assert_eq!(
+        fs::metadata(first.tree_path().join(path.as_str()))?.ino(),
+        ino
+    );
+    first.write_manifest(b"first")?;
+    let sealed = first.seal()?;
+    assert_eq!(sealed.open_artifact(&path)?.metadata()?.ino(), ino);
+    fs::remove_file(&artifact)?;
+
+    let next = SECOND.parse()?;
+    let second = repo.stage(&next)?;
+    assert!(matches!(
+        second.link_snapshot(&sealed, &path, size - 1),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert_eq!(
+        second
+            .link_snapshot(&sealed, &path, size)?
+            .metadata()?
+            .ino(),
+        ino
+    );
+    second.write_manifest(b"second")?;
+    second.seal()?;
+    repo.lock().await?.set_current(Some(&next))?;
+    let downloaded = download(&volume, path.as_str()).await?;
+    assert_eq!(downloaded.ino(), ino);
+    assert_eq!(downloaded.len(), size);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_yocto_artifact_access_never_follows_parent_symlinks() -> TestResult {
+    let (root, _volume, area) = initialize().await?;
+    let arch = "x86_64".parse()?;
+    let unit = "core-image-minimal".parse()?;
+    let path = PublishedPath::yocto(&arch, &unit, "images/qemux86-64/disk.wic.zst")?;
+    let build = root.path().join("build/41/x86_64/core-image-minimal");
+    fs::create_dir_all(build.join("deploy/qemux86-64"))?;
+    fs::write(build.join("deploy/qemux86-64/disk.wic.zst"), b"disk")?;
+    fs::write(build.join(".success-job"), b"601/3")?;
+    symlink("deploy", build.join("images"))?;
+    let reader = area.build_package(REPO, &arch, &unit)?;
+    assert!(reader.matches_job(JobId::new(601), Attempt::new(3))?);
+    let repo = area.repository(REPO)?;
+    let first = repo.stage(&FIRST.parse()?)?;
+    assert!(matches!(
+        reader.open_artifact(&path),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert!(matches!(
+        first.link_build(&reader, &path, 4),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    fs::remove_file(build.join("images"))?;
+    fs::rename(build.join("deploy"), build.join("images"))?;
+
+    let outside = root.path().join("not-served");
+    fs::create_dir_all(outside.join("qemux86-64"))?;
+    let staged_unit = first.tree_path().join("x86_64/core-image-minimal");
+    fs::create_dir_all(&staged_unit)?;
+    symlink(&outside, staged_unit.join("images"))?;
+    assert!(matches!(
+        first.link_build(&reader, &path, 4),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert!(!outside.join("qemux86-64/disk.wic.zst").exists());
+    fs::remove_file(staged_unit.join("images"))?;
+    first.link_build(&reader, &path, 4)?;
+    first.write_manifest(b"first")?;
+    let sealed = first.seal()?;
+
+    let sealed_unit = sealed.tree_path().join("x86_64/core-image-minimal");
+    fs::rename(sealed_unit.join("images"), sealed_unit.join("deploy"))?;
+    symlink("deploy", sealed_unit.join("images"))?;
+    let second = repo.stage(&SECOND.parse()?)?;
+    assert!(matches!(
+        sealed.open_artifact(&path),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert!(matches!(
+        second.link_snapshot(&sealed, &path, 4),
+        Err(StoreError::UnexpectedEntry)
+    ));
     Ok(())
 }
 

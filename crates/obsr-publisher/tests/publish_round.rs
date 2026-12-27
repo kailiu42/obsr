@@ -7,6 +7,9 @@ pub mod common;
 mod transfer;
 #[path = "publish_round/unsupported_policy.rs"]
 mod unsupported_policy;
+#[cfg(feature = "testing")]
+#[path = "publish_round/yocto.rs"]
+mod yocto;
 
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;

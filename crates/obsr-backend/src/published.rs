@@ -199,7 +199,7 @@ impl PublishedRepos for Backend {
     }
 
     async fn unpublish(&self, prp: &Prp) -> Result<(), BackendError> {
-        let (mut tx, project, id, _) = self.lock_publication(prp).await?;
+        let (mut tx, project, id, _) = self.lock_publication(prp, true).await?;
         let row = PgPublishedRepos.get(&mut tx, id).await?;
         unpublish_repository(&mut tx, &project, id, row.as_ref()).await?;
         tx.commit().await.map_err(PublishError::from)?;
@@ -215,7 +215,7 @@ impl PublishedRepos for Backend {
         if arch.is_none() && packages.is_empty() {
             return self.unpublish(prp).await;
         }
-        let (mut tx, project, id, mut arches) = self.lock_publication(prp).await?;
+        let (mut tx, project, id, mut arches) = self.lock_publication(prp, false).await?;
         if let Some(selected) = arch {
             arches.retain(|a| a == selected);
             if arches.is_empty() {
@@ -253,7 +253,7 @@ impl Backend {
         generation: Option<PublicationGeneration>,
     ) -> Result<bool, BackendError> {
         let (mut tx, project, current_arches) = match self
-            .lock_publication_by_id(prp, project_id, repository_id)
+            .lock_publication_by_id(prp, project_id, repository_id, whole_repository)
             .await
         {
             Ok(locked) => locked,
@@ -293,13 +293,16 @@ impl Backend {
     async fn lock_publication(
         &self,
         prp: &Prp,
+        whole_repository: bool,
     ) -> Result<(PgTransaction<'static>, Project, i64, Vec<Arch>), BackendError> {
         let (project_id, id) = {
             let mut conn = self.db.pool().acquire().await.map_err(PublishError::from)?;
             let owner = project(&mut conn, prp.project()).await?;
             (owner.id, repository(&mut conn, owner.id, prp).await?.0)
         };
-        let (tx, project, arches) = self.lock_publication_by_id(prp, project_id, id).await?;
+        let (tx, project, arches) = self
+            .lock_publication_by_id(prp, project_id, id, whole_repository)
+            .await?;
         Ok((tx, project, id, arches))
     }
 
@@ -308,6 +311,7 @@ impl Backend {
         prp: &Prp,
         project_id: i64,
         id: i64,
+        whole_repository: bool,
     ) -> Result<(PgTransaction<'static>, Project, Vec<Arch>), BackendError> {
         let mut tx = self
             .db
@@ -315,6 +319,11 @@ impl Backend {
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(PublishError::from)?;
+        if whole_repository {
+            // Lock Yocto targets before the publication request. If the guard
+            // or CAS rejects this request the transaction rolls the pins back.
+            obsr_db::yocto::publications::retain(&mut tx, id, None).await?;
+        }
         advisory::xact_lock(&mut tx, PUBLISH_REQUEST, &id.to_string())
             .await
             .map_err(PublishError::from)?;

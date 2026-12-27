@@ -7,6 +7,7 @@ use obsr_db::publish::PublishError;
 use obsr_db::redis::Redis;
 use obsr_db::source::projects::ProjectError;
 use obsr_db::tasks::TaskError;
+use obsr_db::yocto::plans::PlanError;
 use obsr_model::xml::XmlError;
 use obsr_source::buildconfig::BuildConfigError;
 use obsr_source::placement::PgShardCatalog;
@@ -247,6 +248,12 @@ impl From<TaskError> for BackendError {
     }
 }
 
+impl From<PlanError> for BackendError {
+    fn from(error: PlanError) -> Self {
+        Self(Failure::YoctoPublication(error))
+    }
+}
+
 #[derive(Debug, Error)]
 enum Failure {
     #[error("build target not found")]
@@ -259,6 +266,8 @@ enum Failure {
     Project(#[source] ProjectError),
     #[error("repository publication operation failed")]
     Publication(#[source] PublishError),
+    #[error("repository publication plan references could not be updated")]
+    YoctoPublication(#[source] PlanError),
     #[error("repository reconciliation enqueue failed")]
     Task(#[source] TaskError),
     #[error("repository storage client initialization failed")]

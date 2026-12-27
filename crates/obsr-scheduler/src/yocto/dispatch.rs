@@ -14,7 +14,7 @@ use obsr_db::yocto::{
     results::{self, YoctoWaveJob},
     tasks::{self, TaskKind},
 };
-use obsr_model::types::{MultibuildName, PackageCode, Sha256};
+use obsr_model::types::{MultibuildName, PackageCode, RepoStateCode, Sha256};
 use obsr_model::yocto::{
     LayerPath, YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobSpec, YoctoLayerRef,
     YoctoModeReason, YoctoSnapshotRef,
@@ -28,7 +28,9 @@ use obsr_yocto::{batch, context::ContextInputs, impact, plan::ValidatedPlan, res
 use serde::Deserialize as _;
 use sqlx::{PgConnection, PgPool};
 
-use super::{ATTEMPTS, Check, Recheck, YoctoOptions, ingest, plan_state, publish, recover};
+use super::{
+    ATTEMPTS, Check, Recheck, YoctoOptions, ingest, plan_state, publication, publish, recover,
+};
 
 pub(super) struct Dispatch<'a> {
     pub pool: &'a PgPool,
@@ -200,7 +202,6 @@ impl Dispatch<'_> {
                     status.details = Some(details.to_owned());
                 }
             }
-            super::refresh_plan_state(&mut state);
         }
         self.apply(
             view,
@@ -208,7 +209,7 @@ impl Dispatch<'_> {
             context_id,
             DispatchWrite {
                 state,
-                write: Write::Projection,
+                write: Write::Projection(plan),
                 next,
             },
         )
@@ -247,7 +248,7 @@ impl Dispatch<'_> {
             return Ok(recover());
         }
         let chain = match &write {
-            Write::Projection => None,
+            Write::Projection(_) => None,
             Write::Fetch(chain) => Some(chain),
             Write::Enqueue { spec, .. } => spec
                 .execution
@@ -266,7 +267,26 @@ impl Dispatch<'_> {
             }
         }
         let next = match write {
-            Write::Projection => next,
+            Write::Projection(plan) => {
+                if fetch_pending(latest_fetch(&mut tx, target, installed, context_id).await?) {
+                    return Ok(recover());
+                }
+                // There is no more executable work, even if some units remain
+                // blocked by terminal failures or skipped prerequisites.
+                if state.state != RepoStateCode::from("unresolvable") {
+                    state.state = RepoStateCode::Finished;
+                    publication::checkpoint(
+                        &mut tx,
+                        self.target,
+                        installed,
+                        context_id,
+                        plan,
+                        &mut state,
+                    )
+                    .await?;
+                }
+                next
+            }
             Write::Fetch(_) => {
                 if latest_fetch(&mut tx, target, installed, context_id)
                     .await?
@@ -313,7 +333,7 @@ struct DispatchWrite<'a> {
 }
 
 enum Write<'a> {
-    Projection,
+    Projection(&'a ValidatedPlan),
     Fetch(Vec<i64>),
     Enqueue {
         spec: &'a YoctoJobSpec,
@@ -368,6 +388,7 @@ fn current(view: &Snapshot) -> Option<(&InstalledPlan, i64, &Sha256)> {
         && current.context_digest == effective.input.digest
         && view.active_resolve.is_none()
         && !view.resolve_consumable
+        && view.ready_plan.is_none()
         && !view.plan_active)
         .then_some((current, effective.input.id, blob))
 }

@@ -16,6 +16,7 @@ mod round;
 mod search;
 mod select;
 mod sign;
+mod yocto;
 
 #[cfg(feature = "testing")]
 pub mod testing;
