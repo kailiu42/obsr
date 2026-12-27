@@ -455,6 +455,102 @@ async fn failed_provider_change_preserves_then_withdraws_the_served_provider() -
 }
 
 #[tokio::test]
+async fn stale_and_fresh_targets_can_share_a_provider_without_mixing_attempts() -> Result<()> {
+    const ALIAS: &str = "virtual/kernel";
+    const OLD: &str = "linux-yocto";
+    const NEW: &str = "linux-acme";
+    const KERNEL: &str = "images/qemux86-64/bzImage";
+    let c = Composition::start("kirkstone", &[(ALIAS, OLD), (OLD, OLD)]).await?;
+    let f = &c.fixture;
+    let old_files = [Artifact::bytes(KERNEL, b"old kernel")];
+    let first = c
+        .install(
+            1,
+            &[
+                succeeded(ALIAS, OLD, &old_files),
+                succeeded(OLD, OLD, &old_files),
+            ],
+        )
+        .await?;
+    f.publisher.publish(f.id, None).await?;
+    let canonical = format!("{OLD}/{KERNEL}");
+    let old_path = arch_tree(&f.current()?).join(&canonical);
+
+    let failed = Unit {
+        target: Some(ALIAS),
+        name: NEW,
+        outcome: Outcome::Failed("new provider failed"),
+    };
+    let second = c
+        .install(
+            2,
+            &[
+                failed,
+                succeeded(OLD, OLD, &[Artifact::bytes(KERNEL, b"new kernel")]),
+            ],
+        )
+        .await?;
+    f.publisher.publish(f.id, None).await?;
+    let tree = arch_tree(&f.current()?);
+    let doc = manifest(&tree)?;
+    let old = &doc["targets"][ALIAS];
+    let old_origin = &first.targets[ALIAS]["origin"];
+    let archived = format!(
+        "{OLD}/=stale/{}-{}/{KERNEL}",
+        old_origin["job"], old_origin["attempt"]
+    );
+    assert_eq!(old["source_unit"], OLD);
+    assert_eq!(old["stale"], true);
+    assert_eq!(old["origin"], *old_origin);
+    assert_eq!(old["artifacts"][0]["path"], archived);
+    assert_eq!(doc["targets"][OLD]["origin"], second.targets[OLD]["origin"]);
+    assert_eq!(doc["targets"][OLD]["artifacts"][0]["path"], canonical);
+    assert_eq!(fs::read(tree.join(&archived))?, b"old kernel");
+    assert_eq!(fs::read(tree.join(&canonical))?, b"new kernel");
+    linked(&old_path, &tree.join(&archived))?;
+    linked(&c.view(OLD).join(KERNEL), &tree.join(&canonical))?;
+    verify_checksums(&c, &tree, &[archived.clone(), canonical.clone()])?;
+    assert_pins(&c, &c.pins().await?, &[first.id, second.id])?;
+
+    let third = c
+        .install(
+            3,
+            &[
+                Unit {
+                    target: Some(ALIAS),
+                    name: NEW,
+                    outcome: Outcome::Failed("still failed"),
+                },
+                succeeded(OLD, OLD, &[Artifact::bytes(KERNEL, b"third kernel")]),
+            ],
+        )
+        .await?;
+    f.publisher.publish(f.id, None).await?;
+    let tree = arch_tree(&f.current()?);
+    linked(&old_path, &tree.join(&archived))?;
+    assert_eq!(fs::read(tree.join(&canonical))?, b"third kernel");
+    verify_checksums(&c, &tree, &[archived.clone(), canonical.clone()])?;
+    assert_pins(&c, &c.pins().await?, &[first.id, third.id])?;
+
+    let before = f.status().await?;
+    let target = f.target(X86)?;
+    let mut tx = f.db().pool().begin().await?;
+    advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
+    PgPublishWithdrawals
+        .withdraw(&mut tx, &target, Some(&[NEW.parse()?]))
+        .await?;
+    tx.commit().await?;
+    f.publisher.publish(f.id, Some(before.generation)).await?;
+    let tree = arch_tree(&f.current()?);
+    assert!(!tree.join(&archived).try_exists()?);
+    assert_eq!(fs::read(tree.join(&canonical))?, b"third kernel");
+    verify_checksums(&c, &tree, &[canonical])?;
+    assert_pins(&c, &c.pins().await?, &[third.id])?;
+    c.fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn mixed_attempt_digest_cannot_switch_and_the_same_demand_can_retry() -> Result<()> {
     let c = Composition::start("kirkstone", &[(IMAGE, IMAGE)]).await?;
     let f = &c.fixture;

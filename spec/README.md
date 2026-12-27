@@ -391,7 +391,10 @@ Only `published/<repository_id>/<g>-<nonce>/tree/` is served; the sibling
 **Yocto flavor.** P3 selects only configured targets, using a single adopted
 attempt per target. A failed target can carry its files and provenance from the
 previous sealed snapshot, marked stale; it cannot mix files from different
-attempts. P4 writes one build manifest and checksum list per architecture.
+attempts. If another target publishes a newer result under the same unit,
+the retained files go under that unit's `=stale/<job>-<attempt>/` directory.
+The manifest and checksum list use the actual served paths. P4 writes one
+build manifest and checksum list per architecture.
 P5 signs the checksum list with `SignService`. Yocto uses the plan generation
 as its publication input. P7 commits the complete set of referenced plans
 (including any stale targets) together with the pointer and withdrawals;

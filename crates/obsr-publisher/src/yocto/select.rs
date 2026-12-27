@@ -29,7 +29,9 @@ use crate::select::{Demand, LinkedSelection, Repository, SelectionFence, applies
 use super::manifest::{
     ArchManifest, Artifact, Checkpoint, Format, Kind, PublishedTarget, classify, hash_file, sbom,
 };
-use super::{Archive, ArchiveOnDisk, arch_files, artifact_path, is_feed, policy_digest};
+use super::{
+    Archive, ArchiveOnDisk, arch_files, artifact_path, is_feed, policy_digest, retained_relative,
+};
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Composition {
@@ -380,10 +382,15 @@ pub(crate) async fn needed(
 
 pub(crate) struct Selection {
     archive: Archive,
-    fresh: BTreeMap<Arch, BTreeSet<MultibuildName>>,
+    sources: BTreeMap<Arch, ArchSources>,
     previous: Option<SealedSnapshot>,
     key: PolicyKey,
     fence: Fence,
+}
+
+struct ArchSources {
+    fresh: BTreeMap<MultibuildName, JobAttempt>,
+    relocated: BTreeSet<String>,
 }
 
 pub(crate) struct Fence {
@@ -436,7 +443,7 @@ pub(crate) async fn capture(
     let mut inputs = PublishInputs::new();
     let mut policies = BTreeMap::new();
     let mut arches = BTreeMap::new();
-    let mut fresh = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     let mut stamps = BTreeMap::new();
     let mut ready = checkpoints.arches;
     let domain_id = composition.project.domain_id;
@@ -463,7 +470,7 @@ pub(crate) async fn capture(
                 {
                     let generation = checkpoint.input_generation;
                     let policy = checkpoint.policy_digest.clone();
-                    let (manifest, from_build) = capture_arch(
+                    let (manifest, arch_sources) = capture_arch(
                         conn,
                         arch,
                         checkpoint,
@@ -472,7 +479,7 @@ pub(crate) async fn capture(
                         &key,
                     )
                     .await?;
-                    fresh.insert(arch.clone(), from_build);
+                    sources.insert(arch.clone(), arch_sources);
                     inputs.insert(arch.clone(), generation);
                     policies.insert(arch.clone(), policy);
                     arches.insert(arch.clone(), manifest);
@@ -506,7 +513,7 @@ pub(crate) async fn capture(
     };
     Ok(Selection {
         archive,
-        fresh,
+        sources,
         previous,
         fence: Fence {
             repo,
@@ -554,7 +561,7 @@ async fn capture_arch(
     previous: Option<(&ArchManifest, i64)>,
     withdrawals: &[Withdrawal],
     key: &PolicyKey,
-) -> Result<(ArchManifest, BTreeSet<MultibuildName>)> {
+) -> Result<(ArchManifest, ArchSources)> {
     let Checkpoint {
         context,
         mut contexts,
@@ -563,7 +570,7 @@ async fn capture_arch(
         ..
     } = checkpoint;
     let mut out = BTreeMap::<String, PublishedTarget>::new();
-    let mut fresh = BTreeMap::<MultibuildName, String>::new();
+    let mut fresh = BTreeMap::<MultibuildName, (String, JobAttempt)>::new();
     for (name, mut target) in targets {
         let unit = target.unit.as_ref();
         if withdrawn(withdrawals, arch, input_generation, unit) {
@@ -576,14 +583,14 @@ async fn capture_arch(
             target.origin = None;
             (false, None, Vec::new())
         } else if let (Some(unit), Some(origin)) = (unit, &target.origin) {
-            let artifacts = if let Some(alias) = fresh.get(unit) {
+            let artifacts = if let Some((alias, _)) = fresh.get(unit) {
                 out[alias].artifacts.clone()
             } else {
-                fresh.insert(unit.clone(), name.clone());
                 let job = JobAttempt {
                     id: origin.job,
                     attempt: origin.attempt,
                 };
+                fresh.insert(unit.clone(), (name.clone(), job));
                 results::unit_artifacts(conn, job, unit)
                     .await?
                     .into_iter()
@@ -639,6 +646,41 @@ async fn capture_arch(
             },
         );
     }
+    let mut relocated = BTreeSet::new();
+    for target in out.values_mut().filter(|target| target.stale) {
+        let (Some(unit), Some(origin)) = (
+            target.source_unit.as_ref().or(target.target.unit.as_ref()),
+            target.target.origin.as_ref(),
+        ) else {
+            continue;
+        };
+        if !fresh
+            .get(unit)
+            .is_some_and(|(_, job)| job.id != origin.job || job.attempt != origin.attempt)
+        {
+            continue;
+        }
+        // The new result owns the canonical unit directory. Keep all files of
+        // the old attempt together in a disjoint namespace under that unit.
+        for file in &mut target.artifacts {
+            let (_, relative) = file.path.split_once('/').context("missing artifact unit")?;
+            if retained_relative(relative).is_none() {
+                let destination = PublishedPath::yocto_retained(
+                    arch,
+                    unit,
+                    origin.job,
+                    origin.attempt,
+                    relative,
+                )?;
+                let (_, relative) = destination
+                    .as_str()
+                    .split_once('/')
+                    .context("missing architecture")?;
+                file.path = relative.to_owned();
+                relocated.insert(file.path.clone());
+            }
+        }
+    }
     let mut manifest = ArchManifest {
         context,
         contexts,
@@ -646,7 +688,16 @@ async fn capture_arch(
         key_fingerprint: key.fingerprint.clone(),
     };
     trim_contexts(&mut manifest);
-    Ok((manifest, fresh.into_keys().collect()))
+    Ok((
+        manifest,
+        ArchSources {
+            fresh: fresh
+                .into_iter()
+                .map(|(unit, (_, job))| (unit, job))
+                .collect(),
+            relocated,
+        },
+    ))
 }
 
 impl Fence {
@@ -708,12 +759,17 @@ impl Selection {
         self.archive.validate()?;
         for (arch, manifest) in &self.archive.arches {
             let mut readers = BTreeMap::new();
+            let sources = self.sources.get(arch);
             for (file, unit, origin) in arch_files(arch, manifest)?.into_values() {
-                let path = artifact_path(arch, unit, file)?;
-                if self
-                    .fresh
-                    .get(arch)
-                    .is_some_and(|units| units.contains(unit))
+                let path = artifact_path(arch, unit, origin, file)?;
+                let retained = file
+                    .path
+                    .split_once('/')
+                    .and_then(|(_, relative)| retained_relative(relative));
+                if retained.is_none()
+                    && sources
+                        .and_then(|sources| sources.fresh.get(unit))
+                        .is_some_and(|job| job.id == origin.job && job.attempt == origin.attempt)
                 {
                     let reader = match readers.entry(unit) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -737,7 +793,14 @@ impl Selection {
                         .previous
                         .as_ref()
                         .context("missing carried Yocto snapshot")?;
-                    directory.link_snapshot(previous, &path, file.size)?;
+                    if let Some(deploy) = retained
+                        && sources.is_some_and(|sources| sources.relocated.contains(&file.path))
+                    {
+                        let from = PublishedPath::yocto(arch, unit, deploy)?;
+                        directory.link_snapshot_at(previous, &from, &path, file.size)?;
+                    } else {
+                        directory.link_snapshot(previous, &path, file.size)?;
+                    }
                 }
             }
         }

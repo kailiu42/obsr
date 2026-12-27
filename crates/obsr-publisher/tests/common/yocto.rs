@@ -175,11 +175,16 @@ impl Composition {
         .await?;
 
         let mut targets = BTreeMap::new();
+        let mut receipts = BTreeMap::new();
         for unit in units {
-            if let Some((name, checkpoint)) = self
-                .store_unit(&mut tx, plan_id, &context_digest, unit)
-                .await?
-            {
+            if let std::collections::btree_map::Entry::Vacant(receipt) = receipts.entry(unit.name) {
+                receipt.insert(
+                    self.store_unit(&mut tx, plan_id, &context_digest, unit)
+                        .await?,
+                );
+            }
+            if let Some(name) = unit.target {
+                let checkpoint = receipts[unit.name].clone();
                 targets.insert(name.to_owned(), checkpoint);
             }
         }
@@ -246,13 +251,13 @@ impl Composition {
         })
     }
 
-    async fn store_unit<'a>(
+    async fn store_unit(
         &self,
         tx: &mut PgTransaction<'_>,
         plan: i64,
         context_digest: &str,
-        unit: &Unit<'a>,
-    ) -> Result<Option<(&'a str, Value)>> {
+        unit: &Unit<'_>,
+    ) -> Result<Value> {
         let signature = digest(format!("{plan}/{}", unit.name).as_bytes());
         sqlx::query(
             "INSERT INTO yocto_plan_units (plan_id, unit, pn, layer, recipe_path, appends, signature)
@@ -267,13 +272,8 @@ impl Composition {
             Outcome::Succeeded(_) => ("succeeded", None),
             Outcome::Failed(details) => ("failed", Some(*details)),
             Outcome::Missing => {
-                return Ok(unit.target.map(|target| {
-                    (
-                        target,
-                        json!({"unit": unit.name, "state": "blocked",
-                                   "details": "dependency failed", "origin": null}),
-                    )
-                }));
+                return Ok(json!({"unit": unit.name, "state": "blocked",
+                                 "details": "dependency failed", "origin": null}));
             }
         };
         // The build queue may already have pruned these jobs; the per-attempt
@@ -356,13 +356,10 @@ impl Composition {
                 "signature": signature,
             })
         });
-        Ok(unit.target.map(|target| {
-            (
-                target,
-                json!({"unit": unit.name, "state": state, "details": details,
-                           "origin": origin}),
-            )
-        }))
+        Ok(
+            json!({"unit": unit.name, "state": state, "details": details,
+                  "origin": origin}),
+        )
     }
 
     pub async fn pins(&self) -> Result<Vec<(i64, String)>> {

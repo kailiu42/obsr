@@ -394,6 +394,24 @@ impl StagedSnapshot {
         path: &PublishedPath,
         size: u64,
     ) -> Result<File, StoreError> {
+        self.link_snapshot_at(source, path, path, size)
+    }
+
+    /// Carries over a sealed artifact at a different validated destination.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a format mismatch or when the snapshot file cannot safely be linked.
+    pub fn link_snapshot_at(
+        &self,
+        source: &SealedSnapshot,
+        from: &PublishedPath,
+        to: &PublishedPath,
+        size: u64,
+    ) -> Result<File, StoreError> {
+        if from.format() != to.format() {
+            return Err(StoreError::InvalidPath);
+        }
         let device = self.repo.device();
         if source.repo.device() != device {
             return Err(StoreError::CrossDevice);
@@ -405,8 +423,8 @@ impl StagedSnapshot {
         }
         self.link(
             &source.tree,
-            (Some(path.directory()), path.filename()),
-            path,
+            (Some(from.directory()), from.filename()),
+            to,
             size,
         )
     }
