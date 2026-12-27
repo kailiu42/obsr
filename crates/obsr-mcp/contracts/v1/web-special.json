@@ -10,7 +10,8 @@
   "api/sse.ts fetch new URL(url, window.location.origin)": [
     "GET /ui-api/v1/projects/{project}/results/events",
     "GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/events",
-    "GET /ui-api/v1/projects/{project}/packages/{package}/services/events"
+    "GET /ui-api/v1/projects/{project}/packages/{package}/services/events",
+    "GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}/events"
   ],
   "auth/index.ts window.location.assign logoutDestination(data.logout_url)": [
     "POST /ui-api/v1/auth/logout",
@@ -18,6 +19,9 @@
   ],
   "build/useResultsStream.ts subscribe `${path}?${search}`": [
     "GET /ui-api/v1/projects/{project}/results/events"
+  ],
+  "build/useYoctoBuildStream.ts subscribe eventsUrl": [
+    "GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}/events"
   ],
   "layout/AppShell.tsx loginHref location.href": [
     "GET /ui-api/v1/auth/login",
