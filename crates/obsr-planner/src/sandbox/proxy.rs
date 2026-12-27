@@ -31,7 +31,7 @@ use super::{TransferClient, stream_error};
 mod egress;
 
 const SSTATE_CONNECTIONS: usize = 32;
-const HASHSERV_CONNECTIONS: usize = 8;
+const BBSERV_CONNECTIONS: usize = 8;
 type LocalBody = UnsyncBoxBody<Bytes, io::Error>;
 
 pub(crate) async fn run() -> Result<()> {
@@ -46,14 +46,20 @@ pub(crate) async fn run() -> Result<()> {
     let client = Arc::new(TransferClient::load().await?);
     let sstate = socket("/obsr/sockets/sstate.sock")?;
     let hashserv = socket("/obsr/sockets/hashserv.sock")?;
+    let prserv = socket("/obsr/sockets/prserv.sock")?;
     let egress = if online {
         Some(egress::Relay::bind(&client).await?)
     } else {
         None
     };
     tokio::try_join!(
-        serve(sstate, client.clone(), SSTATE_CONNECTIONS, serve_sstate),
-        serve(hashserv, client, HASHSERV_CONNECTIONS, serve_hashserv),
+        serve(
+            sstate,
+            client.clone(),
+            Arc::new(Semaphore::new(SSTATE_CONNECTIONS)),
+            serve_sstate,
+        ),
+        serve_bbservices(hashserv, prserv, client),
         async move {
             match egress {
                 Some(egress) => egress.run().await,
@@ -77,17 +83,36 @@ fn socket(path: &str) -> Result<UnixListener> {
     Ok(listener)
 }
 
+async fn serve_bbservices(
+    hashserv: UnixListener,
+    prserv: UnixListener,
+    client: Arc<TransferClient>,
+) -> Result<()> {
+    let permits = Arc::new(Semaphore::new(BBSERV_CONNECTIONS));
+    tokio::try_join!(
+        serve(
+            hashserv,
+            client.clone(),
+            permits.clone(),
+            |stream, client| { serve_bbserv(stream, client, "hashserv") }
+        ),
+        serve(prserv, client, permits, |stream, client| {
+            serve_bbserv(stream, client, "prserv")
+        }),
+    )?;
+    Ok(())
+}
+
 async fn serve<F, Fut>(
     listener: UnixListener,
     client: Arc<TransferClient>,
-    limit: usize,
+    permits: Arc<Semaphore>,
     relay: F,
 ) -> Result<()>
 where
     F: Fn(UnixStream, Arc<TransferClient>) -> Fut,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let permits = Arc::new(Semaphore::new(limit));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -231,10 +256,14 @@ fn empty(status: StatusCode) -> Response<LocalBody> {
     response
 }
 
-async fn serve_hashserv(mut stream: UnixStream, client: Arc<TransferClient>) -> Result<()> {
+async fn serve_bbserv(
+    mut stream: UnixStream,
+    client: Arc<TransferClient>,
+    service: &str,
+) -> Result<()> {
     let request = client
         .client
-        .get(client.url(&["v1", "hashserv"])?)
+        .get(client.url(&["v1", service])?)
         .version(Version::HTTP_11)
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, BBSERV_UPGRADE);
@@ -242,7 +271,7 @@ async fn serve_hashserv(mut stream: UnixStream, client: Arc<TransferClient>) -> 
     let status = response.status();
     ensure!(
         status == StatusCode::SWITCHING_PROTOCOLS,
-        "hashserv upgrade returned {status}"
+        "{service} upgrade returned {status}"
     );
     let headers = response.headers();
     let mut upgrades = headers.get_all(header::UPGRADE).iter();
@@ -256,7 +285,7 @@ async fn serve_hashserv(mut stream: UnixStream, client: Arc<TransferClient>) -> 
                 .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
             && upgrades.next().is_some_and(|value| value == BBSERV_UPGRADE)
             && upgrades.next().is_none(),
-        "invalid hashserv upgrade response"
+        "invalid {service} upgrade response"
     );
     let mut upstream = response.upgrade().await?;
     copy_bidirectional(&mut stream, &mut upstream).await?;
@@ -266,6 +295,87 @@ async fn serve_hashserv(mut stream: UnixStream, client: Arc<TransferClient>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bbservices_forward_to_fixed_routes_with_a_shared_limit() -> Result<()> {
+        use axum::{Router, routing::get};
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+            time::timeout,
+        };
+
+        // Respond after the upgrade with a route-specific byte and echo a
+        // client byte, keeping the session open to occupy a relay slot.
+        async fn echo(mut request: axum::extract::Request, marker: u8) -> Response<LocalBody> {
+            let upgrade = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                let mut stream = TokioIo::new(upgrade.await?);
+                stream.write_u8(marker).await?;
+                let value = stream.read_u8().await?;
+                stream.write_u8(value).await?;
+                stream.read_u8().await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            let mut response = empty(StatusCode::SWITCHING_PROTOCOLS);
+            response.headers_mut().insert(
+                header::CONNECTION,
+                header::HeaderValue::from_static("upgrade"),
+            );
+            response.headers_mut().insert(
+                header::UPGRADE,
+                header::HeaderValue::from_static(BBSERV_UPGRADE),
+            );
+            response
+        }
+
+        let temp = tempfile::tempdir()?;
+        let hash_path = temp.path().join("hashserv.sock");
+        let pr_path = temp.path().join("prserv.sock");
+        let hashserv = UnixListener::bind(&hash_path)?;
+        let prserv = UnixListener::bind(&pr_path)?;
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let client = Arc::new(TransferClient {
+            client: reqwest::Client::builder().http1_only().no_proxy().build()?,
+            origin: format!("http://{}/", upstream.local_addr()?).parse()?,
+            authorization: "Bearer test".parse()?,
+            retry: Duration::from_secs(1),
+        });
+        let app = Router::new()
+            .route("/v1/hashserv", get(|request| echo(request, b'H')))
+            .route("/v1/prserv", get(|request| echo(request, b'P')));
+
+        tokio::select! {
+            result = axum::serve(upstream, app) => {
+                result?;
+                anyhow::bail!("test origin exited");
+            }
+            result = serve_bbservices(hashserv, prserv, client) => {
+                result?;
+                anyhow::bail!("test relay exited");
+            }
+            result = timeout(Duration::from_secs(3), async {
+                let mut open = Vec::new();
+                for (path, marker) in [(&hash_path, b'H'), (&pr_path, b'P')]
+                    .into_iter()
+                    .cycle()
+                    .take(8)
+                {
+                    let mut stream = UnixStream::connect(path).await?;
+                    stream.write_u8(b'?').await?;
+                    let mut reply = [0; 2];
+                    stream.read_exact(&mut reply).await?;
+                    assert_eq!(reply, [marker, b'?']);
+                    open.push(stream);
+                }
+                for path in [&hash_path, &pr_path] {
+                    let mut stream = UnixStream::connect(path).await?;
+                    assert_eq!(stream.read(&mut [0; 1]).await?, 0);
+                }
+                Ok(())
+            }) => result?,
+        }
+    }
 
     #[test]
     fn sstate_requests_are_relative_cache_names() {
