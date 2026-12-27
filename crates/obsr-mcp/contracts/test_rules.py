@@ -20,7 +20,7 @@ class RulesTest(unittest.TestCase):
     def test_confirmation_can_neither_lose_marker_nor_profile(self):
         route = self.contract["variants"]["POST /build/{project} cmd=wipe"]
         marker = route.pop("confirmation")
-        with self.assertRaisesRegex(ValueError, "confirmation coverage"):
+        with self.assertRaisesRegex(ValueError, "missing confirmation marker for alias"):
             rules.validate(self.contract, self.data)
         route["confirmation"] = marker
         del self.data["high_risk"]["obsr_build_write"]["wipe"]
@@ -32,9 +32,12 @@ class RulesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing confirmation marker for alias"):
             rules.validate(self.contract, self.data)
 
-    def test_rebuild_key_and_delete_paths_cannot_drop_confirmation(self):
+    def test_build_key_and_delete_paths_cannot_drop_confirmation(self):
         for section, key in (
             ("openapi", "POST /ui-api/v1/projects/{project}/rebuild"),
+            ("openapi", "POST /ui-api/v1/projects/{project}/packages/{package}/abortbuild"),
+            ("openapi", "POST /ui-api/v1/projects/{project}/packages/{package}/restartbuild"),
+            ("openapi", "POST /ui-api/v1/projects/{project}/packages/{package}/wipebinaries"),
             ("openapi", "POST /ui-api/v1/projects/{project}/key"),
             ("api", "DELETE /source/{project}"),
             ("api", "DELETE /source/{project}/_pubkey"),
