@@ -10,6 +10,7 @@ mod workspace;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
+    io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime},
@@ -25,8 +26,11 @@ use obsr_proto::{
     yocto::validate_task,
 };
 use obsr_storage_client::{
-    layer_tree::{LayerCache, LayerTree},
-    worker::{CacheClient, CapabilitySource, TrustedOrigins, WorkerDataPlane, WorkerLayerSource},
+    layer_tree::{LayerCache, LayerCacheError, LayerTree},
+    worker::{
+        CacheClient, CacheError, CapabilitySource, DataPlaneError, TrustedOrigins, WorkerDataPlane,
+        WorkerLayerSource,
+    },
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -366,15 +370,24 @@ impl Host {
         project: &str,
         snapshot: i64,
         cap: &impl CapabilitySource,
-    ) -> Result<LayerTree> {
-        let url = trusted_url(url, &self.trust)?;
-        let project = ProjectName::try_from(project)?;
+    ) -> Result<LayerTree, PreparationFailure> {
+        let url = trusted_url(url, &self.trust).map_err(|_| PreparationFailure::Input)?;
+        let project = ProjectName::try_from(project).map_err(|_| PreparationFailure::Input)?;
         let manifest = self
             .plane
             .layer_manifest(&url, &project, snapshot, cap)
-            .await?;
+            .await
+            .map_err(|_| PreparationFailure::Input)?;
         let source = WorkerLayerSource::new(&self.plane, &url, &project, snapshot, cap, &manifest);
-        Ok(self.layers.assemble(manifest, &source).await?)
+        self.layers
+            .assemble(manifest, &source)
+            .await
+            .map_err(|error| match error {
+                LayerCacheError::Io(_)
+                | LayerCacheError::CrossDevice
+                | LayerCacheError::LinkLimit => PreparationFailure::Host,
+                _ => PreparationFailure::Input,
+            })
     }
 }
 
@@ -560,6 +573,17 @@ impl Completion {
     }
 }
 
+fn backend_completion(finish: &mut podman::RunResult, cleanup: Result<()>) -> Completion {
+    Completion {
+        telemetry: Some(std::mem::take(&mut finish.telemetry)),
+        ..Completion::failure(if cleanup.is_ok() {
+            finish.outcome
+        } else {
+            JobOutcome::Badhost
+        })
+    }
+}
+
 pub(crate) async fn execute(job: &Job, task: YoctoTask, progress: Option<Progress>) -> Completion {
     let result = execute_job(job, &task, progress).await;
     if let Err(reason) = &result {
@@ -615,9 +639,10 @@ async fn execute_job(
         };
         let prepared = match prepared {
             Ok(prepared) => prepared,
-            Err(_) => {
-                let _ = executor::note(&job.root, "Yocto input preparation failed").await;
-                return Ok(Completion::failure(JobOutcome::Failed));
+            Err(failure) => {
+                let (outcome, reason) = failure.settlement();
+                let _ = executor::note(&job.root, reason).await;
+                return Ok(Completion::failure(outcome));
             }
         };
         let sockets = directory.join("sockets");
@@ -665,12 +690,11 @@ async fn execute_job(
         };
         let cleanup = group.cleanup(config.build.kill_grace).await;
         drop(relays);
-        let finish = finished.map_err(|_| "Yocto Podman execution or teardown failed")?;
-        let mut completion = Completion {
-            telemetry: Some(finish.telemetry),
-            ..Completion::failure(finish.outcome)
-        };
-        completion.drain |= cleanup.is_err();
+        if cleanup.is_err() {
+            let _ = executor::note(&job.root, "Yocto cgroup cleanup failed; draining").await;
+        }
+        let mut finish = finished.map_err(|_| "Yocto Podman execution or teardown failed")?;
+        let mut completion = backend_completion(&mut finish, cleanup);
         if completion.drain || finish.cancelled {
             return Ok(completion);
         }
@@ -735,6 +759,71 @@ struct Prepared {
     _trees: Vec<LayerTree>,
 }
 
+#[derive(Debug)]
+enum PreparationFailure {
+    Host,
+    Input,
+}
+
+impl PreparationFailure {
+    fn settlement(self) -> (JobOutcome, &'static str) {
+        match self {
+            Self::Host => (
+                JobOutcome::Badhost,
+                "Yocto worker could not prepare local storage",
+            ),
+            Self::Input => (JobOutcome::Failed, "Yocto input preparation failed"),
+        }
+    }
+
+    fn download(error: anyhow::Error) -> Self {
+        if let Some(CacheError::Transfer(DataPlaneError::Io(error))) =
+            error.downcast_ref::<CacheError>()
+        {
+            // Crossing the grant is an input failure, not a worker fault.
+            return if error
+                .get_ref()
+                .is_some_and(|source| source.is::<cache::TransferLimit>())
+            {
+                Self::Input
+            } else {
+                Self::Host
+            };
+        }
+        if error.is::<io::Error>()
+            || error.is::<rustix::io::Errno>()
+            || error.is::<tempfile::PersistError>()
+        {
+            Self::Host
+        } else {
+            Self::Input
+        }
+    }
+}
+
+async fn prepare_workspace(
+    directory: &Path,
+    work: &Path,
+    commit: &str,
+) -> Result<(), PreparationFailure> {
+    let bitbake = directory.join("bitbake");
+    for path in [
+        work,
+        &directory.join("downloads"),
+        &bitbake,
+        &directory.join("sockets"),
+        &directory.join("spool"),
+        &bitbake.join("source"),
+    ] {
+        tokio::fs::create_dir(path)
+            .await
+            .map_err(|_| PreparationFailure::Host)?;
+    }
+    tokio::fs::write(bitbake.join("commit"), commit)
+        .await
+        .map_err(|_| PreparationFailure::Host)
+}
+
 impl Prepared {
     async fn new(
         host: &Host,
@@ -744,25 +833,12 @@ impl Prepared {
         directory: &Path,
         work: &Path,
         disk_limit: u64,
-    ) -> Result<Self> {
+    ) -> Result<Self, PreparationFailure> {
         let mirror = directory.join("downloads");
         let bitbake = directory.join("bitbake");
         let sockets = directory.join("sockets");
-        for path in [
-            work,
-            mirror.as_path(),
-            bitbake.as_path(),
-            sockets.as_path(),
-            directory.join("spool").as_path(),
-        ] {
-            tokio::fs::create_dir(path).await?;
-        }
-        tokio::fs::create_dir(bitbake.join("source")).await?;
-        let bb = context
-            .bitbake
-            .as_ref()
-            .context("missing BitBake snapshot")?;
-        tokio::fs::write(bitbake.join("commit"), &bb.commit).await?;
+        let bb = context.bitbake.as_ref().ok_or(PreparationFailure::Input)?;
+        prepare_workspace(directory, work, &bb.commit).await?;
         let bb_tree = host
             .tree(&bb.storage_url, &bb.project, bb.snapshot_id, &job.cap)
             .await?;
@@ -819,7 +895,8 @@ impl Prepared {
             &mirror,
             disk_limit,
         )
-        .await?;
+        .await
+        .map_err(PreparationFailure::download)?;
         Ok(Self {
             mounts,
             _trees: trees,
@@ -889,6 +966,63 @@ async fn report_progress(listener: UnixListener, units: &[String], progress: Opt
 mod tests {
     use super::*;
     use obsr_proto::worker::v1::{YoctoBitbakeSnapshot, YoctoLayerSnapshot, YoctoMode};
+
+    #[test]
+    fn successful_backend_with_failed_cgroup_cleanup_is_log_only_badhost() {
+        let mut finish = podman::RunResult {
+            stdout: b"valid result would not be published".to_vec(),
+            outcome: JobOutcome::Succeeded,
+            telemetry: ResourceTelemetry {
+                main_wall_ms: Some(15),
+                ..Default::default()
+            },
+            cancelled: false,
+        };
+        let result = backend_completion(
+            &mut finish,
+            Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
+        );
+        assert_eq!(result.outcome, JobOutcome::Badhost);
+        assert!(result.drain && result.output.is_none() && result.files.is_empty());
+        assert_eq!(
+            result.telemetry.and_then(|sample| sample.main_wall_ms),
+            Some(15)
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_creation_failure_drains_but_invalid_download_does_not() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let work = directory.path().join("work");
+        fs::write(&work, b"already occupied")?;
+        let failure = prepare_workspace(directory.path(), &work, "commit")
+            .await
+            .expect_err("directory creation must fail");
+        let host_failure = Completion::failure(failure.settlement().0);
+        assert_eq!(host_failure.outcome, JobOutcome::Badhost);
+        assert!(host_failure.drain);
+
+        let mut task = task();
+        for path in ["source", "source/object.tar"] {
+            task.inputs.push(obsr_proto::worker::v1::YoctoInputRef {
+                kind: obsr_proto::worker::v1::YoctoInputKind::Download.into(),
+                domain: 2,
+                path: path.into(),
+                sha256: "a".repeat(64),
+            });
+        }
+        let client = CacheClient::builder("https://cache.example")?.build()?;
+        let cap =
+            obsr_proto::capability::CapabilityToken::try_from("obsrcap.test.fake".to_owned())?;
+        let (_, cap) = tokio::sync::watch::channel(cap);
+        let error = cache::downloads(&client, &cap, &task, directory.path(), &work, 1024)
+            .await
+            .expect_err("invalid cache input must be rejected before I/O");
+        let input_failure = Completion::failure(PreparationFailure::download(error).settlement().0);
+        assert_eq!(input_failure.outcome, JobOutcome::Failed);
+        assert!(!input_failure.drain);
+        Ok(())
+    }
 
     fn task() -> YoctoTask {
         YoctoTask {

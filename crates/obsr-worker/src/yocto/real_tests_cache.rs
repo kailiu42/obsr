@@ -241,3 +241,148 @@ impl Store {
 fn deploy_archive(path: &str) -> bool {
     path.contains("obsr-deploy") && path.ends_with("_deploy.tar.zst")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::MetadataExt as _, path::Path};
+
+    use obsr_proto::worker::v1::{YoctoExecution, YoctoTask};
+    use tokio::{
+        io::{self, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+        net::UnixStream,
+        sync::watch,
+        time::{sleep, timeout},
+    };
+
+    use super::*;
+    use crate::yocto::{cache, workspace};
+
+    const OBJECT: &str = "ab/cd/sstate:pkg:arch.tar.zst";
+    const WAIT: Duration = Duration::from_secs(3);
+
+    fn task() -> YoctoTask {
+        YoctoTask {
+            execution: Some(YoctoExecution {
+                domain_chain: vec![1],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn request(sockets: &Path) -> Result<BufReader<UnixStream>> {
+        let mut stream = UnixStream::connect(sockets.join("sstate.sock")).await?;
+        stream
+            .write_all(format!("GET /{OBJECT} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await?;
+        Ok(BufReader::new(stream))
+    }
+
+    async fn read_success_headers(stream: &mut BufReader<UnixStream>) -> Result<()> {
+        let mut line = String::new();
+        stream.read_line(&mut line).await?;
+        assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await?, 0, "incomplete headers");
+            if line == "\r\n" {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn wait_for_spool_count(spool: &Path, count: usize) -> Result<()> {
+        timeout(WAIT, async {
+            loop {
+                if fs::read_dir(spool)?.count() == count {
+                    return Ok::<_, std::io::Error>(());
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_sstate_responses_charge_spools_until_closed() -> Result<()> {
+        // Larger than the Unix socket buffers so leaving the bodies unread
+        // keeps both responses in flight.
+        const SIZE: usize = 4 * 1024 * 1024;
+        let fixture = CacheFixture::start("seed", Vec::new()).await?;
+        fixture.store.sstate.lock().expect("cache objects").insert(
+            format!("{SSTATE_PREFIX}{OBJECT}"),
+            Object::new(vec![0xa5; SIZE].into()),
+        );
+        let root = tempfile::tempdir()?;
+        let sockets = root.path().join("sockets");
+        let spool = root.path().join("spool");
+        let (_sender, cap) = watch::channel(TOKEN.to_owned().try_into()?);
+        let _relays = cache::relays(
+            fixture.client.clone(),
+            cap,
+            &task(),
+            &sockets,
+            &spool,
+            CACHE_LIMIT,
+        )?;
+        let baseline = workspace::usage(root.path())?;
+        let (mut first, mut second) = tokio::try_join!(request(&sockets), request(&sockets))?;
+        timeout(WAIT, async {
+            tokio::try_join!(
+                read_success_headers(&mut first),
+                read_success_headers(&mut second)
+            )
+        })
+        .await??;
+
+        let mut charged = 0;
+        let mut count = 0;
+        for entry in fs::read_dir(&spool)? {
+            let metadata = entry?.metadata()?;
+            assert_eq!(metadata.len(), SIZE as u64);
+            charged += metadata.blocks() * 512;
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        assert!(charged > 0);
+        let both = workspace::usage(root.path())?;
+        assert!(both >= baseline + charged);
+
+        drop(first);
+        wait_for_spool_count(&spool, 1).await?;
+        let one = workspace::usage(root.path())?;
+        assert!(one < both);
+        assert!(one > baseline);
+
+        assert_eq!(
+            timeout(WAIT, io::copy(&mut second, &mut io::sink())).await??,
+            SIZE as u64
+        );
+        wait_for_spool_count(&spool, 0).await?;
+        assert!(workspace::usage(root.path())? < one);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sstate_disconnect_cancels_a_request_waiting_for_upstream() -> Result<()> {
+        // Accept TCP but never progress TLS, leaving verification pending past
+        // the time allowed for disconnect cleanup.
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let client = CacheClient::builder(&format!("https://{}", upstream.local_addr()?))?
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(30))
+            .build()?;
+        let root = tempfile::tempdir()?;
+        let sockets = root.path().join("sockets");
+        let spool = root.path().join("spool");
+        let (_sender, cap) = watch::channel(TOKEN.to_owned().try_into()?);
+        let _relays = cache::relays(client, cap, &task(), &sockets, &spool, CACHE_LIMIT)?;
+        let downstream = request(&sockets).await?;
+        let _connection = timeout(WAIT, upstream.accept()).await??;
+        assert_eq!(fs::read_dir(&spool)?.count(), 1);
+        drop(downstream);
+        wait_for_spool_count(&spool, 0).await?;
+        Ok(())
+    }
+}

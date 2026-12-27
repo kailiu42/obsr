@@ -135,6 +135,16 @@ fn download_inputs(task: &YoctoTask) -> Result<HashMap<String, (CacheKey, Sha256
             }
         }
     }
+    for path in inputs.keys() {
+        ensure!(
+            !Path::new(path)
+                .ancestors()
+                .skip(1)
+                .filter_map(Path::to_str)
+                .any(|parent| inputs.contains_key(parent)),
+            "Yocto download paths overlap"
+        );
+    }
     Ok(inputs)
 }
 
@@ -201,6 +211,10 @@ struct LimitedFile {
     remaining: u64,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Yocto cache transfer exceeds disk limit")]
+pub(super) struct TransferLimit;
+
 impl AsyncWrite for LimitedFile {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -208,9 +222,7 @@ impl AsyncWrite for LimitedFile {
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buffer.len() as u64 > self.remaining {
-            return Poll::Ready(Err(io::Error::other(
-                "Yocto cache transfer exceeds disk limit",
-            )));
+            return Poll::Ready(Err(io::Error::other(TransferLimit)));
         }
         let n = std::task::ready!(Pin::new(&mut self.file).poll_write(cx, buffer))?;
         self.remaining -= n as u64;
