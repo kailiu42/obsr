@@ -39,8 +39,8 @@ async fn request_locked(
     units: &[MultibuildName],
 ) -> Result<i64, PlanError> {
     plans::fence_target(tx, epoch, target).await?;
-    // This also takes the target lock and creates the parent row on the first request.
-    let generation = plans::request(tx, target).await?;
+    // This takes the target lock and records the newest generation in the parent row.
+    let generation = plans::request_generation(tx, target, true).await?;
     let mut units: Vec<_> = units.iter().map(MultibuildName::as_str).collect();
     units.sort_unstable();
     units.dedup();

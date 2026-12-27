@@ -5,17 +5,19 @@ use std::{collections::BTreeMap, num::NonZeroU16, time::Duration};
 use obsr_db::advisory;
 use obsr_db::build::{
     BuildError, SchedulerEpoch, Target,
-    jobs::{NewYoctoBuildJob, PgBuildJobs},
+    jobs::{
+        BuildJobRepository, CancelMode, CancelOutcome, JobAttempt, NewYoctoBuildJob, PgBuildJobs,
+    },
 };
 use obsr_db::testing::TestDb;
 use obsr_db::wakeup::{self, PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use obsr_db::yocto::{
     domains, planning,
     plans::{self, PlanError, PlanIndex},
-    projects, publications, rebuilds,
+    projects, publications, rebuilds, results,
     tasks::{self, Completion, LeasedTask, TaskError, TaskKind, TaskLease},
 };
-use obsr_model::types::Sha256;
+use obsr_model::types::{Attempt, JobId, MultibuildName, Sha256};
 use obsr_model::yocto::{
     YoctoCause, YoctoDirectCause, YoctoJobMode, YoctoJobSpec, YoctoPackageKind, YoctoPlanUnit,
     YoctoRole, YoctoSchemaVersion,
@@ -1013,9 +1015,22 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
     .expect("record actual signatures awaiting confirmation");
     tx.commit().await.expect("commit retention references");
 
-    let recent = install(pool, &epoch, &target, context_id, "d").await;
-    let current = install(pool, &epoch, &target, context_id, "b").await;
+    let confirming_context = store_context(pool, &target, "e").await;
+    let recent = install(pool, &epoch, &target, confirming_context, "d").await;
+    let history = plans::dispatch_history(
+        &mut pool.acquire().await.unwrap(),
+        &target,
+        confirming_context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(history.last_success_context_id, None);
+    let current = install(pool, &epoch, &target, confirming_context, "b").await;
     let mut tx = pool.begin().await.expect("begin retention cleanup");
+    let history = plans::dispatch_history(&mut tx, &target, confirming_context)
+        .await
+        .unwrap();
+    assert_eq!(history.last_success_context_id, Some(context_id));
     let results: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT unit, status, last_success_signature FROM yocto_unit_results
          WHERE repository_id = $1 AND arch = $2 ORDER BY unit",
@@ -1086,6 +1101,275 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
         "the durable settlement receipt must outlive its plan"
     );
     tx.commit().await.expect("commit retention cleanup");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn dispatch_budget_survives_reconnection_and_retention_until_a_new_cycle() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context_id = context(pool, &target).await;
+    let first = install(pool, &epoch, &target, context_id, "a").await;
+    let demo = ["demo".parse::<MultibuildName>().unwrap()];
+    let another = ["another".parse::<MultibuildName>().unwrap()];
+    let job = |name, members| results::YoctoWaveJob {
+        job_name: name,
+        units: members,
+        dispatch_score: 0.0,
+    };
+    let precise_spec = |name: &str| {
+        let mut spec = wave_spec(first, YoctoJobMode::Precise);
+        spec.execution.as_mut().unwrap().targets = vec![name.to_owned()];
+        spec
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let jobs = results::enqueue_precise_wave(
+        &mut tx,
+        &epoch,
+        &target,
+        &[
+            (job("demo", &demo), &precise_spec("demo")),
+            (job("another", &another), &precise_spec("another")),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_rounds(&mut tx, &target, context_id, (1, 0, false)).await;
+    cancel_and_settle(&mut tx, &epoch, &target, &jobs).await;
+    tx.commit().await.unwrap();
+
+    let second = install(pool, &epoch, &target, context_id, "a").await;
+    let both = ["demo".parse().unwrap(), "another".parse().unwrap()];
+    let mut tx = pool.begin().await.unwrap();
+    let jobs = results::enqueue_wave(
+        &mut tx,
+        &epoch,
+        &target,
+        &wave_spec(second, YoctoJobMode::Batch),
+        &[results::YoctoWaveJob {
+            job_name: "batch",
+            units: &both,
+            dispatch_score: 0.0,
+        }],
+    )
+    .await
+    .unwrap();
+    cancel_and_settle(&mut tx, &epoch, &target, &jobs).await;
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(0))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(remaining(&mut tx).await, [second]);
+    let cutoff = sqlx::query_scalar("SELECT clock_timestamp() + interval '1 second'")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        PgBuildJobs.purge_terminal(&mut tx, cutoff).await.unwrap(),
+        3
+    );
+    tx.commit().await.unwrap();
+    let mut restarted = fixture.db().connect_direct().await.unwrap();
+    assert_rounds(&mut restarted, &target, context_id, (1, 1, true)).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    let rebuild = rebuilds::request_rebuild(&mut tx, &epoch, &target, &demo)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_rounds(&mut restarted, &target, context_id, (1, 1, true)).await;
+    let rebuilt = install(pool, &epoch, &target, context_id, "b").await;
+    assert_rounds(&mut restarted, &target, context_id, (0, 0, false)).await;
+    assert_eq!(
+        plans::dispatch_history(&mut restarted, &target, context_id)
+            .await
+            .unwrap()
+            .cycle
+            .rebuild_generation,
+        rebuild
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let jobs = results::enqueue_wave(
+        &mut tx,
+        &epoch,
+        &target,
+        &wave_spec(rebuilt, YoctoJobMode::Batch),
+        &[job("rebuilt", &demo)],
+    )
+    .await
+    .unwrap();
+    cancel_and_settle(&mut tx, &epoch, &target, &jobs).await;
+    tx.commit().await.unwrap();
+    install(pool, &epoch, &target, context_id, "b").await;
+    assert_rounds(&mut restarted, &target, context_id, (0, 1, false)).await;
+
+    let next_context = store_context(pool, &target, "e").await;
+    install(pool, &epoch, &target, next_context, "b").await;
+    assert_rounds(&mut restarted, &target, next_context, (0, 0, false)).await;
+    install(pool, &epoch, &target, context_id, "b").await;
+    assert_rounds(&mut restarted, &target, context_id, (0, 0, false)).await;
+    drop(restarted);
+    fixture.close().await;
+}
+
+fn wave_spec(plan_id: i64, mode: YoctoJobMode) -> YoctoJobSpec {
+    let mut execution = obsr_db::testing::yocto_execution();
+    execution.context_digest = digest("f");
+    YoctoJobSpec {
+        version: YoctoSchemaVersion::V1,
+        plan_id,
+        mode,
+        mode_reason: None,
+        execution: Some(execution),
+        inputs: Vec::new(),
+        ignore_sstate: Vec::new(),
+    }
+}
+
+async fn assert_rounds(
+    conn: &mut PgConnection,
+    target: &Target,
+    context_id: i64,
+    expected: (i64, i64, bool),
+) {
+    let history = plans::dispatch_history(conn, target, context_id)
+        .await
+        .expect("read the target's dispatch history");
+    assert_eq!(history.cycle.context_id, context_id);
+    let rounds = history.rounds.expect("complete cycle history");
+    assert_eq!(
+        (rounds.precise_waves, rounds.batch_rounds, rounds.fell_back),
+        expected
+    );
+}
+
+async fn cancel_and_settle(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    jobs: &[JobId],
+) {
+    for &id in jobs {
+        let job = JobAttempt {
+            id,
+            attempt: Attempt::new(0),
+        };
+        assert_eq!(
+            PgBuildJobs
+                .cancel_yocto(tx, epoch, target, job, None, CancelMode::Discard)
+                .await
+                .expect("cancel the scheduled Yocto job"),
+            Some(CancelOutcome::Cancelled)
+        );
+        results::settle_lost(tx, epoch, target, job, "cancelled")
+            .await
+            .expect("settle the cancelled job");
+    }
+}
+
+#[tokio::test]
+async fn migration_marks_legacy_dispatch_budget_and_timing_unknown() {
+    static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+    let fixture = TestDb::empty().await;
+    MIGRATOR
+        .run_to(20261227073113, fixture.db().pool())
+        .await
+        .unwrap();
+    let (fixture, target, epoch) = setup_on(fixture).await;
+    let pool = fixture.db().pool();
+    let context_id = context(pool, &target).await;
+    let generation = sqlx::query_scalar(
+        "UPDATE yocto_targets SET requested_generation = 1
+         WHERE repository_id = $1 AND arch = $2 RETURNING requested_generation",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let task = start(pool, &epoch, &target, generation, context_id, 1).await;
+    let mut tx = pool.begin().await.unwrap();
+    let lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(lease.task_id, task);
+    let blob = digest("a");
+    finish(&mut tx, lease, &blob).await;
+    sqlx::query(
+        "WITH legacy AS (
+             INSERT INTO yocto_plans (
+                 context_id, repository_id, arch, epoch, generation, settled_at,
+                 task_id, blob_sha256, dispatched, dispatched_job_count
+             )
+             SELECT context_id, repository_id, arch, $2, generation, settled_at,
+                    id, $3, true, 1 FROM yocto_tasks WHERE id = $1
+             RETURNING id, repository_id, arch
+         )
+         UPDATE yocto_targets t SET current_plan_id = legacy.id FROM legacy
+         WHERE t.repository_id = legacy.repository_id AND t.arch = legacy.arch",
+    )
+    .bind(task)
+    .bind(epoch.epoch)
+    .bind(blob.as_str())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    MIGRATOR.run(pool).await.unwrap();
+
+    let mut conn = pool.acquire().await.unwrap();
+    let history = plans::dispatch_history(&mut conn, &target, context_id)
+        .await
+        .unwrap();
+    assert!(history.rounds.is_none());
+    assert_eq!(history.last_success_context_id, None);
+    let project_id = sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
+        .bind(target.repository_id)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let waves = obsr_db::yocto::views::plan_waves(
+        &mut conn,
+        project_id,
+        &target,
+        &obsr_db::yocto::views::WaveFilter {
+            after: None,
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(waves.len(), 1);
+    assert_eq!(
+        (waves[0].mode, waves[0].mode_reason, waves[0].elapsed),
+        (None, None, None)
+    );
+    drop(conn);
+
+    let same_context = install(pool, &epoch, &target, context_id, "b").await;
+    let mut tx = pool.begin().await.unwrap();
+    results::enqueue_wave(
+        &mut tx,
+        &epoch,
+        &target,
+        &wave_spec(same_context, YoctoJobMode::Batch),
+        &[results::YoctoWaveJob {
+            job_name: "first-observed-batch",
+            units: &["demo".parse().unwrap()],
+            dispatch_score: 0.0,
+        }],
+    )
+    .await
+    .unwrap();
+    let history = plans::dispatch_history(&mut tx, &target, context_id)
+        .await
+        .unwrap();
+    assert!(history.rounds.is_none());
+    assert_eq!(history.observed_rounds.batch_rounds, 1);
+    tx.rollback().await.unwrap();
     fixture.close().await;
 }
 
@@ -1751,8 +2035,12 @@ fn digest(hex: &str) -> Sha256 {
 }
 
 async fn context(pool: &PgPool, target: &Target) -> i64 {
+    store_context(pool, target, "f").await
+}
+
+async fn store_context(pool: &PgPool, target: &Target, hex: &str) -> i64 {
     let mut tx = pool.begin().await.expect("begin context registration");
-    let context = tasks::store_context(&mut tx, target, &digest("f"), &json!({"config": 3}))
+    let context = tasks::store_context(&mut tx, target, &digest(hex), &json!({"config": hex}))
         .await
         .expect("register the immutable planning context");
     tx.commit().await.expect("commit planning context");

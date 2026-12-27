@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use obsr_model::{
     types::{Attempt, JobId, LeaseId, MultibuildName, Sha256},
@@ -14,7 +16,7 @@ use crate::{
 };
 
 use super::super::results::YoctoResultState;
-use super::{PlanRef, ViewError, check_limit, decode_text};
+use super::{PlanRef, ViewError, check_limit, decode_optional_json, decode_text};
 
 /// Position of the last wave returned by [`plan_waves`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +82,12 @@ pub struct WaveAdoptionCounts {
 pub struct PlanWave {
     /// Identity and position of this wave.
     pub cursor: WaveCursor,
+    /// Execution mode, absent for waves dispatched before mode was recorded.
+    pub mode: Option<YoctoJobMode>,
+    /// Reason the scheduler selected the execution mode, when recorded.
+    pub mode_reason: Option<YoctoModeReason>,
+    /// Time from enqueue to final settlement, absent when timestamps are missing or inconsistent.
+    pub elapsed: Option<Duration>,
     /// Availability of original jobs and their membership.
     pub retention: WaveRetention,
     /// Original job count, if recorded at dispatch.
@@ -174,7 +182,8 @@ pub struct JobUnitRow {
 ///
 /// # Errors
 ///
-/// Returns an error for an invalid page limit or a database failure.
+/// Returns an error for an invalid page limit, malformed stored values, or a
+/// database failure.
 pub async fn plan_waves(
     conn: &mut PgConnection,
     project_id: i64,
@@ -199,6 +208,14 @@ pub async fn plan_waves(
                     generation: row.try_get("generation")?,
                     plan_id: row.try_get("id")?,
                 },
+                mode: row
+                    .try_get::<Option<String>, _>("wave_mode")?
+                    .map(decode_text)
+                    .transpose()?,
+                mode_reason: decode_optional_json(&row, "mode_reason")?,
+                elapsed: row
+                    .try_get::<Option<i64>, _>("elapsed_micros")?
+                    .map(|micros| Duration::from_micros(micros.cast_unsigned())),
                 retention: WaveRetention::from_counts(original, retained),
                 dispatched_jobs: original.map(i64::cast_unsigned),
                 retained_jobs: retained.cast_unsigned(),

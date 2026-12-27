@@ -2,7 +2,7 @@ use std::{num::NonZeroU16, time::Duration};
 
 use obsr_db::yocto::{
     planning::TaskState,
-    plans,
+    plans::{self, PlanIndex},
     rebuilds::{pending_rebuilds, request_rebuild},
     results::{enqueue_wave, unsettled_job},
     tasks::{self, Completion, TaskKind},
@@ -12,7 +12,7 @@ use serde_json::json;
 use sqlx::PgConnection;
 use tokio::{sync::Barrier, time::timeout};
 
-use super::{A, B, DEADLINE, Fixture, job, signature, spec, unit};
+use super::{A, B, DEADLINE, Fixture, job, plan_unit, signature, spec, unit};
 
 async fn pending(conn: &mut PgConnection, f: &Fixture) -> Vec<MultibuildName> {
     pending_rebuilds(conn, &f.target)
@@ -36,9 +36,48 @@ async fn a_wave_consumes_only_requests_covered_by_its_plan() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    let plan = f
-        .install_plan(generation, 0, &[("a", A), ("b", B), ("c", A)])
-        .await;
+    let mut tx = f.pool().begin().await.unwrap();
+    let task_id = plans::start_plan(
+        &mut tx,
+        &f.epoch,
+        &f.target,
+        generation,
+        f.context,
+        NonZeroU16::MIN,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let task = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(task.lease.task_id, task_id);
+    let blob = signature(B);
+    tasks::complete(
+        &mut tx,
+        task.lease,
+        Completion::Planned {
+            blob_sha256: &blob,
+            stats: &json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    let plan = plans::ingest(
+        &mut tx,
+        &f.epoch,
+        &f.target,
+        task_id,
+        Some(PlanIndex {
+            blob_sha256: &blob,
+            units: &[plan_unit("a", A), plan_unit("b", B), plan_unit("c", A)],
+        }),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
     let units = [unit("a"), unit("b")];
     let wave = [job("batch", &units)];
     let spec = spec(plan, YoctoJobMode::Batch);
@@ -110,6 +149,11 @@ async fn a_wave_consumes_only_requests_covered_by_its_plan() {
         [unit("a"), unit("b"), unit("c")],
     );
     assert!(unsettled_job(&mut conn, &f.target).await.unwrap());
+    let history = plans::dispatch_history(&mut conn, &f.target, f.context)
+        .await
+        .unwrap();
+    assert_eq!(history.cycle.rebuild_generation, generation);
+    assert_eq!(history.rounds.unwrap().batch_rounds, 1);
     assert_eq!(
         plans::dispatched_rounds(&mut conn, &f.target, f.context)
             .await

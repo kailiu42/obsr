@@ -23,8 +23,8 @@ use obsr_db::yocto::planning::{
 use obsr_db::yocto::plans::{self, PlanIndex};
 use obsr_db::yocto::results::{
     YoctoAppliedUnit, YoctoImport, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import,
-    enqueue_wave, import_committed, job_units, reject_import, settle_lost, unit_results,
-    unsettled_lost,
+    enqueue_precise_wave, enqueue_wave, import_committed, job_units, reject_import, settle_lost,
+    unit_results, unsettled_lost,
 };
 use obsr_db::yocto::tasks::{self, Completion, TaskKind};
 use obsr_db::yocto::views::unit_history;
@@ -33,8 +33,9 @@ use obsr_model::types::{
     ResourceTelemetry, ResourceVector, RetryState, Sha256,
 };
 use obsr_model::yocto::{
-    YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoPackageKind,
-    YoctoPlanUnit, YoctoRole, YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
+    YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoModeReason,
+    YoctoPackageKind, YoctoPlanUnit, YoctoRole, YoctoSchemaVersion, YoctoUnitResult,
+    YoctoUnitStatus,
 };
 use serde_json::json;
 use sqlx::postgres::PgListener;
@@ -53,37 +54,85 @@ const MD5: &str = "0123456789abcdef0123456789abcdef";
 mod rebuild_requests;
 
 #[tokio::test]
-async fn a_wave_is_atomic_and_waits_for_a_plan_started_after_settlement() {
+async fn precise_wave_rejects_invalid_members_and_contexts_without_dispatching() {
+    let f = Fixture::new().await;
+    let plan = f.install_plan(1, 0, &[("a", A), ("b", B)]).await;
+    let digest = f.plan_context_digest(plan).await;
+    let a = [unit("a")];
+    let b = [unit("b")];
+    let unknown = [unit("unknown")];
+    let spec_a = precise_spec(plan, &digest, "a");
+    let spec_b = precise_spec(plan, &digest, "b:do_populate_sysroot");
+    // B is the plan artifact digest, not its context digest.
+    let wrong_a = precise_spec(plan, &signature(B), "a");
+    let wrong_b = precise_spec(plan, &signature(B), "b");
+    let bad_target = precise_spec(plan, &digest, "-invalid");
+    let mut other_machine = spec_b.clone();
+    other_machine.execution.as_mut().unwrap().machine = "different-machine".into();
+    let other_plan = YoctoJobSpec {
+        plan_id: plan + 1,
+        ..spec_b.clone()
+    };
+    let other_reason = YoctoJobSpec {
+        mode_reason: Some(YoctoModeReason::ColdStart),
+        ..spec_b.clone()
+    };
+    let known = [(job("a", &a), &spec_a), (job("b", &b), &spec_b)];
+    let stale = SchedulerEpoch {
+        epoch: f.epoch.epoch - 1,
+        ..f.epoch.clone()
+    };
+    let mut tx = f.pool().begin().await.expect("begin rejected waves");
+    assert!(matches!(
+        enqueue_precise_wave(&mut tx, &stale, &f.target, &known).await,
+        Err(BuildError::Fenced)
+    ));
+    for wave in [
+        [known[0], (job("unknown", &unknown), &spec_b)],
+        [known[0], (job("duplicate-a", &a), &spec_b)],
+        [known[0], (job("b", &b), &wrong_b)],
+        [(job("a", &a), &wrong_a), (job("b", &b), &wrong_b)],
+        [known[0], (job("b", &b), &bad_target)],
+        [known[0], (job("b", &b), &other_machine)],
+        [known[0], (job("b", &b), &other_plan)],
+        [known[0], (job("b", &b), &other_reason)],
+    ] {
+        assert!(matches!(
+            enqueue_precise_wave(&mut tx, &f.epoch, &f.target, &wave).await,
+            Err(BuildError::InvalidInput)
+        ));
+    }
+    tx.commit().await.expect("commit after rejecting the wave");
+    let state: (i64, i64, bool, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM build_jobs), (SELECT count(*) FROM yocto_job_units),
+                dispatched, wave_mode
+         FROM yocto_plans WHERE id = $1",
+    )
+    .bind(plan)
+    .fetch_one(f.pool())
+    .await
+    .expect("read wave state after rejection");
+    assert_eq!(state, (0, 0, false, None));
+
+    let enqueue = || async {
+        let mut tx = f.pool().begin().await?;
+        let result = enqueue_precise_wave(&mut tx, &f.epoch, &f.target, &known).await;
+        tx.commit().await?;
+        result
+    };
+    let (left, right) = tokio::join!(enqueue(), enqueue());
+    assert!(matches!(
+        (left, right),
+        (Ok(ids), Err(BuildError::Conflict)) | (Err(BuildError::Conflict), Ok(ids))
+            if ids.len() == 2
+    ));
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn a_wave_waits_for_a_plan_started_after_settlement() {
     let f = Fixture::new().await;
     let first = f.install_plan(1, 0, &[("a", A), ("b", B)]).await;
-    let a = [unit("a")];
-    let unknown = [unit("unknown")];
-    let precise = [job("a", &a), job("unknown", &unknown)];
-    let mut tx = f
-        .pool()
-        .begin()
-        .await
-        .expect("begin invalid wave transaction");
-    assert!(matches!(
-        enqueue_wave(
-            &mut tx,
-            &f.epoch,
-            &f.target,
-            &spec(first, YoctoJobMode::Precise),
-            &precise
-        )
-        .await,
-        Err(BuildError::InvalidInput)
-    ));
-    tx.commit().await.expect("commit after rejecting the wave");
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM build_jobs")
-            .fetch_one(f.pool())
-            .await
-            .expect("count jobs after rejecting the wave"),
-        0
-    );
-
     let both = [unit("a"), unit("b")];
     let batch = [job("batch", &both)];
     let (left, right) = tokio::join!(f.enqueue(first, &batch), f.enqueue(first, &batch));
@@ -310,22 +359,7 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
     assert_eq!(ready.input.inputs, inputs);
     assert!(matches!(ready.receipt, PlanReceipt::Artifact(ref result) if result == &blob));
 
-    let units = [YoctoPlanUnit {
-        unit: unit("a"),
-        pn: "a".into(),
-        kind: YoctoPackageKind::Recipe,
-        layer: "Layer".parse().expect("valid fixture layer"),
-        recipe_path: "recipes/core.bb"
-            .parse()
-            .expect("valid fixture recipe path"),
-        appends: Vec::new(),
-        signature: signature(B),
-        dependencies: Vec::new(),
-        missing_sstate: Vec::new(),
-        downloads: Vec::new(),
-        skip_reason: None,
-        reason: None,
-    }];
+    let units = [plan_unit("a", B)];
     let mut tx = f.pool().begin().await.expect("begin plan installation");
     plans::ingest(
         &mut tx,
@@ -2018,16 +2052,16 @@ async fn outputless_failure_settles_without_importing() {
 async fn lost_discovery_lists_cancelled_and_exhausted_jobs_in_id_order() {
     let f = Fixture::new().await;
     let plan = f.install_plan(1, 0, &[("a", A), ("b", A), ("c", A)]).await;
+    let digest = f.plan_context_digest(plan).await;
     let mut tx = f.pool().begin().await.expect("begin precise wave");
-    let [finished, exhausted, cancelled]: [_; 3] = enqueue_wave(
+    let [finished, exhausted, cancelled]: [_; 3] = enqueue_precise_wave(
         &mut tx,
         &f.epoch,
         &f.target,
-        &spec(plan, YoctoJobMode::Precise),
         &[
-            job("a", &[unit("a")]),
-            job("b", &[unit("b")]),
-            job("c", &[unit("c")]),
+            (job("a", &[unit("a")]), &precise_spec(plan, &digest, "a")),
+            (job("b", &[unit("b")]), &precise_spec(plan, &digest, "b")),
+            (job("c", &[unit("c")]), &precise_spec(plan, &digest, "c")),
         ],
     )
     .await
@@ -2461,6 +2495,18 @@ impl Fixture {
         plan
     }
 
+    async fn plan_context_digest(&self, plan: i64) -> Sha256 {
+        let digest: String = sqlx::query_scalar(
+            "SELECT c.digest FROM yocto_plans p JOIN yocto_contexts c ON c.id = p.context_id
+             WHERE p.id = $1",
+        )
+        .bind(plan)
+        .fetch_one(self.pool())
+        .await
+        .expect("read the installed plan's context digest");
+        signature(&digest)
+    }
+
     async fn enqueue(
         &self,
         plan: i64,
@@ -2614,6 +2660,25 @@ fn job<'a>(job_name: &'a str, units: &'a [MultibuildName]) -> YoctoWaveJob<'a> {
     }
 }
 
+fn plan_unit(name: &str, sha256: &str) -> YoctoPlanUnit {
+    YoctoPlanUnit {
+        unit: unit(name),
+        pn: name.into(),
+        kind: YoctoPackageKind::Recipe,
+        layer: "Layer".parse().expect("valid fixture layer"),
+        recipe_path: "recipes/core.bb"
+            .parse()
+            .expect("valid fixture recipe path"),
+        appends: Vec::new(),
+        signature: signature(sha256),
+        dependencies: Vec::new(),
+        missing_sstate: Vec::new(),
+        downloads: Vec::new(),
+        skip_reason: None,
+        reason: None,
+    }
+}
+
 fn spec(plan_id: i64, mode: YoctoJobMode) -> YoctoJobSpec {
     YoctoJobSpec {
         version: YoctoSchemaVersion::V1,
@@ -2624,6 +2689,17 @@ fn spec(plan_id: i64, mode: YoctoJobMode) -> YoctoJobSpec {
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
     }
+}
+
+fn precise_spec(plan_id: i64, digest: &Sha256, target: &str) -> YoctoJobSpec {
+    let mut spec = spec(plan_id, YoctoJobMode::Precise);
+    let execution = spec
+        .execution
+        .as_mut()
+        .expect("fixture has execution inputs");
+    execution.context_digest = digest.clone();
+    execution.targets = vec![target.to_owned()];
+    spec
 }
 
 fn unit(name: &str) -> MultibuildName {

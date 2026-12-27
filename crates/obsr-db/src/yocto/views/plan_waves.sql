@@ -1,5 +1,9 @@
 WITH page AS (
-    SELECT p.id, p.generation, p.repository_id, p.arch, p.dispatched_job_count
+    SELECT p.id, p.generation, p.repository_id, p.arch, p.dispatched_job_count,
+           p.wave_mode, p.wave_mode_reason::text AS mode_reason,
+           CASE WHEN p.wave_completed_at >= p.wave_enqueued_at THEN
+               (extract(epoch FROM (p.wave_completed_at - p.wave_enqueued_at)) * 1000000)::bigint
+           END AS elapsed_micros
     FROM yocto_plans p
     JOIN repositories r ON r.id = p.repository_id
     JOIN projects prj ON prj.id = r.project_id AND prj.deleted_at IS NULL
@@ -9,7 +13,7 @@ WITH page AS (
     ORDER BY p.generation DESC, p.id DESC
     LIMIT $6
 )
-SELECT p.id, p.generation, p.dispatched_job_count, counts.*
+SELECT p.id, p.generation, p.dispatched_job_count, p.wave_mode, p.mode_reason, p.elapsed_micros, counts.*
 FROM page p
 CROSS JOIN LATERAL (
     SELECT count(DISTINCT j.id) AS retained_jobs,
