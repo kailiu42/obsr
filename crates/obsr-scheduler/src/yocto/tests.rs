@@ -965,7 +965,16 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
             tool,
         ]
     };
-    initialize(pool, &composition, epoch).await?;
+    composition.check(pool, epoch).await?;
+    let first_resolve = complete(
+        pool,
+        TaskKind::Resolve,
+        Completion::Succeeded(&json!({
+            "schema_version": 1, "revisions": {"base": FIRST_REVISION}
+        })),
+    )
+    .await?;
+    composition.check(pool, epoch).await?;
     let (initial, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
     dispatch
         .run(
@@ -1006,10 +1015,16 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
         )
         .await?;
 
-    let forced = ["base".parse()?, "tool:native".parse()?];
-    let mut tx = pool.begin().await?;
-    rebuilds::request_rebuild(&mut tx, epoch, target, &forced).await?;
-    tx.commit().await?;
+    age_receipt(pool, first_resolve.lease.task_id).await?;
+    composition.check(pool, epoch).await?;
+    complete(
+        pool,
+        TaskKind::Resolve,
+        Completion::Succeeded(&json!({
+            "schema_version": 1, "revisions": {"base": NEXT_REVISION}
+        })),
+    )
+    .await?;
     composition.check(pool, epoch).await?;
     let next_signature = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     let mut changed = units();
@@ -1021,6 +1036,7 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
             "direct": [{"kind": "file", "layer": "Core", "path": "meta/linux.bb"}]
         });
     }
+    changed[3]["missing_sstate"] = json!(["do_compile"]);
     let (view, plan) = install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
     let input = frozen_context(pool, &view).await?;
     dispatch
@@ -1059,7 +1075,7 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
                 .targets,
             [pn]
         );
-        assert_eq!(job.task_spec.ignore_sstate, [pn]);
+        assert!(job.task_spec.ignore_sstate.is_empty());
         let [input] = job.task_spec.inputs.as_slice() else {
             anyhow::bail!("precise job must only freeze its own download");
         };
@@ -1109,6 +1125,7 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
     assert!(waves[1].elapsed.is_some());
     drop(conn);
     assert!(composition.snapshot(pool).await?.plan_active);
+    changed[3]["missing_sstate"] = json!([]);
     let (follow_up, plan) =
         install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
     // Reconstruct the dispatcher; progress and wave counts must come from PG.
