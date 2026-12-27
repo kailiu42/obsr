@@ -13,6 +13,7 @@ use obsr_backend::{
     BuildInfoService,
     diagnostics::v1::PrometheusMetrics,
     source::{BackendSourceService, SourceService},
+    yocto::YoctoArtifacts,
 };
 use obsr_config::components::{ApiConfig, OwnerSearchLimits};
 use obsr_db::{
@@ -83,6 +84,7 @@ pub(crate) struct AppState {
     pub(crate) repository_uploads: Option<Arc<dyn RepositoryUploads>>,
     pub(crate) signing_keys: Option<Arc<dyn ProjectKeys>>,
     pub(crate) layers: Option<Arc<BackendSourceService>>,
+    pub(crate) yocto_artifacts: Option<Arc<YoctoArtifacts>>,
     pub(crate) buildinfo: Option<Arc<dyn BuildInfoReads>>,
     pub(crate) diagnostics_buildinfo: Option<Arc<BuildInfoService>>,
     pub(crate) diagnostics_backend: Option<Arc<DiagnosticsBackend>>,
@@ -118,6 +120,9 @@ pub(crate) struct StateInner {
     pub(crate) limits: api_middleware::RateLimits,
     pub(crate) max_body_size: usize,
     pub(crate) owner_search: OwnerSearchLimits,
+    pub(crate) yocto_graph_depth: usize,
+    pub(crate) yocto_graph_nodes: usize,
+    pub(crate) yocto_sigdiff_max_bytes: usize,
 }
 
 impl Deref for AppState {
@@ -201,6 +206,7 @@ impl Api {
             repository_uploads: None,
             signing_keys: None,
             layers: None,
+            yocto_artifacts: None,
             buildinfo: None,
             diagnostics_buildinfo: None,
             diagnostics_backend: None,
@@ -229,6 +235,12 @@ impl Api {
                 limits: api_middleware::RateLimits::new(&config.api.rate_limit),
                 max_body_size: config.api.max_body_size.get(),
                 owner_search: config.api.owner_search,
+                yocto_graph_depth: config.yocto.as_ref().map_or(3, |c| c.graph_max_depth),
+                yocto_graph_nodes: config.yocto.as_ref().map_or(200, |c| c.graph_max_nodes),
+                yocto_sigdiff_max_bytes: config
+                    .yocto
+                    .as_ref()
+                    .map_or(256 * 1024, |c| c.sigdiff_max_bytes),
             }),
         }))
     }
@@ -263,6 +275,13 @@ impl Api {
     #[must_use]
     pub fn with_layers(mut self, source: Arc<BackendSourceService>) -> Self {
         self.0.layers = Some(source);
+        self
+    }
+
+    /// Enables read-only access to installed Yocto plan artifacts.
+    #[must_use]
+    pub fn with_yocto_artifacts(mut self, artifacts: Arc<YoctoArtifacts>) -> Self {
+        self.0.yocto_artifacts = Some(artifacts);
         self
     }
 

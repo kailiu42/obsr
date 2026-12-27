@@ -1,6 +1,6 @@
 //! Authorization and persistence for project roles and versioned composition YAML.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::http::{HeaderValue, StatusCode};
 use obsr_db::{
@@ -322,6 +322,158 @@ impl ReferenceCheck {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ReferenceAccess {
+    Readable(i64),
+    Missing,
+    Hidden,
+    Protected,
+}
+
+/// Policy decisions and snapshot ownership are reusable only in one read transaction.
+#[derive(Default)]
+pub(super) struct ReferenceMemo {
+    projects: HashMap<ProjectName, ReferenceAccess>,
+    current: HashMap<i64, bool>,
+    snapshots: HashMap<(i64, i64), bool>,
+}
+
+impl ReferenceMemo {
+    pub(super) async fn access(
+        &mut self,
+        conn: &mut PgConnection,
+        actor: &Subject,
+        name: &ProjectName,
+    ) -> Result<ReferenceAccess, ApiError> {
+        if let Some(&access) = self.projects.get(name) {
+            return Ok(access);
+        }
+        let access = match actor.project_snapshot(conn, name).await {
+            Ok(scope) => match scope.source_access() {
+                Ok(()) => ReferenceAccess::Readable(scope.id()),
+                Err(Denial::SourceAccess) => ReferenceAccess::Protected,
+                Err(error) => return Err(error.into()),
+            },
+            Err(Denial::UnknownProject(_)) => {
+                if PgProjects
+                    .get_by_name(conn, name)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .is_some()
+                {
+                    ReferenceAccess::Hidden
+                } else {
+                    ReferenceAccess::Missing
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        self.projects.insert(name.clone(), access);
+        Ok(access)
+    }
+
+    pub(super) async fn current(
+        &mut self,
+        conn: &mut PgConnection,
+        actor: &Subject,
+        id: i64,
+    ) -> Result<bool, ApiError> {
+        if let Some(&allowed) = self.current.get(&id) {
+            return Ok(allowed);
+        }
+        let parsed = config::get(conn, id, None)
+            .await
+            .map_err(config_error)?
+            .map(|revision| YoctoConfig::parse(&revision.content))
+            .transpose()
+            .map_err(ApiError::internal)?;
+        let allowed = self
+            .check(conn, actor, id, parsed.as_ref(), ReferenceCheck::Read)
+            .await?;
+        self.current.insert(id, allowed);
+        Ok(allowed)
+    }
+
+    pub(super) async fn frozen(
+        &mut self,
+        conn: &mut PgConnection,
+        actor: &Subject,
+        name: &ProjectName,
+        snapshot: i64,
+    ) -> Result<bool, ApiError> {
+        let ReferenceAccess::Readable(id) = self.access(conn, actor, name).await? else {
+            return Ok(false);
+        };
+        // A live project reusing a deleted project's name cannot authorize its old snapshot.
+        if let Some(&allowed) = self.snapshots.get(&(id, snapshot)) {
+            return Ok(allowed);
+        }
+        let allowed = obsr_db::yocto::layers::by_id(conn, id, snapshot)
+            .await
+            .map_err(ApiError::internal)?
+            .is_some();
+        self.snapshots.insert((id, snapshot), allowed);
+        Ok(allowed)
+    }
+
+    async fn check(
+        &mut self,
+        conn: &mut PgConnection,
+        actor: &Subject,
+        project_id: i64,
+        parsed: Option<&YoctoConfig>,
+        check: ReferenceCheck,
+    ) -> Result<bool, ApiError> {
+        let metadata = PgProjects
+            .load_meta(conn, project_id)
+            .await
+            .map_err(ApiError::internal)?;
+        let paths = metadata.children.repositories.iter().flat_map(|repo| {
+            repo.paths
+                .iter()
+                .filter(|path| path.kind == RepositoryPathKind::Path)
+                .map(|path| path.target.project())
+        });
+        let mut references: BTreeSet<&ProjectName> = paths.collect();
+        if let Some(parsed) = parsed {
+            references.insert(&parsed.bitbake.project);
+            references.extend(parsed.pins.keys());
+        }
+
+        let mut bitbake_id = None;
+        for name in references {
+            match self.access(conn, actor, name).await? {
+                ReferenceAccess::Readable(id) => {
+                    if parsed.is_some_and(|parsed| &parsed.bitbake.project == name) {
+                        bitbake_id = Some(id);
+                    }
+                }
+                // Configuration reads tolerate dangling references; frozen plans do not.
+                ReferenceAccess::Missing if matches!(check, ReferenceCheck::Read) => {}
+                _ => return Ok(false),
+            }
+        }
+
+        if let (ReferenceCheck::Write, Some(id)) = (check, bitbake_id)
+            && !projects::by_project(conn, id)
+                .await
+                .map_err(project_error)?
+                .is_some_and(|project| project.role == YoctoRole::Bitbake)
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_bitbake_project",
+                "The BitBake project reference must have the bitbake role",
+            ));
+        }
+        Ok(true)
+    }
+}
+
+pub(super) fn references_forbidden() -> ApiError {
+    ReferenceCheck::Read.denied()
+}
+
 async fn check_references(
     conn: &mut PgConnection,
     actor: &Subject,
@@ -329,67 +481,17 @@ async fn check_references(
     parsed: Option<&YoctoConfig>,
     check: ReferenceCheck,
 ) -> Result<(), ApiError> {
-    let metadata = PgProjects
-        .load_meta(conn, project_id)
-        .await
-        .map_err(ApiError::internal)?;
-    let paths = metadata.children.repositories.iter().flat_map(|repo| {
-        repo.paths
-            .iter()
-            .filter(|path| path.kind == RepositoryPathKind::Path)
-            .map(|path| path.target.project())
-    });
-    let mut references: BTreeSet<&ProjectName> = paths.collect();
-    if let Some(parsed) = parsed {
-        references.insert(&parsed.bitbake.project);
-        references.extend(parsed.pins.keys());
-    }
-
-    let mut bitbake_id = None;
-    for name in references {
-        match actor.project_snapshot(conn, name).await {
-            Ok(scope) => {
-                match scope.source_access() {
-                    Ok(()) => {}
-                    Err(Denial::SourceAccess) => return Err(check.denied()),
-                    Err(error) => return Err(error.into()),
-                }
-                if parsed.is_some_and(|parsed| &parsed.bitbake.project == name) {
-                    bitbake_id = Some(scope.id());
-                }
-            }
-            Err(Denial::UnknownProject(_)) => {
-                if matches!(check, ReferenceCheck::Write)
-                    || PgProjects
-                        .get_by_name(conn, name)
-                        .await
-                        .map_err(ApiError::internal)?
-                        .is_some()
-                {
-                    return Err(check.denied());
-                }
-                // A reference whose project no longer exists does not stop reads.
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-
-    if let (ReferenceCheck::Write, Some(id)) = (check, bitbake_id)
-        && !projects::by_project(conn, id)
-            .await
-            .map_err(project_error)?
-            .is_some_and(|project| project.role == YoctoRole::Bitbake)
+    if ReferenceMemo::default()
+        .check(conn, actor, project_id, parsed, check)
+        .await?
     {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_bitbake_project",
-            "The BitBake project reference must have the bitbake role",
-        ));
+        Ok(())
+    } else {
+        Err(check.denied())
     }
-    Ok(())
 }
 
-async fn read_snapshot(
+pub(super) async fn read_snapshot(
     state: &AppState,
     principal: &Principal,
 ) -> Result<(PgTransaction<'static>, Subject), ApiError> {
@@ -405,7 +507,10 @@ async fn read_snapshot(
     Ok((tx, actor))
 }
 
-async fn write_actor(conn: &mut PgConnection, principal: &Principal) -> Result<Subject, ApiError> {
+pub(super) async fn write_actor(
+    conn: &mut PgConnection,
+    principal: &Principal,
+) -> Result<Subject, ApiError> {
     match principal {
         Principal::Anonymous => Err(Denial::Forbidden.into()),
         Principal::User { user_id, .. } => Ok(Subject::for_owner(conn, *user_id).await?),
