@@ -10,15 +10,7 @@ fn fixture() -> (Workspace, Plan) {
     };
     for (name, edges) in [
         ("obsr-admin", &[("config", "normal")][..]),
-        ("obsr-api", &[("config", "build")]),
-        ("obsr-backend-server", &[("obsr-proto", "normal")]),
-        ("obsr-mcp", &[("model", "normal")]),
-        ("obsr-webui", &[]),
-        ("obsr-service-runner", &[("helper", "normal")]),
-        ("obsr-planner", &[("model", "normal")]),
-        ("obsr-worker", &[("helper", "build"), ("unrelated", "dev")]),
-        ("obsr-osc", &[]),
-        ("obsr-guest-agent", &[]),
+        ("obsr-api", &[]),
         ("obsr-proto", &[]),
         ("config", &[("model", "normal"), ("unrelated", "dev")]),
         ("recipe", &[("model", "normal"), ("helper", "dev")]),
@@ -63,60 +55,34 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
-    let all = "admin backend publisher api mcp webui service-runner source-services planner";
-    let rust = all;
-    for (path, images, jobs) in [
-        ("README.md", "", ""),
-        ("crates/unrelated/lib.rs", "", ""),
-        ("crates/obsr-api/src/lib.rs", "api", ""),
-        ("crates/obsr-mcp/src/main.rs", "mcp", ""),
-        (
-            "crates/model/src/lib.rs",
-            "admin api mcp service-runner source-services planner",
-            "helm kani fuzz",
-        ),
-        (
-            "crates/helper/src/lib.rs",
-            "service-runner source-services",
-            "kani",
-        ),
-        (
-            "crates/obsr-service-runner/src/main.rs",
-            "service-runner source-services",
-            "",
-        ),
-        ("crates/recipe/fuzz/Cargo.toml", "", "kani fuzz"),
-        ("crates/obsr-planner/src/main.rs", "planner", ""),
-        ("crates/obsr-proto/x.proto", "backend publisher", "proto"),
-        ("crates/unrelated/Cargo.toml", rust, ""),
-        ("build/component.rs", all, ""),
-        ("deploy/container/Containerfile", all, ""),
-        ("deploy/container/check.sh", all, "helm"),
-        (
-            "deploy/container/source-services/rpms.tsv",
-            "source-services",
-            "",
-        ),
-        (
-            "deploy/container/source-services/smoke.sh",
-            "source-services",
-            "",
-        ),
-        ("deploy/kind/run.sh", "", "helm"),
-        ("deploy/helm/chart.yaml", "", "helm"),
-        ("deploy/staging/postgresql.yaml", "", "helm"),
-        ("deploy/staging/valkey.yaml", "", "helm"),
-        ("webui/security-headers.json", "webui", ""),
-        ("architecture.toml", "", "kani fuzz"),
-        (".github/actions/setup-kani/action.yml", "", "kani"),
-        (".github/workflows/ci.yml", "", "helm proto kani fuzz"),
-        (".github/workflows/images.yml", all, ""),
-        ("Cargo.lock", rust, "helm proto kani fuzz"),
-        ("crates/model-old/src/lib.rs", rust, "helm proto kani fuzz"),
-        ("xtask/src/main.rs", all, "helm proto kani fuzz"),
+    for (path, jobs) in [
+        ("README.md", ""),
+        ("crates/unrelated/lib.rs", ""),
+        ("crates/obsr-api/src/lib.rs", ""),
+        ("crates/model/src/lib.rs", "helm kani fuzz"),
+        ("crates/helper/src/lib.rs", "kani"),
+        ("crates/recipe/fuzz/Cargo.toml", "kani fuzz"),
+        ("crates/obsr-proto/x.proto", "proto"),
+        ("crates/unrelated/Cargo.toml", ""),
+        ("build/component.rs", ""),
+        ("deploy/container/Containerfile", ""),
+        ("deploy/container/check.sh", "helm"),
+        ("deploy/container/source-services/rpms.tsv", ""),
+        ("deploy/container/source-services/smoke.sh", ""),
+        ("deploy/kind/run.sh", "helm"),
+        ("deploy/helm/chart.yaml", "helm"),
+        ("deploy/staging/postgresql.yaml", "helm"),
+        ("deploy/staging/valkey.yaml", "helm"),
+        ("webui/security-headers.json", ""),
+        ("architecture.toml", "kani fuzz"),
+        (".github/actions/setup-kani/action.yml", "kani"),
+        (".github/workflows/ci.yml", "helm proto kani fuzz"),
+        (".github/workflows/images.yml", ""),
+        ("Cargo.lock", "helm proto kani fuzz"),
+        ("crates/model-old/src/lib.rs", "helm proto kani fuzz"),
+        ("xtask/src/main.rs", "helm proto kani fuzz"),
     ] {
         let result = select(&workspace, &plan, path)?;
-        assert_eq!(result.images.join(" "), images, "{path}");
         let selected = [
             ("helm", result.helm),
             ("proto", result.proto),
@@ -132,60 +98,15 @@ fn selects_only_affected_jobs() -> Result<()> {
 }
 
 #[test]
-fn release_gate_follows_package_inputs() -> Result<()> {
-    let (workspace, plan) = fixture();
-    for (path, release) in [
-        ("crates/obsr-worker/src/main.rs", true),
-        ("crates/obsr-osc/src/main.rs", true),
-        ("crates/obsr-guest-agent/bundle/build.sh", true),
-        ("crates/helper/src/lib.rs", true),
-        ("crates/model/src/lib.rs", true),
-        ("crates/unrelated/src/lib.rs", false),
-        ("crates/unrelated/Cargo.toml", true),
-        ("crates/obsr-webui/src/main.rs", false),
-        ("crates/unknown/src/main.rs", true),
-        ("Cargo.lock", true),
-        (".cargo/config.toml", true),
-        ("xtask/src/main.rs", true),
-        (".dockerignore", true),
-        ("build/component.rs", true),
-        ("deploy/container/Containerfile", true),
-        ("deploy/container/about.toml", true),
-        ("deploy/container/about.hbs", true),
-        ("deploy/container/licenses/GPL-3.0.txt", true),
-        ("deploy/worker/worker.example.yaml", true),
-        ("deploy/worker/obsr-worker.service", true),
-        ("deploy/worker/obsr-worker@.service", true),
-        ("deploy/worker/README.md", false),
-        ("deploy/release/verify.py", true),
-        ("deploy/release-old/verify.py", false),
-        ("LICENSE", true),
-        (".github/workflows/release.yml", true),
-        (".github/workflows/ci.yml", false),
-        ("README.md", false),
-    ] {
-        let result = select(&workspace, &plan, path)?;
-        assert_eq!(result.release, release, "{path}");
-        assert_eq!(
-            result.reasons.get("release"),
-            release.then_some(&path),
-            "{path}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
 fn preserves_first_reason_across_nul_delimited_paths() -> Result<()> {
     let (workspace, plan) = fixture();
     let result = select(
         &workspace,
         &plan,
-        "webui/a\nb\0crates/obsr-api/x\0webui/c\0",
+        "deploy/helm/a\nb\0crates/obsr-proto/x.proto\0deploy/helm/c\0",
     )?;
-    assert_eq!(result.images, ["api", "webui"]);
-    assert_eq!(result.reasons["webui"], "webui/a\nb");
-    assert_eq!(result.reasons["api"], "crates/obsr-api/x");
+    assert_eq!(result.reasons["helm"], "deploy/helm/a\nb");
+    assert_eq!(result.reasons["proto"], "crates/obsr-proto/x.proto");
     Ok(())
 }
 
@@ -255,18 +176,37 @@ fn rejects_invalid_paths_even_after_a_full_run_trigger() {
 }
 
 #[test]
-fn image_targets_match_container_stages() {
-    let stages = include_str!("../../../../deploy/container/Containerfile")
+fn image_matrices_cover_all_container_stages() -> Result<()> {
+    let workflow = include_str!("../../../../.github/workflows/images.yml");
+    let (_, jobs) = workflow
+        .split_once("\n  smoke:\n")
+        .context("missing smoke job")?;
+    let (smoke, jobs) = jobs
+        .split_once("\n  publish-worker-candidate:\n")
+        .context("missing worker candidate job")?;
+    let targets = smoke
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("target: &image-targets ["))
+        .and_then(|targets| targets.strip_suffix(']'))
+        .context("missing static smoke matrix")?;
+    let mut targets = targets.split(',').map(str::trim).collect::<Vec<_>>();
+    targets.sort_unstable();
+    let mut stages = include_str!("../../../../deploy/container/Containerfile")
         .lines()
         .filter_map(|line| line.strip_prefix("FROM runtime AS "))
-        .collect::<BTreeSet<_>>();
-    assert_eq!(stages, IMAGE_TARGETS.map(|(target, _)| target).into());
-}
-
-#[test]
-fn smoke_fallback_builds_every_target() -> Result<()> {
-    let workflow = include_str!("../../../../.github/workflows/images.yml");
-    let fallback = serde_json::to_string(&IMAGE_TARGETS.map(|(target, _)| target))?;
-    assert!(workflow.contains(&format!("|| '{fallback}'")));
+        .collect::<Vec<_>>();
+    stages.sort_unstable();
+    assert_eq!(targets, stages);
+    let (_, jobs) = jobs
+        .split_once("\n  publish:\n")
+        .context("missing publish job")?;
+    let (publish, _) = jobs
+        .split_once("\n  merge:\n")
+        .context("missing merge job")?;
+    assert!(
+        publish
+            .lines()
+            .any(|line| line.trim() == "target: *image-targets")
+    );
     Ok(())
 }

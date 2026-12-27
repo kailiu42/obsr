@@ -36,8 +36,7 @@ VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 DEPLOY = Path(__file__).resolve().parents[1]
 
 
-def identity_flags(parser, *, arch_required):
-    parser.add_argument("--arch", choices=ARCHES, required=arch_required)
+def identity_flags(parser):
     parser.add_argument("--version", required=True)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--tag", required=True)
@@ -172,7 +171,8 @@ def make_packages(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    identity_flags(parser, arch_required=True)
+    identity_flags(parser)
+    parser.add_argument("--arch", choices=ARCHES, required=True)
     parser.add_argument("--mtime", required=True, type=int)
     for flag in ("binaries", "runner", "out"):
         parser.add_argument(f"--{flag}", required=True, type=Path)

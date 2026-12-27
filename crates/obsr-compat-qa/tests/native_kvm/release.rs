@@ -1,9 +1,9 @@
-//! Independent RFC-0009 black-box verifier for the six-archive release set
-//! (`x86_64`/`aarch64` × `obsr-worker`, `obsr-osc`, `obsr-native-runner`),
+//! Independent RFC-0009 black-box verifier for the x86_64 release set
+//! (`obsr-worker`, `obsr-osc`, `obsr-native-runner`),
 //! `SHA256SUMS`, and `gh attestation verify --format json` provenance records.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     fmt::Write as _,
     fs::{self, File},
@@ -18,8 +18,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tar::{Archive, EntryType};
 
-const ARCHES: [&str; 2] = ["x86_64", "aarch64"];
-const PACKAGES: [&str; 3] = ["obsr-worker", "obsr-osc", "obsr-native-runner"];
+const RELEASE_ARCH: &str = "x86_64";
+const PACKAGES: [&str; 3] = ["obsr-native-runner", "obsr-osc", "obsr-worker"];
 const CHECKSUMS_FILE: &str = "SHA256SUMS";
 const MANIFEST_FILE: &str = "MANIFEST.json";
 const PREDICATE_TYPE: &str = "https://slsa.dev/provenance/v1";
@@ -35,7 +35,6 @@ const MAX_ENTRIES: usize = 65_536;
 const MAX_RECORD_BYTES: usize = 4096;
 
 const EM_X86_64: u16 = 62;
-const EM_AARCH64: u16 = 183;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -215,7 +214,7 @@ fn is_forbidden_runner_path(path: &str) -> bool {
         || leaf.contains(".ko.")
 }
 
-fn check_elf_arch(header: &[u8], expected_arch: &str, label: &str) -> Result<()> {
+fn check_elf_arch(header: &[u8], label: &str) -> Result<()> {
     ensure!(
         header.len() >= 20,
         "ELF {label} is truncated ({} bytes)",
@@ -230,21 +229,22 @@ fn check_elf_arch(header: &[u8], expected_arch: &str, label: &str) -> Result<()>
         "{label} must be an executable or PIE ELF (e_type={e_type})"
     );
     let e_machine = u16::from_le_bytes([header[18], header[19]]);
-    let expected_machine = match expected_arch {
-        "x86_64" => EM_X86_64,
-        "aarch64" => EM_AARCH64,
-        other => bail!("unsupported architecture {other:?}"),
-    };
     ensure!(
-        e_machine == expected_machine,
-        "ELF {label} architecture mismatch: e_machine={e_machine}, expected {expected_machine} ({expected_arch})"
+        e_machine == EM_X86_64,
+        "ELF {label} architecture mismatch: e_machine={e_machine}, expected {EM_X86_64} ({RELEASE_ARCH})"
     );
     Ok(())
 }
 
+fn release_archives(version: &str) -> impl Iterator<Item = (String, &'static str)> + '_ {
+    PACKAGES
+        .into_iter()
+        .map(move |pkg| (format!("{pkg}-{version}-{RELEASE_ARCH}.tar.gz"), pkg))
+}
+
 fn parse_checksums(
     path: &Path,
-    expected_archives: &BTreeSet<String>,
+    expected_archives: &BTreeMap<String, &str>,
 ) -> Result<BTreeMap<String, String>> {
     let raw = read_bounded(path, MAX_CHECKSUMS_BYTES)?;
     let text = std::str::from_utf8(&raw).context("SHA256SUMS must be valid UTF-8")?;
@@ -276,7 +276,7 @@ fn parse_checksums(
             "invalid filename in SHA256SUMS: {name:?}"
         );
         ensure!(
-            expected_archives.contains(name),
+            expected_archives.contains_key(name),
             "unexpected package in SHA256SUMS: {name:?}"
         );
         ensure!(
@@ -298,7 +298,7 @@ fn parse_hex_u32(slice: &[u8]) -> Result<u32> {
     u32::from_str_radix(text, 16).context("invalid newc hex field")
 }
 
-fn check_runner_cpio(bytes: &[u8], expected_arch: &str) -> Result<()> {
+fn check_runner_cpio(bytes: &[u8]) -> Result<()> {
     ensure!(
         bytes.len() as u64 <= MAX_CPIO_BYTES,
         "native-runner.cpio exceeds {MAX_CPIO_BYTES} bytes"
@@ -396,8 +396,8 @@ fn check_runner_cpio(bytes: &[u8], expected_arch: &str) -> Result<()> {
                 let profile: RunnerProfile =
                     serde_json::from_slice(data).context("parse obsr/profile JSON")?;
                 ensure!(
-                    profile.architecture == expected_arch,
-                    "obsr/profile architecture {:?} does not match package arch {expected_arch:?}",
+                    profile.architecture == RELEASE_ARCH,
+                    "obsr/profile architecture {:?} does not match package arch {RELEASE_ARCH:?}",
                     profile.architecture
                 );
                 ensure!(
@@ -433,7 +433,7 @@ fn check_runner_cpio(bytes: &[u8], expected_arch: &str) -> Result<()> {
                     is_reg && (mode & 0o111) != 0,
                     "obsr/runner must be an executable regular file"
                 );
-                check_elf_arch(data, expected_arch, "obsr/runner")?;
+                check_elf_arch(data, "obsr/runner")?;
                 runner_checked = true;
             }
             _ => {}
@@ -466,14 +466,13 @@ struct ReleaseIdentity<'a> {
 fn check_archive(
     path: &Path,
     name: &str,
-    arch: &str,
     id: &ReleaseIdentity<'_>,
     archive_sha256: String,
 ) -> Result<PackageRecord> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
-    let expected_root = format!("{name}-{}-{arch}", id.version);
+    let expected_root = format!("{name}-{}-{RELEASE_ARCH}", id.version);
 
     let mut files = BTreeMap::new();
     let mut seen_paths = HashSet::new();
@@ -616,7 +615,7 @@ fn check_archive(
     ensure!(
         manifest.name == name
             && manifest.version == id.version
-            && manifest.arch == arch
+            && manifest.arch == RELEASE_ARCH
             && manifest.repo == id.repo
             && manifest.tag == id.tag
             && manifest.commit == id.commit,
@@ -640,7 +639,7 @@ fn check_archive(
         );
         let header = host_elf_header
             .with_context(|| format!("{expected_root} missing required host binary {binary}"))?;
-        check_elf_arch(&header, arch, binary)?;
+        check_elf_arch(&header, binary)?;
     } else {
         ensure!(
             manifest.glibc.is_none(),
@@ -648,12 +647,12 @@ fn check_archive(
         );
         let cpio = runner_cpio_bytes
             .with_context(|| format!("{expected_root} missing native-runner.cpio"))?;
-        check_runner_cpio(&cpio, arch)?;
+        check_runner_cpio(&cpio)?;
     }
 
     Ok(PackageRecord {
         name: name.to_owned(),
-        arch: arch.to_owned(),
+        arch: RELEASE_ARCH.to_owned(),
         archive_sha256,
         files,
     })
@@ -667,15 +666,7 @@ pub fn check_set(
     repo: &str,
 ) -> Result<ReleaseSummary> {
     validate_identity(version, tag, commit, repo)?;
-    let mut expected_archives = BTreeSet::new();
-    let mut archive_meta = HashMap::new();
-    for pkg in PACKAGES {
-        for arch in ARCHES {
-            let filename = format!("{pkg}-{version}-{arch}.tar.gz");
-            expected_archives.insert(filename.clone());
-            archive_meta.insert(filename, (pkg, arch));
-        }
-    }
+    let expected_archives: BTreeMap<_, _> = release_archives(version).collect();
     let optional_bundle = format!("obsr-{version}.sigstore.json");
 
     let mut actual = BTreeSet::new();
@@ -693,17 +684,21 @@ pub fn check_set(
         actual.insert(name);
     }
 
-    let mut required = expected_archives.clone();
-    required.insert(CHECKSUMS_FILE.to_owned());
-    let missing: Vec<_> = required.difference(&actual).cloned().collect();
+    let missing: Vec<_> = std::iter::once(CHECKSUMS_FILE)
+        .chain(expected_archives.keys().map(String::as_str))
+        .filter(|name| !actual.contains(*name))
+        .collect();
     ensure!(
         missing.is_empty(),
         "release directory missing required assets: {missing:?}"
     );
     let unexpected: Vec<_> = actual
-        .difference(&required)
-        .filter(|name| *name != &optional_bundle)
-        .cloned()
+        .iter()
+        .filter(|name| {
+            name.as_str() != CHECKSUMS_FILE
+                && *name != &optional_bundle
+                && !expected_archives.contains_key(*name)
+        })
         .collect();
     ensure!(
         unexpected.is_empty(),
@@ -721,22 +716,19 @@ pub fn check_set(
         repo,
     };
     let mut packages = BTreeMap::new();
-    for filename in &expected_archives {
-        let archive_path = dir.join(filename);
+    for (filename, pkg) in expected_archives {
+        let archive_path = dir.join(&filename);
         let actual_sha = sha256_file(&archive_path)?;
         let expected_sha = checksums
-            .get(filename)
+            .get(&filename)
             .with_context(|| format!("missing {filename} in SHA256SUMS"))?;
         ensure!(
             actual_sha == *expected_sha,
             "SHA256SUMS digest mismatch for {filename}: expected {expected_sha}, got {actual_sha}"
         );
-        let &(pkg, arch) = archive_meta
-            .get(filename)
-            .with_context(|| format!("unknown package {filename}"))?;
-        let record = check_archive(&archive_path, pkg, arch, &id, actual_sha)
+        let record = check_archive(&archive_path, pkg, &id, actual_sha)
             .with_context(|| format!("verify archive {filename}"))?;
-        packages.insert(filename.clone(), record);
+        packages.insert(filename, record);
     }
 
     Ok(ReleaseSummary {
@@ -759,14 +751,24 @@ pub fn check_provenance(
     summary: &ReleaseSummary,
 ) -> Result<()> {
     validate_identity(version, tag, commit, repo)?;
+    ensure!(
+        summary.packages.len() == PACKAGES.len(),
+        "expected {} {RELEASE_ARCH} release packages, got {}",
+        PACKAGES.len(),
+        summary.packages.len()
+    );
     let mut expected_subjects = BTreeMap::new();
-    for (name, record) in &summary.packages {
-        let local_sha = sha256_file(&dir.join(name))?;
+    for (name, _) in release_archives(version) {
+        let record = summary
+            .packages
+            .get(&name)
+            .with_context(|| format!("release summary is missing package {name}"))?;
+        let local_sha = sha256_file(&dir.join(&name))?;
         ensure!(
             local_sha == record.archive_sha256,
             "local file {name} changed after check_set"
         );
-        expected_subjects.insert(name.clone(), local_sha);
+        expected_subjects.insert(name, local_sha);
     }
     let local_checksums = sha256_file(&dir.join(CHECKSUMS_FILE))?;
     ensure!(
@@ -774,11 +776,6 @@ pub fn check_provenance(
         "SHA256SUMS changed after check_set"
     );
     expected_subjects.insert(CHECKSUMS_FILE.to_owned(), local_checksums);
-    ensure!(
-        expected_subjects.len() == 7,
-        "expected 7 provenance subjects (6 archives + SHA256SUMS), got {}",
-        expected_subjects.len()
-    );
 
     let repo_url = format!("https://github.com/{repo}");
     let expected_ref = format!("refs/tags/{tag}");
@@ -839,7 +836,7 @@ pub fn check_provenance(
         );
         ensure!(
             seen_subjects == expected_subjects,
-            "{subject_name}: statement subject inventory does not match the 7 local release assets"
+            "{subject_name}: statement subject inventory does not match the local release assets"
         );
 
         let predicate = statement
@@ -962,6 +959,7 @@ mod tests {
     const TAG: &str = "v0.1.0";
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const REPO: &str = "kailiu42/obsr";
+    const EM_AARCH64: u16 = 183;
 
     fn fake_elf(arch: &str) -> Vec<u8> {
         let mut buf = vec![0u8; 64];
@@ -1149,14 +1147,7 @@ mod tests {
 
     fn write_checksums(dir: &Path) -> Result<()> {
         let mut lines = String::new();
-        let mut names = Vec::new();
-        for pkg in PACKAGES {
-            for arch in ARCHES {
-                names.push(format!("{pkg}-{VERSION}-{arch}.tar.gz"));
-            }
-        }
-        names.sort();
-        for name in names {
+        for (name, _) in release_archives(VERSION) {
             let digest = sha256_file(&dir.join(&name))?;
             let _ = writeln!(&mut lines, "{digest}  {name}");
         }
@@ -1166,9 +1157,7 @@ mod tests {
 
     fn build_valid_release(dir: &Path) -> Result<()> {
         for pkg in PACKAGES {
-            for arch in ARCHES {
-                build_package(dir, pkg, arch, &PkgOverride::normal(arch))?;
-            }
+            build_package(dir, pkg, RELEASE_ARCH, &PkgOverride::normal(RELEASE_ARCH))?;
         }
         write_checksums(dir)
     }
@@ -1260,12 +1249,23 @@ mod tests {
     }
 
     #[test]
-    fn valid_six_package_release_and_provenance_pass() -> Result<()> {
+    fn valid_x86_64_release_and_provenance_pass() -> Result<()> {
         let rel = tempfile::tempdir()?;
         let att = tempfile::tempdir()?;
         build_valid_release(rel.path())?;
         let summary = check_set(rel.path(), VERSION, TAG, COMMIT, REPO)?;
-        assert_eq!(summary.packages.len(), 6);
+        assert_eq!(
+            summary
+                .packages
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "obsr-native-runner-0.1.0-x86_64.tar.gz",
+                "obsr-osc-0.1.0-x86_64.tar.gz",
+                "obsr-worker-0.1.0-x86_64.tar.gz",
+            ]
+        );
         write_provenance(
             rel.path(),
             att.path(),
@@ -1286,12 +1286,17 @@ mod tests {
     fn rejects_missing_or_extra_release_assets() -> Result<()> {
         let rel = tempfile::tempdir()?;
         build_valid_release(rel.path())?;
-        fs::write(rel.path().join("stray.txt"), b"extra")?;
-        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("extra asset");
+        let arm = build_package(
+            rel.path(),
+            "obsr-osc",
+            "aarch64",
+            &PkgOverride::normal("aarch64"),
+        )?;
+        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("extra ARM archive");
         assert!(err.to_string().contains("unexpected assets"), "{err:#}");
-        fs::remove_file(rel.path().join("stray.txt"))?;
+        fs::remove_file(rel.path().join(arm))?;
 
-        fs::remove_file(rel.path().join("obsr-osc-0.1.0-aarch64.tar.gz"))?;
+        fs::remove_file(rel.path().join("obsr-osc-0.1.0-x86_64.tar.gz"))?;
         let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("missing osc");
         assert!(
             err.to_string().contains("missing required assets"),
@@ -1302,11 +1307,10 @@ mod tests {
 
     #[test]
     fn rejects_mixed_version_commit_arch_and_manifest_digest() -> Result<()> {
-        for (label, pkg, arch, ov, needle) in [
+        for (label, pkg, ov, needle) in [
             (
                 "mixed version",
                 "obsr-worker",
-                "x86_64",
                 PkgOverride {
                     manifest_version: "0.2.0",
                     ..PkgOverride::normal("x86_64")
@@ -1316,27 +1320,24 @@ mod tests {
             (
                 "mixed commit",
                 "obsr-osc",
-                "aarch64",
                 PkgOverride {
                     manifest_commit: "ffffffffffffffffffffffffffffffffffffffff",
-                    ..PkgOverride::normal("aarch64")
+                    ..PkgOverride::normal("x86_64")
                 },
                 "MANIFEST.json identity mismatch",
             ),
             (
                 "swapped binary arch",
                 "obsr-worker",
-                "aarch64",
                 PkgOverride {
-                    elf_arch: "x86_64",
-                    ..PkgOverride::normal("aarch64")
+                    elf_arch: "aarch64",
+                    ..PkgOverride::normal("x86_64")
                 },
                 "architecture mismatch",
             ),
             (
                 "swapped runner profile arch",
                 "obsr-native-runner",
-                "x86_64",
                 PkgOverride {
                     profile_arch: "aarch64",
                     ..PkgOverride::normal("x86_64")
@@ -1344,9 +1345,17 @@ mod tests {
                 "obsr/profile architecture",
             ),
             (
+                "swapped guest runner binary arch",
+                "obsr-native-runner",
+                PkgOverride {
+                    elf_arch: "aarch64",
+                    ..PkgOverride::normal("x86_64")
+                },
+                "ELF obsr/runner architecture mismatch",
+            ),
+            (
                 "corrupt manifest digest",
                 "obsr-osc",
-                "x86_64",
                 PkgOverride {
                     corrupt_manifest_digest: true,
                     ..PkgOverride::normal("x86_64")
@@ -1356,7 +1365,6 @@ mod tests {
             (
                 "runner with host kernel",
                 "obsr-native-runner",
-                "x86_64",
                 PkgOverride {
                     extra_file: Some(("boot/vmlinuz", b"kernel".to_vec())),
                     ..PkgOverride::normal("x86_64")
@@ -1366,7 +1374,7 @@ mod tests {
         ] {
             let rel = tempfile::tempdir()?;
             build_valid_release(rel.path())?;
-            build_package(rel.path(), pkg, arch, &ov)?;
+            build_package(rel.path(), pkg, RELEASE_ARCH, &ov)?;
             write_checksums(rel.path())?;
             let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err(label);
             assert!(format!("{err:#}").contains(needle), "{label}: {err:#}");
@@ -1380,26 +1388,31 @@ mod tests {
         build_valid_release(rel.path())?;
         let sums = fs::read_to_string(rel.path().join(CHECKSUMS_FILE))?;
 
-        // Extra line
+        // Extra ARM archive in the checksum inventory
         fs::write(
             rel.path().join(CHECKSUMS_FILE),
-            format!("{sums}{}  extra.tar.gz\n", "a".repeat(64)),
+            format!("{sums}{}  obsr-osc-0.1.0-aarch64.tar.gz\n", "a".repeat(64)),
         )?;
-        assert!(check_set(rel.path(), VERSION, TAG, COMMIT, REPO).is_err());
+        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("extra checksum");
+        assert!(
+            err.to_string().contains("unexpected package in SHA256SUMS"),
+            "{err:#}"
+        );
 
         // Missing line
-        let fewer: String = sums.lines().take(5).map(|l| format!("{l}\n")).collect();
+        let (_, fewer) = sums.split_once('\n').context("first checksum line")?;
         fs::write(rel.path().join(CHECKSUMS_FILE), fewer)?;
-        assert!(check_set(rel.path(), VERSION, TAG, COMMIT, REPO).is_err());
+        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("missing checksum");
+        assert!(
+            err.to_string()
+                .contains("SHA256SUMS must list all 3 archives"),
+            "{err:#}"
+        );
 
         // Digest mismatch
         let corrupted = format!(
-            "{}  obsr-native-runner-0.1.0-aarch64.tar.gz\n{}",
+            "{}  obsr-native-runner-0.1.0-x86_64.tar.gz\n{fewer}",
             "0".repeat(64),
-            sums.lines()
-                .skip(1)
-                .map(|l| format!("{l}\n"))
-                .collect::<String>()
         );
         fs::write(rel.path().join(CHECKSUMS_FILE), corrupted)?;
         let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("digest mismatch");
@@ -1450,6 +1463,43 @@ mod tests {
         let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("path traversal");
         assert!(
             format!("{err:#}").contains("unsafe archive path"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_additional_arm_provenance_subject() -> Result<()> {
+        let rel = tempfile::tempdir()?;
+        let att = tempfile::tempdir()?;
+        build_valid_release(rel.path())?;
+        let summary = check_set(rel.path(), VERSION, TAG, COMMIT, REPO)?;
+        write_provenance(
+            rel.path(),
+            att.path(),
+            &summary,
+            &ProvSpec {
+                repo: REPO,
+                tag: TAG,
+                commit: COMMIT,
+                workflow: WORKFLOW_PATH,
+                runner_env: "github-hosted",
+            },
+        )?;
+        let path = att.path().join("SHA256SUMS.json");
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        doc.pointer_mut("/0/verificationResult/statement/subject")
+            .and_then(Value::as_array_mut)
+            .context("fixture statement subjects")?
+            .push(json!({
+                "name": "obsr-worker-0.1.0-aarch64.tar.gz",
+                "digest": {"sha256": "a".repeat(64)},
+            }));
+        fs::write(path, serde_json::to_vec(&doc)?)?;
+        let err = check_provenance(rel.path(), att.path(), VERSION, TAG, COMMIT, REPO, &summary)
+            .expect_err("extra ARM subject");
+        assert!(
+            err.to_string().contains("statement subject inventory"),
             "{err:#}"
         );
         Ok(())

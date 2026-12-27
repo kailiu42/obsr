@@ -1,7 +1,6 @@
 name: Images
 
 on:
-  pull_request:
   workflow_dispatch:
   push:
     branches: [main]
@@ -11,41 +10,35 @@ permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   DOCKER_BUILD_SUMMARY: 'false'
+  VERIFY_AMD64_INDEX: |-
+    def attestation:
+      .annotations["vnd.docker.reference.type"] == "attestation-manifest";
+    [.manifests[] | select(attestation | not)] as $images |
+    [.manifests[] | select(attestation)] as $attestations |
+    if .mediaType == "application/vnd.oci.image.index.v1+json"
+      and .annotations["org.opencontainers.image.description"] == $description
+      and ($images | map(.platform | "\(.os)/\(.architecture)")) == ["linux/amd64"]
+      and ($attestations | map(.annotations["vnd.docker.reference.digest"])) == ($images | map(.digest))
+      and all(.manifests[]; .mediaType == "application/vnd.oci.image.manifest.v1+json"
+        and (.digest | test("^sha256:[a-f0-9]{64}$")))
+    then $images[0].digest
+    else error("Expected an annotated OCI index with one linux/amd64 manifest and its attestation")
+    end
 
 jobs:
-  changes:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    env:
-      CARGO_INCREMENTAL: '0'
-    outputs:
-      images: ${{ steps.plan.outputs.images }}
-      release: ${{ steps.plan.outputs.release }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: ./.github/actions/ci-changes
-        id: plan
-
   smoke:
     name: Smoke test (${{ matrix.target }}, amd64)
-    needs: changes
-    if: ${{ !cancelled() && github.event_name != 'push' && (needs.changes.result != 'success' || needs.changes.outputs.images != '[]') }}
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.images || '["admin","backend","publisher","api","mcp","webui","service-runner","source-services","planner"]') }}
+        target: &image-targets [admin, backend, publisher, api, mcp, webui, service-runner, source-services, planner]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,12 +51,8 @@ jobs:
 
   publish-worker-candidate:
     name: Publish worker candidate (amd64)
-    needs: changes
     if: >-
-      !cancelled() && github.repository == 'kailiu42/obsr' && (
-        (github.event_name == 'pull_request' &&
-         github.event.pull_request.head.repo.full_name == github.repository &&
-         (needs.changes.result != 'success' || needs.changes.outputs.release == 'true')) ||
+      github.repository == 'kailiu42/obsr' && (
         github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/main')
       )
@@ -74,22 +63,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Determine candidate image tag
         id: ref
         shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
-          if [[ "$EVENT_NAME" == pull_request ]]; then
-            tag="pr-${PR_NUMBER}-sha-${HEAD_SHA}"
-          else
-            tag="sha-${HEAD_SHA}"
-          fi
-          printf 'namespace=%s\ntag=%s\n' "${GITHUB_REPOSITORY_OWNER,,}" "$tag" >> "$GITHUB_OUTPUT"
+          printf 'namespace=%s\ntag=sha-%s\n' "${GITHUB_REPOSITORY_OWNER,,}" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/build-image
         id: image
         with:
@@ -111,27 +90,31 @@ jobs:
           fi
           image="ghcr.io/$NAMESPACE/obsr-worker"
           metadata="$RUNNER_TEMP/worker-amd64-index.json"
-          docker buildx imagetools create \
-            --annotation 'index:org.opencontainers.image.description=OBSR build worker (linux/amd64)' \
+          description='OBSR build worker (linux/amd64)'
+          create=(docker buildx imagetools create
+            --annotation "index:org.opencontainers.image.description=$description")
+          index=$("${create[@]}" --dry-run "$image@$PLATFORM_DIGEST")
+          jq -er --arg description "$description" "$VERIFY_AMD64_INDEX" <<< "$index" > /dev/null
+          # Buildx appends a newline to dry-run output, not to the saved index.
+          expected_digest=$(printf '%s' "$index" | sha256sum)
+          "${create[@]}" \
             --tag "$image:$TAG" \
             --metadata-file "$metadata" \
             "$image@$PLATFORM_DIGEST"
           index_digest=$(jq -er '.["containerimage.descriptor"].digest | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
-          manifest_digest=$(docker buildx imagetools inspect --raw "$image@$index_digest" | jq -er '
-            [.manifests[]
-              | select(.platform.os == "linux"
-                  and .platform.architecture == "amd64"
-                  and (.annotations["vnd.docker.reference.type"] != "attestation-manifest"))
-              | .digest]
-            | select(length == 1) | .[0] | select(test("^sha256:[a-f0-9]{64}$"))
-          ')
+          if [[ "$index_digest" != "sha256:${expected_digest%% *}" ]]; then
+            echo '::error::Published worker index digest differs from the validated index.'
+            exit 1
+          fi
+          manifest_digest=$(docker buildx imagetools inspect --raw "$image@$index_digest" |
+            jq -er --arg description "$description" "$VERIFY_AMD64_INDEX")
           printf '%s\n' "$index_digest" > "$RUNNER_TEMP/worker-amd64-index.digest"
           printf '%s\n' "$manifest_digest" > "$RUNNER_TEMP/worker-amd64-manifest.digest"
           {
             printf '### OBSR worker candidate image (linux/amd64)\n\n'
             printf '| Image tag | OCI index digest | linux/amd64 manifest digest |\n'
             printf '| --- | --- | --- |\n'
-            printf '| `%s:%s` | `%s` | `%s` |\n' "$image" "$TAG" "$index_digest" "$manifest_digest"
+            printf "| \`%s:%s\` | \`%s\` | \`%s\` |\n" "$image" "$TAG" "$index_digest" "$manifest_digest"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -187,21 +170,16 @@ jobs:
           fi
 
   publish:
-    name: Publish by digest (${{ matrix.target }}, ${{ matrix.native.arch }})
+    name: Publish by digest (${{ matrix.target }}, amd64)
     needs: prepare
-    runs-on: ${{ matrix.native.runner }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     strategy:
       fail-fast: false
       matrix:
-        target: [admin, backend, publisher, api, mcp, webui, service-runner, source-services, planner]
-        native:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        target: *image-targets
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -210,7 +188,7 @@ jobs:
         id: image
         with:
           target: ${{ matrix.target }}
-          arch: ${{ matrix.native.arch }}
+          arch: amd64
           version: ${{ needs.prepare.outputs.tag }}
           registry-image: ghcr.io/${{ needs.prepare.outputs.namespace }}/obsr-${{ matrix.target }}
           registry-token: ${{ secrets.GITHUB_TOKEN }}
@@ -226,13 +204,13 @@ jobs:
           printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: digest-${{ matrix.target }}-${{ matrix.native.arch }}
+          name: image-digest-${{ matrix.target }}
           path: ${{ runner.temp }}/digest
           if-no-files-found: error
           overwrite: true
 
   merge:
-    name: Publish multi-platform OCI indexes
+    name: Publish linux/amd64 OCI indexes
     needs: [prepare, publish]
     runs-on: ubuntu-24.04
     permissions:
@@ -247,7 +225,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: digest-*
+          pattern: image-digest-*
           path: ${{ runner.temp }}/image-digests
       - name: Check registry tags before publishing
         shell: bash
@@ -282,7 +260,7 @@ jobs:
             [source-services]='Upstream OBS source services for isolated Jobs'
             [planner]='OBSR Yocto planner controller'
           )
-          declare -A amd64 arm64 existing
+          declare -A platforms validated existing
           while read -r target digest; do
             if [[ -n "$target" ]]; then
               existing[$target]=$digest
@@ -304,27 +282,15 @@ jobs:
             shift
             docker buildx imagetools create \
               --annotation "index:org.opencontainers.image.description=${descriptions[$target]}" \
-              "$@" "$image@${amd64[$target]}" "$image@${arm64[$target]}"
+              "$@" "$image@${platforms[$target]}"
           }
 
           verify_index() {
-            jq -e --arg description "$1" '
-              def attestation:
-                .annotations["vnd.docker.reference.type"] == "attestation-manifest";
-              [.manifests[] | select(attestation | not)] as $images |
-              [.manifests[] | select(attestation)] as $attestations |
-              .mediaType == "application/vnd.oci.image.index.v1+json" and
-              .annotations["org.opencontainers.image.description"] == $description and
-              ($images | map(.platform | "\(.os)/\(.architecture)") | sort)
-                == ["linux/amd64", "linux/arm64"] and
-              ($attestations | map(.annotations["vnd.docker.reference.digest"]) | sort)
-                == ($images | map(.digest) | sort)
-            ' > /dev/null
+            jq -er --arg description "$1" "$VERIFY_AMD64_INDEX" > /dev/null
           }
 
-          # Validate every new index before attaching any deployment tag. Pass
-          # each platform index, not just its runnable manifest, to keep
-          # the attestations attached to their corresponding image.
+          # Validate every index before attaching any deployment tag. Use the
+          # platform index as the source so its attestations stay attached.
           artifacts="$RUNNER_TEMP/image-digests"
           for target in "${targets[@]}"; do
             image="ghcr.io/$NAMESPACE/obsr-$target"
@@ -332,9 +298,11 @@ jobs:
               docker buildx imagetools inspect --raw "$image@${existing[$target]}" |
                 verify_index "${descriptions[$target]}"
             else
-              amd64[$target]=$(read_digest "$artifacts/digest-$target-amd64/digest")
-              arm64[$target]=$(read_digest "$artifacts/digest-$target-arm64/digest")
-              create_index "$target" --dry-run | verify_index "${descriptions[$target]}"
+              platforms[$target]=$(read_digest "$artifacts/image-digest-$target/digest")
+              index=$(create_index "$target" --dry-run)
+              verify_index "${descriptions[$target]}" <<< "$index"
+              expected_digest=$(printf '%s' "$index" | sha256sum)
+              validated[$target]="sha256:${expected_digest%% *}"
             fi
           done
 
@@ -350,6 +318,10 @@ jobs:
                 metadata="$RUNNER_TEMP/index-$target.json"
                 create_index "$target" --tag "$ref" --metadata-file "$metadata" >&2
                 digest=$(jq -er '.["containerimage.descriptor"].digest | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
+                if [[ "$digest" != "${validated[$target]}" ]]; then
+                  printf '::error::Published %s index digest differs from the validated index.\n' "$target" >&2
+                  exit 1
+                fi
                 docker buildx imagetools inspect --raw "ghcr.io/$NAMESPACE/obsr-$target@$digest" |
                   verify_index "${descriptions[$target]}"
                 status='Published'

@@ -811,7 +811,7 @@ Keep the three evidence classes distinct—each proves a different layer and
 cannot substitute for another:
 
 1. **Offline fixtures & verifier** (`cargo test --locked -p obsr-compat-qa --test e2e_native_kvm`):
-   checks public XML contracts, independent six-archive release verification
+   checks public XML contracts, independent verification of the three `x86_64` release archives
    (`SHA256SUMS`, manifests, ELF/newc architecture, SLSA v1 provenance), and
    v2 pool evidence schemas.
 2. **Protocol replay** (`bash crates/obsr-compat-qa/e2e/native-kvm.sh protocol`):
@@ -819,10 +819,10 @@ cannot substitute for another:
    Proves revision 2/3 negotiation, lease scoping, multi-slot fencing, and
    badhost controls, but uses a wire test client rather than a running KVM guest.
 3. **Authorized native pool matrix** (`native-kvm.sh release` + `pool ...` + `pool verify`):
-   runs real release packages on isolated, authorized `x86_64` and `aarch64`
-   KVM hosts. Required on **both** architectures before enabling project-first
-   in production; protocol replay cannot replace it. Multi-tenant pools remain
-   `pinned-only` even after acceptance.
+   runs real release packages on isolated, authorized `x86_64` KVM hosts.
+   Required before enabling project-first on an `x86_64` production pool;
+   protocol replay cannot replace it. This workflow does not qualify Arm64
+   pools. Multi-tenant pools remain `pinned-only` even after acceptance.
 
 ```sh
 cargo test --locked -p obsr-compat-qa --test e2e_native_kvm
@@ -839,11 +839,11 @@ badhost control. The wire test client is not a running KVM guest.
 
 ### Verify the release set and install clean
 
-Obtain all six archives (`x86_64` and `aarch64` × `obsr-worker`, `obsr-osc`,
+Obtain the three Linux `x86_64` archives (`obsr-worker`, `obsr-osc`,
 `obsr-native-runner`), `SHA256SUMS`, and `obsr-<version>.sigstore.json` from
-the same protected release tag and commit SHA. Verify all seven provenance
-subjects offline with a pre-provisioned Sigstore trusted root and write
-`$WORK/release.json`:
+the same protected release tag and commit SHA. Verify the four provenance
+subjects (three archives and `SHA256SUMS`) offline with a pre-provisioned
+Sigstore trusted root and write `$WORK/release.json`:
 
 ```sh
 export OBSR_QA_KVM_TRUSTED_ROOT=/secure/path/trusted_root.jsonl
@@ -851,7 +851,7 @@ bash crates/obsr-compat-qa/e2e/native-kvm.sh release "$WORK" "$release_dir" "$ta
 ```
 
 Follow [`deploy/release/README.md`](../../../deploy/release/README.md) to
-clean-install the matching architecture into root-owned, non-group/world-writable
+clean-install the `x86_64` packages into root-owned, non-group/world-writable
 paths (`/usr/bin/obsr-worker` `0755`, `/usr/lib/obsr/native-runner.cpio` `0644`,
 `/usr/local/bin/osc` `0755`, and the separately provisioned dedicated pair
 `/boot/kernel.obs.guest` + `/boot/initrd.obs.guest` `0644`). Do not create
@@ -890,9 +890,9 @@ A host with only generic `/boot/vmlinuz` (or `Image`) + `initrd` must fail
 readiness unless paired `fallback_kernel` and `fallback_initrd` paths are
 explicitly configured.
 
-### Prepare one isolated run per architecture
+### Prepare an isolated x86_64 run
 
-Use dedicated Linux hosts with native QEMU, `/dev/kvm`, `/dev/vhost-vsock`,
+Use dedicated Linux `x86_64` hosts with native QEMU, `/dev/kvm`, `/dev/vhost-vsock`,
 cgroup v2 with memory delegation, distinct authenticated worker IDs, and at
 least two dispatchable KVM slots in the **same trusted test pool**. Set up an
 independent pinned-only pool. Run the current API, scheduler, dispatcher,
@@ -902,7 +902,7 @@ Use no shared builds, credentials, database, or production pools.
 
 Before booting anything, create a new, private `WORK` directory per run,
 produce `$WORK/release.json` via `native-kvm.sh release`, and write a v2
-`expected.json` from the architecture's independently prepared inputs.
+`expected.json` for `x86_64` from independently prepared inputs.
 Lock the release identity and archive/binary digests, QEMU version, build root
 RPM inventory, test package revisions, worker config, installation image ID,
 host-managed runner/profile and dedicated fixed boot pairs (initial, explicit,
@@ -922,7 +922,7 @@ the same NEVRA and different RPM and kernel hashes and releases. Keep the
 same worker runner/profile for A/B. Prepare one kernel with the required
 drivers built in and one with matching modules and a working module index.
 Use the fixture packager with locally prepared, license-cleared inputs on
-the corresponding host. Use separate output directories:
+the `x86_64` host. Use separate output directories:
 
 ```sh
 bash crates/obsr-compat-qa/e2e/native-kvm.sh kernel-rpm "$rpm_dir_a" "$kernel_a" "$initrd_a"
@@ -969,8 +969,8 @@ done
 ```
 
 Here `origin` is `project/repository`; `a`, `b`, `tracked` and `missing`
-are `project/repository/package`. The architecture is the local worker's
-ISA. `rpm_a` and `rpm_b` have the same filename in different directories.
+are `project/repository/package`. `rpm_a` and `rpm_b` have the same filename
+in different directories.
 Rotation waits for the live A recipe marker, checks A is still building
 after submitting B, and waits for both results. Save assignment/selection
 timestamps to prove B **selected** before A's second `qa-native-kvm-held`
@@ -1038,7 +1038,7 @@ FROM build_job_history WHERE job_id = :job_id ORDER BY attempt, finished_at;
 
 ### Budget boundaries
 
-Run each label once per architecture's `WORK`, in a different fresh target
+Run each label once per `WORK`, in a different fresh target
 with no earlier or competing submission. Capture each phase separately and
 give it distinct proof files; do not reuse the same capture, job, or proof
 path to fill both halves of a pair. Measure the actual effective limit and
@@ -1124,7 +1124,7 @@ QEMU argv (`/proc/$pid/cmdline`, NUL-separated), kernel/initrd identity,
 runner, overlay and profile, driver registration or module-load evidence,
 control/log/artifact lane events, read-only object disk and root assembly,
 grant and measurement details, and before/after process, FD, disk and slot
-observations. Verify native direct boot (`q35` or `virt,gic-version=host`,
+observations. Verify native direct boot (`q35`,
 `-accel kvm -kernel -initrd`), no explicit `-bios`, no pflash and no TCG.
 The default firmware internal to QEMU is not an explicit firmware setting.
 Save the actual guest recipe output and the RPM install transcript; a host
@@ -1138,7 +1138,7 @@ secrets before export; do not attach unrestricted logs, process environments,
 worker capabilities or DB/osc configurations. Run
 `bash "$runner" pool verify "$WORK"` to check the projection. A verifier
 pass does not authenticate the collector or replace review of the raw
-records. Report pass, fail, or not run for each case **and each architecture**,
+records. Report pass, fail, or not run for each `x86_64` case,
 with a reason for omissions. If there is no complete authorized run, report
 it as unverified. Drain the test slots, restore their config, remove only the
 disposable projects, credentials and test instances, and confirm no QEMU

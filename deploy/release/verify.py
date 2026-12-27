@@ -33,6 +33,7 @@ MAX_CPIO = 256 * MIB
 MAX_ENTRIES = 65_536
 BLOCK = tarfile.BLOCKSIZE
 CHECKSUMS = "SHA256SUMS"
+RELEASE_ARCH = "x86_64"
 MACHINES = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
 LIB_DIRS = ("lib64", "usr/lib64", "lib", "usr/lib")
 RUNNER_TOOLS = ("obsr/runner", "obsr/modprobe", "obsr/mkfs.ext4",
@@ -590,19 +591,18 @@ def verify_bundle(bundle, directory, args, subjects):
 
 def verify(args):
     validate_identity(args)
-    arches = ARCHES if args.mode == "release" else (args.arch,)
-    expected = {package_root(name, args.version, arch) + ".tar.gz": (name, arch)
-                for arch in arches for name in NAMES}
+    release = args.mode == "release"
+    arch = RELEASE_ARCH if release else args.arch
+    expected = {package_root(name, args.version, arch) + ".tar.gz": name for name in NAMES}
     inventory = set(expected)
-    if args.mode == "release":
+    if release:
         inventory.add(CHECKSUMS)
     actual = {entry.name for entry in args.directory.iterdir()}
     if actual != inventory:
         raise ValueError(f"asset inventory mismatch; missing: {sorted(inventory - actual)}, "
                          f"unexpected: {sorted(actual - inventory)}")
     paths = {name: require_regular(args.directory / name) for name in inventory}
-    subjects = {}
-    if args.mode == "release":
+    if release:
         subjects = read_checksums(paths[CHECKSUMS], expected)
         for name, digest in subjects.items():
             if sha256(paths[name]) != digest:
@@ -612,14 +612,13 @@ def verify(args):
             verify_bundle(args.bundle, args.directory, args, subjects)
 
     glibc = {}
-    for filename, (name, arch) in expected.items():
+    for filename, name in expected.items():
         try:
-            glibc[name, arch] = verify_package(paths[filename], args, name, arch)
+            glibc[name] = verify_package(paths[filename], args, name, arch)
         except (OSError, ValueError, EOFError, RecursionError, tarfile.TarError, zlib.error) as error:
             raise ValueError(f"{filename}: {error}") from error
-    for arch in arches:
-        if glibc[WORKER, arch] != glibc[OSC, arch]:
-            raise ValueError(f"worker and osc builder glibc versions differ for {arch}")
+    if glibc[WORKER] != glibc[OSC]:
+        raise ValueError(f"worker and osc builder glibc versions differ for {arch}")
 
 
 def main():
@@ -627,10 +626,13 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     for mode in ("package", "release"):
         command = modes.add_parser(mode)
-        identity_flags(command, arch_required=(mode == "package"))
+        identity_flags(command)
         command.add_argument("directory", type=Path)
         if mode == "release":
+            command.add_argument("--arch", choices=(RELEASE_ARCH,))
             command.add_argument("--bundle", type=Path)
+        else:
+            command.add_argument("--arch", choices=ARCHES, required=True)
     try:
         verify(parser.parse_args())
     except (OSError, ValueError, RecursionError, subprocess.CalledProcessError) as error:

@@ -14,8 +14,8 @@ database backend.
 ## Linux releases
 
 Official [GitHub Releases](https://github.com/kailiu42/obsr/releases) publish
-`obsr-worker`, `osc`, and the native KVM runner for Linux `x86_64` and
-`aarch64`. Follow the [release guide](deploy/release/README.md) to verify the
+`obsr-worker`, `osc`, and the native KVM runner for Linux `x86_64`.
+Follow the [release guide](deploy/release/README.md) to verify the
 checksums and provenance, check the host glibc floor, and install or roll
 back the packages. The native KVM runner does not include a kernel or initrd.
 

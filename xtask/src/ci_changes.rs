@@ -11,12 +11,10 @@ use crate::architecture;
 #[derive(Serialize)]
 pub(crate) struct ChangePlan<'a> {
     pub(crate) schema: u8,
-    pub(crate) images: Vec<&'static str>,
     pub(crate) helm: bool,
     pub(crate) proto: bool,
     pub(crate) kani: bool,
     pub(crate) fuzz: bool,
-    pub(crate) release: bool,
     pub(crate) rust_tests: bool,
     pub(crate) reasons: BTreeMap<&'static str, &'a str>,
 }

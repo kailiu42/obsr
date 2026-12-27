@@ -40,7 +40,11 @@ pub struct ReleaseLock {
 }
 
 impl ReleaseLock {
-    pub fn validate(&self, arch: Arch, release: Option<&ReleaseSummary>) -> Result<()> {
+    pub fn validate(&self, arch: Arch, release: &ReleaseSummary) -> Result<()> {
+        ensure!(
+            arch == Arch::X86_64,
+            "pool release verification requires x86_64 evidence"
+        );
         ensure!(
             !self.version.is_empty() && self.tag == format!("v{}", self.version),
             "release lock tag {:?} must equal v{}",
@@ -75,51 +79,61 @@ impl ReleaseLock {
         ] {
             sha256(digest)?;
         }
-        if let Some(summary) = release {
+        ensure!(
+            release.version == self.version
+                && release.tag == self.tag
+                && release.commit == self.commit
+                && release.repo == self.repo,
+            "release.json identity does not match expected.release"
+        );
+        let packages = [
+            (
+                "obsr-worker",
+                &self.worker_archive_sha256,
+                "bin/obsr-worker",
+                &self.worker_binary_sha256,
+            ),
+            (
+                "obsr-osc",
+                &self.osc_archive_sha256,
+                "bin/osc",
+                &self.osc_binary_sha256,
+            ),
+            (
+                "obsr-native-runner",
+                &self.runner_archive_sha256,
+                "native-runner.cpio",
+                &self.runner_cpio_sha256,
+            ),
+        ];
+        ensure!(
+            release.packages.len() == packages.len(),
+            "release.json must contain exactly {} x86_64 packages, got {}",
+            packages.len(),
+            release.packages.len()
+        );
+        let arch_str = arch.as_str();
+        for (pkg, expected_archive, file_rel, expected_file) in packages {
+            let archive_name = format!("{pkg}-{}-{arch_str}.tar.gz", self.version);
+            let record = release
+                .packages
+                .get(&archive_name)
+                .ok_or_else(|| anyhow::anyhow!("release.json missing package {archive_name}"))?;
             ensure!(
-                summary.version == self.version
-                    && summary.tag == self.tag
-                    && summary.commit == self.commit
-                    && summary.repo == self.repo,
-                "release.json identity does not match expected.release"
+                record.name == pkg && record.arch == arch_str,
+                "release.json {archive_name} package name or architecture mismatch"
             );
-            let arch_str = arch.as_str();
-            for (pkg, expected_archive, file_rel, expected_file) in [
-                (
-                    "obsr-worker",
-                    &self.worker_archive_sha256,
-                    "bin/obsr-worker",
-                    &self.worker_binary_sha256,
-                ),
-                (
-                    "obsr-osc",
-                    &self.osc_archive_sha256,
-                    "bin/osc",
-                    &self.osc_binary_sha256,
-                ),
-                (
-                    "obsr-native-runner",
-                    &self.runner_archive_sha256,
-                    "native-runner.cpio",
-                    &self.runner_cpio_sha256,
-                ),
-            ] {
-                let archive_name = format!("{pkg}-{}-{arch_str}.tar.gz", self.version);
-                let record = summary.packages.get(&archive_name).ok_or_else(|| {
-                    anyhow::anyhow!("release.json missing package {archive_name}")
-                })?;
-                ensure!(
-                    record.archive_sha256 == *expected_archive,
-                    "release.json archive digest for {archive_name} differs from expected.release"
-                );
-                let file_digest = record.files.get(file_rel).ok_or_else(|| {
-                    anyhow::anyhow!("release.json {archive_name} missing file {file_rel}")
-                })?;
-                ensure!(
-                    file_digest == expected_file,
-                    "release.json {archive_name}:{file_rel} digest differs from expected.release"
-                );
-            }
+            ensure!(
+                record.archive_sha256 == *expected_archive,
+                "release.json archive digest for {archive_name} differs from expected.release"
+            );
+            let file_digest = record.files.get(file_rel).ok_or_else(|| {
+                anyhow::anyhow!("release.json {archive_name} missing file {file_rel}")
+            })?;
+            ensure!(
+                file_digest == expected_file,
+                "release.json {archive_name}:{file_rel} digest differs from expected.release"
+            );
         }
         Ok(())
     }

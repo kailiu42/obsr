@@ -1288,7 +1288,7 @@ fn validate(
     root: &Path,
     expected: &Expected,
     observed: &Observed,
-    release_summary: Option<&ReleaseSummary>,
+    release_summary: &ReleaseSummary,
 ) -> Result<()> {
     ensure!(
         expected.version != 1 && observed.version != 1,
@@ -1569,7 +1569,7 @@ fn live_pool_evidence() -> Result<()> {
     let expected = read_json(&root, "expected.json")?;
     let observed = read_json(&root, "observed.json")?;
     let release_summary: ReleaseSummary = read_json(&root, "release.json")?;
-    validate(&root, &expected, &observed, Some(&release_summary))
+    validate(&root, &expected, &observed, &release_summary)
 }
 
 #[cfg(test)]
@@ -1876,6 +1876,75 @@ mod tests {
             osc_binary_sha256: "5".repeat(64),
             runner_cpio_sha256: "c".repeat(64),
         }
+    }
+
+    #[test]
+    fn pool_release_lock_rejects_extra_and_wrong_arch_packages() -> anyhow::Result<()> {
+        use super::super::release::{PackageRecord, ReleaseSummary};
+        use anyhow::Context as _;
+
+        let lock = valid_release_lock();
+        let mut summary = ReleaseSummary {
+            version: lock.version.clone(),
+            tag: lock.tag.clone(),
+            commit: lock.commit.clone(),
+            repo: lock.repo.clone(),
+            checksums_sha256: "0".repeat(64),
+            packages: [
+                ("obsr-worker", "1", "bin/obsr-worker", "4"),
+                ("obsr-osc", "2", "bin/osc", "5"),
+                ("obsr-native-runner", "3", "native-runner.cpio", "c"),
+            ]
+            .into_iter()
+            .map(|(package, archive_digest, file, file_digest)| {
+                (
+                    format!("{package}-0.1.0-x86_64.tar.gz"),
+                    PackageRecord {
+                        name: package.into(),
+                        arch: "x86_64".into(),
+                        archive_sha256: archive_digest.repeat(64),
+                        files: [(file.into(), file_digest.repeat(64))].into(),
+                    },
+                )
+            })
+            .collect(),
+        };
+        lock.validate(Arch::X86_64, &summary)?;
+        let err = lock
+            .validate(Arch::Aarch64, &summary)
+            .expect_err("ARM pool evidence");
+        assert!(err.to_string().contains("requires x86_64"), "{err:#}");
+
+        let worker = "obsr-worker-0.1.0-x86_64.tar.gz";
+        let arm_worker = "obsr-worker-0.1.0-aarch64.tar.gz";
+        let mut arm = summary
+            .packages
+            .get(worker)
+            .context("worker fixture")?
+            .clone();
+        arm.arch = "aarch64".into();
+        summary.packages.insert(arm_worker.into(), arm.clone());
+        let err = lock
+            .validate(Arch::X86_64, &summary)
+            .expect_err("extra ARM archive");
+        assert!(
+            err.to_string().contains("exactly 3 x86_64 packages"),
+            "{err:#}"
+        );
+
+        summary.packages.remove(worker);
+        let err = lock
+            .validate(Arch::X86_64, &summary)
+            .expect_err("ARM substitute for worker archive");
+        assert!(err.to_string().contains("missing package"), "{err:#}");
+
+        summary.packages.remove(arm_worker);
+        summary.packages.insert(worker.into(), arm);
+        let err = lock
+            .validate(Arch::X86_64, &summary)
+            .expect_err("ARM worker metadata at x86_64 archive name");
+        assert!(err.to_string().contains("architecture mismatch"), "{err:#}");
+        Ok(())
     }
 
     #[test]
