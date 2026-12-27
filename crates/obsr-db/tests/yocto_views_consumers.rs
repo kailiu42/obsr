@@ -5,7 +5,7 @@ use obsr_db::testing::TestDb;
 use obsr_db::yocto::views::{self, ConsumerMatch, LayerConsumer};
 use obsr_model::types::{PackageCode, PackageName};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool, PgTransaction};
 
 const LAYER_NAME: &str = "Layers:Demo";
 const OTHER_NAME: &str = "Layers:Other";
@@ -21,15 +21,7 @@ const X86: &str = "x86_64";
 async fn layer_consumers_follow_pinned_sources_and_page_current_live_units() {
     let fixture = TestDb::start().await;
     let pool = fixture.db().pool();
-    let mut setup = pool.begin().await.expect("begin consumer fixture setup");
-    sqlx::query(
-        "INSERT INTO storage_shards (kind, name, internal_url, external_url) VALUES
-         ('src', 'source', 'https://src.invalid', 'https://src.invalid'),
-         ('repo', 'repo', 'https://repo.invalid', 'https://repo.invalid')",
-    )
-    .execute(&mut *setup)
-    .await
-    .expect("create source and repository shards");
+    let mut setup = setup(pool).await;
 
     let old_commit = "a".repeat(40);
     let head_commit = "b".repeat(40);
@@ -353,6 +345,121 @@ async fn layer_consumers_follow_pinned_sources_and_page_current_live_units() {
     assert_eq!(recreated[0].unit.as_str(), "recreated");
     read.commit().await.expect("finish consumer read snapshot");
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn bundled_core_consumers_use_the_report_name_and_snapshot_owner() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut setup = setup(pool).await;
+    let composition = project(&mut setup, "Composition", "composition").await;
+    let repo = repository(&mut setup, composition, "machine").await;
+    let core_name = "Sources:Core";
+    let core = project(&mut setup, core_name, "layer").await;
+    let alias = project(&mut setup, "obsr:oe-core", "layer").await;
+    let commit = "a".repeat(40);
+    let recipe = format!("meta/{RECIPE}");
+    let append = format!("meta/{APPEND}");
+    let core_snapshot = snapshot(
+        &mut setup,
+        core,
+        &commit,
+        "meta",
+        &[(RECIPE, "recipe"), (APPEND, "append")],
+    )
+    .await;
+    let mut plan_ids = Vec::new();
+    for (arch, name_override, report_name) in [
+        (ARM, Some(core_name), core_name),
+        (X86, None, "obsr:oe-core"),
+    ] {
+        let inputs = json!({
+            "layers": [],
+            "core_project": name_override,
+            "core_snapshot": {
+                "project": core_name,
+                "snapshot_id": core_snapshot,
+                "commit": commit,
+                "subdir": "meta"
+            }
+        });
+        let id = plan(&mut setup, repo, arch, 1, &inputs, false).await;
+        unit(
+            &mut setup,
+            id,
+            "core-recipe",
+            report_name,
+            &recipe,
+            &json!([]),
+        )
+        .await;
+        unit(
+            &mut setup,
+            id,
+            "with-append",
+            OTHER_NAME,
+            RECIPE,
+            &json!([{"layer": report_name, "path": append}]),
+        )
+        .await;
+        plan_ids.push(id);
+    }
+    setup.commit().await.expect("commit bundled core fixtures");
+
+    let package = "demo".parse().expect("valid fixture package name");
+    let mut read = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .expect("begin read-only snapshot");
+    let rows = views::layer_consumers(&mut read, core, &package, None, 10)
+        .await
+        .expect("read consumers of bundled core");
+    let matches: Vec<_> = rows
+        .iter()
+        .map(|row| (row.plan_id, row.unit.as_str(), row.matches.as_slice()))
+        .collect();
+    assert_eq!(
+        matches,
+        [
+            (plan_ids[0], "core-recipe", &[ConsumerMatch::Recipe][..]),
+            (
+                plan_ids[0],
+                "with-append",
+                &[ConsumerMatch::Append { position: 0 }][..]
+            ),
+            (plan_ids[1], "core-recipe", &[ConsumerMatch::Recipe][..]),
+            (
+                plan_ids[1],
+                "with-append",
+                &[ConsumerMatch::Append { position: 0 }][..]
+            ),
+        ]
+    );
+    for row in &rows {
+        assert_eq!(row.snapshot_id, core_snapshot);
+        assert_eq!(row.commit.as_str(), commit);
+    }
+    assert!(
+        views::layer_consumers(&mut read, alias, &package, None, 10)
+            .await
+            .expect("query unrelated project sharing the report name")
+            .is_empty()
+    );
+    read.commit().await.expect("finish read-only snapshot");
+    fixture.close().await;
+}
+
+async fn setup(pool: &PgPool) -> PgTransaction<'_> {
+    let mut tx = pool.begin().await.expect("begin consumer fixture setup");
+    sqlx::query(
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url) VALUES
+         ('src', 'source', 'https://src.invalid', 'https://src.invalid'),
+         ('repo', 'repo', 'https://repo.invalid', 'https://repo.invalid')",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("create source and repository shards");
+    tx
 }
 
 async fn project(conn: &mut PgConnection, name: &str, role: &str) -> i64 {
