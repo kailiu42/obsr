@@ -213,7 +213,8 @@ pub(crate) enum GraphDirection {
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct GraphQuery {
-    #[param(default = "both")]
+    /// Defaults to traversing both dependencies and reverse dependencies.
+    #[param(inline)]
     direction: Option<GraphDirection>,
     /// Distance from the center. Larger values are clamped to the server limit.
     #[param(default = 1, minimum = 0)]

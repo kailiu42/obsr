@@ -6267,10 +6267,11 @@
           {
             "name": "direction",
             "in": "query",
+            "description": "Defaults to traversing both dependencies and reverse dependencies.",
             "required": false,
             "schema": {
-              "$ref": "#/components/schemas/YoctoGraphDirection",
-              "default": "both"
+              "type": "string",
+              "enum": ["deps", "rdeps", "both"]
             }
           },
           {
