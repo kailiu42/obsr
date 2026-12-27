@@ -1,11 +1,15 @@
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test, vi } from "vitest";
 import { queryClient, sessionOptions, type Schema } from "../../api/client";
-import { yoctoPlansOptions } from "../../api/queries/yoctoPlans";
+import {
+  yoctoPlanOptions,
+  yoctoPlansOptions,
+  yoctoUnitsOptions,
+} from "../../api/queries/yoctoPlans";
 import { createAppRouter } from "../../router";
 import { authenticated } from "../../test/fixtures";
 import { problemResponse, server } from "../../test/server";
@@ -68,7 +72,7 @@ function browse(url = targetUrl) {
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  return userEvent.setup();
+  return { router, user: userEvent.setup() };
 }
 
 function unit(unitName: string, status: string): Schema["YoctoPlanUnit"] {
@@ -91,7 +95,7 @@ test("follows the server cursor through a filtered-empty page and keeps variants
       } satisfies Schema["YoctoUnitPage"]);
     }),
   );
-  const user = browse();
+  const { user } = browse();
   await screen.findByText(
     "No units with a root cause or a failure on this page.",
   );
@@ -135,7 +139,7 @@ test("waits for an installed generation at least as new as the accepted request"
       return HttpResponse.json([{ ...scope, generation: 5 }], { status: 202 });
     }),
   );
-  const user = browse();
+  const { user } = browse();
   const build = await screen.findByRole("button", { name: "Build target" });
   await user.click(build);
   expect(
@@ -152,38 +156,42 @@ test("waits for an installed generation at least as new as the accepted request"
   expect(build).toBeEnabled();
 });
 
-test("discards the old cursor on an installed-plan change and hides cached units after access is lost", async () => {
+test("fences units read through an old cursor and hides cached units after access is lost", async () => {
   let current = target(4);
   let forbidden = false;
-  let startLate!: () => void;
-  let finishLate!: () => void;
-  const lateStarted = new Promise<void>((resolve) => {
-    startLate = resolve;
-  });
-  const lateResponse = new Promise<void>((resolve) => {
-    finishLate = resolve;
+  const cursors: (string | null)[] = [];
+  const fenceStarted = vi.fn();
+  let finishFence!: () => void;
+  const fenceResponse = new Promise<void>((resolve) => {
+    finishFence = resolve;
   });
   server.use(
-    http.get(plans, () =>
-      forbidden
-        ? problemResponse({
-            type: "about:blank",
-            title: "Forbidden",
-            status: 403,
-            code: "forbidden",
-          })
-        : HttpResponse.json([current]),
-    ),
+    http.get(plans, async () => {
+      if (forbidden) {
+        return problemResponse({
+          type: "about:blank",
+          title: "Forbidden",
+          status: 403,
+          code: "forbidden",
+        });
+      }
+      if (current.installed?.id === 5) {
+        fenceStarted();
+        await fenceResponse;
+      }
+      return HttpResponse.json([current]);
+    }),
     http.get(plan, ({ request }) => {
       const planId = new URL(request.url).searchParams.get("plan");
       return HttpResponse.json(detail(Number(planId ?? current.installed?.id)));
     }),
-    http.get(units, async ({ request }) => {
-      if (new URL(request.url).searchParams.has("cursor")) {
-        startLate();
-        await lateResponse;
+    http.get(units, ({ request }) => {
+      const cursor = new URL(request.url).searchParams.get("cursor");
+      cursors.push(cursor);
+      if (cursor) {
+        current = target(5);
         return HttpResponse.json({
-          units: [unit("old-page:native", "failed")],
+          units: [unit("generation-5:wrong-page", "failed")],
         });
       }
       return HttpResponse.json({
@@ -194,24 +202,27 @@ test("discards the old cursor on an installed-plan change and hides cached units
       });
     }),
   );
-  const user = browse();
+  const { user } = browse();
   try {
     await screen.findByRole("link", { name: "generation-4:target" });
     await user.click(screen.getByRole("button", { name: "Next page" }));
-    await lateStarted;
-    current = target(5);
-    await act(() =>
-      queryClient.invalidateQueries({
-        queryKey: options.queryKey,
-        exact: true,
-      }),
-    );
+    await waitFor(() => expect(fenceStarted).toHaveBeenCalled());
+    expect(
+      screen.queryByRole("link", { name: "generation-5:wrong-page" }),
+    ).not.toBeInTheDocument();
+    finishFence();
     expect(
       await screen.findByRole("link", { name: "generation-5:target" }),
     ).toBeVisible();
-    await act(async () => finishLate());
+    expect(cursors).toEqual([null, "old-cursor", null]);
     expect(
-      screen.queryByRole("link", { name: "old-page:native" }),
+      screen.getByRole("heading", { name: "Installed plan #5" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("heading", { name: "Installed plan #4" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: /^generation-(4|5:wrong-page)/ }),
     ).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Previous page" }),
@@ -231,6 +242,142 @@ test("discards the old cursor on an installed-plan change and hides cached units
     );
     expect(screen.getByRole("alert")).toBeVisible();
   } finally {
-    finishLate();
+    finishFence();
   }
 });
+
+test.each([
+  { page: "chooser", status: 403 },
+  { page: "chooser", status: 404 },
+  { page: "target", status: 403 },
+  { page: "target", status: 404 },
+])(
+  "hides cached $page data and actions on same-session return with $status",
+  async ({ page, status }) => {
+    const chooser = page === "chooser";
+    const title = status === 403 ? "Forbidden" : "Not found";
+    const action = chooser ? "Request plan" : "Build target";
+    let refuse = false;
+    const refusalStarted = vi.fn();
+    let finishRefusal!: () => void;
+    const refusalResponse = new Promise<void>((resolve) => {
+      finishRefusal = resolve;
+    });
+    server.use(
+      http.get(plans, async () => {
+        if (!refuse) return HttpResponse.json([target(4)]);
+        refusalStarted();
+        await refusalResponse;
+        return problemResponse({
+          type: "about:blank",
+          title,
+          status,
+          code: status === 403 ? "forbidden" : "not_found",
+        });
+      }),
+      http.get(plan, () => HttpResponse.json(detail(4))),
+      http.get(units, () =>
+        HttpResponse.json({ units: [unit("hello:target", "failed")] }),
+      ),
+    );
+    const { router } = browse(chooser ? chooserUrl : targetUrl);
+    const keepCached = [
+      new QueryObserver(queryClient, { ...options, enabled: false }).subscribe(
+        () => {},
+      ),
+    ];
+    const routeTarget = { project: "Factory", ...scope };
+    const detailOptions = yoctoPlanOptions(routeTarget, sessionKey, 4);
+    const unitsOptions = yoctoUnitsOptions(
+      routeTarget,
+      sessionKey,
+      4,
+      undefined,
+    );
+    if (!chooser) {
+      keepCached.push(
+        new QueryObserver(queryClient, {
+          ...detailOptions,
+          enabled: false,
+        }).subscribe(() => {}),
+        new QueryObserver(queryClient, {
+          ...unitsOptions,
+          enabled: false,
+        }).subscribe(() => {}),
+      );
+    }
+    const expectHidden = () => {
+      expect(
+        screen.queryByText(/Installed generation 4/),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: action }),
+      ).not.toBeInTheDocument();
+      if (chooser) {
+        expect(
+          screen.queryByRole("link", { name: "standard / x86_64" }),
+        ).not.toBeInTheDocument();
+      } else {
+        expect(
+          screen.queryByRole("heading", { name: "Installed plan #4" }),
+        ).not.toBeInTheDocument();
+        expect(
+          screen.queryByRole("link", { name: "hello:target" }),
+        ).not.toBeInTheDocument();
+        expect(
+          screen.queryByRole("button", { name: "Rebuild unit" }),
+        ).not.toBeInTheDocument();
+      }
+    };
+    try {
+      expect(await screen.findByText(/Installed generation 4/)).toBeVisible();
+      expect(await screen.findByRole("button", { name: action })).toBeEnabled();
+      if (chooser) {
+        expect(
+          screen.getByRole("link", { name: "standard / x86_64" }),
+        ).toBeVisible();
+      } else {
+        expect(
+          await screen.findByRole("link", { name: "hello:target" }),
+        ).toBeVisible();
+        expect(
+          screen.getByRole("button", { name: "Rebuild unit" }),
+        ).toBeVisible();
+      }
+      await act(() => router.navigate({ to: "/" }));
+      expectHidden();
+      expect(queryClient.getQueryData(options.queryKey)).toEqual([target(4)]);
+      if (!chooser) {
+        expect(queryClient.getQueryData(detailOptions.queryKey)).toEqual(
+          detail(4),
+        );
+        expect(queryClient.getQueryData(unitsOptions.queryKey)).toMatchObject({
+          units: [unit("hello:target", "failed")],
+        });
+      }
+
+      refuse = true;
+      await act(() =>
+        chooser
+          ? router.navigate({
+              to: "/projects/$project/yocto-builds",
+              params: { project: "Factory" },
+            })
+          : router.navigate({
+              to: "/projects/$project/yocto-builds/$repository/$arch",
+              params: { project: "Factory", ...scope },
+            }),
+      );
+      await waitFor(() => expect(refusalStarted).toHaveBeenCalled());
+      expectHidden();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      finishRefusal();
+      expect(await screen.findByRole("alert")).toBeVisible();
+      expectHidden();
+    } finally {
+      finishRefusal();
+      keepCached.forEach((unsubscribe) => unsubscribe());
+    }
+  },
+);
