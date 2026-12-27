@@ -149,7 +149,9 @@ impl BackendError {
             Failure::BuildInfoUploadTooLarge | Failure::BuildControlTooLarge => {
                 BackendErrorKind::PayloadTooLarge
             }
-            Failure::BuildControlFilter => BackendErrorKind::InvalidInput,
+            Failure::BuildControlFilter | Failure::BuildControlRunningScope => {
+                BackendErrorKind::InvalidInput
+            }
             _ => BackendErrorKind::Internal,
         }
     }
@@ -160,6 +162,7 @@ impl BackendError {
         match &self.0 {
             Failure::BuildControlTooLarge => Some("select at most 5000 build control items"),
             Failure::BuildControlFilter => Some("code filter not supported for unpublish"),
+            Failure::BuildControlRunningScope => Some(RUNNING_ABORT_SCOPE),
             Failure::Storage(ClientError::Http(error))
                 if matches!(
                     error.status(),
@@ -210,6 +213,10 @@ impl BackendError {
     pub(crate) fn build_control_filter() -> Self {
         Self(Failure::BuildControlFilter)
     }
+
+    pub(crate) fn build_control_running_scope() -> Self {
+        Self(Failure::BuildControlRunningScope)
+    }
 }
 
 impl From<BuildError> for BackendError {
@@ -254,6 +261,9 @@ impl From<PlanError> for BackendError {
     }
 }
 
+const RUNNING_ABORT_SCOPE: &str =
+    "running abort requires exactly one package or flavor and no code or lastbuild filter";
+
 #[derive(Debug, Error)]
 enum Failure {
     #[error("build target not found")]
@@ -288,4 +298,6 @@ enum Failure {
     BuildControlTooLarge,
     #[error("code filter not supported for unpublish")]
     BuildControlFilter,
+    #[error("{RUNNING_ABORT_SCOPE}")]
+    BuildControlRunningScope,
 }
