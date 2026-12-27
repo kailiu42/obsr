@@ -1,8 +1,9 @@
 use obsr_db::build::jobs::JobAttempt;
 use obsr_model::types::{MultibuildName, Prpa, Sha256};
 use obsr_model::yocto::LayerPath;
+use obsr_storage_client::ClientError;
 use obsr_storage_client::v1::{LogSelect as StorageLogSelect, YoctoDownloadKey as StorageKey};
-use reqwest::Response;
+use reqwest::{Response, StatusCode};
 
 use crate::download::{content_length, last_modified};
 use crate::{Backend, BackendError, ByteRange, Download, LogEntry, LogSelect};
@@ -25,6 +26,29 @@ impl YoctoDownloadKey {
 }
 
 impl Backend {
+    /// Returns the attempt currently holding the Yocto unit's published success view.
+    ///
+    /// This lookup uses service credentials and does not authorize user access.
+    /// `None` means the repository shard reported no published success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if routing or storage fails.
+    pub async fn yocto_success_attempt(
+        &self,
+        target: &Prpa,
+        unit: &MultibuildName,
+    ) -> Result<Option<JobAttempt>, BackendError> {
+        match self.storage.get_yocto_success(target, unit).await {
+            Ok(key) => Ok(Some(JobAttempt {
+                id: key.job,
+                attempt: key.attempt,
+            })),
+            Err(ClientError::Http(error)) if error.status() == StatusCode::NOT_FOUND => Ok(None),
+            Err(error) => Err(BackendError::storage(error)),
+        }
+    }
+
     /// Opens the specified Yocto artifact after the caller authorizes the target.
     ///
     /// # Errors
