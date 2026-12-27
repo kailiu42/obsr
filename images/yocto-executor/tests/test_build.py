@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import socket
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
 from build import _artifacts, _units
+from build_observations import UnitLogs, _Progress
 
 
 class BuildResultsTests(unittest.TestCase):
@@ -95,3 +97,62 @@ class BuildResultsTests(unittest.TestCase):
             (directory / "unexpected.manifest").touch()
             with self.assertRaisesRegex(RuntimeError, r"no owner: .*unexpected\.manifest"):
                 _artifacts(s, d, pns, graph, {"image"}, receipts)
+
+    def test_progress_deduplicates_tasks_and_recovers_from_a_full_socket(self):
+        writer, reader = socket.socketpair()
+        with writer, reader:
+            writer.setblocking(False)
+            writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            reader.settimeout(1)
+            progress = _Progress(writer, {"a": "recipe:native", "b": "recipe:native"})
+            progress.send("recipe:native")
+            with reader.makefile("rb") as incoming:
+                self.assertEqual(json.loads(incoming.readline()),
+                                 {"unit": "recipe:native", "completed": 0, "total": 2})
+                pending = 0
+                with self.assertRaises(BlockingIOError):
+                    while True:
+                        pending += writer.send(b"x" * 4096)
+                with self.assertRaises(BlockingIOError):
+                    while True:
+                        pending += writer.send(b"x")
+                progress.complete("a")
+                self.assertEqual(incoming.read(pending), b"x" * pending)
+                progress.complete("a")
+                progress.complete("unassigned")
+                progress.complete("b")
+                self.assertEqual(json.loads(incoming.readline()),
+                                 {"unit": "recipe:native", "completed": 2, "total": 2})
+                progress.close()
+                self.assertEqual(incoming.read(), b"")
+
+    def test_unit_logs_include_actual_setscene_output_but_not_other_units_or_symlinks(self):
+        with TemporaryDirectory() as raw:
+            top = Path(raw)
+            tmp = top / "tmp"
+            tmp.mkdir()
+            path = tmp / "log.do_deploy_setscene.42"
+            path.write_bytes(b"restored from cache\n")
+            private = top / "outside"
+            private.write_bytes(b"must not be copied\n")
+            linked = tmp / "log.do_deploy_setscene.43"
+            linked.symlink_to(private)
+            fn = "virtual:native:/layers/tool.bb"
+            tid = f"{fn}:do_deploy"
+            parts = UnitLogs(top, tmp, {
+                tid: ("tool:native", "do_deploy"),
+                "/layers/tool.bb:do_deploy": ("tool", "do_deploy"),
+                "/layers/blocked.bb:do_deploy": ("blocked", "do_deploy"),
+            }, {"tool:native", "blocked"})
+            event = SimpleNamespace(_fn=fn, taskname="do_deploy_setscene", logfile=str(path))
+            parts.task_output(event)
+            event.logfile = str(linked)
+            parts.task_output(event)
+            parts.lifecycle("sceneQueueTaskCompleted", SimpleNamespace(taskid=tid))
+            parts.lifecycle("runQueueTaskCompleted", SimpleNamespace(taskid="/layers/tool.bb:do_deploy"))
+            directory = top / "logs"
+            self.assertEqual({path.name for path in directory.iterdir()}, {"tool:native.log"})
+            log = (directory / "tool:native.log").read_bytes()
+            self.assertIn(b"restored from cache\n", log)
+            self.assertIn(b"[do_deploy] setscene completed\n", log)
+            self.assertNotIn(b"must not be copied", log)

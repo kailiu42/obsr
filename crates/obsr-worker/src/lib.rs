@@ -22,6 +22,7 @@ mod rollout;
 mod session;
 mod slot;
 mod upload;
+mod yocto;
 
 use std::{
     collections::BTreeSet,
@@ -34,7 +35,8 @@ use std::{
 
 use anyhow::{Result, ensure};
 use obsr_proto::{
-    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, worker::v1::ExecutionClass,
+    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY,
+    YOCTO_PROTOCOL_REVISION, worker::v1::ExecutionClass,
 };
 use obsr_storage_client::worker::WorkerDataPlane;
 use obsr_telemetry::{
@@ -58,6 +60,7 @@ struct Runtime {
     native_kvm: Option<Arc<obsr_builder::kvm::BootPlan>>,
     cgroups: Option<Arc<cgroup::Cgroups>>,
     kube: Option<kube::Controller>,
+    yocto: Option<yocto::Host>,
     ready: watch::Sender<bool>,
 }
 
@@ -72,6 +75,9 @@ pub async fn validate(path: &Path) -> Result<()> {
     let boot = executor::native::load(&config)?;
     rollout::Rollout::load(&config, boot.as_ref())?;
     config.plane()?;
+    if let Some(settings) = &config.yocto {
+        settings.clients(&config)?;
+    }
     gateway::Gateway::new(&config).await?;
     Ok(())
 }
@@ -107,7 +113,9 @@ pub async fn run(path: &Path) -> Result<()> {
             }
             None => None,
         };
-        let cgroups = if kube.is_some() {
+        let cgroups = if config.yocto.is_some() {
+            Some(Arc::new(cgroup::Cgroups::setup_yocto()?))
+        } else if kube.is_some() {
             None
         } else {
             match cgroup::Cgroups::setup(vm, &config.build.root_dir).await {
@@ -145,6 +153,11 @@ pub async fn run(path: &Path) -> Result<()> {
             config.rollout.is_none() || cgroups.as_deref().is_some_and(cgroup::Cgroups::has_memory),
             "KVM shadow requires delegated CPU and memory cgroup controllers"
         );
+        // Remove containers before touching stale cgroups or mount sources.
+        let yocto = match &config.yocto {
+            Some(settings) => Some(yocto::Host::open(settings, &config).await?),
+            None => None,
+        };
         for slot in if kube.is_none() {
             stale_slots(&config, cgroups.as_deref())?
         } else {
@@ -158,7 +171,9 @@ pub async fn run(path: &Path) -> Result<()> {
                     "refusing cleanup of an unmanaged slot directory"
                 );
             }
-            executor::cleanup(&config, slot, cgroups.as_deref()).await?;
+            if yocto.is_none() {
+                executor::cleanup(&config, slot, cgroups.as_deref()).await?;
+            }
             if let Some(groups) = &cgroups {
                 groups.cleanup(slot, config.build.kill_grace).await?;
             }
@@ -192,6 +207,10 @@ pub async fn run(path: &Path) -> Result<()> {
                 executor::VmType::Kube => ExecutionClass::Container,
             } as i32;
             hello.capabilities.clone_from(&config.worker.capabilities);
+            if yocto.is_some() {
+                hello.protocol_revision = YOCTO_PROTOCOL_REVISION;
+                hello.capabilities.push(YOCTO_CAPABILITY.to_owned());
+            }
             if native_kvm.is_some() {
                 hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
             }
@@ -211,6 +230,7 @@ pub async fn run(path: &Path) -> Result<()> {
                 native_kvm,
                 cgroups,
                 kube,
+                yocto,
                 ready,
             }),
             hello,

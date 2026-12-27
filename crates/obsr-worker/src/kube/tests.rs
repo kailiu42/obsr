@@ -627,6 +627,7 @@ async fn fenced_transfer_discards_without_leaving_a_publishable_report() -> Resu
 
 async fn runtime(config: WorkerConfig, controller: Controller) -> Result<Arc<Runtime>> {
     Ok(Arc::new(Runtime {
+        yocto: None,
         plane: config.plane()?,
         gateway: Gateway::new(&config).await?,
         cache: BinaryCache::open(&config.cache).await?,

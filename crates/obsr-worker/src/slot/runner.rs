@@ -1,9 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::builder::v1::{BuildLane, ServerIdentity};
 use obsr_proto::worker::v1::{
     CancelMode, JobFinished, JobOutcome, ProjectCertificateGetRequest, ResolveInputsRequest,
+    ResourceTelemetry, ResultFile, YoctoTask,
 };
 use tokio::{
     fs,
@@ -14,7 +15,7 @@ use tonic::Code;
 use tracing::field::Value;
 
 use super::{
-    Failure, Job,
+    Failure, Job, Progress,
     state::{Effect, Event, Publication},
 };
 use crate::{
@@ -176,11 +177,66 @@ impl Job {
             ),
         };
         self.finish_shadow(replay, &events).await;
+        self.clear_slot_root(&events).await;
+        report
+    }
+
+    pub(super) async fn run_yocto(
+        &self,
+        task: YoctoTask,
+        stop: watch::Sender<CancelMode>,
+        events: mpsc::UnboundedSender<super::Event>,
+        progress: Option<Progress>,
+    ) -> Disposition {
+        if self.initialize().await.is_err() {
+            tracing::error!(job_id = self.id, "could not create private job directory");
+            let _ = events.send(super::Event::Drain);
+            return Disposition::not_committed(JobOutcome::Badhost, "job_directory");
+        }
+        let (done, finished) = watch::channel(false);
+        let follow = logs::stream(self, finished, &stop);
+        let build = crate::yocto::execute(self, task, progress);
+        tokio::pin!(follow, build);
+        let crate::yocto::Completion {
+            outcome,
+            output,
+            files,
+            telemetry,
+            drain,
+        } = tokio::select! {
+            result = &mut build => {
+                done.send_replace(true);
+                if *self.cancel.borrow() != CancelMode::Discard {
+                    let _ = timeout(Duration::from_secs(3), follow).await;
+                }
+                result
+            },
+            () = &mut follow => build.await,
+        };
+        if drain {
+            let _ = events.send(super::Event::Drain);
+        }
+        let report = self
+            .publish(
+                ResultKind::Yocto {
+                    outcome,
+                    output: output.as_ref(),
+                },
+                &files,
+                &[],
+                telemetry.as_ref(),
+                Mode::Normal,
+            )
+            .await;
+        self.clear_slot_root(&events).await;
+        report
+    }
+
+    async fn clear_slot_root(&self, events: &mpsc::UnboundedSender<super::Event>) {
         if executor::clear_root(&self.root).await.is_err() {
             tracing::error!(job_id = self.id, "slot cleanup failed; draining host");
             let _ = events.send(super::Event::Drain);
         }
-        report
     }
 
     async fn follow_build(
@@ -613,13 +669,25 @@ impl Job {
     async fn publish_result(
         &self,
         result: BuildResult,
-        staged: &[obsr_proto::worker::v1::ResultFile],
+        staged: &[ResultFile],
         mode: Mode,
     ) -> Disposition {
         let kind = result.boot_failure.map_or(
             ResultKind::Outcome(result.outcome),
             ResultKind::ProjectBootFailure,
         );
+        self.publish(kind, &result.files, staged, result.telemetry.as_ref(), mode)
+            .await
+    }
+
+    async fn publish(
+        &self,
+        kind: ResultKind<'_>,
+        files: &BTreeMap<String, PathBuf>,
+        staged: &[ResultFile],
+        telemetry: Option<&ResourceTelemetry>,
+        mode: Mode,
+    ) -> Disposition {
         let mut state = Publication::new(kind);
         let mut cancel = self.cancel.clone();
         let mut manifest = Vec::new();
@@ -640,7 +708,7 @@ impl Job {
                 Effect::Stage(_) => tokio::select! {
                     biased;
                     _ = cancel.changed() => continue,
-                    result = upload::stage(self, kind, &result.files, mode) => result.map(|files| {
+                    result = upload::stage(self, kind, files, mode) => result.map(|files| {
                         manifest = files;
                         if kind.includes_outputs() {
                             manifest.extend_from_slice(staged);
@@ -650,7 +718,7 @@ impl Job {
                 },
                 Effect::Commit(_) => {
                     // Check cancellation at dispatch; never abort an issued commit.
-                    upload::commit(self, kind, &manifest, result.telemetry.as_ref(), mode)
+                    upload::commit(self, kind, &manifest, telemetry, mode)
                         .await
                         .map(|response| match response {
                             upload::Commit::Accepted => Event::Accepted,

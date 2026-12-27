@@ -8,25 +8,28 @@ use std::collections::hash_map::RandomState;
 use std::future;
 use std::hash::BuildHasher;
 use std::mem;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use obsr_proto::worker::v1::{
-    AssignJob, CancelJob, CancelMode, Heartbeat, Hello, JobFinished, JobOutcome, JobStarted,
-    LeaseRenewed, Ready, RejectJob, RejectReason, ResourceVector, ResumeJob, SessionRequest,
-    SessionResponse, SlotState, SlotStatus, Welcome,
+    AssignJob, CancelJob, CancelMode, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress,
+    JobStarted, LeaseRenewed, Ready, RejectJob, RejectReason, ResourceVector, ResumeJob,
+    SessionRequest, SessionResponse, SlotState, SlotStatus, Welcome,
 };
 use obsr_proto::worker::v1::{
     session_request::Message as Outgoing, session_response::Message as Incoming,
 };
 use obsr_proto::{
-    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, capability::CapabilityToken,
+    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY,
+    YOCTO_PROTOCOL_REVISION, capability::CapabilityToken,
 };
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Instant, MissedTickBehavior};
-use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::Streaming;
 
 use crate::config::NativeBootPolicy;
@@ -45,6 +48,7 @@ const MIN_REPORT_GRACE: Duration = Duration::from_secs(1);
 const MINIMUM_VERSION_LOG_LIMIT: usize = 80;
 const UNSCHEDULABLE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const OUTBOX_UNAVAILABLE: &str = "worker session outbound stream is blocked or closed";
+const PROGRESS_BUFFER: usize = 32;
 
 /// Supervises one worker identity across sessions until instructed to exit.
 ///
@@ -156,9 +160,12 @@ type Outbox = mpsc::Sender<Frame>;
 #[derive(Clone, Copy)]
 struct SessionSink<'a> {
     outbox: &'a Outbox,
+    telemetry: Option<&'a mpsc::Sender<ProgressFrame>>,
     revision: u32,
     advertised_pesign: bool,
+    advertised_yocto: bool,
     persistence: Option<&'a Runtime>,
+    yocto: Option<(&'a crate::yocto::Host, &'a crate::config::WorkerConfig)>,
 }
 
 impl SessionSink<'_> {
@@ -168,6 +175,14 @@ impl SessionSink<'_> {
 
     fn admits_pesign(self) -> bool {
         self.sends_resources() && self.advertised_pesign
+    }
+
+    fn admits_yocto(self) -> bool {
+        self.revision >= YOCTO_PROTOCOL_REVISION && self.advertised_yocto
+    }
+
+    fn yocto_unavailable(self) -> bool {
+        self.yocto.is_some() && !self.admits_yocto()
     }
 
     fn native_quarantined(self) -> bool {
@@ -180,6 +195,50 @@ impl SessionSink<'_> {
 struct Frame {
     body: SessionRequest,
     receipt: Option<Receipt>,
+}
+
+struct ProgressFrame {
+    body: JobProgress,
+    lease: watch::Receiver<Option<slot::LeaseConnection>>,
+    cancel: watch::Receiver<CancelMode>,
+}
+
+impl ProgressFrame {
+    fn into_request(self) -> Option<SessionRequest> {
+        (self.lease.has_changed().is_ok()
+            && self.lease.borrow().is_some_and(|lease| {
+                lease.id == self.body.lease_id && Instant::now() < lease.deadline
+            })
+            && *self.cancel.borrow() == CancelMode::Unspecified)
+            .then(|| request(Outgoing::JobProgress(self.body)))
+    }
+}
+
+struct Requests {
+    control: mpsc::Receiver<Frame>,
+    progress: mpsc::Receiver<ProgressFrame>,
+    reported: mpsc::UnboundedSender<Receipt>,
+}
+
+impl Stream for Requests {
+    type Item = SessionRequest;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        if let Poll::Ready(control) = self.control.poll_recv(cx) {
+            return Poll::Ready(control.map(|frame| {
+                if let Some(receipt) = frame.receipt {
+                    let _ = self.reported.send(receipt);
+                }
+                frame.body
+            }));
+        }
+        while let Poll::Ready(Some(frame)) = self.progress.poll_recv(cx) {
+            if let Some(body) = frame.into_request() {
+                return Poll::Ready(Some(body));
+            }
+        }
+        Poll::Pending
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -216,12 +275,14 @@ enum HandshakeError {
 
 struct Connection {
     outbox: Outbox,
+    telemetry: mpsc::Sender<ProgressFrame>,
     reports: mpsc::UnboundedReceiver<Receipt>,
     stream: Streaming<SessionResponse>,
     heartbeat: Duration,
     token_expires: Instant,
     revision: u32,
     advertised_pesign: bool,
+    advertised_yocto: bool,
 }
 
 struct Opening {
@@ -229,6 +290,7 @@ struct Opening {
     requests: mpsc::Receiver<Frame>,
     revision: u32,
     advertised_pesign: bool,
+    advertised_yocto: bool,
 }
 
 impl Opening {
@@ -244,6 +306,10 @@ impl Opening {
                 .capabilities
                 .iter()
                 .any(|label| label == pesign::CAPABILITY),
+            advertised_yocto: hello
+                .capabilities
+                .iter()
+                .any(|label| label == YOCTO_CAPABILITY),
         }
     }
 }
@@ -259,19 +325,31 @@ async fn open(
         requests,
         revision,
         advertised_pesign,
+        advertised_yocto,
     } = opening;
     let (reported, reports) = mpsc::unbounded_channel();
+    let (telemetry, progress) = mpsc::channel(1);
     // Terminal reports have no gateway acknowledgment. Treat them as sent
     // only once the transport polls them, not while they merely sit in the queue.
-    let requests = ReceiverStream::new(requests).map(move |frame| {
-        if let Some(receipt) = frame.receipt {
-            let _ = reported.send(receipt);
-        }
-        frame.body
-    });
-    let mut stream = client
-        .session(requests)
-        .await
+    let response = if advertised_yocto {
+        client
+            .session(Requests {
+                control: requests,
+                progress,
+                reported,
+            })
+            .await
+    } else {
+        client
+            .session(ReceiverStream::new(requests).map(move |frame| {
+                if let Some(receipt) = frame.receipt {
+                    let _ = reported.send(receipt);
+                }
+                frame.body
+            }))
+            .await
+    };
+    let mut stream = response
         .map_err(|status| anyhow!("opening worker session: {:?}", status.code()))?
         .into_inner();
     while let Some(message) = receive_message(&mut stream).await? {
@@ -280,12 +358,14 @@ async fn open(
                 validate_welcome(&welcome, revision, native_boot_policy)?;
                 return Ok(Connection {
                     outbox,
+                    telemetry,
                     reports,
                     stream,
                     heartbeat: Duration::from_secs(u64::from(welcome.heartbeat_interval)),
                     token_expires,
                     revision: welcome.protocol_revision,
                     advertised_pesign,
+                    advertised_yocto,
                 });
             }
             Incoming::UpgradeRequired(required) => {
@@ -360,6 +440,8 @@ struct Supervisor {
     slots: Slots,
     events_tx: mpsc::UnboundedSender<slot::Event>,
     events: mpsc::UnboundedReceiver<slot::Event>,
+    progress_tx: mpsc::Sender<slot::ProgressUpdate>,
+    progress: mpsc::Receiver<slot::ProgressUpdate>,
     mode: Mode,
     upgrading: bool,
     signalled: bool,
@@ -368,6 +450,7 @@ struct Supervisor {
 impl Supervisor {
     fn new(runtime: Arc<Runtime>, slots: u32) -> Self {
         let (events_tx, events) = mpsc::unbounded_channel();
+        let (progress_tx, progress) = mpsc::channel(PROGRESS_BUFFER);
         let mut slots = Slots::new(slots);
         slots.deferred_start = runtime.kube.is_some();
         slots.update_metrics(&runtime.resources);
@@ -376,6 +459,8 @@ impl Supervisor {
             slots,
             events_tx,
             events,
+            progress_tx,
+            progress,
             mode: Mode::Accepting,
             upgrading: false,
             signalled: false,
@@ -387,6 +472,10 @@ impl Supervisor {
             return Ok(());
         };
         for (index, assign, started) in controller.recover().await? {
+            ensure!(
+                assign.yocto_task.is_none(),
+                "Yocto assignments cannot be recovered from Kubernetes"
+            );
             let charge = assign
                 .grant
                 .as_ref()
@@ -498,19 +587,24 @@ impl Supervisor {
     async fn serve(&mut self, connection: &mut Connection, terminate: &mut Signal) -> Result<()> {
         let Connection {
             outbox,
+            telemetry,
             stream,
             reports,
             heartbeat,
             token_expires,
             revision,
             advertised_pesign,
+            advertised_yocto,
         } = connection;
         let runtime = self.runtime.clone();
         let sink = SessionSink {
             outbox,
+            telemetry: Some(telemetry),
             revision: *revision,
             advertised_pesign: *advertised_pesign,
+            advertised_yocto: *advertised_yocto,
             persistence: runtime.kube.is_some().then_some(runtime.as_ref()),
+            yocto: runtime.yocto.as_ref().map(|host| (host, &runtime.config)),
         };
         let (heartbeat, token_expires) = (*heartbeat, *token_expires);
         let now = Instant::now();
@@ -545,6 +639,7 @@ impl Supervisor {
                 self.runtime.ready.send_replace(
                     self.mode == Mode::Accepting
                         && !sink.native_quarantined()
+                        && !sink.yocto_unavailable()
                         && !self.slots.paused
                         && !runtime.resources.stopped(),
                 );
@@ -584,6 +679,7 @@ impl Supervisor {
                     self.control(sink, message)?;
                     advertise |= self.slots.paused != was_paused;
                 }
+                Some(update) = self.progress.recv() => self.slots.progress(sink, update),
             }
         }
     }
@@ -604,6 +700,7 @@ impl Supervisor {
                             token,
                             launch,
                             self.events_tx.clone(),
+                            self.progress_tx.clone(),
                         )
                     },
                 )?;
@@ -822,6 +919,7 @@ impl Slots {
             lease: Lease::AwaitingResume(None),
             charge,
             shadow: false,
+            yocto_sequence: None,
             start,
             work: Work::Running(spawn(assign)),
         });
@@ -907,6 +1005,13 @@ impl Slots {
             attempt: assign.attempt,
             lease_id: assign.lease_id,
         };
+        let yocto = match assignment_kind(&assign, sink.yocto.is_some(), sink.admits_yocto()) {
+            Ok(yocto) => yocto,
+            Err(reason) if sink.sends_resources() => {
+                return self.reject(sink, resources, id, reason);
+            }
+            Err(_) => return self.refuse(sink, resources, mode, id),
+        };
         let lease = Grant {
             id: assign.lease_id,
             expires_at: assign.lease_expires_at,
@@ -915,6 +1020,11 @@ impl Slots {
         if self.find(id.job_id, id.attempt).is_some() {
             // A duplicate is not a second assignment, even while draining.
             // Only a newer generation can confirm resume via AssignJob.
+            if let Some(task) = &assign.yocto_task
+                && obsr_proto::yocto::validate_task(task).is_err()
+            {
+                return self.reject(sink, resources, id, RejectReason::InvalidGrant);
+            }
             return self
                 .with_pool_fence(resources, |slots| {
                     if let Some((index, assignment)) = slots.find(id.job_id, id.attempt)
@@ -958,27 +1068,42 @@ impl Slots {
         {
             return self.reject(sink, resources, id, reason);
         }
-        let admission = match resources.admit(assign, |assign, route, stop_epoch, accept| {
+        let admission = match resources.admit(assign, |mut assign, route, stop_epoch, accept| {
             let stopped = route == Route::Stopped;
             self.observe_pool(stopped, stop_epoch);
             if stopped {
                 return Ok(Admission::Refused(Mode::Draining));
             }
-            let execution = if route == Route::Native {
+            let execution = if yocto {
+                Execution::YoctoPodman
+            } else if route == Route::Native {
                 Execution::NativeKvm
             } else {
                 Execution::Legacy
             };
             let remaining = self.remaining(resources);
-            let charge = match assign
-                .grant
-                .as_ref()
-                .map(|grant| resources.charge(grant, execution))
-                .transpose()
+            let implicit_yocto_grant = assign.grant.is_none() && yocto;
+            if let Some((_, config)) = sink.yocto
+                && implicit_yocto_grant
             {
-                Ok(charge) => charge.unwrap_or_else(|| resources.static_charge(execution)),
+                assign.grant = Some(resources.yocto_grant(config));
+            }
+            let charge = match &assign.grant {
+                Some(grant) => resources.charge(grant, execution),
+                None => Ok(resources.static_charge(execution)),
+            };
+            let charge = match charge {
+                Ok(charge) => charge,
+                Err(RejectReason::InvalidGrant) if implicit_yocto_grant => {
+                    return Ok(Admission::Rejected(RejectReason::ExceedsCapacity));
+                }
                 Err(reason) => return Ok(Admission::Rejected(reason)),
             };
+            if let Some((host, _)) = sink.yocto
+                && let Err(reason) = host.admit(&assign, charge.disk_bytes)
+            {
+                return Ok(Admission::Rejected(reason));
+            }
             let enforce_static = resources.enforces_static_budget() || assign.grant.is_some();
             let Some(index) =
                 idle.filter(|_| !enforce_static || resources::fits(charge, remaining))
@@ -1056,6 +1181,7 @@ impl Slots {
                 lease: Lease::Held(expiry),
                 charge,
                 shadow: shadow_charge.is_some(),
+                yocto_sequence: yocto.then_some(0),
                 start,
                 work: Work::Running(spawn(index as u32, assign, token, launch)),
             });
@@ -1128,7 +1254,11 @@ impl Slots {
     }
 
     fn advertise(&self, sink: SessionSink<'_>, resources: &Resources, mode: Mode) -> Result<bool> {
-        if sink.native_quarantined() || self.paused || resources.stopped() {
+        if sink.native_quarantined()
+            || sink.yocto_unavailable()
+            || self.paused
+            || resources.stopped()
+        {
             send(
                 sink.outbox,
                 Outgoing::Ready(Ready {
@@ -1294,6 +1424,38 @@ impl Slots {
             } else {
                 assignment.stop(mode);
             }
+        }
+    }
+
+    fn progress(&mut self, sink: SessionSink<'_>, update: slot::ProgressUpdate) {
+        let Some(telemetry) = sink.telemetry.filter(|_| sink.admits_yocto()) else {
+            return;
+        };
+        let mut body = update.body;
+        let Some(assignment) = self.at(update.slot, body.job_id, body.attempt) else {
+            return;
+        };
+        let Work::Running(handle) = &assignment.work else {
+            return;
+        };
+        if assignment.generation != body.lease_id
+            || !matches!(assignment.lease, Lease::Held(expiry) if Instant::now() < expiry.deadline)
+            || assignment.start != Start::Reported
+            || *handle.cancel.borrow() != CancelMode::Unspecified
+        {
+            return;
+        }
+        if let Some(sequence) = &mut assignment.yocto_sequence
+            && let Some(next) = sequence.checked_add(1)
+            && let Ok(permit) = telemetry.try_reserve()
+        {
+            *sequence = next;
+            body.sequence = next;
+            permit.send(ProgressFrame {
+                body,
+                lease: handle.lease.subscribe(),
+                cancel: handle.cancel.subscribe(),
+            });
         }
     }
 
@@ -1476,6 +1638,18 @@ fn forget(runtime: Option<&Runtime>, index: u32) -> Result<()> {
     Ok(())
 }
 
+fn assignment_kind(
+    assign: &AssignJob,
+    dedicated: bool,
+    negotiated: bool,
+) -> Result<bool, RejectReason> {
+    match assign.yocto_task {
+        Some(_) if dedicated && negotiated && assign.buildinfo.is_empty() => Ok(true),
+        None if !dedicated => Ok(false),
+        _ => Err(RejectReason::InvalidGrant),
+    }
+}
+
 struct Assignment {
     job_id: u64,
     attempt: u32,
@@ -1483,6 +1657,7 @@ struct Assignment {
     lease: Lease,
     charge: ResourceVector,
     shadow: bool,
+    yocto_sequence: Option<u64>,
     start: Start,
     work: Work,
 }
@@ -1564,6 +1739,10 @@ impl Assignment {
         let id = grant.id;
         match &self.lease {
             Lease::Rejected => return Ok(()),
+            _ if self.yocto_sequence.is_some() && revision < YOCTO_PROTOCOL_REVISION => {
+                self.reject();
+                return Ok(());
+            }
             Lease::Held(Expiry { deadline, .. }) | Lease::AwaitingResume(Some(deadline))
                 if Instant::now() >= *deadline =>
             {
@@ -1600,6 +1779,9 @@ impl Assignment {
             {
                 *queued = false;
             }
+            if let Some(sequence) = &mut self.yocto_sequence {
+                *sequence = 0;
+            }
         }
         if let Work::Running(handle) = &self.work {
             handle.resume(
@@ -1633,8 +1815,7 @@ impl Assignment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use obsr_proto::worker::v1::ResourceGrant;
-    use tokio::sync::watch;
+    use obsr_proto::worker::v1::{ResourceGrant, YoctoTask};
 
     const JOB: u64 = 27;
     const ATTEMPT: u32 = 2;
@@ -1699,6 +1880,7 @@ mod tests {
             lease: Lease::Held(expiry),
             charge: vector(1),
             shadow: false,
+            yocto_sequence: None,
             start: Start::Reported,
             work: Work::Running(slot::Handle {
                 lease: lease_tx,
@@ -1733,18 +1915,24 @@ mod tests {
     fn legacy(outbox: &Outbox) -> SessionSink<'_> {
         SessionSink {
             outbox,
+            telemetry: None,
             revision: 1,
             advertised_pesign: false,
+            advertised_yocto: false,
             persistence: None,
+            yocto: None,
         }
     }
 
     fn rev2(outbox: &Outbox) -> SessionSink<'_> {
         SessionSink {
             outbox,
+            telemetry: None,
             revision: RESOURCE_PROTOCOL_REVISION,
             advertised_pesign: false,
+            advertised_yocto: false,
             persistence: None,
+            yocto: None,
         }
     }
 
@@ -1805,6 +1993,129 @@ mod tests {
 
     fn unexpected_start(_: u32, _: AssignJob, _: CapabilityToken, _: slot::Launch) -> slot::Handle {
         panic!("an assignment that wasn't accepted tried to start a slot")
+    }
+
+    #[test]
+    fn unconfigured_worker_rejects_yocto_before_start() -> Result<()> {
+        let (outbox, mut rx) = mpsc::channel(4);
+        let mut slots = Slots::new(1);
+        let resources = resource_fixture();
+        slots.assign(
+            SessionSink {
+                revision: YOCTO_PROTOCOL_REVISION,
+                advertised_yocto: true,
+                ..rev2(&outbox)
+            },
+            &resources,
+            Mode::Accepting,
+            AssignJob {
+                yocto_task: Some(YoctoTask::default()),
+                ..assign(JOB, GENERATION, TOKEN)
+            },
+            unexpected_start,
+        )?;
+        assert_eq!(
+            rx.try_recv()?.body,
+            request(Outgoing::RejectJob(RejectJob {
+                job_id: JOB,
+                attempt: ATTEMPT,
+                lease_id: GENERATION,
+                reason: RejectReason::InvalidGrant.into(),
+            })),
+        );
+        assert_eq!(rx.try_recv()?.body, ready(1, vector(2)));
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dedicated_yocto_pool_requires_an_exclusive_yocto_task_and_negotiated_support() {
+        let mut message = assign(JOB, GENERATION, TOKEN);
+        let invalid = Err(RejectReason::InvalidGrant);
+        message.buildinfo = b"<buildinfo/>".to_vec();
+        assert_eq!(assignment_kind(&message, true, true), invalid);
+        message.yocto_task = Some(YoctoTask::default());
+        assert_eq!(assignment_kind(&message, true, true), invalid);
+        message.buildinfo.clear();
+        assert_eq!(assignment_kind(&message, true, false), invalid);
+        assert_eq!(assignment_kind(&message, true, true), Ok(true));
+    }
+
+    fn sample(lease_id: u64, unit: &str) -> slot::ProgressUpdate {
+        slot::ProgressUpdate {
+            slot: 0,
+            body: JobProgress {
+                job_id: JOB,
+                attempt: ATTEMPT,
+                lease_id,
+                unit: unit.to_owned(),
+                completed: 1,
+                total: 2,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn progress_is_lossy_control_is_first_and_resume_fences_the_old_lease() -> Result<()> {
+        let (outbox, control) = mpsc::channel(1);
+        let (telemetry, progress) = mpsc::channel(1);
+        let (reported, _) = mpsc::unbounded_channel();
+        let mut requests = Requests {
+            control,
+            progress,
+            reported,
+        };
+        let sink = SessionSink {
+            revision: YOCTO_PROTOCOL_REVISION,
+            advertised_yocto: true,
+            telemetry: Some(&telemetry),
+            ..rev2(&outbox)
+        };
+        let (mut slots, _) = fixture()?;
+        slots.at(0, JOB, ATTEMPT).unwrap().yocto_sequence = Some(0);
+        slots.progress(sink, sample(GENERATION, "first"));
+        slots.progress(sink, sample(GENERATION, "dropped"));
+        slots.send_heartbeat(&outbox, &resource_fixture())?;
+        let cx = &mut TaskContext::from_waker(std::task::Waker::noop());
+        assert_eq!(
+            Pin::new(&mut requests).poll_next(cx),
+            Poll::Ready(Some(request(Outgoing::Heartbeat(slots.heartbeat()))))
+        );
+        let expected = |generation, unit, sequence| {
+            Poll::Ready(Some(request(Outgoing::JobProgress(JobProgress {
+                sequence,
+                ..sample(generation, unit).body
+            }))))
+        };
+        assert_eq!(
+            Pin::new(&mut requests).poll_next(cx),
+            expected(GENERATION, "first", 1)
+        );
+        slots.progress(sink, sample(GENERATION, "second"));
+        assert_eq!(
+            Pin::new(&mut requests).poll_next(cx),
+            expected(GENERATION, "second", 2)
+        );
+
+        slots.progress(sink, sample(GENERATION, "stale-queued"));
+        slots.disconnected();
+        assert!(requests.progress.try_recv()?.into_request().is_none());
+        slots.progress(sink, sample(GENERATION, "while-disconnected"));
+        assert!(requests.progress.try_recv().is_err());
+        slots.renew(
+            &resource_fixture(),
+            renewed(GENERATION + 1, RENEWED),
+            YOCTO_PROTOCOL_REVISION,
+            None,
+        )?;
+        slots.progress(sink, sample(GENERATION, "stale-generation"));
+        slots.progress(sink, sample(GENERATION + 1, "resumed"));
+        assert_eq!(
+            Pin::new(&mut requests).poll_next(cx),
+            expected(GENERATION + 1, "resumed", 1)
+        );
+        Ok(())
     }
 
     fn kube_assignment(job_id: u64, token: &str) -> AssignJob {

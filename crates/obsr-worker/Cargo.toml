@@ -13,6 +13,9 @@ base64.workspace = true
 clap.workspace = true
 flate2.workspace = true
 hex.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 md-5.workspace = true
 metrics.workspace = true
 obsr-builder.workspace = true
@@ -21,8 +24,9 @@ obsr-kube.workspace = true
 obsr-model.workspace = true
 obsr-proto.workspace = true
 obsr-scratch = { path = "../obsr-scratch" }
-obsr-storage-client.workspace = true
+obsr-storage-client = { workspace = true, features = ["layer-tree"] }
 obsr-telemetry.workspace = true
+percent-encoding.workspace = true
 prost.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls", "stream"] }
@@ -36,6 +40,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "signal", "io-util", "sync"] }
 tokio-stream = { workspace = true, features = ["net"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 tonic = { workspace = true, features = ["transport", "tls-ring", "tls-native-roots"] }
 tracing.workspace = true
 url.workspace = true

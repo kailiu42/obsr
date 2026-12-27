@@ -12,10 +12,12 @@ import pickle
 import stat
 import tempfile
 
-from plan import SDK_TASKS, TASK, UNIT, _flavor, _identity, _source, target_argument, unit_signature
+from build_observations import UnitLogs, install_progress, recipe_unit, task_unit
+from plan import TASK, UNIT, _source, target_argument, unit_signature
 
 
 _RUNQUEUE = "bb.runqueue."
+_TASK_STARTED = "bb.build.TaskStarted"
 _REAL_SUCCESS = {"runQueueTaskCompleted", "runQueueTaskSkipped"}
 _EVENTS = _REAL_SUCCESS | {
     "runQueueTaskStarted",
@@ -28,12 +30,14 @@ _LICENSE_TASKS = {"do_rootfs", "do_populate_lic_deploy"}
 _runqueue_receipt = None
 
 
-def _capture_runqueue(receipt):
+def _capture_runqueue(receipt, assigned):
     """Run inside the BitBake cooker; events only expose taskhash, not unihash."""
     from bb.runqueue import RunQueue, runQueueComplete, runQueueFailed
 
     global _runqueue_receipt
     if _runqueue_receipt is None:
+        if assigned:
+            install_progress(frozenset(assigned))
         execute = RunQueue._execute_runqueue
 
         def record(queue):
@@ -41,6 +45,9 @@ def _capture_runqueue(receipt):
                 return execute(queue)
             finally:
                 if queue.state in (runQueueComplete, runQueueFailed):
+                    progress = getattr(queue.rqexe, "obsr_progress", None)
+                    if progress is not None:
+                        progress.close()
                     tasks = queue.rqdata.runtaskentries
                     _runqueue_receipt.write_text(json.dumps({
                         "deps": {tid: sorted(task.depends) for tid, task in tasks.items()},
@@ -83,7 +90,7 @@ def _record_licenses(event, d, release, root):
     pending.replace(receipt)
 
 
-def _instrument(s, root, queue):
+def _instrument(s, root, queue, assigned):
     from sources import _temporary_class
 
     licenses = root / "licenses"
@@ -100,7 +107,7 @@ def _instrument(s, root, queue):
         '    from pathlib import Path\n'
         f'    sys.path.insert(0, {runner!r})\n'
         '    from build import _capture_runqueue\n'
-        f'    _capture_runqueue(Path({str(queue)!r}))\n'
+        f'    _capture_runqueue(Path({str(queue)!r}), {assigned!r})\n'
         '}\n'
         'python obsr_license_receipt() {\n'
         '    import sys\n'
@@ -128,15 +135,16 @@ class _EventData:
 
 
 class _EventReader(pickle.Unpickler):
-    """BitBake's JSON log embeds pickles. Decode only inert runqueue data."""
+    """BitBake's JSON log embeds pickles. Decode only inert task data."""
 
     def find_class(self, module, name):
-        if module == "bb.runqueue" and (name in _EVENTS or name == "RunQueueStats"):
+        if ((module == "bb.runqueue" and (name in _EVENTS or name == "RunQueueStats"))
+                or (module == "bb.build" and name == "TaskStarted")):
             return _EventData
         raise pickle.UnpicklingError(f"unexpected event log class: {module}.{name}")
 
 
-def _read_outcomes(log):
+def _read_outcomes(log, parts=None):
     completed, restored, failed = set(), set(), {}
     if not log.exists():
         return completed, failed
@@ -144,6 +152,13 @@ def _read_outcomes(log):
         for line in stream:
             record = json.loads(line)
             classname = record.get("class", "")
+            if classname == _TASK_STARTED and parts is not None:
+                try:
+                    data = _EventReader(io.BytesIO(base64.b64decode(record["vars"]))).load()
+                except (pickle.UnpicklingError, EOFError):
+                    continue
+                parts.task_output(data)
+                continue
             if not classname.startswith(_RUNQUEUE):
                 continue
             event = classname[len(_RUNQUEUE):]
@@ -152,6 +167,8 @@ def _read_outcomes(log):
             payload = base64.b64decode(record["vars"])
             data = _EventReader(io.BytesIO(payload)).load()
             task = data.taskid
+            if parts is not None:
+                parts.lifecycle(event, data)
             if event == "sceneQueueTaskCompleted":
                 restored.add(task)
             elif event in _REAL_SUCCESS:
@@ -207,12 +224,9 @@ def _identity_graph(s, handle, deps):
             verify_revisions(s, recipe)
         pn = recipe.getVar("PN")
         inherits = {name for name in ("native", "nativesdk") if inherits_class(name, recipe)}
-        base = _identity(pn, variant, inherits, recipe.getVar("BPN"))
-        if mc:
-            base = _flavor(base, f"mc-{mc}")
+        base = recipe_unit(pn, variant, inherits, recipe.getVar("BPN"), mc)
         for task in tasks:
-            sdk = SDK_TASKS.get(task)
-            unit = _flavor(base, sdk) if sdk else base
+            unit = task_unit(base, task)
             if not UNIT.fullmatch(unit) or not TASK.fullmatch(task):
                 raise ValueError(f"BitBake unit or task cannot be represented: {unit}:{task}")
             if owners.setdefault(unit, fn) != fn:
@@ -443,22 +457,28 @@ def run(s):
     """Report partial batch results, even when BitBake exits unsuccessfully."""
     from sources import preflight
 
+    assigned = s.request.get("units")
+    if assigned is not None and (not isinstance(assigned, list) or not assigned or
+            any(not isinstance(unit, str) or not UNIT.fullmatch(unit) for unit in assigned) or
+            len(set(assigned)) != len(assigned)):
+        raise ValueError("build units must be distinct OBS unit names")
     preflight(s)
     targets = s.request["targets"]
     with tempfile.TemporaryDirectory(prefix="bitbake-receipts-", dir=s.top) as directory:
         root = Path(directory)
         log = root / "events.json"
         queue = root / "runqueue.json"
-        config, licenses = _instrument(s, root, queue)
+        config, licenses = _instrument(s, root, queue, assigned)
         result = s.run("-k", "--write-log", str(log), "--", *(target_argument(t) for t in targets),
                        extra_conf=(config,))
         if not queue.is_file():
             raise RuntimeError(f"BitBake exited with status {result.returncode} without a final runqueue")
         runtime = json.loads(queue.read_text(encoding="utf-8"))
-        completed, failed = _read_outcomes(log)
         with s.tinfoil() as handle:
             graph, pns = _identity_graph(s, handle, runtime["deps"])
-            units = _units(graph, runtime["unihashes"], s.request.get("units"),
+            parts = UnitLogs(s.top, s.tmp, graph["tids"], frozenset(assigned)) if assigned else None
+            completed, failed = _read_outcomes(log, parts)
+            units = _units(graph, runtime["unihashes"], assigned,
                            completed, failed, result.returncode)
             succeeded = {unit["unit"] for unit in units if unit["status"]["code"] == "succeeded"}
             artifacts = _artifacts(s, handle.config_data, pns, graph, succeeded, licenses)

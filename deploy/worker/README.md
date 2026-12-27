@@ -43,6 +43,43 @@ for the request and the migration, repostore, scheduler, dispatcher and
 worker rollout order. Do not downgrade to a dispatcher that ignores
 isolation policies.
 
+## Rootless Podman for Yocto
+
+Use a dedicated worker pool and run the daemon as the unprivileged account
+that owns the local Podman image store. The service must delegate the cgroup
+v2 `cpu`, `memory`, and `pids` controllers (`Delegate=yes`). This backend
+accepts only jobs the dispatcher permits to use container isolation; it
+cannot satisfy `vm` or `kvm` policy.
+
+Set `build.vm_type: podman` and add the following to the worker YAML:
+
+```yaml
+yocto:
+  workspace_dir: /srv/obsr/yocto-work
+  cache_dir: /srv/obsr/yocto-cache
+  trusted_origins: [https://source.example.net]
+  cachestore_url: https://cache.example.net
+  # cachestore_ca_file: /etc/obsr/ca/cache.crt
+  executors:
+    scarthgap:
+      image: localhost/obsr-yocto-executor:scarthgap
+      digest: 'sha256:<local OCI manifest digest>'
+```
+
+Load each enabled release's image before starting the daemon and use its OCI
+manifest digest, not its image ID. The worker advertises `yocto` only after
+preflight; do not add it to `worker.capabilities`. `build.obs_build` is not
+used by this pool. The source shard origins use the existing `storage` TLS
+settings; the cachestore has its own trust roots.
+
+Create the cache and workspace directories with mode `0700` on the same local
+ext4 or XFS NVMe filesystem, separate from `build.root_dir`. Each attempt gets
+a private writable workspace; it cannot write the shared trees or download
+mirror. Reserve free space and inodes with `disk_reserve_bytes` and
+`min_free_inodes`. Podman disk limits are enforced by sampling, not hard
+filesystem quotas. Tune `capacity` for the local disk and memory budget;
+when the dispatcher omits a grant, each slot uses its share of that budget.
+
 ## Native KVM boot policy
 
 This policy applies only to the native RPM runner (`build.native_kvm`).

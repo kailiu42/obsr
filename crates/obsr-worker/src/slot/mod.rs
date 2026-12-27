@@ -7,9 +7,9 @@ pub(crate) use state::allowed;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use obsr_proto::{
-    RESOURCE_PROTOCOL_REVISION,
+    RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION,
     capability::CapabilityToken,
-    worker::v1::{AssignJob, CancelMode, JobFinished, JobOutcome, ResourceGrant},
+    worker::v1::{AssignJob, CancelMode, JobFinished, JobOutcome, JobProgress, ResourceGrant},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -26,6 +26,51 @@ pub(crate) enum Event {
     Started(u32, u64, u32),
     Unschedulable(u32, u64, u32),
     Drain,
+}
+
+pub(super) struct ProgressUpdate {
+    pub slot: u32,
+    pub body: JobProgress,
+}
+
+pub(crate) struct Progress {
+    slot: u32,
+    job_id: u64,
+    attempt: u32,
+    units: Vec<String>,
+    lease: watch::Receiver<Option<LeaseConnection>>,
+    cancel: watch::Receiver<CancelMode>,
+    updates: mpsc::Sender<ProgressUpdate>,
+}
+
+impl Progress {
+    pub(crate) fn report(&self, unit: &str, completed: u64, total: u64) {
+        let Some(lease) = *self.lease.borrow() else {
+            return;
+        };
+        if lease.revision < YOCTO_PROTOCOL_REVISION
+            || Instant::now() >= lease.deadline
+            || *self.cancel.borrow() != CancelMode::Unspecified
+            || completed > total
+            || !self.units.iter().any(|assigned| assigned == unit)
+        {
+            return;
+        }
+        if let Ok(permit) = self.updates.try_reserve() {
+            permit.send(ProgressUpdate {
+                slot: self.slot,
+                body: JobProgress {
+                    job_id: self.job_id,
+                    attempt: self.attempt,
+                    lease_id: lease.id,
+                    unit: unit.to_owned(),
+                    sequence: 0,
+                    completed,
+                    total,
+                },
+            });
+        }
+    }
 }
 
 pub(crate) struct Handle {
@@ -87,15 +132,23 @@ pub(crate) struct Launch {
     pub(super) pesign_admitted: bool,
 }
 
-pub(crate) fn spawn(
+pub(super) fn spawn(
     runtime: Arc<Runtime>,
     slot: u32,
     assign: AssignJob,
     cap: CapabilityToken,
     launch: Launch,
     events: mpsc::UnboundedSender<Event>,
+    progress: mpsc::Sender<ProgressUpdate>,
 ) -> Handle {
-    start(runtime, slot, assign, Some((cap, launch)), events)
+    start(
+        runtime,
+        slot,
+        assign,
+        Some((cap, launch)),
+        events,
+        Some(progress),
+    )
 }
 
 pub(crate) fn recover(
@@ -104,7 +157,7 @@ pub(crate) fn recover(
     assign: AssignJob,
     events: mpsc::UnboundedSender<Event>,
 ) -> Handle {
-    start(runtime, slot, assign, None, events)
+    start(runtime, slot, assign, None, events, None)
 }
 
 pub(crate) fn persist_lease(runtime: &Runtime, index: u32, lease_id: u64) -> anyhow::Result<()> {
@@ -127,6 +180,7 @@ fn start(
     assign: AssignJob,
     accepted: Option<(CapabilityToken, Launch)>,
     events: mpsc::UnboundedSender<Event>,
+    updates: Option<mpsc::Sender<ProgressUpdate>>,
 ) -> Handle {
     let kube = runtime.kube.as_ref();
     let initialized =
@@ -184,21 +238,36 @@ fn start(
     };
     let control = cancel.clone();
     let notifications = events.clone();
-    let worker = tokio::spawn(async move {
-        if !initialized {
+    // Keep the two executors in separate task types. Otherwise the larger
+    // combined future can exhaust Tokio's stack when polled in debug builds.
+    let worker = if !initialized {
+        tokio::spawn(async move {
             tracing::error!(
                 slot,
                 "could not persist Kubernetes assignment; draining worker"
             );
             let _ = notifications.send(Event::Drain);
-            return runner::Disposition::not_committed(
-                JobOutcome::Badhost,
-                "assignment_persistence",
-            );
-        }
-        job.run(assign.buildinfo, control, sysrq_rx, notifications)
-            .await
-    });
+            runner::Disposition::not_committed(JobOutcome::Badhost, "assignment_persistence")
+        })
+    } else if let Some(task) = assign.yocto_task {
+        tokio::spawn(async move {
+            let progress = updates.map(|updates| Progress {
+                slot,
+                job_id: job.id,
+                attempt: job.attempt,
+                units: task.units.clone(),
+                lease: job.lease.clone(),
+                cancel: job.cancel.clone(),
+                updates,
+            });
+            job.run_yocto(task, control, notifications, progress).await
+        })
+    } else {
+        tokio::spawn(async move {
+            job.run(assign.buildinfo, control, sysrq_rx, notifications)
+                .await
+        })
+    };
     tokio::spawn(async move {
         let diagnostic = match worker.await {
             Ok(runner::Disposition::Finished(outcome, publication)) => {
