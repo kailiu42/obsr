@@ -5,6 +5,9 @@ import { readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import {
+  buildUnits, emptyUnits, nextUnitPage, progressObserver, selectInstalled, showAllUnits,
+} from "./workflow-browser-observation.mjs";
 
 const settingsPath = process.argv[2];
 const settings = JSON.parse(await readFile(settingsPath, "utf8"));
@@ -17,6 +20,7 @@ const [project, repo, arch] = scope.map(encodeURIComponent);
 const origin = new URL(settings.web_url);
 const targetUrl = new URL(`/projects/${project}/yocto-builds/${repo}/${arch}`, origin);
 const api = `/ui-api/v1/projects/${project}/yocto`;
+const planPath = `${api}/plans/${repo}/${arch}`;
 const leaf = settings.leaf;
 
 function remaining() {
@@ -32,16 +36,16 @@ async function eventually(label, observe) {
   throw new Error(`timed out observing ${label}`);
 }
 
-async function expectedGeneration() {
+async function readReceipt() {
   try {
-    return JSON.parse(await readFile(join(work, "generation.json"), "utf8"));
+    return JSON.parse(await readFile(join(work, "receipt.json"), "utf8"));
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
 }
 
-async function get(page, path) {
-  const response = await page.request.get(new URL(path, origin).href, {
+async function get(context, path) {
+  const response = await context.request.get(new URL(path, origin).href, {
     headers: { "cache-control": "no-cache" },
     timeout: remaining(),
     maxRedirects: 0,
@@ -54,89 +58,70 @@ async function get(page, path) {
   }
 }
 
-function leafLink(page) {
-  return page
-    .getByRole("table", { name: "Build units", exact: true })
-    .getByRole("link", { name: leaf, exact: true });
+function samePath(actual, expected) {
+  return actual.origin === expected.origin &&
+    decodeURIComponent(actual.pathname) === decodeURIComponent(expected.pathname);
 }
 
 async function seekLeaf(page) {
-  const next = page.getByRole("button", { name: "Next page", exact: true });
-  const all = page.getByRole("checkbox", { name: "Show all units", exact: true });
+  const next = nextUnitPage(page);
+  const all = showAllUnits(page);
   await all.check({ timeout: remaining() });
+  const table = buildUnits(page);
+  const link = table.getByRole("link", { name: leaf, exact: true });
   for (let index = 1; Date.now() < deadline; index++) {
     const pageNumber = page.getByText(`Page ${index}`, { exact: true });
     await expect(pageNumber).toBeVisible({ timeout: remaining() });
-    const table = page.getByRole("table", { name: "Build units", exact: true });
-    const empty = page.getByText("No units on this page.", { exact: true });
-    await expect(table.or(empty)).toBeVisible({ timeout: remaining() });
-    if (await leafLink(page).isVisible()) return leafLink(page);
+    await expect(table.or(emptyUnits(page))).toBeVisible({ timeout: remaining() });
+    if (await link.isVisible()) return link;
     if (!(await next.isEnabled())) break;
     await next.click({ timeout: remaining() });
   }
   throw new Error("leaf missing from the visible build units");
 }
 
-async function progress(page, done) {
-  if (!settings.changed) return [];
-  const samples = [];
-  let viewed;
-  let generation;
-  await eventually("changed build progress", async () => {
-    if (done()) return true;
-    generation ??= await expectedGeneration();
-    const snapshot = await get(page, `${api}/builds/${repo}/${arch}`);
-    if (
-      snapshot.generation <= settings.baseline_generation ||
-      (generation !== undefined && snapshot.generation !== generation)
-    ) return;
-    const planHeading = page.getByRole("heading", {
-      name: `Installed plan #${snapshot.plan_id}`,
-      exact: true,
-    });
-    if (!(await planHeading.isVisible())) return;
-    if (viewed !== snapshot.plan_id) {
-      await seekLeaf(page);
-      viewed = snapshot.plan_id;
+async function openLinkedTarget(page) {
+  const layer = encodeURIComponent(settings.layer);
+  const pkg = encodeURIComponent(leaf.split(":", 1)[0]);
+  await page.goto(new URL(`/package/show/${layer}/${pkg}`, origin).href, { timeout: remaining() });
+  const heading = page.getByRole("heading", { name: "Composition builds", exact: true });
+  const section = page.locator("section").filter({ has: heading });
+  await expect(heading).toBeVisible({ timeout: remaining() });
+  const target = `${settings.repository} / ${settings.arch}`;
+  const linkOptions = {
+    name: `${settings.composition} (${target})`, exact: true,
+  };
+  const link = section.getByRole("link", linkOptions);
+  for (let index = 1; Date.now() < deadline; index++) {
+    const pageNumber = section.getByText(new RegExp(` matches · Page ${index}$`));
+    const empty = section.getByText("No visible composition targets use this recipe.", { exact: true });
+    await expect(pageNumber.or(empty)).toBeVisible({ timeout: remaining() });
+    if (await link.isVisible()) {
+      const row = section.getByRole("row").filter({ has: page.getByRole("link", linkOptions) });
+      await expect(row.getByRole("cell", { name: target, exact: true }))
+        .toBeVisible({ timeout: remaining() });
+      await link.click({ timeout: remaining() });
+      await expect(page).toHaveURL((url) => samePath(url, targetUrl), { timeout: remaining() });
+      await expect(page.getByRole("heading", { name: target, exact: true }))
+        .toBeVisible({ timeout: remaining() });
+      return;
     }
-    const table = page.getByRole("table", { name: "Build units", exact: true });
-    for (const job of snapshot.jobs) {
-      const point = job.progress;
-      if (!point || (point.unit !== leaf && point.unit !== settings.image)) continue;
-      const row = table.getByRole("row").filter({
-        has: page.getByRole("link", { name: point.unit, exact: true }),
-      });
-      if (!(await row.getByRole("cell", {
-        name: `${point.completed} / ${point.total} tasks`, exact: true,
-      }).isVisible())) continue;
-      const sample = {
-        plan_id: snapshot.plan_id,
-        generation: snapshot.generation,
-        job_id: job.job_id,
-        attempt: job.attempt,
-        unit: point.unit,
-        completed: point.completed,
-        total: point.total,
-      };
-      if (!samples.some((previous) =>
-        previous.plan_id === sample.plan_id &&
-        previous.job_id === sample.job_id &&
-        previous.attempt === sample.attempt &&
-        previous.unit === sample.unit &&
-        previous.completed === sample.completed &&
-        previous.total === sample.total
-      )) samples.push(sample);
-    }
-  });
-  generation ??= await expectedGeneration();
-  return samples.filter((point) => point.generation === generation);
+    const next = section.getByRole("button", { name: "Next", exact: true });
+    if (!(await next.isEnabled())) break;
+    await next.click({ timeout: remaining() });
+  }
+  throw new Error("requested target missing from Layer composition builds");
 }
 
-async function attribution(context, page, generation) {
-  const link = await seekLeaf(page);
-  const href = await link.getAttribute("href", { timeout: remaining() });
-  const detail = await context.newPage();
-  await detail.goto(new URL(href, origin).href, { timeout: remaining() });
+async function attribution(detail, { id, generation }) {
+  await openLinkedTarget(detail);
+  await expect(detail.getByRole("heading", { name: `Installed plan #${id}`, exact: true }))
+    .toBeVisible({ timeout: remaining() });
+  await expect(detail.getByText(new RegExp(`^Generation ${generation} ·`)))
+    .toBeVisible({ timeout: remaining() });
+  await (await seekLeaf(detail)).click({ timeout: remaining() });
+  const unitUrl = new URL(`${targetUrl.pathname}/units/${encodeURIComponent(leaf)}`, origin);
+  await expect(detail).toHaveURL((url) => samePath(url, unitUrl), { timeout: remaining() });
   await expect(detail.getByRole("heading", { name: `Unit ${leaf}`, exact: true }))
     .toBeVisible({ timeout: remaining() });
   await expect(detail.getByText(`Installed plan generation ${generation}`, { exact: true }))
@@ -197,47 +182,36 @@ async function attribution(context, page, generation) {
   };
 }
 
-async function settle(page, generation) {
+async function settle(context, { id, generation, source_commit }) {
   return eventually("imported Yocto jobs", async () => {
-    const plan = await get(page, `${api}/plans/${repo}/${arch}`);
-    if (plan.generation < generation) return;
-    if (plan.generation !== generation || plan.failure) {
+    const plan = await get(context, planPath);
+    if (plan.id !== id || plan.generation !== generation || plan.failure) {
       throw new Error("installed plan was superseded or failed");
     }
-    const waves = plan.waves.filter((wave) => wave.generation === generation);
-    const jobs = [];
-    let dispatched = 0;
-    for (const wave of waves) {
-      if (
-        wave.retention !== "complete" ||
-        wave.dispatched_jobs == null ||
-        wave.dispatched_jobs !== wave.settled_jobs ||
-        wave.dispatched_jobs !== wave.jobs.length ||
-        wave.settled_units !== wave.total_units
-      ) return;
-      dispatched += wave.dispatched_jobs;
-      jobs.push(...wave.jobs.map(({ job_id, attempt, state }) => ({
-        plan_id: wave.plan_id, job_id, attempt, state,
-      })));
-    }
-    if (!dispatched) return;
-    if (jobs.some((job) => job.state !== "done")) {
+    const wave = plan.waves.find((wave) => wave.plan_id === id && wave.generation === generation);
+    if (
+      !wave || wave.retention !== "complete" || !wave.dispatched_jobs ||
+      wave.dispatched_jobs !== wave.settled_jobs ||
+      wave.dispatched_jobs !== wave.jobs.length ||
+      wave.settled_units !== wave.total_units
+    ) return;
+    if (wave.jobs.some((job) => job.state !== "done")) {
       throw new Error("build did not reach imported job state");
     }
-    const layer = plan.context.layers.find(({ project }) => project === settings.layer);
-    if (!layer) throw new Error("fixture layer is missing from the installed plan");
-    const unit = await get(page, `${api}/plans/${repo}/${arch}/units/${encodeURIComponent(leaf)}`);
+    const unit = await get(context, `${planPath}/units/${encodeURIComponent(leaf)}`);
     if (
-      unit.unit !== leaf || unit.layer !== layer.project || unit.commit !== layer.commit ||
+      unit.unit !== leaf || unit.layer !== settings.layer || unit.commit !== source_commit ||
       unit.recipe_path !== settings.recipe_path
     ) throw new Error("installed plan unit disagrees with its fixture source");
     return {
-      plan_id: plan.id,
-      generation: plan.generation,
-      source_commit: layer.commit,
+      plan_id: id,
+      generation,
+      source_commit,
       leaf_signature: unit.signature,
-      dispatched_jobs: dispatched,
-      jobs,
+      dispatched_jobs: wave.dispatched_jobs,
+      jobs: wave.jobs.map(({ job_id, attempt, state }) => ({
+        plan_id: id, job_id, attempt, state,
+      })),
     };
   });
 }
@@ -245,28 +219,41 @@ async function settle(page, generation) {
 const browser = await chromium.launch();
 try {
   const context = await browser.newContext({ storageState: settings.storage_state });
-  const overview = await context.newPage();
-  await overview.goto(targetUrl.href, { timeout: remaining() });
-  await expect(overview.getByRole("heading", { name: "Build units", exact: true }))
-    .toBeVisible({ timeout: remaining() });
-  await writeFile(join(work, "ready"), "", { flag: "wx" });
+  const progress = settings.changed && await progressObserver(async () => {
+    const page = await context.newPage();
+    await page.goto(targetUrl.href, { timeout: remaining() });
+    await expect(page.getByRole("heading", { name: "Build units", exact: true }))
+      .toBeVisible({ timeout: remaining() });
+    return page;
+  }, [leaf, settings.image], remaining);
+  if (progress) await writeFile(join(work, "ready"), "", { flag: "wx" });
 
-  // A different page keeps the real overview subscribed while attribution and
-  // signature/graph navigation happen. No synthetic events are injected.
+  let installed;
   let done = false;
   const collect = async () => {
-    const generation = await eventually("osc plan receipt", expectedGeneration);
-    const detailOverview = await context.newPage();
-    await detailOverview.goto(targetUrl.href, { timeout: remaining() });
-    await expect(detailOverview.getByText(new RegExp(`^Generation ${generation} ·`)))
-      .toBeVisible({ timeout: remaining() });
-    const detail = await attribution(context, detailOverview, generation);
-    await detailOverview.close();
-    const settled = await settle(overview, generation);
+    const receipt = await eventually("osc plan receipt", readReceipt);
+    installed = await eventually("installed plan for the submitted Git commit", async () =>
+      selectInstalled(await get(context, planPath), receipt, settings.layer)
+    );
+    const page = await context.newPage();
+    const detail = await attribution(page, installed);
+    await page.close();
+    const settled = await settle(context, installed);
     done = true;
     return { ...detail, settled };
   };
-  const [result, samples] = await Promise.all([collect(), progress(overview, () => done)]);
+  const [result] = await Promise.all([
+    collect(),
+    progress && eventually("changed build progress", async () => {
+      if (done) return true;
+      const snapshot = await get(context, `${api}/builds/${repo}/${arch}`);
+      if (snapshot.generation > settings.baseline_generation &&
+          (!installed || snapshot.plan_id === installed.id)) {
+        await progress.observe(snapshot);
+      }
+    }),
+  ]);
+  const samples = progress ? progress.samples(installed) : [];
   await writeFile(join(work, "browser.json"), JSON.stringify({ ...result, progress: samples }), {
     flag: "wx",
   });

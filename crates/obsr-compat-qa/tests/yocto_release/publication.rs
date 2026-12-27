@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -10,6 +11,7 @@ const MANIFEST: &str = "build-manifest.json";
 const CHECKSUMS: &str = "sha256sums";
 const SIGNATURE: &str = "sha256sums.asc";
 const LEAF: &str = "obsr-precise-leaf";
+const ROOTFS_MANIFEST_LIMIT: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +37,7 @@ pub(super) struct Release {
     pub(super) sdk_sha256: String,
     pub(super) image_origin: Origin,
     pub(super) sdk_origin: Origin,
+    rootfs: RootfsClosure,
     pub(super) packages: Vec<Package>,
     pub(super) indexes: BTreeMap<String, String>,
     pub(super) feed_generation: u64,
@@ -46,6 +49,14 @@ pub(super) struct Release {
     feed_files: BTreeMap<String, File>,
     index_signatures: BTreeMap<String, Signature>,
     index_members: BTreeMap<String, File>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootfsClosure {
+    image_path: String,
+    manifest_name: String,
+    contents: String,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +185,11 @@ impl Publication {
     fn verify_versions(&self, format: &str) -> Result<()> {
         let before = self.baseline.package_versions()?;
         let after = self.new.package_versions()?;
+        let before_rootfs = self.baseline.rootfs.verify_packages(format, &before)?;
+        let after_rootfs = self.new.rootfs.verify_packages(format, &after)?;
+        if let Some((arch, name)) = before_rootfs.difference(&after_rootfs).next() {
+            bail!("image package disappeared after the marker change: {arch}/{name}");
+        }
         let old_leaf = self.baseline.leaf()?;
         let new_leaf = self.new.leaf()?;
         ensure!(
@@ -200,13 +216,12 @@ impl Publication {
         }
         let mut upgraded_leaf = false;
         for (key, old) in &before {
-            let Some(new) = after.get(key) else {
-                ensure!(
-                    old.name != LEAF,
-                    "fixture package disappeared from new feed"
-                );
-                continue;
-            };
+            let new = after.get(key).with_context(|| {
+                format!(
+                    "feed package disappeared after the marker change: {}/{}",
+                    old.arch, old.name
+                )
+            })?;
             if old.version == new.version {
                 ensure!(
                     old.content_sha256 == new.content_sha256,
@@ -347,6 +362,89 @@ impl Publication {
 }
 
 type PackageVersions<'a> = BTreeMap<(&'a str, &'a str), &'a Package>;
+type InstalledPackages<'a> = BTreeSet<(Cow<'a, str>, &'a str)>;
+
+impl RootfsClosure {
+    fn verify_packages(
+        &self,
+        format: &str,
+        versions: &PackageVersions<'_>,
+    ) -> Result<InstalledPackages<'_>> {
+        ensure!(
+            !self.contents.is_empty()
+                && self.contents.len() <= ROOTFS_MANIFEST_LIMIT
+                && self
+                    .contents
+                    .bytes()
+                    .all(|byte| matches!(byte, b' '..=b'~' | b'\n' | b'\r' | b'\t')),
+            "invalid BitBake image manifest text"
+        );
+        let mut installed = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for line in self.contents.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let name = fields.next().context("missing image package name")?;
+            let arch = fields
+                .next()
+                .context("missing image package architecture")?;
+            ensure!(
+                package_token(name)
+                    && package_token(arch)
+                    && fields.next().is_some()
+                    && fields.next().is_none(),
+                "invalid package row in BitBake image manifest"
+            );
+            if !runtime_package(format, arch, name) {
+                continue;
+            }
+            // The RPM writer uses noarch for all and replaces hyphens in
+            // PACKAGE_ARCH. IPK retains the native control architecture.
+            let arch = match (format, arch) {
+                ("rpm", "all") => Cow::Borrowed("noarch"),
+                ("rpm", arch) if arch.contains('-') => Cow::Owned(arch.replace('-', "_")),
+                (_, arch) => Cow::Borrowed(arch),
+            };
+            ensure!(
+                versions.contains_key(&(arch.as_ref(), name)),
+                "feed omitted a package installed in the BitBake image: {arch}/{name}"
+            );
+            ensure!(
+                installed.insert((arch, name)),
+                "duplicate image package: {name}"
+            );
+            names.insert(name);
+        }
+        let managers: &[&str] = match format {
+            "rpm" => &["dnf", "rpm"],
+            "ipk" => &["opkg", "gnupg-gpg"],
+            _ => bail!("unknown feed format: {format}"),
+        };
+        for name in [
+            LEAF,
+            "obsr-release-trust",
+            "dropbear",
+            "packagegroup-core-ssh-dropbear",
+        ]
+        .into_iter()
+        .chain(managers.iter().copied())
+        {
+            ensure!(
+                names.contains(name),
+                "BitBake image manifest omitted essential package: {name}"
+            );
+        }
+        ensure!(
+            names.contains("kernel-image")
+                || names.iter().any(|name| {
+                    name.strip_prefix("kernel-image-")
+                        .and_then(|version| version.as_bytes().first())
+                        .is_some_and(u8::is_ascii_digit)
+                }),
+            "BitBake image manifest omitted essential package: kernel-image"
+        );
+        Ok(installed)
+    }
+}
 
 impl Release {
     pub(super) fn leaf(&self) -> Result<&Package> {
@@ -422,26 +520,37 @@ impl Release {
                 "manifest artifact did not match download: {path}"
             );
         }
-        for (kind, digest) in [("image", &self.image_sha256), ("sdk", &self.sdk_sha256)] {
-            ensure!(
-                self.artifacts.iter().any(|(path, artifact)| {
-                    artifact.file.sha256 == *digest
-                        && artifact.file.size > 0
-                        && (artifact.kind == kind
-                            || (kind == "image"
-                                && artifact.kind == "rootfs"
-                                && path.ends_with(".ext4")))
-                        && path.split_once('/').is_some_and(|(unit, _)| {
-                            unit == if kind == "image" {
-                                &self.image_origin.unit
-                            } else {
-                                &self.sdk_origin.unit
-                            }
-                        })
+        let rootfs = &self.rootfs;
+        let image = self
+            .artifacts
+            .get(&rootfs.image_path)
+            .context("missing signed image associated with the BitBake image manifest")?;
+        ensure!(
+            matches!(image.kind.as_str(), "image" | "rootfs")
+                && image.file.sha256 == self.image_sha256
+                && image.file.size > 0
+                && rootfs
+                    .image_path
+                    .split_once('/')
+                    .is_some_and(|(unit, _)| unit == self.image_origin.unit)
+                && rootfs.image_path.rsplit('/').next().is_some_and(|name| {
+                    name.strip_suffix(".ext4").is_some_and(|stem| {
+                        rootfs.manifest_name.strip_suffix(".manifest") == Some(stem)
+                    })
                 }),
-                "missing signed {kind} artifact"
-            );
-        }
+            "BitBake image manifest is not the versioned companion of the selected ext4"
+        );
+        ensure!(
+            self.artifacts.iter().any(|(path, artifact)| {
+                artifact.kind == "sdk"
+                    && artifact.file.sha256 == self.sdk_sha256
+                    && artifact.file.size > 0
+                    && path
+                        .split_once('/')
+                        .is_some_and(|(unit, _)| unit == self.sdk_origin.unit)
+            }),
+            "missing signed SDK artifact"
+        );
         ensure!(
             self.artifacts
                 .values()
@@ -459,9 +568,7 @@ impl Release {
             ensure!(
                 component(&package.arch)
                     && component(&package.name)
-                    && !package.name.ends_with("-dbg")
-                    && !package.name.ends_with("-src")
-                    && !matches!(package.arch.as_str(), "src" | "nosrc")
+                    && runtime_package(format, &package.arch, &package.name)
                     && !package.version.is_empty()
                     && !package.version.chars().any(char::is_whitespace)
                     && hex(&package.content_sha256, &[64])
@@ -642,6 +749,19 @@ fn component(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+fn package_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+._-".contains(&byte))
+}
+
+fn runtime_package(format: &str, arch: &str, name: &str) -> bool {
+    !(name.ends_with("-dbg")
+        || name.ends_with("-src")
+        || (format == "rpm" && (matches!(arch, "src" | "nosrc") || name == "gpg-pubkey")))
+}
+
 fn hex(value: &str, lengths: &[usize]) -> bool {
     lengths.contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -652,13 +772,22 @@ mod tests {
 
     const FINGERPRINT: &str = "0000000000000000000000000000000000000000";
     const ARCH: &str = "x86_64";
-    const INDEX: &str = "feed/x86_64/Packages";
-    const INDEX_GZIP: &str = "feed/x86_64/Packages.gz";
-    const INDEX_SIGNATURE: &str = "feed/x86_64/Packages.sig";
     const PACKAGE: &str = "feed/x86_64/obsr-precise-leaf.ipk";
     const IMAGE: &str = "image/images/qemux86-64/test.ext4";
     const SDK: &str = "sdk/sdk/test.sh";
     const SBOM: &str = "image/spdx/test.spdx.json";
+    const PACKAGES: &[(&str, &str)] = &[
+        (LEAF, ARCH),
+        ("obsr-release-trust", "all"),
+        ("dropbear", ARCH),
+        ("packagegroup-core-ssh-dropbear", "all"),
+        ("kernel-image-6.6.0", ARCH),
+        ("opkg", ARCH),
+        ("gnupg-gpg", ARCH),
+        ("busybox", ARCH),
+        ("busybox-syslog", ARCH),
+    ];
+    const FEED_ONLY: &str = "busybox-syslog";
 
     fn file(text: &str) -> File {
         File {
@@ -675,10 +804,60 @@ mod tests {
         }
     }
 
-    fn dummy_release(generation: u64, version: &str) -> Result<Release> {
-        let package = file(version);
-        let index = file(&format!("Package: {LEAF}\nVersion: {version}\n"));
-        let index_sig = file(&format!("signature for index {version}"));
+    fn dummy_release(
+        generation: u64,
+        version: &str,
+        feed_omission: Option<&str>,
+        rootfs_omission: Option<&str>,
+    ) -> Result<Release> {
+        use std::fmt::Write as _;
+
+        let mut contents = String::new();
+        let mut feed_files = BTreeMap::new();
+        let mut index_contents: BTreeMap<&str, String> = BTreeMap::new();
+        let mut packages = Vec::new();
+        for &(name, arch) in PACKAGES {
+            let version = if name == LEAF { version } else { "1.0-r0" };
+            if Some(name) != rootfs_omission && name != FEED_ONLY {
+                writeln!(contents, "{name} {arch} {version}")?;
+            }
+            if Some(name) == feed_omission {
+                continue;
+            }
+            let path = format!("feed/{arch}/{name}.ipk");
+            let package = file(&format!("{name} {version}"));
+            feed_files.insert(path.clone(), package.clone());
+            writeln!(
+                index_contents.entry(arch).or_default(),
+                "Package: {name}\nArchitecture: {arch}\nVersion: {version}\n"
+            )?;
+            packages.push(Package {
+                name: name.to_owned(),
+                arch: arch.to_owned(),
+                version: version.to_owned(),
+                path,
+                sha256: package.sha256.clone(),
+                size: package.size,
+                content_sha256: package.sha256,
+            });
+        }
+        let mut indexes = BTreeMap::new();
+        let mut index_signatures = BTreeMap::new();
+        let mut index_members = BTreeMap::new();
+        for (arch, index) in index_contents {
+            let index = file(&index);
+            let signature = file(&format!("signature for {}", index.sha256));
+            let compressed = format!("feed/{arch}/Packages.gz");
+            feed_files.insert(format!("feed/{arch}/Packages"), index.clone());
+            feed_files.insert(format!("feed/{arch}/Packages.sig"), signature.clone());
+            feed_files.insert(
+                compressed.clone(),
+                file(&format!("gzip for {}", index.sha256)),
+            );
+            indexes.insert(arch.to_owned(), index.sha256.clone());
+            index_signatures.insert(arch.to_owned(), signed(&index, &signature));
+            index_members.insert(compressed, index);
+        }
         let manifest = file(&format!("manifest {version}"));
         let image = file(&format!("image {version}"));
         let sdk = file(&format!("SDK {version}"));
@@ -688,12 +867,6 @@ mod tests {
             job: generation,
             attempt: 1,
         };
-        let feed_files = BTreeMap::from([
-            (INDEX.to_owned(), index.clone()),
-            (INDEX_GZIP.to_owned(), file(&format!("gzip for {version}"))),
-            (INDEX_SIGNATURE.to_owned(), index_sig.clone()),
-            (PACKAGE.to_owned(), package.clone()),
-        ]);
         let artifacts = [
             (IMAGE, "rootfs", image.clone()),
             (SDK, "sdk", sdk.clone()),
@@ -738,16 +911,13 @@ mod tests {
             sdk_sha256: sdk.sha256,
             image_origin: origin("image"),
             sdk_origin: origin("sdk"),
-            packages: vec![Package {
-                name: LEAF.to_owned(),
-                arch: ARCH.to_owned(),
-                version: version.to_owned(),
-                path: PACKAGE.to_owned(),
-                sha256: package.sha256.clone(),
-                size: package.size,
-                content_sha256: package.sha256,
-            }],
-            indexes: BTreeMap::from([(ARCH.to_owned(), index.sha256.clone())]),
+            rootfs: RootfsClosure {
+                image_path: IMAGE.to_owned(),
+                manifest_name: "test.manifest".to_owned(),
+                contents,
+            },
+            packages,
+            indexes,
             feed_generation: generation,
             manifest_sha256: manifest.sha256,
             manifest_signature,
@@ -755,8 +925,8 @@ mod tests {
             checksums,
             artifacts,
             feed_files,
-            index_signatures: BTreeMap::from([(ARCH.to_owned(), signed(&index, &index_sig))]),
-            index_members: BTreeMap::from([(INDEX_GZIP.to_owned(), index)]),
+            index_signatures,
+            index_members,
         })
     }
 
@@ -787,8 +957,14 @@ mod tests {
     }
 
     fn fixture() -> Result<Publication> {
-        let baseline = dummy_release(1, "1.0-r0")?;
-        let new = dummy_release(3, "1.0-r1")?;
+        publication_with_new(dummy_release(3, "1.0-r1", None, None)?)
+    }
+
+    fn publication_with_new(new: Release) -> Result<Publication> {
+        publication(dummy_release(1, "1.0-r0", None, None)?, new)
+    }
+
+    fn publication(baseline: Release, new: Release) -> Result<Publication> {
         let carry = file("new manifest with old feed").sha256;
         let samples = vec![
             stable(Phase::BeforeClosure, &baseline, &baseline.manifest_sha256)?,
@@ -858,6 +1034,79 @@ mod tests {
             .verify("ipk")
             .expect_err("unindexed downloaded package");
         assert!(format!("{error:#}").contains("unindexed package"));
+        Ok(())
+    }
+
+    #[test]
+    fn e11_rejects_joint_publication_omission_of_an_installed_package() -> Result<()> {
+        let evidence = publication(
+            dummy_release(1, "1.0-r0", Some("busybox"), None)?,
+            dummy_release(3, "1.0-r1", Some("busybox"), None)?,
+        )?;
+        let error = evidence
+            .verify("ipk")
+            .expect_err("missing installed package");
+        assert!(
+            format!("{error:#}")
+                .contains("feed omitted a package installed in the BitBake image: x86_64/busybox")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn e11_rejects_loss_from_both_new_rootfs_and_feed() -> Result<()> {
+        let evidence = publication_with_new(dummy_release(
+            3,
+            "1.0-r1",
+            Some("busybox"),
+            Some("busybox"),
+        )?)?;
+        let error = evidence.verify("ipk").expect_err("lost baseline package");
+        assert!(format!("{error:#}").contains("image package disappeared after the marker change"));
+        Ok(())
+    }
+
+    #[test]
+    fn e11_rejects_loss_of_a_published_package_outside_the_image() -> Result<()> {
+        let evidence = publication_with_new(dummy_release(3, "1.0-r1", Some(FEED_ONLY), None)?)?;
+        let error = evidence.verify("ipk").expect_err("lost feed-only package");
+        assert!(format!("{error:#}").contains("feed package disappeared after the marker change"));
+        Ok(())
+    }
+
+    #[test]
+    fn e11_rejects_incomplete_baseline_even_when_its_feed_agrees() -> Result<()> {
+        let trust = "obsr-release-trust";
+        let evidence = publication(
+            dummy_release(1, "1.0-r0", Some(trust), Some(trust))?,
+            dummy_release(3, "1.0-r1", None, None)?,
+        )?;
+        let error = evidence.verify("ipk").expect_err("missing fixture trust");
+        assert!(format!("{error:#}").contains("omitted essential package: obsr-release-trust"));
+        Ok(())
+    }
+
+    #[test]
+    fn e11_rejects_manifest_from_a_different_image() -> Result<()> {
+        let mut evidence = fixture()?;
+        evidence.new.rootfs.manifest_name = "different.manifest".to_owned();
+        let error = evidence.verify("ipk").expect_err("wrong image manifest");
+        assert!(format!("{error:#}").contains("not the versioned companion of the selected ext4"));
+        Ok(())
+    }
+
+    #[test]
+    fn e11_rejects_ipk_package_with_a_different_native_architecture() -> Result<()> {
+        let mut evidence = fixture()?;
+        evidence.new.rootfs.contents = evidence
+            .new
+            .rootfs
+            .contents
+            .replace("obsr-release-trust all ", "obsr-release-trust noarch ");
+        let error = evidence.verify("ipk").expect_err("wrong IPK architecture");
+        assert!(format!("{error:#}").contains(
+            "feed omitted a package installed in the BitBake image: noarch/obsr-release-trust"
+        ));
         Ok(())
     }
 

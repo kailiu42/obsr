@@ -109,8 +109,10 @@ guest() {
 
 # Restrict transport output before interpreting the projection. Guest commands
 # send tool logs to stderr, separate from the fixed fields on stdout.
-guest "$format" "$arch" "${url%/}" "$index_sha256" 2>/dev/null <<'GUEST' \
-    | head -c 8193 >"$work/upgrade.txt" || fail 'guest feed upgrade or index trust check failed'
+guest_helpers=$(dirname -- "${BASH_SOURCE[0]}")
+{
+    cat -- "$guest_helpers/upgrade-index.sh" || exit
+    cat <<'GUEST'
 set -eu
 umask 077
 export LC_ALL=C
@@ -130,8 +132,7 @@ test -s "$key"
 boot_before=$(cat /proc/sys/kernel/random/boot_id)
 
 check_index() {
-    index_hash=$(sha256sum <"$1")
-    test "${index_hash%% *}" = "$expected_index"
+    index_hash=$(verified_index_sha256 "$1" "$expected_index")
 }
 
 case "$format" in
@@ -224,6 +225,8 @@ test "$boot_before" = "$boot_after"
 printf '%s\n' "$(uname -m)" "$boot_before" "$before" "$before_marker" \
     "$boot_after" "$after" "$after_marker" "$index_hash" >&3
 GUEST
+} | guest "$format" "$arch" "${url%/}" "$index_sha256" 2>/dev/null \
+    | head -c 8193 >"$work/upgrade.txt" || fail 'guest feed upgrade or index trust check failed'
 
 mapfile -t upgrade <"$work/upgrade.txt"
 [[ ${#upgrade[@]} == 8 && $(wc -c <"$work/upgrade.txt") -lt 8193 ]] \

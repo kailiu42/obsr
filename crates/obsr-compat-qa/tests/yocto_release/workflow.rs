@@ -57,7 +57,7 @@ struct Cli {
 struct Plan {
     repository: String,
     arch: String,
-    generation: u64,
+    requested_generation: u64,
     state: String,
 }
 
@@ -257,9 +257,9 @@ impl Cli {
             ensure!(
                 plan.repository == workflow.repository
                     && plan.arch == workflow.arch
-                    && plan.generation == generation
+                    && (1..=generation).contains(&plan.requested_generation)
                     && plan.state == "complete",
-                "osc yocto plan --wait did not complete for the observed target generation"
+                "osc yocto plan --wait did not complete at or beyond the requested generation"
             );
         }
         ensure!(
@@ -310,12 +310,13 @@ impl Build {
             // The public wave inventory shows the latest attempt; do not let a retry
             // hide earlier compile starts from the incremental assertion.
             ensure!(
-                job.plan_id > 0
+                job.plan_id == self.plan_id
                     && job.job_id > 0
                     && job.attempt == 1
                     && job.state == "done"
                     && jobs.insert((job.plan_id, job.job_id, job.attempt)),
-                "generation {generation}: dispatched job did not import, retried or was duplicated"
+                "generation {generation}: dispatched job was from another plan, did not import, \
+                 retried or was duplicated"
             );
         }
         let mut leaf_compiled = false;
@@ -495,13 +496,14 @@ mod tests {
         };
         let plan = |generation| {
             json!({
-                "repository": "images", "arch": "x86_64", "generation": generation, "state": "complete",
+                "repository": "images", "arch": "x86_64", "requested_generation": generation,
+                "state": "complete",
             })
         };
         let point = |completed| {
             json!({
                 "plan_id": 26, "job_id": 19, "attempt": 1, "unit": "leaf",
-                "generation": 7, "completed": completed, "total": 12,
+                "generation": 8, "completed": completed, "total": 12,
             })
         };
         let parent = "a".repeat(40);
@@ -515,24 +517,72 @@ mod tests {
             "backend": "kvm", "layer": "Layer", "leaf": "leaf", "image": "image",
             "recipe_path": "recipes/leaf/leaf.bb", "changed_path": "recipes/leaf/marker.inc",
             "baseline_commit": parent, "changed_commit": child, "changed_parents": [parent],
-            "baseline_generation": 6, "generation": 7,
+            "baseline_generation": 6, "generation": 8,
             "changed_files": [{ "status": "M", "path": "recipes/leaf/marker.inc" }],
             "before": capture(6, 25, 18, &parent, &old_signature, &old_task),
-            "after": capture(7, 26, 19, &child, &new_signature, &new_task),
+            "after": capture(8, 26, 19, &child, &new_signature, &new_task),
             "cli": {
                 "config_before_sha256": digest, "config_after_sha256": digest,
                 "baseline_sync": "idle", "changed_sync": "idle",
-                "before_plan": plan(6), "after_plan": plan(7),
+                "before_plan": plan(6), "after_plan": plan(8),
                 "root": "leaf", "direct_causes": 1, "compile_diff_sha256": digest,
             },
             "browser": {
                 "before": attribution(6, &parent, &old_signature, "Not recorded"),
-                "after": attribution(7, &child, &new_signature, "leaf"),
+                "after": attribution(8, &child, &new_signature, "leaf"),
                 "compile_diff_sha256": digest,
                 "graph": { "dependency": "zlib", "expanded_dependency": "libc" },
                 "progress": [point(3), point(6)],
             },
         }))?)
+    }
+
+    #[test]
+    fn workflow_accepts_newer_installed_generations_for_the_submitted_commits() -> Result<()> {
+        let mut workflow = fixture()?;
+        workflow.cli.before_plan.requested_generation = 5;
+        workflow.cli.after_plan.requested_generation = 7;
+        workflow.verify()?;
+
+        workflow.cli.after_plan.requested_generation = workflow.generation + 1;
+        let error = workflow
+            .verify()
+            .expect_err("older installed plan accepted");
+        assert!(error.to_string().contains("requested generation"));
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_rejects_a_newer_installed_generation_for_another_commit() -> Result<()> {
+        let mut workflow = fixture()?;
+        workflow.cli.after_plan.requested_generation = 7;
+        workflow.after.source_commit = "c".repeat(40);
+        workflow
+            .browser
+            .after
+            .source_commit
+            .clone_from(&workflow.after.source_commit);
+        let error = workflow.verify().expect_err("wrong source commit accepted");
+        assert!(error.to_string().contains("installed source generation"));
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_rejects_correlated_attempts_from_a_different_plan() -> Result<()> {
+        let mut workflow = fixture()?;
+        let prior_plan = workflow.before.plan_id;
+        workflow.after.jobs[0].plan_id = prior_plan;
+        workflow.after.attempts[0].plan_id = prior_plan;
+        for point in &mut workflow.browser.progress {
+            point.plan_id = prior_plan;
+        }
+        let error = workflow.verify().expect_err("wrong dispatch plan accepted");
+        assert!(
+            error
+                .to_string()
+                .contains("dispatched job was from another plan")
+        );
+        Ok(())
     }
 
     #[test]

@@ -157,7 +157,7 @@ class Collector:
         return sync.get("state"), {
             "repository": target.get("repository"),
             "arch": target.get("arch"),
-            "generation": int(target.attrib["generation"]),
+            "requested_generation": int(target.attrib["generation"]),
             "state": plan.get("state"),
         }
 
@@ -217,10 +217,10 @@ class Collector:
         require(
             root.tag == "yoctoplans" and len(targets) == 1
             and all(targets[0].get(key) == value for key, value in {
-                "repository": self.repo, "arch": self.arch, "requested": expected,
+                "repository": self.repo, "arch": self.arch,
                 "installed": expected, "id": str(build["plan_id"]), "phase": "idle",
             }.items()),
-            "public logs and results are not from the observed installed plan",
+            "public target no longer reports the observed installed plan",
         )
 
     def public_results(self, stage, build):
@@ -303,11 +303,11 @@ class Collector:
         baseline = self.git("baseline-head", "rev-parse", "--verify", "HEAD").decode().strip()
         cli = {"config_before_sha256": self.config("before")}
         cli["baseline_sync"], cli["before_plan"] = self.sync_and_plan("before")
-        baseline_generation = cli["before_plan"]["generation"]
-        with Browser(self, "before", baseline_generation) as browser:
-            browser.generation(baseline_generation)
+        with Browser(self, "before", None) as browser:
+            browser.receipt(cli["before_plan"], baseline)
             before_view = browser.result()
         before = self.build("before", before_view, baseline)
+        baseline_generation = before["generation"]
         self.run("pre-change", [
             self.settings["pre_change"], "--request", str(self.work / "before-attempts-request.json"),
         ], self.work / "pre-change.stdout")
@@ -316,23 +316,25 @@ class Collector:
             browser.ready()
             changed, parents, files = self.submit(baseline)
             cli["changed_sync"], cli["after_plan"] = self.sync_and_plan("after")
-            generation = cli["after_plan"]["generation"]
-            browser.generation(generation)
-            why = self.cli_xml("why", "why", self.project, self.repo, self.arch, self.leaf)
-            diff = self.cli_xml(
-                "compile-why", "why", self.project, self.repo, self.arch, self.leaf,
-                "--task", "do_compile",
-            )
-            require(why.tag == "why" and why.findtext("root") == self.leaf and why.findall("direct"),
-                    "osc why did not attribute the change to the fixture leaf")
-            require(diff.tag == "sigdiff" and diff.text and diff.text.strip(),
-                    "osc why --task returned no signature difference")
-            cli.update(
-                root=why.findtext("root"),
-                direct_causes=len(why.findall("direct")),
-                compile_diff_sha256=sha256(diff.text.strip().encode()),
-            )
+            browser.receipt(cli["after_plan"], changed)
             after_view = browser.result()
+        installed = after_view["settled"]
+        self.check_installed("before-why", installed)
+        why = self.cli_xml("why", "why", self.project, self.repo, self.arch, self.leaf)
+        diff = self.cli_xml(
+            "compile-why", "why", self.project, self.repo, self.arch, self.leaf,
+            "--task", "do_compile",
+        )
+        self.check_installed("after-why", installed)
+        require(why.tag == "why" and why.findtext("root") == self.leaf and why.findall("direct"),
+                "osc why did not attribute the change to the fixture leaf")
+        require(diff.tag == "sigdiff" and diff.text and diff.text.strip(),
+                "osc why --task returned no signature difference")
+        cli.update(
+            root=why.findtext("root"),
+            direct_causes=len(why.findall("direct")),
+            compile_diff_sha256=sha256(diff.text.strip().encode()),
+        )
         cli["config_after_sha256"] = self.config("after")
         after = self.build("after", after_view, changed)
 
@@ -345,7 +347,7 @@ class Collector:
             "baseline_commit": baseline,
             "changed_commit": changed,
             "baseline_generation": baseline_generation,
-            "generation": generation,
+            "generation": after["generation"],
             "changed_parents": parents,
             "changed_files": files,
             "before": before,
@@ -402,10 +404,13 @@ class Browser:
             time.sleep(0.25)
         raise CaptureError("live browser never reached the installed plan UI")
 
-    def generation(self, generation):
-        path = self.directory / "generation.tmp"
-        write_json(path, generation)
-        path.rename(self.directory / "generation.json")
+    def receipt(self, plan, source_commit):
+        path = self.directory / "receipt.tmp"
+        write_json(path, {
+            "requested_generation": plan["requested_generation"],
+            "source_commit": source_commit,
+        })
+        path.rename(self.directory / "receipt.json")
 
     def result(self):
         require(self.process.wait(timeout=self.timeout) == 0,
