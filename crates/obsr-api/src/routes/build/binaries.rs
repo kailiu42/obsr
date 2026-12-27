@@ -34,7 +34,7 @@ use crate::{
     build::{
         access::{
             package_file_visible, package_filter, package_source_access, source_package,
-            visible_file,
+            visible_file, yocto_package_files,
         },
         reads,
     },
@@ -170,9 +170,22 @@ pub(crate) async fn list(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let (target, package) = ListPath::parse(path)?;
+    let selection = cpio_selection(raw.as_deref());
+    if let Some(package) = &package
+        && matches!(selection, Ok(None))
+        && let Some(files) = yocto_package_files(&state, &principal, &target, package).await?
+    {
+        return backend_response(&BinaryList {
+            package: None,
+            binaries: files
+                .into_iter()
+                .map(|file| binary_metadata(file.filename, file.size, file.mtime))
+                .collect(),
+        });
+    }
     let (access, id, selection) =
         ArtifactAccess::authorize(&state, &subject, &target, package.as_ref(), |scope| {
-            let selection = cpio_selection(raw.as_deref())?;
+            let selection = selection?;
             if selection.is_some() {
                 scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
             }
@@ -367,6 +380,7 @@ fn binary_metadata(filename: FileName, size: u64, mtime: OffsetDateTime) -> Bina
 pub(super) async fn download(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<FilePath>, PathRejection>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
@@ -378,6 +392,7 @@ pub(super) async fn download(
         return super::buildinfo::get(
             State(state),
             Extension(subject),
+            Extension(principal),
             path.map(|Path(file)| {
                 Path(ListPath {
                     project: file.project,

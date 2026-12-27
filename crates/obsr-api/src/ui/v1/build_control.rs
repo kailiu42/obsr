@@ -7,12 +7,13 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use obsr_backend::BuildControlAction;
 use obsr_model::types::{Arch, MultibuildName, ProjectName, RepoName};
 use serde::{Deserialize, Deserializer, de};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use super::rebuild::{RebuildRequest, prepare_rebuild};
+use super::rebuild::{RebuildRequest, prepare_selection};
 use crate::{
     app::AppState,
     auth::Principal,
@@ -64,13 +65,7 @@ fn deserialize_filters<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(FiltersVisitor)
 }
 
-enum Command {
-    Abort,
-    Restart,
-    Wipe,
-}
-
-/// Cancel only the selected package's running attempts, leaving queued builds alone.
+/// Cancel the selected package's running attempts or the Yocto job containing the selected unit.
 #[utoipa::path(
     post, path = "/ui-api/v1/projects/{project}/packages/{package}/abortbuild",
     operation_id = "abortPackageBuild",
@@ -78,7 +73,7 @@ enum Command {
     params(("project" = String, Path), ("package" = String, Path, description = "Exact package or multibuild flavor"), ("X-CSRF-Token" = String, Header)),
     request_body = PackageBuildControlRequest,
     responses(
-        (status = 202, description = "Cancellation accepted; it may not have completed. No running attempt is a successful no-op."),
+        (status = 202, description = "Cancellation accepted; it may not have completed. No matching attempt is a successful no-op. For Yocto, cancellation applies to the entire job containing the selected unit."),
         (status = 400, description = "Invalid request or unknown architecture", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 401, description = "Session required", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 403, description = "Build command or CSRF authorization failed", body = Problem<'_>, content_type = "application/problem+json"),
@@ -98,7 +93,7 @@ async fn abort_package_build(
         project,
         package,
         request,
-        Command::Abort,
+        BuildControlAction::Abort,
     )
     .await
 }
@@ -131,7 +126,7 @@ async fn restart_package_build(
         project,
         package,
         request,
-        Command::Restart,
+        BuildControlAction::Restart,
     )
     .await
 }
@@ -158,7 +153,15 @@ async fn wipe_package_binaries(
     Path((project, package)): Path<(ProjectName, MultibuildName)>,
     Json(RequestBody(request)): Json<RequestBody>,
 ) -> Result<StatusCode, UiError> {
-    apply(&state, &principal, project, package, request, Command::Wipe).await
+    apply(
+        &state,
+        &principal,
+        project,
+        package,
+        request,
+        BuildControlAction::Wipe,
+    )
+    .await
 }
 
 async fn apply(
@@ -167,16 +170,19 @@ async fn apply(
     project: ProjectName,
     package: MultibuildName,
     request: PackageBuildControlRequest,
-    command: Command,
+    action: BuildControlAction,
 ) -> Result<StatusCode, UiError> {
     let subject = state.authz.subject(principal).await?;
     let selection = RebuildRequest::single_package(package, request.repository, request.arch);
-    let (_, query) = prepare_rebuild(state, &subject, project, selection).await?;
+    let (_, query, composition) =
+        prepare_selection(state, &subject, project, selection, action).await?;
     let control = commands(state)?;
-    match command {
-        Command::Abort => control.abort_running(&query).await,
-        Command::Restart => control.restart(&query).await,
-        Command::Wipe => control.wipe(&query).await,
+    match action {
+        BuildControlAction::Abort if composition => control.abort(&query).await,
+        BuildControlAction::Abort => control.abort_running(&query).await,
+        BuildControlAction::Restart => control.restart(&query).await,
+        BuildControlAction::Wipe => control.wipe(&query).await,
+        _ => unreachable!("not a package build command"),
     }
     .map_err(ApiError::from)?;
     events::results_changed(state, query.project.as_str()).await;

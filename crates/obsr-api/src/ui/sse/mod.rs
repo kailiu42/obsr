@@ -66,6 +66,7 @@ pub(super) fn passive(path: &str) -> bool {
     path.ends_with("/results/events")
         || path.ends_with("/log/events")
         || path.ends_with("/services/events")
+        || (path.ends_with("/events") && path.contains("/yocto/builds/"))
 }
 
 /// A single lazy PostgreSQL wakeup listener shared by a replica's service feeds.

@@ -10,6 +10,7 @@ mod reads;
 pub(crate) mod target;
 mod uploads;
 mod workers;
+pub(crate) mod yocto;
 
 pub(crate) use buildinfo::buildinfo;
 pub use buildinfo::{BuildInfoError, BuildInfoReads};

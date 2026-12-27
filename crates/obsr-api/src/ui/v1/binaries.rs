@@ -8,6 +8,7 @@ use axum::{
 };
 use obsr_model::types::{Arch, FileName, MultibuildName, ProjectName, Prpa, RepoName};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -49,28 +50,26 @@ enum Access {
     Download,
 }
 
-impl BinaryPath {
-    async fn authorize(
-        self,
-        state: &AppState,
-        principal: &Principal,
-        access: Access,
-    ) -> Result<(Prpa, MultibuildName, bool), ApiError> {
-        let target = Prpa::new(self.project, self.repository, self.arch);
-        let subject = state.authz.subject(principal).await?;
-        let source = access::source_package(&self.package)?;
-        let scope = state
-            .authz
-            .package(&subject, target.project(), &source)
-            .await?;
-        if matches!(access, Access::Download) {
-            scope
-                .project()
-                .download_binaries(Some(target.repository()), Some(target.arch()))?;
-        }
-        check_target(state, scope.project().id(), &target).await?;
-        Ok((target, self.package, access::package_source_access(&scope)?))
+async fn authorize(
+    state: &AppState,
+    principal: &Principal,
+    target: &Prpa,
+    package: &MultibuildName,
+    access: Access,
+) -> Result<bool, ApiError> {
+    let subject = state.authz.subject(principal).await?;
+    let source = access::source_package(package)?;
+    let scope = state
+        .authz
+        .package(&subject, target.project(), &source)
+        .await?;
+    if matches!(access, Access::Download) {
+        scope
+            .project()
+            .download_binaries(Some(target.repository()), Some(target.arch()))?;
     }
+    check_target(state, scope.project().id(), target).await?;
+    access::package_source_access(&scope)
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -81,6 +80,16 @@ struct BuildBinary {
     size: u64,
     /// Modification time in Unix seconds.
     mtime: u64,
+}
+
+impl BuildBinary {
+    fn new(filename: FileName, size: u64, mtime: OffsetDateTime) -> Self {
+        Self {
+            filename,
+            size,
+            mtime: mtime.unix_timestamp().max(0) as u64,
+        }
+    }
 }
 
 fn is_artifact(name: &FileName) -> bool {
@@ -116,7 +125,18 @@ async fn list(
     Extension(principal): Extension<Principal>,
     Path(path): Path<BinaryPath>,
 ) -> Result<Json<Vec<BuildBinary>>, UiError> {
-    let (target, package, source_access) = path.authorize(&state, &principal, Access::List).await?;
+    let target = Prpa::new(path.project, path.repository, path.arch);
+    let package = path.package;
+    if let Some(files) = access::yocto_package_files(&state, &principal, &target, &package).await? {
+        return Ok(Json(
+            files
+                .into_iter()
+                .filter(|file| is_artifact(&file.filename))
+                .map(|file| BuildBinary::new(file.filename, file.size, file.mtime))
+                .collect(),
+        ));
+    }
+    let source_access = authorize(&state, &principal, &target, &package, Access::List).await?;
     let binaries = build::reads(&state)?
         .list_binaries(&target, &package)
         .await?;
@@ -126,11 +146,7 @@ async fn list(
             .into_iter()
             .map(|entry| entry.file)
             .filter(|file| is_artifact(&file.filename) && visible(file.filename.as_str()))
-            .map(|file| BuildBinary {
-                filename: file.filename,
-                size: file.size,
-                mtime: file.mtime.unix_timestamp().max(0) as u64,
-            })
+            .map(|file| BuildBinary::new(file.filename, file.size, file.mtime))
             .collect(),
     ))
 }
@@ -180,14 +196,8 @@ async fn download(
     if !is_artifact(&name) {
         return Err(invalid("filename").into());
     }
-    let (target, package, source_access) = BinaryPath {
-        project,
-        package,
-        repository,
-        arch,
-    }
-    .authorize(&state, &principal, Access::Download)
-    .await?;
+    let target = Prpa::new(project, repository, arch);
+    let source_access = authorize(&state, &principal, &target, &package, Access::Download).await?;
     if !access::package_file_visible(&state, &target, &package, name.as_str(), source_access)
         .await?
     {

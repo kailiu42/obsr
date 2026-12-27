@@ -23,6 +23,7 @@ pub(super) mod scmsync;
 pub(super) mod services;
 pub(super) mod sources;
 pub(super) mod yocto;
+pub(super) mod yocto_builds;
 pub(super) mod yocto_plans;
 
 /// PostgreSQL text cannot represent a NUL, including one escaped on the wire.

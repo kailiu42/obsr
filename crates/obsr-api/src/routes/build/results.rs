@@ -12,13 +12,17 @@ use axum::{
 use futures_util::{StreamExt, TryStreamExt, stream};
 use md5::{Digest, Md5 as Md5Hasher};
 use obsr_backend::ResultQuery;
-use obsr_db::source::{
-    packages::{PackageRepository, PgPackages},
-    projects::{PgProjects, ProjectError, ProjectRepository},
-    scm,
+use obsr_db::{
+    build::prpa_state::PackageStatus,
+    source::{
+        packages::{PackageRepository, PgPackages},
+        projects::{PgProjects, ProjectError, ProjectRepository},
+        scm,
+    },
+    yocto::views::{self, TargetStatus, UnitFilter},
 };
 use obsr_model::{
-    types::{Arch, Md5, MultibuildName, PackageCode, ProjectName, Prpa, RepoName},
+    types::{Arch, Md5, MultibuildName, PackageCode, ProjectName, Prpa, RepoName, RepoStateCode},
     xml::{
         self, BinaryList, BuildStatus, ResultList,
         result::{RepositoryResult, ResultEntry, ResultSummary, StatusCount},
@@ -32,8 +36,9 @@ use super::{
 };
 use crate::{
     app::AppState,
+    auth::Principal,
     authz::{Denial, Subject},
-    build::{BuildReads, access, reads},
+    build::{BuildReads, access, reads, yocto},
     error::ApiError,
     source::invalid,
     xml::BACKEND_XML_CONTENT_TYPE,
@@ -45,6 +50,7 @@ const READ_CONCURRENCY: usize = 8;
 pub(crate) async fn get(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<ProjectName>, PathRejection>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
@@ -61,8 +67,7 @@ pub(crate) async fn get(
         .map(|value| value.parse::<Md5>().map_err(|_| invalid("oldstate")))
         .transpose()?;
     let filter = Filter::new(project, &q)?;
-    let reads = reads(&state)?;
-    let current = filter.render(&state, project_id, reads).await?;
+    let (current, composition) = filter.render(&state, &principal, project_id).await?;
     let Some(oldstate) = oldstate.filter(|old| *old == current.state) else {
         return Ok(current.into_response());
     };
@@ -73,16 +78,26 @@ pub(crate) async fn get(
     let updated = tokio::select! {
         () = state.build_shutdown.cancelled() => None,
         () = tokio::time::sleep(OLDSTATE_WAIT) => None,
-        result = wait_for_change(&state, &subject, &filter, reads, &oldstate) => result?,
+        result = wait_for_change(&state, &subject, &principal, &filter, &oldstate) => result?,
     };
-    Ok(updated.unwrap_or(current).into_response())
+    let rendered = match updated {
+        Some(updated) => updated,
+        // A policy or plan change may not have published a scheduler wakeup.
+        // Never return an earlier authorized composition snapshot on timeout.
+        None if composition => {
+            let project_id = access::results(&state, &subject, &filter.backend.project).await?;
+            filter.render(&state, &principal, project_id).await?.0
+        }
+        None => current,
+    };
+    Ok(rendered.into_response())
 }
 
 async fn wait_for_change(
     state: &AppState,
     subject: &Subject,
+    principal: &Principal,
     filter: &Filter,
-    reads: &dyn BuildReads,
     oldstate: &Md5,
 ) -> Result<Option<Rendered>, ApiError> {
     let project = &filter.backend.project;
@@ -91,7 +106,7 @@ async fn wait_for_change(
         // Subscribe before reading again so a refresh during the initial read
         // or subscription setup cannot leave a matching oldstate asleep.
         let project_id = access::results(state, subject, project).await?;
-        let updated = filter.render(state, project_id, reads).await?;
+        let (updated, _) = filter.render(state, principal, project_id).await?;
         if updated.state != *oldstate {
             return Ok(Some(updated));
         }
@@ -142,6 +157,154 @@ impl Filter {
     }
 
     async fn render(
+        &self,
+        state: &AppState,
+        principal: &Principal,
+        project_id: i64,
+    ) -> Result<(Rendered, bool), ApiError> {
+        if let Some((mut tx, targets)) = yocto::result_targets(
+            state,
+            principal,
+            &self.backend.project,
+            &self.repositories,
+            &self.arches,
+        )
+        .await?
+        {
+            let result = self.composition(&mut tx, targets).await?;
+            tx.commit().await.map_err(ApiError::internal)?;
+            Ok((result, true))
+        } else {
+            let result = self
+                .render_ordinary(state, project_id, reads(state)?)
+                .await?;
+            Ok((result, false))
+        }
+    }
+
+    async fn composition(
+        &self,
+        conn: &mut PgConnection,
+        targets: Vec<TargetStatus>,
+    ) -> Result<Rendered, ApiError> {
+        if self.backend.lastbuild {
+            return Err(unsupported("Yocto lastbuild results"));
+        }
+        if self.views.binarylist {
+            return Err(unsupported("Yocto binarylist results"));
+        }
+        let mut results = Vec::with_capacity(targets.len());
+        let requested: BTreeSet<_> = self.backend.packages.iter().collect();
+        let mut found = BTreeSet::new();
+        for target in targets {
+            let mut entries = Vec::new();
+            let installed = target.installed.map(|plan| plan.id);
+            if let Some(plan) = installed {
+                if !self.expand_flavors && !requested.is_empty() {
+                    for &name in &requested {
+                        if let Some(row) = views::unit(conn, plan, name)
+                            .await
+                            .map_err(ApiError::internal)?
+                        {
+                            found.insert(name);
+                            self.push_unit(&mut entries, row.unit, row.status);
+                        }
+                    }
+                } else {
+                    let mut page = UnitFilter {
+                        status: None,
+                        root: None,
+                        after: None,
+                        limit: views::MAX_PAGE,
+                    };
+                    loop {
+                        let units = views::units(conn, plan, &page)
+                            .await
+                            .map_err(ApiError::internal)?
+                            .unwrap_or_default();
+                        let done = units.len() < page.limit as usize;
+                        if !done {
+                            page.after = units.last().map(|unit| unit.unit.clone());
+                        }
+                        for row in units {
+                            let exact = requested.get(&row.unit).copied();
+                            let base = row.unit.as_str().split_once(':').and_then(|(base, _)| {
+                                requested.iter().find(|name| name.as_str() == base).copied()
+                            });
+                            if let Some(name) = exact {
+                                found.insert(name);
+                            }
+                            if let Some(name) = base {
+                                found.insert(name);
+                            }
+                            if requested.is_empty() || exact.is_some() || base.is_some() {
+                                self.push_unit(&mut entries, row.unit, row.status);
+                            }
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                }
+            }
+            let checkpoint = target
+                .prpa
+                .filter(|row| installed.is_some() && row.plan_id == installed);
+            let (code, dirty, details) = checkpoint
+                .map_or((RepoStateCode::Unknown, None, None), |row| {
+                    (row.state, row.dirty.then_some(true), row.details)
+                });
+            results.push(RepositoryResult {
+                project: self.backend.project.clone(),
+                repository: target.repository,
+                arch: target.target.arch,
+                state: Some(code.clone()),
+                code: Some(code),
+                details,
+                dirty,
+                scm_sync: None,
+                scm_info: None,
+                entries,
+            });
+        }
+        if !results.is_empty() && found.len() < requested.len() {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "unknown_unit",
+                "Unit not found",
+            ));
+        }
+        let cursor = result_state(&results);
+        for result in &mut results {
+            self.views.finish(result, Vec::new());
+        }
+        Rendered::new(
+            ResultList {
+                results,
+                ..ResultList::default()
+            },
+            cursor,
+        )
+    }
+
+    fn push_unit(
+        &self,
+        entries: &mut Vec<ResultEntry>,
+        unit: MultibuildName,
+        status: Option<PackageStatus>,
+    ) {
+        let (code, details) = status.map_or((PackageCode::Unknown, None), |s| (s.code, s.details));
+        if matches_filter(&self.backend.codes, &code) {
+            entries.push(ResultEntry::Status(BuildStatus {
+                package: Some(unit),
+                code: Some(code),
+                details: details.into_iter().collect(),
+                ..BuildStatus::default()
+            }));
+        }
+    }
+
+    async fn render_ordinary(
         &self,
         state: &AppState,
         project_id: i64,
@@ -389,7 +552,6 @@ impl Views {
         if target.state.is_none() {
             target.state.clone_from(&target.code);
         }
-        let summary = self.summary.then(|| summarize(&target.entries));
         let binaries = if self.binarylist {
             let prpa = Prpa::new(
                 target.project.clone(),
@@ -411,6 +573,12 @@ impl Views {
         } else {
             Vec::new()
         };
+        self.finish(target, binaries);
+        Ok(())
+    }
+
+    fn finish(&self, target: &mut RepositoryResult, binaries: Vec<ResultEntry>) {
+        let summary = self.summary.then(|| summarize(&target.entries));
         if self.status {
             target
                 .entries
@@ -420,7 +588,6 @@ impl Views {
         }
         target.entries.extend(binaries);
         target.entries.extend(summary.map(ResultEntry::Summary));
-        Ok(())
     }
 }
 

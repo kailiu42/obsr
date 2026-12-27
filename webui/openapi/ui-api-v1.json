@@ -1885,7 +1885,7 @@
     },
     "/ui-api/v1/projects/{project}/packages/{package}/abortbuild": {
       "post": {
-        "summary": "Cancel only the selected package's running attempts, leaving queued builds alone.",
+        "summary": "Cancel the selected package's running attempts or the Yocto job containing the selected unit.",
         "operationId": "abortPackageBuild",
         "parameters": [
           {
@@ -1926,7 +1926,7 @@
         },
         "responses": {
           "202": {
-            "description": "Cancellation accepted; it may not have completed. No running attempt is a successful no-op."
+            "description": "Cancellation accepted; it may not have completed. No matching attempt is a successful no-op. For Yocto, cancellation applies to the entire job containing the selected unit."
           },
           "400": {
             "description": "Invalid request or unknown architecture",
@@ -5785,6 +5785,174 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}": {
+      "get": {
+        "operationId": "getYoctoBuild",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "plan",
+            "in": "query",
+            "description": "Plan ID; omit for the installed plan",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Target jobs, live progress and aggregate sstate counters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoBuildSnapshot"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target or plan not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}/events": {
+      "get": {
+        "summary": "Subscribe to lossy `snapshot` events containing a YoctoBuildSnapshot.",
+        "description": "Each event fully replaces the previous snapshot. Reconnect for a fresh\nsnapshot; the stream does not retain or replay individual progress reports.",
+        "operationId": "yoctoBuildEvents",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "plan",
+            "in": "query",
+            "description": "Plan ID; omit to follow the installed plan",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lossy snapshot events with YoctoBuildSnapshot JSON data",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target or plan not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
           {
             "sessionCookie": []
           }
@@ -10916,6 +11084,115 @@
           }
         }
       },
+      "YoctoBuildCache": {
+        "type": "object",
+        "required": ["hits", "queries", "ratio"],
+        "properties": {
+          "hits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ratio": {
+            "type": "number",
+            "format": "double",
+            "description": "Hits divided by queries, not an average of per-job ratios."
+          }
+        }
+      },
+      "YoctoBuildJob": {
+        "type": "object",
+        "required": ["job_id", "attempt", "state", "cancel_requested"],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "cancel_requested": {
+            "type": "boolean"
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "progress": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/YoctoBuildProgress",
+                "description": "Best-effort and only present for a live, uncancelled assignment."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoBuildProgress": {
+        "type": "object",
+        "required": ["unit", "sequence", "completed", "total"],
+        "properties": {
+          "completed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sequence": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unit": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoBuildSnapshot": {
+        "type": "object",
+        "required": ["plan_id", "generation", "dispatched", "jobs"],
+        "properties": {
+          "cache": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/YoctoBuildCache",
+                "description": "Null if no valid samples reported at least one cache query."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dispatched": {
+            "type": "boolean"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoBuildJob"
+            }
+          },
+          "plan_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "YoctoComposition": {
         "type": "object",
         "required": ["project", "repository", "arch", "unit"],
@@ -11193,7 +11470,8 @@
           "generation",
           "created_at",
           "context",
-          "root_groups"
+          "root_groups",
+          "waves"
         ],
         "properties": {
           "context": {
@@ -11236,6 +11514,12 @@
             },
             "propertyNames": {
               "type": "string"
+            }
+          },
+          "waves": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoPlanWave"
             }
           }
         }
@@ -11315,6 +11599,63 @@
           },
           "unit": {
             "type": "string"
+          }
+        }
+      },
+      "YoctoPlanWave": {
+        "type": "object",
+        "required": [
+          "plan_id",
+          "generation",
+          "retention",
+          "retained_jobs",
+          "settled_jobs",
+          "total_units",
+          "settled_units",
+          "jobs"
+        ],
+        "properties": {
+          "dispatched_jobs": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoWaveJob"
+            }
+          },
+          "plan_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "retained_jobs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "retention": {
+            "$ref": "#/components/schemas/YoctoWaveRetention"
+          },
+          "settled_jobs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "settled_units": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_units": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -11553,6 +11894,34 @@
             "type": ["string", "null"]
           }
         }
+      },
+      "YoctoWaveJob": {
+        "type": "object",
+        "required": ["job_id", "attempt", "state", "mode"],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "mode_reason": {
+            "type": ["string", "null"]
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoWaveRetention": {
+        "type": "string",
+        "enum": ["complete", "partially_pruned", "all_jobs_pruned", "unknown"]
       }
     },
     "responses": {
