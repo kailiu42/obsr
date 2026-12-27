@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     net::{SocketAddr, UdpSocket},
     sync::{Arc, Mutex},
@@ -28,6 +28,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::oneshot,
     task::JoinHandle,
     time,
 };
@@ -38,8 +39,10 @@ use crate::{
     catalog::SourceCatalog,
     config::Settings,
     controller::{self, Services},
-    job::{JobClient, JobConfig},
+    egress::Egress,
+    job::{EgressNetwork, JobClient, JobConfig},
     output::DiffLimits,
+    run_with_transfer,
     transfer::Transfer,
 };
 
@@ -50,6 +53,7 @@ const CORE: &str = "/api/v1/namespaces/sandbox";
 const KUBE_TOKEN: &str = "fixture-kubernetes";
 const INTERNAL_TOKEN: &str = "fixture-internal";
 const CACHE_TOKEN: &str = "fixture-cache";
+const EGRESS_TOKEN: &str = "fixture-egress";
 pub(crate) const WAIT: Duration = Duration::from_secs(8);
 pub(crate) const POLL: Duration = Duration::from_millis(15);
 
@@ -66,6 +70,9 @@ struct Cluster {
     created_jobs: Vec<String>,
     deleted: BTreeMap<String, usize>,
     cache: BTreeMap<String, Bytes>,
+    next_session: u64,
+    sessions: BTreeSet<u64>,
+    revoked_sessions: Vec<u64>,
 }
 
 pub(crate) struct Api {
@@ -115,6 +122,7 @@ impl Api {
             ("token", KUBE_TOKEN.as_bytes()),
             ("internal-token", INTERNAL_TOKEN.as_bytes()),
             ("cache-token", CACHE_TOKEN.as_bytes()),
+            ("egress-token", EGRESS_TOKEN.as_bytes()),
         ] {
             tokio::fs::write(account.path().join(file), bytes).await?;
         }
@@ -153,6 +161,14 @@ impl Api {
     }
 
     pub(crate) async fn services(&self, db: &Db) -> Result<Arc<Services>> {
+        self.build_services(db, false).await
+    }
+
+    pub(crate) async fn online_services(&self, db: &Db) -> Result<Arc<Services>> {
+        self.build_services(db, true).await
+    }
+
+    async fn build_services(&self, db: &Db, online: bool) -> Result<Arc<Services>> {
         let kube =
             obsr_kube::Client::from_projected_account(self.address, self.account.path(), |ns| {
                 ns == CONTROLLER_NAMESPACE
@@ -188,7 +204,10 @@ impl Api {
                 fetch_work_size: "1Gi".into(),
                 download_file_limit: 1 << 20,
                 download_total_limit: 1 << 20,
-                egress: None,
+                egress: online.then(|| EgressNetwork {
+                    service_address: self.address.ip(),
+                    service_name: "egress".into(),
+                }),
                 domain_size: "1Gi".into(),
                 cpu: "1".into(),
                 memory: "1Gi".into(),
@@ -211,6 +230,18 @@ impl Api {
         let download_cache = PlannerCacheClient::builder(&format!("https://{}", self.address))?
             .ca_pem(&self.ca)
             .build()?;
+        let egress = if online {
+            Some(Egress::for_test(
+                self.http()?,
+                format!("https://{}/", self.address).parse()?,
+                ServiceToken::new(self.account.path().join("egress-token")),
+                jobs.config(),
+                self.account.path().to_owned(),
+                String::from_utf8(self.ca.clone())?,
+            )?)
+        } else {
+            None
+        };
         let transfer = Arc::new(Transfer::new(
             source.clone(),
             cache.clone(),
@@ -223,7 +254,7 @@ impl Api {
             source,
             cache,
             download_cache,
-            egress: None,
+            egress,
             internal_credential,
             cache_credential,
             jobs,
@@ -235,25 +266,47 @@ impl Api {
     pub(crate) async fn run(&self, services: Arc<Services>) -> Result<Running> {
         let tcp = TcpListener::bind((self.address.ip(), 0)).await?;
         let address = tcp.local_addr()?;
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .tls_certs_only([reqwest::Certificate::from_pem(&self.ca)?])
-            .timeout(WAIT)
-            .build()?;
+        let http = self.http()?;
         let stop = CancellationToken::new();
-        let transfer = tokio::spawn(services.transfer.clone().serve(
-            tcp,
-            self.acceptor.clone(),
-            stop.clone(),
-        ));
-        let controller = tokio::spawn(controller::run(services, stop.clone()));
+        let (fail_transfer, failure) = oneshot::channel::<()>();
+        let serve = services
+            .transfer
+            .clone()
+            .serve(tcp, self.acceptor.clone(), stop.clone());
+        let server = async move {
+            tokio::select! {
+                result = serve => result,
+                result = failure => {
+                    result.context("fixture transfer failure sender dropped")?;
+                    anyhow::bail!("injected transfer server failure")
+                }
+            }
+        };
+        let shutdown = stop.clone();
+        let app = tokio::spawn(async move {
+            let work = controller::run(services, shutdown.clone());
+            run_with_transfer(&shutdown, server, work).await
+        });
         Ok(Running {
             stop,
-            transfer,
-            controller,
+            app,
+            fail_transfer: Some(fail_transfer),
             http,
             address,
         })
+    }
+
+    fn http(&self) -> Result<reqwest::Client> {
+        Ok(reqwest::Client::builder()
+            .no_proxy()
+            .tls_certs_only([reqwest::Certificate::from_pem(&self.ca)?])
+            .timeout(WAIT)
+            .build()?)
+    }
+
+    pub(crate) fn revoked_sessions(&self) -> Vec<u64> {
+        let state = self.state.lock().expect("fake API state");
+        state.revoked_sessions.clone()
     }
 
     pub(crate) fn seed_job(&self, job: Value, at_sweep: bool) {
@@ -357,8 +410,8 @@ impl Drop for Api {
 
 pub(crate) struct Running {
     stop: CancellationToken,
-    controller: JoinHandle<Result<()>>,
-    transfer: JoinHandle<Result<()>>,
+    app: JoinHandle<Result<()>>,
+    fail_transfer: Option<oneshot::Sender<()>>,
     http: reqwest::Client,
     address: SocketAddr,
 }
@@ -375,18 +428,28 @@ impl Running {
             .bearer_auth(ticket)
     }
 
-    pub(crate) async fn stop(mut self) -> Result<()> {
+    pub(crate) async fn stop(self) -> Result<()> {
         self.stop.cancel();
-        time::timeout(WAIT, &mut self.controller).await???;
-        time::timeout(WAIT, &mut self.transfer).await???;
-        Ok(())
+        self.wait().await
+    }
+
+    pub(crate) async fn fail_transfer(mut self) -> Result<()> {
+        self.fail_transfer
+            .take()
+            .context("fixture transfer failure already injected")?
+            .send(())
+            .map_err(|()| anyhow::anyhow!("fixture transfer server already exited"))?;
+        self.wait().await
+    }
+
+    pub(crate) async fn wait(mut self) -> Result<()> {
+        time::timeout(WAIT, &mut self.app).await??
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.controller.abort();
-        self.transfer.abort();
+        self.app.abort();
     }
 }
 
@@ -458,6 +521,35 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
         .await
         .expect("fixture request size");
     let mut state = state.lock().expect("fake API state");
+    if (parts.method == Method::POST && path == "/v1/fetch-sessions")
+        || (parts.method == Method::DELETE && path.starts_with("/v1/sessions/"))
+    {
+        if !authorized(&parts.headers, EGRESS_TOKEN) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if parts.method == Method::POST {
+            state.next_session += 1;
+            let session = state.next_session;
+            assert!(state.sessions.insert(session));
+            return (
+                StatusCode::CREATED,
+                Json(json!({
+                    "id": session.to_string(),
+                    "token": format!("{session:064x}"),
+                })),
+            )
+                .into_response();
+        }
+        let id = path
+            .trim_start_matches("/v1/sessions/")
+            .parse()
+            .expect("fixture session ID");
+        if !state.sessions.remove(&id) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        state.revoked_sessions.push(id);
+        return Json(json!({"origins": []})).into_response();
+    }
     if let Some(key) = path.strip_prefix("/v1/cache-plan/") {
         if !authorized(&parts.headers, CACHE_TOKEN) {
             return StatusCode::UNAUTHORIZED.into_response();
