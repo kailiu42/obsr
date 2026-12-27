@@ -3,7 +3,7 @@
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, HeaderValue, Method, header},
     response::Response,
 };
 use obsr_model::types::{Arch, FileName, MultibuildName, ProjectName, Prpa, RepoName};
@@ -18,7 +18,7 @@ use crate::{
     build::{self, access},
     error::ApiError,
     routes::build::{
-        binaries::{byte_range, package_content_type, stream_download},
+        binaries::{byte_range, package_content_type, stream_download, yocto_download},
         check_target,
     },
     source::invalid,
@@ -127,14 +127,18 @@ async fn list(
 ) -> Result<Json<Vec<BuildBinary>>, UiError> {
     let target = Prpa::new(path.project, path.repository, path.arch);
     let package = path.package;
-    if let Some(files) = access::yocto_package_files(&state, &principal, &target, &package).await? {
-        return Ok(Json(
-            files
-                .into_iter()
-                .filter(|file| is_artifact(&file.filename))
-                .map(|file| BuildBinary::new(file.filename, file.size, file.mtime))
-                .collect(),
-        ));
+    if let Some(mut files) =
+        access::yocto_package_files(&state, &principal, &target, &package).await?
+    {
+        let mut binaries = Vec::with_capacity(files.files.len());
+        for file in std::mem::take(&mut files.files) {
+            let mtime = files
+                .mtime(&state, &file)
+                .await?
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+            binaries.push(BuildBinary::new(file.filename, file.size, mtime));
+        }
+        return Ok(Json(binaries));
     }
     let source_access = authorize(&state, &principal, &target, &package, Access::List).await?;
     let binaries = build::reads(&state)?
@@ -191,22 +195,30 @@ async fn download(
         Arch,
         FileName,
     )>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response, UiError> {
     if !is_artifact(&name) {
         return Err(invalid("filename").into());
     }
     let target = Prpa::new(project, repository, arch);
-    let source_access = authorize(&state, &principal, &target, &package, Access::Download).await?;
-    if !access::package_file_visible(&state, &target, &package, name.as_str(), source_access)
-        .await?
+    let mut response = if let Some(files) =
+        access::yocto_package_files(&state, &principal, &target, &package).await?
     {
-        return Err(ApiError::missing().into());
-    }
-    let download = build::reads(&state)?
-        .open_binary(&target, &package, &name, byte_range(&headers))
-        .await?;
-    let mut response = stream_download(download, package_content_type(name.as_str()))?;
+        yocto_download(&state, &files, &name, &method, &headers).await?
+    } else {
+        let source_access =
+            authorize(&state, &principal, &target, &package, Access::Download).await?;
+        if !access::package_file_visible(&state, &target, &package, name.as_str(), source_access)
+            .await?
+        {
+            return Err(ApiError::missing().into());
+        }
+        let download = build::reads(&state)?
+            .open_binary(&target, &package, &name, byte_range(&headers))
+            .await?;
+        stream_download(download, package_content_type(name.as_str()))?
+    };
     let headers = response.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,

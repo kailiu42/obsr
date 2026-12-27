@@ -5,6 +5,7 @@ mod buildinfo;
 pub(crate) mod control;
 mod error;
 pub(crate) mod live;
+pub(crate) mod logs;
 mod published;
 mod reads;
 pub(crate) mod target;

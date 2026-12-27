@@ -57,7 +57,7 @@ obsr-db = { workspace = true, features = ["redis", "testing"] }
 rcgen.workspace = true
 roxmltree.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "process", "test-util"] }
 tonic.workspace = true
 tracing-subscriber.workspace = true
 wiremock.workspace = true

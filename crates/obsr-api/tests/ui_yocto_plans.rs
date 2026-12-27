@@ -595,7 +595,12 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
         "yocto_references_forbidden"
     );
     assert!(!denied.text().contains("Frozen"));
-    for path in [result_uri, exact_history, buildinfo] {
+    for path in [
+        result_uri,
+        exact_history,
+        buildinfo,
+        "/build/WithFrozen/standard/x86_64?view=status",
+    ] {
         api.call(Method::GET, path, Some(BOB), "")
             .await
             .assert_error(StatusCode::FORBIDDEN, "yocto_references_forbidden");

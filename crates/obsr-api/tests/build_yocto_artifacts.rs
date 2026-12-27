@@ -2,12 +2,19 @@
 pub mod support;
 pub use support::ui_session;
 
-use std::{num::NonZeroU16, time::Duration};
+#[path = "build_yocto_artifacts/logs.rs"]
+mod logs;
+
+#[path = "support/build_artifacts.rs"]
+pub mod build_artifacts;
+
+use std::{io::Write as _, num::NonZeroU16, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
+use obsr_backend::Backend;
 use obsr_db::{
     build::{SchedulerEpoch, Target},
     source::scm::{self, queue::PgScmQueue},
@@ -29,8 +36,14 @@ use obsr_model::{
     yocto::{YoctoPackageKind, YoctoPlanUnit},
 };
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256 as Hasher};
 use support::{ADMIN, BOB, SourceApi, TestResponse};
+use tempfile::NamedTempFile;
 use time::OffsetDateTime;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{header as has_header, method, path, query_param},
+};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const XML_TARGET: &str = "/build/Images/standard/x86_64";
@@ -216,8 +229,18 @@ async fn plan(api: &SourceApi, tool: &Value, core: &Value) -> (Target, i64) {
 
 async fn adopt(
     api: &SourceApi,
-    (target, plan): &(Target, i64),
+    target: &(Target, i64),
     job: i64,
+    sources: Value,
+    artifacts: &[(&str, &str, i64)],
+) {
+    adopt_attempt(api, target, (job, 1), sources, artifacts).await;
+}
+
+async fn adopt_attempt(
+    api: &SourceApi,
+    (target, plan): &(Target, i64),
+    (job, attempt): (i64, i32),
     sources: Value,
     artifacts: &[(&str, &str, i64)],
 ) {
@@ -226,11 +249,12 @@ async fn adopt(
     sqlx::query(
         "INSERT INTO yocto_history_provenance
          (repository_id, arch, job_id, attempt, adopted_at, finished_at, plan_id, plan_digest, config_rev, sources)
-         VALUES ($1, $2, $3, 1, $4, $5, $6, $7, 1, $8)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9)",
     )
     .bind(target.repository_id)
     .bind(target.arch.as_str())
     .bind(job)
+    .bind(attempt)
     .bind(adopted)
     .bind(OffsetDateTime::from_unix_timestamp(job).expect("finish time"))
     .bind(plan)
@@ -243,12 +267,13 @@ async fn adopt(
         sqlx::query(
             "INSERT INTO yocto_unit_history
              (repository_id, arch, job_id, attempt, unit, plan_id, expected_signature, status, adopted_at)
-             VALUES ($1, $2, $3, 1, $4, $5, $6, 'succeeded', $7)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'succeeded', $8)
              ON CONFLICT (job_id, attempt, unit) DO NOTHING",
         )
         .bind(target.repository_id)
         .bind(target.arch.as_str())
         .bind(job)
+        .bind(attempt)
         .bind(unit)
         .bind(plan)
         .bind(digest().as_str())
@@ -258,9 +283,10 @@ async fn adopt(
         .expect("record unit result");
         sqlx::query(
             "INSERT INTO yocto_import_artifacts (job_id, attempt, unit, path, sha256, size)
-             VALUES ($1, 1, $2, $3, $4, $5)",
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(job)
+        .bind(attempt)
         .bind(unit)
         .bind(path)
         .bind(digest().as_str())
@@ -398,6 +424,16 @@ async fn adopted_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_bac
         assert!(!denied.text().contains("disk.wic.zst"));
         assert!(!denied.text().contains("private.img"));
     }
+    for route in [
+        format!("{path}/private.img"),
+        format!("{path}?view=cpio"),
+        format!("{path}?view=binaryversions"),
+        format!("{UI_FLAVOR}/private.img"),
+    ] {
+        let denied = get(&api, &route).await;
+        denied.assert_status(StatusCode::FORBIDDEN);
+        assert_eq!(denied.headers[header::CACHE_CONTROL], "no-store");
+    }
     let history = get(&api, &format!("{path}/_history")).await;
     history.assert_backend_wire_xml(StatusCode::OK);
     support::xml::validate(&history.body, "buildhistory.xsd");
@@ -416,5 +452,240 @@ async fn adopted_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_bac
     let latest_visible = get(&api, &format!("{path}/_history?limit=1")).await;
     latest_visible.assert_backend_wire_xml(StatusCode::OK);
     assert_eq!(finished_at(&latest_visible), ["200"]);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
+    const IMAGE: &[u8] = b"\0disk";
+    const REPORT: &[u8] = &[b'x'; 600];
+    const SHARD: &str = "/v1/yocto/Images/standard/x86_64/image:qemux86/42/2/artifact";
+    const TOKEN: &str = "artifact-service";
+    const LAST_MODIFIED: &str = "Tue, 14 Nov 2023 22:13:20 GMT";
+
+    let shard = MockServer::start().await;
+    let mut token = NamedTempFile::new().expect("service token");
+    writeln!(token, "{TOKEN}").expect("write service token");
+    let api = SourceApi::configured(Some(&shard.uri()), |api, db| {
+        api.with_worker_components(Arc::new(
+            Backend::connect(db.clone(), token.path()).expect("build backend"),
+        ))
+    })
+    .await;
+    let tool = snapshot(&api, "Tool", "bitbake").await;
+    let core = snapshot(&api, "Core", "layer").await;
+    let target = plan(&api, &tool, &core).await;
+    let sources = json!({"bitbake":tool, "core":core, "layers":[]});
+    adopt(
+        &api,
+        &target,
+        42,
+        sources.clone(),
+        &[("image:qemux86", "disk.wic", 3)],
+    )
+    .await;
+    adopt_attempt(
+        &api,
+        &target,
+        (42, 2),
+        sources,
+        &[
+            ("image:qemux86", "disk.wic", IMAGE.len() as i64),
+            ("image:qemux86", "report.txt", REPORT.len() as i64),
+            ("image:qemux86", "nested/hidden.wic", 3),
+            ("image", "base.wic", 3),
+        ],
+    )
+    .await;
+    let image_digest = format!(
+        "{:x}",
+        axum::body::Bytes::copy_from_slice(&Hasher::digest(IMAGE))
+    );
+    let report_digest = format!(
+        "{:x}",
+        axum::body::Bytes::copy_from_slice(&Hasher::digest(REPORT))
+    );
+    for (name, digest) in [("disk.wic", &image_digest), ("report.txt", &report_digest)] {
+        sqlx::query(
+            "UPDATE yocto_import_artifacts SET sha256 = $1
+             WHERE job_id = 42 AND attempt = 2 AND unit = 'image:qemux86' AND path = $2",
+        )
+        .bind(digest)
+        .bind(name)
+        .execute(api.db().pool())
+        .await
+        .expect("set verified artifact digest");
+    }
+    let request = |verb, name, digest: &str| {
+        Mock::given(method(verb))
+            .and(path(SHARD))
+            .and(query_param("path", name))
+            .and(query_param("sha256", digest))
+            .and(has_header("authorization", format!("Bearer {TOKEN}")))
+    };
+    let etag = format!("\"{image_digest}\"");
+    let report_etag = format!("\"{report_digest}\"");
+    request("HEAD", "disk.wic", &image_digest)
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-length", "5")
+                .insert_header("last-modified", LAST_MODIFIED)
+                .insert_header("etag", etag.as_str()),
+        )
+        .expect(2)
+        .mount(&shard)
+        .await;
+    request("GET", "disk.wic", &image_digest)
+        .and(has_header("range", "bytes=1-3"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 1-3/5")
+                .insert_header("etag", etag.as_str())
+                .set_body_bytes(&IMAGE[1..4]),
+        )
+        .expect(2)
+        .mount(&shard)
+        .await;
+    request("GET", "disk.wic", &image_digest)
+        .and(has_header("range", "bytes=5-"))
+        .respond_with(ResponseTemplate::new(416).insert_header("content-range", "bytes */5"))
+        .expect(1)
+        .mount(&shard)
+        .await;
+    request("GET", "disk.wic", &image_digest)
+        .and(|req: &wiremock::Request| !req.headers.contains_key("range"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("last-modified", LAST_MODIFIED)
+                .insert_header("etag", etag.as_str())
+                .set_body_bytes(IMAGE),
+        )
+        .expect(4)
+        .mount(&shard)
+        .await;
+    request("GET", "report.txt", &report_digest)
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", report_etag.as_str())
+                .set_body_bytes(REPORT),
+        )
+        .expect(1)
+        .mount(&shard)
+        .await;
+
+    let flavor = format!("{XML_TARGET}/image:qemux86");
+    let cookie = api.session(BOB).await;
+    let build_request = |url: &str| {
+        Request::builder()
+            .uri(url)
+            .header(header::AUTHORIZATION, format!("Bearer {BOB}"))
+    };
+    for (prefix, ui) in [(flavor.as_str(), false), (UI_FLAVOR, true)] {
+        let path = format!("{prefix}/disk.wic");
+        let request = || {
+            if ui {
+                Request::builder()
+                    .uri(&path)
+                    .header(header::COOKIE, &cookie)
+            } else {
+                build_request(&path)
+            }
+        };
+        let head = api
+            .send(request().method(Method::HEAD).body(Body::empty()).unwrap())
+            .await;
+        head.assert_status(StatusCode::OK);
+        assert!(head.body.is_empty());
+        assert_eq!(head.headers[header::CONTENT_LENGTH], "5");
+        assert_eq!(head.headers[header::LAST_MODIFIED], LAST_MODIFIED);
+        assert_eq!(head.headers[header::ETAG], etag.as_str());
+
+        let full = api.send(request().body(Body::empty()).unwrap()).await;
+        full.assert_status(StatusCode::OK);
+        assert_eq!(full.headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(full.headers[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(full.headers[header::ETAG], etag.as_str());
+        assert_eq!(&full.body[..], IMAGE);
+        let range = api
+            .send(
+                request()
+                    .header(header::RANGE, "bytes=1-3")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        range.assert_status(StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range.headers[header::CONTENT_RANGE], "bytes 1-3/5");
+        assert_eq!(range.headers[header::CONTENT_LENGTH], "3");
+        assert_eq!(&range.body[..], &IMAGE[1..4]);
+    }
+    let unsatisfied = api
+        .send(
+            build_request(&format!("{flavor}/disk.wic"))
+                .header(header::RANGE, "bytes=5-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    unsatisfied.assert_status(StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(unsatisfied.headers[header::CONTENT_RANGE], "bytes */5");
+
+    let versions = get(&api, &format!("{flavor}?view=binaryversions")).await;
+    versions.assert_backend_wire_xml(StatusCode::OK);
+    let doc = roxmltree::Document::parse(versions.text()).expect("binary versions XML");
+    let root = doc.root_element();
+    assert!(root.has_tag_name("binaryversionlist"));
+    let versions: Vec<_> = root
+        .children()
+        .filter(roxmltree::Node::is_element)
+        .map(|node| {
+            assert!(node.has_tag_name("binary"));
+            assert_eq!(node.attributes().len(), 2);
+            (node.attribute("name"), node.attribute("sizek"))
+        })
+        .collect();
+    assert_eq!(
+        versions,
+        [
+            (Some("disk.wic"), Some("0")),
+            (Some("report.txt"), Some("1"))
+        ]
+    );
+
+    let archive = get(&api, &format!("{flavor}?view=cpio")).await;
+    archive.assert_status(StatusCode::OK);
+    assert_eq!(archive.headers[header::CONTENT_TYPE], "application/x-cpio");
+    assert_eq!(
+        build_artifacts::newc_members(&archive.body),
+        [("disk.wic", IMAGE), ("report.txt", REPORT)]
+    );
+    let selected = get(
+        &api,
+        &format!("{flavor}?view=cpio&binary=disk.wic&binary=disk.wic&binary=base.wic"),
+    )
+    .await;
+    selected.assert_status(StatusCode::OK);
+    assert_eq!(
+        build_artifacts::newc_members(&selected.body),
+        [("disk.wic", IMAGE)]
+    );
+    for absent in [
+        format!("{flavor}/base.wic"),
+        format!("{flavor}/hidden.wic"),
+        format!("{XML_TARGET}/image/disk.wic"),
+    ] {
+        get(&api, &absent)
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        shard
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .len(),
+        10,
+        "no artifact may fall back to another unit, retry, or shard route"
+    );
     api.close().await;
 }

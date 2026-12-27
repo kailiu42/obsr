@@ -1,13 +1,12 @@
 //! Composition build targets and public projections of dispatched waves.
 
 use obsr_db::{
-    build::Target,
+    build::{Target, jobs::JobAttempt},
     transitions::StateMachine as _,
     yocto::{
         results,
         views::{
-            self, PlanRef, PlanView, PlanWave, UnitHistoryRow, WaveJobFilter, WaveJobRow, WaveJobs,
-            WaveRetention,
+            self, PlanRef, PlanView, PlanWave, WaveJobFilter, WaveJobRow, WaveJobs, WaveRetention,
         },
     },
 };
@@ -17,13 +16,14 @@ use obsr_model::{
 };
 use serde::Serialize;
 use sqlx::{PgConnection, PgTransaction};
+use time::OffsetDateTime;
 use utoipa::ToSchema;
 
 use crate::{app::AppState, auth::Principal, authz::Subject, error::ApiError, source::yocto_plan};
 
 pub(crate) use yocto_plan::{
     build_history as history, build_latest_success as latest_success,
-    build_result_targets as result_targets,
+    build_log_selection as log_selection, build_result_targets as result_targets,
 };
 
 pub(crate) struct Selection {
@@ -34,7 +34,60 @@ pub(crate) struct Selection {
 
 pub(crate) struct LatestSuccess {
     pub(crate) selection: Selection,
-    pub(crate) result: Option<UnitHistoryRow>,
+    pub(crate) result: Option<Success>,
+}
+
+pub(crate) struct Success {
+    pub(crate) job: JobAttempt,
+    pub(crate) finished_at: Option<OffsetDateTime>,
+}
+
+pub(crate) struct LogSelection {
+    pub(crate) archived: Option<JobAttempt>,
+    pub(crate) pending: Option<JobAttempt>,
+}
+
+pub(crate) async fn pending_log(
+    conn: &mut PgConnection,
+    selection: &Selection,
+    unit: &MultibuildName,
+) -> Result<Option<JobAttempt>, ApiError> {
+    use obsr_db::build::jobs::BuildJobState;
+
+    let mut filter = WaveJobFilter {
+        after: None,
+        limit: views::MAX_PAGE,
+    };
+    while let WaveJobs::Dispatched { jobs, .. } = views::wave_jobs(
+        conn,
+        selection.project_id,
+        &selection.target,
+        PlanRef::Id(selection.plan.id),
+        &filter,
+    )
+    .await
+    .map_err(ApiError::internal)?
+    {
+        for row in &jobs {
+            if row.cancel_mode.is_none()
+                && row.settlement.is_none()
+                && (row.active_lease.is_some()
+                    || matches!(row.state, BuildJobState::Signing | BuildJobState::Finished))
+                && results::job_units(conn, row.job.id)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .iter()
+                    .any(|member| &member.unit == unit)
+            {
+                return Ok(Some(row.job));
+            }
+        }
+        if jobs.len() < filter.limit as usize {
+            break;
+        }
+        filter.after = jobs.last().map(|row| row.job.id);
+    }
+    Ok(None)
 }
 
 pub(crate) async fn snapshot(
