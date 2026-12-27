@@ -320,18 +320,110 @@ async fn lists_projects_with_titles() {
 }
 
 #[tokio::test]
-async fn lists_packages_with_titles() {
+async fn package_listing_paginates_and_filters_live_packages_only_when_requested() {
+    const PACKAGES: &str = "/ui-api/v1/projects/Demo/packages";
     let api = SourceApi::start().await;
-    put(&api, "/source/Demo/_meta", "<project/>").await;
+    for project in ["Demo", "Other", "Empty"] {
+        put(&api, &format!("/source/{project}/_meta"), "<project/>").await;
+    }
+    const TITLE: &str = "<package><title>Application 100%_Ready</title></package>";
+    put(&api, "/source/Demo/app/_meta", TITLE).await;
+    put(&api, "/source/Demo/deleted/_meta", TITLE).await;
+    put(&api, "/source/Other/app/_meta", TITLE).await;
     put(
         &api,
-        "/source/Demo/app/_meta",
-        "<package><title>Application</title></package>",
+        "/source/Hidden/_meta",
+        "<project><access><disable/></access></project>",
     )
     .await;
+    put(&api, "/source/Hidden/app/_meta", TITLE).await;
+    api.call(Method::DELETE, "/source/Demo/deleted", Some(ADMIN), "")
+        .await
+        .assert_ok();
+
+    let mut items = vec![json!({"name":"app","title":"Application 100%_Ready"})];
+    for i in 0..51 {
+        let name = format!("pkg{i:02}");
+        let (meta, title) = if i == 0 {
+            (
+                "<package><title>Application 100XXReady</title></package>",
+                "Application 100XXReady",
+            )
+        } else {
+            ("<package/>", "")
+        };
+        put(&api, &format!("/source/Demo/{name}/_meta"), meta).await;
+        items.push(json!({"name":name,"title":title}));
+    }
+
+    for suffix in ["", "?unrelated=1"] {
+        assert_eq!(
+            get(&api, &format!("{PACKAGES}{suffix}")).await,
+            json!({"items":items})
+        );
+    }
+
+    for (query, start, end, total) in [
+        ("q=", 0, 50, 52),
+        ("q=%20%09", 0, 50, 52),
+        ("limit=1", 0, 1, 52),
+        ("limit=500", 0, 52, 52),
+        ("offset=50", 50, 52, 52),
+        ("offset=52", 52, 52, 52),
+        ("q=%20pKg5%20", 51, 52, 1),
+        ("q=aPpLiCaTiOn&limit=1&offset=1", 1, 2, 2),
+        ("q=aPpLiCaTiOn&offset=2", 2, 2, 2),
+        ("q=%25", 0, 1, 1),
+        ("q=_", 0, 1, 1),
+        ("q=%20%25_ReAdY%20", 0, 1, 1),
+        ("q=missing", 0, 0, 0),
+    ] {
+        assert_eq!(
+            get(&api, &format!("{PACKAGES}?{query}")).await,
+            json!({"items":items[start..end],"total":total,"project_total":52}),
+            "{query}"
+        );
+    }
     assert_eq!(
-        get(&api, &format!("{PROJECT}/packages")).await,
-        json!({"items":[{"name":"app","title":"Application"}]})
+        get(&api, "/ui-api/v1/projects/Empty/packages?offset=0").await,
+        json!({"items":[],"total":0,"project_total":0})
     );
+
+    for query in [
+        "limit=0",
+        "limit=501",
+        "limit=bad",
+        "limit=65536",
+        "offset=-1",
+        "offset=bad",
+        "offset=9223372036854775808",
+        "q=%00",
+    ] {
+        problem(
+            &api,
+            &format!("{PACKAGES}?{query}"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    for query in ["q=app", "limit=bad"] {
+        let reply = api
+            .call(
+                Method::GET,
+                &format!("/ui-api/v1/projects/Hidden/packages?{query}"),
+                None,
+                "",
+            )
+            .await;
+        reply.assert_status(StatusCode::NOT_FOUND);
+        assert_eq!(
+            reply.headers[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let body: Value = serde_json::from_slice(&reply.body).expect("Problem JSON");
+        assert_eq!(body["status"], 404);
+        assert!(body.get("total").is_none());
+        assert!(body.get("project_total").is_none());
+    }
     api.close().await;
 }

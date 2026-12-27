@@ -1577,6 +1577,7 @@
     "/ui-api/v1/projects/{project}/packages": {
       "get": {
         "summary": "List live packages in a visible project.",
+        "description": "Providing q, limit or offset enables pagination. Without them, returns all live packages.",
         "operationId": "listPackages",
         "parameters": [
           {
@@ -1585,6 +1586,40 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive literal substring of the package name or title. Blank means no filter.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of packages to return in a page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Number of matching packages to skip.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 0,
+              "minimum": 0
             }
           }
         ],
@@ -9076,6 +9111,16 @@
             "items": {
               "$ref": "#/components/schemas/SourceSummary"
             }
+          },
+          "project_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of live packages before filtering or pagination. Omitted without pagination."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of matching live packages before pagination. Omitted without pagination."
           }
         }
       },
