@@ -358,7 +358,10 @@ done
 
 gateway_schemas="$tmp_dir/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
 # Bump the kubeconform-schemas cache key prefix in ci.yml when updating this commit.
-kubernetes_schemas='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/8f3a9bddccbbf525cf0ec3580f752659011e1fa8/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
+kubernetes_schema_root='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/8f3a9bddccbbf525cf0ec3580f752659011e1fa8'
+kubernetes_schema_path='{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
+kubernetes_schemas="$kubernetes_schema_root/$kubernetes_schema_path"
+recovered_schemas="$tmp_dir/kubernetes-schemas"
 gateway_values=(--values "$fixtures/gateway-values.yaml")
 mcp_values=("${gateway_values[@]}" --values "$fixtures/mcp-values.yaml")
 mcp_both_values=("${mcp_values[@]}" --set mcp.endpoints=both)
@@ -373,7 +376,7 @@ image_digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab
 
 kubeconform_download_errors_only() {
   local version=$1 log=$2
-  local prefix="${kubernetes_schemas%/*/*}/v$version-standalone-strict/"
+  local prefix="$kubernetes_schema_root/v$version-standalone-strict/"
   # Match the pinned kubeconform text output. Unknown diagnostics fail closed.
   LC_ALL=C awk -v prefix="$prefix" '
     /^Summary: [0-9]+ resources found in [0-9]+ files? - Valid: [0-9]+, Invalid: 0, Errors: [1-9][0-9]*, Skipped: 0$/ {
@@ -388,37 +391,75 @@ kubeconform_download_errors_only() {
       if (start && !summaries) {
         detail = substr($0, start + length(marker))
         url = substr(detail, 1, index(detail, ": Get \"") - 1)
-        if (index(url, prefix) == 1 && substr(url, length(prefix) + 1) ~ /^[a-z0-9-]+[.]json$/ &&
+        file = substr(url, length(prefix) + 1)
+        if (index(url, prefix) == 1 && file ~ /^[a-z0-9-]+[.]json$/ &&
             detail == url ": Get \"" url "\": GET " url " giving up after 3 attempt(s)") {
           downloads++
+          if (!(file in seen)) {
+            seen[file] = 1
+            files[++unique] = file
+          }
           next
         }
       }
       unexpected = 1
     }
-    END { exit !(summaries == 1 && downloads == errors && !unexpected) }
+    END {
+      if (summaries != 1 || downloads != errors || unexpected) exit 1
+      for (i = 1; i <= unique; i++) print files[i]
+    }
   ' "$log"
+}
+
+kubeconform_recover_schemas() {
+  local version=$1 files=$2
+  local version_dir="v$version-standalone-strict"
+  local dest="$recovered_schemas/$version_dir"
+  local file http remaining transfer_limit deadline=$((SECONDS + 45))
+  mkdir -p -- "$dest" || return 1
+  while IFS= read -r file; do
+    remaining=$((deadline - SECONDS))
+    if (( remaining < 2 )); then
+      printf 'Schema download time limit reached for Kubernetes %s (%s).\n' "$version" "$file" >&2
+      return 1
+    fi
+    transfer_limit=$((remaining / 2 < 8 ? remaining / 2 : 8))
+    # Reserve one transfer's time: curl can start a retry before its retry deadline.
+    if ! http=$(curl --disable --fail --silent --show-error --connect-timeout 3 \
+        --max-time "$transfer_limit" --retry 2 --retry-max-time "$((remaining - transfer_limit))" \
+        --write-out '%{http_code}' --output "$dest/.partial" \
+        "$kubernetes_schema_root/$version_dir/$file") || [[ $http != 200 ]]; then
+      printf 'Could not download Kubernetes %s schema %s (HTTP %s).\n' "$version" "$file" "$http" >&2
+      return 1
+    fi
+    if ! jq -es 'length == 1 and (.[0] | type == "object")' "$dest/.partial" >/dev/null; then
+      printf 'Invalid Kubernetes %s schema response for %s (HTTP %s).\n' "$version" "$file" "$http" >&2
+      return 1
+    fi
+    mv -- "$dest/.partial" "$dest/$file" || return 1
+    printf 'Recovered Kubernetes %s schema %s (HTTP %s).\n' "$version" "$file" "$http"
+  done <<< "$files"
 }
 
 kubeconform() {
   local version=$1
   shift
-  local attempt status log="$tmp_dir/kubeconform.log"
+  local attempt status files log="$tmp_dir/kubeconform.log"
   for attempt in 1 2; do
     printf 'kubeconform (Kubernetes %s, attempt %s/2)\n' "$version" "$attempt"
     if "$tools_dir/bin/kubeconform" -strict -summary -cache "$schema_cache" -kubernetes-version "$version" \
-      -schema-location "$gateway_schemas" -schema-location "$kubernetes_schemas" "$@" >"$log" 2>&1; then
+      -schema-location "$gateway_schemas" -schema-location "$recovered_schemas/$kubernetes_schema_path" \
+      -schema-location "$kubernetes_schemas" "$@" >"$log" 2>&1; then
       cat -- "$log"
       return 0
     else
       status=$?
     fi
     cat -- "$log"
-    if (( attempt == 2 )) || ! kubeconform_download_errors_only "$version" "$log"; then
+    if (( attempt == 2 )) || ! files=$(kubeconform_download_errors_only "$version" "$log") ||
+      ! kubeconform_recover_schemas "$version" "$files"; then
       return "$status"
     fi
-    printf 'Retrying Kubernetes %s validation after pinned schema downloads failed; waiting 5 seconds.\n' "$version" >&2
-    sleep 5
   done
 }
 
