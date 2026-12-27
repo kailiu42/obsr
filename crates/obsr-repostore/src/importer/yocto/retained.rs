@@ -13,7 +13,8 @@ use obsr_model::types::MultibuildName;
 use crate::importer::recovery::{directories, job_attempt};
 use crate::state::RepostoreState;
 
-use super::journal::{LOG, publish_log, read_marker};
+use super::journal::{LOG, publish_log, read_marker, record_promotion};
+use super::markers::{LogSlot, record_log_marker};
 
 const DISCARD: &str = ":discard";
 
@@ -100,7 +101,7 @@ pub(super) async fn reconcile(
                 Disposition::Keep => {}
                 Disposition::Discard => dispose(volume, &source, &discard).await?,
                 Disposition::Promote => {
-                    promote(state, target, &unit, &source).await?;
+                    promote(state, target, &unit, job, &source).await?;
                     if volume.tree_exists(&source).await? {
                         dispose(volume, &source, &discard).await?;
                     }
@@ -164,18 +165,20 @@ async fn promote(
     state: &RepostoreState,
     target: &Target,
     unit: &MultibuildName,
+    job: JobAttempt,
     source: &VolumePath,
 ) -> Result<()> {
     let _view = state.view_lock(target).write_owned().await;
     let volume = &state.volume;
     let id = target.repository_id;
     let arch = &target.arch;
-    publish_log(
-        volume,
-        &source.join(LOG)?,
-        &RepoLayout::success_log(id, arch, unit)?,
-    )
-    .await?;
+    let log = source.join(LOG)?;
+    // Both proofs must travel with the retained view. Once exchanged, the source
+    // can contain the old public view (or no tree), so replay cannot derive them.
+    record_log_marker(volume, source, LogSlot::Last, job, &log).await?;
+    record_log_marker(volume, source, LogSlot::Succeeded, job, &log).await?;
+    record_promotion(volume, source).await?;
+    publish_log(volume, &log, &RepoLayout::success_log(id, arch, unit)?).await?;
     volume
         .remove_file(&RepoLayout::failure_log(id, arch, unit)?)
         .await?;

@@ -24,6 +24,7 @@ pub mod testing;
 mod worker_components;
 mod worker_status;
 pub mod yocto;
+mod yocto_download;
 mod yocto_progress;
 
 pub use backend::{Backend, BackendError, BackendErrorKind};
@@ -48,4 +49,5 @@ pub use repository_binaries::{
 pub use signing::{KeyOwner, ProjectKey, PublicKeyInfo, SigningError, SigningKeys};
 pub use worker_components::{WorkerComponent, WorkerComponentCrate, WorkerComponentStatus};
 pub use worker_status::WorkerStatusService;
+pub use yocto_download::YoctoDownloadKey;
 pub use yocto_progress::{YoctoProgressSnapshot, YoctoProgressSstate};

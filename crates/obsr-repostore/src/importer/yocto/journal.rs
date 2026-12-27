@@ -14,12 +14,16 @@ use crate::importer::journal::{read_prefix, read_small, write};
 use crate::importer::recovery::job_attempt;
 use crate::state::RepostoreState;
 
+use super::markers::{LogSlot, record_log_marker};
+
 pub(in crate::importer) const DIRECTORY_PREFIX: &str = "yocto-";
 const PREPARED: &str = "prepared.json";
 const VIEWS: &str = "views";
 const LOGS: &str = "logs";
 pub(super) const LOG: &str = "logfile";
 const JOB: &str = ".job";
+// `=` is outside the worker result-name alphabet.
+const PROMOTED: &str = ":yocto=promoted";
 // The intent contains only the adopted names and actions from the sealed report.
 const MAX_PREPARED_BYTES: u64 = 6 * 1024 * 1024;
 
@@ -151,17 +155,18 @@ impl Journal {
         for package in packages {
             let name = &package.name;
             let staged_log = self.log(name)?;
+            let view = RepoLayout::package(id, arch, name)?;
             match package.action {
                 Action::Success => {
-                    let destination = RepoLayout::package(id, arch, name)?;
-                    self.install_view(volume, name, &destination, &marker)
-                        .await?;
+                    self.install_view(volume, name, &view, &marker).await?;
                     publish_log(
                         volume,
                         &staged_log,
                         &RepoLayout::success_log(id, arch, name)?,
                     )
                     .await?;
+                    record_log_marker(volume, &view, LogSlot::Succeeded, self.job, &staged_log)
+                        .await?;
                     volume
                         .remove_file(&RepoLayout::failure_log(id, arch, name)?)
                         .await?;
@@ -199,6 +204,7 @@ impl Journal {
                     .await?;
                 }
             }
+            record_log_marker(volume, &view, LogSlot::Last, self.job, &staged_log).await?;
         }
         Ok(())
     }
@@ -251,8 +257,28 @@ impl Journal {
 }
 
 /// Reads the identity written by typed publication, ignoring missing or malformed markers.
-pub(super) async fn read_marker(volume: &Volume, view: &VolumePath) -> Result<Option<JobAttempt>> {
-    let reader = match volume.open_object(&view.join(JOB)?).await {
+pub(crate) async fn read_marker(volume: &Volume, view: &VolumePath) -> Result<Option<JobAttempt>> {
+    read_attempt_marker(volume, &view.join(JOB)?).await
+}
+
+pub(crate) async fn read_promotion(
+    volume: &Volume,
+    view: &VolumePath,
+) -> Result<Option<JobAttempt>> {
+    read_attempt_marker(volume, &view.join(PROMOTED)?).await
+}
+
+pub(super) async fn record_promotion(volume: &Volume, view: &VolumePath) -> Result<()> {
+    // The caller verified this attempt against the plan-confirmed result row.
+    // Move its proof with the tree, not as a second step after the exchange.
+    volume
+        .link_replace(&view.join(JOB)?, &view.join(PROMOTED)?)
+        .await?;
+    Ok(())
+}
+
+async fn read_attempt_marker(volume: &Volume, path: &VolumePath) -> Result<Option<JobAttempt>> {
+    let reader = match volume.open_object(path).await {
         Ok(reader) => reader,
         Err(StoreError::NotFound | StoreError::UnexpectedEntry) => return Ok(None),
         Err(error) => return Err(error.into()),
