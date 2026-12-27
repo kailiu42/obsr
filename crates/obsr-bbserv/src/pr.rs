@@ -94,6 +94,7 @@ pub(crate) async fn execute(
     args: &Value,
 ) -> Result<Value, CommandError> {
     let query = match command {
+        "ping" => return Ok(json!({ "alive": true })),
         "is-readonly" => return Ok(json!({ "readonly": !access.can_write() })),
         "get-pr" => Query::Get(text(args, "checksum")?),
         "test-pr" => Query::Test(text(args, "checksum")?),

@@ -1256,6 +1256,7 @@ async fn planner_prserv_predicts_from_the_nearest_series_without_allocating() {
         );
     }
 
+    let parent_history = [("a".to_owned(), 0), ("b".to_owned(), 1)];
     let mut pr = begin_pr(
         planner
             .connect_prserv(child, SystemTime::now() + LIMIT, &credential)
@@ -1263,6 +1264,12 @@ async fn planner_prserv_predicts_from_the_nearest_series_without_allocating() {
             .expect("planner child PR upgrade"),
     )
     .await;
+    assert_eq!(
+        bbserv_command(&mut pr, json!({"ping": {}})).await,
+        json!({"alive": true})
+    );
+    assert_eq!(stored_pr_values(pool, parent).await, parent_history);
+    assert!(stored_pr_values(pool, child).await.is_empty());
     assert_eq!(
         bbserv_command(&mut pr, json!({"is-readonly": {}})).await,
         json!({"readonly": true})
@@ -1281,7 +1288,6 @@ async fn planner_prserv_predicts_from_the_nearest_series_without_allocating() {
     );
 
     // The complete parent history still ends at B=1, and predictions have not created a child series.
-    let parent_history = [("a".to_owned(), 0), ("b".to_owned(), 1)];
     assert_eq!(stored_pr_values(pool, parent).await, parent_history);
     assert!(stored_pr_values(pool, child).await.is_empty());
 
@@ -1292,6 +1298,12 @@ async fn planner_prserv_predicts_from_the_nearest_series_without_allocating() {
             .expect("worker child PR upgrade"),
     )
     .await;
+    assert_eq!(
+        bbserv_command(&mut child_writer, json!({"ping": {}})).await,
+        json!({"alive": true})
+    );
+    assert_eq!(stored_pr_values(pool, parent).await, parent_history);
+    assert!(stored_pr_values(pool, child).await.is_empty());
     assert_eq!(
         bbserv_command(&mut child_writer, pr_command("get-pr", version, "b")).await,
         json!({"value": 0}),
