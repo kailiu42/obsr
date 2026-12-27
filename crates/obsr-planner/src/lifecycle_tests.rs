@@ -19,6 +19,7 @@ use super::*;
 use crate::{
     job::MountPlan,
     testing::{Api, POLL, Running, WAIT, executor_digest},
+    transfer::EgressBootstrap,
 };
 
 async fn enqueue(pool: &PgPool) -> Result<i64> {
@@ -394,6 +395,30 @@ async fn enqueue_plan(
     Ok((id, context))
 }
 
+async fn online_task(pool: &PgPool, api: &Api) -> Result<(i64, i64)> {
+    seed_catalog(pool, api).await?;
+    let (domain_id, tool) = domain(pool, "Build").await?;
+    let target = target(pool, "Composition", domain_id).await?;
+    let input = inputs(domain_id, tool);
+    let mut tx = pool.begin().await?;
+    let context = tasks::store_context(
+        &mut tx,
+        &target,
+        &input.digest()?,
+        &serde_json::to_value(input)?,
+    )
+    .await?;
+    let id = tasks::enqueue(
+        &mut tx,
+        TaskKind::Resolve,
+        context,
+        NonZeroU16::MIN.saturating_add(1),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((id, context))
+}
+
 async fn task_state(pool: &PgPool, id: i64) -> Result<String> {
     Ok(
         sqlx::query_scalar("SELECT state FROM yocto_tasks WHERE id = $1")
@@ -414,6 +439,152 @@ async fn output_for(pool: &PgPool, id: i64) -> Result<Value> {
     })
     .await
     .with_context(|| format!("no receipt for task {id}"))?
+}
+
+async fn bootstrap(running: &Running, proxy_ticket: &str) -> Result<EgressBootstrap> {
+    Ok(running
+        .transfer(Method::GET, "egress", proxy_ticket)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
+async fn assert_no_receipt(pool: &PgPool, task: i64) -> Result<()> {
+    assert_eq!(task_state(pool, task).await?, "running");
+    assert!(
+        tasks::output(&mut *pool.acquire().await?, task)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fatal_claim_error_revokes_live_egress_before_returning() -> Result<()> {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let api = Api::start().await?;
+    let (task, context) = online_task(pool, &api).await?;
+    let running = api.run(api.online_services(db.db()).await?).await?;
+    let name = format!("obsr-plan-{task}-1");
+    api.activated(&name).await?;
+    bootstrap(&running, &api.ticket(&name, "proxy")?).await?;
+
+    let mut tx = pool.begin().await?;
+    // Only a Fetch claim fails. Renewal for the running Resolve remains valid.
+    sqlx::query(
+        "ALTER TABLE yocto_tasks ADD CONSTRAINT reject_fixture_fetch_claim
+         CHECK (kind <> 'fetch' OR state <> 'running')",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let pending = tasks::enqueue(&mut tx, TaskKind::Fetch, context, NonZeroU16::MIN).await?;
+    tx.commit().await?;
+    let error = running.wait().await.expect_err("claim must fail");
+    assert!(format!("{error:#}").contains("reject_fixture_fetch_claim"));
+    assert_eq!(api.revoked_sessions(), [1]);
+    assert!(!api.has_job(&name));
+    assert_eq!(task_state(pool, pending).await?, "pending");
+    assert_no_receipt(pool, task).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_server_failure_revokes_live_egress_before_returning() -> Result<()> {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let api = Api::start().await?;
+    let (task, _) = online_task(pool, &api).await?;
+    let running = api.run(api.online_services(db.db()).await?).await?;
+    let name = format!("obsr-plan-{task}-1");
+    api.activated(&name).await?;
+    bootstrap(&running, &api.ticket(&name, "proxy")?).await?;
+
+    let error = running
+        .fail_transfer()
+        .await
+        .expect_err("transfer server must fail");
+    assert_eq!(error.to_string(), "injected transfer server failure");
+    assert_eq!(api.revoked_sessions(), [1]);
+    assert!(!api.has_job(&name));
+    assert_no_receipt(pool, task).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restarted_sidecar_retries_with_fresh_egress_after_lease_expiry() -> Result<()> {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let api = Api::start().await?;
+    let (task, _) = online_task(pool, &api).await?;
+    let running = api.run(api.online_services(db.db()).await?).await?;
+    let first = format!("obsr-plan-{task}-1");
+    api.activated(&first).await?;
+    let old_ticket = api.ticket(&first, "proxy")?;
+    let original = bootstrap(&running, &old_ticket).await?;
+    let lease: i64 = sqlx::query_scalar("SELECT lease_id FROM yocto_tasks WHERE id = $1")
+        .bind(task)
+        .fetch_one(pool)
+        .await?;
+
+    assert_eq!(
+        running
+            .transfer(Method::GET, "egress", &old_ticket)
+            .send()
+            .await?
+            .status(),
+        StatusCode::GONE
+    );
+    api.deleted("jobs", &first).await?;
+    assert_eq!(api.revoked_sessions(), [1]);
+    assert_no_receipt(pool, task).await?;
+    assert_eq!(
+        running
+            .transfer(Method::GET, "egress", &old_ticket)
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Advance the exact database lease through the normal expiry path.
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE yocto_tasks SET lease_expires_at = clock_timestamp() WHERE id = $1")
+        .bind(task)
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(tasks::reap_expired(&mut tx, 1).await?, 1);
+    tx.commit().await?;
+    let second = format!("obsr-plan-{task}-2");
+    api.activated(&second).await?;
+    let new_ticket = api.ticket(&second, "proxy")?;
+    assert_ne!(new_ticket, old_ticket);
+    assert_ne!(
+        bootstrap(&running, &new_ticket).await?.token,
+        original.token
+    );
+    let new_lease: i64 = sqlx::query_scalar("SELECT lease_id FROM yocto_tasks WHERE id = $1")
+        .bind(task)
+        .fetch_one(pool)
+        .await?;
+    assert_ne!(new_lease, lease);
+    let output = json!({"schema_version": 1, "revisions": {"kernel": "ab".repeat(20)}});
+    running
+        .transfer(Method::PUT, "output", &api.ticket(&second, "send")?)
+        .json(&output)
+        .send()
+        .await?
+        .error_for_status()?;
+    api.complete(&second);
+    assert_eq!(output_for(pool, task).await?, output);
+    assert_eq!(api.revoked_sessions(), [1, 2]);
+    running.stop().await?;
+    db.close().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -818,6 +989,8 @@ async fn same_domain_waits_while_other_domain_runs_concurrently() -> Result<()> 
     assert!(api.has_job(&other_job));
     assert!(!api.has_job(&first_job));
     running.stop().await?;
+    assert!(api.has_job(&queued_job));
+    assert!(api.has_job(&other_job));
     db.close().await;
     Ok(())
 }

@@ -49,6 +49,36 @@ pub(crate) struct Egress {
 }
 
 impl Egress {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        http: Client,
+        control_url: Url,
+        control_token: ServiceToken,
+        config: &JobConfig,
+        directory: PathBuf,
+        ca_pem: String,
+    ) -> Result<Self> {
+        let net = config
+            .egress
+            .as_ref()
+            .context("test egress network absent")?;
+        Ok(Self {
+            http,
+            control_url,
+            fetch_credential: control_token.clone(),
+            control_token,
+            lifetime_secs: 120,
+            endpoint: SocketAddr::new(net.service_address, EGRESS_PORT),
+            server_name: format!("{}.{}.svc", net.service_name, config.controller_namespace),
+            ca_pem,
+            staging: DownloadStaging {
+                directory,
+                file_limit: config.download_file_limit,
+                total_limit: config.download_total_limit,
+            },
+        })
+    }
+
     pub(crate) async fn load(config: &JobConfig) -> Result<Option<Self>> {
         let Some(net) = &config.egress else {
             return Ok(None);

@@ -91,18 +91,69 @@ impl DomainQueue {
     }
 }
 
+struct ClaimOrder {
+    kinds: &'static [TaskKind],
+    next: usize,
+}
+
+impl ClaimOrder {
+    fn new(online: bool) -> Self {
+        let kinds: &[_] = if online {
+            &[TaskKind::Resolve, TaskKind::Plan, TaskKind::Fetch]
+        } else {
+            &[TaskKind::Plan]
+        };
+        Self { kinds, next: 0 }
+    }
+
+    fn candidates(&self) -> impl Iterator<Item = (usize, TaskKind)> + '_ {
+        (0..self.kinds.len()).map(|offset| {
+            let index = (self.next + offset) % self.kinds.len();
+            (index, self.kinds[index])
+        })
+    }
+
+    fn claimed(&mut self, index: usize) {
+        self.next = (index + 1) % self.kinds.len();
+    }
+}
+
 pub(crate) async fn run(s: Arc<Services>, shutdown: CancellationToken) -> Result<()> {
     let mut work = JoinSet::new();
+    let attempts = shutdown.child_token();
+    let mut result = drive(s, &attempts, &mut work).await;
+    attempts.cancel();
+    while let Some(joined) = work.join_next().await {
+        if let Err(error) = joined.context("planner task supervisor failed during shutdown") {
+            if result.is_ok() {
+                result = Err(error);
+            } else {
+                tracing::warn!(%error, "additional planner shutdown error");
+            }
+        }
+    }
+    result
+}
+
+async fn drive(
+    s: Arc<Services>,
+    shutdown: &CancellationToken,
+    work: &mut JoinSet<TaskLease>,
+) -> Result<()> {
     let mut queue = DomainQueue::default();
     let mut claimed = BTreeSet::<(i64, i64)>::new();
+    let mut order = ClaimOrder::new(s.egress.is_some());
     for job in s.jobs.list().await? {
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
         let lease = lease_for(&job);
         if let Some(claim) = live(&s.pool, lease).await? {
             if !claimed.insert((lease.task_id, lease.lease_id)) {
                 anyhow::bail!("multiple managed Jobs identify the same live planner claim");
             }
             spawn(
-                &mut work,
+                work,
                 s.clone(),
                 &mut queue,
                 claim,
@@ -120,12 +171,8 @@ pub(crate) async fn run(s: Arc<Services>, shutdown: CancellationToken) -> Result
     sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = shutdown.cancelled() => {
-                while let Some(result) = work.join_next().await {
-                    result.context("planner task supervisor failed during shutdown")?;
-                }
-                return Ok(());
-            }
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
             Some(result) = work.join_next(), if !work.is_empty() => {
                 match result {
                     Ok(lease) => { claimed.remove(&(lease.task_id, lease.lease_id)); }
@@ -134,22 +181,18 @@ pub(crate) async fn run(s: Arc<Services>, shutdown: CancellationToken) -> Result
             }
             _ = poll.tick(), if work.len() < s.settings.slots => {
                 let mut tx = s.pool.begin().await?;
-                let kinds: &[TaskKind] = if s.egress.is_some() {
-                    &[TaskKind::Resolve, TaskKind::Plan, TaskKind::Fetch]
-                } else {
-                    &[TaskKind::Plan]
-                };
                 let mut claim = None;
-                for &kind in kinds {
-                    claim = tasks::claim(&mut tx, kind, 1, s.settings.lease).await?.into_iter().next();
-                    if claim.is_some() {
+                for (index, kind) in order.candidates() {
+                    if let Some(task) = tasks::claim(&mut tx, kind, 1, s.settings.lease).await?.into_iter().next() {
+                        claim = Some((index, task));
                         break;
                     }
                 }
                 tx.commit().await?;
-                if let Some(claim) = claim {
+                if let Some((index, claim)) = claim {
+                    order.claimed(index);
                     claimed.insert((claim.lease.task_id, claim.lease.lease_id));
-                    spawn(&mut work, s.clone(), &mut queue, claim, None, shutdown.clone()).await;
+                    spawn(work, s.clone(), &mut queue, claim, None, shutdown.clone()).await;
                 }
             }
             _ = sweep.tick() => {
@@ -482,8 +525,13 @@ async fn execute(
             )
         }
     };
-    let terminal = wait_for_job(s, managed, &attempt, claim.kind).await?;
+    let mut terminal = wait_for_job(s, managed, &attempt, claim.kind).await?;
     attempt.revoke();
+    // A bootstrap repeat can race the last Kubernetes poll. Keep an observed
+    // success, but don't commit a failure caused by losing the sidecar session.
+    if matches!(terminal, Terminal::Failed { .. }) && attempt.egress_lost() {
+        terminal = Terminal::Retry;
+    }
     let observations = if let (Some(proxy), Some(grant)) = (proxy, session.as_ref()) {
         let observations = proxy.revoke(grant).await?;
         *session = None;
@@ -744,6 +792,9 @@ async fn wait_for_job(
     poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         poll.tick().await;
+        if attempt.egress_lost() {
+            return Ok(Terminal::Retry);
+        }
         if attempt.output_too_large() {
             return Ok(Terminal::Failed {
                 code: "output_too_large",
@@ -888,6 +939,50 @@ fn runner_error_line(logs: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn claim_available(order: &mut ClaimOrder, available: &[TaskKind]) -> Option<TaskKind> {
+        let (index, kind) = order
+            .candidates()
+            .find(|(_, kind)| available.contains(kind))?;
+        order.claimed(index);
+        Some(kind)
+    }
+
+    #[test]
+    fn all_backlogged_kinds_take_turns() {
+        use TaskKind::{Fetch, Plan, Resolve};
+        let mut order = ClaimOrder::new(true);
+        for expected in [Resolve, Plan, Fetch, Resolve, Plan, Fetch] {
+            assert_eq!(
+                claim_available(&mut order, &[Resolve, Plan, Fetch]),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn claim_skips_empty_kinds_and_resumes_after_the_selected_kind() {
+        use TaskKind::{Fetch, Plan, Resolve};
+        let mut order = ClaimOrder::new(true);
+        assert_eq!(claim_available(&mut order, &[Plan, Fetch]), Some(Plan));
+        assert_eq!(claim_available(&mut order, &[]), None);
+        assert_eq!(claim_available(&mut order, &[Fetch, Resolve]), Some(Fetch));
+        assert_eq!(claim_available(&mut order, &[Resolve, Plan]), Some(Resolve));
+        assert_eq!(claim_available(&mut order, &[Resolve]), Some(Resolve));
+    }
+
+    #[test]
+    fn offline_claims_only_plan() {
+        use TaskKind::{Fetch, Plan, Resolve};
+        let mut order = ClaimOrder::new(false);
+        assert_eq!(claim_available(&mut order, &[Resolve, Fetch]), None);
+        for _ in 0..2 {
+            assert_eq!(
+                claim_available(&mut order, &[Resolve, Plan, Fetch]),
+                Some(Plan)
+            );
+        }
+    }
 
     fn classify(job: &Value, pod: Option<&Value>, upstream: Upstream) -> Option<Terminal> {
         classify_kind(job, pod, upstream, TaskKind::Plan)
