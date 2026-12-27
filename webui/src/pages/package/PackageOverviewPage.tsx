@@ -13,6 +13,7 @@ import { buttonVariants } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import { PackageScmsync } from "../../scmsync/PackageScmsync";
 import { isLayerProject } from "../project/isLayerProject";
+import { LayerCompositions } from "../yocto/LayerCompositions";
 import { DeleteFileButton } from "./DeleteFileButton";
 import { SourceServices } from "./SourceServices";
 
@@ -162,8 +163,10 @@ export function PackageOverviewPage() {
     },
     error: packageError,
   } = useSuspenseQuery(packageOptions(project, pkg));
-  const { data: yocto } = useQuery(yoctoRoleOptions(project));
-  const role = yocto?.role;
+  const { data: yocto, isError: roleError } = useQuery(
+    yoctoRoleOptions(project),
+  );
+  const role = roleError ? undefined : yocto?.role;
   const layer = role === "layer";
   const managed = isLayerProject(role);
   const { data: session, isError: sessionError } = useSession();
@@ -281,6 +284,9 @@ export function PackageOverviewPage() {
         )}
         <div className="browse-stack">
           <PackageScmsync project={project} pkg={pkg} view="overview" />
+          {layer && sourceAccess && !packageError && rev === undefined && (
+            <LayerCompositions project={project} pkg={pkg} />
+          )}
           <section className="core-panel browse-panel">
             <div className="browse-panel-head">
               <h2>Source Files</h2>

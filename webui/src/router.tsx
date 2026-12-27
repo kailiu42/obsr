@@ -497,6 +497,33 @@ const routes = [
   }),
   createRoute({
     getParentRoute,
+    path: "/projects/$project/yocto-builds",
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/yocto/CompositionPage"),
+        "CompositionTargetsPage",
+      ),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/projects/$project/yocto-builds/$repository/$arch",
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/yocto/CompositionPage"),
+        "CompositionPage",
+      ),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/projects/$project/yocto-builds/$repository/$arch/units/$unit",
+    component: withTabs(
+      lazyRouteComponent(() => import("./pages/yocto/UnitPage"), "UnitPage"),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
     path: "/projects/$project/meta",
     component: withTabs(lazyRouteComponent(editor, "ProjectMetaPage")),
     loader: async ({ params: { project } }) => {

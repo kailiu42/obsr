@@ -3,13 +3,14 @@ import { recordSessionExpired } from "./client";
 
 interface Subscription {
   onEvent(event: { event: string; data: string; id?: string }): void;
+  onDisconnect?(): void;
   onFallback(): void;
   onStop(status: number): void;
 }
 
 export function subscribe(
   url: string,
-  { onEvent, onFallback, onStop }: Subscription,
+  { onEvent, onDisconnect, onFallback, onStop }: Subscription,
 ) {
   let lastId = "";
   let failures = 0;
@@ -127,6 +128,7 @@ export function subscribe(
     }
     if (signal.aborted || stopped) return;
     controller.abort();
+    onDisconnect?.();
     const maxDelay = 30_000;
     if (!received && ++failures >= 3) {
       stop();
