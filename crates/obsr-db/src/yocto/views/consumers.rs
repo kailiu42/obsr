@@ -97,9 +97,9 @@ fn read_consumer(row: &PgRow) -> Result<LayerConsumer, ViewError> {
     })
 }
 
-/// Pages current successful composition plans that use the package from an
-/// explicitly configured layer. Matching uses the frozen layer snapshot and
-/// exact recipe and append paths, not the current layer package projection.
+/// Pages current successful composition plans that use the layer package,
+/// including from the bundled oe-core snapshot. Matching uses frozen snapshots
+/// and exact recipe and append paths, not the current layer package projection.
 ///
 /// Use a caller-owned read-only repeatable-read transaction across pages.
 /// This scan does not enforce visibility: callers must authorize the source
