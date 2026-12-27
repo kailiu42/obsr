@@ -76,6 +76,24 @@ Edit `_yocto` there, or browse its history to open a read-only revision.
 The editor and overview warn that the Yocto Project no longer maintains
 kirkstone.
 
+Open **Yocto Builds** from a composition project's **Overview** and choose
+a repository and architecture. The target shows the installed plan, ordered
+Layer commits, and build progress. The package list starts with affected and
+failed packages; switch to all packages to see the full closure. Open a
+package to see why it rebuilt, which appends took effect, and which packages
+depend on it. Expand dependency neighbors as needed.
+
+Planning can dispatch builds when the scheduler finds work. An accepted
+request is not a completed plan or build. Explicit rebuilds bypass sstate
+for the selected recipe, and cancelling a package cancels the entire
+BitBake job containing it. If live updates disconnect, the target checks
+for progress by polling.
+
+A Layer recipe's **Composition builds** section lists only composition
+targets you can access. Open a package in that list to go straight to the
+composition's attribution page, even if the package has no local sources
+there.
+
 ## Managing projects and the site
 
 Use **Repositories** to set build flags for each repository and

@@ -271,13 +271,17 @@ export function ProjectOverviewPage() {
   const { project } = useParams({ from: "/project/show/$project" });
   const { data } = useSuspenseQuery(projectOptions(project));
   const { data: session } = useSession();
-  const { data: yocto } = useQuery(yoctoRoleOptions(project));
-  const layer = isLayerProject(yocto?.role);
+  const { data: yocto, isError: roleError } = useQuery(
+    yoctoRoleOptions(project),
+  );
+  const role = roleError ? undefined : yocto?.role;
+  const layer = isLayerProject(role);
+  const composition = role === "composition";
   const results = useProjectResultsStream(project, !layer);
   const buildResults = layer ? undefined : results.data;
   const { data: config, isSuccess: configReadable } = useQuery({
     ...documentOptions(project, undefined, "yocto"),
-    enabled: yocto?.role === "composition",
+    enabled: composition,
   });
   const {
     create_package,
@@ -287,10 +291,11 @@ export function ProjectOverviewPage() {
   } = data.permissions;
   const signedIn = Boolean(session?.user);
   const canCreatePackage = !layer && create_package;
-  const canRebuild = !layer && rebuild;
+  const canRebuild = !layer && !composition && rebuild;
   const showActions =
-    signedIn &&
-    (canCreatePackage || create_subproject || canRebuild || canDelete);
+    composition ||
+    (signedIn &&
+      (canCreatePackage || create_subproject || canRebuild || canDelete));
   const root = useRef<HTMLDivElement>(null);
   useCreationReturnFocus(root, "overview");
   return (
@@ -325,7 +330,17 @@ export function ProjectOverviewPage() {
       <ScmsyncStatus key={project} project={project} />
       {showActions && (
         <div className="core-toolbar">
-          {canCreatePackage && (
+          {composition && (
+            <Link
+              className={buttonVariants()}
+              data-slot="button"
+              to="/projects/$project/yocto-builds"
+              params={{ project }}
+            >
+              Yocto Builds
+            </Link>
+          )}
+          {signedIn && canCreatePackage && (
             <Link
               className={buttonVariants()}
               data-slot="button"
@@ -337,7 +352,7 @@ export function ProjectOverviewPage() {
               Create Package
             </Link>
           )}
-          {create_subproject && (
+          {signedIn && create_subproject && (
             <Link
               className={buttonVariants({ variant: "outline" })}
               data-slot="button"
@@ -349,16 +364,20 @@ export function ProjectOverviewPage() {
               Create Subproject
             </Link>
           )}
-          <RebuildButton
-            key={`rebuild/${project}`}
-            project={project}
-            canRebuild={canRebuild ?? false}
-          />
-          <DeleteResourceDialog
-            key={`delete/${project}`}
-            project={project}
-            canDelete={canDelete === true}
-          />
+          {signedIn && !composition && (
+            <RebuildButton
+              key={`rebuild/${project}`}
+              project={project}
+              canRebuild={canRebuild ?? false}
+            />
+          )}
+          {signedIn && (
+            <DeleteResourceDialog
+              key={`delete/${project}`}
+              project={project}
+              canDelete={canDelete === true}
+            />
+          )}
         </div>
       )}
       <BuildStatusDetailsScope
