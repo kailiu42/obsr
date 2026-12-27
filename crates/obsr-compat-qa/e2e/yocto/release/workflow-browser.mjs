@@ -1,12 +1,13 @@
 // Launched by workflow.py in a private directory. Use the real Web UI and
 // read-only authenticated BFF observations; never intercept browser traffic.
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  buildUnits, emptyUnits, nextUnitPage, progressObserver, selectInstalled, showAllUnits,
+  buildUnits, captureWaves, convergedPlan, emptyUnits, nextUnitPage, planSource,
+  progressObserver, samePlan, selectTarget, showAllUnits,
 } from "./workflow-browser-observation.mjs";
 
 const settingsPath = process.argv[2];
@@ -20,7 +21,8 @@ const [project, repo, arch] = scope.map(encodeURIComponent);
 const origin = new URL(settings.web_url);
 const targetUrl = new URL(`/projects/${project}/yocto-builds/${repo}/${arch}`, origin);
 const api = `/ui-api/v1/projects/${project}/yocto`;
-const planPath = `${api}/plans/${repo}/${arch}`;
+const plansPath = `${api}/plans`;
+const planPath = `${plansPath}/${repo}/${arch}`;
 const leaf = settings.leaf;
 
 function remaining() {
@@ -36,9 +38,9 @@ async function eventually(label, observe) {
   throw new Error(`timed out observing ${label}`);
 }
 
-async function readReceipt() {
+async function readSignal(name) {
   try {
-    return JSON.parse(await readFile(join(work, "receipt.json"), "utf8"));
+    return JSON.parse(await readFile(join(work, name), "utf8"));
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
@@ -113,8 +115,7 @@ async function openLinkedTarget(page) {
   throw new Error("requested target missing from Layer composition builds");
 }
 
-async function attribution(detail, { id, generation }) {
-  await openLinkedTarget(detail);
+async function attribution(detail, { id, generation }, causal = false) {
   await expect(detail.getByRole("heading", { name: `Installed plan #${id}`, exact: true }))
     .toBeVisible({ timeout: remaining() });
   await expect(detail.getByText(new RegExp(`^Generation ${generation} ·`)))
@@ -136,6 +137,7 @@ async function attribution(detail, { id, generation }) {
     composition: parts[2],
     repository: parts[4],
     arch: parts[5],
+    plan_id: id,
     generation,
     unit: parts[7],
     layer: await value("Source layer"),
@@ -144,7 +146,7 @@ async function attribution(detail, { id, generation }) {
     signature: await value("Current signature"),
     root: await value("Root cause"),
   };
-  if (!settings.changed) return { attribution: observed };
+  if (!causal) return { attribution: observed };
 
   const diff = detail.getByRole("button", {
     name: "Show signature difference for do_compile",
@@ -176,43 +178,66 @@ async function attribution(detail, { id, generation }) {
   }).click({ timeout: remaining() });
   await expect(neighbor(dependency, expanded_dependency)).toBeVisible({ timeout: remaining() });
   return {
-    attribution: observed,
+    changed_root: observed,
     compile_diff_sha256: createHash("sha256").update(text).digest("hex"),
     graph: { dependency, expanded_dependency },
   };
 }
 
-async function settle(context, { id, generation, source_commit }) {
-  return eventually("imported Yocto jobs", async () => {
+async function observeTarget(context) {
+  return selectTarget(await get(context, plansPath), settings);
+}
+
+async function firstChangedAttribution(context, page) {
+  const { source_commit } = await eventually("submitted Git commit", () => readSignal("submitted.json"));
+  const first = await eventually("first dispatched changed plan", async () => {
     const plan = await get(context, planPath);
-    if (plan.id !== id || plan.generation !== generation || plan.failure) {
-      throw new Error("installed plan was superseded or failed");
+    if (plan.generation <= settings.baseline_generation) return;
+    if (plan.failure) throw new Error("changed planning failed");
+    if (planSource(plan, settings.layer) !== source_commit) return;
+    const firstWave = plan.waves.findLast(({ generation }) => generation > settings.baseline_generation);
+    if (!firstWave) return;
+    if (firstWave.plan_id !== plan.id || firstWave.generation !== plan.generation) {
+      throw new Error("first changed build wave was superseded before live attribution");
     }
-    const wave = plan.waves.find((wave) => wave.plan_id === id && wave.generation === generation);
+    return plan;
+  });
+  const signal = join(work, "attribution-plan.tmp");
+  await writeFile(signal, JSON.stringify({
+    plan_id: first.id, generation: first.generation, source_commit,
+  }), { flag: "wx" });
+  await rename(signal, join(work, "attribution-plan.json"));
+  const result = await attribution(page, first, true);
+  if (result.changed_root.source_commit !== source_commit) {
+    throw new Error("causal browser attribution does not use the submitted Git commit");
+  }
+  return result;
+}
+
+async function settle(context, receipt, baseline) {
+  const floor = baseline?.generation ?? 0;
+  const minimum = Math.max(floor + 1, receipt.requested_generation);
+  return eventually("converged Yocto target with imported jobs", async () => {
+    const installed = convergedPlan(await observeTarget(context), minimum);
+    if (!installed) return;
+    const readPlan = (id) => get(context, `${planPath}?plan=${id}`);
+    const readUnit = (unit) => get(context, `${planPath}/units/${encodeURIComponent(unit)}`);
+    const [plan, unit, image] = await Promise.all([
+      readPlan(installed.id), readUnit(leaf), readUnit(settings.image),
+    ]);
+    // Unit detail addresses the live installation. Check the same settled
+    // target again before trusting those reads or starting browser attribution.
+    if (!samePlan(convergedPlan(await observeTarget(context), minimum), installed)) return;
     if (
-      !wave || wave.retention !== "complete" || !wave.dispatched_jobs ||
-      wave.dispatched_jobs !== wave.settled_jobs ||
-      wave.dispatched_jobs !== wave.jobs.length ||
-      wave.settled_units !== wave.total_units
-    ) return;
-    if (wave.jobs.some((job) => job.state !== "done")) {
-      throw new Error("build did not reach imported job state");
-    }
-    const unit = await get(context, `${planPath}/units/${encodeURIComponent(leaf)}`);
-    if (
-      unit.unit !== leaf || unit.layer !== settings.layer || unit.commit !== source_commit ||
-      unit.recipe_path !== settings.recipe_path
+      unit.unit !== leaf || unit.layer !== settings.layer || unit.commit !== receipt.source_commit ||
+      unit.recipe_path !== settings.recipe_path || image.unit !== settings.image
     ) throw new Error("installed plan unit disagrees with its fixture source");
-    return {
-      plan_id: id,
-      generation,
-      source_commit,
-      leaf_signature: unit.signature,
-      dispatched_jobs: wave.dispatched_jobs,
-      jobs: wave.jobs.map(({ job_id, attempt, state }) => ({
-        plan_id: id, job_id, attempt, state,
-      })),
-    };
+    if (unit.status !== "succeeded" || image.status !== "succeeded") return;
+    const build = await captureWaves(plan, installed, {
+      sourceCommit: receipt.source_commit, layerProject: settings.layer, baseline, readPlan,
+    });
+    if (!build || !samePlan(convergedPlan(await observeTarget(context), minimum), installed)) return;
+    return { ...build, leaf_signature: unit.signature };
   });
 }
 
@@ -226,35 +251,62 @@ try {
       .toBeVisible({ timeout: remaining() });
     return page;
   }, [leaf, settings.image], remaining);
-  if (progress) await writeFile(join(work, "ready"), "", { flag: "wx" });
+  let causalPage;
+  let baseline;
+  if (settings.changed) {
+    causalPage = await context.newPage();
+    await openLinkedTarget(causalPage);
+    baseline = convergedPlan(await observeTarget(context), settings.baseline_generation);
+    if (baseline?.generation !== settings.baseline_generation) {
+      throw new Error("changed capture did not start at the converged baseline");
+    }
+    await writeFile(join(work, "ready"), "", { flag: "wx" });
+  }
 
-  let installed;
   let done = false;
+  const liveWaves = new Map();
   const collect = async () => {
-    const receipt = await eventually("osc plan receipt", readReceipt);
-    installed = await eventually("installed plan for the submitted Git commit", async () =>
-      selectInstalled(await get(context, planPath), receipt, settings.layer)
-    );
+    const receipt = await eventually("osc plan receipt", () => readSignal("receipt.json"));
+    const settled = await settle(context, receipt, baseline);
+    const installed = { id: settled.plan_id, generation: settled.generation };
     const page = await context.newPage();
+    await openLinkedTarget(page);
     const detail = await attribution(page, installed);
     await page.close();
-    const settled = await settle(context, installed);
+    const observed = detail.attribution;
+    if (observed.source_commit !== settled.source_commit || observed.signature !== settled.leaf_signature ||
+        !samePlan(convergedPlan(await observeTarget(context), settled.generation), installed)) {
+      throw new Error("browser attribution disagrees with the converged target");
+    }
     done = true;
     return { ...detail, settled };
   };
-  const [result] = await Promise.all([
+  const [result, causal] = await Promise.all([
     collect(),
+    causalPage && firstChangedAttribution(context, causalPage),
     progress && eventually("changed build progress", async () => {
       if (done) return true;
       const snapshot = await get(context, `${api}/builds/${repo}/${arch}`);
-      if (snapshot.generation > settings.baseline_generation &&
-          (!installed || snapshot.plan_id === installed.id)) {
+      if (snapshot.generation > settings.baseline_generation && snapshot.dispatched) {
+        liveWaves.set(snapshot.plan_id, snapshot.generation);
         await progress.observe(snapshot);
       }
     }),
   ]);
-  const samples = progress ? progress.samples(installed) : [];
-  await writeFile(join(work, "browser.json"), JSON.stringify({ ...result, progress: samples }), {
+  if (causal) {
+    const { changed_root } = causal;
+    const [first] = result.settled.waves;
+    if (first.plan_id !== changed_root.plan_id || first.generation !== changed_root.generation ||
+        first.source_commit !== changed_root.source_commit) {
+      throw new Error("causal browser attribution was not observed on the first changed wave");
+    }
+    for (const { plan_id, generation } of result.settled.waves) {
+      if (liveWaves.get(plan_id) === generation) liveWaves.delete(plan_id);
+    }
+    if (liveWaves.size) throw new Error("a live build wave is missing from the verified history");
+  }
+  const samples = progress ? progress.samples(result.settled) : [];
+  await writeFile(join(work, "browser.json"), JSON.stringify({ ...result, ...causal, progress: samples }), {
     flag: "wx",
   });
 } finally {

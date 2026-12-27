@@ -14,10 +14,11 @@ attempt_collector and pre_change (reviewed OBSR-388 executables).
 Optional timeout is in seconds.
 
 The attempt collector is called as CALLBACK --request REQUEST --output REPLY.
-The private request gives stage, target, installed plan/source identity, and
-independently observed dispatch inventory. The reply gives compile_signature
-(leaf do_compile taskhash) and attempts. Each attempt must give plan_id, job_id,
-attempt, backend (observed worker class), exit_code, log_complete, log_path
+The private request gives stage, target, terminal installed plan/source identity,
+and the independently observed dispatch inventory across all waves. The reply
+gives compile_signature (leaf do_compile taskhash from its actual compile wave,
+which may precede the terminal installed plan) and attempts. Each attempt gives
+plan_id, job_id, attempt, backend (observed worker class), exit_code, log_complete, log_path
 (complete raw log file below PRIVATE_WORK), and compile_starts. Each start
 gives unit, signature (taskhash), and setscene. Include every compile start
 with multiplicity from the full executor runqueue observations, including
@@ -45,6 +46,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlencode
 
@@ -161,7 +163,7 @@ class Collector:
             "state": plan.get("state"),
         }
 
-    def submit(self, baseline):
+    def submit(self, baseline, browser):
         parts = self.changed_path.split("/")
         require(
             all(part not in ("", ".", "..", ".git") for part in parts)
@@ -201,30 +203,34 @@ class Collector:
         old_mode, new_mode, old_blob, new_blob, change = changed[0].split()
         require(change == "M" and old_mode == ":" + new_mode and old_blob != new_blob,
                 "Git child changed more than file content")
+        browser.submitted(child[0])
         self.git("push-child", "push", remote, f"{child[0]}:{ref}")
         pushed = self.git("remote-after", "ls-remote", "--exit-code", "--refs", remote, ref)
         require(pushed == f"{child[0]}\t{ref}\n".encode(), "Git child was not submitted")
         return child[0], child[1:], [{"status": change, "path": changed[1]}]
 
-    def check_installed(self, stage, build):
+    def check_installed(self, stage, build, *, converged):
         query = urlencode({"repository": self.repo, "arch": self.arch})
         source = f"/source/{quote(self.project, safe='')}/_yocto/plan?{query}"
         path = self.work / f"{stage}-installed.xml"
         self.run(f"{stage}-installed", [*self.osc, "api", source], path)
         root = ET.parse(path).getroot()
         expected = str(build["generation"])
+        identity = {
+            "repository": self.repo, "arch": self.arch,
+            "installed": expected, "id": str(build["plan_id"]),
+        }
+        if converged:
+            identity.update(requested=expected, phase="idle")
         targets = root.findall("target")
         require(
             root.tag == "yoctoplans" and len(targets) == 1
-            and all(targets[0].get(key) == value for key, value in {
-                "repository": self.repo, "arch": self.arch,
-                "installed": expected, "id": str(build["plan_id"]), "phase": "idle",
-            }.items()),
-            "public target no longer reports the observed installed plan",
+            and all(targets[0].get(key) == value for key, value in identity.items()),
+            "public target no longer reports the observed plan",
         )
 
     def public_results(self, stage, build):
-        self.check_installed(f"{stage}-before-results", build)
+        self.check_installed(f"{stage}-before-results", build, converged=True)
         root_path = f"/build/{quote(self.project, safe='')}"
         query = urlencode({"repository": self.repo, "arch": self.arch})
         path = self.work / f"{stage}-results.xml"
@@ -248,7 +254,7 @@ class Collector:
             self.run(f"{stage}-{name}", [*self.osc, "api", f"{root_path}/{build_path}/_log?last"],
                      archive)
             units[unit] = {"code": rows[0].get("code"), **summarize_log(archive)}
-        self.check_installed(f"{stage}-after-results", build)
+        self.check_installed(f"{stage}-after-results", build, converged=True)
         return units
 
     def build(self, stage, browser, source_commit):
@@ -297,6 +303,27 @@ class Collector:
             "attempts": attempts,
         }
 
+    def why(self, plan, source_commit):
+        require(plan["source_commit"] == source_commit,
+                "attribution plan did not observe the submitted Git commit")
+        self.check_installed("before-why", plan, converged=False)
+        why = self.cli_xml("why", "why", self.project, self.repo, self.arch, self.leaf)
+        diff = self.cli_xml(
+            "compile-why", "why", self.project, self.repo, self.arch, self.leaf,
+            "--task", "do_compile",
+        )
+        self.check_installed("after-why", plan, converged=False)
+        require(why.tag == "why" and why.findtext("root") == self.leaf and why.findall("direct"),
+                "osc why did not attribute the change to the fixture leaf")
+        require(diff.tag == "sigdiff" and diff.text and diff.text.strip(),
+                "osc why --task returned no signature difference")
+        return {
+            "why_plan_id": plan["plan_id"],
+            "root": why.findtext("root"),
+            "direct_causes": len(why.findall("direct")),
+            "compile_diff_sha256": sha256(diff.text.strip().encode()),
+        }
+
     def collect(self):
         toplevel = self.git("layer-toplevel", "rev-parse", "--show-toplevel").decode().strip()
         require(Path(toplevel).resolve() == self.checkout, "checkout must be the private layer root")
@@ -314,27 +341,16 @@ class Collector:
 
         with Browser(self, "after", baseline_generation) as browser:
             browser.ready()
-            changed, parents, files = self.submit(baseline)
-            cli["changed_sync"], cli["after_plan"] = self.sync_and_plan("after")
+            changed, parents, files = self.submit(baseline, browser)
+            # `why` reads the current plan. Capture the changed leaf's
+            # attribution before a same-commit replan replaces it, without
+            # dropping the independent sync/plan --wait receipts.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(self.sync_and_plan, "after")
+                cli.update(self.why(browser.attribution_plan(pending), changed))
+                cli["changed_sync"], cli["after_plan"] = pending.result()
             browser.receipt(cli["after_plan"], changed)
             after_view = browser.result()
-        installed = after_view["settled"]
-        self.check_installed("before-why", installed)
-        why = self.cli_xml("why", "why", self.project, self.repo, self.arch, self.leaf)
-        diff = self.cli_xml(
-            "compile-why", "why", self.project, self.repo, self.arch, self.leaf,
-            "--task", "do_compile",
-        )
-        self.check_installed("after-why", installed)
-        require(why.tag == "why" and why.findtext("root") == self.leaf and why.findall("direct"),
-                "osc why did not attribute the change to the fixture leaf")
-        require(diff.tag == "sigdiff" and diff.text and diff.text.strip(),
-                "osc why --task returned no signature difference")
-        cli.update(
-            root=why.findtext("root"),
-            direct_causes=len(why.findall("direct")),
-            compile_diff_sha256=sha256(diff.text.strip().encode()),
-        )
         cli["config_after_sha256"] = self.config("after")
         after = self.build("after", after_view, changed)
 
@@ -356,7 +372,9 @@ class Collector:
             "browser": {
                 "before": before_view["attribution"],
                 "after": after_view["attribution"],
-                **{key: after_view[key] for key in ("compile_diff_sha256", "graph", "progress")},
+                **{key: after_view[key] for key in (
+                    "changed_root", "compile_diff_sha256", "graph", "progress",
+                )},
             },
         }
 
@@ -404,13 +422,31 @@ class Browser:
             time.sleep(0.25)
         raise CaptureError("live browser never reached the installed plan UI")
 
+    def publish(self, name, content):
+        path = self.directory / f"{name}.tmp"
+        write_json(path, content)
+        path.rename(self.directory / f"{name}.json")
+
+    def submitted(self, source_commit):
+        self.publish("submitted", {"source_commit": source_commit})
+
     def receipt(self, plan, source_commit):
-        path = self.directory / "receipt.tmp"
-        write_json(path, {
+        self.publish("receipt", {
             "requested_generation": plan["requested_generation"],
             "source_commit": source_commit,
         })
-        path.rename(self.directory / "receipt.json")
+
+    def attribution_plan(self, pending):
+        path = self.directory / "attribution-plan.json"
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            if pending.done():
+                pending.result()  # Report sync/plan failure instead of waiting for attribution.
+            require(self.process.poll() is None, "live browser failed; see the private archive")
+            if path.is_file():
+                return read_json(path)
+            time.sleep(0.1)
+        raise CaptureError("browser did not observe the changed commit's attribution plan")
 
     def result(self):
         require(self.process.wait(timeout=self.timeout) == 0,

@@ -127,13 +127,18 @@ impl Cell {
                     && &publication.source_commit == commit,
                 "publication target and layer commit do not match the tested workflow"
             );
-            for origin in [&publication.image_origin, &publication.sdk_origin] {
-                ensure!(
-                    self.workflow
-                        .has_origin(changed, origin.plan_id, origin.job, origin.attempt),
-                    "publication artifact did not come from an observed successful attempt"
-                );
-            }
+            let image = &publication.image_origin;
+            ensure!(
+                self.workflow
+                    .has_image_origin(changed, image.plan_id, image.job, image.attempt),
+                "image did not come from a successful build wave after any precise leaf replan"
+            );
+            let sdk = &publication.sdk_origin;
+            ensure!(
+                self.workflow
+                    .has_origin(changed, sdk.plan_id, sdk.job, sdk.attempt),
+                "SDK did not come from an observed successful build wave"
+            );
         }
         Ok(())
     }
