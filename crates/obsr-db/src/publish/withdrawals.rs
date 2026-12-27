@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use super::{PublishError, PublishInputs};
 use crate::build::Target;
 
-/// A package or architecture withdrawal recorded against the binary index generation.
+/// A package or architecture withdrawal recorded against a publication input generation.
 ///
 /// This applies to any snapshot input for the architecture at or below
 /// [`Self::full_generation`], including inputs carried over from a previous snapshot.
@@ -21,7 +21,8 @@ pub struct Withdrawal {
     pub arch: Arch,
     /// Package to exclude, or `None` to exclude all packages for the architecture.
     pub package_name: Option<MultibuildName>,
-    /// Full-index generation when recorded, or zero if the index did not yet exist.
+    /// Full-index generation for a regular target, or the newest served or checkpointed
+    /// plan generation for Yocto. Zero means there was no such input when recorded.
     pub full_generation: i64,
     /// Request version used to mark only the withdrawal captured by the publisher.
     pub seq: i64,
@@ -44,11 +45,11 @@ pub struct AppliedWithdrawal {
 
 /// Records requests to exclude results from publication without modifying the binary index.
 pub trait PublishWithdrawalRepository: Send + Sync {
-    /// Records withdrawals at the target's current full-index generation.
+    /// Records withdrawals at the target's full-index or publishable Yocto plan generation.
     ///
     /// The caller must hold [`crate::advisory::xact_lock`] in namespace
     /// `publish-request` with the repository ID as a decimal string. The
-    /// generation is read without locking the binary index.
+    /// generation is read without locking the binary index or Yocto target.
     ///
     /// `None` withdraws the whole architecture; an empty package list does nothing.
     /// Returns the number of distinct keys inserted or refreshed. An existing
@@ -68,7 +69,7 @@ pub trait PublishWithdrawalRepository: Send + Sync {
     /// Lists withdrawals by architecture and package, with whole-architecture entries first.
     ///
     /// Pass `None` for all architectures. The publisher should read these rows
-    /// and the binary index in the same `REPEATABLE READ` snapshot.
+    /// and its publication inputs in the same `REPEATABLE READ` snapshot.
     ///
     /// # Errors
     ///
@@ -96,7 +97,7 @@ pub trait PublishWithdrawalRepository: Send + Sync {
     /// Call in the same `publish-request`-locked transaction as
     /// [`super::PublishedRepoRepository::switch_snapshot`] and pass the same `inputs`.
     /// A withdrawal expires when its architecture is absent from `inputs` or
-    /// its input generation exceeds the recorded full generation.
+    /// its input generation exceeds the recorded generation.
     ///
     /// Returns the number newly marked as applied plus the number deleted.
     ///
@@ -134,18 +135,40 @@ impl PublishWithdrawalRepository for PgPublishWithdrawals {
         });
         // Take the parent lock before writing child rows, matching repository deletion.
         // If no parent was locked, keep the requested ID so the foreign key rejects it.
+        // The current pointer can still serve an older input during a new publish.
+        // Only a checkpoint backed by a successful plan can extend that generation.
         let result = sqlx::query!(
             "WITH repository AS MATERIALIZED (
                  SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE
+             ), input AS MATERIALIZED (
+                 SELECT coalesce(r.id, requested.id) AS repository_id,
+                        CASE WHEN y.repository_id IS NULL THEN coalesce(s.generation, 0)
+                             ELSE greatest(0, (served.inputs ->> $2::text)::bigint, (
+                                 SELECT plan.generation
+                                 FROM yocto_plans AS plan
+                                 WHERE plan.repository_id = y.repository_id AND plan.arch = y.arch
+                                   AND plan.failure IS NULL
+                                   AND publication ->> 'format' = 'yocto'
+                                   AND publication ->> 'input_generation' ~ '^[1-9][0-9]*$'
+                                   AND publication -> 'input_generation' = to_jsonb(plan.generation)
+                             ))
+                        END AS generation
+                 FROM (VALUES ($1::bigint)) AS requested(id)
+                 LEFT JOIN repository AS r ON true
+                 LEFT JOIN yocto_targets AS y ON y.repository_id = r.id AND y.arch = $2
+                 LEFT JOIN prpa_full_state AS s ON s.repository_id = r.id AND s.arch = $2
+                 LEFT JOIN published_repos AS served ON served.repository_id = y.repository_id
+                     AND served.current_snapshot IS NOT NULL
+                 LEFT JOIN prpa_state AS checkpoint ON checkpoint.repository_id = y.repository_id
+                     AND checkpoint.arch = y.arch
+                 CROSS JOIN LATERAL (SELECT checkpoint.lastcheck -> 'publication' AS publication) AS c
              )
              INSERT INTO published_withdrawals AS w (repository_id, arch, package_name, full_generation)
-             SELECT coalesce(r.id, $1), $2, p.package_name, coalesce(s.generation, 0)
-             FROM (
+             SELECT input.repository_id, $2, p.package_name, input.generation
+             FROM input CROSS JOIN (
                  SELECT DISTINCT package_name
                  FROM unnest(coalesce($3::text[], ARRAY[NULL::text])) AS names(package_name)
              ) AS p
-             LEFT JOIN repository AS r ON true
-             LEFT JOIN prpa_full_state AS s ON s.repository_id = r.id AND s.arch = $2
              ON CONFLICT ON CONSTRAINT published_withdrawals_key DO UPDATE
              SET full_generation = EXCLUDED.full_generation, seq = EXCLUDED.seq,
                  applied = false, withdrawn_at = EXCLUDED.withdrawn_at

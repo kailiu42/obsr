@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH repository AS MATERIALIZED (\n                 SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE\n             ), input AS MATERIALIZED (\n                 SELECT coalesce(r.id, requested.id) AS repository_id,\n                        CASE WHEN y.repository_id IS NULL THEN coalesce(s.generation, 0)\n                             ELSE greatest(0, (served.inputs ->> $2::text)::bigint, (\n                                 SELECT plan.generation\n                                 FROM yocto_plans AS plan\n                                 WHERE plan.repository_id = y.repository_id AND plan.arch = y.arch\n                                   AND plan.failure IS NULL\n                                   AND publication ->> 'format' = 'yocto'\n                                   AND publication ->> 'input_generation' ~ '^[1-9][0-9]*$'\n                                   AND publication -> 'input_generation' = to_jsonb(plan.generation)\n                             ))\n                        END AS generation\n                 FROM (VALUES ($1::bigint)) AS requested(id)\n                 LEFT JOIN repository AS r ON true\n                 LEFT JOIN yocto_targets AS y ON y.repository_id = r.id AND y.arch = $2\n                 LEFT JOIN prpa_full_state AS s ON s.repository_id = r.id AND s.arch = $2\n                 LEFT JOIN published_repos AS served ON served.repository_id = y.repository_id\n                     AND served.current_snapshot IS NOT NULL\n                 LEFT JOIN prpa_state AS checkpoint ON checkpoint.repository_id = y.repository_id\n                     AND checkpoint.arch = y.arch\n                 CROSS JOIN LATERAL (SELECT checkpoint.lastcheck -> 'publication' AS publication) AS c\n             )\n             INSERT INTO published_withdrawals AS w (repository_id, arch, package_name, full_generation)\n             SELECT input.repository_id, $2, p.package_name, input.generation\n             FROM input CROSS JOIN (\n                 SELECT DISTINCT package_name\n                 FROM unnest(coalesce($3::text[], ARRAY[NULL::text])) AS names(package_name)\n             ) AS p\n             ON CONFLICT ON CONSTRAINT published_withdrawals_key DO UPDATE\n             SET full_generation = EXCLUDED.full_generation, seq = EXCLUDED.seq,\n                 applied = false, withdrawn_at = EXCLUDED.withdrawn_at\n             WHERE w.full_generation <> EXCLUDED.full_generation",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f742dc31bc6b4a9d184b59b315c9e001bd8f3e4587620c089e7b1f61f667402d"
+}
