@@ -16,6 +16,9 @@ use crate::{
     pool,
 };
 
+pub(super) mod history;
+pub use history::{DispatchCycle, DispatchHistory, DispatchRounds, dispatch_history};
+
 const TARGET_LOCK: &str = "yocto-target";
 
 /// Number of recent plans kept per repository by default, before retaining pinned plans.
@@ -135,16 +138,28 @@ async fn require_read_committed(conn: &mut PgConnection) -> Result<(), sqlx::Err
 ///
 /// Requires READ COMMITTED and a live composition target.
 pub async fn request(tx: &mut PgTransaction<'_>, target: &Target) -> Result<i64, PlanError> {
+    request_generation(tx, target, false).await
+}
+
+pub(super) async fn request_generation(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    rebuild: bool,
+) -> Result<i64, PlanError> {
     lock_target(tx, target).await?;
     require_live_target(tx, target).await?;
     Ok(sqlx::query_scalar(
-        "INSERT INTO yocto_targets (repository_id, arch, requested_generation) VALUES ($1, $2, 1)
+        "INSERT INTO yocto_targets (repository_id, arch, requested_generation, rebuild_generation)
+         VALUES ($1, $2, 1, $3::boolean::integer)
          ON CONFLICT (repository_id, arch) DO UPDATE
-         SET requested_generation = yocto_targets.requested_generation + 1
+         SET requested_generation = yocto_targets.requested_generation + 1,
+             rebuild_generation = CASE WHEN $3 THEN yocto_targets.requested_generation + 1
+                                       ELSE yocto_targets.rebuild_generation END
          RETURNING requested_generation",
     )
     .bind(target.repository_id)
     .bind(target.arch.as_str())
+    .bind(rebuild)
     .fetch_one(&mut **tx)
     .await?)
 }
@@ -169,6 +184,9 @@ pub async fn state(
 }
 
 /// Counts retained dispatched plans for the target's immutable context.
+///
+/// This is not a cycle budget. For retention-independent scheduling history,
+/// use [`dispatch_history`].
 ///
 /// # Errors
 ///
@@ -493,28 +511,37 @@ async fn write_plan_locked(
     .await?;
     if let Some(index) = index {
         store_units(tx, plan_id, index.units).await?;
-        sqlx::query(
-            "UPDATE yocto_unit_results r
+        confirm_finished(tx, target, plan_id).await?;
+    }
+    history::install_plan(tx, target, plan_id).await?;
+    Ok(plan_id)
+}
+
+async fn confirm_finished(
+    conn: &mut PgConnection,
+    target: &Target,
+    plan_id: i64,
+) -> Result<(), sqlx::Error> {
+    let latest_origin = sqlx::query_scalar(
+        "WITH confirmed AS (
+             UPDATE yocto_unit_results r
              SET status = 'succeeded', last_success_signature = r.actual_signature
              FROM yocto_plan_units u
              WHERE u.plan_id = $3 AND r.repository_id = $1 AND r.arch = $2
-               AND r.unit = u.unit AND r.status = 'finished' AND r.actual_signature = u.signature",
-        )
-        .bind(target.repository_id)
-        .bind(target.arch.as_str())
-        .bind(plan_id)
-        .execute(&mut **tx)
-        .await?;
-    }
-    sqlx::query(
-        "UPDATE yocto_targets SET current_plan_id = $3 WHERE repository_id = $1 AND arch = $2",
+               AND r.unit = u.unit AND r.status = 'finished' AND r.actual_signature = u.signature
+             RETURNING r.plan_id, r.job_id
+         )
+         SELECT plan_id FROM confirmed ORDER BY job_id DESC LIMIT 1",
     )
     .bind(target.repository_id)
     .bind(target.arch.as_str())
     .bind(plan_id)
-    .execute(&mut **tx)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(plan_id)
+    if let Some(source_plan_id) = latest_origin {
+        history::record_success(conn, target, source_plan_id).await?;
+    }
+    Ok(())
 }
 
 async fn store_units(

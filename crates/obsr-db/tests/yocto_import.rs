@@ -9,8 +9,8 @@ use obsr_db::build::{BuildError, SchedulerEpoch, Target};
 use obsr_db::testing::TestDb;
 use obsr_db::yocto::plans;
 use obsr_db::yocto::results::{
-    YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import, enqueue_wave,
-    import_committed, unit_artifacts,
+    YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import,
+    enqueue_precise_wave, enqueue_wave, import_committed, unit_artifacts,
 };
 use obsr_db::yocto::views::{
     HistorySource, HistorySources, UnitAttemptHistory, UnitAttemptStatus, ViewError,
@@ -803,6 +803,82 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
             "{name} at {job:?}"
         );
     }
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn direct_success_context_survives_a_failure_under_new_inputs() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut composition = Composition::seed(pool, "SuccessContext").await;
+    let successful_context = composition.context;
+    let groups: &[&[&str]] = &[&["recipe"]];
+    let first = composition.plan(pool, &[("recipe", A)]).await;
+    let job = composition.enqueue(pool, first, groups).await[0];
+    let job = finish(pool, job, false).await;
+    let report = output(vec![succeeded("recipe", A)], vec![]);
+    let mut tx = pool.begin().await.unwrap();
+    let YoctoImportStart::Pending(handle) = composition.begin(&mut tx, job, &report).await else {
+        panic!("first result must be pending");
+    };
+    handle
+        .apply(
+            &[decision(
+                "recipe",
+                YoctoResultState::Succeeded,
+                Some(A),
+                None,
+            )],
+            &[],
+        )
+        .await
+        .unwrap();
+    let history = plans::dispatch_history(&mut tx, &composition.target, successful_context)
+        .await
+        .unwrap();
+    assert_eq!(history.last_success_context_id, Some(successful_context));
+    composition.context = obsr_db::yocto::tasks::store_context(
+        &mut tx,
+        &composition.target,
+        &signature(C),
+        &json!({"changed": true}),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let second = composition.plan(pool, &[("recipe", B)]).await;
+    let job = composition.enqueue(pool, second, groups).await[0];
+    let job = finish(pool, job, false).await;
+    let report = output(
+        vec![YoctoUnitResult {
+            unit: unit("recipe"),
+            status: YoctoUnitStatus::Failed {
+                actual_signature: Some(signature(B)),
+                details: None,
+            },
+        }],
+        vec![],
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let YoctoImportStart::Pending(handle) = composition.begin(&mut tx, job, &report).await else {
+        panic!("later failure must be pending");
+    };
+    handle
+        .apply(
+            &[decision("recipe", YoctoResultState::Failed, Some(B), None)],
+            &[],
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut conn = pool.acquire().await.unwrap();
+    let history = plans::dispatch_history(&mut conn, &composition.target, composition.context)
+        .await
+        .unwrap();
+    assert_eq!(history.last_success_context_id, Some(successful_context));
     drop(conn);
     db.close().await;
 }
@@ -1636,23 +1712,47 @@ impl Composition {
                 dispatch_score: 0.0,
             })
             .collect();
-        let spec = YoctoJobSpec {
+        let mut tx = pool.begin().await.expect("begin enqueue");
+        let mut spec = YoctoJobSpec {
             version: YoctoSchemaVersion::V1,
             plan_id,
-            mode: if jobs.len() == 1 {
-                YoctoJobMode::Batch
-            } else {
-                YoctoJobMode::Precise
-            },
+            mode: YoctoJobMode::Batch,
             mode_reason: None,
             execution: Some(obsr_db::testing::yocto_execution()),
             inputs: Vec::new(),
             ignore_sstate: Vec::new(),
         };
-        let mut tx = pool.begin().await.expect("begin enqueue");
-        let ids = enqueue_wave(&mut tx, &self.epoch, &self.target, &spec, &jobs)
+        let ids = if jobs.len() == 1 {
+            enqueue_wave(&mut tx, &self.epoch, &self.target, &spec, &jobs).await
+        } else {
+            let digest: String = sqlx::query_scalar(
+                "SELECT c.digest FROM yocto_plans p JOIN yocto_contexts c ON c.id = p.context_id
+                 WHERE p.id = $1",
+            )
+            .bind(plan_id)
+            .fetch_one(&mut *tx)
             .await
-            .expect("enqueue fixture jobs");
+            .expect("read the installed plan's context digest");
+            spec.mode = YoctoJobMode::Precise;
+            spec.execution
+                .as_mut()
+                .expect("fixture has execution inputs")
+                .context_digest = digest.parse().expect("valid context digest");
+            let specs: Vec<_> = jobs
+                .iter()
+                .map(|job| {
+                    let mut spec = spec.clone();
+                    spec.execution
+                        .as_mut()
+                        .expect("fixture has execution inputs")
+                        .targets = vec![job.job_name.to_owned()];
+                    spec
+                })
+                .collect();
+            let wave: Vec<_> = jobs.into_iter().zip(&specs).collect();
+            enqueue_precise_wave(&mut tx, &self.epoch, &self.target, &wave).await
+        }
+        .expect("enqueue fixture jobs");
         tx.commit().await.expect("commit enqueue");
         ids
     }

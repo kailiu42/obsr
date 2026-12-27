@@ -17,12 +17,16 @@ use obsr_db::build::{BuildError, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::lease::Claim;
 use obsr_db::testing::{TestDb, expire_build_job_lease, yocto_execution};
+use obsr_db::yocto::results::{YoctoWaveJob, enqueue_precise_wave};
 use obsr_model::types::{
-    Attempt, ExecutionClass, GrantRecord, IsolationPolicy, JobId, ProjectName, ResourceGrant,
-    ResourceVector, SizingMode,
+    Attempt, ExecutionClass, GrantRecord, IsolationPolicy, JobId, MultibuildName, ProjectName,
+    ResourceGrant, ResourceVector, SizingMode,
 };
-use obsr_model::yocto::{YoctoJobMode, YoctoJobSpec, YoctoLayerRef, YoctoSchemaVersion};
+use obsr_model::yocto::{
+    YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef, YoctoSchemaVersion,
+};
 use sqlx::PgPool;
+use sqlx::types::Json;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -284,6 +288,102 @@ async fn racing_claims_recheck_the_frozen_domain_limit_and_retry_the_page() {
     assert_eq!(claim.item.lease.job.id, remaining.1);
     assert!(f.first_claim(ARCH).await.is_none());
     assert!(f.first_claim(OTHER_ARCH).await.is_none());
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn precise_wave_preserves_each_jobs_frozen_payload_through_claim() {
+    let f = Fixture::new().await;
+    let target = f.target(ARCH);
+    let epoch = f.epoch(ARCH);
+    let plan_id = f.plan(&["recipe:variant", "other"]).await;
+    let mut tx = f.pool().begin().await.unwrap();
+    let context: String = sqlx::query_scalar(
+        "UPDATE yocto_targets t SET current_plan_id = p.id, requested_generation = p.generation
+         FROM yocto_plans p JOIN yocto_contexts c ON c.id = p.context_id
+         WHERE p.id = $1 AND t.repository_id = p.repository_id AND t.arch = p.arch
+         RETURNING c.digest",
+    )
+    .bind(plan_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let mut execution = yocto_execution();
+    execution.context_digest = context.parse().unwrap();
+    execution.domain_chain = vec![f.fallback];
+    execution.targets = vec!["recipe-variant:do_populate_sysroot".into()];
+    let first = YoctoJobSpec {
+        version: YoctoSchemaVersion::V1,
+        plan_id,
+        mode: YoctoJobMode::Precise,
+        mode_reason: None,
+        execution: Some(execution),
+        inputs: vec![YoctoInputRef {
+            domain: f.fallback,
+            kind: YoctoInputKind::Sstate,
+            path: "ab/sstate-object".into(),
+            sha256: DIGEST.parse().unwrap(),
+        }],
+        ignore_sstate: vec!["recipe-variant".into()],
+    };
+    let mut second = first.clone();
+    second.execution.as_mut().unwrap().targets = vec!["other:do_package".into()];
+    second.inputs[0].path = "cd/other-sstate-object".into();
+    second.ignore_sstate = vec!["other".into()];
+    let specs = [first, second];
+    let units: [MultibuildName; 2] = ["recipe:variant", "other"].map(|name| name.parse().unwrap());
+    let wave: [_; 2] = std::array::from_fn(|index| {
+        (
+            YoctoWaveJob {
+                job_name: ["first", "second"][index],
+                units: std::slice::from_ref(&units[index]),
+                dispatch_score: 0.0,
+            },
+            &specs[index],
+        )
+    });
+    let ids = enqueue_precise_wave(&mut tx, &epoch, &target, &wave)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(ids.len(), 2);
+    let mut conn = f.pool().acquire().await.unwrap();
+    for ((id, spec), unit) in ids.into_iter().zip(specs).zip(units) {
+        let saved: Json<YoctoJobSpec> =
+            sqlx::query_scalar("SELECT task_spec FROM build_jobs WHERE id = $1")
+                .bind(id.get())
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(saved.0, spec);
+        let claim = f
+            .queue
+            .claim_yocto_priced(
+                &selector(ARCH),
+                LEASE,
+                WORKER,
+                &mut MatchCursor::default(),
+                &caps(),
+                |page| {
+                    page.iter()
+                        .find(|entry| entry.candidate.id == id)
+                        .map(|_| (id, grant()))
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.item.lease.job.id, id);
+        let assignment = PgBuildJobs
+            .yocto_assignment(&mut conn, claim.item.lease)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(assignment.task_spec, spec);
+        assert_eq!(assignment.units, [(unit, "fixture-recipe".to_owned())]);
+    }
+    drop(conn);
     f.db.close().await;
 }
 

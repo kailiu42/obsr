@@ -891,6 +891,30 @@ async fn waves_page_real_batches_and_match_only_the_settled_attempt() {
     assert_eq!(newest[0].assigned_units, 1);
     assert_eq!(newest[0].settled_jobs, 1);
     assert_eq!(newest[0].adoption, WaveAdoptionCounts::default());
+    assert_eq!(newest[0].mode, Some(YoctoJobMode::Batch));
+    assert_eq!(newest[0].mode_reason, Some(YoctoModeReason::ColdStart));
+    assert!(newest[0].elapsed.is_some());
+    let mut replay = pool.begin().await.unwrap();
+    assert!(matches!(
+        results::begin_import(
+            &mut replay,
+            shard,
+            &target,
+            zero_lease.job,
+            zero_lease.lease_id,
+            &zero_output,
+        )
+        .await
+        .unwrap(),
+        YoctoImportStart::Replay
+    ));
+    replay.commit().await.unwrap();
+    assert_eq!(
+        views::plan_waves(&mut read, project, &target, &wave_page)
+            .await
+            .unwrap(),
+        newest
+    );
     let older = views::plan_waves(
         &mut read,
         project,
@@ -905,6 +929,9 @@ async fn waves_page_real_batches_and_match_only_the_settled_attempt() {
     assert_eq!(older[0].cursor.plan_id, first);
     assert_eq!(older[0].assigned_units, 5);
     assert_eq!(older[0].settled_jobs, 1);
+    assert_eq!(older[0].mode, Some(YoctoJobMode::Batch));
+    assert_eq!(older[0].mode_reason, None);
+    assert!(older[0].elapsed.is_some());
     assert_eq!(
         older[0].adoption,
         WaveAdoptionCounts {
@@ -1063,6 +1090,13 @@ async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
         after: None,
         limit: 1,
     };
+    let queued = views::plan_waves(&mut read, project, &target, &wave_page)
+        .await
+        .unwrap();
+    assert_eq!(queued[0].mode, Some(YoctoJobMode::Precise));
+    assert_eq!(queued[0].mode_reason, None);
+    assert_eq!(queued[0].elapsed, None);
+    assert_eq!(queued[0].settled_jobs, 0);
     let first_page = view_jobs(&mut read, project, &target, PlanRef::Current, &job_page).await;
     assert_eq!(first_page[0].job.id, a);
     assert_eq!(first_page[0].mode, YoctoJobMode::Precise);
@@ -1092,18 +1126,35 @@ async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
         .is_empty()
     );
     let mut legacy = pool.begin().await.unwrap();
-    sqlx::query("UPDATE yocto_plans SET dispatched_job_count = NULL WHERE id = $1")
-        .bind(first)
-        .execute(&mut *legacy)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE yocto_plans SET dispatched_job_count = NULL, wave_mode = NULL,
+                wave_mode_reason = NULL, wave_enqueued_at = NULL,
+                wave_settled_job_count = NULL, wave_completed_at = NULL
+         WHERE id = $1",
+    )
+    .bind(first)
+    .execute(&mut *legacy)
+    .await
+    .unwrap();
     let legacy_waves = views::plan_waves(&mut legacy, project, &target, &wave_page)
         .await
         .unwrap();
     assert_eq!(legacy_waves[0].retention, WaveRetention::Unknown);
     assert_eq!(legacy_waves[0].dispatched_jobs, None);
+    assert_eq!(legacy_waves[0].mode, None);
+    assert_eq!(legacy_waves[0].mode_reason, None);
+    assert_eq!(legacy_waves[0].elapsed, None);
     legacy.rollback().await.unwrap();
 
+    // Give completion a deterministic lower bound without waiting on the clock.
+    sqlx::query(
+        "UPDATE yocto_plans SET wave_enqueued_at = clock_timestamp() - interval '1 minute'
+         WHERE id = $1",
+    )
+    .bind(first)
+    .execute(pool)
+    .await
+    .unwrap();
     let lease = dispatch_view_job(pool, b).await;
     sqlx::query("UPDATE build_jobs SET state = 'building', lease_expires_at = clock_timestamp() - interval '1 sec' WHERE id = $1")
         .bind(b.get()).execute(pool).await.unwrap();
@@ -1159,6 +1210,18 @@ async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
         .await
         .unwrap();
     assert_eq!(
+        results::settle_lost(&mut tx, &epoch, &target, a_attempt, "cancelled")
+            .await
+            .unwrap(),
+        results::YoctoImport::Replay
+    );
+    let in_progress = views::plan_waves(&mut tx, project, &target, &wave_page)
+        .await
+        .unwrap();
+    assert_eq!(in_progress[0].retention, WaveRetention::Complete);
+    assert_eq!(in_progress[0].settled_jobs, 1);
+    assert_eq!(in_progress[0].elapsed, None);
+    assert_eq!(
         PgBuildJobs
             .purge_terminal(
                 &mut tx,
@@ -1176,6 +1239,8 @@ async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
     assert_eq!(partial[0].dispatched_jobs, Some(2));
     assert_eq!(partial[0].retained_jobs, 1);
     assert_eq!(partial[0].assigned_units, 1);
+    assert_eq!(partial[0].mode, Some(YoctoJobMode::Precise));
+    assert_eq!(partial[0].elapsed, None);
     assert_eq!(
         view_jobs(&mut read, project, &target, selection, &job_page).await[0]
             .job
@@ -1205,6 +1270,10 @@ async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
     assert_eq!(settled[0].retention, WaveRetention::PartiallyPruned);
     assert_eq!(settled[0].settled_jobs, 1);
     assert_eq!(settled[0].adoption, WaveAdoptionCounts::default());
+    let elapsed = settled[0]
+        .elapsed
+        .expect("last cancellation completes the wave");
+    assert!(elapsed >= Duration::from_secs(60));
 
     let mut tx = pool.begin().await.unwrap();
     assert_eq!(
@@ -1234,6 +1303,9 @@ async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
     assert_eq!(pruned[0].retention, WaveRetention::AllJobsPruned);
     assert_eq!(pruned[0].dispatched_jobs, Some(2));
     assert_eq!(pruned[0].settled_jobs, 0);
+    assert_eq!(pruned[0].mode, Some(YoctoJobMode::Precise));
+    assert_eq!(pruned[0].mode_reason, None);
+    assert_eq!(pruned[0].elapsed, Some(elapsed));
     let mut tx = pool.begin().await.unwrap();
     assert_eq!(
         plans::prune(&mut tx, target.repository_id, Some(1))
@@ -1284,24 +1356,47 @@ async fn enqueue_view_wave(
             dispatch_score: 0.0,
         })
         .collect();
-    let precise = batches.len() > 1;
-    let spec = YoctoJobSpec {
+    let mut spec = YoctoJobSpec {
         version: YoctoSchemaVersion::V1,
         plan_id,
-        mode: if precise {
-            YoctoJobMode::Precise
-        } else {
-            YoctoJobMode::Batch
-        },
+        mode: YoctoJobMode::Batch,
         mode_reason,
         execution: Some(obsr_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
     };
     let mut tx = pool.begin().await.expect("begin wave enqueue");
-    let ids = results::enqueue_wave(&mut tx, epoch, target, &spec, &jobs)
+    let ids = if jobs.len() == 1 {
+        results::enqueue_wave(&mut tx, epoch, target, &spec, &jobs).await
+    } else {
+        let context: String = sqlx::query_scalar(
+            "SELECT c.digest FROM yocto_plans p JOIN yocto_contexts c ON c.id = p.context_id
+             WHERE p.id = $1",
+        )
+        .bind(plan_id)
+        .fetch_one(&mut *tx)
         .await
-        .expect("enqueue the view's wave");
+        .expect("read the installed plan's context digest");
+        spec.mode = YoctoJobMode::Precise;
+        spec.execution
+            .as_mut()
+            .expect("fixture has execution inputs")
+            .context_digest = context.parse().expect("valid context digest");
+        let specs: Vec<_> = batches
+            .iter()
+            .map(|units| {
+                let mut spec = spec.clone();
+                spec.execution
+                    .as_mut()
+                    .expect("fixture has execution inputs")
+                    .targets = vec![units[0].to_string()];
+                spec
+            })
+            .collect();
+        let wave: Vec<_> = jobs.into_iter().zip(&specs).collect();
+        results::enqueue_precise_wave(&mut tx, epoch, target, &wave).await
+    }
+    .expect("enqueue the view's wave");
     tx.commit().await.expect("commit the wave");
     ids
 }
