@@ -147,6 +147,7 @@ jobs:
           --exclude obsr-api --exclude obsr-backend --exclude obsr-backend-server --exclude obsr-db
           --features "$CI_TEST_FEATURES,obsr-source/testing"
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
+      - run: cargo run -p obsr-compat-qa --locked -- mcp inventory
 
   test:
     name: test

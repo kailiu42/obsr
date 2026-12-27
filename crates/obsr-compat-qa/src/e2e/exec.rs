@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -9,6 +9,50 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::Run;
+
+pub(super) fn read_admin_token() -> Result<String> {
+    let stdin = io::stdin();
+    ensure!(
+        !stdin.is_terminal(),
+        "refusing to read admin token from a terminal; pipe it into stdin"
+    );
+    let mut token = io::read_to_string(stdin.lock()).context("reading admin token from stdin")?;
+    token.truncate(token.trim_end().len());
+    ensure!(
+        !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid admin token on stdin"
+    );
+    Ok(token)
+}
+
+pub(super) enum Commands<'a> {
+    Nightly(&'a Run),
+    Standalone(&'a Path),
+}
+
+impl Commands<'_> {
+    pub(super) fn private(&self) -> &Path {
+        match self {
+            Self::Nightly(run) => &run.private,
+            Self::Standalone(private) => private,
+        }
+    }
+
+    pub(super) async fn exec(&self, cmd: &mut Command) -> Result<String> {
+        if let Self::Nightly(run) = self {
+            return run.exec(cmd).await;
+        }
+        let output = capture(cmd, self.private()).await?;
+        ensure!(
+            output.status.success(),
+            "{} failed ({}): {}",
+            cmd.as_std().get_program().to_string_lossy(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
 
 fn redact(text: &str, values: &[&str]) -> String {
     let mut result = text.to_owned();

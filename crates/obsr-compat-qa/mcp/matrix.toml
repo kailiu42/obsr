@@ -1,0 +1,42 @@
+# Each row expands to list and about calls on both endpoints. Accepted
+# credentials also exercise current_principal and both diagnostic tools.
+# Values in arrays are [read/write, read-only].
+[credentials]
+anonymous = ["anonymous", "anonymous"]
+api-audience = ["invalid-token", "invalid-token"]
+rw-on-ro = ["skip", "invalid-token"]
+ro-on-rw = ["invalid-token", "skip"]
+id-token = ["invalid-token", "invalid-token"]
+refresh-token = ["invalid-token", "invalid-token"]
+cookie = ["invalid-token", "invalid-token"]
+url = ["bad-request", "bad-request"]
+machine = ["member", "member"]
+bob = ["member", "member"]
+alice = ["member", "member"]
+admin = ["admin", "admin"]
+fresh = ["member", "member"]
+expired = ["invalid-token", "invalid-token"]
+
+[phases.both]
+endpoints = ["open", "open"]
+expiry = true
+
+[phases.readonly]
+endpoints = ["absent", "open"]
+
+[phases.dev-alice]
+endpoints = ["open", "open"]
+
+[phases.dev-admin]
+endpoints = ["open", "open"]
+admin_dev = true
+
+# The both phase uses an isolated private project. The same Alice token and
+# resource cursor are used before and after Admin revokes the maintainer role.
+[project]
+ordinary_read = "object-denied"
+maintainer_write = "success"
+maintainer_read = "success"
+maintainer_cursor = "success"
+revoked_read = "object-denied"
+revoked_cursor = "object-denied"

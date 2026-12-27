@@ -21,6 +21,70 @@ they use the same `obsr-dev` cluster name and `deploy/kind/.state` directory.
 
 ## Run from the repository root
 
+### MCP acceptance
+
+Use an isolated x86-64 Linux runner with Docker or Podman, a free `obsr-dev`
+cluster name, and no existing `deploy/kind/.state` directory. Install `cpio`,
+`binutils`, `rpm` (including `rpmkeys` and Python bindings), `dpkg-dev`, GnuPG,
+`xz`, `jq`, and OpenSSL. Map
+`api`, `build`, `id`, `mcp`, `storage`, `download`, and `worker` under
+`obsr.localhost` to `127.0.0.1` for the duration of the run.
+
+```sh
+bash crates/obsr-compat-qa/e2e/env.sh tools
+export PATH="$PWD/target/compat/e2e/bin:$PATH"
+bash crates/obsr-compat-qa/e2e/mcp.sh all
+```
+
+The runner creates and tears down its own cluster. It uses real Keycloak
+sessions, runs the Gateway and Ingress paths, and includes live expiry checks
+(the upload session lifetime is 30 minutes). `all --skip-build` reuses the
+local `smoke` images; use it only when they were built from the tested
+revision.
+
+Use `mcp.sh routes` to verify the switch to Ingress and the subsequent
+MCP-disabled Gateway deployment without provisioning build roots. This is
+route evidence, not full MCP acceptance.
+
+Use `mcp.sh keycloak` to verify IdP fault handling without build roots. While
+Keycloak is down, both endpoints must accept a valid, correctly scoped token
+with a known public key and reject the other endpoint's token. A cold API
+verifier without public keys must return `503`. The harness then restores
+Keycloak and verifies both endpoints with fresh tokens.
+
+Use `mcp.sh diagnostics` to reproduce the three baseline build-diagnostic
+scenarios with the RPM build root. It does not run the fault or permission
+matrix.
+
+Native diagnostics without a public Web, XML/API or osc equivalent have
+their own per-action fixture evidence. The aggregate report requires the
+independent result check and the actual internal API listener trace for
+each action. Passing a broad diagnostic phase does not satisfy that gate.
+The stock Kind fixture verifies metrics' unavailable result against the
+API Deployment's absent monitor configuration; it does not attest to
+numerical queries from a configured monitor.
+
+Stock Kind acceptance keeps the isolated source-service and Yocto layer
+snapshot cases explicitly unaccepted under OBSR-578. They are not counted
+as passing comparisons. The stock aggregate still requires all other
+comparisons, including the per-format reports from the real RPM/deb
+lifecycle for artifact reads. On an already approved isolated environment,
+`OBSR_MCP_COMPARE_ISOLATED_SERVICES=1` can collect the source-service write
+observations without changing the stock acceptance scope.
+
+Use `mcp.sh compare` to exercise the MCP, Web API and osc operation
+comparisons on synthetic fixtures without running the build or fault
+phases. The report still lists any operation without a passing comparison.
+
+Use `mcp.sh controls` for the Gateway Host check and business comparisons
+that require an RPM build root and worker. It does not run the Debian build
+or the fault matrix.
+
+Share only `target/compat/mcp/report`, or the directory selected by
+`OBSR_MCP_REPORT_DIR`. Reports distinguish catalog matches from exercised
+operations and fail on missing comparison or trace evidence. Do not share
+private run directories, tokens, or raw Pod logs.
+
 ### Per-build Pod acceptance (K3s)
 
 This is separate from the kind suite. From a disposable Ubuntu 24.04 amd64

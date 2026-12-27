@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(inputs.sizing_only && '["sizing"]' || '["rpm","arch","debian","alpine","sizing"]') }}
+        scenario: ${{ fromJSON(inputs.sizing_only && '["sizing"]' || '["rpm","arch","debian","alpine","sizing","mcp"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.scenario == 'rpm' && 150 || 210 }}
     steps:
@@ -45,7 +45,7 @@ jobs:
           if [[ '${{ matrix.scenario }}' == arch ]]; then
             sudo apt-get install -y --no-install-recommends gnupg libarchive-tools \
               cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
-          elif [[ '${{ matrix.scenario }}' == debian ]]; then
+          elif [[ '${{ matrix.scenario }}' == debian || '${{ matrix.scenario }}' == mcp ]]; then
             sudo apt-get install -y --no-install-recommends binutils gnupg dpkg-dev xz-utils
           elif [[ '${{ matrix.scenario }}' == alpine ]]; then
             sudo apt-get install -y --no-install-recommends gnupg libarchive-tools openssh-client openssl
@@ -55,8 +55,8 @@ jobs:
           python-version: '3.12'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: target/compat/e2e/cache
-          key: e2e-${{ (matrix.scenario == 'sizing' && 'rpm' || matrix.scenario) }}-${{ runner.os }}-${{ (matrix.scenario == 'rpm' || matrix.scenario == 'sizing') && hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') || hashFiles(format('crates/obsr-compat-qa/e2e/fixtures/{0}/*', matrix.scenario)) }}
+          path: ${{ matrix.scenario == 'mcp' && 'target/compat/mcp/cache' || 'target/compat/e2e/cache' }}
+          key: e2e-${{ (matrix.scenario == 'sizing' && 'rpm' || matrix.scenario) }}-${{ runner.os }}-${{ matrix.scenario == 'mcp' && hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock', 'crates/obsr-compat-qa/e2e/fixtures/debian/*') || ((matrix.scenario == 'rpm' || matrix.scenario == 'sizing') && hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') || hashFiles(format('crates/obsr-compat-qa/e2e/fixtures/{0}/*', matrix.scenario))) }}
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -87,44 +87,49 @@ jobs:
           python3 -B "$COMPAT_ROOT/e2e/container/test_verify_apk.py"
           python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/fixtures/alpine/oracle"
       - name: Build admin image
+        if: matrix.scenario != 'mcp'
         uses: ./.github/actions/build-image
         with:
           target: admin
           arch: amd64
           version: e2e
       - name: Build backend image
+        if: matrix.scenario != 'mcp'
         uses: ./.github/actions/build-image
         with:
           target: backend
           arch: amd64
           version: e2e
       - name: Build API image
+        if: matrix.scenario != 'mcp'
         uses: ./.github/actions/build-image
         with:
           target: api
           arch: amd64
           version: e2e
       - name: Build publisher image
+        if: matrix.scenario != 'mcp'
         uses: ./.github/actions/build-image
         with:
           target: publisher
           arch: amd64
           version: e2e
       - name: Build worker image
+        if: matrix.scenario != 'mcp'
         uses: ./.github/actions/build-image
         with:
           target: worker
           arch: amd64
           version: e2e
       - name: Start cluster and trust its development CA
-        if: matrix.scenario != 'sizing'
+        if: matrix.scenario != 'sizing' && matrix.scenario != 'mcp'
         run: |
           echo '127.0.0.1 api.obsr.localhost id.obsr.localhost storage.obsr.localhost download.obsr.localhost' | sudo tee -a /etc/hosts
           bash "$COMPAT_ROOT/e2e/env.sh" up
           sudo install -m 644 deploy/kind/.state/ca.crt /usr/local/share/ca-certificates/obsr-kind.crt
           sudo update-ca-certificates
       - name: Deploy OBSR
-        if: matrix.scenario != 'sizing'
+        if: matrix.scenario != 'sizing' && matrix.scenario != 'mcp'
         run: |
           bash "$COMPAT_ROOT/e2e/env.sh" deploy
           docker image prune -f
@@ -135,7 +140,7 @@ jobs:
           OBSR_COMPAT_ALPINE: ${{ matrix.scenario == 'alpine' && '1' || '0' }}
         run: '"$COMPAT_ROOT/oracle/up.sh"'
       - name: Run end-to-end flow
-        if: matrix.scenario != 'sizing'
+        if: matrix.scenario != 'sizing' && matrix.scenario != 'mcp'
         run: |
           mkdir -p target/compat/e2e/report
           git rev-parse HEAD > target/compat/e2e/report/commit.txt
@@ -151,6 +156,14 @@ jobs:
             --cache "$GITHUB_WORKSPACE/target/compat/e2e/cache" \
             --osc "$GITHUB_WORKSPACE/target/debug/osc" \
             --python-osc "$GITHUB_WORKSPACE/target/compat/e2e/venv/bin/osc"
+      - name: Verify MCP across both routes and the disposable build environment
+        if: matrix.scenario == 'mcp'
+        env:
+          KIND_EXPERIMENTAL_PROVIDER: docker
+          OBSR_MCP_REPORT_DIR: target/compat/e2e/report
+        run: |
+          echo '127.0.0.1 api.obsr.localhost build.obsr.localhost id.obsr.localhost mcp.obsr.localhost storage.obsr.localhost download.obsr.localhost worker.obsr.localhost' | sudo tee -a /etc/hosts
+          bash "$COMPAT_ROOT/e2e/mcp.sh" all
       - name: Run adaptive sizing and worker protocol lifecycle
         if: matrix.scenario == 'sizing'
         env:
@@ -163,7 +176,7 @@ jobs:
         timeout-minutes: 5
         run: '"$COMPAT_ROOT/oracle/down.sh"'
       - name: Collect cluster diagnostics
-        if: always()
+        if: always() && matrix.scenario != 'mcp'
         timeout-minutes: 5
         run: bash "$COMPAT_ROOT/e2e/env.sh" collect
       - name: Collect Alpine oracle provenance
@@ -181,6 +194,6 @@ jobs:
           path: target/compat/e2e/report/
           retention-days: 14
       - name: Tear down cluster
-        if: always()
+        if: always() && matrix.scenario != 'mcp'
         timeout-minutes: 5
         run: bash "$COMPAT_ROOT/e2e/env.sh" down

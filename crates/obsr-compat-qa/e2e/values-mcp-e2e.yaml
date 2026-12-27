@@ -1,0 +1,33 @@
+global:
+  environment: test
+
+api:
+  replicas: 1
+  config:
+    oidc:
+      client_logins:
+        obsr-ci: obsr-e2e
+        obsr-mcp-ci: obsr-mcp-machine
+        obsr-mcp-ci-readonly: obsr-mcp-machine-ro
+  extraEnv:
+    - name: RUST_LOG
+      value: info,obsr_api::middleware::trace=debug
+
+webui:
+  enabled: true
+  replicas: 1
+
+dispatcher:
+  replicas: 1
+
+componentStatus:
+  enabled: true
+
+mcp:
+  # One process makes the per-replica limit deterministic for this suite.
+  # This is not a production sizing recommendation.
+  replicas: 1
+  devDebug:
+    namespaces: [obsr-mcp-fixtures]
+    database:
+      existingSecret: obsr-mcp-e2e-diagnostics

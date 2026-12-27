@@ -7,6 +7,7 @@ mod cpio;
 mod e2e;
 mod http;
 mod known;
+mod mcp;
 mod poll;
 mod recording;
 mod report;
@@ -44,6 +45,9 @@ enum Action {
     /// Exercise package lifecycles on a disposable kind cluster.
     #[command(subcommand)]
     E2e(e2e::Command),
+    /// Verify the MCP contract independently of the server implementation.
+    #[command(subcommand)]
+    Mcp(mcp::Command),
     /// Record the responses to a scenario suite.
     Record {
         #[arg(long)]
@@ -96,6 +100,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Action::Builder(command) => return builder::execute(command, &cli.report_dir),
         Action::E2e(command) => {
             return e2e::execute(command, cli.root, cli.report_dir).await;
+        }
+        Action::Mcp(command) => {
+            mcp::execute(command, &cli.root, &cli.report_dir).await?;
+            return Ok(ExitCode::SUCCESS);
         }
         Action::Normalize { file } => {
             let body = std::fs::read(&file).with_context(|| file.display().to_string())?;
@@ -155,6 +163,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Action::Builder(_)
         | Action::E2e(_)
+        | Action::Mcp(_)
         | Action::Validate { .. }
         | Action::Normalize { .. } => {
             unreachable!("handled above")

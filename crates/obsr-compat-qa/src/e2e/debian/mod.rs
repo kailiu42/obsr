@@ -15,6 +15,8 @@ use tokio::time::{sleep, timeout};
 
 use super::{Run, publish};
 
+pub(super) use seed::{prepare_debian_base, seed_debian_base};
+
 pub(super) const PROJECT: &str = "obsr-e2e:debian";
 const BASE: &str = "obsr-e2e:debianbase";
 const ALIAS: &str = "Type: deb\n";
