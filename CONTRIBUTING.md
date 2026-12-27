@@ -92,9 +92,17 @@ when evolving an existing schema.
 
 On PRs, the CI and Images workflows use `cargo xtask ci-changes` to select
 jobs and image smoke targets. The `changes` job summary shows the selection
-and the first matching path for each selected job or target. The eight
-required checks (`fmt`, `clippy`, `test`, `arch`, `deny`, `dco`,
-`sqlx-offline`, and `webui`) do not depend on `changes`.
+and the first matching path for each selected check or target. The required
+checks are `fmt`, `clippy`, `test`, `arch`, `deny`, `dco`, `sqlx-offline`,
+`webui`, `kani`, and `fuzz-smoke`.
+
+The `test` check always runs. On PRs that only change `webui/**`, root
+`README.md` or `CONTRIBUTING.md`, or Markdown under `docs/`, it requires the
+frontend contract job instead of the full Rust test shards. Changes to
+`webui/openapi/ui-api-v1.json` run the API's Rust OpenAPI contract test;
+changes to `webui/security-headers.json` run the `obsr-webui` Rust tests.
+Any path outside this allowlist, a non-PR run, or a missing or failed
+change plan requires all Rust test shards to pass.
 
 Paths in the table are relative to the repository root. A crate's
 dependency closure includes the crate itself and its transitive workspace
