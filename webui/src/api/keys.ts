@@ -1,3 +1,6 @@
+const packageBinaries = (project: string, pkg: string) =>
+  ["project", project, "package", pkg, "binaries"] as const;
+
 export const keys = {
   configuration: () => ["configuration"] as const,
   components: () => ["components"] as const,
@@ -15,8 +18,9 @@ export const keys = {
     q: string,
     login: string | null,
   ) => ["rolePrincipals", project, pkg, kind, q, login] as const,
+  packageBinaries,
   binaries: (project: string, pkg: string, repository: string, arch: string) =>
-    ["project", project, "package", pkg, "binaries", repository, arch] as const,
+    [...packageBinaries(project, pkg), repository, arch] as const,
   architectures: () => ["architectures"] as const,
   fileContent: (
     project: string,

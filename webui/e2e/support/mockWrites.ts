@@ -32,6 +32,26 @@ interface ProjectState {
   metadataVersion: number;
   resultVersion: number;
   scheduled: Set<string>;
+  builds: Map<string, BuildState>;
+}
+
+type BuildTarget = Pick<Schema["TargetEvent"], "repository" | "arch">;
+type BuildAction = "abortbuild" | "restartbuild" | "wipebinaries";
+type BuildCode = NonNullable<Schema["ResultRow"]["codes"][number]>;
+
+interface BuildState {
+  packageName: string;
+  target: BuildTarget;
+  code: BuildCode;
+  binaries: Schema["BuildBinary"][];
+}
+
+function isBuildAction(value: string | undefined): value is BuildAction {
+  return (
+    value === "abortbuild" ||
+    value === "restartbuild" ||
+    value === "wipebinaries"
+  );
 }
 
 const architectures: Schema["Architecture"][] = [
@@ -66,6 +86,7 @@ function projectState(detail: Schema["ProjectDetail"]): ProjectState {
     metadataVersion: 1,
     resultVersion: 0,
     scheduled: new Set(),
+    builds: new Map(),
   };
 }
 
@@ -77,12 +98,10 @@ function repositoryUpdate(
   state.detail.meta_etag = `"v${++state.metadataVersion}"`;
   state.resultVersion++;
   state.scheduled.clear();
+  state.builds.clear();
 }
 
-function resultKey(
-  pkg: string,
-  { repository, arch }: Pick<Schema["TargetEvent"], "repository" | "arch">,
-) {
+function resultKey(pkg: string, { repository, arch }: BuildTarget) {
   return JSON.stringify([pkg, repository, arch]);
 }
 
@@ -101,14 +120,18 @@ function results(state: ProjectState, search: URLSearchParams) {
   );
   const selected = search.get("package");
   const rows: Schema["ResultRow"][] = [];
-  for (const name of state.packages.keys()) {
+  const names = new Set([
+    ...state.packages.keys(),
+    ...[...state.builds.values()].map(({ packageName }) => packageName),
+  ]);
+  for (const name of names) {
     if (selected && name !== selected) continue;
     rows.push({
       package: name,
       codes: targets.map((target) =>
         state.scheduled.has(resultKey(name, target))
           ? "scheduled"
-          : "succeeded",
+          : (state.builds.get(resultKey(name, target))?.code ?? "succeeded"),
       ),
       details: {},
     });
@@ -135,8 +158,23 @@ export function mockWrites() {
   // browse, result virtualization and log tests keep their existing fixtures.
   const states = new Map<string, ProjectState>();
   let allowProjectCreation = true;
+  let buildControlFailure: number | undefined;
+  const buildRequests: {
+    project: string;
+    packageName: string;
+    action: BuildAction;
+    body: Schema["PackageBuildControlRequest"];
+    csrf: string | undefined;
+  }[] = [];
+
+  function requireProject(name: string) {
+    const state = states.get(name);
+    if (!state) throw new Error(`Mock project ${name} was not seeded`);
+    return state;
+  }
 
   return {
+    buildRequests,
     seedFactory(editable = true) {
       const state = projectState({
         ...factory,
@@ -169,6 +207,30 @@ export function mockWrites() {
       });
       states.set(factory.name, state);
     },
+    seedBuild(
+      project: string,
+      packageName: string,
+      target: BuildTarget,
+      code: BuildCode,
+      binaries: Schema["BuildBinary"][] = [],
+    ) {
+      const state = requireProject(project);
+      state.builds.set(resultKey(packageName, target), {
+        packageName,
+        target,
+        code,
+        binaries,
+      });
+      state.resultVersion++;
+    },
+    failBuildControl(status: number) {
+      buildControlFailure = status;
+    },
+    revokeBuildPermission(project: string, packageName: string) {
+      const pkg = requireProject(project).packages.get(packageName);
+      if (!pkg) throw new Error(`Mock package ${packageName} was not seeded`);
+      pkg.detail.permissions = { ...pkg.detail.permissions, rebuild: false };
+    },
     denyProjectCreation() {
       allowProjectCreation = false;
     },
@@ -176,9 +238,7 @@ export function mockWrites() {
       name: string,
       repositories: Schema["ProjectRepository"][],
     ) {
-      const state = states.get(name);
-      if (!state) throw new Error(`Mock project ${name} was not seeded`);
-      repositoryUpdate(state, repositories);
+      repositoryUpdate(requireProject(name), repositories);
     },
     handle(route: Route, parts: string[], search: URLSearchParams) {
       const request = route.request();
@@ -300,6 +360,47 @@ export function mockWrites() {
       }
 
       if (resource !== "packages" || !packageName) return undefined;
+      if (parts.length === 4 && method === "POST" && isBuildAction(source)) {
+        const body =
+          request.postDataJSON() as Schema["PackageBuildControlRequest"];
+        const csrf = request.headers()["x-csrf-token"];
+        buildRequests.push({
+          project: projectName!,
+          packageName,
+          action: source,
+          body,
+          csrf,
+        });
+        if (csrf !== authenticated.csrf_token)
+          return problem(route, 403, "invalid_csrf_token");
+        if (buildControlFailure !== undefined)
+          return problem(route, buildControlFailure, "build_control_failed");
+        const matches = [...state.builds.values()].filter(
+          (build) =>
+            build.packageName === packageName &&
+            (!body.repository || body.repository === build.target.repository) &&
+            (!body.arch || body.arch === build.target.arch),
+        );
+        if (!matches.length) return problem(route, 404, "unknown_package");
+        for (const build of matches) {
+          if (source === "wipebinaries") build.binaries = [];
+          else if (build.code === "building")
+            build.code = source === "abortbuild" ? "failed" : "scheduled";
+        }
+        state.resultVersion++;
+        return route.fulfill({ status: 202 });
+      }
+
+      if (source === "repositories" && parts.length === 7 && method === "GET") {
+        const [, , , , repository, arch, name] = parts;
+        if (repository && arch && name === "binaries") {
+          const build = state.builds.get(
+            resultKey(packageName, { repository, arch }),
+          );
+          if (build) return route.fulfill({ json: build.binaries });
+        }
+      }
+
       const pkg = state.packages.get(packageName);
       if (!pkg) return problem(route, 404, "unknown_package");
       if (parts.length === 3 && method === "GET")

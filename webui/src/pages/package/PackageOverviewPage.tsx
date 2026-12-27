@@ -4,8 +4,10 @@ import { FilePlus } from "lucide-react";
 import { filesOptions, packageOptions } from "../../api/queries/packages";
 import { yoctoRoleOptions } from "../../api/queries/yocto";
 import { useSession } from "../../auth";
+import { BuildControls } from "../../build/BuildControls";
 import { BuildResultsBox } from "../../build/BuildResultsBox";
 import { RebuildButton } from "../../build/RebuildButton";
+import { sourcePackageName } from "../../build/sourcePackage";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
 import { buttonVariants } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
@@ -158,13 +160,28 @@ export function PackageOverviewPage() {
         delete: canDelete,
       },
     },
+    error: packageError,
   } = useSuspenseQuery(packageOptions(project, pkg));
   const { data: yocto } = useQuery(yoctoRoleOptions(project));
   const role = yocto?.role;
   const layer = role === "layer";
   const managed = isLayerProject(role);
-  const { data: session } = useSession();
+  const { data: session, isError: sessionError } = useSession();
   const login = session?.user?.login ?? null;
+  const sourcePkg = sourcePackageName(pkg);
+  const currentBuildScope =
+    !managed && rev === undefined && !sessionError && login !== null;
+  const sourcePackage = useQuery({
+    ...packageOptions(project, sourcePkg),
+    enabled: currentBuildScope && sourcePkg !== pkg,
+  });
+  const canWriteBuild =
+    currentBuildScope &&
+    (sourcePkg === pkg
+      ? !packageError && rebuild === true
+      : !sourcePackage.isError &&
+        sourcePackage.data?.permissions.rebuild === true);
+  const buildScope = JSON.stringify([project, pkg, login, rev]);
   const canEdit = Boolean(
     !managed &&
     session?.user &&
@@ -172,10 +189,11 @@ export function PackageOverviewPage() {
     edit_sources &&
     rev === undefined,
   );
-  const showActions =
+  const showRebuild =
     !managed &&
     session?.user &&
-    (canEdit || (rev === undefined && rebuild) || canDelete);
+    rev === undefined &&
+    (canEdit || rebuild || canDelete);
   return (
     <div className="core-page core-browse">
       {(title || description) && (
@@ -215,7 +233,7 @@ export function PackageOverviewPage() {
         </p>
       )}
       {!managed && (
-        <div className="core-toolbar" hidden={!showActions}>
+        <div className="core-toolbar tw:empty:hidden!">
           {canEdit && (
             <Link
               className={buttonVariants()}
@@ -227,7 +245,7 @@ export function PackageOverviewPage() {
               Add File
             </Link>
           )}
-          {session?.user && rev === undefined && (
+          {showRebuild && (
             <RebuildButton
               key={`${project}/${pkg}`}
               project={project}
@@ -235,6 +253,13 @@ export function PackageOverviewPage() {
               canRebuild={rebuild ?? false}
             />
           )}
+          <BuildControls
+            key={buildScope}
+            project={project}
+            packageName={pkg}
+            canWrite={canWriteBuild}
+            wipe
+          />
           <DeleteResourceDialog
             key={`delete/${project}/${pkg}`}
             project={project}
@@ -246,7 +271,12 @@ export function PackageOverviewPage() {
       <div className={managed ? "browse-stack" : "browse-overview"}>
         {!managed && (
           <Card className="core-panel browse-results" size="sm">
-            <BuildResultsBox project={project} pkg={pkg} />
+            <BuildResultsBox
+              key={buildScope}
+              project={project}
+              pkg={pkg}
+              canWrite={canWriteBuild}
+            />
           </Card>
         )}
         <div className="browse-stack">

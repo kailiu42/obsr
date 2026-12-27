@@ -10,7 +10,7 @@ import {
   type LogBuffer,
 } from "./logBuffer";
 
-type LiveLog = {
+export type LiveLog = {
   buffer: LogBuffer;
   job: Schema["LogStatus"];
   mode: Schema["LogState"] | "polling" | "catching-up" | "stopped";
@@ -29,7 +29,9 @@ export function useLiveLog(
     }),
     [snapshot],
   );
-  const [log, setLog] = useState(initial);
+  const [stream, setStream] = useState({ initial, log: initial });
+  // Drop the previous stream immediately when the snapshot changes.
+  if (stream.initial !== initial) setStream({ initial, log: initial });
 
   useEffect(() => {
     if (initial.mode !== "live") return;
@@ -43,7 +45,7 @@ export function useLiveLog(
     let current = initial;
     function update(change: Partial<LiveLog>) {
       current = { ...current, ...change };
-      setLog(current);
+      setStream({ initial, log: current });
     }
 
     function stop(status: number) {
@@ -172,5 +174,5 @@ export function useLiveLog(
     };
   }, [initial, project, pkg, repository, arch]);
 
-  return log;
+  return stream.initial === initial ? stream.log : initial;
 }

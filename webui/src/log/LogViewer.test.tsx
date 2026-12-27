@@ -1,11 +1,25 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { queryClient, sessionOptions, type Schema } from "../api/client";
+import { packageOptions } from "../api/queries/packages";
+import { createAppRouter } from "../router";
+import { anonymous, authenticated } from "../test/fixtures";
 import { liveLog } from "../test/fixtures/logs";
+import { pkg } from "../test/fixtures/p1";
+import { server } from "../test/server";
 import { appendChunk, appendSnapshot, restartLog } from "./logBuffer";
 import { LogViewer } from "./LogViewer";
-import { useLiveLog } from "./useLiveLog";
-
-vi.mock("./useLiveLog");
 
 const target = {
   project: "Factory",
@@ -105,16 +119,13 @@ function followButton(name: "Pause" | "Follow") {
 
 function mountLog() {
   let buffer = appendSnapshot(restartLog(snapshot.attempt), snapshot);
-  const viewer = <LogViewer target={target} snapshot={snapshot} />;
-  const publish = () => {
-    vi.mocked(useLiveLog).mockReturnValue({
-      buffer,
-      job: snapshot.job,
-      mode: "live",
-    });
-  };
-  publish();
-  const { rerender } = render(viewer);
+  const viewer = () => (
+    <LogViewer
+      target={target}
+      log={{ buffer, job: snapshot.job, mode: "live" }}
+    />
+  );
+  const { rerender } = render(viewer());
   const viewport = screen.getByRole("log", { name: "Build output" });
   const scroll = () => fireEvent.scroll(viewport);
   const end = () => viewport.scrollHeight - viewport.clientHeight;
@@ -134,8 +145,7 @@ function mountLog() {
         { attempt: snapshot.attempt, offset, text },
         offset + text.length,
       );
-      publish();
-      rerender(<LogViewer target={target} snapshot={snapshot} />);
+      rerender(viewer());
     },
     moveTo(top: number) {
       viewport.scrollTop = top;
@@ -144,6 +154,137 @@ function mountLog() {
     scroll,
   };
 }
+
+const flavoredPackage = "hello:debug";
+const packagesApi = "/ui-api/v1/projects/Factory/packages";
+const flavoredApi = `${packagesApi}/${encodeURIComponent(flavoredPackage)}`;
+const logApi = `${flavoredApi}/repositories/standard/x86_64/log`;
+
+function openFlavoredLog() {
+  vi.useRealTimers();
+  const router = createAppRouter(
+    createMemoryHistory({
+      initialEntries: [
+        `/package/live_build_log/Factory/${encodeURIComponent(flavoredPackage)}/standard/x86_64`,
+      ],
+    }),
+  );
+  render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+}
+
+test.each([false, true])(
+  "hides controls without source permission (signed in: %s)",
+  async (signedIn) => {
+    queryClient.setQueryData(
+      sessionOptions.queryKey,
+      signedIn ? authenticated : anonymous,
+    );
+    const requestedPackages: string[] = [];
+    server.use(
+      http.get(logApi, () =>
+        HttpResponse.json({ ...snapshot, state: "archived" }),
+      ),
+      http.get(`${packagesApi}/:name`, ({ params }) => {
+        requestedPackages.push(String(params.name));
+        // A flavored grant must not override a source-package denial.
+        return HttpResponse.json({
+          ...pkg,
+          permissions: { ...pkg.permissions, rebuild: params.name !== "hello" },
+        });
+      }),
+    );
+    openFlavoredLog();
+    await screen.findByText("Build finished");
+    if (signedIn) {
+      await waitFor(() =>
+        expect(
+          queryClient.getQueryData(packageOptions("Factory", "hello").queryKey),
+        ).toMatchObject({ permissions: { rebuild: false } }),
+      );
+    }
+    expect(requestedPackages).toEqual(signedIn ? ["hello"] : []);
+    expect(
+      screen.queryByRole("button", { name: "Wipe binaries" }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+test("tracks live job status and retains accepted feedback across the archived snapshot", async () => {
+  queryClient.setQueryData(sessionOptions.queryKey, authenticated);
+  let current: Schema["BuildLog"] = snapshot;
+  let events: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const requests: unknown[] = [];
+  server.use(
+    http.get(logApi, () => HttpResponse.json(current)),
+    http.get(
+      `${logApi}/events`,
+      () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              events = controller;
+            },
+          }),
+          { headers: { "Content-Type": "text/event-stream" } },
+        ),
+    ),
+    http.post(`${flavoredApi}/restartbuild`, async ({ request }) => {
+      requests.push(await request.json());
+      // An archived log can keep the last job code ("building").
+      current = { ...snapshot, state: "archived" };
+      return new HttpResponse(null, { status: 202 });
+    }),
+  );
+  openFlavoredLog();
+  const user = userEvent.setup();
+  const restart = await screen.findByRole("button", { name: "Restart build" });
+  await waitFor(() => expect(events).toBeDefined());
+  function publishStatus(code: string) {
+    events!.enqueue(
+      new TextEncoder().encode(
+        `event: status\ndata: ${JSON.stringify({ ...snapshot.job, code })}\n\n`,
+      ),
+    );
+  }
+  await user.click(restart);
+  const dialog = await screen.findByRole("dialog", { name: "Restart build" });
+  const confirm = within(dialog).getByRole("button", { name: "Restart build" });
+  publishStatus("failed");
+  await waitFor(() => expect(confirm).toBeDisabled());
+  await user.click(confirm);
+  expect(requests).toEqual([]);
+  await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+
+  publishStatus("building");
+  await user.click(
+    await screen.findByRole("button", { name: "Restart build" }),
+  );
+  const retry = await screen.findByRole("dialog", { name: "Restart build" });
+  expect(retry).toHaveTextContent(
+    "hello:debug in Factory for standard / x86_64",
+  );
+  await user.click(
+    within(retry).getByRole("button", { name: "Restart build" }),
+  );
+
+  await screen.findByText("Build finished");
+  expect(await screen.findByText(/request accepted/i)).toBeVisible();
+  expect(requests).toEqual([{ repository: "standard", arch: "x86_64" }]);
+  expect(
+    screen.queryByRole("button", { name: "Abort build" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Restart build" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Wipe binaries" }),
+  ).not.toBeInTheDocument();
+});
 
 test("recovers at visibility regain without a new log batch", () => {
   const { viewport, end, moveTo, append } = mountLog();
