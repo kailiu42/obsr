@@ -27,6 +27,7 @@ use obsr_storage_client::{
     worker::{BbservService, CacheClient, CacheError, DataPlaneError},
 };
 use percent_encoding::percent_decode_str;
+use tempfile::{NamedTempFile, TempPath};
 use tokio::{
     fs::File,
     io::{AsyncSeekExt as _, copy_bidirectional},
@@ -298,9 +299,11 @@ async fn fetch(state: &State, path: &str, head: bool) -> Result<Option<Response<
     for (domain, expected) in state.pins.candidates(path, &state.domains) {
         let key = CacheKey::new(domain, CacheClass::Sstate, path)?;
         // Even HEAD is based on verified bytes, rather than trusting remote
-        // headers. Anonymous spools cannot be reopened by the build.
+        // headers. Name the spool in the worker-only directory so workspace
+        // disk accounting sees it during both the download and the response.
+        let (file, path_guard) = NamedTempFile::new_in(&state.spool)?.into_parts();
         let mut spool = LimitedFile {
-            file: File::from_std(tempfile::tempfile_in(&state.spool)?),
+            file: File::from_std(file),
             remaining: state.max_bytes,
         };
         let verified = match expected {
@@ -318,7 +321,11 @@ async fn fetch(state: &State, path: &str, head: bool) -> Result<Option<Response<
             }
         };
         match verified {
-            Ok(metadata) => return Ok(Some(verified_response(spool.file, metadata, head).await?)),
+            Ok(metadata) => {
+                return Ok(Some(
+                    verified_response(spool.file, path_guard, metadata, head).await?,
+                ));
+            }
             Err(CacheError::Transfer(DataPlaneError::NotFound)) => continue,
             Err(error) => return Err(error.into()),
         }
@@ -328,6 +335,7 @@ async fn fetch(state: &State, path: &str, head: bool) -> Result<Option<Response<
 
 async fn verified_response(
     mut file: File,
+    path_guard: TempPath,
     metadata: CacheMetadata,
     head: bool,
 ) -> Result<Response<Body>> {
@@ -336,7 +344,11 @@ async fn verified_response(
     } else {
         file.rewind().await?;
         StreamBody::new(
-            ReaderStream::with_capacity(file, CHUNK_BYTES).map(|chunk| chunk.map(Frame::data)),
+            ReaderStream::with_capacity(file, CHUNK_BYTES).map(move |chunk| {
+                // Unlink when Hyper drops the body, including on disconnect.
+                let _guard = &path_guard;
+                chunk.map(Frame::data)
+            }),
         )
         .boxed_unsync()
     };
