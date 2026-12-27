@@ -1501,3 +1501,144 @@ resource allocation. For changed precise scarthgap/Podman runs at 32 CPUs
 and 64 GiB, flag executor-through-image times over 180 seconds with their
 stage breakdown. A timing miss is not a functional failure, and the wall
 time is not compared to that budget.
+
+## Yocto publication and device upgrades (E11, E13)
+
+Run on the authorized, disposable OBSR-387 lab once the reviewed OBSR-388
+adapter can observe real builds. Both kirkstone and scarthgap and both
+KVM and rootless Podman are required; a green Kind or PR job is not release
+acceptance. The release driver extends the `precise.sh` driver with a
+`--case release` branch. It receives `--release`, `--backend`, `--format`,
+`--nightly` (scheduler metadata), `--fixture` (release layer overlay), `--helpers`
+and `--output` (one new JSON file). It runs in a fresh private work directory
+with private `TMPDIR`. Set `OBSR_QA_YOCTO_CELL_TIMEOUT` to bound the **whole**
+cell (default 7200 seconds). The driver must tear down its VM, Git remote,
+browser, workspace and OBSR resources on success, failure and termination.
+Keep partial archives for diagnosis; never reuse their paths as a new run.
+
+| Release | Executor | Package class | Publish | Upgrade guest and use SDK |
+|---|---|---|---|---|
+| kirkstone | KVM | RPM | yes | — |
+| kirkstone | rootless Podman | ipk | yes | — |
+| scarthgap | KVM | RPM | yes | yes |
+| scarthgap | KVM | ipk | yes | yes |
+| scarthgap | rootless Podman | RPM | yes | — |
+
+For each cell, copy `yocto/fixtures/precise/base` to its own Git layer,
+overlay the release `recipes-qa` directory and add the project's previously
+trusted public key at
+`recipes-qa/obsr-release-trust/files/feed-key.asc`. Set the composition's
+local configuration from the appropriate `rpm.conf` or `ipk.conf` fragment
+and use the deployment's persistent PR service across both revisions.
+Use a supported QEMU machine for the scarthgap/KVM cells. Configure
+`obsr-precise-image` and `obsr-precise-image:do_populate_sdk` as publication
+targets and enable the matching feed. The fixture
+installs package management, a public feed trust anchor and
+`obsr-release-marker`. Publish the baseline before applying only
+`fixtures/precise/e2` to the layer. The changed commit must change the
+marker, not the recipe's PV, build configuration, machine or feed key.
+
+Collect the CLI and real browser observations alongside the executor's
+ordinary task starts, terminal attempt evidence and the signed download
+views. Wait for the attempts and publication to complete, not just the plan.
+Invoke `python3 "$HELPERS/workflow.py" SETTINGS.json PRIVATE_WORK workflow.json`
+with the existing `webui` Playwright dependency, Chromium, a real lab login,
+and an authenticated `obsr-osc`. Its module docstring defines the settings
+and two adapter callbacks: `attempt_collector` returns complete actual worker
+logs and task starts, and `pre_change` confirms the signed baseline and gets
+the sampler running before the collector pushes the changed Git commit.
+
+During release, sample the public current tree while the new closure is
+incomplete and across the actual switch. Record both publication reads
+bracketing each complete sample. Do not follow a mutable URL for a guest
+upgrade: use an immutable view of the accepted new feed. The driver must
+retain the verified old disk and new SDK installer locally until the guest
+checks finish.
+
+Use `publication.py` from the helpers directory (Python 3, GnuPG, and
+either `rpm`/`rpmkeys` with Python RPM bindings or `ar`/`opkg`):
+
+```sh
+python3 "$HELPERS/publication.py" snapshot "$PRIVATE_ARCH_ROOT" \
+  --generation "$SNAPSHOT_SERIAL" --composition "$PROJECT" --repository "$REPO" \
+  --arch "$ARCH" --layer "$LAYER" --image "$DISK_REL_PATH" --sdk "$SDK_REL_PATH" \
+  --format "$FORMAT" --key "$KEY" --fingerprint "$PIN" > release.json
+python3 "$HELPERS/publication.py" sample "$CURRENT_ARCH_URL" --phase before_closure \
+  --format "$FORMAT" --key "$KEY" --fingerprint "$PIN" > sample.json
+python3 "$HELPERS/publication.py" assemble baseline.json new.json sample-*.json \
+  --format "$FORMAT" --fingerprint "$PIN" > publication.json
+```
+
+Download each terminal snapshot from the real publication service into
+private scratch. `KEY` and `PIN` come from trusted lab configuration before
+the test, not from the served manifest. Keep taking `sample` observations
+while the publisher changes the live pointer (`switching`), and again after
+the new feed is confirmed (`after_switch`). Use actual status/attempt
+observations to assign phases. Keep the attempt and public route records
+that justify the serial and phase; do not reconstruct a sample from two
+saved terminal trees. Preserve cross-generation samples separately from
+valid same-generation samples. Each stable sample streams all signed
+artifacts and the feed, so size the `sample --timeout` deadline for actual
+image and SDK transfers. Use the published uncompressed ext4 disk for QEMU.
+
+On the two scarthgap/KVM cells invoke the upgrade helper as an unprivileged
+user:
+
+```sh
+bash "$HELPERS/upgrade.sh" "$FORMAT" "$ARCH" "$OLD_DISK" "$OLD_DISK_SHA256" \
+  "$NEW_SDK" "$NEW_SDK_SHA256" "$NEW_LEAF_FEED_URL" "$LEAF_INDEX_SHA256" \
+  "$GUEST_TRANSPORT" > upgrade.json
+```
+
+`LEAF_INDEX_SHA256` refers to the signed `repodata/repomd.xml` or uncompressed
+`Packages` for the leaf package's architecture. The lab transport interface
+(`upgrade.sh --help`) must boot the given disk with QEMU/KVM in a writable
+overlay, provide root command execution and byte-for-byte file transfer
+in that guest, and remove the VM. It must not replace the disk or inject
+packages. The helper configures only the new feed, checks what the guest
+package manager actually downloaded, runs the marker before and after the
+native upgrade, and compiles a C probe with the authenticated SDK's own GCC
+and target sysroot. Only the probe, not the installer or a package, is copied
+into the upgraded guest for execution.
+
+### Nightly collection and replay
+
+The scheduler provides a file such as
+`{"schema_version":1,"workflow":"yocto-release","run_id":"42718","event":"schedule","scheduled_day":20815}`.
+Here `scheduled_day` is the UTC day of the **scheduled occurrence**, expressed
+as whole days since 1970-01-01 UTC. A retry preserves the original occurrence
+and run ID. Review the raw runs against these fields; replay checks projection
+consistency, not scheduler or adapter authenticity.
+
+```sh
+qa=crates/obsr-compat-qa/e2e/yocto/release.sh
+OBSR_QA_YOCTO_NIGHTLY="$RUN_METADATA" bash "$qa" live "$DRIVER" "$RUN_DIR"
+bash "$qa" --replay "$NIGHT_1" "$NIGHT_2"
+```
+
+Each reviewed capture folder contains `run.json` and the five
+`<release>-<backend>-<format>.json` files. Each cell has `schema_version: 1`,
+`run_id`, `cell` (the matrix filename stem), and the `workflow`, `publication`,
+and (for the two E13 cells only) `upgrade` objects. The Rust
+[capture types](../tests/yocto_release.rs) define the projection. A successful
+live command checks **one** archive; only replay of adjacent, distinct
+scheduled occurrences can accept E11 and E13. Attach the actual run links to
+the acceptance report; neither handcrafted JSON nor a second copy of an
+archive is a second run.
+
+Replay prints a row for every E1–E14 case. Optionally put a reviewed
+`other-cases.json` in the **second** archive to include results from the
+owners of E1, E5–E10, E12 (OBSR-388), E2–E4 (OBSR-390/OBSR-621) and E14
+(OBSR-368). It is an array of `{ "case": 2, "status": "pass", "run":
+"https://github.com/kailiu42/obsr/actions/runs/42718" }` records. Statuses are
+`pass`, `fail` and `not_run`; report these as externally reviewed results,
+not as release-checker passes. Missing cases remain explicitly unverified.
+
+Export only the reviewed projection and run identifiers. Keep auth
+headers, private URLs with credentials, browser state, private keys,
+unfiltered task logs, package bytes, VM disks and SDK installers in private
+lab scratch, not runner logs or archives. The outer runner suppresses the
+driver's output; use the cell and failing stage in replay to locate the
+matching private records. An unavailable lab, failed signature, missing
+artifact or missing contemporaneous observation must not be treated as a
+passing replay.
