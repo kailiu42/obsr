@@ -34,7 +34,9 @@ ip link set lo up
 # The worker attaches the xattr-capable job disk second and enforces read-only
 # virtiofs exports on the host for inputs. No NIC is attached to the VM.
 mount -t ext4 -o nodev,nosuid /dev/vdb /obsr/work
-chown 1000:1000 /obsr/work
+# The seeded request inherits the host worker's UID, GID and umask.
+chown 1000:1000 /obsr/work /obsr/work/request.json
+chmod 0600 /obsr/work/request.json
 modprobe vmw_vsock_virtio_transport
 for mountpoint in /obsr/proxy /obsr/sockets; do
     mount -t tmpfs -o nodev,nosuid,noexec,mode=0700,uid=1000,gid=1000 tmpfs "$mountpoint"
