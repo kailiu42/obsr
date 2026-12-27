@@ -1075,7 +1075,7 @@ impl Slots {
                 return Ok(Admission::Refused(Mode::Draining));
             }
             let execution = if yocto {
-                Execution::YoctoPodman
+                Execution::Yocto
             } else if route == Route::Native {
                 Execution::NativeKvm
             } else {

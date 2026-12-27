@@ -451,13 +451,13 @@ impl WorkerConfig {
         );
         if let Some(yocto) = &self.yocto {
             ensure!(
-                self.build.vm_type == VmType::Podman
+                matches!(self.build.vm_type, VmType::Podman | VmType::Kvm)
                     && self.kubernetes.is_none()
                     && self.build.native_kvm.is_none()
                     && self.rollout.is_none(),
-                "yocto requires a dedicated rootless Podman worker"
+                "yocto requires a dedicated KVM or rootless Podman worker"
             );
-            yocto.validate()?;
+            yocto.validate(self.build.vm_type)?;
         }
         if let Some(capacity) = &self.capacity {
             ensure!(
@@ -515,7 +515,7 @@ impl WorkerConfig {
             self.build.logsizelimit > 0,
             "build.logsizelimit must be positive"
         );
-        if self.build.vm_type == VmType::Kvm {
+        if self.build.vm_type == VmType::Kvm && self.yocto.is_none() {
             let vm = &self.build.vm;
             ensure!(
                 vm.memory > 0 && vm.disk > 0 && vm.swap > 0,

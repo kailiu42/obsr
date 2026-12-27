@@ -114,7 +114,7 @@ pub async fn run(path: &Path) -> Result<()> {
             None => None,
         };
         let cgroups = if config.yocto.is_some() {
-            Some(Arc::new(cgroup::Cgroups::setup_yocto()?))
+            Some(Arc::new(cgroup::Cgroups::setup_yocto(vm)?))
         } else if kube.is_some() {
             None
         } else {
@@ -179,6 +179,11 @@ pub async fn run(path: &Path) -> Result<()> {
             }
             executor::clear_root(&root).await?;
         }
+        if let Some(host) = &yocto {
+            // In KVM the cgroup owns QEMU and virtiofsd. Reap both before
+            // removing the stale work disk or virtiofs mount sources.
+            host.cleanup_workspaces()?;
+        }
         let mut resources = resources::Resources::discover(
             &config,
             cache.remaining_growth().await,
@@ -214,7 +219,7 @@ pub async fn run(path: &Path) -> Result<()> {
             if native_kvm.is_some() {
                 hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
             }
-            if vm == executor::VmType::Kvm && probe_obs_build_kvm() {
+            if vm == executor::VmType::Kvm && yocto.is_none() && probe_obs_build_kvm() {
                 hello
                     .capabilities
                     .push(executor::pesign::CAPABILITY.to_owned());

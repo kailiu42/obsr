@@ -27,7 +27,7 @@ const YOCTO_OVERHEAD: ResourceVector = ResourceVector {
 pub(crate) enum Execution {
     Legacy,
     NativeKvm,
-    YoctoPodman,
+    Yocto,
 }
 
 pub(crate) struct Resources {
@@ -212,7 +212,14 @@ impl Resources {
         Ok(Self {
             capacity,
             overhead: if config.yocto.is_some() {
-                YOCTO_OVERHEAD
+                ResourceVector {
+                    memory_bytes: if build.vm_type == VmType::Kvm {
+                        crate::yocto::KVM_MEMORY_OVERHEAD
+                    } else {
+                        YOCTO_OVERHEAD.memory_bytes
+                    },
+                    ..YOCTO_OVERHEAD
+                }
             } else {
                 overhead
             },
@@ -337,7 +344,7 @@ impl Resources {
                     memory_bytes: self.capacity.memory_bytes / slots,
                     disk_bytes: self.capacity.disk_bytes / slots,
                 },
-                YOCTO_OVERHEAD,
+                self.overhead,
             )),
             jobs,
             cpu_limit_millis,
@@ -353,7 +360,7 @@ impl Resources {
                     .expect("native execution was selected only for a configured native pool")
                     .static_charge
             }
-            Execution::YoctoPodman => unreachable!("Yocto uses an explicit or generated grant"),
+            Execution::Yocto => unreachable!("Yocto uses an explicit or generated grant"),
         }
     }
 
@@ -410,10 +417,10 @@ impl Resources {
                     ..self.overhead
                 }
             }
-            Execution::YoctoPodman => {
+            Execution::Yocto => {
                 // Reserve the enforced burst limit, not just the requested share.
                 charge.cpu_millis = charge.cpu_millis.max(grant.cpu_limit_millis);
-                YOCTO_OVERHEAD
+                self.overhead
             }
         };
         let available = subtract(self.capacity, overhead);
@@ -615,7 +622,10 @@ mod tests {
     #[test]
     fn yocto_static_grants_fit_the_slot_share_including_executor_overhead() {
         let capacity = vector(3500, 4096 * MIB, 8192 * MIB);
-        let resources = Resources::fixture(capacity, ResourceVector::default());
+        let resources = Resources {
+            overhead: YOCTO_OVERHEAD,
+            ..Resources::fixture(capacity, ResourceVector::default())
+        };
         let grant = resources.yocto_static_grant(2, 8);
         assert_eq!(
             grant,
@@ -625,7 +635,7 @@ mod tests {
                 cpu_limit_millis: 1000,
             }
         );
-        let charge = resources.charge(&grant, Execution::YoctoPodman).unwrap();
+        let charge = resources.charge(&grant, Execution::Yocto).unwrap();
         assert_eq!(charge, vector(1000, 2048 * MIB, 4096 * MIB));
         assert!(fits(charge, resources.remaining([charge])));
         assert!(!fits(charge, resources.remaining([charge, charge])));
@@ -634,14 +644,17 @@ mod tests {
     #[test]
     fn yocto_cpu_burst_limit_must_fit_even_if_its_nominal_charge_fits() {
         let capacity = vector(1500, 4096 * MIB, 8192 * MIB);
-        let resources = Resources::fixture(capacity, ResourceVector::default());
+        let resources = Resources {
+            overhead: YOCTO_OVERHEAD,
+            ..Resources::fixture(capacity, ResourceVector::default())
+        };
         let grant = ResourceGrant {
             charged: Some(vector(1000, MIB, MIB)),
             jobs: 2,
             cpu_limit_millis: 2000,
         };
         assert_eq!(
-            resources.charge(&grant, Execution::YoctoPodman),
+            resources.charge(&grant, Execution::Yocto),
             Err(RejectReason::ExceedsCapacity)
         );
     }
