@@ -10,10 +10,10 @@ use obsr_db::{
     yocto::views::{self, UnitFilter},
 };
 use obsr_model::{
-    types::{Arch, ProjectName, Prpa, RepoName},
+    types::{Arch, ProjectName, Prpa, RepoName, RepoStateCode},
     xml::{
         directory::{Directory, DirectoryItem},
-        result::ResultEntry,
+        result::{BuildRepoStatus, ResultEntry},
     },
 };
 
@@ -113,6 +113,33 @@ pub(super) async fn packages(
     if let Some(view) = params.one("view") {
         if view != "status" {
             return Err(unsupported("view"));
+        }
+        if let Some((tx, mut targets)) = build::yocto::result_targets(
+            &state,
+            &principal,
+            &project,
+            std::slice::from_ref(&repository),
+            std::slice::from_ref(&arch),
+        )
+        .await?
+        {
+            let target = targets.pop().ok_or_else(ApiError::missing)?;
+            let plan = target.installed.map(|plan| plan.id);
+            let checkpoint = target
+                .prpa
+                .filter(|state| plan.is_some() && state.plan_id == plan);
+            tx.commit().await.map_err(ApiError::internal)?;
+            let (code, dirty, details) =
+                checkpoint.map_or((RepoStateCode::Unknown, None, None), |state| {
+                    let dirty = state.dirty || state.state == RepoStateCode::Scheduling;
+                    (state.state, dirty.then_some(true), state.details)
+                });
+            return backend_response(&BuildRepoStatus {
+                code,
+                dirty,
+                details,
+                build_id: None,
+            });
         }
         let target = Prpa::new(project, repository, arch);
         return backend_response(&build::reads(&state)?.repository_status(&target).await?);

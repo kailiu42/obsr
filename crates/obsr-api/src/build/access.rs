@@ -1,9 +1,14 @@
 //! Build access checks and source package resolution.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
+use axum::http::StatusCode;
+use obsr_backend::{Backend, ByteRange, ContentRange, Download, LogEntry, YoctoDownloadKey};
 use obsr_db::{build::binaries::Binary, yocto::results::unit_artifacts};
-use obsr_model::types::{FileName, MultibuildName, PackageName, ProjectName, Prpa};
+use obsr_model::{
+    types::{FileName, MultibuildName, PackageName, ProjectName, Prpa, Sha256},
+    yocto::LayerPath,
+};
 use time::OffsetDateTime;
 
 use crate::{
@@ -48,7 +53,138 @@ pub(crate) fn package_source_access(scope: &PackageScope<'_>) -> Result<bool, Ap
 pub(crate) struct YoctoBinary {
     pub(crate) filename: FileName,
     pub(crate) size: u64,
-    pub(crate) mtime: OffsetDateTime,
+    sha256: Sha256,
+}
+
+pub(crate) struct YoctoBinaries {
+    pub(crate) files: Vec<YoctoBinary>,
+    pub(crate) finished_at: Option<OffsetDateTime>,
+    key: Option<YoctoDownloadKey>,
+}
+
+impl YoctoBinaries {
+    pub(crate) fn key(&self) -> Result<&YoctoDownloadKey, ApiError> {
+        self.key.as_ref().ok_or_else(ApiError::missing)
+    }
+
+    pub(crate) fn get(&self, name: &FileName) -> Option<&YoctoBinary> {
+        self.files.iter().find(|file| &file.filename == name)
+    }
+
+    pub(crate) fn filter_sources(&mut self) {
+        let debian = has_debian_sources(self.files.iter().map(|file| file.filename.as_str()));
+        let visible = file_filter(false, debian);
+        self.files.retain(|file| visible(file.filename.as_str()));
+    }
+
+    pub(crate) async fn mtime(
+        &self,
+        state: &AppState,
+        file: &YoctoBinary,
+    ) -> Result<Option<OffsetDateTime>, ApiError> {
+        if let Some(time) = self.finished_at {
+            return Ok(Some(time));
+        }
+        Ok(file
+            .head(yocto_backend(state)?, self.key()?)
+            .await?
+            .last_modified
+            .map(OffsetDateTime::from))
+    }
+}
+
+impl YoctoBinary {
+    pub(crate) async fn head(
+        &self,
+        backend: &Backend,
+        key: &YoctoDownloadKey,
+    ) -> Result<LogEntry, ApiError> {
+        let head = backend
+            .head_yocto_artifact(key, &self.path()?, &self.sha256)
+            .await?;
+        if head.len != self.size {
+            return Err(ApiError::missing());
+        }
+        Ok(head)
+    }
+
+    pub(crate) async fn open(
+        &self,
+        backend: &Backend,
+        key: &YoctoDownloadKey,
+        range: Option<ByteRange>,
+    ) -> Result<Download, ApiError> {
+        let download = backend
+            .open_yocto_artifact(key, &self.path()?, &self.sha256, range)
+            .await?;
+        let size = download
+            .content_range
+            .map_or(download.len, |range| range.complete_length);
+        let digest = download
+            .etag
+            .as_deref()
+            .and_then(|tag| tag.strip_prefix('"')?.strip_suffix('"'));
+        if size != self.size
+            || digest != Some(self.sha256.as_str())
+            || !matches_range(self.size, range, download.content_range)
+        {
+            return Err(ApiError::missing());
+        }
+        Ok(download)
+    }
+
+    pub(crate) fn etag(&self) -> String {
+        format!("\"{}\"", self.sha256)
+    }
+
+    fn path(&self) -> Result<LayerPath, ApiError> {
+        self.filename.as_str().parse().map_err(ApiError::internal)
+    }
+}
+
+fn matches_range(size: u64, requested: Option<ByteRange>, served: Option<ContentRange>) -> bool {
+    let Some(requested) = requested else {
+        return served.is_none();
+    };
+    let (Some(end), Some(served)) = (size.checked_sub(1), served) else {
+        return false;
+    };
+    let expected = match requested {
+        ByteRange::Inclusive { start, end: last } => (start, last.min(end)),
+        ByteRange::From(start) => (start, end),
+        ByteRange::Suffix(len) => (size.saturating_sub(len), end),
+    };
+    (served.start, served.end) == expected
+}
+
+pub(crate) fn yocto_backend(state: &AppState) -> Result<&Arc<Backend>, ApiError> {
+    state.worker_components.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "build_service_unavailable",
+            "Build service unavailable",
+        )
+    })
+}
+
+fn yocto_artifact_name(path: &str) -> Option<FileName> {
+    // FileName rejects nested paths; never give them basename aliases.
+    if matches!(
+        path,
+        "TRAILER!!!"
+            | "_buildconfig"
+            | "_buildenv"
+            | "_buildinfo"
+            | "_history"
+            | "_jobhistory"
+            | "_log"
+            | "_repository"
+            | "_result"
+            | "_statistics"
+    ) {
+        return None;
+    }
+    path.parse().ok()
 }
 
 /// List committed, flat build filenames for an exact composition unit.
@@ -58,7 +194,7 @@ pub(crate) async fn yocto_package_files(
     principal: &Principal,
     target: &Prpa,
     package: &MultibuildName,
-) -> Result<Option<Vec<YoctoBinary>>, ApiError> {
+) -> Result<Option<YoctoBinaries>, ApiError> {
     let Some(latest) = super::yocto::latest_success(state, principal, target, package).await?
     else {
         return Ok(None);
@@ -70,37 +206,48 @@ pub(crate) async fn yocto_package_files(
     }
     scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
     let Some(result) = latest.result else {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(YoctoBinaries {
+            files: Vec::new(),
+            finished_at: None,
+            key: None,
+        }));
     };
-    let mtime = result.provenance.ok_or_else(ApiError::missing)?.finished_at;
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let artifacts = unit_artifacts(&mut conn, result.job, package)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Some(
-        artifacts
+    Ok(Some(YoctoBinaries {
+        key: Some(YoctoDownloadKey::new(
+            target.clone(),
+            package.clone(),
+            result.job,
+        )),
+        finished_at: result.finished_at,
+        files: artifacts
             .into_iter()
             .filter_map(|artifact| {
-                // Build URLs address a single filename, not an imported directory.
-                // Do not create basename aliases for nested artifacts.
                 Some(YoctoBinary {
-                    filename: artifact.path.try_into().ok()?,
+                    filename: yocto_artifact_name(&artifact.path)?,
                     size: artifact.size,
-                    mtime,
+                    sha256: artifact.sha256,
                 })
             })
             .collect(),
-    ))
+    }))
 }
 
 /// OBS filtersources applies the Debian allowlist to the whole directory,
 /// before narrowing it to a requested filename or cpio member set.
 pub(crate) fn package_filter(source: bool, files: &[Binary]) -> impl Fn(&str) -> bool + use<> {
-    let debian = !source
-        && files.iter().any(|row| {
-            let name = row.file.filename.as_str();
-            name.ends_with(".dsc") || name.ends_with(".sdeb")
-        });
+    let debian = !source && has_debian_sources(files.iter().map(|row| row.file.filename.as_str()));
+    file_filter(source, debian)
+}
+
+fn has_debian_sources<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
+    names.any(|name| name.ends_with(".dsc") || name.ends_with(".sdeb"))
+}
+
+fn file_filter(source: bool, debian: bool) -> impl Fn(&str) -> bool + use<> {
     move |name| {
         if debian {
             name.ends_with(".deb")
