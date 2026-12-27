@@ -336,6 +336,12 @@
     "api": {
       "allOf": [{ "$ref": "#/$defs/componentBase" }],
       "properties": {
+        "yocto": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": { "enabled": { "type": "boolean" } }
+        },
         "introspection": {
           "type": "object",
           "additionalProperties": false,

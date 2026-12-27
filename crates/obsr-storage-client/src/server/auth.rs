@@ -42,6 +42,7 @@ pub struct CallerAuthenticator {
     runner: Option<Arc<dyn RunnerTokenVerifier>>,
     fetch: Option<Arc<dyn ServiceTokenVerifier>>,
     planner: Option<Arc<dyn ServiceTokenVerifier>>,
+    artifact_reader: Option<Arc<dyn ServiceTokenVerifier>>,
 }
 
 struct Inner {
@@ -67,6 +68,7 @@ impl CallerAuthenticator {
             runner: None,
             fetch: None,
             planner: None,
+            artifact_reader: None,
         }
     }
 
@@ -96,6 +98,13 @@ impl CallerAuthenticator {
         self
     }
 
+    /// Enables plan and attribution reads for a dedicated artifact reader identity.
+    #[must_use]
+    pub fn with_artifact_reader(mut self, verifier: impl ServiceTokenVerifier + 'static) -> Self {
+        self.artifact_reader = Some(Arc::new(verifier));
+        self
+    }
+
     fn service_bearer<'a>(&self, headers: &'a HeaderMap) -> Result<&'a str, AuthError> {
         let bearer = bearer(headers)?;
         if bearer.starts_with("obsrcap.") {
@@ -109,6 +118,16 @@ impl CallerAuthenticator {
         if matches!(error, AuthError::InvalidToken | AuthError::Unavailable)
             && let Some(planner) = &self.planner
             && planner.verify(bearer).await.is_ok()
+        {
+            return AuthError::Forbidden;
+        }
+        error
+    }
+
+    async fn deny_artifact_reader(&self, bearer: &str, error: AuthError) -> AuthError {
+        if matches!(error, AuthError::InvalidToken | AuthError::Unavailable)
+            && let Some(reader) = &self.artifact_reader
+            && reader.verify(bearer).await.is_ok()
         {
             return AuthError::Forbidden;
         }
@@ -195,9 +214,44 @@ where
         let auth = CallerAuthenticator::from_ref(state);
         let bearer = auth.service_bearer(&parts.headers)?;
         if let Err(error) = auth.inner.service.verify(bearer).await {
-            return Err(auth.deny_planner(bearer, error).await);
+            let error = auth.deny_planner(bearer, error).await;
+            return Err(auth.deny_artifact_reader(bearer, error).await);
         }
         Ok(Self)
+    }
+}
+
+/// Extractor for internal cache reads. Routes must restrict artifact readers to
+/// plan and attribution objects.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ArtifactReadCaller {
+    /// An authorized internal service.
+    Service,
+    /// An authorized reader using its dedicated artifact credential.
+    ArtifactReader,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ArtifactReadCaller
+where
+    CallerAuthenticator: FromRef<S>,
+{
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let auth = CallerAuthenticator::from_ref(state);
+        let bearer = auth.service_bearer(&parts.headers)?;
+        let error = match auth.inner.service.verify(bearer).await {
+            Ok(()) => return Ok(Self::Service),
+            Err(error) => error,
+        };
+        // The audiences can match, so TokenReview can authenticate the reader
+        // but the shared verifier still rejects its service account.
+        if let Some(reader) = &auth.artifact_reader
+            && reader.verify(bearer).await.is_ok()
+        {
+            return Ok(Self::ArtifactReader);
+        }
+        Err(auth.deny_planner(bearer, error).await)
     }
 }
 
@@ -259,7 +313,8 @@ where
         let bearer = auth.service_bearer(&parts.headers)?;
         let fetch = auth.fetch.as_ref().ok_or(AuthError::Forbidden)?;
         if let Err(error) = fetch.verify(bearer).await {
-            return Err(auth.deny_planner(bearer, error).await);
+            let error = auth.deny_planner(bearer, error).await;
+            return Err(auth.deny_artifact_reader(bearer, error).await);
         }
         Ok(Self(()))
     }
@@ -286,7 +341,7 @@ where
             {
                 Err(AuthError::Forbidden)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(auth.deny_artifact_reader(bearer, error).await),
         }
     }
 }
@@ -365,7 +420,9 @@ mod tests {
     #[tokio::test]
     async fn capability_namespace_never_reaches_token_review() {
         let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
-        let auth = CallerAuthenticator::new(keys, NeverReview).with_runner(NeverReview);
+        let auth = CallerAuthenticator::new(keys, NeverReview)
+            .with_runner(NeverReview)
+            .with_artifact_reader(NeverReview);
         for token in ["obsrcap.v1.invalid", "obsrcap.v2.invalid"] {
             let (mut parts, ()) = Request::builder()
                 .header(AUTHORIZATION, format!("Bearer {token}"))
@@ -386,6 +443,10 @@ mod tests {
                     .await
                     .expect_err("invalid capability"),
                 AuthError::InvalidToken
+            );
+            assert_eq!(
+                ArtifactReadCaller::from_request_parts(&mut parts, &auth).await,
+                Err(AuthError::InvalidToken)
             );
         }
     }
@@ -515,6 +576,89 @@ mod tests {
     impl RunnerTokenVerifier for Reject {
         fn verify_runner<'a>(&'a self, _: &'a str) -> RunnerVerification<'a> {
             Box::pin(async { Err(self.0) })
+        }
+    }
+
+    struct ArtifactCredential;
+
+    impl ServiceTokenVerifier for ArtifactCredential {
+        fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
+            Box::pin(async move {
+                match bearer {
+                    "artifact-credential" => Ok(()),
+                    "unknown" => Err(AuthError::InvalidToken),
+                    _ => panic!("the artifact verifier must not review shared service credentials"),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn artifact_read_distinguishes_service_and_artifact_reader() {
+        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
+        let auth = CallerAuthenticator::new(keys, DistinctCredentials);
+        let (mut parts, ()) = Request::builder()
+            .header(AUTHORIZATION, "Bearer artifact-credential")
+            .body(())
+            .expect("artifact request")
+            .into_parts();
+        assert_eq!(
+            ArtifactReadCaller::from_request_parts(&mut parts, &auth).await,
+            Err(AuthError::Forbidden)
+        );
+
+        let auth = auth.with_artifact_reader(ArtifactCredential);
+        assert_eq!(
+            ArtifactReadCaller::from_request_parts(&mut parts, &auth).await,
+            Ok(ArtifactReadCaller::ArtifactReader)
+        );
+        assert_eq!(
+            ServiceCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("not a shared service"),
+            AuthError::Forbidden
+        );
+        parts.headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer ordinary-service"),
+        );
+        assert_eq!(
+            ArtifactReadCaller::from_request_parts(&mut parts, &auth).await,
+            Ok(ArtifactReadCaller::Service)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_positive_artifact_review_overrides_an_unavailable_shared_review() {
+        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
+        let auth = CallerAuthenticator::new(keys, Reject(AuthError::Unavailable))
+            .with_artifact_reader(ArtifactCredential);
+        let (mut parts, ()) = Request::new(()).into_parts();
+        for (header, read, service) in [
+            (
+                "Bearer artifact-credential",
+                Ok(ArtifactReadCaller::ArtifactReader),
+                AuthError::Forbidden,
+            ),
+            (
+                "Bearer unknown",
+                Err(AuthError::Unavailable),
+                AuthError::Unavailable,
+            ),
+        ] {
+            parts
+                .headers
+                .insert(AUTHORIZATION, HeaderValue::from_static(header));
+            assert_eq!(
+                ArtifactReadCaller::from_request_parts(&mut parts, &auth).await,
+                read
+            );
+            assert_eq!(
+                ServiceCaller::from_request_parts(&mut parts, &auth)
+                    .await
+                    .expect_err("not a shared service"),
+                service
+            );
         }
     }
 

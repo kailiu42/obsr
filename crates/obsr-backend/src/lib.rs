@@ -23,6 +23,7 @@ pub mod source;
 pub mod testing;
 mod worker_components;
 mod worker_status;
+pub mod yocto;
 
 pub use backend::{Backend, BackendError, BackendErrorKind};
 pub use build_config::BuildConfigs;

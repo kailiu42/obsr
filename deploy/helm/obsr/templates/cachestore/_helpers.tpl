@@ -33,7 +33,10 @@
 {{- end -}}
 
 {{- define "obsr.cachestore.clients" -}}
-{{- $clients := list "worker" "podWorker" "scheduler" "api" "repostore" -}}
+{{- $clients := list "worker" "podWorker" "scheduler" "repostore" -}}
+{{- if include "obsr.api.yoctoEnabled" . -}}
+  {{- $clients = append $clients "api" -}}
+{{- end -}}
 {{- if .Values.planner.enabled -}}
   {{- $clients = append $clients "planner" -}}
 {{- end -}}
@@ -50,11 +53,8 @@
 {{- $fetch := $role.fetchSupervisor -}}
 {{- $fetchAccount := printf "system:serviceaccount:%s:%s" $fetch.namespace $fetch.serviceAccountName -}}
 {{- $fetchAccounts := list $fetchAccount -}}
-{{- $serviceAccounts := list -}}
-{{- range $component := list "scheduler" "api" -}}
-  {{- $account := include "obsr.componentFullname" (dict "root" $root "component" $component) -}}
-  {{- $serviceAccounts = append $serviceAccounts (printf "system:serviceaccount:%s:%s" $root.Release.Namespace $account) -}}
-{{- end -}}
+{{- $scheduler := include "obsr.componentFullname" (dict "root" $root "component" "scheduler") -}}
+{{- $serviceAccounts := list (printf "system:serviceaccount:%s:%s" $root.Release.Namespace $scheduler) -}}
 {{- if $root.Values.repostore.enabled -}}
   {{- $account := include "obsr.componentFullname" (dict "root" $root "component" "repostore") -}}
   {{- $serviceAccounts = append $serviceAccounts (printf "system:serviceaccount:%s:%s" $root.Release.Namespace $account) -}}
@@ -66,7 +66,7 @@
   {{- fail "cachestore.fetchSupervisor requires a dedicated ServiceAccount" -}}
 {{- end -}}
 {{- if eq $fetch.namespace $root.Release.Namespace -}}
-  {{- range $component := list "cachestore" "dispatcher" "podWorker" "repostore" "signer" "srcstore" -}}
+  {{- range $component := list "api" "cachestore" "dispatcher" "podWorker" "repostore" "signer" "srcstore" -}}
     {{- if eq $fetch.serviceAccountName (include "obsr.componentFullname" (dict "root" $root "component" $component)) -}}
       {{- fail "cachestore.fetchSupervisor requires a dedicated ServiceAccount" -}}
     {{- end -}}
@@ -79,6 +79,14 @@
 {{- end -}}
 {{- $storage := $config.storage | default dict -}}
 {{- $tokenReview := include "obsr.tokenReviewConfig" . | fromYaml -}}
+{{- if include "obsr.api.yoctoEnabled" $root -}}
+  {{- $api := include "obsr.componentFullname" (dict "root" $root "component" "api") -}}
+  {{- $apiAccount := printf "system:serviceaccount:%s:%s" $root.Release.Namespace $api -}}
+  {{- $_ := set $storage "artifact_read_auth" (dict "allowed_service_accounts" (list $apiAccount)
+      "audience" $root.Values.storageAuth.audience "token_review" $tokenReview) -}}
+{{- else -}}
+  {{- $_ := unset $storage "artifact_read_auth" -}}
+{{- end -}}
 {{- if $root.Values.planner.enabled -}}
   {{- $plannerAccount := include "obsr.planner.identity" $root -}}
   {{- $plannerAudience := include "obsr.planner.audience" $root -}}

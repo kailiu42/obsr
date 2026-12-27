@@ -50,6 +50,17 @@
       "additionalProperties": false,
       "description": "Routing, local filesystem, and authentication settings for a cache shard.",
       "properties": {
+        "artifact_read_auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceAuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Read-only identities for plan and attribution artifacts; absent disables this access."
+        },
         "capability_keys": {
           "default": [],
           "description": "Worker capability verification keys; an empty list authorizes no workers.",
@@ -123,7 +134,7 @@
         },
         "service_auth": {
           "$ref": "#/$defs/ServiceAuthConfig",
-          "description": "Identity verification settings for in-cluster readers."
+          "description": "Identity verification settings for shared in-cluster readers."
         },
         "shard": {
           "description": "Stable shard name used by storage routing and registration.",

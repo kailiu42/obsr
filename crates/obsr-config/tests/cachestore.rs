@@ -88,6 +88,65 @@ fn planner_credentials_use_a_separate_audience_and_bounded_sessions() {
 }
 
 #[test]
+fn artifact_reader_is_optional_and_can_use_the_shared_service_audience() {
+    let configured = load_sample(|_| {}).expect("load sample with an artifact reader");
+    let reader = configured
+        .storage
+        .artifact_read_auth
+        .expect("artifact reader");
+    assert_eq!(reader.audience, configured.storage.service_auth.audience);
+
+    let omitted = load_sample(|config| {
+        config["storage"]
+            .as_object_mut()
+            .expect("storage mapping")
+            .remove("artifact_read_auth");
+    })
+    .expect("load with artifact reader omitted");
+    assert!(omitted.storage.artifact_read_auth.is_none());
+}
+
+#[test]
+fn artifact_reader_accounts_must_not_have_other_cache_privileges() {
+    for role in ["service_auth", "fetch_auth", "planner_auth"] {
+        let error = load_sample(|config| {
+            let storage = &mut config["storage"];
+            storage["planner_auth"] = json!({
+                "audience": "obsr.planner.service.v1",
+                "allowed_service_accounts": ["system:serviceaccount:obsr:obsr-planner"],
+            });
+            storage["artifact_read_auth"]["allowed_service_accounts"] =
+                storage[role]["allowed_service_accounts"].clone();
+        })
+        .expect_err("artifact reader account cannot share another role");
+        assert_eq!(
+            error.issues()[0].path(),
+            "storage.artifact_read_auth.allowed_service_accounts",
+            "{role}: {error}"
+        );
+    }
+}
+
+#[test]
+fn artifact_reader_audience_must_differ_from_fetch_and_planner() {
+    for audience in ["obsr-cache-fetch", "obsr.planner.service.v1"] {
+        let error = load_sample(|config| {
+            let storage = &mut config["storage"];
+            storage["planner_auth"] = json!({
+                "audience": "obsr.planner.service.v1",
+                "allowed_service_accounts": ["system:serviceaccount:obsr:obsr-planner"],
+            });
+            storage["artifact_read_auth"]["audience"] = json!(audience);
+        })
+        .expect_err("artifact reader audience cannot match fetch or planner");
+        assert_eq!(
+            error.issues()[0].path(),
+            "storage.artifact_read_auth.audience"
+        );
+    }
+}
+
+#[test]
 fn rejects_a_zero_gc_interval_and_plaintext_url_for_a_tls_listener() {
     let error = load_sample(|config| {
         config["storage"]["internal_url"] = json!("http://cachestore.example.test:8443/");

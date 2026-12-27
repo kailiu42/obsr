@@ -15,6 +15,9 @@ use obsr_model::{
 use reqwest::header::{CONTENT_ENCODING, HeaderMap, HeaderValue};
 use sha2::{Digest as _, Sha256 as Hasher};
 
+#[cfg(feature = "attribution")]
+pub mod attribution;
+
 /// The checksum of the complete PUT body, using the v1 SHA-256 digest syntax.
 pub(crate) const CONTENT_DIGEST: &str = "content-digest";
 

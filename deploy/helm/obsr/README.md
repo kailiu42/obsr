@@ -267,11 +267,22 @@ scale or change the shard name on an existing volume.
   origin. The chart creates no public route, and raw BitBake connections
   upgrade over HTTP/1.1 on that same HTTPS port.
 - Worker access uses signed capabilities scoped to the operation and
-  exact trust domain. Scheduler, API, and Repository Storage use their own
+  exact trust domain. Scheduler and Repository Storage use their own
   ServiceAccounts with projected `storageAuth.audience` tokens for internal reads.
-  Repository Storage defaults to this cache when enabled. If its TLS
-  certificate uses a private CA, set `cachestore.tls.caSecret` to a separate
-  Secret containing the public `ca.crt` trust bundle.
+  The API uses its existing projected `storageAuth.audience` token but is
+  the only account in the cache's separate `artifact_read_auth` allowlist.
+  That credential can read internal plan and attribution artifacts, not
+  download metadata or write to the cache.
+  `api.yocto.enabled` defaults to `true` and takes effect only when both
+  `api.enabled` and `cachestore.enabled` are true. Set it to `false` to omit
+  the API's `yocto` runtime configuration and revoke its chart-managed cache
+  authorization and network access. The chart fills in `yocto.cache` from
+  the cache service, preserving limits and explicit cache settings under
+  `api.config.yocto`.
+  Repository Storage also defaults to this cache when enabled. If the cache
+  uses a private CA, set `cachestore.tls.caSecret` to a separate Secret
+  containing the public `ca.crt` trust bundle; the chart mounts it in the
+  API when its Yocto integration is active.
   Register an existing, trusted fetch supervisor with
   `cachestore.fetchSupervisor`: its namespace, its dedicated
   `serviceAccountName`, and `podLabels` that select only its Pods. Project
@@ -280,8 +291,10 @@ scale or change the shard name on an existing volume.
   does not create the supervisor or project its caller token.
 - `networkPolicy.enabled` and a NetworkPolicy-enforcing CNI are
   required. Incoming TCP 8443 is limited to Worker, Pod Worker
-  controller, Scheduler, API, and Repository Storage Pods in the release
-  namespace and to the specified fetch supervisor Pods. The cache itself can reach only
+  controller, Scheduler, Repository Storage, enabled Planner, and
+  Yocto-enabled API Pods in the release namespace and to the specified
+  fetch supervisor Pods. With egress isolation on, the chart also grants a
+  Yocto-enabled API access to the cache on TCP 8443. The cache itself can reach only
   `cachestore.networkPolicy.postgresqlPeers`, `dnsPeers`, and
   `tokenReviewPeers` on the corresponding ports. Supply specific Pod
   selectors or endpoint IPs (`/32` or `/128`); choose the endpoint

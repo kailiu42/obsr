@@ -28,8 +28,8 @@ use obsr_storage_client::{
     },
     server::{
         auth::{
-            AuthError, CallerAuthenticator, FetchServiceCaller, PlannerServiceCaller,
-            ServiceCaller, WorkerCaller,
+            ArtifactReadCaller, AuthError, CallerAuthenticator, FetchServiceCaller,
+            PlannerServiceCaller, WorkerCaller,
         },
         cache::{CacheCreate, CacheStaging, authorize_read, read_response},
         response::ApiError,
@@ -149,7 +149,7 @@ async fn worker_read(
 
 async fn internal_read(
     State(state): State<CacheState>,
-    _: ServiceCaller,
+    _: ArtifactReadCaller,
     key: CacheKey,
 ) -> Result<Response, Response> {
     if !matches!(key.class(), CacheClass::Plan | CacheClass::Attribution) {
@@ -162,14 +162,13 @@ async fn internal_read(
 
 async fn internal_head(
     State(state): State<CacheState>,
-    _: ServiceCaller,
+    caller: ArtifactReadCaller,
     key: CacheKey,
 ) -> Result<Response, Response> {
-    if !matches!(
-        key.class(),
-        CacheClass::Plan | CacheClass::Attribution | CacheClass::Download
-    ) {
-        return Err(AuthError::Forbidden.into_response());
+    match key.class() {
+        CacheClass::Plan | CacheClass::Attribution => {}
+        CacheClass::Download if caller == ArtifactReadCaller::Service => {}
+        _ => return Err(AuthError::Forbidden.into_response()),
     }
     let object = state
         .store
