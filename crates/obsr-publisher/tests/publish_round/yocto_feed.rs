@@ -12,6 +12,7 @@ use md5::{Digest as _, Md5};
 use obsr_db::publish::PublishState;
 use obsr_db::source::projects::{PgProjects, ProjectRepository as _};
 use obsr_db::yocto::projects;
+use obsr_filestore::{PublishedEntry, StoreError};
 use obsr_model::yocto::{YoctoFeed, YoctoFeedFormat};
 use obsr_publisher::testing;
 use obsr_storage_client::sign::testing::Fault;
@@ -378,13 +379,7 @@ async fn yocto_feed_cannot_switch_or_carry_after_source_grant_is_revoked() -> Re
         .await?
         .seal()
         .await?;
-    let mut tx = f.db().pool().begin().await?;
-    let layer = PgProjects
-        .get_by_name(&mut tx, &"Meta:Test".parse()?)
-        .await?
-        .context("build layer")?;
-    projects::set_domain(&mut tx, layer.id, None).await?;
-    tx.commit().await?;
+    revoke_layer(f).await?;
     let error = sealed
         .switch(f.db())
         .await
@@ -399,6 +394,64 @@ async fn yocto_feed_cannot_switch_or_carry_after_source_grant_is_revoked() -> Re
         b"replacement image"
     );
     assert!(!updated.join("feed").try_exists()?);
+    c.fixture.close().await;
+    Ok(())
+}
+
+async fn revoke_layer(f: &Fixture) -> Result<()> {
+    let mut tx = f.db().pool().begin().await?;
+    let layer = PgProjects
+        .get_by_name(&mut tx, &"Meta:Test".parse()?)
+        .await?
+        .context("build layer")?;
+    projects::set_domain(&mut tx, layer.id, None).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn yocto_withdraws_the_served_feed_on_revocation_without_a_new_plan() -> Result<()> {
+    let c = Composition::start_with_feed(
+        "kirkstone",
+        &[(IMAGE, IMAGE)],
+        Some(YoctoFeed {
+            enabled: true,
+            format: YoctoFeedFormat::Ipk,
+        }),
+    )
+    .await?;
+    let f = &c.fixture;
+    let common = ipk(DEPENDENCY, "1.0-r0", "all", b"package")?;
+    install_ipk_round(&c, 1, b"initial image", &[], Some(&common)).await?;
+    f.publisher.publish(f.id, None).await?;
+    let before = f.status().await?;
+    let files = [COMMON_IPK, "Packages", "Packages.gz", "Packages.sig"]
+        .map(|name| format!("{X86}/feed/all/{name}").parse())
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    for path in &files {
+        assert!(matches!(
+            f.volume().open_published(f.id, Some(path)).await?,
+            PublishedEntry::File(_)
+        ));
+    }
+    revoke_layer(f).await?;
+    f.publisher.publish(f.id, None).await?;
+    let after = f.status().await?;
+    assert_ne!(after.current_snapshot, before.current_snapshot);
+    assert_eq!(after.inputs, before.inputs);
+    for path in &files {
+        assert!(matches!(
+            f.volume().open_published(f.id, Some(path)).await,
+            Err(StoreError::NotFound)
+        ));
+    }
+    assert_eq!(
+        fs::read(arch_tree(f)?.join(IMAGE).join(IMAGE_PATH))?,
+        b"initial image"
+    );
+    f.publisher.publish(f.id, None).await?;
+    assert_eq!(f.status().await?.current_snapshot, after.current_snapshot);
     c.fixture.close().await;
     Ok(())
 }
@@ -526,6 +579,114 @@ async fn yocto_rpm_feed_indexes_the_signed_copy_by_header_identity() -> Result<(
     verify_ipk(f, &switched, "all", DEPENDENCY, "1.0-r0", COMMON_IPK, &data)?;
     assert!(!switched.join("feed/noarch").try_exists()?);
     assert_eq!(manifest(&switched)?["feed"]["format"], "ipk");
+    c.fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn yocto_ipk_feed_flattens_hierarchical_deploy_paths() -> Result<()> {
+    let c = Composition::start_with_feed(
+        "scarthgap",
+        &[(IMAGE, IMAGE)],
+        Some(YoctoFeed {
+            enabled: true,
+            format: YoctoFeedFormat::Ipk,
+        }),
+    )
+    .await?;
+    let f = &c.fixture;
+    let runtime = ipk("runtime", "1.9-r0", "core2-64", b"runtime package")?;
+    let common = ipk(DEPENDENCY, "1.0-r0", "all", b"runtime data")?;
+    let packages = [Artifact::bytes(
+        "ipk/core2-64/r/runtime/runtime_1.9-r0_core2-64.ipk",
+        &runtime,
+    )];
+    let plan = install_ipk_round(&c, 1, b"image", &packages, Some(&common)).await?;
+    f.publisher.publish(f.id, None).await?;
+
+    let tree = arch_tree(f)?;
+    verify_ipk(f, &tree, "core2-64", "runtime", "1.9-r0", OLD_IPK, &runtime)?;
+    verify_manifest(
+        f,
+        &tree,
+        &plan,
+        "ipk",
+        1,
+        &[("core2-64", OLD_IPK), ("all", COMMON_IPK)],
+        &[IMAGE, DEPENDENCY],
+    )?;
+    assert!(!tree.join("feed/core2-64/r").try_exists()?);
+    c.fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn yocto_ipk_feed_keeps_previous_snapshot_when_deploy_paths_collide() -> Result<()> {
+    let c = Composition::start_with_feed(
+        "kirkstone",
+        &[(IMAGE, IMAGE)],
+        Some(YoctoFeed {
+            enabled: true,
+            format: YoctoFeedFormat::Ipk,
+        }),
+    )
+    .await?;
+    let f = &c.fixture;
+    let old = ipk("runtime", "1.9-r0", "core2-64", b"published runtime")?;
+    let common = ipk(DEPENDENCY, "1.0-r0", "all", b"runtime data")?;
+    let old_packages = [Artifact::bytes(
+        "ipk/core2-64/r/runtime/runtime_1.9-r0_core2-64.ipk",
+        &old,
+    )];
+    install_ipk_round(&c, 1, b"published image", &old_packages, Some(&common)).await?;
+    f.publisher.publish(f.id, None).await?;
+    let current = arch_tree(f)?;
+    let published = f.status().await?;
+
+    let new = ipk("runtime", "1.10-r0", "core2-64", b"new runtime")?;
+    let conflict = ipk("runtime", "1.10-r0", "core2-64", b"different runtime")?;
+    c.install(
+        2,
+        &[
+            Unit {
+                target: Some(IMAGE),
+                name: IMAGE,
+                outcome: Outcome::Succeeded(&[
+                    Artifact::bytes(IMAGE_PATH, b"rejected image"),
+                    Artifact::bytes("ipk/core2-64/r/runtime/runtime_1.10-r0_core2-64.ipk", &new),
+                ]),
+            },
+            Unit {
+                target: None,
+                name: DEPENDENCY,
+                outcome: Outcome::Succeeded(&[Artifact::bytes(
+                    "ipk/core2-64/runtime_1.10-r0_core2-64.ipk",
+                    &conflict,
+                )]),
+            },
+        ],
+    )
+    .await?;
+    let error = f
+        .publisher
+        .publish(f.id, None)
+        .await
+        .expect_err("different artifacts with the same public path must not publish");
+    assert!(
+        format!("{error:#}").contains("conflicting feed artifacts at"),
+        "{error:#}"
+    );
+    let rejected = f.status().await?;
+    assert_eq!(rejected.state, PublishState::Failed);
+    assert_eq!(rejected.current_snapshot, published.current_snapshot);
+    assert_eq!(rejected.inputs, published.inputs);
+    assert_eq!(arch_tree(f)?, current);
+    verify_ipk(f, &current, "core2-64", "runtime", "1.9-r0", OLD_IPK, &old)?;
+    assert!(!current.join("feed/core2-64").join(NEW_IPK).try_exists()?);
+    assert_eq!(
+        fs::read(current.join(IMAGE).join(IMAGE_PATH))?,
+        b"published image"
+    );
     c.fixture.close().await;
     Ok(())
 }
