@@ -173,6 +173,41 @@ test("G6: a running build log resumes across an outage without changing bytes", 
       .toBe(true);
     await screenshot("g6-live-log");
 
+    const currentDownloadPath = `${logPath}/download?which=current`;
+    const rawLink = page.getByRole("link", { name: "Raw log", exact: true });
+    const downloadLink = page.getByRole("link", { name: "Download full log" });
+    await expect(rawLink).toHaveAttribute("href", currentDownloadPath);
+    await expect(downloadLink).toHaveAttribute("href", currentDownloadPath);
+    // The popup's initial response can arrive before Playwright emits "popup".
+    const [rawResponse, rawPopup] = await Promise.all([
+      context.waitForEvent("response", (response) => {
+        const url = new URL(response.url());
+        return (
+          response.request().isNavigationRequest() &&
+          `${url.pathname}${url.search}` === currentDownloadPath
+        );
+      }),
+      page.waitForEvent("popup"),
+      rawLink.click(),
+    ]);
+    expect(rawResponse.status()).toBe(200);
+    expect(rawResponse.headers()["content-type"]).toMatch(/^text\/plain\b/i);
+    await rawPopup.waitForURL(rawResponse.url());
+    const liveRaw = await rawResponse.body();
+    await rawPopup.close();
+
+    const [liveDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      downloadLink.click(),
+    ]);
+    expect(new URL(liveDownload.url()).searchParams.get("which")).toBe(
+      "current",
+    );
+    expect(liveDownload.suggestedFilename()).toBe(
+      `${target.slice(1).join("-")}.log`,
+    );
+    const liveDownloadedBytes = await readFile(await liveDownload.path());
+
     offlineAtMs = elapsed();
     await context.setOffline(true);
     try {
@@ -231,20 +266,32 @@ test("G6: a running build log resumes across an outage without changing bytes", 
     await expect(page.getByRole("log")).toContainText(/\S/);
     await screenshot("g6-archived-log");
 
-    const link = page.getByRole("link", { name: "Download full log" });
-    await expect(link).toHaveAttribute(
+    await expect(downloadLink).toHaveAttribute(
       "href",
       `${logPath}/download?which=last`,
     );
     const [download] = await Promise.all([
       page.waitForEvent("download"),
-      link.click(),
+      downloadLink.click(),
     ]);
     const raw = await readFile(await download.path());
     archive = {
       bytes: raw.length,
       sha256: createHash("sha256").update(raw).digest("hex"),
     };
+    // Each click captures its own snapshot of the growing log.
+    for (const [source, bytes] of [
+      ["Raw log popup", liveRaw],
+      ["Download full log", liveDownloadedBytes],
+    ] as const) {
+      expect(bytes.length, `${source} must contain live bytes`).toBeGreaterThan(
+        0,
+      );
+      expect(
+        bytes.equals(raw.subarray(0, bytes.length)),
+        `${source} must be a byte-for-byte prefix of the archive`,
+      ).toBe(true);
+    }
     // Compare the concatenation to the raw download without making a second
     // copy of the entire log or decoding away differences in the source bytes.
     function append(source: string, start: number, end: number, text: string) {

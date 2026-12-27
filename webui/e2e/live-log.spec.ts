@@ -1,4 +1,6 @@
-import type { Route } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import type { Page, Route } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
 import { liveLog } from "../src/test/fixtures/logs";
@@ -18,6 +20,7 @@ const succeeded = {
   ...noStatus,
   code: "succeeded",
 } satisfies Schema["LogStatus"];
+const failed = { ...noStatus, code: "failed" } satisfies Schema["LogStatus"];
 
 function sse(name: string, data: unknown, id?: string) {
   return `${id ? `id: ${id}\n` : ""}event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -232,219 +235,323 @@ for (const status of [403, 503] as const) {
   });
 }
 
-test("follows streamed batches, pauses on scroll, resumes by event ID and reports completion", async ({
-  page,
-}) => {
-  const requests: Route[] = [];
-  const archiveOffsets: number[] = [];
-  // An archive page can stop a few bytes short of 64 KiB at a UTF-8 boundary.
-  const archivePage = "Archive page\n".padEnd(64 * 1024 - 2, ".");
-  const archiveTail = "雪\nArchive complete\n";
-  let offset = liveLog.end_offset;
-  let lastId: string | null = null;
-  const cursor = () => `42:${liveLog.attempt}:${offset}`;
-  await page.route(
-    (url) => url.pathname === logPath,
-    (route) => {
-      const query = new URL(route.request().url()).searchParams;
-      if (query.has("tail_bytes")) return route.fulfill({ json: liveLog });
-      const start = Number(query.get("offset"));
-      const nextPage = offset + bytes(archivePage);
-      const end = nextPage + bytes(archiveTail);
-      archiveOffsets.push(start);
-      const text =
-        start === offset ? archivePage : start === nextPage ? archiveTail : "";
-      expect([offset, nextPage, end]).toContain(start);
-      return route.fulfill({
-        json: {
-          attempt: null,
-          state: "archived",
-          job: succeeded,
-          text,
-          start_offset: start,
-          end_offset: start + bytes(text),
-          truncated_before: start !== 0,
-        } satisfies Schema["BuildLog"],
-      });
-    },
-  );
-  await page.route(
-    (url) => url.pathname === `${logPath}/events`,
-    (route) => {
-      requests.push(route);
-    },
-  );
-  async function batch(index: number, events: string, id: string) {
-    await expect.poll(() => requests.length).toBe(index + 1);
-    const route = requests[index]!;
-    const request = route.request();
-    if (!index) {
-      expect(new URL(request.url()).searchParams.get("offset")).toBe(
-        String(liveLog.end_offset),
-      );
-    }
-    expect(await request.headerValue("last-event-id")).toBe(lastId);
-    lastId = id;
-    await route.fulfill({
-      contentType: "text/event-stream",
-      body: `retry: 50\n${events}`,
-    });
-  }
-  function chunk(text: string) {
-    const data = {
-      attempt: liveLog.attempt,
-      offset,
-      text,
-    } satisfies Schema["LogChunk"];
-    offset += bytes(text);
-    return sse("chunk", data, cursor());
-  }
-
-  await page.goto(logPage);
-  const log = page.getByRole("log", { name: "Build output" });
-  await expect(log).toHaveAttribute("aria-live", "off");
-  const distanceToEnd = () =>
-    log.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
-  await expect(log).toContainText("Compiling file 199");
-  await expect(log).not.toContainText("Compiling file 0");
-  await expect.poll(distanceToEnd).toBeLessThanOrEqual(2);
-  const pause = page.getByRole("button", { name: "Pause", exact: true });
-  const { border } = await computedColors(page, { border: "--button-outline" });
-  await expect(pause).toHaveCSS("border-top-color", border);
-  await expect(pause).toHaveCSS("border-top-width", "1px");
-  await expect(pause).toHaveCSS("border-top-style", "solid");
-  await expect(pause).toHaveCSS("height", "36px");
-  await expect(page.getByRole("link", { name: "Raw log" })).toHaveAttribute(
-    "href",
-    `${logPath}/download?which=last`,
-  );
-  await expect(
-    page.getByRole("link", { name: "Download full log" }),
-  ).toHaveAttribute("download", /hello/);
-  await checkA11y(page);
-
-  await batch(0, chunk("Test passed\n".repeat(100) + "Linking\n"), cursor());
-  await expect(log).toContainText("Linking");
-  await expect.poll(distanceToEnd).toBeLessThanOrEqual(2);
-  await log.press("Home");
-  const follow = page.getByRole("button", { name: "Follow", exact: true });
-  await expect(follow).toBeVisible();
-  await expect(follow).toHaveCSS("border-top-color", border);
-  await expect(follow).toHaveCSS("height", "36px");
-  await expect.poll(() => log.evaluate((el) => el.scrollTop)).toBe(0);
-  const before = await distanceToEnd();
-  await batch(
-    1,
-    chunk("Installing\n".repeat(50) + "<b>Installed</b>\n"),
-    cursor(),
-  );
-  await expect.poll(distanceToEnd).toBeGreaterThan(before);
-  await expect(log).toContainText("Compiling file 0");
-  await follow.click();
-  await expect(log).toContainText("<b>Installed</b>");
-  await expect.poll(distanceToEnd).toBeLessThanOrEqual(2);
-  await batch(
-    2,
-    sse("status", succeeded, cursor()) +
-      sse(
-        "end",
-        { attempt: liveLog.attempt, offset } satisfies Schema["LogEnd"],
-        cursor(),
-      ),
-    cursor(),
-  );
-  await expect(log).toContainText("Archive complete");
-  await expect(log).toContainText("<b>Installed</b>");
-  await expect(
-    page.getByRole("status").filter({ hasText: "Build succeeded" }),
-  ).toBeVisible();
-  await expect(page.getByRole("button", { name: "Pause" })).toHaveCount(0);
-  expect(archiveOffsets).toEqual([
-    offset,
-    offset + bytes(archivePage),
-    offset + bytes(archivePage) + bytes(archiveTail),
-  ]);
-});
-
-test("after three 503s, polls from the source byte cursor and reads the new attempt from zero", async ({
-  page,
-}) => {
-  let failures = 0;
-  const offsets: number[] = [];
-  const afterLossyChunk = liveLog.end_offset + 1;
-  const newText =
-    "Restarted\n".padEnd(afterLossyChunk, ".") + "Still building\n";
-  const complete = "Complete\n";
-  const id = `42:${liveLog.attempt}:${afterLossyChunk}`;
-  await page.route(
-    (url) => url.pathname === `${logPath}/events`,
-    async (route) => {
-      const resume = await route.request().headerValue("last-event-id");
-      if (resume === null) {
-        return route.fulfill({
-          contentType: "text/event-stream",
-          body:
-            "retry: 50\n" +
-            sse(
-              "chunk",
-              {
-                attempt: liveLog.attempt,
-                offset: liveLog.end_offset,
-                text: "�",
-              } satisfies Schema["LogChunk"],
-              id,
-            ),
+const logDownloadTest = test.extend<{
+  logDownloads: {
+    url: string;
+    current?: string;
+    last?: string;
+  };
+}>({
+  logDownloads: async ({ baseURL }, use) => {
+    const logs: { current?: string; last?: string } = {};
+    // Native Chromium downloads may bypass Playwright route interception.
+    // Serve the endpoint over HTTP and forward the app to the preview server.
+    const server = createServer((incoming, response) => {
+      const url = new URL(incoming.url!, baseURL);
+      if (url.pathname === `${logPath}/download`) {
+        const which = url.searchParams.get("which");
+        const body =
+          which === "current" || which === "last" ? logs[which] : undefined;
+        response.writeHead(body === undefined ? 404 : 200, {
+          "Content-Type": "text/plain; charset=utf-8",
         });
+        response.end(body);
+        return;
       }
-      expect(resume).toBe(id);
-      failures++;
-      return route.fulfill({ status: 503 });
-    },
-  );
-  await page.route(
-    (url) => url.pathname === logPath,
-    async (route) => {
-      const query = new URL(route.request().url()).searchParams;
-      if (query.has("tail_bytes")) return route.fulfill({ json: liveLog });
-      const start = Number(query.get("offset"));
-      offsets.push(start);
-      const active = start < newText.length;
-      const text = active
-        ? newText.slice(start)
-        : start === newText.length
-          ? complete
-          : "";
-      await route.fulfill({
-        json: {
-          attempt: active ? 2 : null,
-          state: active ? "live" : "archived",
-          job: active ? liveLog.job : succeeded,
-          text,
-          start_offset: start,
-          end_offset: start + text.length,
-          truncated_before: start !== 0,
-        } satisfies Schema["BuildLog"],
+      const upstream = request(new URL(url.pathname + url.search, baseURL), {
+        method: incoming.method,
       });
-    },
-  );
-  await page.goto(logPage);
-  await expect(page.getByText("Polling every 2 seconds")).toBeVisible({
-    timeout: 12_000,
-  });
-  const log = page.getByRole("log");
-  await expect(log).toContainText("Complete", { timeout: 8_000 });
-  await expect(log).toContainText("Restarted");
-  await expect(log).not.toContainText("Compiling");
-  await expect(page.getByText("Build succeeded")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Pause" })).toHaveCount(0);
-  expect(failures).toBe(3);
-  expect(offsets).toEqual([
-    afterLossyChunk,
-    0,
-    newText.length,
-    newText.length + complete.length,
-  ]);
+      upstream.on("response", (result) => {
+        response.writeHead(result.statusCode!, result.headers);
+        result.pipe(response);
+      });
+      upstream.on("error", () => response.destroy());
+      incoming.pipe(upstream);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const address = server.address();
+      if (!address || typeof address === "string")
+        throw new Error("Expected a TCP address for log downloads");
+      await use(
+        Object.assign(logs, { url: `http://127.0.0.1:${address.port}` }),
+      );
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
+  },
 });
+
+async function expectLogDownloads(page: Page, text: string) {
+  const [popup] = await Promise.all([
+    page.waitForEvent("popup"),
+    page.getByRole("link", { name: "Raw log" }).click(),
+  ]);
+  await expect(popup.locator("body")).toHaveJSProperty("textContent", text);
+  await popup.close();
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("link", { name: "Download full log" }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe("hello-standard-x86_64.log");
+  const file = await readFile(await download.path());
+  expect(file.equals(Buffer.from(text)), "downloaded log bytes").toBe(true);
+}
+
+logDownloadTest(
+  "follows streamed batches, pauses on scroll, resumes by event ID and reports completion",
+  async ({ page, logDownloads }) => {
+    const requests: Route[] = [];
+    const archiveOffsets: number[] = [];
+    // An archive page can stop a few bytes short of 64 KiB at a UTF-8 boundary.
+    const archivePage = "Archive page\n".padEnd(64 * 1024 - 2, ".");
+    const archiveTail = "雪\nArchive complete\n";
+    const head = "First build line\n".padEnd(256 * 1024, ".") + "\n";
+    const snapshot = {
+      ...liveLog,
+      start_offset: bytes(head),
+      end_offset: bytes(head) + bytes(liveLog.text),
+    };
+    const current = head + snapshot.text;
+    const last =
+      current +
+      "Test passed\n".repeat(100) +
+      "Linking\n" +
+      "Installing\n".repeat(50) +
+      "<b>Installed</b>\n" +
+      archivePage +
+      archiveTail;
+    logDownloads.current = current;
+    let offset = snapshot.end_offset;
+    let lastId: string | null = null;
+    const cursor = () => `42:${liveLog.attempt}:${offset}`;
+    await page.route(
+      (url) => url.pathname === logPath,
+      (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        if (query.has("tail_bytes")) return route.fulfill({ json: snapshot });
+        const start = Number(query.get("offset"));
+        const nextPage = offset + bytes(archivePage);
+        const end = nextPage + bytes(archiveTail);
+        archiveOffsets.push(start);
+        const text =
+          start === offset
+            ? archivePage
+            : start === nextPage
+              ? archiveTail
+              : "";
+        expect([offset, nextPage, end]).toContain(start);
+        return route.fulfill({
+          json: {
+            attempt: null,
+            state: "archived",
+            job: succeeded,
+            text,
+            start_offset: start,
+            end_offset: start + bytes(text),
+            truncated_before: start !== 0,
+          } satisfies Schema["BuildLog"],
+        });
+      },
+    );
+    await page.route(
+      (url) => url.pathname === `${logPath}/events`,
+      (route) => {
+        requests.push(route);
+      },
+    );
+    async function batch(index: number, events: string, id: string) {
+      await expect.poll(() => requests.length).toBe(index + 1);
+      const route = requests[index]!;
+      const request = route.request();
+      if (!index) {
+        expect(new URL(request.url()).searchParams.get("offset")).toBe(
+          String(snapshot.end_offset),
+        );
+      }
+      expect(await request.headerValue("last-event-id")).toBe(lastId);
+      lastId = id;
+      await route.fulfill({
+        contentType: "text/event-stream",
+        body: `retry: 50\n${events}`,
+      });
+    }
+    function chunk(text: string) {
+      const data = {
+        attempt: liveLog.attempt,
+        offset,
+        text,
+      } satisfies Schema["LogChunk"];
+      offset += bytes(text);
+      return sse("chunk", data, cursor());
+    }
+
+    await page.goto(logDownloads.url + logPage);
+    const log = page.getByRole("log", { name: "Build output" });
+    await expect(log).toHaveAttribute("aria-live", "off");
+    const distanceToEnd = () =>
+      log.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+    await expect(log).toContainText("Compiling file 199");
+    await expect(log).not.toContainText("Compiling file 0");
+    await expect.poll(distanceToEnd).toBeLessThanOrEqual(2);
+    const pause = page.getByRole("button", { name: "Pause", exact: true });
+    const { border } = await computedColors(page, {
+      border: "--button-outline",
+    });
+    await expect(pause).toHaveCSS("border-top-color", border);
+    await expect(pause).toHaveCSS("border-top-width", "1px");
+    await expect(pause).toHaveCSS("border-top-style", "solid");
+    await expect(pause).toHaveCSS("height", "36px");
+    await expectLogDownloads(page, current);
+    await checkA11y(page);
+
+    await batch(0, chunk("Test passed\n".repeat(100) + "Linking\n"), cursor());
+    await expect(log).toContainText("Linking");
+    await expect.poll(distanceToEnd).toBeLessThanOrEqual(2);
+    await log.press("Home");
+    const follow = page.getByRole("button", { name: "Follow", exact: true });
+    await expect(follow).toBeVisible();
+    await expect(follow).toHaveCSS("border-top-color", border);
+    await expect(follow).toHaveCSS("height", "36px");
+    await expect.poll(() => log.evaluate((el) => el.scrollTop)).toBe(0);
+    const before = await distanceToEnd();
+    await batch(
+      1,
+      chunk("Installing\n".repeat(50) + "<b>Installed</b>\n"),
+      cursor(),
+    );
+    await expect.poll(distanceToEnd).toBeGreaterThan(before);
+    await expect(log).toContainText("Compiling file 0");
+    await follow.click();
+    await expect(log).toContainText("<b>Installed</b>");
+    await expect.poll(distanceToEnd).toBeLessThanOrEqual(2);
+    logDownloads.last = last;
+    await batch(
+      2,
+      sse("status", succeeded, cursor()) +
+        sse(
+          "end",
+          { attempt: liveLog.attempt, offset } satisfies Schema["LogEnd"],
+          cursor(),
+        ),
+      cursor(),
+    );
+    await expect(log).toContainText("Archive complete");
+    await expect(log).toContainText("<b>Installed</b>");
+    await expect(
+      page.getByRole("status").filter({ hasText: "Build succeeded" }),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: "Pause" })).toHaveCount(0);
+    expect(archiveOffsets).toEqual([
+      offset,
+      offset + bytes(archivePage),
+      offset + bytes(archivePage) + bytes(archiveTail),
+    ]);
+    await expectLogDownloads(page, last);
+  },
+);
+
+logDownloadTest(
+  "after three 503s, polls from the source byte cursor and reads the new attempt from zero",
+  async ({ page, logDownloads }) => {
+    let failures = 0;
+    const offsets: number[] = [];
+    const afterLossyChunk = liveLog.end_offset + 1;
+    const newText =
+      "Restarted\n".padEnd(afterLossyChunk, ".") + "Still building\n";
+    const complete = "Complete\n";
+    let allowArchive!: () => void;
+    const archiveReady = new Promise<void>((resolve) => {
+      allowArchive = resolve;
+    });
+    logDownloads.current = newText;
+    logDownloads.last = "Previous build\n";
+    const id = `42:${liveLog.attempt}:${afterLossyChunk}`;
+    await page.route(
+      (url) => url.pathname === `${logPath}/events`,
+      async (route) => {
+        const resume = await route.request().headerValue("last-event-id");
+        if (resume === null) {
+          return route.fulfill({
+            contentType: "text/event-stream",
+            body:
+              "retry: 50\n" +
+              sse(
+                "chunk",
+                {
+                  attempt: liveLog.attempt,
+                  offset: liveLog.end_offset,
+                  text: "�",
+                } satisfies Schema["LogChunk"],
+                id,
+              ),
+          });
+        }
+        expect(resume).toBe(id);
+        failures++;
+        return route.fulfill({ status: 503 });
+      },
+    );
+    await page.route(
+      (url) => url.pathname === logPath,
+      async (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        if (query.has("tail_bytes")) return route.fulfill({ json: liveLog });
+        const start = Number(query.get("offset"));
+        offsets.push(start);
+        const active = start < newText.length;
+        if (!active) await archiveReady;
+        const text = active
+          ? newText.slice(start)
+          : start === newText.length
+            ? complete
+            : "";
+        await route.fulfill({
+          json: {
+            attempt: active ? 2 : null,
+            state: active ? "live" : "archived",
+            job: active ? liveLog.job : failed,
+            text,
+            start_offset: start,
+            end_offset: start + text.length,
+            truncated_before: start !== 0,
+          } satisfies Schema["BuildLog"],
+        });
+      },
+    );
+    await page.goto(logDownloads.url + logPage);
+    await expect(page.getByText("Polling every 2 seconds")).toBeVisible({
+      timeout: 12_000,
+    });
+    const log = page.getByRole("log");
+    await expect(log).toContainText("Still building");
+    try {
+      await expectLogDownloads(page, newText);
+    } finally {
+      logDownloads.last = newText + complete;
+      allowArchive();
+    }
+    await expect(log).toContainText("Complete", { timeout: 8_000 });
+    await expect(log).toContainText("Restarted");
+    await expect(log).not.toContainText("Compiling");
+    await expect(page.getByText("Build failed")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Pause" })).toHaveCount(0);
+    expect(failures).toBe(3);
+    expect(offsets).toEqual([
+      afterLossyChunk,
+      0,
+      newText.length,
+      newText.length + complete.length,
+    ]);
+    await expectLogDownloads(page, newText + complete);
+  },
+);
 
 test("highlights virtual rows and jumps among retained errors without following new output", async ({
   page,

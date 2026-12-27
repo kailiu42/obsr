@@ -8,7 +8,7 @@ import {
   Play,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { logUrl, type LogTarget } from "../api/queries/logs";
+import { logDownloadUrl, type LogTarget } from "../api/queries/logs";
 import { getBuildStatus } from "../build/status";
 import { Button } from "../components/ui/button";
 import { logLine, maxLogErrors, type LogBuffer } from "./logBuffer";
@@ -178,7 +178,10 @@ export function LogViewer({
     setSelection({ generation, line });
   }
 
-  const download = `${logUrl(target)}/download?which=last`;
+  const download = logDownloadUrl(
+    target,
+    mode === "archived" ? "last" : "current",
+  );
   const status =
     job.code === "building"
       ? mode === "archived"
