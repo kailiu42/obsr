@@ -180,6 +180,13 @@ enum UploadMode {
     Fetch,
 }
 
+enum Bootstrap {
+    Offline,
+    Available(Bytes),
+    Issued,
+    Lost,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Prepare,
@@ -207,7 +214,7 @@ struct Attempt {
     layers: HashSet<(ProjectName, i64)>,
     previous: Option<Bytes>,
     previous_request: Option<Bytes>,
-    egress: Mutex<Option<Bytes>>,
+    egress: Mutex<Bootstrap>,
     mode: UploadMode,
     fetch: Option<FetchStaging>,
     deadline: Instant,
@@ -304,12 +311,18 @@ impl Transfer {
             AttemptMode::Plan {
                 previous,
                 previous_request,
-            } => (UploadMode::Plan, previous, previous_request, None, None),
+            } => (
+                UploadMode::Plan,
+                previous,
+                previous_request,
+                Bootstrap::Offline,
+                None,
+            ),
             AttemptMode::Resolve { egress } => (
                 UploadMode::Resolve,
                 None,
                 None,
-                Some(encode_egress(egress)?),
+                Bootstrap::Available(encode_egress(egress)?),
                 None,
             ),
             AttemptMode::Fetch {
@@ -320,7 +333,7 @@ impl Transfer {
                 UploadMode::Fetch,
                 None,
                 None,
-                Some(encode_egress(egress)?),
+                Bootstrap::Available(encode_egress(egress)?),
                 Some(FetchStaging::new(staging, manifest)?),
             ),
         };
@@ -480,6 +493,18 @@ impl Transfer {
 }
 
 impl AttemptHandle {
+    pub(crate) fn egress_lost(&self) -> bool {
+        self.attempt.mode != UploadMode::Plan
+            && matches!(
+                *self
+                    .attempt
+                    .egress
+                    .lock()
+                    .expect("egress bootstrap lock poisoned"),
+                Bootstrap::Lost
+            )
+    }
+
     pub(crate) fn results(&self) -> Option<Uploads> {
         if self.attempt.mode != UploadMode::Plan {
             return None;
@@ -590,6 +615,26 @@ impl Drop for AttemptHandle {
 const REQUEST_COST: Duration = Duration::from_nanos(1_000_000_000 / REQUESTS_PER_SECOND as u64);
 
 impl Attempt {
+    fn take_bootstrap(&self) -> HttpResult<Bytes> {
+        let mut egress = self.egress.lock().expect("egress bootstrap lock poisoned");
+        // Serialize with the final loss check after attempt revocation.
+        if !self.live(Role::Proxy) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        match &mut *egress {
+            Bootstrap::Offline => Err(StatusCode::FORBIDDEN),
+            Bootstrap::Available(bytes) => {
+                let bytes = std::mem::take(bytes);
+                *egress = Bootstrap::Issued;
+                Ok(bytes)
+            }
+            Bootstrap::Issued | Bootstrap::Lost => {
+                *egress = Bootstrap::Lost;
+                Err(StatusCode::GONE)
+            }
+        }
+    }
+
     fn proxy_failure(&self, error: CacheError) -> StatusCode {
         if matches!(
             error,
@@ -689,15 +734,7 @@ async fn egress(
     if method != Method::GET {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    if attempt.mode == UploadMode::Plan {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let bytes = attempt
-        .egress
-        .lock()
-        .expect("egress bootstrap lock poisoned")
-        .take()
-        .ok_or(StatusCode::GONE)?;
+    let bytes = attempt.take_bootstrap()?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/json"),
@@ -1897,18 +1934,18 @@ mod tests {
                 StatusCode::UNAUTHORIZED,
             ),
             (
-                Method::GET,
-                "/v1/egress",
-                &tickets.send,
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
                 Method::HEAD,
                 "/v1/egress",
                 &tickets.proxy,
                 StatusCode::METHOD_NOT_ALLOWED,
             ),
             (Method::GET, "/v1/egress", &tickets.proxy, StatusCode::OK),
+            (
+                Method::GET,
+                "/v1/egress",
+                &tickets.send,
+                StatusCode::UNAUTHORIZED,
+            ),
             (Method::GET, "/v1/egress", &tickets.proxy, StatusCode::GONE),
             (
                 Method::PUT,
@@ -1943,6 +1980,9 @@ mod tests {
         ] {
             let response = call(&router, method, path, Some(ticket), Body::from("{}")).await?;
             assert_eq!(response.status(), status, "{path}");
+            if path == "/v1/egress" && status != StatusCode::GONE {
+                assert!(!attempt.egress_lost());
+            }
             if path == "/v1/egress" && status == StatusCode::OK {
                 assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
                 let bytes = to_bytes(response.into_body(), EGRESS_BOOTSTRAP_LIMIT).await?;
@@ -1951,8 +1991,36 @@ mod tests {
                 assert_eq!(grant.token, "a".repeat(64));
             }
         }
+        assert!(attempt.egress_lost());
         assert!(attempt.results().is_none());
         assert_eq!(attempt.resolve_output(), Some(Bytes::from_static(b"{}")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_has_no_egress_bootstrap_and_cannot_lose_it() -> Result<()> {
+        let (transfer, inputs, tickets) = setup()?;
+        let attempt = transfer.register(
+            ATTEMPT,
+            &tickets,
+            &inputs,
+            None,
+            Duration::from_secs(30),
+            false,
+        )?;
+        let router = transfer.router();
+        for _ in 0..2 {
+            let response = call(
+                &router,
+                Method::GET,
+                "/v1/egress",
+                Some(&tickets.proxy),
+                Body::empty(),
+            )
+            .await?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(!attempt.egress_lost());
+        }
         Ok(())
     }
 

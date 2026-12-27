@@ -155,18 +155,35 @@ async fn run() -> Result<()> {
         }
         controller::run(services, shutdown.clone()).await
     };
+    let app = run_with_transfer(&shutdown, server, work);
+    tokio::pin!(app);
+    let signal = tokio::select! {
+        result = &mut app => return result,
+        _ = term.recv() => Ok(()),
+        result = tokio::signal::ctrl_c() => result,
+    };
+    shutdown.cancel();
+    let result = app.await;
+    signal?;
+    result
+}
+
+async fn run_with_transfer(
+    shutdown: &CancellationToken,
+    server: impl Future<Output = Result<()>>,
+    work: impl Future<Output = Result<()>>,
+) -> Result<()> {
     tokio::pin!(server, work);
     tokio::select! {
-        result = &mut server => result,
+        biased;
+        () = shutdown.cancelled() => work.await,
+        result = &mut server => {
+            shutdown.cancel();
+            if let Err(error) = work.await {
+                tracing::warn!(%error, "planner work failed after transfer server exit");
+            }
+            result
+        }
         result = &mut work => result,
-        _ = term.recv() => {
-            shutdown.cancel();
-            work.await
-        }
-        result = tokio::signal::ctrl_c() => {
-            result?;
-            shutdown.cancel();
-            work.await
-        }
     }
 }

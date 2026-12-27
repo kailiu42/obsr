@@ -234,6 +234,40 @@ pub(crate) struct Receipt {
     failures: BTreeMap<String, String>,
 }
 
+#[derive(Default)]
+struct Failures<'a> {
+    retained: BTreeMap<String, String>,
+    omitted: BTreeSet<&'a str>,
+}
+
+impl<'a> Failures<'a> {
+    fn record(&mut self, pn: &'a str, message: &str) {
+        let pn = if pn.is_empty() { "<uninative>" } else { pn };
+        if pn.len() > MAX_FAILURE_PN_BYTES || pn.contains('\0') || self.retained.contains_key(pn) {
+            return;
+        }
+        if self.retained.len() == MAX_FETCH_FAILURES {
+            self.omitted.insert(pn);
+        } else {
+            self.retained
+                .insert(pn.to_owned(), failure_message(message));
+        }
+    }
+
+    fn finish(mut self) -> BTreeMap<String, String> {
+        if !self.omitted.is_empty() {
+            // Leave all slots available for real PNs until we know there is overflow.
+            // The installed plan validates recipe names, so the marker cannot collide.
+            self.retained.pop_last();
+            self.retained.insert(
+                "<truncated>".into(),
+                format!("{} more recipe failures omitted", self.omitted.len() + 1),
+            );
+        }
+        self.retained
+    }
+}
+
 struct Verified {
     filename: LayerPath,
     sha256: Sha256,
@@ -313,10 +347,11 @@ async fn publish_report<U>(
     ) -> BoxFuture<'a, Result<Publication, CacheError>>,
 ) -> Result<Receipt> {
     let FetchPlan { manifest, objects } = plan;
-    let mut receipt = Receipt::default();
+    let mut failures = Failures::default();
+    let mut downloads = Vec::new();
     for (pn, message) in report.failures {
-        if manifest.contains_key(&pn) {
-            record_failure(&mut receipt, &pn, &message);
+        if let Some((pn, _)) = manifest.get_key_value(pn.as_str()) {
+            failures.record(pn, &message);
         }
     }
     let mut reported = BTreeMap::new();
@@ -349,7 +384,7 @@ async fn publish_report<U>(
             Ok(value) => value,
             Err(message) => {
                 for (pn, _) in entries {
-                    record_failure(&mut receipt, pn, message);
+                    failures.record(pn, message);
                 }
                 continue;
             }
@@ -370,14 +405,14 @@ async fn publish_report<U>(
                 "download SHA-256 does not match plan"
             };
             for (pn, _) in entries {
-                record_failure(&mut receipt, pn, message);
+                failures.record(pn, message);
             }
             continue;
         }
         let eligible = if versioned {
             entries
         } else {
-            matching_recipes(&mut receipt, entries, &source, &verified.sha256)
+            matching_recipes(&mut failures, entries, &source, &verified.sha256)
         };
         if eligible.is_empty() {
             continue;
@@ -388,7 +423,7 @@ async fn publish_report<U>(
             size: staged.size,
         };
         match upload(uploader, &key, &metadata, &staged.path, versioned).await {
-            Ok(Publication::Audited) => receipt.downloads.push(Verified {
+            Ok(Publication::Audited) => downloads.push(Verified {
                 filename: object.object_path.clone(),
                 sha256: metadata.sha256,
                 ..verified
@@ -396,26 +431,21 @@ async fn publish_report<U>(
             Ok(Publication::Existing) => {}
             Err(CacheError::Conflict) => {
                 for (pn, _) in eligible {
-                    record_failure(
-                        &mut receipt,
-                        pn,
-                        "download mirror contains different content",
-                    );
+                    failures.record(pn, "download mirror contains different content");
                 }
             }
             Err(error) => {
                 tracing::warn!(domain, %error, "cachestore download publication failed");
                 for (pn, _) in eligible {
-                    record_failure(
-                        &mut receipt,
-                        pn,
-                        "verified download could not be published to cachestore",
-                    );
+                    failures.record(pn, "verified download could not be published to cachestore");
                 }
             }
         }
     }
-    Ok(receipt)
+    Ok(Receipt {
+        downloads,
+        failures: failures.finish(),
+    })
 }
 
 fn scm_sources_match(entries: &[(&str, &YoctoDownloadRequirement)], reported: &str) -> bool {
@@ -429,7 +459,7 @@ fn scm_sources_match(entries: &[(&str, &YoctoDownloadRequirement)], reported: &s
 }
 
 fn matching_recipes<'a, 'b>(
-    receipt: &mut Receipt,
+    failures: &mut Failures<'a>,
     mut entries: Vec<(&'a str, &'b YoctoDownloadRequirement)>,
     source: &str,
     sha256: &Sha256,
@@ -442,7 +472,7 @@ fn matching_recipes<'a, 'b>(
         } else {
             return true;
         };
-        record_failure(receipt, pn, failure);
+        failures.record(pn, failure);
         false
     });
     entries
@@ -501,19 +531,6 @@ fn evidence(
         && ScmUrl::parse(&format!("https://{host}:{port}{}", url.path()))
             .is_ok_and(|url| scopes.iter().any(|scope| scope.allows(&url)));
     Some((EgressOrigin::new(host.to_owned(), port).ok()?, private))
-}
-
-fn record_failure(receipt: &mut Receipt, pn: &str, message: &str) {
-    let pn = if pn.is_empty() { "<uninative>" } else { pn };
-    if receipt.failures.len() < MAX_FETCH_FAILURES
-        && pn.len() <= MAX_FAILURE_PN_BYTES
-        && !pn.contains('\0')
-    {
-        receipt
-            .failures
-            .entry(pn.to_owned())
-            .or_insert_with(|| failure_message(message));
-    }
 }
 
 pub(crate) fn failure_message(message: &str) -> String {
@@ -841,6 +858,88 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn failure_receipt_truncates_only_distinct_overflow_at_completion_limit() -> Result<()> {
+        use obsr_model::yocto::YoctoSchemaVersion;
+
+        let requirements = ["one.tar", "two.tar"]
+            .into_iter()
+            .map(|filename| {
+                Ok(YoctoDownloadRequirement {
+                    filename: filename.parse()?,
+                    source_uri: format!("https://cdn.example/{filename}"),
+                    sha256: None,
+                    revisions: Vec::new(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (count, summary) in [
+            (MAX_FETCH_FAILURES, None),
+            (
+                MAX_FETCH_FAILURES + 1,
+                Some("2 more recipe failures omitted"),
+            ),
+            (5000, Some("905 more recipe failures omitted")),
+        ] {
+            let mut names: Vec<_> = (0..count)
+                .map(|index| format!("recipe-{index:04}"))
+                .collect();
+            names[1] = format!("{:x<MAX_FAILURE_PN_BYTES$}", names[1]);
+            let plan = FetchPlan {
+                manifest: names
+                    .iter()
+                    .map(|pn| (pn.clone(), requirements.clone()))
+                    .collect(),
+                objects: BTreeMap::new(),
+            };
+            // In the overflow cases the first key is discovered later from the
+            // missing files, while the last retained key must make room for the summary.
+            let start = usize::from(summary.is_some());
+            let mut reported: BTreeMap<_, _> = names[start..start + MAX_FETCH_FAILURES]
+                .iter()
+                .map(|pn| (pn.clone(), "reported failure".to_owned()))
+                .collect();
+            reported.insert(names[1].clone(), "x".repeat(MAX_FAILURE_MESSAGE_BYTES + 1));
+            let report = YoctoFetchOutput {
+                schema_version: YoctoSchemaVersion::V1,
+                downloads: Vec::new(),
+                failures: reported,
+            };
+            let receipt = publish_report(
+                2,
+                &plan,
+                (report, &HashMap::new()),
+                &[],
+                &[],
+                &(),
+                |_, _, _, _, _| panic!("a missing file cannot be published"),
+            )
+            .await?;
+            let failures = receipt.failures;
+            assert_eq!(failures.len(), MAX_FETCH_FAILURES);
+            assert_eq!(failures.get("<truncated>").map(String::as_str), summary);
+            assert_eq!(names[1].len(), MAX_FAILURE_PN_BYTES);
+            for (index, pn) in names.iter().enumerate() {
+                let expected = match index {
+                    1 => Some("x".repeat(MAX_FAILURE_MESSAGE_BYTES)),
+                    index if summary.is_none() || (1..MAX_FETCH_FAILURES).contains(&index) => {
+                        Some("reported failure".to_owned())
+                    }
+                    _ => None,
+                };
+                assert_eq!(failures.get(pn), expected.as_ref(), "{pn}");
+            }
+            assert!(failures.iter().all(|(pn, message)| {
+                !pn.is_empty()
+                    && pn.len() <= MAX_FAILURE_PN_BYTES
+                    && message.len() <= MAX_FAILURE_MESSAGE_BYTES
+                    && !pn.contains('\0')
+                    && !message.contains('\0')
+            }));
+        }
+        Ok(())
+    }
+
     #[test]
     fn audit_uses_observed_https_authority_and_boundary_matched_private_scope() -> Result<()> {
         let scopes = [CredentialScope::new("git.example", 443, "/team")?];
@@ -909,9 +1008,9 @@ mod tests {
             sha256: Some("b".repeat(64).parse()?),
             ..requested.clone()
         };
-        let mut receipt = Receipt::default();
+        let mut failures = Failures::default();
         let eligible = matching_recipes(
-            &mut receipt,
+            &mut failures,
             vec![
                 ("good", &requested),
                 ("wrong-source", &other_source),
@@ -921,12 +1020,13 @@ mod tests {
             &sha256,
         );
         assert_eq!(eligible, [("good", &requested)]);
+        let failures = failures.finish();
         assert_eq!(
-            receipt.failures["wrong-source"],
+            failures["wrong-source"],
             "reported source does not match plan"
         );
         assert_eq!(
-            receipt.failures["wrong-hash"],
+            failures["wrong-hash"],
             "download SHA-256 does not match plan"
         );
         Ok(())
@@ -968,14 +1068,14 @@ mod tests {
 
     #[test]
     fn failure_receipt_redacts_credentials_and_query_before_bounding_utf8() {
-        let mut receipt = Receipt::default();
+        let mut failures = Failures::default();
         let tail = "界".repeat(MAX_FAILURE_MESSAGE_BYTES);
-        record_failure(
-            &mut receipt,
+        failures.record(
             "",
             &format!("failed 'https://user:password@cdn.example/loader?token=secret' \0 {tail}"),
         );
-        let message = &receipt.failures["<uninative>"];
+        let failures = failures.finish();
+        let message = &failures["<uninative>"];
         assert!(message.starts_with("failed 'https://cdn.example/loader "));
         assert!(message.ends_with('界'));
         assert!(message.len() <= MAX_FAILURE_MESSAGE_BYTES);
