@@ -36,6 +36,7 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+socket2 = { workspace = true, features = ["all"] }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "signal", "io-util", "sync"] }

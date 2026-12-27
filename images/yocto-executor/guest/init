@@ -4,18 +4,27 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/obsr/work LANG=en_US.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 
+progress_pid=
+# Called by the EXIT trap, including on early guest setup errors.
+# shellcheck disable=SC2329
 shutdown() {
     local status=$?
+    if [[ -n "$progress_pid" ]]; then
+        # The bridge owns a session, including the children handling connections.
+        kill -KILL -- "$progress_pid" "-$progress_pid" 2>/dev/null || :
+        wait "$progress_pid" 2>/dev/null || :
+    fi
     printf 'OBSR guest exit: %d\n' "$status" >&2
     sync
     busybox poweroff -f
 }
-trap shutdown EXIT
+trap 'shutdown' EXIT
 
 mount -o remount,ro /
 mountpoint -q /proc || mount -t proc proc /proc
 mountpoint -q /sys || mount -t sysfs sysfs /sys
 mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+ln -sfn /proc/self/fd /dev/fd
 mkdir -p /dev/pts /dev/shm
 mountpoint -q /dev/pts || mount -t devpts -o gid=5,mode=620 devpts /dev/pts
 mountpoint -q /dev/shm || mount -t tmpfs -o nodev,nosuid,mode=1777 tmpfs /dev/shm
@@ -32,10 +41,29 @@ for mountpoint in /obsr/proxy /obsr/sockets; do
 done
 
 mode=
+output_port=
+progress_port=
+valid_port() {
+    [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 <= 4294967295 ))
+}
 read -r -a cmdline < /proc/cmdline
 for arg in "${cmdline[@]}"; do
     case "$arg" in
         obsr.mode=*) mode=${arg#*=} ;;
+        obsr.output=*)
+            if [[ -n "$output_port" ]] || ! valid_port "${arg#*=}"; then
+                printf 'Expected one valid obsr.output port\n' >&2
+                exit 2
+            fi
+            output_port=${arg#*=}
+            ;;
+        obsr.progress=*)
+            if [[ -n "$progress_port" ]] || ! valid_port "${arg#*=}"; then
+                printf 'Expected one valid obsr.progress port\n' >&2
+                exit 2
+            fi
+            progress_port=${arg#*=}
+            ;;
         obsr.share=layers|obsr.share=downloads|obsr.share=previous|obsr.share=bitbake)
             share=${arg#*=}
             mount -t virtiofs -o ro,nodev,nosuid "obsr-$share" "/obsr/$share"
@@ -52,6 +80,56 @@ case "$mode" in
 esac
 
 cd /obsr/work
-setpriv --reuid=1000 --regid=1000 --clear-groups /bin/sh -c '
+as_job_user=(setpriv --reuid=1000 --regid=1000 --clear-groups)
+if [[ "$mode" == build ]]; then
+    as_job_user+=(--no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all)
+fi
+# The guest shell receives the runner mode as its first argument.
+# shellcheck disable=SC2016
+runner=("${as_job_user[@]}" /bin/sh -c '
     exec /usr/bin/python3 /opt/obsr/runner/main.py "$1" <request.json >result.json
-' obsr-runner "$mode"
+' obsr-runner "$mode")
+if [[ "$mode" != build ]]; then
+    if [[ -n "$output_port" || -n "$progress_port" ]]; then
+        printf 'Output and progress ports are only valid in build mode\n' >&2
+        exit 2
+    fi
+    "${runner[@]}"
+    exit
+fi
+if [[ -z "$output_port" || -z "$progress_port" ]]; then
+    printf 'Build mode requires output and progress ports\n' >&2
+    exit 2
+fi
+
+# This is the socket name used by runner/build_observations.py.
+progress_socket=/obsr/sockets/progress
+setsid "${as_job_user[@]}" socat -u \
+    "UNIX-LISTEN:$progress_socket,mode=0600,fork,max-children=4" \
+    "VSOCK-CONNECT:2:$progress_port,connect-timeout=5" </dev/null &
+progress_pid=$!
+for ((attempt = 0; attempt < 100; attempt++)); do
+    [[ -S "$progress_socket" ]] && break
+    sleep 0.02
+done
+
+# A private pipe carries one status record from PID 1 after the direct runner
+# exits, even by signal. Its write end is not inherited by the runner or
+# BitBake, and the helper doesn't need to wait for EOF or guest shutdown.
+exec {completion_fd}> >(exec "${as_job_user[@]}" /usr/bin/python3 \
+    /opt/obsr/guest/send-output.py "$output_port")
+output_pid=$!
+runner_status=0
+(exec {completion_fd}>&-; exec "${runner[@]}") || runner_status=$?
+
+# If the transport already failed, still reap it and report the error rather
+# than taking SIGPIPE while notifying it.
+trap '' PIPE
+printf '%d\n' "$runner_status" >&"$completion_fd" || :
+exec {completion_fd}>&-
+trap - PIPE
+if ! wait "$output_pid"; then
+    printf 'OBSR guest output transfer failed\n' >&2
+    exit 1
+fi
+exit "$runner_status"

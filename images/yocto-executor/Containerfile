@@ -69,6 +69,7 @@ LABEL org.opencontainers.image.title="OBSR Yocto executor" \
 COPY --from=upstream /opt/obsr/oe-core/ /opt/obsr/oe-core/
 COPY runner/ /opt/obsr/runner/
 COPY guest/init /opt/obsr/guest/init
+COPY guest/send-output.py /opt/obsr/guest/send-output.py
 RUN set -eu; \
     test -f /opt/obsr/runner/main.py; \
     chmod 0755 /opt/obsr/guest/init; \

@@ -10,9 +10,7 @@ python do_probe() {
     import socket
 
     assert (os.getuid(), os.getgid()) == (1000, 1000)
-    init_env = Path("/proc/1/environ").read_bytes().split(b"\0")
     for name in (b"OBSR_YOCTO_HOST_SENTINEL", b"HTTP_PROXY", b"HTTPS_PROXY"):
-        assert not any(item.startswith(name + b"=") for item in init_env), name
         assert name not in os.environb, name
     assert d.getVar("BB_NO_NETWORK") == "1"
     assert set(os.listdir("/sys/class/net")) == {"lo"}
@@ -26,25 +24,36 @@ python do_probe() {
             bb.fatal("sandbox has an external IPv4 route")
 
     status = dict(line.split(":\t", 1) for line in
-                  Path("/proc/1/status").read_text().splitlines() if ":\t" in line)
+                  Path("/proc/self/status").read_text().splitlines() if ":\t" in line)
     assert int(status["CapEff"], 16) == 0
     assert int(status["CapBnd"], 16) == 0
     assert status["NoNewPrivs"] == "1"
     for readonly in ("/", "/obsr/layers/test", "/obsr/bitbake",
-                     "/obsr/bitbake/source", "/obsr/downloads", "/obsr/sockets"):
+                     "/obsr/bitbake/source", "/obsr/downloads"):
         assert os.statvfs(readonly).f_flag & os.ST_RDONLY, readonly
+    with open("/obsr/layers/test/conf/layer.conf", "rb") as source:
+        assert source.read()
+    try:
+        Path("/obsr/layers/test/should-not-exist").touch(exist_ok=False)
+    except OSError as e:
+        assert e.errno == errno.EROFS, e
+    else:
+        bb.fatal("sandbox modified the host source tree")
     assert not os.statvfs("/obsr/work").f_flag & os.ST_RDONLY
-    Path("/obsr/work/sandbox-checked").touch()
 }
 do_probe[nostamp] = "1"
 # Probe the container namespace, not BitBake's inner per-task network policy.
 do_probe[network] = "1"
 addtask probe
 
-do_wait() {
-    touch /obsr/work/cancel-ready
-    sleep 120
-    bbfatal "worker did not cancel the running task"
+python do_wait() {
+    import socket
+    import time
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as progress:
+        progress.connect("/obsr/sockets/progress")
+        progress.sendall(b"cancel-ready")
+    time.sleep(120)
+    bb.fatal("worker did not cancel the running task")
 }
 do_wait[nostamp] = "1"
 addtask wait

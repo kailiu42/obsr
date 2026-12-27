@@ -25,7 +25,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::cgroup::{self, JobCgroup};
 
-use super::workspace;
+use super::{Mount, Run, RunResult, valid_digest, workspace};
 
 const LOGFILE: &str = ".build.log";
 const MAX_STDOUT: usize = 8 * 1024 * 1024;
@@ -33,35 +33,6 @@ const CONTROL_LIMIT: Duration = Duration::from_secs(30);
 const DISK_INTERVAL: Duration = Duration::from_secs(1);
 const SLOT_LABEL: &str = "io.obsr.yocto.worker";
 const CONTAINER_UID: &str = "1000:1000";
-
-pub(crate) struct Mount {
-    pub source: PathBuf,
-    pub destination: PathBuf,
-    pub readonly: bool,
-}
-
-pub(crate) struct Run<'a> {
-    pub worker: &'a str,
-    pub slot: u32,
-    pub root: &'a Path,
-    pub workspace: &'a Path,
-    pub mounts: &'a [Mount],
-    pub request: &'a [u8],
-    pub grant: &'a ResourceGrant,
-    pub group: &'a JobCgroup,
-    pub build_timeout: Duration,
-    pub kill_grace: Duration,
-    pub reserve_bytes: u64,
-    pub reserve_inodes: u64,
-    pub log_limit: u64,
-}
-
-pub(crate) struct RunResult {
-    pub stdout: Vec<u8>,
-    pub outcome: JobOutcome,
-    pub telemetry: ResourceTelemetry,
-    pub cancelled: bool,
-}
 
 #[derive(Debug)]
 pub(crate) struct Podman {
@@ -182,22 +153,7 @@ impl Podman {
             &cgroup_parent,
             spec.build_timeout,
         )?;
-        let log = fs::File::from(
-            openat2(
-                CWD,
-                spec.root.join(LOGFILE),
-                OFlags::WRONLY | OFlags::APPEND | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
-            )
-            .context("opening the private Yocto build log")?,
-        );
-        let metadata = log.metadata()?;
-        ensure!(
-            metadata.is_file() && metadata.nlink() == 1,
-            "Yocto build log must be a private regular file"
-        );
-        let log_budget = spec.log_limit.saturating_sub(metadata.len());
+        let (log, log_budget) = open_log(&spec)?;
         let mut stats = ResourceTelemetry::default();
         let instant = Instant::now();
         let deadline = instant + spec.build_timeout;
@@ -421,15 +377,6 @@ fn mount_path(path: &Path) -> Result<&str> {
     Ok(text)
 }
 
-fn valid_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-    })
-}
-
 fn worker_key(worker: &str) -> String {
     hex::encode(Sha256::digest(worker.as_bytes()))
 }
@@ -589,7 +536,26 @@ async fn read_stdout(mut pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
     }
 }
 
-async fn stream_log(
+pub(super) fn open_log(spec: &Run<'_>) -> Result<(fs::File, u64)> {
+    let log = fs::File::from(
+        openat2(
+            CWD,
+            spec.root.join(LOGFILE),
+            OFlags::WRONLY | OFlags::APPEND | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .context("opening the private Yocto build log")?,
+    );
+    let metadata = log.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "Yocto build log must be a private regular file"
+    );
+    Ok((log, spec.log_limit.saturating_sub(metadata.len())))
+}
+
+pub(super) async fn stream_log(
     mut pipe: impl AsyncRead + Unpin,
     file: fs::File,
     mut limit: u64,
@@ -610,12 +576,12 @@ async fn stream_log(
     }
 }
 
-fn cancel_mode(stop: &watch::Receiver<CancelMode>) -> Option<CancelMode> {
+pub(super) fn cancel_mode(stop: &watch::Receiver<CancelMode>) -> Option<CancelMode> {
     let mode = *stop.borrow();
     (mode != CancelMode::Unspecified).then_some(mode)
 }
 
-async fn cancelled(stop: &mut watch::Receiver<CancelMode>) -> CancelMode {
+pub(super) async fn cancelled(stop: &mut watch::Receiver<CancelMode>) -> CancelMode {
     loop {
         if let Some(mode) = cancel_mode(stop) {
             return mode;
@@ -626,7 +592,7 @@ async fn cancelled(stop: &mut watch::Receiver<CancelMode>) -> CancelMode {
     }
 }
 
-async fn monitor_disk(
+pub(super) async fn monitor_disk(
     spec: &Run<'_>,
     disk_limit: u64,
     stats: &mut ResourceTelemetry,
@@ -705,7 +671,7 @@ fn sample_result(
     Ok((bytes > disk_limit).then_some(End::DiskLimit))
 }
 
-fn control_stat(group: &JobCgroup, file: &str, field: &str) -> Option<u64> {
+pub(super) fn control_stat(group: &JobCgroup, file: &str, field: &str) -> Option<u64> {
     fs::read_to_string(group.path().join(file))
         .ok()?
         .lines()
@@ -715,8 +681,10 @@ fn control_stat(group: &JobCgroup, file: &str, field: &str) -> Option<u64> {
         })
 }
 
-enum End {
+pub(super) enum End {
     Exited(ExitStatus, Vec<u8>),
+    Guest(u8, Vec<u8>),
+    InvalidGuestResult,
     Cancelled(CancelMode),
     Timeout,
     StdoutLimit,
@@ -725,7 +693,7 @@ enum End {
     HostReserve,
 }
 
-fn finish(end: End, mut telemetry: ResourceTelemetry) -> RunResult {
+pub(super) fn finish(end: End, mut telemetry: ResourceTelemetry) -> RunResult {
     let cancelled = matches!(end, End::Cancelled(_));
     let (outcome, stdout) = match end {
         End::Exited(status, stdout) if status.success() => (JobOutcome::Succeeded, stdout),
@@ -733,9 +701,12 @@ fn finish(end: End, mut telemetry: ResourceTelemetry) -> RunResult {
             (JobOutcome::Badhost, Vec::new())
         }
         End::Exited(_, stdout) => (JobOutcome::Failed, stdout),
+        End::Guest(0, stdout) => (JobOutcome::Succeeded, stdout),
+        End::Guest(_, stdout) => (JobOutcome::Failed, stdout),
         End::Cancelled(CancelMode::Kill)
         | End::Timeout
         | End::StdoutLimit
+        | End::InvalidGuestResult
         | End::UnaccountableWorkspace => (JobOutcome::Failed, Vec::new()),
         End::Cancelled(_) => (JobOutcome::Badhost, Vec::new()),
         End::DiskLimit => {

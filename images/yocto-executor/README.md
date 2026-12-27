@@ -45,10 +45,13 @@ bundled BitBake copy. In the guest use `obsr.share=bitbake`.
 For KVM, attach the read-only rootfs as the first virtio disk and a fresh ext4
 job disk as the second. Start without a NIC, using the matching kernel and
 initramfs. Boot with `root=/dev/vda rootfstype=ext4 ro init=/opt/obsr/guest/init
-console=ttyS0 obsr.mode=build`. For each input share, set `obsr.share=NAME`
-and attach `obsr-NAME` as its virtiofs tag. Guest init reads `request.json`
-from the job disk and places the runner's stdout in `result.json`. It reports
-the runner's numeric exit status on the serial console before shutting down.
+console=ttyS0 obsr.mode=build obsr.output=PORT obsr.progress=PORT` with the
+worker's attempt-specific vsock ports. For each input share, set
+`obsr.share=NAME` and attach `obsr-NAME` as its virtiofs tag. Enforce read-only
+inputs on the host as well as in the guest. Guest init reads `request.json`
+from the job disk. The guest streams the runner's report, logs, cache files
+and artifacts to the worker over vsock; the worker never mounts the job disk
+after launch. The serial console is for diagnostics, not settlement.
 
 - `resolve` produces a map of BitBake `PN` to resolved commit; pass the map as
   `revisions` when planning and executing. The runner validates the effective

@@ -59,7 +59,7 @@ impl Cgroups {
     /// Prepare the subtree before accepting work. A populated delegation shared
     /// with unrelated processes is not usable (the kernel rejects enabling controllers).
     pub(crate) async fn setup(vm: VmType, build_root: &Path) -> Result<Self> {
-        let groups = Self::setup_at(vm, &current_path()?)
+        let groups = Self::setup_at(vm, &current_path()?, false)
             .context("setting up cgroup v2 for the worker (systemd service needs Delegate=yes)")?;
         if vm == VmType::Podman {
             let probe =
@@ -73,13 +73,12 @@ impl Cgroups {
         Ok(groups)
     }
 
-    pub(crate) fn setup_yocto() -> Result<Self> {
-        // Direct rootless Podman does not use obs-build's host namespace handles.
-        Self::setup_at(VmType::Podman, &current_path()?)
+    pub(crate) fn setup_yocto(vm: VmType) -> Result<Self> {
+        Self::setup_at(vm, &current_path()?, true)
             .context("setting up the delegated cgroup v2 subtree for Yocto")
     }
 
-    fn setup_at(vm: VmType, current: &Path) -> Result<Self> {
+    fn setup_at(vm: VmType, current: &Path, yocto: bool) -> Result<Self> {
         let root = if current.file_name() == Some(OsStr::new(SUPERVISOR)) {
             current.parent().context("no worker cgroup parent")?
         } else {
@@ -93,6 +92,7 @@ impl Cgroups {
         );
         let controllers = read_control(root, "cgroup.controllers")?;
         let needed: &[&str] = match vm {
+            VmType::Kvm if yocto => &["cpu", "memory", "pids"],
             VmType::Kvm => &["cpu"],
             VmType::Podman => &["cpu", "memory", "pids"],
             VmType::Kube => anyhow::bail!("Kubernetes jobs do not use host cgroup setup"),
@@ -113,6 +113,7 @@ impl Cgroups {
         }
         let memory = controllers.split_whitespace().any(|name| name == "memory");
         let enable = match vm {
+            VmType::Kvm if yocto => "+cpu +memory +pids",
             VmType::Kvm if memory => "+cpu +memory",
             VmType::Kvm => "+cpu",
             VmType::Podman => "+cpu +memory +pids",
@@ -187,6 +188,9 @@ impl Cgroups {
         memory_bytes: u64,
     ) -> Result<JobCgroup> {
         let group = self.create(slot, Some(cpu_millis), Some(memory_bytes))?;
+        if self.vm == VmType::Kvm {
+            return Ok(group);
+        }
         let limit = || -> Result<()> {
             let quota = group.cpu_quota.context("missing Yocto CPU quota")?;
             write_control(&group.path, "cpu.max", format!("{quota} {CPU_PERIOD_US}"))?;

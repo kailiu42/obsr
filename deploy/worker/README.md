@@ -43,15 +43,25 @@ for the request and the migration, repostore, scheduler, dispatcher and
 worker rollout order. Do not downgrade to a dispatcher that ignores
 isolation policies.
 
-## Rootless Podman for Yocto
+## Yocto workers: KVM or rootless Podman
 
-Use a dedicated worker pool and run the daemon as the unprivileged account
-that owns the local Podman image store. The service must delegate the cgroup
-v2 `cpu`, `memory`, and `pids` controllers (`Delegate=yes`). This backend
-accepts only jobs the dispatcher permits to use container isolation; it
-cannot satisfy `vm` or `kvm` policy.
+Use a dedicated worker pool and an unprivileged service account. Delegate the
+cgroup v2 `cpu`, `memory`, and `pids` controllers (`Delegate=yes`). Use
+`build.vm_type: kvm` for the default `vm` policy or explicit `kvm` isolation.
+Yocto KVM uses `/usr/bin/qemu-system-x86_64`, `mke2fs`, and `fallocate`.
+Give the service account access to `/dev/kvm` and `/dev/vhost-vsock` and
+enable unprivileged user namespaces for virtiofsd. Use a virtiofsd build that
+supports `--translate-uid` and `--translate-gid`; set `yocto.virtiofsd` if its
+path differs from `/usr/libexec/virtiofsd`.
 
-Set `build.vm_type: podman` and add the following to the worker YAML:
+Install the `manifest.json`, kernel, initramfs, and `rootfs.ext4` produced by
+`images/yocto-executor/build.sh` together in a trusted release directory.
+Make the directory writable only by the administrator or the worker. To
+upgrade, install a new directory and restart the service; never overwrite
+the live artifacts in place. Set the digest to the manifest's `oci.digest`.
+The daemon verifies each guest file against that manifest before accepting
+work and keeps the verified files open. A failed check does not fall back
+to Podman.
 
 ```yaml
 yocto:
@@ -62,15 +72,20 @@ yocto:
   # cachestore_ca_file: /etc/obsr/ca/cache.crt
   executors:
     scarthgap:
-      image: localhost/obsr-yocto-executor:scarthgap
+      manifest: /srv/obsr/executors/scarthgap/manifest.json
       digest: 'sha256:<local OCI manifest digest>'
 ```
 
-Load each enabled release's image before starting the daemon and use its OCI
-manifest digest, not its image ID. The worker advertises `yocto` only after
-preflight; do not add it to `worker.capabilities`. `build.obs_build` is not
-used by this pool. The source shard origins use the existing `storage` TLS
-settings; the cachestore has its own trust roots.
+For the Podman pool, set `build.vm_type: podman` and replace `manifest` with
+`image: localhost/obsr-yocto-executor:scarthgap`. Load the pinned image under
+the worker account and use the OCI manifest digest, not the image ID. The
+Podman pool can only serve jobs the dispatcher permits to use container
+isolation (`any`).
+
+Both backends advertise `yocto` after preflight; do not add it to
+`worker.capabilities`. Neither uses `build.obs_build`. The source shard
+origins use the existing `storage` TLS settings and the cachestore has its
+own trust roots.
 
 Create the cache and workspace directories with mode `0700` on the same local
 ext4 or XFS NVMe filesystem, separate from `build.root_dir`. Each attempt gets
@@ -79,6 +94,9 @@ mirror. Reserve free space and inodes with `disk_reserve_bytes` and
 `min_free_inodes`. Podman disk limits are enforced by sampling, not hard
 filesystem quotas. Tune `capacity` for the local disk and memory budget;
 when the dispatcher omits a grant, each slot uses its share of that budget.
+KVM uses the grant for vCPUs, CPU quota, guest RAM, and disk. It reserves
+additional host memory for QEMU and virtiofsd; the disk grant covers both
+the disposable ext4 job disk and staging on the host. Guests have no NIC.
 
 ## Native KVM boot policy
 

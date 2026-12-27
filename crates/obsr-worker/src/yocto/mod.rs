@@ -1,6 +1,7 @@
 //! Yocto job preparation and publication inputs, independent of obs-build.
 
 mod cache;
+mod kvm;
 mod podman;
 #[cfg(test)]
 mod real_tests;
@@ -20,8 +21,8 @@ use anyhow::{Context, Result, ensure};
 use obsr_model::types::{MultibuildName, ProjectName};
 use obsr_proto::{
     worker::v1::{
-        AssignJob, CancelMode, JobOutcome, RejectReason, ResourceTelemetry, YoctoBuildOutput,
-        YoctoExecution, YoctoRelease, YoctoTask,
+        AssignJob, CancelMode, JobOutcome, RejectReason, ResourceGrant, ResourceTelemetry,
+        YoctoBuildOutput, YoctoExecution, YoctoRelease, YoctoTask,
     },
     yocto::validate_task,
 };
@@ -42,11 +43,14 @@ use tokio::{
 use url::{Origin, Url};
 
 use crate::{
+    cgroup::JobCgroup,
     config::WorkerConfig,
-    executor,
+    executor::{self, VmType},
     slot::{Job, Progress},
 };
-use podman::{Mount, Podman};
+pub(crate) use kvm::MEMORY_OVERHEAD as KVM_MEMORY_OVERHEAD;
+use kvm::{Channels, Kvm};
+use podman::Podman;
 
 const CACHE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GC_PERIOD: Duration = Duration::from_secs(600);
@@ -59,6 +63,9 @@ pub(crate) struct Settings {
     pub(crate) workspace_dir: PathBuf,
     /// Trusted daemon-only cache directory, on the workspace filesystem.
     cache_dir: PathBuf,
+    /// KVM only: path to the host's rootless virtiofs daemon.
+    #[serde(default = "virtiofsd")]
+    virtiofsd: PathBuf,
     /// Soft size limit for the shared trees and download blobs.
     #[serde(default = "cache_max")]
     cache_max_bytes: u64,
@@ -83,6 +90,10 @@ pub(crate) struct Settings {
 
 fn disk_reserve() -> u64 {
     8 * 1024 * 1024 * 1024
+}
+
+fn virtiofsd() -> PathBuf {
+    "/usr/libexec/virtiofsd".into()
 }
 fn free_inodes() -> u64 {
     100_000
@@ -123,12 +134,13 @@ impl Release {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Image {
-    image: String,
+    image: Option<String>,
+    manifest: Option<PathBuf>,
     digest: String,
 }
 
 impl Settings {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self, vm: VmType) -> Result<()> {
         for path in [&self.workspace_dir, &self.cache_dir] {
             ensure!(
                 path.is_absolute()
@@ -141,7 +153,7 @@ impl Settings {
                             .chars()
                             .any(|ch| ch.is_control() || matches!(ch, ',' | ':'))
                     }),
-                "yocto directories must be absolute Podman-compatible paths"
+                "yocto directories must be absolute and safe as mount arguments"
             );
         }
         ensure!(
@@ -157,23 +169,37 @@ impl Settings {
         let _ = CacheClient::builder(&self.cachestore_url)?;
         ensure!(
             !self.executors.is_empty()
-                && self.executors.values().all(|image| {
-                    !image.image.is_empty()
-                        && !image.image.starts_with('-')
-                        && !image.image.contains('@')
-                        && !image
-                            .image
-                            .chars()
-                            .any(|c| c.is_control() || c.is_whitespace())
-                        && image.digest.strip_prefix("sha256:").is_some_and(|digest| {
-                            digest.len() == 64
-                                && digest
-                                    .bytes()
-                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                        })
-                }),
-            "yocto.executors requires local image references and sha256 manifest digests"
+                && self
+                    .executors
+                    .values()
+                    .all(|image| valid_digest(&image.digest)),
+            "yocto.executors requires sha256 OCI manifest digests"
         );
+        match vm {
+            VmType::Podman => ensure!(
+                self.executors.values().all(|image| image.manifest.is_none()
+                    && image.image.as_ref().is_some_and(|reference| {
+                        !reference.is_empty()
+                            && !reference.starts_with('-')
+                            && !reference.contains('@')
+                            && !reference
+                                .chars()
+                                .any(|c| c.is_control() || c.is_whitespace())
+                    })),
+                "Podman Yocto executors require local image references"
+            ),
+            VmType::Kvm => ensure!(
+                self.virtiofsd.is_absolute()
+                    && self.executors.values().all(|image| {
+                        image.image.is_none()
+                            && image.manifest.as_ref().is_some_and(|path| {
+                                path.is_absolute() && path.file_name().is_some()
+                            })
+                    }),
+                "KVM Yocto executors require absolute release manifest and virtiofsd paths"
+            ),
+            VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
+        }
         ensure!(
             self.min_free_inodes > 0
                 && self.cache_retention_seconds > 0
@@ -223,7 +249,75 @@ impl Settings {
 
 struct Executor {
     digest: String,
-    backend: Podman,
+    backend: Backend,
+}
+
+pub(crate) struct Mount {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub readonly: bool,
+}
+
+pub(crate) struct Run<'a> {
+    pub worker: &'a str,
+    pub slot: u32,
+    pub root: &'a Path,
+    pub workspace: &'a Path,
+    pub mounts: &'a [Mount],
+    pub request: &'a [u8],
+    pub grant: &'a ResourceGrant,
+    pub group: &'a JobCgroup,
+    pub build_timeout: Duration,
+    pub kill_grace: Duration,
+    pub reserve_bytes: u64,
+    pub reserve_inodes: u64,
+    pub log_limit: u64,
+}
+
+pub(crate) struct RunResult {
+    pub stdout: Vec<u8>,
+    pub outcome: JobOutcome,
+    pub telemetry: ResourceTelemetry,
+    pub cancelled: bool,
+}
+
+enum Backend {
+    Podman(Podman),
+    Kvm(Kvm),
+}
+
+impl Backend {
+    fn channels(&self) -> Result<Option<Channels>> {
+        match self {
+            Self::Podman(_) => Ok(None),
+            Self::Kvm(_) => Channels::bind().map(Some),
+        }
+    }
+
+    async fn run(
+        &self,
+        spec: Run<'_>,
+        channels: Option<&Channels>,
+        stop: tokio::sync::watch::Receiver<CancelMode>,
+    ) -> Result<RunResult> {
+        match self {
+            Self::Podman(backend) => backend.run(spec, stop).await,
+            Self::Kvm(backend) => {
+                backend
+                    .run(spec, channels.context("missing KVM channels")?, stop)
+                    .await
+            }
+        }
+    }
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 pub(crate) struct Host {
@@ -238,7 +332,7 @@ pub(crate) struct Host {
     min_free_inodes: u64,
     _workspace_lock: File,
     _cache_lock: File,
-    _hooks: tempfile::TempDir,
+    _hooks: Option<tempfile::TempDir>,
     _gc: tokio_util::task::AbortOnDropHandle<()>,
 }
 
@@ -258,19 +352,38 @@ impl Host {
                 && !config.build.root_dir.starts_with(&settings.cache_dir),
             "yocto directories must not overlap build.root_dir"
         );
-        ensure!(
-            workspace::check(
-                &settings.workspace_dir,
-                0,
-                settings.disk_reserve_bytes,
-                settings.min_free_inodes
-            )?,
-            "yocto workspace has insufficient disk space or inodes"
-        );
-        let hooks = tempfile::tempdir_in(&settings.cache_dir)?;
+        let hooks = if config.build.vm_type == VmType::Podman {
+            Podman::cleanup_worker(&config.worker.id, config.build.kill_grace).await?;
+            Some(tempfile::tempdir_in(&settings.cache_dir)?)
+        } else {
+            Kvm::probe(&settings.virtiofsd).await?;
+            None
+        };
         let mut executors = BTreeMap::new();
         for (&release, image) in &settings.executors {
-            let backend = Podman::preflight(&image.image, &image.digest, hooks.path()).await?;
+            let backend = if let Some(hooks) = &hooks {
+                Backend::Podman(
+                    Podman::preflight(
+                        image.image.as_deref().context("missing Yocto OCI image")?,
+                        &image.digest,
+                        hooks.path(),
+                    )
+                    .await?,
+                )
+            } else {
+                let manifest = image
+                    .manifest
+                    .clone()
+                    .context("missing KVM release manifest")?;
+                let digest = image.digest.clone();
+                let virtiofsd = settings.virtiofsd.clone();
+                Backend::Kvm(
+                    tokio::task::spawn_blocking(move || {
+                        Kvm::load(&manifest, &digest, release, virtiofsd)
+                    })
+                    .await??,
+                )
+            };
             executors.insert(
                 release,
                 Executor {
@@ -278,16 +391,6 @@ impl Host {
                     backend,
                 },
             );
-        }
-        Podman::cleanup_worker(&config.worker.id, config.build.kill_grace).await?;
-        for entry in fs::read_dir(&settings.workspace_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(slot) = name.to_str().and_then(|s| s.parse::<u32>().ok())
-                && name == slot.to_string().as_str()
-            {
-                workspace::cleanup(&entry.path())?;
-            }
         }
         let response = probe
             .get(&settings.cachestore_url)
@@ -334,6 +437,28 @@ impl Host {
         })
     }
 
+    pub(crate) fn cleanup_workspaces(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.workspaces)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(slot) = name.to_str().and_then(|s| s.parse::<u32>().ok())
+                && name == slot.to_string().as_str()
+            {
+                workspace::cleanup(&entry.path())?;
+            }
+        }
+        ensure!(
+            workspace::check(
+                &self.workspaces,
+                0,
+                self.disk_reserve_bytes,
+                self.min_free_inodes
+            )?,
+            "yocto workspace has insufficient disk space or inodes"
+        );
+        Ok(())
+    }
+
     pub(crate) fn admit(
         &self,
         assignment: &AssignJob,
@@ -345,8 +470,10 @@ impl Host {
             return Err(invalid);
         }
         let execution = validate_context(task, &self.trust).map_err(|_| invalid)?;
-        if self.executor(execution).is_none() {
-            return Err(invalid);
+        let backend = self.executor(execution).ok_or(invalid)?;
+        if matches!(backend, Backend::Kvm(_)) {
+            kvm::Budget::from_grant(assignment.grant.as_ref().ok_or(invalid)?)
+                .map_err(|_| invalid)?;
         }
         match workspace::check(
             &self.workspaces,
@@ -359,7 +486,7 @@ impl Host {
         }
     }
 
-    fn executor(&self, context: &YoctoExecution) -> Option<&Podman> {
+    fn executor(&self, context: &YoctoExecution) -> Option<&Backend> {
         let executor = self.executors.get(&Release::from_wire(context.release)?)?;
         (executor.digest == context.executor_image).then_some(&executor.backend)
     }
@@ -499,17 +626,24 @@ struct Layer<'a> {
 
 #[derive(Serialize)]
 struct RelayConfig {
-    sstate: UnixSocket,
-    hashserv: UnixSocket,
-    prserv: UnixSocket,
+    sstate: Endpoint,
+    hashserv: Endpoint,
+    prserv: Endpoint,
 }
 
 #[derive(Serialize)]
-struct UnixSocket {
-    unix: &'static str,
+#[serde(rename_all = "lowercase")]
+enum Endpoint {
+    Unix(&'static str),
+    Vsock(u32),
 }
 
-fn request(task: &YoctoTask, context: &YoctoExecution, jobs: u32) -> Result<Vec<u8>> {
+fn request(
+    task: &YoctoTask,
+    context: &YoctoExecution,
+    jobs: u32,
+    ports: Option<[u32; 3]>,
+) -> Result<Vec<u8>> {
     let bitbake = context
         .bitbake
         .as_ref()
@@ -539,15 +673,16 @@ fn request(task: &YoctoTask, context: &YoctoExecution, jobs: u32) -> Result<Vec<
             .collect(),
         units: &task.units,
         jobs,
-        cache: RelayConfig {
-            sstate: UnixSocket {
-                unix: "sstate.sock",
+        cache: match ports {
+            Some([sstate, hashserv, prserv]) => RelayConfig {
+                sstate: Endpoint::Vsock(sstate),
+                hashserv: Endpoint::Vsock(hashserv),
+                prserv: Endpoint::Vsock(prserv),
             },
-            hashserv: UnixSocket {
-                unix: "hashserv.sock",
-            },
-            prserv: UnixSocket {
-                unix: "prserv.sock",
+            None => RelayConfig {
+                sstate: Endpoint::Unix("sstate.sock"),
+                hashserv: Endpoint::Unix("hashserv.sock"),
+                prserv: Endpoint::Unix("prserv.sock"),
             },
         },
     })?)
@@ -573,7 +708,7 @@ impl Completion {
     }
 }
 
-fn backend_completion(finish: &mut podman::RunResult, cleanup: Result<()>) -> Completion {
+fn backend_completion(finish: &mut RunResult, cleanup: Result<()>) -> Completion {
     Completion {
         telemetry: Some(std::mem::take(&mut finish.telemetry)),
         ..Completion::failure(if cleanup.is_ok() {
@@ -653,10 +788,15 @@ async fn execute_job(
         let listener = cache::bind(&sockets, "progress")
             .map_err(|_| "could not open Yocto progress relay")?;
         let progress = report_progress(listener, &task.units, progress);
-        let request = request(task, context, grant.jobs).map_err(|_| "could not encode Yocto request")?;
-        let group = groups.create_yocto(job.slot, grant.cpu_limit_millis, charged.memory_bytes)
+        let channels = backend.channels().map_err(|_| "could not open Yocto guest channels")?;
+        let request = request(task, context, grant.jobs, channels.as_ref().map(Channels::cache_ports))
+            .map_err(|_| "could not encode Yocto request")?;
+        let memory_limit = charged.memory_bytes.checked_add(
+            if matches!(backend, Backend::Kvm(_)) { kvm::MEMORY_OVERHEAD } else { 0 }
+        ).ok_or("Yocto memory grant exceeds accounting")?;
+        let group = groups.create_yocto(job.slot, grant.cpu_limit_millis, memory_limit)
             .map_err(|_| "could not set up Yocto job cgroup")?;
-        let run = YoctoBackend::run(backend, podman::Run {
+        let run = backend.run(Run {
             worker: &config.worker.id,
             slot: job.slot,
             root: &job.root,
@@ -670,7 +810,7 @@ async fn execute_job(
             reserve_bytes: settings.disk_reserve_bytes,
             reserve_inodes: settings.min_free_inodes,
             log_limit: config.build.logsizelimit,
-        }, job.cancel.clone());
+        }, channels.as_ref(), job.cancel.clone());
         tokio::pin!(run);
         let mut sent = HashSet::new();
         let interval = Duration::from_secs(settings.writeback_seconds);
@@ -693,7 +833,10 @@ async fn execute_job(
         if cleanup.is_err() {
             let _ = executor::note(&job.root, "Yocto cgroup cleanup failed; draining").await;
         }
-        let mut finish = finished.map_err(|_| "Yocto Podman execution or teardown failed")?;
+        let mut finish = finished.map_err(|error| {
+            tracing::warn!(%error, "Yocto execution or teardown failed");
+            "Yocto execution or teardown failed"
+        })?;
         let mut completion = backend_completion(&mut finish, cleanup);
         if completion.drain || finish.cancelled {
             return Ok(completion);
@@ -733,25 +876,6 @@ async fn execute_job(
         });
     }
     result
-}
-
-// All execution adapters use the same trusted inputs and report format.
-trait YoctoBackend {
-    fn run<'a>(
-        &'a self,
-        args: podman::Run<'a>,
-        stop: tokio::sync::watch::Receiver<CancelMode>,
-    ) -> impl Future<Output = Result<podman::RunResult>> + Send + 'a;
-}
-
-impl YoctoBackend for Podman {
-    async fn run<'a>(
-        &'a self,
-        args: podman::Run<'a>,
-        stop: tokio::sync::watch::Receiver<CancelMode>,
-    ) -> Result<podman::RunResult> {
-        self.run(args, stop).await
-    }
 }
 
 struct Prepared {
@@ -969,7 +1093,7 @@ mod tests {
 
     #[test]
     fn successful_backend_with_failed_cgroup_cleanup_is_log_only_badhost() {
-        let mut finish = podman::RunResult {
+        let mut finish = RunResult {
             stdout: b"valid result would not be published".to_vec(),
             outcome: JobOutcome::Succeeded,
             telemetry: ResourceTelemetry {
@@ -1066,7 +1190,7 @@ mod tests {
         assert!(validate_context(&task, &origins).is_err());
         origins.insert(Url::parse("https://layers.example")?.origin());
         let execution = validate_context(&task, &origins)?;
-        let json: serde_json::Value = serde_json::from_slice(&request(&task, execution, 5)?)?;
+        let json: serde_json::Value = serde_json::from_slice(&request(&task, execution, 5, None)?)?;
         assert_eq!(
             json,
             serde_json::json!({
@@ -1090,6 +1214,21 @@ mod tests {
         assert!(validate_context(&task, &origins).is_err());
         task.execution = None;
         assert!(validate_context(&task, &origins).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_request_exposes_only_attempt_ports_for_cache_services() -> Result<()> {
+        let task = task();
+        let execution = task.execution.as_ref().context("missing test execution")?;
+        let request: serde_json::Value =
+            serde_json::from_slice(&request(&task, execution, 3, Some([4321, 4322, 4323]))?)?;
+        assert_eq!(
+            request["cache"],
+            serde_json::json!({
+                "sstate": {"vsock": 4321}, "hashserv": {"vsock": 4322}, "prserv": {"vsock": 4323}
+            })
+        );
         Ok(())
     }
 }
