@@ -371,11 +371,55 @@ dev_values=(--values "$chart_dir/../../kind/values-dev.yaml")
 dev_storage_values=("${dev_values[@]}" --values "$chart_dir/../../kind/values-storage.yaml")
 image_digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
+kubeconform_download_errors_only() {
+  local version=$1 log=$2
+  local prefix="${kubernetes_schemas%/*/*}/v$version-standalone-strict/"
+  # Match the pinned kubeconform text output. Unknown diagnostics fail closed.
+  LC_ALL=C awk -v prefix="$prefix" '
+    /^Summary: [0-9]+ resources found in [0-9]+ files? - Valid: [0-9]+, Invalid: 0, Errors: [1-9][0-9]*, Skipped: 0$/ {
+      summaries++
+      sub(/^.*Errors: /, "")
+      errors = $0 + 0
+      next
+    }
+    {
+      marker = " failed validation: failed downloading schema at "
+      start = index($0, marker)
+      if (start && !summaries) {
+        detail = substr($0, start + length(marker))
+        url = substr(detail, 1, index(detail, ": Get \"") - 1)
+        if (index(url, prefix) == 1 && substr(url, length(prefix) + 1) ~ /^[a-z0-9-]+[.]json$/ &&
+            detail == url ": Get \"" url "\": GET " url " giving up after 3 attempt(s)") {
+          downloads++
+          next
+        }
+      }
+      unexpected = 1
+    }
+    END { exit !(summaries == 1 && downloads == errors && !unexpected) }
+  ' "$log"
+}
+
 kubeconform() {
   local version=$1
   shift
-  "$tools_dir/bin/kubeconform" -strict -summary -cache "$schema_cache" -kubernetes-version "$version" \
-    -schema-location "$gateway_schemas" -schema-location "$kubernetes_schemas" "$@"
+  local attempt status log="$tmp_dir/kubeconform.log"
+  for attempt in 1 2; do
+    printf 'kubeconform (Kubernetes %s, attempt %s/2)\n' "$version" "$attempt"
+    if "$tools_dir/bin/kubeconform" -strict -summary -cache "$schema_cache" -kubernetes-version "$version" \
+      -schema-location "$gateway_schemas" -schema-location "$kubernetes_schemas" "$@" >"$log" 2>&1; then
+      cat -- "$log"
+      return 0
+    else
+      status=$?
+    fi
+    cat -- "$log"
+    if (( attempt == 2 )) || ! kubeconform_download_errors_only "$version" "$log"; then
+      return "$status"
+    fi
+    printf 'Retrying Kubernetes %s validation after pinned schema downloads failed; waiting 5 seconds.\n' "$version" >&2
+    sleep 5
+  done
 }
 
 render_case() {
