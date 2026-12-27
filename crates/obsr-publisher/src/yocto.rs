@@ -187,6 +187,18 @@ fn arch_files<'a>(arch: &Arch, manifest: &'a ArchManifest) -> Result<ArchFiles<'
     );
     let mut contexts = BTreeSet::from([&manifest.context.digest]);
     for target in manifest.targets.values() {
+        ensure!(
+            target.source_unit.as_ref().is_none_or(|unit| {
+                target.stale
+                    && target.target.origin.is_some()
+                    && target
+                        .target
+                        .unit
+                        .as_ref()
+                        .is_some_and(|current| current != unit)
+            }),
+            "invalid Yocto source unit"
+        );
         let Some(origin) = &target.target.origin else {
             ensure!(
                 target.artifacts.is_empty() && target.sbom.is_none(),
@@ -207,11 +219,7 @@ fn arch_files<'a>(arch: &Arch, manifest: &'a ArchManifest) -> Result<ArchFiles<'
             .filter(|context| context.digest == origin.context_digest)
             .context("missing Yocto artifact context")?;
         contexts.insert(&origin.context_digest);
-        let unit = target
-            .target
-            .unit
-            .as_ref()
-            .context("missing artifact unit")?;
+        let unit = target.served_unit().context("missing artifact unit")?;
         ensure!(
             !PublishedPath::yocto_unit_reserved(unit),
             "reserved Yocto unit"

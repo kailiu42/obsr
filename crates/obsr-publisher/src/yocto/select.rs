@@ -485,6 +485,7 @@ pub(crate) async fn capture(
                 carried.targets.retain(|name, target| {
                     config.targets.contains(name)
                         && !withdrawn(&withdrawals, arch, generation, target.target.unit.as_ref())
+                        && !withdrawn(&withdrawals, arch, generation, target.source_unit.as_ref())
                 });
                 carried.key_fingerprint.clone_from(&key.fingerprint);
                 trim_contexts(&mut carried);
@@ -568,6 +569,7 @@ async fn capture_arch(
         if withdrawn(withdrawals, arch, input_generation, unit) {
             continue;
         }
+        let mut source_unit = None;
         let (stale, sbom, artifacts) = if unit.is_some_and(PublishedPath::yocto_unit_reserved) {
             target.state = "excluded".to_owned();
             target.details = Some("reserved name".to_owned());
@@ -606,11 +608,9 @@ async fn capture_arch(
             (false, format, artifacts)
         } else if let Some((old, generation)) = previous
             && unit.is_some()
-            && !withdrawn(withdrawals, arch, generation, unit)
-            && let Some(prior) = old
-                .targets
-                .get(&name)
-                .filter(|prior| prior.target.unit.as_ref() == unit)
+            && let Some(prior) = old.targets.get(&name)
+            && let Some(served) = prior.served_unit()
+            && !withdrawn(withdrawals, arch, generation, Some(served))
             && let Some(origin) = &prior.target.origin
         {
             let context = &old.contexts[&origin.context_digest];
@@ -622,6 +622,7 @@ async fn capture_arch(
             } else {
                 contexts.insert(origin.context_digest.clone(), context.clone());
             }
+            source_unit = (Some(served) != unit).then(|| served.clone());
             target.origin = Some(origin.clone());
             (true, prior.sbom.clone(), prior.artifacts.clone())
         } else {
@@ -631,6 +632,7 @@ async fn capture_arch(
             name,
             PublishedTarget {
                 target,
+                source_unit,
                 stale,
                 sbom,
                 artifacts,

@@ -388,6 +388,73 @@ async fn withdrawing_the_stale_sdk_releases_only_its_plan() -> Result<()> {
 }
 
 #[tokio::test]
+async fn failed_provider_change_preserves_then_withdraws_the_served_provider() -> Result<()> {
+    const TARGET: &str = "virtual/kernel";
+    const OLD: &str = "linux-yocto";
+    const NEW: &str = "linux-acme";
+    const KERNEL: &str = "images/qemux86-64/bzImage";
+    let c = Composition::start("kirkstone", &[(TARGET, OLD)]).await?;
+    let f = &c.fixture;
+    let first = c
+        .install(
+            1,
+            &[succeeded(
+                TARGET,
+                OLD,
+                &[Artifact::bytes(KERNEL, b"old kernel")],
+            )],
+        )
+        .await?;
+    f.publisher.publish(f.id, None).await?;
+    let old_tree = arch_tree(&f.current()?);
+    let failed = Unit {
+        target: Some(TARGET),
+        name: NEW,
+        outcome: Outcome::Failed("new provider failed"),
+    };
+    c.install(2, std::slice::from_ref(&failed)).await?;
+    f.publisher.publish(f.id, None).await?;
+    let tree = arch_tree(&f.current()?);
+    let relative = format!("{OLD}/{KERNEL}");
+    assert_eq!(fs::read(tree.join(&relative))?, b"old kernel");
+    linked(&old_tree.join(&relative), &tree.join(&relative))?;
+    assert!(!tree.join(NEW).try_exists()?);
+    let m = manifest(&tree)?;
+    let target = &m["targets"][TARGET];
+    assert_eq!(target["unit"], NEW);
+    assert_eq!(target["source_unit"], OLD);
+    assert_eq!(target["state"], "failed");
+    assert_eq!(target["stale"], true);
+    assert_eq!(target["origin"], first.targets[TARGET]["origin"]);
+    assert_eq!(m["contexts"][&first.context]["digest"], first.context);
+    verify_checksums(&c, &tree, std::slice::from_ref(&relative))?;
+    assert_pins(&c, &c.pins().await?, &[first.id])?;
+
+    let before = f.status().await?;
+    let mut tx = f.db().pool().begin().await?;
+    advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
+    PgPublishWithdrawals
+        .withdraw(&mut tx, &f.target(X86)?, Some(&[OLD.parse()?]))
+        .await?;
+    tx.commit().await?;
+    f.publisher.publish(f.id, Some(before.generation)).await?;
+    let tree = arch_tree(&f.current()?);
+    assert!(!tree.join(OLD).try_exists()?);
+    verify_checksums(&c, &tree, &[])?;
+    assert!(c.pins().await?.is_empty());
+
+    c.install(3, &[failed]).await?;
+    f.publisher.publish(f.id, None).await?;
+    let tree = arch_tree(&f.current()?);
+    assert!(!tree.join(OLD).try_exists()?);
+    assert!(manifest(&tree)?["targets"][TARGET]["origin"].is_null());
+    verify_checksums(&c, &tree, &[])?;
+    assert!(c.pins().await?.is_empty());
+    c.fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn mixed_attempt_digest_cannot_switch_and_the_same_demand_can_retry() -> Result<()> {
     let c = Composition::start("kirkstone", &[(IMAGE, IMAGE)]).await?;
     let f = &c.fixture;
