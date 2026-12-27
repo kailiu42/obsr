@@ -1,6 +1,7 @@
 import { anonymous, authenticated } from "../src/test/fixtures";
 import { packages, pkg, project, projects } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
+import { computedColors } from "./support/visual";
 
 const projectPath = `/project/show/${project.name}`;
 const packagePath = `/package/show/${project.name}/${pkg.name}`;
@@ -109,6 +110,8 @@ for (const resource of resources) {
     await confirmation.press("Enter");
     expect(deletes).toEqual([]);
     await confirmation.fill(name);
+    const { danger } = await computedColors(page, { danger: "--destructive" });
+    await expect(confirm).toHaveCSS("background-color", danger);
     await comment.fill("Discard this draft");
     await checkA11y(page);
     await page.keyboard.press("Escape");

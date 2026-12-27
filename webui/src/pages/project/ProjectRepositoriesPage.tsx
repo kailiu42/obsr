@@ -104,7 +104,7 @@ function ProjectRepositories({ project }: { project: string }) {
             {problemMessage(save.error)}
           </div>
         ) : null}
-        <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-3">
+        <div className="core-toolbar">
           <span
             className="tw:text-sm tw:text-muted-foreground tw:empty:sr-only tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
             role="status"
@@ -171,7 +171,7 @@ function ProjectRepositories({ project }: { project: string }) {
                 }
               />
             </fieldset>
-            <div className="tw:flex tw:flex-wrap tw:gap-2">
+            <div className="core-toolbar">
               {canEdit && (
                 <Button type="submit" disabled={busy || conflict}>
                   {save.isPending ? "Saving…" : "Save"}

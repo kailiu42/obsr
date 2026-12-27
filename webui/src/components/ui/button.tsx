@@ -4,21 +4,25 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { mergeClassName } from "./merge-class-name";
 
 const buttonVariants = cva(
-  "tw:group/button tw:inline-flex tw:box-border tw:[font-family:inherit] tw:p-0 tw:no-underline tw:shrink-0 tw:items-center tw:justify-center tw:rounded-md tw:border tw:border-transparent tw:bg-clip-padding tw:text-sm tw:font-medium tw:whitespace-nowrap tw:transition-[background-color,border-color,color,box-shadow,translate] tw:outline-none tw:select-none tw:focus-visible:border-ring tw:focus-visible:ring-3 tw:focus-visible:ring-focus tw:motion-safe:active:not-aria-[haspopup]:translate-y-px tw:disabled:pointer-events-none tw:disabled:opacity-50 tw:aria-invalid:border-destructive tw:aria-invalid:ring-3 tw:aria-invalid:ring-destructive/20 tw:dark:aria-invalid:border-destructive/50 tw:dark:aria-invalid:ring-destructive/40 tw:[&_svg]:pointer-events-none tw:[&_svg]:shrink-0 tw:[&_svg:not([class*='size-'])]:size-4 tw:motion-reduce:transition-none",
+  "tw:group/button tw:inline-flex tw:box-border tw:[font-family:inherit] tw:p-0 tw:no-underline tw:shrink-0 tw:items-center tw:justify-center tw:rounded-md tw:border tw:bg-clip-padding tw:text-sm tw:font-medium tw:whitespace-nowrap tw:transition-[background-color,border-color,color,box-shadow,translate] tw:focus:outline-hidden tw:select-none tw:focus-visible:border-ring tw:focus-visible:ring-3 tw:focus-visible:ring-focus tw:motion-safe:active:not-aria-[haspopup]:translate-y-px tw:disabled:pointer-events-none tw:disabled:opacity-50 tw:aria-invalid:border-destructive tw:aria-invalid:ring-3 tw:aria-invalid:ring-destructive/20 tw:dark:aria-invalid:border-destructive/50 tw:dark:aria-invalid:ring-destructive/40 tw:[&_svg]:pointer-events-none tw:[&_svg]:shrink-0 tw:[&_svg:not([class*='size-'])]:size-4 tw:motion-reduce:transition-none",
   {
     variants: {
       variant: {
+        // Use one default action per action bar; keep tools and alternatives outline.
         default:
-          "tw:bg-primary tw:text-primary-foreground tw:hover:bg-[color-mix(in_oklab,var(--primary),black_8%)] tw:dark:hover:bg-[color-mix(in_oklab,var(--primary),white_8%)]",
+          "tw:border-transparent tw:bg-primary tw:text-primary-foreground tw:hover:bg-[color-mix(in_oklab,var(--primary),black_8%)] tw:dark:border-link-foreground tw:dark:hover:bg-[color-mix(in_oklab,var(--primary),white_8%)]",
         outline:
-          "tw:border-border tw:bg-background tw:shadow-xs tw:hover:bg-muted tw:hover:text-foreground tw:aria-expanded:bg-muted tw:aria-expanded:text-foreground tw:dark:border-input tw:dark:bg-input/30 tw:dark:hover:bg-input/50",
+          "tw:border-button-outline tw:bg-background tw:text-foreground tw:shadow-xs tw:hover:bg-muted tw:aria-expanded:bg-muted tw:aria-disabled:cursor-not-allowed tw:aria-disabled:border-dashed tw:aria-disabled:text-muted-foreground tw:dark:bg-input/30 tw:dark:hover:bg-input/50",
         secondary:
-          "tw:bg-secondary tw:text-secondary-foreground tw:hover:bg-[color-mix(in_oklab,var(--secondary),var(--foreground)_5%)] tw:aria-expanded:bg-secondary tw:aria-expanded:text-secondary-foreground",
+          "tw:border-transparent tw:bg-secondary tw:text-secondary-foreground tw:hover:bg-[color-mix(in_oklab,var(--secondary),var(--foreground)_5%)] tw:aria-expanded:bg-secondary tw:aria-expanded:text-secondary-foreground",
         ghost:
-          "tw:bg-transparent tw:text-inherit tw:hover:bg-muted tw:hover:text-foreground tw:aria-expanded:bg-muted tw:aria-expanded:text-foreground tw:dark:hover:bg-muted/50",
+          "tw:border-transparent tw:bg-transparent tw:text-inherit tw:hover:bg-muted tw:hover:text-foreground tw:aria-expanded:bg-muted tw:aria-expanded:text-foreground tw:dark:hover:bg-muted/50",
+        "destructive-outline":
+          "tw:border-destructive tw:bg-transparent tw:text-destructive tw:hover:bg-destructive/8 tw:dark:hover:bg-destructive/12",
+        // Reserve the solid fill for the final action in a confirmation dialog.
         destructive:
-          "tw:bg-destructive/10 tw:text-status-failed-foreground tw:hover:bg-destructive/20 tw:focus-visible:border-destructive/40 tw:focus-visible:ring-focus tw:dark:bg-destructive/20 tw:dark:hover:bg-destructive/30",
-        link: "tw:bg-transparent tw:text-link-foreground tw:hover:bg-accent tw:hover:text-accent-foreground",
+          "tw:border-transparent tw:bg-destructive tw:text-destructive-foreground tw:hover:bg-[color-mix(in_oklab,var(--destructive),black_8%)] tw:dark:hover:bg-[color-mix(in_oklab,var(--destructive),white_8%)]",
+        link: "tw:border-transparent tw:bg-transparent tw:text-link-foreground tw:hover:bg-accent tw:hover:text-accent-foreground",
       },
       size: {
         default:

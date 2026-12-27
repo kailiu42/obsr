@@ -129,7 +129,7 @@ export function ScmsyncSettings({
         </form>
       )}
 
-      <div className="tw:flex tw:flex-wrap tw:gap-2 tw:empty:hidden">
+      <div className="core-toolbar tw:empty:hidden!">
         {pkg === undefined && source && status.data?.can_sync && (
           <SyncNowButton
             source={source}
@@ -157,7 +157,7 @@ export function ScmsyncSettings({
               render={
                 <Button
                   type="button"
-                  variant="outline"
+                  variant="destructive-outline"
                   disabled={busy}
                   ref={remove}
                 />

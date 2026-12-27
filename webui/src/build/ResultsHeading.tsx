@@ -21,8 +21,6 @@ export function ResultsHeading({
         <Button
           type="button"
           variant="outline"
-          className="build-action-outline"
-          size="sm"
           disabled={isRefreshing}
           focusableWhenDisabled
           aria-describedby={

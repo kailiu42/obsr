@@ -212,8 +212,7 @@ export function LogViewer({
           {updating && (
             <Button
               type="button"
-              variant="secondary"
-              size="sm"
+              variant="outline"
               onClick={() => {
                 if (following) {
                   pauseFollowing();
@@ -247,8 +246,6 @@ export function LogViewer({
             <Button
               type="button"
               variant="outline"
-              className="build-action-outline"
-              size="sm"
               disabled={previousError === undefined}
               focusableWhenDisabled
               onClick={() => jumpToError(previousError)}
@@ -259,8 +256,6 @@ export function LogViewer({
             <Button
               type="button"
               variant="outline"
-              className="build-action-outline"
-              size="sm"
               disabled={nextError === undefined}
               focusableWhenDisabled
               onClick={() => jumpToError(nextError)}

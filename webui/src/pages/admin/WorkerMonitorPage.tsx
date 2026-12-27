@@ -57,7 +57,7 @@ function WorkerMonitor() {
   const stale = snapshot != null && error != null;
   return (
     <div className="tw:grid tw:min-w-0 tw:grid-cols-1 tw:gap-6 tw:[&_h2]:mb-2! tw:[&_h2]:text-lg! tw:[&_h2]:font-semibold!">
-      <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-x-3 tw:gap-y-2">
+      <div className="core-toolbar">
         <Button
           variant="outline"
           type="button"

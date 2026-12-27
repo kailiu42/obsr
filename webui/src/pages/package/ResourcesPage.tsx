@@ -151,7 +151,9 @@ function ResetProfile({
           setOpen(next);
         }}
       >
-        <AlertDialogTrigger render={<Button type="button" variant="outline" />}>
+        <AlertDialogTrigger
+          render={<Button type="button" variant="destructive-outline" />}
+        >
           Reset profile
         </AlertDialogTrigger>
         <AlertDialogContent initialFocus={cancel}>

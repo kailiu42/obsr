@@ -92,7 +92,7 @@ export function DeleteResourceDialog({
     >
       {canDelete && (
         <AlertDialogTrigger
-          render={<Button type="button" variant="destructive" />}
+          render={<Button type="button" variant="destructive-outline" />}
         >
           {action}
         </AlertDialogTrigger>

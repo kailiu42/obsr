@@ -35,6 +35,7 @@
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
+  --color-button-outline: var(--button-outline);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -126,6 +127,7 @@
   --link-foreground: oklch(0.515 0.13 150);
   --focus: oklch(0.5 0.082 150);
   --destructive-foreground: var(--background);
+  --button-outline: oklch(0.61 0.013 107);
   --status-success: oklch(0.935 0.047 155);
   --status-success-text: oklch(0.375 0.098 155);
   --status-active: oklch(0.94 0.036 223);
@@ -175,6 +177,7 @@
   --link-foreground: oklch(0.655 0.115 150);
   --focus: oklch(0.81 0.085 151);
   --destructive-foreground: var(--background);
+  --button-outline: oklch(0.56 0.013 107);
   --status-success: oklch(0.305 0.065 155);
   --status-success-text: oklch(0.845 0.12 154);
   --status-active: oklch(0.31 0.059 228);

@@ -2,6 +2,7 @@ import type { Route } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { liveLog } from "../src/test/fixtures/logs";
 import { checkA11y, expect, test } from "./support/mockApi";
+import { computedColors } from "./support/visual";
 
 const logPage = "/package/live_build_log/Factory/hello/standard/x86_64";
 const logPath =
@@ -101,6 +102,12 @@ test("follows streamed batches, pauses on scroll, resumes by event ID and report
   await expect(log).toContainText("Compiling file 199");
   await expect(log).not.toContainText("Compiling file 0");
   await expect.poll(distanceToEnd).toBeLessThanOrEqual(2);
+  const pause = page.getByRole("button", { name: "Pause", exact: true });
+  const { border } = await computedColors(page, { border: "--button-outline" });
+  await expect(pause).toHaveCSS("border-top-color", border);
+  await expect(pause).toHaveCSS("border-top-width", "1px");
+  await expect(pause).toHaveCSS("border-top-style", "solid");
+  await expect(pause).toHaveCSS("height", "36px");
   await expect(page.getByRole("link", { name: "Raw log" })).toHaveAttribute(
     "href",
     `${logPath}/download?which=last`,
@@ -116,6 +123,8 @@ test("follows streamed batches, pauses on scroll, resumes by event ID and report
   await log.press("Home");
   const follow = page.getByRole("button", { name: "Follow", exact: true });
   await expect(follow).toBeVisible();
+  await expect(follow).toHaveCSS("border-top-color", border);
+  await expect(follow).toHaveCSS("height", "36px");
   await expect.poll(() => log.evaluate((el) => el.scrollTop)).toBe(0);
   const before = await distanceToEnd();
   await batch(
