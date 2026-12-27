@@ -1,8 +1,4 @@
-use std::{fs, sync::Arc, time::Duration};
-
 use axum::body::to_bytes;
-use obsr_api::SseOptions;
-use obsr_backend::Backend;
 use obsr_db::{
     testing::yocto_execution,
     yocto::results::{self, YoctoWaveJob},
@@ -11,12 +7,7 @@ use obsr_model::{
     types::JobId,
     yocto::{YoctoJobMode, YoctoJobSpec, YoctoSchemaVersion},
 };
-use tempfile::NamedTempFile;
 use tokio::time::timeout;
-use wiremock::{
-    Mock, MockServer, ResponseTemplate,
-    matchers::{header as has_header, method, path, query_param},
-};
 
 use super::*;
 
@@ -25,24 +16,231 @@ const UI_LOG: &str =
     "/ui-api/v1/projects/Images/packages/image:qemux86/repositories/standard/x86_64/log";
 const SHARD_LOG: &str = "/v1/yocto/Images/standard/x86_64/image:qemux86/100/2/log";
 
-async fn fixture() -> (SourceApi, MockServer, NamedTempFile, (Target, i64), Value) {
+#[tokio::test]
+async fn published_promotion_survives_pruning_and_a_failed_current_attempt() {
+    const FILE: &str = "/build/Images/standard/x86_64/image:qemux86/disk.wic";
+    const IMAGE: &[u8] = b"\0promoted";
+    const LOG_BYTES: &[u8] = b"promoted build log\n";
+    const FAILED_LOG: &str = "newest failed build\n";
+
     let shard = MockServer::start().await;
-    let token = NamedTempFile::new().expect("shard token file");
-    fs::write(token.path(), "repo-test-service").expect("write shard token");
-    let api = SourceApi::configured(Some(&shard.uri()), |api, db| {
-        let backend = Arc::new(Backend::connect(db.clone(), token.path()).expect("build backend"));
-        api.with_worker_components(backend.clone())
-            .with_build_reads(backend)
-            .with_sse_options(SseOptions {
-                log_poll_interval: Duration::from_millis(10),
-                ..SseOptions::default()
-            })
-    })
-    .await;
+    let (api, _token) = artifact_api(&shard).await;
     let tool = snapshot(&api, "Tool", "bitbake").await;
     let core = snapshot(&api, "Core", "layer").await;
-    let target = plan(&api, &tool, &core).await;
+    let historical = snapshot(&api, "Historical", "layer").await;
+    let current_sources = json!({"bitbake":tool, "core":core, "layers":[]});
+    let mut original_sources = current_sources.clone();
+    original_sources["layers"] = json!([historical]);
+    let original = plan(&api, &original_sources).await;
+    let (target, original_plan) = &original;
+
+    // This is an older direct success for the same file and unit; it must not
+    // be substituted for the promoted attempt (whose history stays finished).
+    adopt(
+        &api,
+        &original,
+        99,
+        current_sources.clone(),
+        &[(FLAVOR, "disk.wic", 3)],
+    )
+    .await;
+    adopt_attempt(
+        &api,
+        &original,
+        (100, 2, "finished"),
+        original_sources,
+        &[(FLAVOR, "disk.wic", IMAGE.len() as i64)],
+    )
+    .await;
+    let artifact_digest = sha256_hex(IMAGE);
+    sqlx::query(
+        "UPDATE yocto_import_artifacts SET sha256 = $1
+         WHERE job_id = 100 AND attempt = 2 AND unit = 'image:qemux86'",
+    )
+    .bind(&artifact_digest)
+    .execute(api.db().pool())
+    .await
+    .expect("set promoted artifact digest");
+    sqlx::query(
+        "INSERT INTO yocto_unit_results (repository_id, arch, unit, plan_id, job_id, job_attempt,
+             expected_signature, actual_signature, status)
+         SELECT repository_id, arch, unit, plan_id, job_id, attempt,
+             expected_signature, expected_signature, status
+         FROM yocto_unit_history WHERE job_id = 100 AND attempt = 2",
+    )
+    .execute(api.db().pool())
+    .await
+    .expect("reconcile the finished result");
+
+    let current_plan = replan(&api, target, &current_sources).await;
+    let mut tx = api
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("retention transaction");
+    let promoted = sqlx::query(
+        "UPDATE yocto_unit_results SET plan_id = $1, job_id = 101, job_attempt = 1,
+             status = 'failed', actual_signature = NULL
+         WHERE repository_id = $2 AND arch = $3 AND unit = $4
+           AND plan_id = $5 AND job_id = 100 AND job_attempt = 2 AND status = 'succeeded'
+           AND last_success_signature = actual_signature",
+    )
+    .bind(current_plan)
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(FLAVOR)
+    .bind(original_plan)
+    .execute(&mut *tx)
+    .await
+    .expect("reconcile failure after real plan confirmation");
+    assert_eq!(promoted.rows_affected(), 1);
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(1))
+            .await
+            .expect("prune the original plan"),
+        1
+    );
+    tx.commit().await.expect("commit plan retention");
+
+    let last_succeeded = format!("{LOG}?lastsucceeded");
+    let reads = [FILE, last_succeeded.as_str()];
+    let artifact = || {
+        Mock::given(method("GET"))
+            .and(path(format!("{SHARD_TARGET}/{FLAVOR}/100/2/artifact")))
+            .and(query_param("path", "disk.wic"))
+            .and(query_param("sha256", artifact_digest.as_str()))
+            .and(has_header(
+                "authorization",
+                format!("Bearer {SERVICE_TOKEN}"),
+            ))
+    };
+    let succeeded_log = || {
+        Mock::given(method("GET"))
+            .and(path(SHARD_LOG))
+            .and(query_param("select", "succeeded"))
+    };
+
+    let publication = published(FLAVOR, Some((100, 2)))
+        .expect(7)
+        .mount_as_scoped(&shard)
+        .await;
+    let outfile = artifact()
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", format!("\"{artifact_digest}\""))
+                .set_body_bytes(IMAGE),
+        )
+        .expect(1)
+        .mount_as_scoped(&shard)
+        .await;
+    let logfile = succeeded_log()
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(LOG_BYTES))
+        .expect(1)
+        .mount_as_scoped(&shard)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{SHARD_TARGET}/{FLAVOR}/101/1/log")))
+        .and(query_param("select", "last"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(FAILED_LOG.as_bytes()))
+        .expect(1)
+        .mount(&shard)
+        .await;
+
+    let metadata = binaries(&get(&api, &format!("{XML_TARGET}/{FLAVOR}")).await);
+    let [entry] = metadata.binaries.as_slice() else {
+        panic!("expected the promoted artifact");
+    };
+    assert_eq!(entry.filename.as_str(), "disk.wic");
+    assert_eq!(entry.size, Some(WireValue::Value(IMAGE.len() as u64)));
+    assert_eq!(entry.mtime, Some(WireValue::Value(100)));
+    for (uri, expected) in reads.into_iter().zip([IMAGE, LOG_BYTES]) {
+        let response = get(&api, uri).await;
+        response.assert_status(StatusCode::OK);
+        assert_eq!(&response.body[..], expected);
+    }
+    let last = get(&api, &format!("{LOG}?last")).await;
+    last.assert_status(StatusCode::OK);
+    assert_eq!(last.text(), FAILED_LOG);
+
+    let set_access = |flags| {
+        api.call(
+            Method::PUT,
+            "/source/Historical/_meta",
+            Some(ADMIN),
+            format!(r#"<project>{flags}<repository name="layer"/></project>"#),
+        )
+    };
+    set_access("<sourceaccess><disable/></sourceaccess>")
+        .await
+        .assert_ok();
+    for uri in reads {
+        get(&api, uri).await.assert_status(StatusCode::FORBIDDEN);
+    }
+    set_access("").await.assert_ok();
+    sqlx::query(
+        "UPDATE yocto_unit_history SET adopted_at = NULL WHERE job_id = 100 AND attempt = 2",
+    )
+    .execute(api.db().pool())
+    .await
+    .expect("simulate retained history without source proof");
+    for uri in reads {
+        get(&api, uri).await.assert_status(StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        archive_requests(&shard).await,
+        3,
+        "protected and missing provenance must not trigger archive reads"
+    );
+    drop((outfile, logfile, publication));
+
+    // Restore the exact provenance, then replace the public archive between
+    // the success lookup and the read pinned to the original attempt.
+    sqlx::query(
+        "UPDATE yocto_unit_history h SET adopted_at = p.adopted_at
+         FROM yocto_history_provenance p WHERE h.job_id = 100 AND h.attempt = 2
+           AND p.job_id = h.job_id AND p.attempt = h.attempt",
+    )
+    .execute(api.db().pool())
+    .await
+    .expect("restore exact source proof for the replacement race");
+    let publication = published(FLAVOR, Some((100, 2)))
+        .expect(2)
+        .mount_as_scoped(&shard)
+        .await;
+    artifact()
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&shard)
+        .await;
+    succeeded_log()
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&shard)
+        .await;
+    for uri in reads {
+        get(&api, uri).await.assert_status(StatusCode::NOT_FOUND);
+    }
+    drop(publication);
+    published(FLAVOR, None).expect(2).mount(&shard).await;
+    for uri in reads {
+        get(&api, uri).await.assert_status(StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        archive_requests(&shard).await,
+        5,
+        "neither replacement nor missing publication may fall back to older history"
+    );
+    api.close().await;
+}
+
+async fn fixture() -> (SourceApi, MockServer, NamedTempFile, (Target, i64), Value) {
+    let shard = MockServer::start().await;
+    let (api, token) = artifact_api(&shard).await;
+    let tool = snapshot(&api, "Tool", "bitbake").await;
+    let core = snapshot(&api, "Core", "layer").await;
     let sources = json!({"bitbake":tool, "core":core, "layers":[]});
+    let target = plan(&api, &sources).await;
     (api, shard, token, target, sources)
 }
 
@@ -52,11 +250,15 @@ async fn log_reads_pin_attempt_unit_and_range_and_never_retry_a_denied_archive()
     adopt_attempt(
         &api,
         &target,
-        (100, 2),
+        (100, 2, "succeeded"),
         sources.clone(),
         &[("image:qemux86", "image.img", 10)],
     )
     .await;
+    let public = published(FLAVOR, Some((100, 2)))
+        .expect(10)
+        .mount_as_scoped(&shard)
+        .await;
     Mock::given(method("HEAD"))
         .and(path(SHARD_LOG))
         .and(query_param("select", "last"))
@@ -161,6 +363,7 @@ async fn log_reads_pin_attempt_unit_and_range_and_never_retry_a_denied_archive()
             get(&api, UI_LOG).await.assert_status(StatusCode::FORBIDDEN);
         }
     }
+    drop(public);
 
     let secret = snapshot(&api, "Historical", "layer").await;
     sources["layers"] = json!([secret]);
@@ -172,6 +375,10 @@ async fn log_reads_pin_attempt_unit_and_range_and_never_retry_a_denied_archive()
         &[("image:qemux86", "secret.img", 10)],
     )
     .await;
+    published(FLAVOR, Some((200, 1)))
+        .expect(5)
+        .mount(&shard)
+        .await;
     api.call(
         Method::PUT,
         "/source/Historical/_meta",
@@ -190,13 +397,9 @@ async fn log_reads_pin_attempt_unit_and_range_and_never_retry_a_denied_archive()
         get(&api, &uri).await.assert_status(StatusCode::FORBIDDEN);
     }
     assert_eq!(
-        shard
-            .received_requests()
-            .await
-            .expect("shard requests")
-            .len(),
+        archive_requests(&shard).await,
         9,
-        "authorization failures must never reach the shard"
+        "authorization failures must never open an archive"
     );
     api.close().await;
 }
@@ -252,6 +455,7 @@ async fn pending(api: &SourceApi, (target, plan): &(Target, i64)) -> JobId {
 async fn follow_stops_at_retry_instead_of_opening_the_new_attempt() {
     let (api, shard, _token, target, sources) = fixture().await;
     let job = pending(&api, &target).await;
+    let unpublished = published(FLAVOR, None).mount_as_scoped(&shard).await;
     let url = format!("{LOG}?start=2");
     let response = api
         .send_raw(
@@ -292,13 +496,7 @@ async fn follow_stops_at_retry_instead_of_opening_the_new_attempt() {
         .expect("old follow must terminate after retry")
         .expect("old follow body");
     assert!(body.is_empty());
-    assert!(
-        shard
-            .received_requests()
-            .await
-            .expect("shard requests")
-            .is_empty()
-    );
+    assert_eq!(archive_requests(&shard).await, 0);
 
     let new_follow = api
         .send_raw(
@@ -332,11 +530,16 @@ async fn follow_stops_at_retry_instead_of_opening_the_new_attempt() {
     adopt_attempt(
         &api,
         &target,
-        (job.get(), 2),
+        (job.get(), 2, "succeeded"),
         sources,
         &[("image:qemux86", "second.img", 4)],
     )
     .await;
+    drop(unpublished);
+    published(FLAVOR, Some((job.get(), 2)))
+        .expect(1)
+        .mount(&shard)
+        .await;
     let resumed = timeout(
         Duration::from_secs(2),
         to_bytes(new_follow.into_body(), 128),
@@ -345,5 +548,6 @@ async fn follow_stops_at_retry_instead_of_opening_the_new_attempt() {
     .expect("follow opens the reconciled unit archive")
     .expect("archive bytes");
     assert_eq!(&resumed[..], b"it");
+    assert_eq!(archive_requests(&shard).await, 2);
     api.close().await;
 }
