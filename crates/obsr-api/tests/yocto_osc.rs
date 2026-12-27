@@ -58,7 +58,8 @@ async fn exercise(test: &YoctoOsc) -> Result<()> {
     ])
     .await?;
     let output = test.workdir().join("downloads");
-    assert_eq!(std::fs::read(output.join(ARTIFACT))?, ARTIFACT_BYTES);
+    let alias = format!("yocto-zdTsaGklWk0NCfPJSJbKPth_tSQzt4j5UKlGkDRyLIo--{ARTIFACT}");
+    assert_eq!(std::fs::read(output.join(alias))?, ARTIFACT_BYTES);
     assert_eq!(std::fs::read_dir(output)?.count(), 1);
 
     let receipt = test

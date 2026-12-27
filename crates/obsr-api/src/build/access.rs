@@ -3,12 +3,14 @@
 use std::{collections::HashSet, sync::Arc};
 
 use axum::http::StatusCode;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use obsr_backend::{Backend, ByteRange, ContentRange, Download, LogEntry, YoctoDownloadKey};
 use obsr_db::{build::binaries::Binary, yocto::results::unit_artifacts};
 use obsr_model::{
     types::{FileName, MultibuildName, PackageName, ProjectName, Prpa, Sha256},
     yocto::LayerPath,
 };
+use sha2::{Digest as _, Sha256 as PathHasher};
 use time::OffsetDateTime;
 
 use crate::{
@@ -53,6 +55,7 @@ pub(crate) fn package_source_access(scope: &PackageScope<'_>) -> Result<bool, Ap
 pub(crate) struct YoctoBinary {
     pub(crate) filename: FileName,
     pub(crate) size: u64,
+    path: LayerPath,
     sha256: Sha256,
 }
 
@@ -72,9 +75,10 @@ impl YoctoBinaries {
     }
 
     pub(crate) fn filter_sources(&mut self) {
-        let debian = has_debian_sources(self.files.iter().map(|file| file.filename.as_str()));
+        let debian = has_debian_sources(self.files.iter().map(|file| yocto_basename(&file.path)));
         let visible = file_filter(false, debian);
-        self.files.retain(|file| visible(file.filename.as_str()));
+        self.files
+            .retain(|file| visible(yocto_basename(&file.path)));
     }
 }
 
@@ -85,7 +89,7 @@ impl YoctoBinary {
         key: &YoctoDownloadKey,
     ) -> Result<LogEntry, ApiError> {
         let head = backend
-            .head_yocto_artifact(key, &self.path()?, &self.sha256)
+            .head_yocto_artifact(key, &self.path, &self.sha256)
             .await?;
         if head.len != self.size {
             return Err(ApiError::missing());
@@ -100,7 +104,7 @@ impl YoctoBinary {
         range: Option<ByteRange>,
     ) -> Result<Download, ApiError> {
         let download = backend
-            .open_yocto_artifact(key, &self.path()?, &self.sha256, range)
+            .open_yocto_artifact(key, &self.path, &self.sha256, range)
             .await?;
         let size = download
             .content_range
@@ -120,10 +124,6 @@ impl YoctoBinary {
 
     pub(crate) fn etag(&self) -> String {
         format!("\"{}\"", self.sha256)
-    }
-
-    fn path(&self) -> Result<LayerPath, ApiError> {
-        self.filename.as_str().parse().map_err(ApiError::internal)
     }
 }
 
@@ -152,9 +152,8 @@ pub(crate) fn yocto_backend(state: &AppState) -> Result<&Arc<Backend>, ApiError>
     })
 }
 
-fn yocto_artifact_name(path: &str) -> Option<FileName> {
-    // FileName rejects nested paths; never give them basename aliases.
-    if matches!(
+fn yocto_control_file(path: &str) -> bool {
+    matches!(
         path,
         "TRAILER!!!"
             | "_buildconfig"
@@ -166,13 +165,34 @@ fn yocto_artifact_name(path: &str) -> Option<FileName> {
             | "_repository"
             | "_result"
             | "_statistics"
-    ) {
-        return None;
-    }
-    path.parse().ok()
+    )
 }
 
-/// List committed, flat build filenames for an exact composition unit.
+/// Preserve ordinary flat names. Other paths get a stable single-segment
+/// alias, retaining their basename suffix for osc's package filters.
+fn yocto_artifact_name(path: &LayerPath, used: &mut HashSet<String>) -> Result<FileName, ApiError> {
+    if let Ok(flat) = path.as_str().parse() {
+        return Ok(flat);
+    }
+    let basename = yocto_basename(path);
+    // Leave room below NAME_MAX for the alias prefix and collision counter.
+    let basename = &basename[basename.ceil_char_boundary(basename.len().saturating_sub(180))..];
+    let digest = URL_SAFE_NO_PAD.encode(PathHasher::digest(path.as_str()));
+    let mut alias = format!("yocto-{digest}--{basename}");
+    let mut collision = 0usize;
+    while !used.insert(alias.clone()) {
+        collision += 1;
+        alias = format!("yocto-{digest}-{collision}--{basename}");
+    }
+    alias.try_into().map_err(ApiError::internal)
+}
+
+fn yocto_basename(path: &LayerPath) -> &str {
+    let path = path.as_str();
+    path.rsplit_once('/').map_or(path, |(_, basename)| basename)
+}
+
+/// List committed artifacts under single-segment names for an exact composition unit.
 /// `None` denotes a non-composition target, not an empty unit result.
 pub(crate) async fn yocto_package_files(
     state: &AppState,
@@ -195,6 +215,26 @@ pub(crate) async fn yocto_package_files(
     let artifacts = unit_artifacts(&mut conn, result.job, package)
         .await
         .map_err(ApiError::internal)?;
+    drop(conn);
+    // Reserve flat names before assigning aliases, regardless of path order.
+    let mut names: HashSet<_> = artifacts
+        .iter()
+        .filter(|artifact| !artifact.path.contains('/') && !yocto_control_file(&artifact.path))
+        .map(|artifact| artifact.path.clone())
+        .collect();
+    let files = artifacts
+        .into_iter()
+        .filter(|artifact| !yocto_control_file(&artifact.path))
+        .map(|artifact| {
+            let path = LayerPath::try_from(artifact.path).map_err(ApiError::internal)?;
+            Ok(YoctoBinary {
+                filename: yocto_artifact_name(&path, &mut names)?,
+                path,
+                size: artifact.size,
+                sha256: artifact.sha256,
+            })
+        })
+        .collect::<Result<_, ApiError>>()?;
     Ok(Some(YoctoBinaries {
         key: Some(YoctoDownloadKey::new(
             target.clone(),
@@ -202,16 +242,7 @@ pub(crate) async fn yocto_package_files(
             result.job,
         )),
         finished_at: Some(result.finished_at),
-        files: artifacts
-            .into_iter()
-            .filter_map(|artifact| {
-                Some(YoctoBinary {
-                    filename: yocto_artifact_name(&artifact.path)?,
-                    size: artifact.size,
-                    sha256: artifact.sha256,
-                })
-            })
-            .collect(),
+        files,
     }))
 }
 
@@ -365,6 +396,25 @@ pub(crate) async fn log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_alias_preserves_a_colliding_flat_name_and_the_suffix() {
+        let path: LayerPath = format!("images/{}.wic.zst", "镜".repeat(80))
+            .parse()
+            .expect("valid deploy path");
+        let unsuffixed = yocto_artifact_name(&path, &mut HashSet::new()).expect("nested alias");
+        let flat: LayerPath = unsuffixed.as_str().parse().expect("valid flat deploy path");
+        let mut used = HashSet::from([flat.as_str().to_owned()]);
+        let alias = yocto_artifact_name(&path, &mut used).expect("disambiguated alias");
+        assert_eq!(
+            yocto_artifact_name(&flat, &mut used).expect("flat name"),
+            unsuffixed
+        );
+        assert_ne!(alias, unsuffixed);
+        assert!(alias.as_str().len() <= 255);
+        assert!(alias.as_str().ends_with(".wic.zst"));
+        assert!(!alias.as_str().contains('/'));
+    }
 
     #[test]
     fn command_checks_keep_the_first_flavor_per_source_in_request_order() {
