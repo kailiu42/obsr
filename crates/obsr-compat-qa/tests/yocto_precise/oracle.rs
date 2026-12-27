@@ -820,10 +820,24 @@ fn check_e2(mode: &'static str, changed: &CheckedRun<'_>, baseline: &CheckedRun<
         }),
         "{mode}: leaf did not build with a changed input in the initial generation"
     );
-    ensure!(
-        mode != "precise" || other == 0,
-        "precise E2 started unrelated ordinary tasks"
-    );
+    if mode == "precise" {
+        let builds_image = |start: &Start| start.package == IMAGE && start.is_build();
+        ensure!(
+            !changed.run.waves[0].starts().any(builds_image),
+            "precise E2 built the image before replanning"
+        );
+        ensure!(
+            changed
+                .run
+                .waves
+                .iter()
+                .skip(1)
+                .flat_map(Wave::starts)
+                .any(builds_image),
+            "precise E2 did not build the image in a later plan"
+        );
+        ensure!(other == 0, "precise E2 started unrelated ordinary tasks");
+    }
     Ok(())
 }
 
@@ -922,6 +936,19 @@ fn check_zlib<'a>(
                 .starts()
                 .any(|start| precise.downstream.contains(&start.key())),
             "E3 executed downstream work before checking equivalence"
+        );
+        ensure!(
+            precise.run.starts().all(|start| {
+                zlib_task(&start.key())
+                    || (start.purpose == Purpose::Prepare
+                        && PREPARATION.contains(&start.task.as_str())
+                        && precise
+                            .warm
+                            .tasks
+                            .get(&start.key())
+                            .is_some_and(|warm| warm.input == start.input))
+            }),
+            "E3 precise rebuilt an unrelated package despite equivalent zlib output"
         );
         println!(
             "Yocto E3: zlib rebuilt, {} payload digests equivalent; {} downstream tasks checked, none started",

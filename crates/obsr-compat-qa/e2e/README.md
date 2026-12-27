@@ -1413,11 +1413,14 @@ apply the case overlays cumulatively.
   plan: `leaf=baseline` before, `leaf=changed` after, each followed by one
   newline. After deducting only positively identified fixed preparation
   starts, changed precise ordinary task starts must be limited to the leaf
-  and image.
+  and image. The image must not build in the precise root wave; observe
+  its real build in a later plan after the root wave settles.
 - **E3:** The zlib `.bbappend` appends a shell no-op to `do_install`. It
   changes the task signature but not installed bytes. Prove real execution,
   compare equivalent exported zlib output, and show from a later completed
   replan and its attempts that unaffected downstream did not execute.
+  Also reject unrelated package rebuilds in any precise wave; unchanged
+  fixed preparation outside the downstream closure is not a rebuild.
 - **E4:** The other zlib `.bbappend` adds a guarded macro to the installed
   `zlib.h`. This modifies the exported sysroot payload without replacing
   upstream source or changing zlib's ABI. The leaf reads the staged header,
