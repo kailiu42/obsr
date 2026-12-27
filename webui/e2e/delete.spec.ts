@@ -1,5 +1,11 @@
 import { anonymous, authenticated } from "../src/test/fixtures";
-import { packages, pkg, project, projects } from "../src/test/fixtures/p1";
+import {
+  packageList,
+  packages,
+  pkg,
+  project,
+  projects,
+} from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 import { computedColors } from "./support/visual";
 
@@ -51,7 +57,15 @@ for (const resource of resources) {
       (url) => url.pathname === resource.list,
       (route) =>
         route.fulfill({
-          json: deleted ? { ...resource.listing, items: [] } : resource.listing,
+          json:
+            resource.kind === "package"
+              ? packageList(
+                  new URL(route.request().url()).searchParams,
+                  deleted ? [] : resource.listing.items,
+                )
+              : deleted
+                ? { ...resource.listing, items: [] }
+                : resource.listing,
         }),
     );
     await page.route(

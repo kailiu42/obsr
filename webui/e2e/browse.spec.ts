@@ -1,5 +1,5 @@
 import type { Schema } from "../src/api/client";
-import { files, packages } from "../src/test/fixtures/p1";
+import { files, packageList } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 test("opens project creation by keyboard and restores the visibility override and trigger on Escape", async ({
@@ -154,15 +154,18 @@ for (const [path, heading] of [
   test(`shows build results before the long ${heading} list on narrow screens`, async ({
     page,
   }) => {
-    await page.route("/ui-api/v1/projects/Factory/packages", (route) =>
-      route.fulfill({
-        json: {
-          items: Array.from({ length: 200 }, (_, index) => ({
-            ...packages.items[0],
-            name: `pkg-${index}`,
-          })),
-        },
-      }),
+    await page.route(
+      (url) => url.pathname === "/ui-api/v1/projects/Factory/packages",
+      (route) =>
+        route.fulfill({
+          json: packageList(
+            new URL(route.request().url()).searchParams,
+            Array.from({ length: 200 }, (_, index) => ({
+              name: `pkg-${index}`,
+              title: "",
+            })),
+          ),
+        }),
     );
     await page.route("**/Factory/packages/hello/files?*", (route) =>
       route.fulfill({
@@ -224,6 +227,86 @@ test("loads another page of projects and resets the list when visibility changes
   await toggle.uncheck();
   await expect(home).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+});
+
+test("keeps a 1,000-package list bounded across navigation, history and reload", async ({
+  page,
+}) => {
+  const items = Array.from({ length: 1000 }, (_, index) => ({
+    name: `package-${String(index + 1).padStart(4, "0")}`,
+    title: index % 2 === 1 ? "Build utilities" : "",
+  }));
+  const requests: {
+    limit: string | null;
+    offset: string | null;
+    q: string | null;
+  }[] = [];
+  await page.route(
+    (url) => url.pathname === "/ui-api/v1/projects/Factory/packages",
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      requests.push({
+        limit: params.get("limit"),
+        offset: params.get("offset"),
+        q: params.get("q"),
+      });
+      return route.fulfill({ json: packageList(params, items) });
+    },
+  );
+
+  const overview = "/project/show/Factory";
+  await page.goto(`${overview}?page=3&pageSize=25`);
+  const table = page.getByRole("table", { name: "Packages" });
+  const filter = page.getByRole("searchbox", { name: "Filter packages" });
+  const first = { limit: "25", offset: "50", q: null };
+  const next = { limit: "25", offset: "75", q: null };
+  const filtered = { limit: "25", offset: "0", q: "utilities" };
+  await expect(table.getByRole("link", { name: "package-0051" })).toBeVisible();
+  await expect(table).toHaveAttribute("aria-rowcount", "26");
+  expect(requests).toEqual([first]);
+
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(page).toHaveURL(/[?&]page=4(?:&|$)/);
+  await filter.scrollIntoViewIfNeeded();
+  await expect(table.getByRole("link", { name: "package-0076" })).toBeVisible();
+  await expect(table.getByRole("link", { name: "package-0051" })).toHaveCount(
+    0,
+  );
+
+  await filter.fill("utilities");
+  await expect(page.getByText("500 of 1000")).toBeVisible();
+  await expect(filter).toBeFocused();
+  await expect(table).toHaveAttribute("aria-rowcount", "26");
+  await expect(table.getByRole("link", { name: "package-0002" })).toBeVisible();
+  await expect(table.getByRole("link", { name: "package-0001" })).toHaveCount(
+    0,
+  );
+  expect(new URL(page.url()).searchParams.has("page")).toBe(false);
+  expect(requests).toEqual([first, next, filtered]);
+
+  await page.goBack();
+  await expect(filter).toHaveValue("");
+  await filter.scrollIntoViewIfNeeded();
+  await expect(table.getByRole("link", { name: "package-0051" })).toBeVisible();
+  await page.goForward();
+  await expect(filter).toHaveValue("utilities");
+  await filter.scrollIntoViewIfNeeded();
+  await expect(table.getByRole("link", { name: "package-0002" })).toBeVisible();
+  // Either history entry may be served from the client cache.
+  expect(requests.length).toBeLessThanOrEqual(5);
+  for (const request of requests.slice(3))
+    expect([first, filtered]).toContainEqual(request);
+
+  requests.length = 0;
+  await page.reload();
+  await expect(filter).toHaveValue("utilities");
+  await filter.scrollIntoViewIfNeeded();
+  await expect(
+    page.getByRole("combobox", { name: "Packages per page" }),
+  ).toHaveValue("25");
+  await expect(table.getByRole("link", { name: "package-0002" })).toBeVisible();
+  await expect(table).toHaveAttribute("aria-rowcount", "26");
+  expect(requests).toEqual([filtered]);
 });
 
 test("remembers project visibility across pages and reloads, with temporary URL overrides", async ({

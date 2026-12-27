@@ -52,6 +52,27 @@ export const pkg = {
 export const packages = {
   items: [{ name: pkg.name, title: pkg.title }],
 } satisfies Schema["PackageList"];
+
+export function packageList(
+  params: URLSearchParams,
+  items: Schema["SourceSummary"][] = packages.items,
+): Schema["PackageList"] {
+  if (!params.has("limit")) return { items };
+
+  const q = params.get("q")?.trim().toLowerCase();
+  const matching = q
+    ? items.filter(
+        ({ name, title }) =>
+          name.toLowerCase().includes(q) || title?.toLowerCase().includes(q),
+      )
+    : items;
+  const start = Number(params.get("offset") ?? 0);
+  return {
+    items: matching.slice(start, start + Number(params.get("limit"))),
+    total: matching.length,
+    project_total: items.length,
+  };
+}
 export const revisions = {
   items: [
     current,

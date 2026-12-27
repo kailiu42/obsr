@@ -1,4 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
+import type { PackageListSearch } from "../../pages/project/packageListSearch";
 import { api, unwrap } from "../client";
 import { keys } from "../keys";
 
@@ -36,16 +37,30 @@ export function projectOptions(project: string) {
   });
 }
 
-export function packagesOptions(project: string) {
+export function packagesOptions(
+  project: string,
+  { q, page, pageSize }: PackageListSearch,
+) {
   return queryOptions({
-    queryKey: keys.packages(project),
+    queryKey: keys.packagePage(project, q, page, pageSize),
     async queryFn({ signal }) {
-      return unwrap(
+      const { items, total, project_total } = unwrap(
         await api.GET("/ui-api/v1/projects/{project}/packages", {
-          params: { path: { project } },
+          params: {
+            path: { project },
+            query: {
+              limit: pageSize,
+              offset: (page - 1) * pageSize,
+              q: q || undefined,
+            },
+          },
           signal,
         }),
       );
+      if (total === undefined || project_total === undefined) {
+        throw new Error("Package list response is missing pagination totals.");
+      }
+      return { items, total, projectTotal: project_total };
     },
     staleTime: 30_000,
     retry: false,

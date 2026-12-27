@@ -1,7 +1,15 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import {
+  Link,
+  useLocation,
+  useNavigate,
+  useParams,
+  useRouter,
+  useRouterState,
+  useSearch,
+} from "@tanstack/react-router";
 import { FolderPlus, LockKeyhole, PackagePlus } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
 import { documentOptions } from "../../api/queries/meta";
 import { packagesOptions, projectOptions } from "../../api/queries/projects";
@@ -12,7 +20,7 @@ import { RebuildButton } from "../../build/RebuildButton";
 import { useProjectResultsStream } from "../../build/useResultsStream";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
 import { Badge } from "../../components/ui/badge";
-import { buttonVariants } from "../../components/ui/button";
+import { Button, buttonVariants } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import { Input } from "../../components/ui/input";
 import { VirtualTable } from "../../components/VirtualTable";
@@ -20,9 +28,15 @@ import { ScmsyncStatus } from "../../scmsync/ScmsyncStatus";
 import { useCreationReturnFocus } from "../CreationDialog";
 import { isLayerProject } from "./isLayerProject";
 import { PackageBuildStatus } from "./PackageBuildStatus";
+import {
+  packageListUrl,
+  packagePageSizes,
+  readPackageListSearch,
+} from "./packageListSearch";
 import { isKirkstone, kirkstoneAdvisory } from "./yoctoRelease";
 
 type PackageItem = Schema["SourceSummary"];
+const overview = "/project/show/$project";
 
 function Packages({
   project,
@@ -31,21 +45,65 @@ function Packages({
   project: string;
   results: ReturnType<typeof useProjectResultsStream>["data"];
 }) {
+  const search = readPackageListSearch(useSearch({ from: overview }));
+  const { q, page, pageSize } = search;
+  const location = useLocation();
+  const navigate = useNavigate({ from: overview });
+  const router = useRouter();
+  const navigating = useRouterState({ select: (state) => state.isLoading });
   const {
-    data: { items },
-  } = useSuspenseQuery(packagesOptions(project));
-  const [filter, setFilter] = useState("");
-  const query = filter.trim().toLowerCase();
-  const rows = useMemo(
-    () =>
-      query
-        ? items.filter(
-            ({ name, title }) =>
-              name.toLowerCase().includes(query) ||
-              title.toLowerCase().includes(query),
-          )
-        : items,
-    [items, query],
+    data: { items, total, projectTotal },
+  } = useSuspenseQuery(packagesOptions(project, search));
+  const intended = readPackageListSearch(location.search);
+  const [draft, setDraft] = useState({ location, value: q });
+  if (draft.location !== location) {
+    setDraft({ location, value: intended.q });
+  }
+  const filter = draft.value;
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => {
+    const cancel = () => clearTimeout(timer.current);
+    const unsubscribe = router.history.subscribe(cancel);
+    return () => {
+      unsubscribe();
+      cancel();
+    };
+  }, [router]);
+
+  function applyFilter(value: string) {
+    clearTimeout(timer.current);
+    const next = readPackageListSearch({
+      q: value,
+      pageSize: intended.pageSize,
+    });
+    void navigate({
+      search: packageListUrl(next),
+      replace: true,
+      resetScroll: false,
+    });
+  }
+
+  const lastPage = Math.max(1, Math.ceil(total / pageSize));
+  useEffect(() => {
+    if (page > lastPage && !navigating) {
+      void navigate({
+        search: packageListUrl({ q, page: lastPage, pageSize }),
+        replace: true,
+        resetScroll: false,
+      });
+    }
+  }, [lastPage, navigate, navigating, page, pageSize, q]);
+
+  function goToPage(next: number) {
+    clearTimeout(timer.current);
+    void navigate({
+      search: packageListUrl({ ...search, page: next }),
+      resetScroll: false,
+    });
+  }
+
+  const pages = [...new Set([1, page - 1, page, page + 1, lastPage])].filter(
+    (number) => number >= 1 && number <= lastPage,
   );
   const columns = useMemo(
     () => [
@@ -89,31 +147,117 @@ function Packages({
         <h2 tabIndex={-1} data-create-return>
           Packages
         </h2>
-        {items.length > 0 ? (
-          <search className="core-toolbar">
+        {projectTotal > 0 ? (
+          <form
+            role="search"
+            aria-label="Packages"
+            className="core-toolbar"
+            onSubmit={(event) => {
+              event.preventDefault();
+              applyFilter(filter);
+            }}
+          >
             <label htmlFor="package-filter">Filter packages</label>
             <Input
               type="search"
               id="package-filter"
               className="browse-filter"
               value={filter}
-              onChange={(event) => setFilter(event.target.value)}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                setDraft({ location, value });
+                clearTimeout(timer.current);
+                const trimmed = value.trim();
+                if (!value) applyFilter(value);
+                else if (trimmed !== intended.q) {
+                  timer.current = setTimeout(() => applyFilter(value), 250);
+                }
+              }}
             />
             <span role="status" className="core-muted browse-status">
-              {rows.length} of {items.length}
+              {total} of {projectTotal}
             </span>
-          </search>
+          </form>
         ) : (
           <p className="core-muted browse-empty">
             This project has no packages.
           </p>
         )}
-        {items.length > 0 && !rows.length && (
+        {projectTotal > 0 && total === 0 && (
           <p className="core-muted browse-empty">No matching packages.</p>
         )}
       </div>
-      {rows.length > 0 && (
-        <VirtualTable label="Packages" data={rows} columns={columns} />
+      {items.length > 0 && (
+        <VirtualTable
+          key={JSON.stringify([q, page, pageSize])}
+          label="Packages"
+          data={items}
+          columns={columns}
+        />
+      )}
+      {projectTotal > 0 && page <= lastPage && (
+        <div className="core-toolbar browse-pager">
+          <label className="core-toolbar">
+            Packages per page
+            <select
+              value={pageSize}
+              onChange={(event) => {
+                clearTimeout(timer.current);
+                void navigate({
+                  search: packageListUrl(
+                    readPackageListSearch({
+                      q: filter,
+                      pageSize: event.currentTarget.value,
+                    }),
+                  ),
+                  resetScroll: false,
+                });
+              }}
+            >
+              {packagePageSizes.map((size) => (
+                <option key={size} value={size}>
+                  {size}
+                </option>
+              ))}
+            </select>
+          </label>
+          <nav className="core-toolbar" aria-label="Package pages">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={page === 1}
+              onClick={() => goToPage(page - 1)}
+            >
+              Previous page
+            </Button>
+            {pages.map((number, index) => (
+              <span key={number} className="browse-page-number">
+                {index > 0 && number - pages[index - 1]! > 1 && (
+                  <span aria-hidden="true">…</span>
+                )}
+                <Button
+                  type="button"
+                  variant={page === number ? "default" : "outline"}
+                  aria-label={`Page ${number}`}
+                  aria-current={page === number ? "page" : undefined}
+                  onClick={() => {
+                    if (number !== page) goToPage(number);
+                  }}
+                >
+                  {number}
+                </Button>
+              </span>
+            ))}
+            <Button
+              type="button"
+              variant="outline"
+              disabled={page === lastPage}
+              onClick={() => goToPage(page + 1)}
+            >
+              Next page
+            </Button>
+          </nav>
+        </div>
       )}
     </section>
   );

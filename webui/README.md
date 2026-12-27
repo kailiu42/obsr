@@ -26,6 +26,11 @@ device's appearance setting.
 `/project?all=true` or `/project?all=false` to override it for a visit.
 Opening a shared link does not change the saved preference.
 
+On a project's **Overview**, use **Filter packages** to search by package
+name or title. Changing the filter or **Packages per page** takes you back
+to the first page. Share the page URL to preserve the filter, page, and page
+size.
+
 **Refresh** requests a new snapshot in Build Results or Project Monitor.
 Live updates resume automatically. In a build log, jump to the previous or
 next error to pause following the tail. Navigation covers the latest 500

@@ -5,7 +5,7 @@ import { anonymous, logout } from "./fixtures";
 import {
   project,
   projects,
-  packages,
+  packageList,
   pkg,
   files,
   revisions,
@@ -50,7 +50,9 @@ export const server = setupServer(
   http.get(`${base}/flags`, () =>
     HttpResponse.json({ flags: [] }, { headers: { ETag: project.meta_etag } }),
   ),
-  http.get(`${base}/packages`, () => HttpResponse.json(packages)),
+  http.get(`${base}/packages`, ({ request }) =>
+    HttpResponse.json(packageList(new URL(request.url).searchParams)),
+  ),
   http.get(`${base}/yocto`, () => HttpResponse.json({ role: null })),
   ...[`${base}/scmsync`, `${packagePath}/scmsync`].map((path) =>
     http.get(path, () =>

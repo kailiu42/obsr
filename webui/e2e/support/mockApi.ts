@@ -4,7 +4,7 @@ import { authenticated } from "../../src/test/fixtures";
 import {
   project,
   pkg,
-  packages,
+  packageList,
   revisions,
   idleServices,
   files,
@@ -37,7 +37,7 @@ export async function mockProjects(page: Page, writes = mockWrites()) {
           headers: { ETag: project.meta_etag },
         });
       case "packages":
-        return route.fulfill({ json: packages });
+        return route.fulfill({ json: packageList(searchParams) });
       case "yocto":
         return route.fulfill({ json: { role: null } });
       case "scmsync":

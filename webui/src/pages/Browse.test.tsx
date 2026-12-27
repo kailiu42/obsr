@@ -1,14 +1,29 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory } from "@tanstack/react-router";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test, vi } from "vitest";
 import { queryClient, type Schema } from "../api/client";
+import { useDeleteResource } from "../api/queries/delete";
 import { resultsOptions } from "../api/queries/results";
 import { createAppRouter } from "../router";
 import { authenticated } from "../test/fixtures";
-import { files, matrix, pkg, project, revisions } from "../test/fixtures/p1";
+import {
+  files,
+  matrix,
+  packageList,
+  pkg,
+  project,
+  revisions,
+} from "../test/fixtures/p1";
 import { problemResponse, server } from "../test/server";
 
 function browse(url: string, ...previous: string[]) {
@@ -23,6 +38,8 @@ function browse(url: string, ...previous: string[]) {
 }
 
 const projectPath = "/ui-api/v1/projects/Factory";
+const packageListPath = `${projectPath}/packages`;
+const overview = "/project/show/Factory";
 const packagePath = `${projectPath}/packages/hello`;
 const resultsPath = `${projectPath}/results`;
 const singleTargetMatrix: Schema["ResultMatrix"] = {
@@ -33,6 +50,23 @@ const singleTargetMatrix: Schema["ResultMatrix"] = {
 
 async function packageTable() {
   return within(await screen.findByRole("table", { name: "Packages" }));
+}
+
+const catalog = Array.from({ length: 76 }, (_, index) => ({
+  name: `pkg-${String(index + 1).padStart(3, "0")}`,
+  title: index === 75 ? "Hello world" : "",
+}));
+
+function mockPackageList(items: () => Schema["SourceSummary"][]) {
+  const requests: Record<string, string>[] = [];
+  server.use(
+    http.get(packageListPath, ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      requests.push(Object.fromEntries(params));
+      return HttpResponse.json(packageList(params, items()));
+    }),
+  );
+  return requests;
 }
 
 test("can show all projects when browser storage is blocked", async () => {
@@ -78,44 +112,160 @@ test("restores the explicit project visibility when navigating the same route's 
   await waitFor(() => expect(findToggle()).not.toBeChecked());
 });
 
-test("filters the project's packages by title locally, including mixed case", async () => {
-  const user = userEvent.setup();
-  let reads = 0;
-  server.use(
-    http.get(`${projectPath}/packages`, () => {
-      reads++;
-      return HttpResponse.json({
-        items: [
-          { name: "hello", title: "Hello world" },
-          { name: "tools", title: "Utilities" },
-        ],
-      } satisfies Schema["PackageList"]);
-    }),
+test("loads only the bounded page selected by a direct package link", async () => {
+  const requests = mockPackageList(() => catalog);
+  browse(`${overview}?page=3&pageSize=25`);
+  const table = await packageTable();
+  expect(table.getByRole("link", { name: "pkg-051" })).toBeVisible();
+  expect(table.queryByRole("link", { name: "pkg-001" })).toBeNull();
+  expect(table.queryByRole("link", { name: "pkg-076" })).toBeNull();
+  expect(screen.getByRole("table", { name: "Packages" })).toHaveAttribute(
+    "aria-rowcount",
+    "26",
   );
-  browse("/project/show/Factory");
-  await screen.findByRole("heading", { name: project.title });
-  expect(screen.getByText(project.description)).toBeVisible();
-  const filter = screen.getByRole("searchbox", { name: "Filter packages" });
-  await user.type(filter, "WoRlD");
-  expect(screen.getByText("1 of 2")).toBeVisible();
-  await user.type(filter, "s");
-  expect(screen.getByText("No matching packages.")).toBeVisible();
-  await user.clear(filter);
-  expect(screen.getByText("2 of 2")).toBeVisible();
-  expect(reads).toBe(1);
+  expect(requests).toEqual([{ limit: "25", offset: "50" }]);
 });
 
-test("links the single-target package status to its log and leaves missing results unlinked", async () => {
+test.each([
+  ["page=-2&pageSize=500", "50"],
+  ["page=9007199254740991&pageSize=100", "100"],
+])(
+  "uses a bounded first page for invalid or overflowing search %s",
+  async (search, limit) => {
+    const requests = mockPackageList(() => catalog);
+    browse(`${overview}?${search}`);
+    expect(
+      (await packageTable()).getByRole("link", { name: "pkg-001" }),
+    ).toBeVisible();
+    expect(requests).toEqual([{ limit, offset: "0" }]);
+  },
+);
+
+test("resets to page one on a size change or title filter, including mixed case", async () => {
+  const user = userEvent.setup();
+  const requests = mockPackageList(() => catalog);
+  const history = browse(`${overview}?page=2`);
+  await screen.findByRole("heading", { name: project.title });
+  expect(screen.getByText(project.description)).toBeVisible();
+  await (await packageTable()).findByRole("link", { name: "pkg-051" });
+  await user.selectOptions(screen.getByLabelText("Packages per page"), "25");
+  await (await packageTable()).findByRole("link", { name: "pkg-001" });
+  expect(new URLSearchParams(history.location.search).get("page")).toBeNull();
+  expect(requests.at(-1)).toEqual({ limit: "25", offset: "0" });
+
+  await user.click(screen.getByRole("button", { name: "Page 2" }));
+  await (await packageTable()).findByRole("link", { name: "pkg-026" });
+  const filter = screen.getByRole("searchbox", { name: "Filter packages" });
+  await user.type(filter, "  WoRlD  {Enter}");
+  expect(await screen.findByText("1 of 76")).toBeVisible();
+  expect(
+    (await packageTable()).getByRole("link", { name: "pkg-076" }),
+  ).toBeVisible();
+  expect(requests.at(-1)).toEqual({ limit: "25", offset: "0", q: "WoRlD" });
+  expect(new URLSearchParams(history.location.search).get("page")).toBeNull();
+  await user.clear(filter);
+  expect(await screen.findByText("76 of 76")).toBeVisible();
+  expect(new URLSearchParams(history.location.search).get("q")).toBeNull();
+});
+
+test.each([
+  { items: [], message: "This project has no packages." },
+  { items: catalog, message: "No matching packages." },
+])(
+  "distinguishes an empty project from no search matches: $message",
+  async ({ items, message }) => {
+    mockPackageList(() => items);
+    browse(`${overview}?q=unmatched`);
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByRole("table", { name: "Packages" })).toBeNull();
+  },
+);
+
+test("keeps the newer search when an older package response arrives later", async () => {
+  const user = userEvent.setup();
+  let releaseOlder!: () => void;
+  const older = new Promise<void>((resolve) => {
+    releaseOlder = resolve;
+  });
+  const olderStarted = vi.fn();
+  const olderFinished = vi.fn();
   server.use(
-    http.get(`${projectPath}/packages`, () =>
-      HttpResponse.json({
-        items: [
-          { name: "hello", title: "Hello world" },
-          { name: "missing-cell", title: "" },
-          { name: "missing-row", title: "" },
-        ],
-      } satisfies Schema["PackageList"]),
+    http.get(packageListPath, async ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      if (params.get("q") === "pkg-001") {
+        olderStarted();
+        await older;
+        olderFinished();
+      }
+      return HttpResponse.json(packageList(params, catalog));
+    }),
+  );
+  const history = browse(overview);
+  try {
+    const filter = await screen.findByRole("searchbox", {
+      name: "Filter packages",
+    });
+    await user.type(filter, "pkg-001{Enter}");
+    await waitFor(() => expect(olderStarted).toHaveBeenCalledOnce());
+    // Start the newer navigation without waiting for the older route loader.
+    await act(async () => history.push(`${overview}?q=pkg-076`));
+    await screen.findByRole("link", { name: "pkg-076" });
+    await act(async () => releaseOlder());
+    await waitFor(() => expect(olderFinished).toHaveBeenCalledOnce());
+    expect(
+      screen.getByRole("searchbox", { name: "Filter packages" }),
+    ).toHaveValue("pkg-076");
+    const table = await packageTable();
+    expect(table.getByRole("link", { name: "pkg-076" })).toBeVisible();
+    expect(table.queryByRole("link", { name: "pkg-001" })).toBeNull();
+  } finally {
+    releaseOlder();
+  }
+});
+
+test("replaces a now-empty last page after deletion and refetches the new last page", async () => {
+  let items = catalog;
+  const requests = mockPackageList(() => items);
+  const deleteLast = vi.fn(() => {
+    items = catalog.slice(0, -1);
+    return new HttpResponse(null, { status: 204 });
+  });
+  server.use(
+    http.get("/ui-api/v1/session", () => HttpResponse.json(authenticated)),
+    http.delete(`${packageListPath}/pkg-076`, deleteLast),
+  );
+  const history = browse(`${overview}?page=4&pageSize=25`, "/project");
+  await (await packageTable()).findByRole("link", { name: "pkg-076" });
+  expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+
+  const { result } = renderHook(() => useDeleteResource("Factory", "pkg-076"), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
     ),
+  });
+  await act(async () => {
+    await result.current.mutateAsync({});
+  });
+  await (await packageTable()).findByRole("link", { name: "pkg-051" });
+  expect(deleteLast).toHaveBeenCalledOnce();
+  expect(new URLSearchParams(history.location.search).get("page")).toBe("3");
+  expect(requests).toEqual([
+    { limit: "25", offset: "75" },
+    { limit: "25", offset: "75" },
+    { limit: "25", offset: "50" },
+  ]);
+  await act(async () => history.back());
+  expect(history.location.pathname).toBe("/project");
+});
+
+test("links package statuses on a later page to their logs and leaves missing results unlinked", async () => {
+  mockPackageList(() => [
+    ...catalog.slice(0, 25),
+    { name: "hello", title: "Hello world" },
+    { name: "missing-cell", title: "" },
+    { name: "missing-row", title: "" },
+  ]);
+  server.use(
     http.get(resultsPath, () =>
       HttpResponse.json({
         ...singleTargetMatrix,
@@ -126,7 +276,7 @@ test("links the single-target package status to its log and leaves missing resul
       } satisfies Schema["ResultMatrix"]),
     ),
   );
-  browse("/project/show/Factory");
+  browse(`${overview}?page=2&pageSize=25`);
   const table = await packageTable();
   const badge = await table.findByRole("link", {
     name: "building: hello standard x86_64 build log",
@@ -227,13 +377,13 @@ test("keeps packages filterable while build results are delayed or failed, then 
   });
   const requests: string[] = [];
   server.use(
-    http.get(`${projectPath}/packages`, () =>
-      HttpResponse.json({
-        items: [
+    http.get(packageListPath, ({ request }) =>
+      HttpResponse.json(
+        packageList(new URL(request.url).searchParams, [
           { name: "hello", title: "Hello world" },
           { name: "tools", title: "Utilities" },
-        ],
-      } satisfies Schema["PackageList"]),
+        ]),
+      ),
     ),
     http.get(resultsPath, async ({ request }) => {
       requests.push(new URL(request.url).search);
@@ -253,8 +403,9 @@ test("keeps packages filterable while build results are delayed or failed, then 
       name: "Filter packages",
     });
     await waitFor(() => expect(requests).toEqual(["?view=matrix"]));
+    await user.type(filter, "world{Enter}");
+    await screen.findByText("1 of 2");
     const table = await packageTable();
-    await user.type(filter, "world");
     expect(table.getByRole("link", { name: "hello" })).toBeVisible();
     expect(table.queryByRole("link", { name: "tools" })).toBeNull();
     expect(table.queryByRole("columnheader", { name: "Status" })).toBeNull();
@@ -264,17 +415,22 @@ test("keeps packages filterable while build results are delayed or failed, then 
       await screen.findByText(/could not (load|refresh) build results/i),
     ).toBeVisible();
     await user.clear(filter);
-    expect(table.getByRole("link", { name: "tools" })).toBeVisible();
-    await user.type(filter, "world");
+    await (await packageTable()).findByRole("link", { name: "tools" });
+    await user.type(filter, "world{Enter}");
+    await screen.findByText("1 of 2");
     await user.click(screen.getByRole("button", { name: /refresh|retry/i }));
 
     expect(
-      await table.findByRole("link", {
+      await (
+        await packageTable()
+      ).findByRole("link", {
         name: "building: hello standard x86_64 build log",
       }),
     ).toBeVisible();
     expect(filter).toHaveValue("world");
-    expect(table.queryByRole("link", { name: "tools" })).toBeNull();
+    expect(
+      (await packageTable()).queryByRole("link", { name: "tools" }),
+    ).toBeNull();
     expect(requests).toEqual(["?view=matrix", "?view=matrix"]);
   } finally {
     finishFirstRequest();

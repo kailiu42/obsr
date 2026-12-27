@@ -47,6 +47,10 @@ import {
   readProjectListPreference,
 } from "./pages/project/projectListPreference";
 import { ProjectOverviewPage } from "./pages/project/ProjectOverviewPage";
+import {
+  readPackageListSearch,
+  validatePackageListSearch,
+} from "./pages/project/packageListSearch";
 import { ProjectRepositoriesPage } from "./pages/project/ProjectRepositoriesPage";
 import { ProjectMonitorPage } from "./pages/project/ProjectMonitorPage";
 import { PackageOverviewPage } from "./pages/package/PackageOverviewPage";
@@ -314,10 +318,12 @@ const routes = [
     getParentRoute,
     path: "/project/show/$project",
     component: withTabs(ProjectOverviewPage),
-    loader: async ({ params: { project } }) => {
+    validateSearch: validatePackageListSearch,
+    loaderDeps: ({ search }) => readPackageListSearch(search),
+    loader: async ({ params: { project }, deps }) => {
       const [, , , role] = await Promise.all([
         queryClient.ensureQueryData(projectOptions(project)),
-        queryClient.ensureQueryData(packagesOptions(project)),
+        queryClient.ensureQueryData(packagesOptions(project, deps)),
         queryClient.prefetchQuery(projectScmsyncOptions(project)),
         loadYoctoRole(project),
       ]);

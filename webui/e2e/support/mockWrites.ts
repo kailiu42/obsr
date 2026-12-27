@@ -3,6 +3,7 @@ import type { Route } from "@playwright/test";
 import type { Schema } from "../../src/api/client";
 import { authenticated } from "../../src/test/fixtures";
 import {
+  packageList,
   pkg as factoryPackage,
   project as factory,
   projectMeta,
@@ -335,7 +336,7 @@ export function mockWrites() {
             const items = [...state.packages.values()].map(
               ({ detail: { name, title } }) => ({ name, title }),
             );
-            return route.fulfill({ json: { items } });
+            return route.fulfill({ json: packageList(search, items) });
           }
           if (method === "POST") {
             const body = request.postDataJSON() as Schema["CreatePackage"];
