@@ -12,7 +12,10 @@ use obsr_db::yocto::results::{
     YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import, enqueue_wave,
     import_committed, unit_artifacts,
 };
-use obsr_db::yocto::views::{HistorySource, HistorySources, ViewError, unit_history};
+use obsr_db::yocto::views::{
+    HistorySource, HistorySources, UnitAttemptHistory, UnitAttemptStatus, ViewError,
+    unit_attempt_history, unit_history,
+};
 use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName, Sha256};
 use obsr_model::yocto::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoSchemaVersion,
@@ -785,6 +788,21 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
     assert_eq!(provenance.plan_digest, signature(B));
     assert_eq!(provenance.config_rev, None);
     assert_eq!(provenance.sources, None);
+    for (name, job) in [("dep", dependencies), ("consumer", consumer)] {
+        assert_eq!(
+            unit_attempt_history(
+                &mut conn,
+                composition.id,
+                &composition.target,
+                &unit(name),
+                job
+            )
+            .await
+            .expect("look up the original failed or blocked attempt"),
+            None,
+            "{name} at {job:?}"
+        );
+    }
     drop(conn);
     db.close().await;
 }
@@ -797,12 +815,24 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
     let tool = history_source(pool, &composition, "Tool", "", A).await;
     let core = history_source(pool, &composition, "Core", "", A).await;
     let original = history_source(pool, &composition, "Layer", "layers/demo", A).await;
-    let old_context = history_context(pool, &composition, &tool, &core, &original, C, 1).await;
+    let extra = history_source(pool, &composition, "ZExtra", "", C).await;
+    // The input order differs from both name and snapshot ID order.
+    let old_context = history_context(
+        pool,
+        &composition,
+        &tool,
+        &core,
+        &[(&extra, None), (&original, Some("layers/demo"))],
+        C,
+        1,
+    )
+    .await;
     composition.context = old_context;
     let units = [
         ("image:small", A),
         ("image:large", A),
         ("image:broken", A),
+        ("image:staged", A),
         ("image:stale", A),
     ];
     let old = composition.plan(pool, &units).await;
@@ -819,7 +849,13 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
         .enqueue(
             pool,
             old,
-            &[&["image:small", "image:large", "image:broken", "image:stale"]],
+            &[&[
+                "image:small",
+                "image:large",
+                "image:broken",
+                "image:staged",
+                "image:stale",
+            ]],
         )
         .await[0];
     let first_lease = JobLease {
@@ -852,9 +888,17 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
         .await
         .expect("archive the original layer");
     let replacement = history_source(pool, &composition, "Layer", "layers/demo", B).await;
-    composition.context =
-        history_context(pool, &composition, &tool, &core, &replacement, B, 2).await;
-    let current = composition.plan(pool, &units[..3]).await;
+    composition.context = history_context(
+        pool,
+        &composition,
+        &tool,
+        &core,
+        &[(&replacement, Some("layers/demo")), (&extra, None)],
+        B,
+        2,
+    )
+    .await;
+    let current = composition.plan(pool, &units[..4]).await;
     sqlx::query("UPDATE yocto_plans SET blob_sha256 = $2 WHERE id = $1")
         .bind(current)
         .bind(A)
@@ -866,6 +910,7 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
         vec![
             succeeded("image:small", A),
             succeeded("image:large", A),
+            succeeded("image:staged", A),
             succeeded("image:stale", A),
             YoctoUnitResult {
                 unit: unit("image:broken"),
@@ -875,7 +920,10 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
                 },
             },
         ],
-        vec![artifact("image:small", "deploy/small.bin")],
+        vec![
+            artifact("image:small", "deploy/small.bin"),
+            artifact("image:staged", "deploy/staged.bin"),
+        ],
     );
     let mut tx = pool.begin().await.expect("begin partial adoption");
     assert!(matches!(
@@ -904,6 +952,7 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
                 decision("image:small", YoctoResultState::Succeeded, Some(A), None),
                 decision("image:large", YoctoResultState::Succeeded, Some(A), None),
                 decision("image:broken", YoctoResultState::Failed, None, None),
+                decision("image:staged", YoctoResultState::Finished, Some(A), None),
             ],
             &report.artifacts,
         )
@@ -911,8 +960,61 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
         .expect("import the compatible flavors and the failed result");
     tx.commit().await.expect("commit partial adoption");
 
+    let successor = composition.plan(pool, &[("image:staged", A)]).await;
+    let later = finish(
+        pool,
+        composition
+            .enqueue(pool, successor, &[&["image:staged"]])
+            .await[0],
+        false,
+    )
+    .await;
+    let failed_report = output(
+        vec![YoctoUnitResult {
+            unit: unit("image:staged"),
+            status: YoctoUnitStatus::Failed {
+                actual_signature: Some(signature(A)),
+                details: None,
+            },
+        }],
+        vec![],
+    );
+    let mut tx = pool.begin().await.expect("begin the superseding import");
+    let YoctoImportStart::Pending(handle) = composition.begin(&mut tx, later, &failed_report).await
+    else {
+        panic!("the newer attempt is ready to import");
+    };
+    handle
+        .apply(
+            &[decision(
+                "image:staged",
+                YoctoResultState::Failed,
+                Some(A),
+                None,
+            )],
+            &[],
+        )
+        .await
+        .expect("supersede the finished result with a failed attempt");
+    tx.commit().await.expect("commit the superseding import");
+
     let mut conn = pool.acquire().await.expect("read imported history");
     let small = unit("image:small");
+    let staged = unit("image:staged");
+    let latest: (i64, i32, i64, String, String) = sqlx::query_as(
+        "SELECT job_id, job_attempt, plan_id, status, expected_signature FROM yocto_unit_results
+         WHERE repository_id = $1 AND arch = $2 AND unit = $3",
+    )
+    .bind(composition.target.repository_id)
+    .bind(composition.target.arch.as_str())
+    .bind(staged.as_str())
+    .fetch_one(&mut *conn)
+    .await
+    .expect("read the superseding mutable result");
+    assert_eq!(
+        latest,
+        (later.id.get(), 1, successor, "failed".into(), A.into())
+    );
     let page = unit_history(
         &mut conn,
         composition.id,
@@ -941,8 +1043,41 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
         Some(HistorySources {
             bitbake: tool,
             core,
-            layers: vec![original],
+            layers: vec![extra, original],
         })
+    );
+    assert_eq!(
+        unit_attempt_history(&mut conn, composition.id, &composition.target, &small, job)
+            .await
+            .expect("read the exact succeeded attempt"),
+        Some(UnitAttemptHistory {
+            plan_id: old,
+            status: UnitAttemptStatus::Succeeded,
+            provenance: row.provenance.clone(),
+        })
+    );
+    let expected_finished = Some(UnitAttemptHistory {
+        plan_id: old,
+        status: UnitAttemptStatus::Finished,
+        provenance: row.provenance.clone(),
+    });
+    assert_eq!(
+        unit_attempt_history(&mut conn, composition.id, &composition.target, &staged, job)
+            .await
+            .expect("read original proof despite a newer failed result"),
+        expected_finished
+    );
+    assert_eq!(
+        unit_attempt_history(
+            &mut conn,
+            composition.id,
+            &composition.target,
+            &staged,
+            later
+        )
+        .await
+        .expect("look up the exact superseding attempt"),
+        None
     );
     let large = unit_history(
         &mut conn,
@@ -960,7 +1095,7 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
     assert_eq!(large.cursor(), row.cursor());
     assert_eq!(large.provenance, row.provenance);
     assert_eq!(large.recipe_version, None);
-    for name in ["image", "image:broken", "image:stale"] {
+    for name in ["image", "image:broken", "image:staged", "image:stale"] {
         assert!(
             unit_history(
                 &mut conn,
@@ -1002,7 +1137,7 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
         plans::prune(&mut tx, composition.target.repository_id, Some(1))
             .await
             .expect("prune the original plan"),
-        1
+        2
     );
     sqlx::query("DELETE FROM yocto_contexts WHERE id = $1")
         .bind(old_context)
@@ -1025,7 +1160,7 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
             .purge_terminal(&mut tx, cutoff)
             .await
             .expect("purge the job"),
-        1
+        2
     );
     tx.commit().await.expect("commit terminal job retention");
     let mut conn = pool.acquire().await.expect("read retained history");
@@ -1041,6 +1176,25 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
         .await
         .expect("history survives replay and retention"),
         page
+    );
+    assert_eq!(
+        unit_attempt_history(&mut conn, composition.id, &composition.target, &staged, job)
+            .await
+            .expect("finished attempt proof survives job and plan retention"),
+        expected_finished
+    );
+    assert!(
+        unit_history(
+            &mut conn,
+            composition.id,
+            &composition.target,
+            &staged,
+            None,
+            10
+        )
+        .await
+        .expect("finished attempts stay out of retained success history")
+        .is_empty()
     );
     drop(conn);
     db.close().await;
@@ -1058,19 +1212,33 @@ async fn history_keyset_crosses_equal_times_and_legacy_rows_without_leaking_scop
         .execute(&mut *conn)
         .await
         .expect("seed a second architecture");
+    let alternate_repository = sqlx::query_scalar(
+        "WITH repository AS (
+             INSERT INTO repositories (project_id, name) VALUES ($1, 'alternate') RETURNING id
+         )
+         INSERT INTO yocto_targets (repository_id, arch)
+         SELECT id, 'x86_64' FROM repository RETURNING repository_id",
+    )
+    .bind(composition.id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("seed a second repository in the same project");
     sqlx::query(
         "WITH timed AS (
              INSERT INTO yocto_history_provenance
-                 (repository_id, arch, job_id, attempt, adopted_at, finished_at, plan_id, plan_digest)
+                 (repository_id, arch, job_id, attempt, adopted_at, finished_at, plan_id, plan_digest,
+                  config_rev, sources)
              SELECT $1, 'x86_64', job_id, attempt, TIMESTAMPTZ '2026-01-02 00:00:00+00',
-                    TIMESTAMPTZ '2026-01-01 00:00:00+00', 1, $2
-             FROM (VALUES (10, 1), (10, 2), (11, 1)) AS batch(job_id, attempt)
+                    TIMESTAMPTZ '2026-01-01 00:00:00+00', 1, $2,
+                    CASE WHEN job_id = 12 THEN 1 END, CASE WHEN job_id = 12 THEN '{}'::jsonb END
+             FROM (VALUES (10, 1), (10, 2), (11, 1), (12, 1)) AS batch(job_id, attempt)
              RETURNING repository_id, arch, job_id, attempt, adopted_at
          )
          INSERT INTO yocto_unit_history
              (repository_id, arch, job_id, attempt, adopted_at, unit,
               plan_id, expected_signature, status)
-         SELECT repository_id, arch, job_id, attempt, adopted_at, 'image:small', 1, $2, 'succeeded'
+         SELECT repository_id, arch, job_id, attempt, adopted_at,
+                CASE WHEN job_id = 12 THEN 'image:invalid' ELSE 'image:small' END, 1, $2, 'succeeded'
          FROM timed
          UNION ALL
          SELECT repository_id, arch, job_id, attempt, NULL, unit, 1, $2, status
@@ -1087,7 +1255,7 @@ async fn history_keyset_crosses_equal_times_and_legacy_rows_without_leaking_scop
     .bind(other.target.repository_id)
     .execute(&mut *conn)
     .await
-    .expect("seed equal-time, legacy and out-of-scope history");
+    .expect("seed equal-time, legacy, malformed and out-of-scope history");
 
     let name = unit("image:small");
     let mut after = None;
@@ -1117,8 +1285,99 @@ async fn history_keyset_crosses_equal_times_and_legacy_rows_without_leaking_scop
                 None
             );
         }
+        assert_eq!(
+            unit_attempt_history(
+                &mut conn,
+                composition.id,
+                &composition.target,
+                &name,
+                row.job
+            )
+            .await
+            .expect("read a legacy or timed attempt without source proof"),
+            Some(UnitAttemptHistory {
+                plan_id: 1,
+                status: UnitAttemptStatus::Succeeded,
+                provenance: row.provenance.clone(),
+            })
+        );
         after = Some(row.cursor());
     }
+    let job = JobAttempt {
+        id: JobId::new(11),
+        attempt: Attempt::new(1),
+    };
+    let other_repository = Target {
+        repository_id: alternate_repository,
+        arch: composition.target.arch.clone(),
+    };
+    let other_arch = Target {
+        repository_id: composition.target.repository_id,
+        arch: "aarch64".parse().expect("fixture alternate architecture"),
+    };
+    let other_flavor = unit("image:large");
+    let base_name = unit("image");
+    for (mismatch, project_id, target, name, job) in [
+        ("project", other.id, &composition.target, &name, job),
+        ("repository", composition.id, &other_repository, &name, job),
+        ("architecture", composition.id, &other_arch, &name, job),
+        (
+            "flavor",
+            composition.id,
+            &composition.target,
+            &other_flavor,
+            job,
+        ),
+        (
+            "base name",
+            composition.id,
+            &composition.target,
+            &base_name,
+            job,
+        ),
+        (
+            "job",
+            composition.id,
+            &composition.target,
+            &name,
+            JobAttempt {
+                id: JobId::new(13),
+                ..job
+            },
+        ),
+        (
+            "attempt",
+            composition.id,
+            &composition.target,
+            &name,
+            JobAttempt {
+                attempt: Attempt::new(2),
+                ..job
+            },
+        ),
+    ] {
+        assert_eq!(
+            unit_attempt_history(&mut conn, project_id, target, name, job)
+                .await
+                .expect("look up an exact key with one mismatched field"),
+            None,
+            "mismatched {mismatch}"
+        );
+    }
+    assert!(matches!(
+        unit_attempt_history(
+            &mut conn,
+            composition.id,
+            &composition.target,
+            &unit("image:invalid"),
+            JobAttempt {
+                id: JobId::new(12),
+                ..job
+            }
+        )
+        .await,
+        Err(ViewError::InvalidStoredValue(_))
+    ));
     assert!(
         unit_history(
             &mut conn,
@@ -1197,7 +1456,7 @@ async fn history_context(
     composition: &Composition,
     tool: &HistorySource,
     core: &HistorySource,
-    layer: &HistorySource,
+    layers: &[(&HistorySource, Option<&str>)],
     digest: &str,
     revision: i64,
 ) -> i64 {
@@ -1209,14 +1468,20 @@ async fn history_context(
             "subdir": subdir,
         })
     };
-    let mut layer_input = source(layer, Some("layers/demo"));
-    layer_input["mount"] = json!("secret-mount");
+    let layer_inputs: Vec<_> = layers
+        .iter()
+        .map(|(layer, subdir)| {
+            let mut input = source(layer, *subdir);
+            input["mount"] = json!("secret-mount");
+            input
+        })
+        .collect();
     let inputs = json!({
         "schema_version": YoctoSchemaVersion::V1,
         "bitbake": source(tool, None),
         "core_project": core.project,
         "core_snapshot": source(core, None),
-        "layers": [layer_input],
+        "layers": layer_inputs,
         "local_conf": "secret-config",
         "executor_image": "secret-image",
         "config_rev": revision,
