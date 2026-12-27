@@ -246,7 +246,13 @@ test("replaces a now-empty last page after deletion and refetches the new last p
   await act(async () => {
     await result.current.mutateAsync({});
   });
-  await (await packageTable()).findByRole("link", { name: "pkg-051" });
+  await waitFor(() => {
+    const table = within(screen.getByRole("table", { name: "Packages" }));
+    expect(table.getByRole("link", { name: "pkg-051" })).toBeVisible();
+    expect(
+      table.queryByRole("link", { name: "pkg-076" }),
+    ).not.toBeInTheDocument();
+  });
   expect(deleteLast).toHaveBeenCalledOnce();
   expect(new URLSearchParams(history.location.search).get("page")).toBe("3");
   expect(requests).toEqual([
