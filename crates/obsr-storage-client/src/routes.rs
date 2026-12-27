@@ -143,6 +143,8 @@ pub const CONDITIONAL_WIPE_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_wipe-
 pub const PACKAGE_LOG_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/_log";
 /// Service-facing logfile staged by a committed job attempt.
 pub const JOB_LOG_PATH: &str = "/v1/jobs/{job}/{attempt}/_log";
+/// Service-facing identity of a Yocto unit's currently published success.
+pub const YOCTO_SUCCESS_PATH: &str = "/v1/yocto/{project}/{repo}/{arch}/{unit}/success";
 /// Service-facing artifact archived from an imported Yocto attempt.
 pub const YOCTO_ARTIFACT_PATH: &str =
     "/v1/yocto/{project}/{repo}/{arch}/{unit}/{job}/{attempt}/artifact";
@@ -889,6 +891,19 @@ pub fn job_log_url(base: &Url, job: JobId, attempt: Attempt) -> Result<Url, Rout
     job_url(base, job, attempt, "_log")
 }
 
+/// Builds the service URL for a Yocto unit's published success identity.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn yocto_success_url(
+    base: &Url,
+    target: &Prpa,
+    unit: &MultibuildName,
+) -> Result<Url, RouteError> {
+    yocto_url(base, target, unit, ["success"])
+}
+
 /// Builds the service URL for an artifact from the exact imported Yocto attempt.
 ///
 /// # Errors
@@ -1045,19 +1060,36 @@ fn yocto_download_url(
     key: &YoctoDownloadKey,
     representation: &str,
 ) -> Result<Url, RouteError> {
+    yocto_url(
+        base,
+        &key.prpa,
+        &key.unit,
+        [
+            &key.job.to_string(),
+            &key.attempt.to_string(),
+            representation,
+        ],
+    )
+}
+
+fn yocto_url<'a>(
+    base: &Url,
+    target: &'a Prpa,
+    unit: &'a MultibuildName,
+    tail: impl IntoIterator<Item = &'a str>,
+) -> Result<Url, RouteError> {
     append(
         base,
         [
             "v1",
             "yocto",
-            key.prpa.project().as_str(),
-            key.prpa.repository().as_str(),
-            key.prpa.arch().as_str(),
-            key.unit.as_str(),
-            &key.job.to_string(),
-            &key.attempt.to_string(),
-            representation,
-        ],
+            target.project().as_str(),
+            target.repository().as_str(),
+            target.arch().as_str(),
+            unit.as_str(),
+        ]
+        .into_iter()
+        .chain(tail),
     )
 }
 

@@ -27,7 +27,7 @@ use crate::v1::{
     LogSelect, MAX_FOLLOWUP_METADATA_BYTES, MAX_GUARDED_WIPE_JSON_BYTES, MAX_GUARDED_WIPE_PACKAGES,
     MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES, PackageCommitRequest, PackageCommitResponse,
     PublishedListEntry, PureExpandRequest, PureExpandResponse, RepositoryVersion, SourceTreeMtimes,
-    WipeResponse, YoctoDownloadKey, matches_sha256, repr_digest_header,
+    WipeResponse, YoctoDownloadKey, YoctoPublishedSuccess, matches_sha256, repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -982,6 +982,39 @@ impl StorageClient {
             None,
         )
         .await
+    }
+
+    /// Resolves the attempt currently holding the Yocto unit's published success view.
+    ///
+    /// This key identifies the original attempt for provenance lookup; it is not
+    /// authorization to disclose its data. Downloads revalidate it on each request.
+    ///
+    /// # Errors
+    ///
+    /// Returns HTTP 404 if there is no confirmed public success, or another
+    /// [`ClientError`] if the identity cannot be read.
+    pub async fn get_yocto_success(
+        &self,
+        target: &Prpa,
+        unit: &MultibuildName,
+    ) -> Result<YoctoDownloadKey, ClientError> {
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Project(target.project(), ShardKind::Repository),
+                Method::GET,
+                |base| routes::yocto_success_url(base, target, unit),
+                None,
+                None,
+            )
+            .await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        let success: YoctoPublishedSuccess = decode_json(response, MAX_RESPONSE_JSON_BYTES).await?;
+        Ok(YoctoDownloadKey {
+            prpa: target.clone(),
+            unit: unit.clone(),
+            job: success.job_id,
+            attempt: success.attempt,
+        })
     }
 
     /// Opens an archived Yocto artifact from the exact imported attempt.

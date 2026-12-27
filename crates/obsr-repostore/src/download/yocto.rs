@@ -1,11 +1,11 @@
-//! Reads of imported Yocto bytes bound to the selected composition and attempt.
+//! Published Yocto identities and reads bound to the selected composition and attempt.
 
-use axum::Router;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Method, StatusCode};
-use axum::response::{Response, Result};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response, Result};
 use axum::routing::get;
+use axum::{Json, Router};
 use obsr_db::build::Target;
 use obsr_db::build::jobs::JobAttempt;
 use obsr_db::yocto::{results::unit_artifacts, views::unit_history};
@@ -15,9 +15,9 @@ use obsr_model::types::{
     Arch, Attempt, JobId, MultibuildName, ProjectName, Prpa, RepoName, Sha256,
 };
 use obsr_model::yocto::LayerPath;
-use obsr_storage_client::routes::{YOCTO_ARTIFACT_PATH, YOCTO_LOG_PATH};
+use obsr_storage_client::routes::{YOCTO_ARTIFACT_PATH, YOCTO_LOG_PATH, YOCTO_SUCCESS_PATH};
 use obsr_storage_client::server::{auth::ServiceCaller, response::ApiError};
-use obsr_storage_client::v1::LogSelect;
+use obsr_storage_client::v1::{LogSelect, YoctoPublishedSuccess};
 use serde::Deserialize;
 use sqlx::PgConnection;
 
@@ -25,8 +25,8 @@ use crate::importer::yocto::{log_marker_matches, read_marker, read_promotion};
 use crate::state::{RepostoreHandle, RepostoreState};
 
 use super::{
-    internal_error, invalid_path, local_target_owner, not_found, read_view, serve_file,
-    serve_unindexed, store_error, strong_etag,
+    PackageRoute, internal_error, invalid_path, local_target_owner, not_found, read_view,
+    serve_file, serve_unindexed, store_error, strong_etag,
 };
 
 type AttemptRoute = std::result::Result<
@@ -47,8 +47,32 @@ struct LogQuery {
 
 pub(super) fn routes() -> Router<RepostoreHandle> {
     Router::new()
+        .route(YOCTO_SUCCESS_PATH, get(success))
         .route(YOCTO_ARTIFACT_PATH, get(artifact).head(artifact))
         .route(YOCTO_LOG_PATH, get(log).head(log))
+}
+
+async fn success(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: PackageRoute,
+) -> Result<Response> {
+    let Path((project, repository, arch, unit)) = path.map_err(invalid_path)?;
+    let prpa = Prpa::new(project, repository, arch);
+    let (target, project_id) = local_target_owner(&state, &prpa).await?;
+    let latest = {
+        let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
+        latest_success(&mut conn, project_id, &target, &unit).await?
+    };
+    let _guard = read_view(&state, &target).await?;
+    let view =
+        RepoLayout::package(target.repository_id, &target.arch, &unit).map_err(store_error)?;
+    let job = require_success_view(&state, &view, None, latest).await?;
+    let metadata = YoctoPublishedSuccess {
+        job_id: job.id,
+        attempt: job.attempt,
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(metadata)).into_response())
 }
 
 fn attempt_path(path: AttemptRoute) -> Result<(Prpa, MultibuildName, JobAttempt), ApiError> {
@@ -80,9 +104,9 @@ async fn artifact(
         )
     })?;
     let (target, project_id) = local_target_owner(&state, &prpa).await?;
-    let (size, recorded_success) = {
+    let (size, latest) = {
         let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
-        let recorded_success = select_success(&mut conn, project_id, &target, &unit, job).await?;
+        let latest = latest_success(&mut conn, project_id, &target, &unit).await?;
         let size = unit_artifacts(&mut conn, job, &unit)
             .await
             .map_err(internal_error)?
@@ -90,7 +114,7 @@ async fn artifact(
             .find(|record| record.path == query.path.as_str() && record.sha256 == query.sha256)
             .ok_or_else(not_found)?
             .size;
-        (size, recorded_success)
+        (size, latest)
     };
 
     let reader = {
@@ -99,7 +123,7 @@ async fn artifact(
         let _guard = read_view(&state, &target).await?;
         let view =
             RepoLayout::package(target.repository_id, &target.arch, &unit).map_err(store_error)?;
-        require_success_view(&state, &view, job, recorded_success).await?;
+        require_success_view(&state, &view, Some(job), latest).await?;
         let file: VolumePath = format!("{view}/{}", query.path)
             .parse()
             .map_err(store_error)?;
@@ -137,11 +161,11 @@ async fn log(
     })?;
     let (target, project_id) = local_target_owner(&state, &prpa).await?;
     let succeeded = query.select == LogSelect::LastSucceeded;
-    let recorded_success = if succeeded {
+    let latest = if succeeded {
         let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
-        select_success(&mut conn, project_id, &target, &unit, job).await?
+        latest_success(&mut conn, project_id, &target, &unit).await?
     } else {
-        false
+        None
     };
     let reader = {
         let _guard = read_view(&state, &target).await?;
@@ -149,7 +173,7 @@ async fn log(
         let arch = &target.arch;
         let file = if succeeded {
             let view = RepoLayout::package(id, arch, &unit).map_err(store_error)?;
-            require_success_view(&state, &view, job, recorded_success).await?;
+            require_success_view(&state, &view, Some(job), latest).await?;
             RepoLayout::success_log(id, arch, &unit)
         } else {
             RepoLayout::package_logfile(id, arch, &unit)
@@ -167,43 +191,41 @@ async fn log(
     serve_unindexed(reader, &method, &headers).await
 }
 
-async fn select_success(
+async fn latest_success(
     conn: &mut PgConnection,
     project_id: i64,
     target: &Target,
     unit: &MultibuildName,
-    job: JobAttempt,
-) -> Result<bool, ApiError> {
-    let latest = unit_history(conn, project_id, target, unit, None, 1)
+) -> Result<Option<JobAttempt>, ApiError> {
+    Ok(unit_history(conn, project_id, target, unit, None, 1)
         .await
-        .map_err(internal_error)?;
-    let latest = latest.first().map(|row| row.job);
-    // Imports cannot settle a result older than the current unit attempt.
-    // A newer history success supersedes both direct imports and promotions.
-    if latest.is_some_and(|latest| {
-        (latest.id.get(), latest.attempt.get()) > (job.id.get(), job.attempt.get())
-    }) {
-        return Err(not_found());
-    }
-    Ok(latest == Some(job))
+        .map_err(internal_error)?
+        .first()
+        .map(|row| row.job))
 }
 
+// Read both proofs from the same public tree while holding the view lock.
 async fn require_success_view(
     state: &RepostoreState,
     view: &VolumePath,
-    job: JobAttempt,
-    recorded_success: bool,
-) -> Result<(), ApiError> {
-    if read_marker(&state.volume, view)
+    expected: Option<JobAttempt>,
+    latest: Option<JobAttempt>,
+) -> Result<JobAttempt, ApiError> {
+    let job = read_marker(&state.volume, view)
         .await
         .map_err(internal_error)?
-        != Some(job)
+        .ok_or_else(not_found)?;
+    // A newer history success supersedes both direct imports and promotions.
+    if expected.is_some_and(|expected| expected != job)
+        || latest.is_some_and(|latest| {
+            (latest.id.get(), latest.attempt.get()) > (job.id.get(), job.attempt.get())
+        })
     {
         return Err(not_found());
     }
     // Plan confirmation updates the current result, not the historical
     // `finished` row. Only a completed public exchange carries that proof.
-    if !recorded_success
+    if latest != Some(job)
         && read_promotion(&state.volume, view)
             .await
             .map_err(internal_error)?
@@ -211,5 +233,5 @@ async fn require_success_view(
     {
         return Err(not_found());
     }
-    Ok(())
+    Ok(job)
 }

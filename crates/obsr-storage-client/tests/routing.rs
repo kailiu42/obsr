@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use obsr_model::types::{
-    Attempt, FileName, JobId, MultibuildName, PackageName, Producer, ProjectName, Sha256, SrcMd5,
+    Attempt, FileName, JobId, MultibuildName, PackageName, Producer, ProjectName, Prpa, Sha256,
+    SrcMd5,
 };
 use obsr_storage_client::routes::{
     commit_url, repository_binary_put_url, repository_binary_url, repository_upload_put_url,
     repository_upload_url, repository_uploads_url, source_put_url, source_tree_mtimes_url,
     worker_binary_url, worker_followup_metadata_url, worker_followup_url, worker_layer_blob_url,
     worker_layer_manifest_url, worker_result_url, worker_source_url, worker_upload_url,
+    yocto_success_url,
 };
 use obsr_storage_client::v1::{
     CpioQuery, RepositoryUploadOptions, decode_binary_name, encode_binary_name,
@@ -324,6 +326,22 @@ fn worker_layer_urls_preserve_the_gateway_prefix_and_existing_escapes() {
             format!("{prefix}/v1/layers/home:alice+layers/42/blobs/{sha256}"),
         );
     }
+}
+
+#[test]
+fn yocto_success_url_preserves_the_gateway_prefix_and_full_unit() {
+    let base = Url::parse("https://gateway.example:9443/repo%20store/main/").expect("gateway");
+    let target = Prpa::new(
+        "home:alice".parse().expect("project"),
+        "standard".parse().expect("repository"),
+        "x86_64".parse().expect("architecture"),
+    );
+    let unit = "zlib:native".parse().expect("variant");
+    let url = yocto_success_url(&base, &target, &unit).expect("success URL");
+    assert_eq!(
+        url.as_str(),
+        "https://gateway.example:9443/repo%20store/main/v1/yocto/home:alice/standard/x86_64/zlib:native/success",
+    );
 }
 
 #[test]
