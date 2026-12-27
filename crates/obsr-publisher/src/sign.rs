@@ -10,7 +10,7 @@ use obsr_model::types::ProjectName;
 use obsr_storage_client::sign::{
     SignClient,
     apk::{ApkPublicKey, read_index_signature},
-    openpgp::{verify_armored_detached, verify_binary_detached_with_key},
+    openpgp::{Detached, SigParams, verify_armored_detached, verify_binary_detached_with_key},
     proto::{ApkV2Purpose, SignatureType},
 };
 use sha2::{Digest as _, Sha256};
@@ -211,18 +211,57 @@ pub(crate) async fn repomd(
     project: &ProjectName,
     tree: &Path,
 ) -> Result<Identity> {
-    let repodata = tree.join("repodata");
+    detached(signer, project, [tree.join("repodata/repomd.xml")], true).await
+}
+
+pub(crate) async fn yocto(
+    signer: &SignClient,
+    project: &ProjectName,
+    tree: &Path,
+    paths: Vec<PathBuf>,
+) -> Result<Identity> {
+    detached(
+        signer,
+        project,
+        paths.into_iter().map(|path| tree.join(path)),
+        false,
+    )
+    .await
+}
+
+async fn detached(
+    signer: &SignClient,
+    project: &ProjectName,
+    sources: impl IntoIterator<Item = PathBuf>,
+    export_key: bool,
+) -> Result<Identity> {
     let prepared = signer
         .prepare(project.as_str(), SignatureType::Binary, None)
         .await?;
-    let source = repodata.join("repomd.xml");
-    let digest = task::spawn_blocking({
-        let source = source.clone();
-        move || -> Result<_> { Ok(prepared.digest_reader(&mut File::open(source)?)?) }
+    let identity = Identity {
+        key_id: prepared.key_id(),
+        fingerprint: prepared.fingerprint().to_owned(),
+    };
+    for source in sources {
+        sign_detached(signer, prepared.clone(), source, export_key).await?;
+    }
+    Ok(identity)
+}
+
+async fn sign_detached(
+    signer: &SignClient,
+    prepared: Detached<SigParams>,
+    source: PathBuf,
+    export_key: bool,
+) -> Result<()> {
+    let (source, digest) = task::spawn_blocking(move || -> Result<_> {
+        let mut file = File::open(&source).with_context(|| format!("open {}", source.display()))?;
+        let digest = prepared.digest_reader(&mut file)?;
+        Ok((source, digest))
     })
     .await??;
     let signature = digest.sign(signer).await?;
-    let (armor, key, identity) = task::spawn_blocking(move || -> Result<_> {
+    task::spawn_blocking(move || -> Result<_> {
         // Export the key that verified this signature, never a second lookup
         // that could observe a rotation between RPCs.
         let key = signature
@@ -230,19 +269,16 @@ pub(crate) async fn repomd(
             .to_armored_string(Default::default())?;
         let armor = signature.to_armored()?;
         verify_armored_detached(
-            &mut File::open(source)?,
+            &mut File::open(&source)?,
             &armor,
             &key,
             signature.fingerprint(),
         )?;
-        let identity = Identity {
-            key_id: signature.key_id(),
-            fingerprint: signature.fingerprint().to_owned(),
-        };
-        Ok((armor, key, identity))
+        File::create_new(source.with_added_extension("asc"))?.write_all(armor.as_bytes())?;
+        if export_key {
+            File::create_new(source.with_added_extension("key"))?.write_all(key.as_bytes())?;
+        }
+        Ok(())
     })
-    .await??;
-    fs::write(repodata.join("repomd.xml.asc"), armor).await?;
-    fs::write(repodata.join("repomd.xml.key"), key).await?;
-    Ok(identity)
+    .await?
 }

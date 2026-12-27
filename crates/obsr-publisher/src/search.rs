@@ -25,7 +25,8 @@ use crate::metadata::apk;
 use crate::select::manifest::{
     Group, Manifest, MissingFileProvenance, Provenance, prove_groups, published_format,
 };
-use crate::{Publisher, debian};
+use crate::yocto::SnapshotManifest;
+use crate::{Publisher, debian, yocto};
 
 const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DESC_BYTES: u64 = 1024 * 1024;
@@ -61,20 +62,25 @@ impl Publisher {
                 let id = row.repository_id;
                 let checked = task::spawn_blocking(move || {
                     let sealed = area.repository(id)?.snapshot(&name)?;
-                    let manifest =
-                        Manifest::read(&sealed.read_manifest()?, &inputs, digest.as_ref())?;
+                    let SnapshotManifest::Packages(bytes) =
+                        yocto::read_snapshot(&sealed, &inputs, digest.as_ref())?
+                    else {
+                        return Ok(None);
+                    };
+                    let manifest = Manifest::read(&bytes, &inputs, digest.as_ref())?;
                     if manifest.legacy() {
                         verify_artifacts(&sealed, &manifest)?;
                     }
-                    Ok::<_, anyhow::Error>(manifest)
+                    Ok::<_, anyhow::Error>(Some(manifest))
                 })
                 .await?;
                 let mut conn = self.db.pool().acquire().await?;
                 let context = || format!("checking repository {id}, snapshot {}", row.snapshot);
-                let mut manifest = checked.with_context(context)?;
-                prove_groups(&mut conn, id, &mut manifest.groups)
-                    .await
-                    .with_context(context)?;
+                if let Some(mut manifest) = checked.with_context(context)? {
+                    prove_groups(&mut conn, id, &mut manifest.groups)
+                        .await
+                        .with_context(context)?;
+                }
                 ensure!(
                     PgSearchProjection
                         .published_target(&mut conn, row.version())
@@ -142,17 +148,21 @@ impl Publisher {
         let name: SnapshotName = snapshot.parse()?;
         let area = self.area.clone();
         let facts = async {
-            let (sealed, mut manifest) = task::spawn_blocking(move || {
+            let Some((sealed, mut manifest)) = task::spawn_blocking(move || {
                 let sealed = area.repository(repository_id)?.snapshot(&name)?;
-                let manifest = Manifest::read(
-                    &sealed.read_manifest()?,
-                    &row.inputs,
-                    row.policy_digest.as_ref(),
-                )?;
+                let SnapshotManifest::Packages(bytes) =
+                    yocto::read_snapshot(&sealed, &row.inputs, row.policy_digest.as_ref())?
+                else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let manifest = Manifest::read(&bytes, &row.inputs, row.policy_digest.as_ref())?;
                 verify_artifacts(&sealed, &manifest)?;
-                Ok::<_, anyhow::Error>((sealed, manifest))
+                Ok(Some((sealed, manifest)))
             })
-            .await??;
+            .await??
+            else {
+                return Ok(Facts::default());
+            };
             if manifest.legacy() {
                 // Recover the original producer, not the current build index.
                 // v1 did not record the effective path, so it stays absent.
@@ -216,6 +226,7 @@ fn verify_artifacts(sealed: &SealedSnapshot, manifest: &Manifest) -> Result<()> 
     Ok(())
 }
 
+#[derive(Default)]
 pub(crate) struct Facts {
     binaries: Vec<Binary>,
     metadata: Vec<Metadata>,
@@ -260,6 +271,7 @@ impl Facts {
                 PublishedFormat::Arch | PublishedFormat::Apk => {
                     arch_packages.insert(group.primary.target.as_str(), (group, provenance));
                 }
+                PublishedFormat::Yocto => anyhow::bail!("Yocto is not a package snapshot"),
             }
         }
         let metadata = match format {

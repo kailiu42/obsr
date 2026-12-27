@@ -19,6 +19,7 @@ pub(crate) enum RepoFormat {
     Debian,
     Arch,
     Apk,
+    Yocto,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -36,6 +37,7 @@ impl FormatTriple {
             RepoFormat::Debian => ("dsc", "deb"),
             RepoFormat::Arch => ("arch", "arch"),
             RepoFormat::Apk => ("apk", "apk"),
+            RepoFormat::Yocto => bail!("Yocto requires a plan publication checkpoint"),
         };
         ensure!(
             self.recipe == recipe && self.binary == binary,

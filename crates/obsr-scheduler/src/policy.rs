@@ -26,7 +26,7 @@ const VERSION: u32 = 1;
 
 /// Only the key identity and validity data leave the scheduler in a checkpoint.
 #[derive(Debug, PartialEq, Eq, Serialize)]
-struct KeyPolicy {
+pub(crate) struct KeyPolicy {
     created_at_us: i64,
     expires_at_us: Option<i64>,
     fingerprint: String,
@@ -67,6 +67,10 @@ impl ResolvedKey {
             return Ok(None);
         };
         Ok(Some(Self::at(key, crate::clock(conn).await?)))
+    }
+
+    pub(crate) fn usable_policy(&self) -> Option<&KeyPolicy> {
+        self.policy.valid.then_some(&self.policy)
     }
 }
 
@@ -238,17 +242,22 @@ pub(crate) struct Snapshot {
 
 impl Policy<'_> {
     fn snapshot(&self) -> Result<Snapshot> {
-        // The v1 digest is over compact JSON, with object keys sorted at every
-        // level and arrays in original order. PG's JSONB spelling is not used.
         let mut policy = serde_json::to_value(self)?;
-        policy.sort_all_objects();
-        let bytes = serde_json::to_vec(&policy)?;
-        let mut digest = String::with_capacity(64);
-        for byte in Sha256::digest(bytes) {
-            write!(digest, "{byte:02x}").expect("writing to String cannot fail");
-        }
+        let digest = canonical_digest(&mut policy)?;
         Ok(Snapshot { policy, digest })
     }
+}
+
+pub(crate) fn canonical_digest(policy: &mut Value) -> Result<String> {
+    // Compact JSON with object keys sorted at every level and arrays in their
+    // original order; the spelling used by PostgreSQL JSONB is not canonical.
+    policy.sort_all_objects();
+    let bytes = serde_json::to_vec(policy)?;
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(digest, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    Ok(digest)
 }
 
 /// A checkpoint predating v1 has neither field; it cannot describe non-RPM content.

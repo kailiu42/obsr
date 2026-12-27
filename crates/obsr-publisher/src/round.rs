@@ -25,7 +25,8 @@ use crate::policy::{PolicyKey, RepoFormat};
 use crate::search::Facts;
 use crate::select::manifest::Manifest;
 use crate::select::{self, SelectionFence};
-use crate::sign;
+use crate::yocto::SnapshotManifest;
+use crate::{sign, yocto};
 
 pub(crate) use select::{Demand, needed};
 
@@ -74,8 +75,12 @@ impl<State> Snapshot<State> {
 /// Hard links and private provenance manifest are complete.
 pub struct Staged {
     directory: StagedSnapshot,
-    metadata: Metadata,
-    format: RepoFormat,
+    generator: Generator,
+}
+
+enum Generator {
+    Packages(Box<Metadata>, RepoFormat),
+    Yocto(yocto::Publication),
 }
 
 /// Repository metadata is ready for detached signing.
@@ -163,7 +168,16 @@ pub async fn stage(
             fence,
             applied,
             served_empty,
+            yocto,
         } = selection.link(&area, id, &directory)?;
+        let generator = if let Some(publication) = yocto {
+            Generator::Yocto(publication)
+        } else {
+            Generator::Packages(
+                Box::new(metadata.context("missing package metadata")?),
+                format,
+            )
+        };
         Ok(Snapshot {
             round: Round {
                 repository_id: id,
@@ -177,8 +191,7 @@ pub async fn stage(
             },
             state: Staged {
                 directory,
-                metadata,
-                format,
+                generator,
             },
         })
     })
@@ -194,12 +207,21 @@ impl Snapshot<Staged> {
     pub async fn meta(self, createrepo: &Path) -> Result<Snapshot<MetaReady>> {
         let Staged {
             directory,
-            metadata,
-            format,
+            generator,
         } = self.state;
-        let (project, targets) = metadata
-            .write(&directory.tree_path(), format, createrepo)
-            .await?;
+        let tree = directory.tree_path();
+        let (project, targets) = match generator {
+            Generator::Packages(metadata, format) => {
+                metadata.write(&tree, format, createrepo).await?
+            }
+            Generator::Yocto(publication) => {
+                let paths = task::spawn_blocking(move || publication.write(&tree)).await??;
+                (
+                    self.round.fence.project().clone(),
+                    SigningTargets::Yocto(paths),
+                )
+            }
+        };
         Ok(Snapshot {
             round: self.round,
             state: MetaReady {
@@ -238,6 +260,9 @@ impl Snapshot<MetaReady> {
             SigningTargets::Apk(key, paths) => sign::apk(signer, &project, key, paths)
                 .await
                 .context("signing APK indexes")?,
+            SigningTargets::Yocto(paths) => sign::yocto(signer, &project, &tree, paths)
+                .await
+                .context("signing Yocto checksums")?,
         };
         if let Some(expected) = expected {
             ensure!(
@@ -317,13 +342,21 @@ impl Snapshot<Sealed> {
         } = state;
         let inputs = round.inputs.clone();
         let digest = round.policy_digest.clone();
-        let facts = task::spawn_blocking(move || {
-            let manifest = Manifest::read(&directory.read_manifest()?, &inputs, digest.as_ref())?;
-            Facts::extract(&directory, manifest)
+        let projection = task::spawn_blocking(move || {
+            match yocto::read_snapshot(&directory, &inputs, digest.as_ref())? {
+                SnapshotManifest::Packages(bytes) => {
+                    let manifest = Manifest::read(&bytes, &inputs, digest.as_ref())?;
+                    Ok((Facts::extract(&directory, manifest)?, None))
+                }
+                // Deployment files do not produce entries in package search.
+                SnapshotManifest::Yocto(publication) => {
+                    Ok((Facts::default(), Some(publication.pins())))
+                }
+            }
         })
         .await?;
-        let facts = match facts {
-            Ok(facts) => facts,
+        let (facts, plan_pins) = match projection {
+            Ok(projection) => projection,
             Err(error) => {
                 check().await?;
                 return Err(error);
@@ -341,6 +374,9 @@ impl Snapshot<Sealed> {
             .pool()
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
+        if let Some(pins) = plan_pins {
+            obsr_db::yocto::publications::retain(&mut tx, id, Some((snapshot, &pins))).await?;
+        }
         advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
         let current = PgPublishedRepos
             .get(&mut tx, id)

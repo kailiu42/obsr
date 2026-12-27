@@ -1,0 +1,251 @@
+//! Yocto snapshot provenance and the publisher's composition-specific selection.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use obsr_db::publish::PublishInputs;
+use obsr_filestore::{PublishedPath, SealedSnapshot};
+use obsr_model::types::{Arch, MultibuildName, Sha256};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256 as Hasher};
+
+mod manifest;
+mod select;
+
+use manifest::{ArchManifest, Artifact, Format, Kind, Origin};
+pub(super) use select::{Fence, Selection, capture, composition, needed};
+
+pub(crate) struct Publication {
+    arches: BTreeMap<Arch, ArchManifest>,
+}
+
+impl Publication {
+    pub(crate) fn write(&self, tree: &Path) -> Result<Vec<PathBuf>> {
+        manifest::write(tree, &self.arches)
+    }
+
+    pub(crate) fn pins(&self) -> Vec<(Arch, i64)> {
+        self.arches
+            .iter()
+            .flat_map(|(arch, manifest)| {
+                manifest
+                    .targets
+                    .values()
+                    .filter_map(|target| target.target.origin.as_ref())
+                    .map(|origin| (arch.clone(), origin.plan_id))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+}
+
+pub(crate) enum SnapshotManifest {
+    Packages(Vec<u8>),
+    Yocto(Publication),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Archive {
+    version: u32,
+    format: Format,
+    domain_id: Option<i64>,
+    inputs: PublishInputs,
+    policy_digest: Sha256,
+    policies: BTreeMap<Arch, Sha256>,
+    arches: BTreeMap<Arch, ArchManifest>,
+}
+
+enum ArchiveOnDisk {
+    Packages(Vec<u8>),
+    Yocto(Archive),
+}
+
+impl Archive {
+    fn read(
+        sealed: &SealedSnapshot,
+        inputs: &PublishInputs,
+        digest: Option<&Sha256>,
+        verify_contents: bool,
+    ) -> Result<ArchiveOnDisk> {
+        #[derive(Deserialize)]
+        struct Header {
+            format: Option<crate::policy::RepoFormat>,
+        }
+
+        let bytes = sealed.read_manifest()?;
+        if serde_json::from_slice::<Header>(&bytes)?.format
+            != Some(crate::policy::RepoFormat::Yocto)
+        {
+            return Ok(ArchiveOnDisk::Packages(bytes));
+        }
+        let archive: Self = serde_json::from_slice(&bytes)?;
+        ensure!(
+            archive.version == 1
+                && &archive.inputs == inputs
+                && Some(&archive.policy_digest) == digest,
+            "Yocto snapshot manifest disagrees with PostgreSQL"
+        );
+        archive.validate()?;
+        for (arch, manifest) in &archive.arches {
+            let files = arch_files(arch, manifest)?;
+            if verify_contents {
+                for (file, unit, _) in files.into_values() {
+                    let path = artifact_path(arch, unit, file)?;
+                    let stat = sealed.open_artifact(&path)?.metadata()?;
+                    ensure!(
+                        stat.len() == file.size,
+                        "wrong size for sealed {}",
+                        path.as_str()
+                    );
+                }
+            }
+        }
+        Ok(ArchiveOnDisk::Yocto(archive))
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.inputs.keys().eq(self.arches.keys())
+                && self.inputs.keys().eq(self.policies.keys())
+                && self.inputs.values().all(|&generation| generation > 0)
+                && (self.arches.is_empty() || self.domain_id.is_some_and(|id| id > 0))
+                && self.policy_digest == policy_digest(self.policies.iter())?,
+            "invalid Yocto snapshot architecture inputs"
+        );
+        let mut fingerprints = self.arches.values().map(|arch| &arch.key_fingerprint);
+        if let Some(first) = fingerprints.next() {
+            ensure!(
+                !first.is_empty() && fingerprints.all(|key| key == first),
+                "inconsistent Yocto snapshot key"
+            );
+        }
+        Ok(())
+    }
+
+    fn into_publication(self) -> Publication {
+        Publication {
+            arches: self.arches,
+        }
+    }
+}
+
+pub(crate) fn read_snapshot(
+    sealed: &SealedSnapshot,
+    inputs: &PublishInputs,
+    digest: Option<&Sha256>,
+) -> Result<SnapshotManifest> {
+    match Archive::read(sealed, inputs, digest, true)? {
+        ArchiveOnDisk::Packages(bytes) => Ok(SnapshotManifest::Packages(bytes)),
+        ArchiveOnDisk::Yocto(archive) => Ok(SnapshotManifest::Yocto(archive.into_publication())),
+    }
+}
+
+fn policy_digest<'a>(
+    policies: impl ExactSizeIterator<Item = (&'a Arch, &'a Sha256)>,
+) -> Result<Sha256> {
+    if policies.len() == 1 {
+        return policies
+            .map(|(_, digest)| digest.clone())
+            .next()
+            .context("missing Yocto policy");
+    }
+    let mut hash = Hasher::new();
+    for (arch, digest) in policies {
+        hash.update(arch.as_str());
+        hash.update(b"\0");
+        hash.update(digest.as_str());
+    }
+    Ok(hex::encode(hash.finalize()).parse()?)
+}
+
+fn is_feed(path: &str) -> bool {
+    path.split_once('/')
+        .is_some_and(|(dir, _)| matches!(dir, "rpm" | "ipk" | "deb"))
+}
+
+fn artifact_path(arch: &Arch, unit: &MultibuildName, file: &Artifact) -> Result<PublishedPath> {
+    let (prefix, relative) = file.path.split_once('/').context("missing artifact unit")?;
+    ensure!(
+        prefix == unit.as_str() && !is_feed(relative) && manifest::classify(relative) == file.kind,
+        "invalid Yocto artifact metadata for {}",
+        file.path
+    );
+    Ok(PublishedPath::yocto(arch, unit, relative)?)
+}
+
+type ArchFiles<'a> = BTreeMap<&'a str, (&'a Artifact, &'a MultibuildName, &'a Origin)>;
+
+fn arch_files<'a>(arch: &Arch, manifest: &'a ArchManifest) -> Result<ArchFiles<'a>> {
+    let mut files = BTreeMap::new();
+    let mut units = BTreeMap::new();
+    ensure!(
+        manifest.contexts.get(&manifest.context.digest) == Some(&manifest.context),
+        "missing current Yocto context"
+    );
+    let mut contexts = BTreeSet::from([&manifest.context.digest]);
+    for target in manifest.targets.values() {
+        let Some(origin) = &target.target.origin else {
+            ensure!(
+                target.artifacts.is_empty() && target.sbom.is_none(),
+                "Yocto files without provenance"
+            );
+            continue;
+        };
+        ensure!(
+            origin.plan_id > 0
+                && origin.job.get() > 0
+                && origin.attempt.get() > 0
+                && (target.stale || target.target.state == "succeeded"),
+            "invalid Yocto artifact origin"
+        );
+        let context = manifest
+            .contexts
+            .get(&origin.context_digest)
+            .filter(|context| context.digest == origin.context_digest)
+            .context("missing Yocto artifact context")?;
+        contexts.insert(&origin.context_digest);
+        let unit = target
+            .target
+            .unit
+            .as_ref()
+            .context("missing artifact unit")?;
+        ensure!(
+            !PublishedPath::yocto_unit_reserved(unit),
+            "reserved Yocto unit"
+        );
+        let sbom = target
+            .artifacts
+            .iter()
+            .any(|file| file.kind == Kind::Sbom)
+            .then(|| manifest::sbom(&context.release))
+            .flatten();
+        ensure!(target.sbom == sbom, "invalid Yocto SBOM metadata");
+        if let Some(previous) = units.insert(unit, (origin, &target.artifacts)) {
+            ensure!(
+                previous == (origin, &target.artifacts),
+                "conflicting Yocto artifact origins for aliases of {unit}"
+            );
+            // Aliases contribute the same files and origin to the served tree.
+            continue;
+        }
+        ensure!(
+            target
+                .artifacts
+                .windows(2)
+                .all(|pair| pair[0].path < pair[1].path),
+            "unsorted or duplicate Yocto artifacts"
+        );
+        for file in &target.artifacts {
+            artifact_path(arch, unit, file)?;
+            files.insert(file.path.as_str(), (file, unit, origin));
+        }
+    }
+    ensure!(
+        contexts.len() == manifest.contexts.len(),
+        "unreferenced Yocto snapshot context"
+    );
+    Ok(files)
+}

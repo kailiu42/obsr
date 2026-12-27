@@ -25,6 +25,7 @@ pub(crate) enum SigningTargets {
     Release,
     Arch(Vec<PathBuf>),
     Apk(ApkPublicKey, Vec<PathBuf>),
+    Yocto(Vec<PathBuf>),
 }
 
 pub(crate) struct Metadata {
@@ -85,6 +86,7 @@ impl Metadata {
                 })
                 .await?;
             }
+            RepoFormat::Yocto => anyhow::bail!("Yocto requires plan metadata"),
         };
         Ok((self.prp.into_parts().0, targets))
     }

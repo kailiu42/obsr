@@ -28,6 +28,7 @@ pub(crate) fn published_format(format: RepoFormat) -> PublishedFormat {
         RepoFormat::Debian => PublishedFormat::Debian,
         RepoFormat::Arch => PublishedFormat::Arch,
         RepoFormat::Apk => PublishedFormat::Apk,
+        RepoFormat::Yocto => PublishedFormat::Yocto,
     }
 }
 
@@ -180,6 +181,10 @@ impl Manifest {
         ensure!(
             matches!(manifest.version, 1 | VERSION),
             "unknown snapshot manifest version"
+        );
+        ensure!(
+            manifest.format != RepoFormat::Yocto,
+            "Yocto requires a plan provenance manifest"
         );
         ensure!(
             &manifest.inputs == inputs && manifest.policy_digest.as_ref() == policy_digest,

@@ -388,6 +388,15 @@ Only `published/<repository_id>/<g>-<nonce>/tree/` is served; the sibling
 | P9 `Ack` | Complete the task only when no finished architecture or selective withdrawal has unmet demand, or the whole request was withdrawn. | Request acknowledgement. |
 | P10 `GC` | Apply the deletion rule above under the volume lock. | Eligible directories moved out of the snapshot namespace. |
 
+**Yocto flavor.** P3 selects only configured targets, using a single adopted
+attempt per target. A failed target can carry its files and provenance from the
+previous sealed snapshot, marked stale; it cannot mix files from different
+attempts. P4 writes one build manifest and checksum list per architecture.
+P5 signs the checksum list with `SignService`. Yocto uses the plan generation
+as its publication input. P7 commits the complete set of referenced plans
+(including any stale targets) together with the pointer and withdrawals;
+whole-repository `Unpublish` drops the references in its pointer transaction.
+
 **Request ordering.** The scheduler commits `repo.finished` V2 in the
 same transaction as the `finished` architecture state (`EnvImport`).
 The producer, `Unpublish` and `Begin` take the `publish-request` transaction

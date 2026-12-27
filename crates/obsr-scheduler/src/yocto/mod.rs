@@ -3,6 +3,7 @@
 mod context;
 mod dispatch;
 mod ingest;
+mod publication;
 pub(crate) mod settle;
 
 use std::collections::BTreeMap;

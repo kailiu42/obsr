@@ -2,9 +2,16 @@
 
 use std::fmt;
 
-use obsr_model::types::Arch;
+use obsr_model::types::{Arch, MultibuildName};
 
-use crate::{StoreError, path::valid_component};
+use crate::{
+    StoreError,
+    layout::{PACKAGE_SUCCESS_JOB, PACKAGE_SUCCESS_TRANSFER},
+    path::{PUBLISHED, valid_component},
+};
+
+const MAX_YOCTO_RELATIVE_BYTES: usize = 1024;
+const MAX_YOCTO_RELATIVE_COMPONENTS: usize = 32;
 
 /// The format used to lay out a repository's published artifacts.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -17,6 +24,8 @@ pub enum PublishedFormat {
     Arch,
     /// Alpine packages with apk metadata.
     Apk,
+    /// Yocto deployment artifacts beneath their producing units.
+    Yocto,
 }
 
 impl PublishedFormat {
@@ -28,6 +37,7 @@ impl PublishedFormat {
             Self::Debian => name.ends_with("-dbgsym"),
             Self::Arch => name.ends_with("-debug"),
             Self::Apk => name.ends_with("-dbg"),
+            Self::Yocto => false,
         }
     }
 }
@@ -41,6 +51,8 @@ pub enum PublishedKind {
     SourceOrDebug,
     /// A detached signature accompanying a package.
     Signature,
+    /// A Yocto deployment file without a package role.
+    YoctoArtifact,
 }
 
 /// An artifact's canonical path relative to the served tree.
@@ -51,6 +63,7 @@ pub enum PublishedKind {
 pub struct PublishedPath {
     path: String,
     slash: usize,
+    build_start: usize,
     format: PublishedFormat,
     kind: PublishedKind,
     build_filename: Option<String>,
@@ -87,7 +100,7 @@ impl PublishedPath {
             .ok_or(StoreError::InvalidPath)
     }
 
-    /// Identifies artifacts eligible for this format without choosing a destination.
+    /// Identifies package artifacts eligible for this format without choosing a destination.
     ///
     /// Eligibility is lexical, not proof that the payload, accompanying signature
     /// or source references have been authenticated.
@@ -136,6 +149,7 @@ impl PublishedPath {
                     Package
                 })
             }
+            PublishedFormat::Yocto => None,
         }
     }
 
@@ -170,14 +184,55 @@ impl PublishedPath {
                 .filter(|arch| *arch != "src"),
             PublishedFormat::Arch => Some(Self::pacman_directory(arch)?),
             PublishedFormat::Apk => Some(Self::apk_directory(arch)?),
+            PublishedFormat::Yocto => None,
         }
         .filter(|arch| artifact_directory(format, arch))
         .ok_or(StoreError::InvalidPath)?;
         Ok(Self {
             path: format!("{directory}/{filename}"),
             slash: directory.len(),
+            build_start: directory.len() + 1,
             format,
             kind,
+            build_filename: None,
+        })
+    }
+
+    /// Returns whether a unit name is reserved for Yocto metadata or feeds.
+    #[must_use]
+    pub fn yocto_unit_reserved(unit: &MultibuildName) -> bool {
+        let unit = unit.as_str();
+        matches!(unit, "feed" | "build-manifest.json") || unit.starts_with("sha256sums")
+    }
+
+    /// Constructs `<arch>/<unit>/<DEPLOY_DIR-relative file>` without flattening directories.
+    ///
+    /// # Errors
+    ///
+    /// Fails for reserved names, noncanonical path segments, or deployment paths
+    /// exceeding 1024 bytes or 32 components.
+    pub fn yocto(arch: &Arch, unit: &MultibuildName, relative: &str) -> Result<Self, StoreError> {
+        let arch = arch.as_str();
+        if !valid_component(arch)
+            || arch == PUBLISHED
+            || arch.chars().any(char::is_control)
+            || !valid_component(unit.as_str())
+            || Self::yocto_unit_reserved(unit)
+            || !valid_yocto_relative(relative)
+        {
+            return Err(StoreError::InvalidPath);
+        }
+        let build_start = arch.len() + unit.as_str().len() + 2;
+        let path = format!("{arch}/{unit}/{relative}");
+        let slash = relative
+            .rfind('/')
+            .map_or(build_start - 1, |index| build_start + index);
+        Ok(Self {
+            path,
+            slash,
+            build_start,
+            format: PublishedFormat::Yocto,
+            kind: PublishedKind::YoctoArtifact,
             build_filename: None,
         })
     }
@@ -218,10 +273,14 @@ impl PublishedPath {
         &self.path[self.slash + 1..]
     }
 
-    pub(super) fn build_filename(&self) -> &str {
-        self.build_filename
+    pub(super) fn build_location(&self) -> (Option<&str>, &str) {
+        let parent =
+            (self.build_start < self.slash).then(|| &self.path[self.build_start..self.slash]);
+        let name = self
+            .build_filename
             .as_deref()
-            .unwrap_or_else(|| self.filename())
+            .unwrap_or_else(|| self.filename());
+        (parent, name)
     }
 
     /// Returns the format that permits this destination.
@@ -245,6 +304,26 @@ impl fmt::Display for PublishedPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+fn valid_yocto_relative(path: &str) -> bool {
+    if path.len() > MAX_YOCTO_RELATIVE_BYTES
+        || matches!(
+            path.split('/').next(),
+            Some("meta" | "logfile" | ".job" | PACKAGE_SUCCESS_JOB | PACKAGE_SUCCESS_TRANSFER)
+        )
+    {
+        return false;
+    }
+    // Match the result-name alphabet accepted by the import protocol.
+    path.split('/').enumerate().all(|(index, component)| {
+        index < MAX_YOCTO_RELATIVE_COMPONENTS
+            && valid_component(component)
+            && component.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'_' | b'+' | b'~' | b'@' | b':' | b'-')
+            })
+    })
 }
 
 fn safe_artifact_basename(filename: &str) -> bool {
