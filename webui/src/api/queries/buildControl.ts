@@ -11,12 +11,6 @@ type Selection = { project: string; packageName: string } & (
   | { action: "wipebinaries"; target?: Target }
 );
 
-const paths = {
-  abortbuild: "/ui-api/v1/projects/{project}/packages/{package}/abortbuild",
-  restartbuild: "/ui-api/v1/projects/{project}/packages/{package}/restartbuild",
-  wipebinaries: "/ui-api/v1/projects/{project}/packages/{package}/wipebinaries",
-} as const;
-
 export function useBuildControl(project: string, packageName: string) {
   return useMutation({
     mutationKey: ["build-control", project, packageName],
@@ -26,13 +20,33 @@ export function useBuildControl(project: string, packageName: string) {
       if (!session.csrf_token)
         throw new Error("Sign in again before changing a build.");
 
-      await api.POST(paths[selection.action], {
+      const options = {
         params: {
           path: { project: selection.project, package: selection.packageName },
           header: { "X-CSRF-Token": session.csrf_token },
         },
         body: selection.target ?? {},
-      });
+      };
+      switch (selection.action) {
+        case "abortbuild":
+          await api.POST(
+            "/ui-api/v1/projects/{project}/packages/{package}/abortbuild",
+            options,
+          );
+          break;
+        case "restartbuild":
+          await api.POST(
+            "/ui-api/v1/projects/{project}/packages/{package}/restartbuild",
+            options,
+          );
+          break;
+        case "wipebinaries":
+          await api.POST(
+            "/ui-api/v1/projects/{project}/packages/{package}/wipebinaries",
+            options,
+          );
+          break;
+      }
     },
     onError(error, selection) {
       invalidatePermissions(
