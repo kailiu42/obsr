@@ -1,0 +1,56 @@
+From: obsr-solv-sys vendor patch
+Subject: [PATCH] repo_rpmdb: free state.rpmhead on repo_add_rpm error returns
+
+headfromfp() allocates or reallocates state->rpmhead before reading the
+header payload, and returns 0 without freeing it on EOF. After a valid
+signature header is read, state.rpmhead also remains allocated across
+main-header validation and reading.
+
+Free state.rpmhead via headfree(state.rpmhead) on both headfromfp()
+failure paths and on the main-header short-read, magic, and bounds-check
+error returns in repo_add_rpm().
+
+diff --git a/ext/repo_rpmdb.c b/ext/repo_rpmdb.c
+index b1776051..5e86943a 100644
+--- a/ext/repo_rpmdb.c
++++ b/ext/repo_rpmdb.c
+@@ -2081,6 +2081,7 @@ repo_add_rpm(Repo *repo, const char *rpm, int flags)
+ 	  solv_chksum_free(leadsigchksumh, 0);
+ 	  solv_chksum_free(chksumh, 0);
+ 	  fclose(fp);
++	  headfree(state.rpmhead);
+ 	  return 0;
+ 	}
+       if ((flags & RPM_ADD_WITH_PKGID) != 0)
+@@ -2158,6 +2159,7 @@ repo_add_rpm(Repo *repo, const char *rpm, int flags)
+       pool_error(pool, -1, "%s: unexpected EOF", rpm);
+       solv_chksum_free(chksumh, 0);
+       fclose(fp);
++      headfree(state.rpmhead);
+       return 0;
+     }
+   if (chksumh)
+@@ -2167,6 +2169,7 @@ repo_add_rpm(Repo *repo, const char *rpm, int flags)
+       pool_error(pool, -1, "%s: bad header", rpm);
+       solv_chksum_free(chksumh, 0);
+       fclose(fp);
++      headfree(state.rpmhead);
+       return 0;
+     }
+   sigcnt = getu32(lead + 8);
+@@ -2176,6 +2179,7 @@ repo_add_rpm(Repo *repo, const char *rpm, int flags)
+       pool_error(pool, -1, "%s: bad header", rpm);
+       solv_chksum_free(chksumh, 0);
+       fclose(fp);
++      headfree(state.rpmhead);
+       return 0;
+     }
+   headerend = headerstart + 16 + sigdsize + sigcnt * 16;
+@@ -2184,6 +2188,7 @@ repo_add_rpm(Repo *repo, const char *rpm, int flags)
+     {
+       solv_chksum_free(chksumh, 0);
+       fclose(fp);
++      headfree(state.rpmhead);
+       return 0;
+     }
+   if (headexists(state.rpmhead, TAG_PATCHESNAME))
