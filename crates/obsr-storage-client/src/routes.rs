@@ -26,6 +26,8 @@ pub const CACHE_PLAN_PATH: &str = "/v1/cache-plan/{domain}/{class}/{*path}";
 pub const BBSERV_PATH: &str = "/v1/bbserv/{domain}/{service}";
 /// Planner read-only access to BitBake hash equivalence.
 pub const PLANNER_BBSERV_PATH: &str = "/v1/planner-bbserv/{domain}/hashequiv";
+/// Planner read-only access to BitBake package revisions.
+pub const PLANNER_PRSERV_PATH: &str = "/v1/planner-bbserv/{domain}/prserv";
 /// Absolute upstream session deadline, in Unix milliseconds, supplied by the planner.
 pub const BBSERV_DEADLINE: &str = "obsr-bbserv-deadline";
 /// HTTP/1.1 Upgrade protocol for a BitBake service session.
