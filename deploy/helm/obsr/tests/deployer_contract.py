@@ -13,7 +13,6 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[4]
 IMAGE_CHECK = REPO_ROOT / "deploy/container/check-image-tags.sh"
 IMAGE_WORKFLOW = REPO_ROOT / ".github/workflows/images.yml"
-CI_CHANGES = REPO_ROOT / ".github/actions/ci-changes/action.yml"
 
 
 def read_target_list(path, pattern):
@@ -411,12 +410,11 @@ class DeployerContract(unittest.TestCase):
         lists = {
             "deployer": read_target_list(common, r"^\s*local -a targets=\(([^)\n]+)\)").split(),
             "publish tags": read_target_list(IMAGE_WORKFLOW, r"^\s*targets=\(([^)\n]+)\)$").split(),
-            "publish matrix": [
+            "image matrix": [
                 target.strip() for target in read_target_list(
-                    IMAGE_WORKFLOW, r"^\s*target: \[([^\]\n]+)\]$",
+                    IMAGE_WORKFLOW, r"^\s*target: &image-targets \[([^\]\n]+)\]$",
                 ).split(",")
             ],
-            "CI changes": json.loads(read_target_list(CI_CHANGES, r"^\s*targets='(\[[^\n]+\])'$")),
         }
         for source, targets in lists.items():
             with self.subTest(source=source):

@@ -1,7 +1,8 @@
 # OBSR service images
 
 Build from the repository root with a running Docker daemon and Buildx, or
-with Podman using Buildah 1.38 or newer. Cold builds need registry and package
+with Podman using Buildah 1.38 or newer. The service image examples target
+Linux amd64, matching CI and GHCR. Cold builds need registry and package
 repository access (Docker Hub, SUSE, Rust, plus npm for `webui`,
 openSUSE:Tools for `worker`, `pod-worker`, and `source-services`, and openSUSE
 Backports for `source-services`). Node.js 24 and pnpm 12.29.0 are installed
@@ -19,18 +20,19 @@ git_commit=$(printf '%.12s' "$revision")
 tag=dev-$git_commit
 for target in admin backend publisher api mcp webui service-runner source-services planner; do
   image=ghcr.io/kailiu42/obsr-$target:$tag
-  docker buildx build --load -f deploy/container/Containerfile \
+  docker buildx build --platform linux/amd64 --load -f deploy/container/Containerfile \
     --build-arg "OBSR_GIT_COMMIT=$git_commit" --target "$target" -t "$image" .
   deploy/container/smoke.sh docker "$image" "obsr-$target"
 done
 
-podman build -f deploy/container/Containerfile --target admin \
+podman build --platform linux/amd64 -f deploy/container/Containerfile --target admin \
   --build-arg "OBSR_GIT_COMMIT=$git_commit" -t "localhost/obsr-admin:$tag" .
 deploy/container/smoke.sh podman "localhost/obsr-admin:$tag" obsr-admin
 ```
 
-Build and smoke-test the worker images separately; they are not part of
-the GHCR publication matrix:
+Build and smoke-test the worker targets separately from the service images.
+The `worker` target is published as a GHCR candidate; `pod-worker` is not
+published by the Images workflow:
 
 ```sh
 for target in worker pod-worker; do
@@ -57,10 +59,10 @@ replace the trusted key digest just to make a build pass. Run the build
 and smoke commands above before submitting the pin update.
 
 The Base images workflow checks the shared worker and `source-services`
-openSUSE:Tools pins daily at 03:47 Asia/Shanghai. It downloads the pinned
-RPMs, source RPMs and repository keys, and reports which files are
-unavailable or no longer match their SHA-256 pins. Run the same check from
-the repository root:
+openSUSE:Tools and Backports pins daily at 03:47 Asia/Shanghai. It downloads
+the pinned `noarch` and `x86_64` binary RPMs, source RPMs and repository
+keys, and reports which files are unavailable or no longer match their
+SHA-256 pins. Run the same check from the repository root:
 
 ```sh
 bash deploy/container/rpm-pins.sh check
@@ -82,7 +84,7 @@ To build and serve only the Web UI locally:
 
 ```sh
 revision=$(git rev-parse HEAD)
-docker buildx build --load -f deploy/container/Containerfile \
+docker buildx build --platform linux/amd64 --load -f deploy/container/Containerfile \
   --build-arg "OBSR_GIT_COMMIT=$(printf '%.12s' "$revision")" \
   --target webui -t obsr-webui:dev .
 bash deploy/container/smoke.sh docker obsr-webui:dev obsr-webui
@@ -166,9 +168,9 @@ the same origin; `obsr-webui` only serves static content.
   labels from the `bci-micro` pin. Plain local builds omit these labels.
 
 The weekly Base images workflow flags a pin only if it differs from the
-registry's current index and, for Linux amd64 or arm64, more than 14 days
-have passed since the first upstream version after the pinned version was
-built. Later rebuilds do not restart the window. The check fails if it
+registry's current index and more than 14 days have passed since the first
+newer Linux amd64 version was built. Later rebuilds do not restart the
+window, and other architectures do not affect it. The check fails if it
 cannot determine a trustworthy build time from the SUSE BCI image labels.
 Running `freshness` locally also requires `skopeo` to list the upstream
 version tags. If a refresh PR is missing, first check the Dependabot job
@@ -192,23 +194,31 @@ For `source-services` updates, use the approved openSUSE:Tools and Backports
 repositories in [`repositories.tsv`](source-services/repositories.tsv).
 Update [`rpms.tsv`](source-services/rpms.tsv) with the matching binary and
 source RPM digests after checking signatures against the pinned project key.
-For architecture-specific packages, pin both amd64 and arm64 builds. Treat
-key rotation as a separate trust decision.
+Pin `noarch` packages where available and use `x86_64` for
+architecture-specific packages. Treat key rotation as a separate trust
+decision.
 
 ## GHCR publication
 
-PRs and manual workflow runs build and smoke-test the service images without
-pushing. Same-repository PRs touching worker/container inputs, manual runs,
-and `main` pushes also publish the `linux/amd64` `worker` image to
-`ghcr.io/kailiu42/obsr-worker` (`:pr-<number>-sha-<commit>` or `:sha-<commit>`)
-and record both its OCI index digest and `linux/amd64` manifest digest for
-fixed-digest QA pulls. A push
-to `main` publishes `ghcr.io/kailiu42/obsr-<name>:sha-<40-character-commit>`.
-A `vX.Y.Z` Git tag publishes `:X.Y.Z` when the Cargo and chart application
-versions agree and none of the version tags already exists. There is no `latest`.
-Each published index includes Linux amd64 and arm64 images, with SBOM and
-build provenance. The workflow summary records the digest for deployment
-with the [chart's image settings](../helm/obsr/README.md).
+PRs do not publish images. For on-demand service image validation, select
+**Actions → Images → Run workflow** and choose the branch to test.
+The run builds and smoke-tests all nine service targets on Linux amd64
+without publishing those images.
+
+Pushes to `main` publish the service images as
+`ghcr.io/kailiu42/obsr-<name>:sha-<40-character-commit>`. A `vX.Y.Z` Git tag
+publishes `:X.Y.Z` when the Cargo and chart application versions agree and
+none of the version tags already exists. There is no `latest`. Each service
+image is published as an OCI index containing one runnable Linux amd64
+manifest, an SBOM, and build provenance. The workflow summary records the
+index digest for deployment with the
+[chart's image settings](../helm/obsr/README.md).
+
+Pushes to `main` and manual runs also publish the Linux amd64 `worker`
+candidate as `ghcr.io/kailiu42/obsr-worker:sha-<40-character-commit>` and
+record both its OCI index digest and Linux amd64 manifest digest for
+fixed-digest QA pulls. There are no new PR-number tags. The architecture
+of published images does not change ARM support for OBS build workloads.
 
 After the first `main` publish, the repository owner must make the GHCR
 packages public if they were created private. This enables anonymous pulls and

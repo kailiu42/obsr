@@ -22,6 +22,7 @@ native-kvm.sh pool artifact WORK LABEL TARGET INSTALL_IMAGE_ID GUEST_RELEASE
 native-kvm.sh pool verify WORK
 
 ORIGIN = project/repository; TARGET = project/repository/package.
+The release and pool workflow covers only x86_64.
 Budget cases use budget_{input,memory,disk,output,files}_{within,over}.
 Use succeeded for within, failed for over, and scheduled for budget_memory_over.
 See e2e/README.md for the isolated pool, authorization and evidence requirements.
@@ -48,11 +49,9 @@ verify_release() {
     att_dir="$work/release"
     mkdir -p -- "$att_dir"
     local -a assets=(SHA256SUMS)
-    local name a
+    local name
     for name in obsr-native-runner obsr-osc obsr-worker; do
-        for a in aarch64 x86_64; do
-            assets+=("$name-$version-$a.tar.gz")
-        done
+        assets+=("$name-$version-x86_64.tar.gz")
     done
     for asset in "${assets[@]}"; do
         [[ -f "$dir/$asset" ]] || die "missing release asset: $dir/$asset"
@@ -333,7 +332,7 @@ pool_artifact() {
     check_target "$target"
     [[ $(status "$target") == succeeded ]] || die "$target is not a successful build"
     image_arch=$(docker image inspect --format '{{.Architecture}}' "$image")
-    [[ $arch:$image_arch == x86_64:amd64 || $arch:$image_arch == aarch64:arm64 ]] ||
+    [[ $image_arch == amd64 ]] ||
         die "installation image architecture $image_arch does not match $arch"
     dir="$work/http"
     listing="$dir/$label-install-binaries.xml"
@@ -368,6 +367,7 @@ pool() {
         [[ -f "$work/release.json" ]] ||
             die 'WORK/release.json is missing; run native-kvm.sh release first'
         arch=$(jq -er '.arch' "$work/expected.json")
+        [[ $arch == x86_64 ]] || die 'pool verification requires an x86_64 lock'
         origin=$(jq -er '.project_b.rpm.repository' "$work/expected.json")
         check_origin "$origin"
         OBSR_QA_KVM_EVIDENCE="$work" OBSR_QA_KVM_XML_DIR="$work/http" \
@@ -379,7 +379,7 @@ pool() {
     [[ ${OBSR_QA_KVM_ISOLATED:-} == 1 && ${OBSR_QA_KVM_API:-} == https://* ]] ||
         die 'run only on an explicitly authorized disposable pool with an HTTPS OBSR_QA_KVM_API'
     arch=$(uname -m)
-    [[ $arch == x86_64 || $arch == aarch64 ]] || die "unsupported native architecture: $arch"
+    [[ $arch == x86_64 ]] || die "pool requires an x86_64 worker host, got: $arch"
     [[ -c /dev/kvm && -c /dev/vhost-vsock ]] || die 'run on the native KVM worker host'
     [[ $wait_seconds =~ ^[1-9][0-9]{0,4}$ ]] || die 'invalid OBSR_QA_KVM_WAIT_SECONDS'
     jq -e --arg arch "$arch" '.version == 2 and .arch == $arch' "$work/expected.json" >/dev/null ||

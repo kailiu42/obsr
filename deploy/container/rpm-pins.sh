@@ -180,7 +180,7 @@ read_source_services() {
       arch=${BASH_REMATCH[10]}
       [[ $repository =~ ^$component$ && ${repositories[$repository]+present} ]] ||
         fail "source-services: unknown repository at rpms.tsv:$line_number"
-      [[ $arch =~ ^(noarch|x86_64|aarch64)$ ]] ||
+      [[ $arch =~ ^(noarch|x86_64)$ ]] ||
         fail "source-services: invalid architecture at rpms.tsv:$line_number"
       [[ $package =~ ^$component$ && $version =~ ^$component$ &&
         $release =~ ^$component$ && $source =~ ^$component\.src\.rpm$ ]] ||

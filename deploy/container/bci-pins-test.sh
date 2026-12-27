@@ -50,11 +50,15 @@ date() {
 
 mock_index() {
   printf '{'
-  if [[ $# == 3 ]]; then
-    printf '"digest":"sha256:%s",' "$3"
+  if [[ -n ${2:-} ]]; then
+    printf '"digest":"sha256:%s",' "$2"
   fi
-  printf '"manifests":[{"platform":{"os":"linux","architecture":"amd64"},"digest":"sha256:%064d"},' "$1"
-  printf '{"platform":{"os":"linux","architecture":"arm64"},"digest":"sha256:%064d"}]}\n' "$2"
+  printf '"manifests":[{"platform":{"os":"linux","architecture":"amd64"},"digest":"sha256:%064d"}' "$1"
+  if [[ ${3:-} == multiarch ]]; then
+    # No config fixture exists for this child; freshness must ignore it.
+    printf ',{"platform":{"os":"linux","architecture":"arm64"},"digest":"sha256:%064d"}' 7
+  fi
+  printf ']}\n'
 }
 
 mock_config() {
@@ -78,33 +82,29 @@ docker() {
   case "$*" in
     "buildx imagetools inspect --format {{json .Manifest}} $base_ref")
       if [[ $registry_base_digest == "$base_digest" ]]; then
-        mock_index 6 7 "$registry_base_digest"
+        mock_index 6 "$registry_base_digest"
       else
-        mock_index 4 5 "$registry_base_digest"
+        mock_index 4 "$registry_base_digest"
       fi
       ;;
     "buildx imagetools inspect --format {{json .Manifest}} $micro_ref")
       if [[ $registry_micro_digest == "$micro_digest" ]]; then
-        mock_index 12 13 "$registry_micro_digest"
+        mock_index 12 "$registry_micro_digest"
       else
-        mock_index 14 15 "$registry_micro_digest"
+        mock_index 14 "$registry_micro_digest"
       fi
       ;;
-    "buildx imagetools inspect --raw $base_repo@sha256:$base_digest") mock_index 6 7 ;;
-    "buildx imagetools inspect --raw $base_repo:16.1-19.10") mock_index 8 7 ;;
-    "buildx imagetools inspect --raw $base_repo:16.1-19.11") mock_index 10 11 ;;
-    "buildx imagetools inspect --raw $base_repo:16.1-19.20") mock_index 4 5 ;;
-    "buildx imagetools inspect --raw $micro_repo@sha256:$micro_digest") mock_index 12 13 ;;
-    "buildx imagetools inspect --raw $micro_repo:16.1-21.5") mock_index 14 15 ;;
-    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$latest_amd64" | \
-    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$latest_arm64")
+    "buildx imagetools inspect --raw $base_repo@sha256:$base_digest") mock_index 6 '' multiarch ;;
+    "buildx imagetools inspect --raw $base_repo:16.1-19.10") mock_index 8 '' multiarch ;;
+    "buildx imagetools inspect --raw $base_repo:16.1-19.11") mock_index 10 ;;
+    "buildx imagetools inspect --raw $base_repo:16.1-19.20") mock_index 4 ;;
+    "buildx imagetools inspect --raw $micro_repo@sha256:$micro_digest") mock_index 12 ;;
+    "buildx imagetools inspect --raw $micro_repo:16.1-21.5") mock_index 14 ;;
+    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$latest_amd64")
       mock_config base 16.1-19.20 2026-01-28T18:00:00Z
       ;;
     "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$pinned_amd64")
       mock_config base "$pinned_version" "$pinned_created"
-      ;;
-    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$pinned_arm64")
-      mock_config base 16.1-19.10 2025-12-02T00:00:00Z
       ;;
     "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$next_amd64")
       mock_config base 16.1-19.10 "$amd64_created"
@@ -112,15 +112,10 @@ docker() {
     "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$later_amd64")
       mock_config base 16.1-19.11 2026-01-27T00:00:00Z
       ;;
-    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$next_arm64")
-      mock_config base 16.1-19.11 "$arm64_created"
-      ;;
-    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_pinned_amd64" | \
-    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_pinned_arm64")
+    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_pinned_amd64")
       mock_config micro 16.1-21.1 2025-12-01T00:00:00Z
       ;;
-    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_next_amd64" | \
-    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_next_arm64")
+    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_next_amd64")
       mock_config micro 16.1-21.5 2026-01-28T00:00:00Z
       ;;
     *) printf 'Unexpected Docker command: %s\n' "$*" >&2; return 2 ;;
@@ -147,23 +142,17 @@ base_ref=$base_repo:16.1
 micro_ref=$micro_repo:16.1
 printf -v registry_base_digest '%064d' 3
 printf -v latest_amd64 '%064d' 4
-printf -v latest_arm64 '%064d' 5
 printf -v pinned_amd64 '%064d' 6
-printf -v pinned_arm64 '%064d' 7
 printf -v next_amd64 '%064d' 8
 printf -v micro_current_digest '%064d' 9
 printf -v later_amd64 '%064d' 10
-printf -v next_arm64 '%064d' 11
 printf -v micro_pinned_amd64 '%064d' 12
-printf -v micro_pinned_arm64 '%064d' 13
 printf -v micro_next_amd64 '%064d' 14
-printf -v micro_next_arm64 '%064d' 15
 export base_repo micro_repo base_ref micro_ref base_digest micro_digest registry_base_digest
-export latest_amd64 latest_arm64 pinned_amd64 pinned_arm64 next_amd64 later_amd64 next_arm64
-export micro_pinned_amd64 micro_pinned_arm64 micro_next_amd64 micro_next_arm64
+export latest_amd64 pinned_amd64 next_amd64 later_amd64 micro_pinned_amd64 micro_next_amd64
 export registry_micro_digest=$micro_digest
 export pinned_version=16.1-19.9 pinned_created=2025-12-01T00:00:00Z
-export amd64_created=2026-01-26T00:00:00Z arm64_created=2026-01-28T00:00:00Z
+export amd64_created=2026-01-26T00:00:00Z
 export base_tags='{"Tags":["16.1-19.20","16.1-19.9.sig","16_1-19.10","16.1-19.11","16.1","16x1-19.10","16.1-19.9","16.1-19.10"]}'
 export docker_failure='' skopeo_failure=0 list_log=$fixture/list-tags
 export -f date mock_index mock_config docker skopeo
@@ -207,10 +196,10 @@ assert_listed() {
 }
 
 assert_overdue() {
-  local arch=$1 version=$2 created=$3 expected
-  expected="::error::$base_ref linux/$arch: pin sha256:$base_digest is behind current index sha256:$registry_base_digest;"
+  local version=$1 created=$2 expected
+  expected="::error::$base_ref linux/amd64: pin sha256:$base_digest is behind current index sha256:$registry_base_digest;"
   expected+=" first newer version $version was built $created (more than 14 days ago)."
-  assert_freshness "only $arch overdue (first newer version $version)" "$expected"
+  assert_freshness "amd64 overdue (first newer version $version)" "$expected"
   if [[ $error != "$expected" ]]; then
     printf 'Expected exactly one freshness error:\n%s\n' "$error" >&2
     exit 1
@@ -229,23 +218,22 @@ assert_listed "$both_listed"
 
 cutoff=2026-01-15T00:00:00.123456789Z
 before_cutoff=2026-01-15T00:00:00.123456788Z
-amd64_created=$cutoff arm64_created=$cutoff assert_freshness 'successors are exactly 14 days old'
-amd64_created=$cutoff arm64_created=$before_cutoff assert_overdue arm64 16.1-19.11 "$before_cutoff"
-amd64_created=$before_cutoff assert_overdue amd64 16.1-19.10 "$before_cutoff"
+amd64_created=$cutoff assert_freshness 'the amd64 successor is exactly 14 days old'
+amd64_created=$before_cutoff assert_overdue 16.1-19.10 "$before_cutoff"
 
 pinned_version='' assert_freshness 'missing pin version label' \
   'Missing linux/amd64 version label' "$base_repo"
 pinned_version=16.1-19.8 assert_freshness 'pin version absent from tags' \
   'No successor tag for linux/amd64 pinned version 16.1-19.8' "$base_repo"
-base_tags='{"Tags":["16.1-19.10","16_1-19.11","16.1-19.9","16x1-19.11","16.1-19.10.sig"]}' \
-  assert_freshness 'only nonliteral or suffixed successor tags for arm64' \
-    'No successor tag for linux/arm64 pinned version 16.1-19.10' "$base_repo"
+base_tags='{"Tags":["16.1-19.9","16_1-19.10","16x1-19.10","16.1-19.10.sig"]}' \
+  assert_freshness 'only nonliteral or suffixed successor tags' \
+    'No successor tag for linux/amd64 pinned version 16.1-19.9' "$base_repo"
 
 pinned_created='' assert_freshness 'missing pin creation label' \
   'Invalid linux/amd64 creation time label' "$base_repo"
 for invalid in '' 'not a timestamp' 2026-02-30T00:00:00Z 2026-01-28T00:00:00+00:00 1970-01-01T00:00:00Z; do
-  arm64_created=$invalid assert_freshness "invalid arm64 successor creation label: ${invalid:-missing}" \
-    'Invalid linux/arm64 creation time label' "$base_repo"
+  amd64_created=$invalid assert_freshness "invalid amd64 successor creation label: ${invalid:-missing}" \
+    'Invalid linux/amd64 creation time label' "$base_repo"
 done
 pinned_created=1970-01-01T00:00:00Z assert_freshness 'epoch pin creation label' \
   'Invalid linux/amd64 creation time label' "$base_repo"

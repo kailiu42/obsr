@@ -259,12 +259,11 @@ class ReleaseTest(unittest.TestCase):
 
     def build_release(self):
         self.build()
-        self.build(ARM)
         self.args.mode = "release"
         return self.checksums()
 
-    def rewrite_tar(self, name, transform, arch=ARCH):
-        path = self.assets / asset_name(name, arch)
+    def rewrite_tar(self, name, transform):
+        path = self.assets / asset_name(name)
         with tarfile.open(path, "r:gz") as archive:
             entries = [(member, archive.extractfile(member).read() if member.isfile() else b"")
                        for member in archive]
@@ -273,7 +272,7 @@ class ReleaseTest(unittest.TestCase):
             for member, data in transform(entries):
                 archive.addfile(member, io.BytesIO(data) if member.isfile() else None)
 
-    def edit_manifest(self, component, edit, arch=ARCH):
+    def edit_manifest(self, component, edit):
         def transform(entries):
             for member, data in entries:
                 if member.name.endswith("/MANIFEST.json"):
@@ -282,7 +281,7 @@ class ReleaseTest(unittest.TestCase):
                     data = encode(value)
                     member.size = len(data)
                 yield member, data
-        self.rewrite_tar(component, transform, arch)
+        self.rewrite_tar(component, transform)
 
     def test_cli_package_contract_and_byte_reproducibility(self):
         inputs = self.inputs()
@@ -341,22 +340,26 @@ class ReleaseTest(unittest.TestCase):
                 self.assertEqual(command[command.index(flag) + 1], expected)
             self.assertIn("--deny-self-hosted-runners", command)
 
-    def test_inventory_rejects_missing_arch_missing_osc_and_unknown_assets(self):
+    def test_release_inventory_rejects_a_missing_package(self):
         self.build_release()
-        arm_assets = sorted(self.assets.glob(f"*-{ARM}.tar.gz"))
-        for path in arm_assets:
-            path.rename(self.temp / path.name)
-        with self.assertRaisesRegex(ValueError, "inventory mismatch.*aarch64"):
-            verify.verify(self.args)
-        for path in arm_assets:
-            (self.temp / path.name).rename(path)
         osc = self.assets / asset_name("obsr-osc")
-        osc.rename(self.temp / osc.name)
-        with self.assertRaisesRegex(ValueError, "inventory mismatch.*obsr-osc"):
+        osc.unlink()
+        with self.assertRaisesRegex(ValueError, "missing:.*obsr-osc"):
             verify.verify(self.args)
-        (self.temp / osc.name).rename(osc)
-        self.write(self.assets, "extra.tar.gz", b"unexpected")
-        with self.assertRaisesRegex(ValueError, "unexpected.*extra"):
+
+    def test_release_inventory_rejects_an_extra_hidden_asset(self):
+        self.build_release()
+        self.write(self.assets, ".extra.tar.gz", b"unexpected")
+        with self.assertRaisesRegex(ValueError, r"unexpected:.*\.extra"):
+            verify.verify(self.args)
+
+    def test_arm_packages_verify_locally_but_are_not_a_release(self):
+        self.build(ARM)
+        self.args.arch = ARM
+        verify.verify(self.args)
+        self.args.mode = "release"
+        self.checksums()
+        with self.assertRaisesRegex(ValueError, "missing:.*x86_64.*unexpected:.*aarch64"):
             verify.verify(self.args)
 
     def test_duplicate_package_name_never_overwrites_existing_archive(self):
@@ -394,13 +397,13 @@ class ReleaseTest(unittest.TestCase):
 
     def test_mixed_manifests(self):
         self.build_release()
-        path = self.assets / asset_name("obsr-osc", ARM)
+        path = self.assets / asset_name("obsr-osc")
         original = path.read_bytes()
-        for field, value in (("version", "1.2.4"), ("commit", OTHER_COMMIT), ("arch", ARCH),
+        for field, value in (("version", "1.2.4"), ("commit", OTHER_COMMIT), ("arch", ARM),
                              ("tag", "v1.2.4"), ("repo", "other/repo"), ("files", {})):
             with self.subTest(field=field):
                 path.write_bytes(original)
-                self.edit_manifest("obsr-osc", lambda m: m.update({field: value}), ARM)
+                self.edit_manifest("obsr-osc", lambda m: m.update({field: value}))
                 self.checksums()
                 with self.assertRaisesRegex(ValueError, "MANIFEST.json identity or file"):
                     verify.verify(self.args)
@@ -559,7 +562,9 @@ class ReleaseTest(unittest.TestCase):
                     verify.verify_statement(altered, self.args, subjects)
         for change in (
             lambda s: s.pop(),
-            lambda s: s[0].update(name="not-a-release-asset"),
+            lambda s: s.append({"name": asset_name("obsr-osc", ARM),
+                                "digest": {"sha256": "0" * 64}}),
+            lambda s: s[0].update(name=asset_name("obsr-osc", ARM)),
             lambda s: s[0].update(name=s[1]["name"], digest=s[1]["digest"]),
             lambda s: s[0].update(digest={"sha256": "0" * 64}),
         ):

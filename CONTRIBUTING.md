@@ -79,8 +79,9 @@ the values schema and the render matrix in step with any new values.
 Run the [kind smoke checks](deploy/kind/) separately; the PR CI job does not
 start a cluster.
 
-For changes under `deploy/container/`, build and smoke-test all three image
-targets using the [service image commands](deploy/container/README.md).
+For changes under `deploy/container/`, use the
+[service image commands](deploy/container/README.md) or manually run the
+**Images** workflow to build all nine smoke-test targets on Linux `amd64`.
 
 For protobuf changes, use Buf 1.76.0 and run `buf lint crates/obsr-proto` and
 `buf format --diff --exit-code crates/obsr-proto`. CI checks compatibility
@@ -90,9 +91,9 @@ when evolving an existing schema.
 
 ## CI path conditions
 
-On PRs, the CI and Images workflows use `cargo xtask ci-changes` to select
-jobs and image smoke targets. The `changes` job summary shows the selection
-and the first matching path for each selected check or target. The required
+On PRs, the CI workflow uses `cargo xtask ci-changes` to select jobs. The
+`changes` job summary shows the selection and the first matching path for
+each selected check. The required
 checks are `fmt`, `clippy`, `test`, `arch`, `deny`, `dco`, `sqlx-offline`,
 `webui`, `kani`, and `fuzz-smoke`.
 
@@ -111,9 +112,7 @@ dev dependencies of the crates listed in `verify-plan.kani.pr`.
 
 | Runs | Changed inputs |
 | --- | --- |
-| All conditional jobs and all image targets | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, or any path under `crates/` that no longer maps to a workspace member |
-| All image targets | Any member's `Cargo.toml`, `build/**`, `.sqlx/**`, `deploy/container/**`, `.dockerignore`, `LICENSE`, `.github/actions/build-image/**`, or `.github/workflows/images.yml` |
-| A specific image target | Its package's dependency closure: `admin` → `obsr-admin`, `backend` → `obsr-backend-server`, `api` → `obsr-api`, `webui` → `obsr-webui`. Changes to `webui/**` select `webui` only. |
+| All conditional jobs | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, or any path under `crates/` that no longer maps to a workspace member |
 | `helm` | `deploy/helm/**`, `deploy/kind/**`, `deploy/container/*.sh`, or the `obsr-admin` dependency closure |
 | `proto` | `crates/obsr-proto/**` |
 | `kani` | Dependency closures of the crates in `verify-plan.kani.pr`, or `.github/actions/setup-kani/**` |
@@ -127,9 +126,16 @@ across the full plan; the plan fails if that would give any target less than 20s
 
 The filters fail open: if `changes` fails or is skipped, eligible jobs run
 without path filtering. CI runs all four conditional jobs on pushes to
-`main`, nightly runs, and manual runs. Manual Images runs smoke-test all
-four targets; pushes to `main` build and smoke-test all targets as part of
-publication instead.
+`main`, nightly runs, and manual runs. A new commit cancels superseded PR
+runs in both **CI** and **Base images**.
+
+**Images**, **Release packages**, **Verify**, and **Solver compatibility**
+do not run automatically on PRs. Image publication runs on `main` pushes
+and version tags. **Release packages** can be run manually on a branch to
+verify `x86_64` archives without publishing. **Verify** runs Loom, Quint,
+and MBT for relevant changes on `main` or on demand. **Solver compatibility**
+runs its differential check and long reader fuzz test nightly; run it
+manually for the sanitizer and short fuzz jobs.
 
 To preview the selection locally, pass NUL-separated paths from the
 repository root:
