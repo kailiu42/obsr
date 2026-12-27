@@ -1116,6 +1116,106 @@ async fn fetch_source_requires_the_current_plan_artifact_for_the_exact_context()
 }
 
 #[tokio::test]
+async fn fetch_success_since_plan_requires_another_matching_completed_fetch() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context_id = context(pool, &target).await;
+    let first_plan = install(pool, &epoch, &target, context_id, "a").await;
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !tasks::fetch_succeeded_since_plan(&mut conn, first_plan, -1)
+            .await
+            .unwrap(),
+        "no fetch has run",
+    );
+
+    let output = json!({});
+    let mut tx = pool.begin().await.unwrap();
+    let early = claim_fetch(&mut tx, context_id).await;
+    tasks::complete(&mut tx, early, Completion::Succeeded(&output))
+        .await
+        .unwrap();
+    let current = claim_fetch(&mut tx, context_id).await;
+    tx.commit().await.unwrap();
+
+    let plan = install(pool, &epoch, &target, context_id, "b").await;
+    assert!(
+        !tasks::fetch_succeeded_since_plan(&mut conn, plan, current.task_id)
+            .await
+            .unwrap(),
+        "the only successful fetch completed before this plan was installed",
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let other_context = tasks::store_context(&mut tx, &target, &digest("e"), &json!({"config": 4}))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let other_target = context(pool, &other_arch(&target)).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    for id in [other_context, other_target] {
+        let lease = claim_fetch(&mut tx, id).await;
+        tasks::complete(&mut tx, lease, Completion::Succeeded(&output))
+            .await
+            .unwrap();
+    }
+    let failed = claim_fetch(&mut tx, context_id).await;
+    tasks::complete(&mut tx, failed, Completion::Failed(&output))
+        .await
+        .unwrap();
+    let running = claim_fetch(&mut tx, context_id).await;
+    tx.commit().await.unwrap();
+    assert!(
+        !tasks::fetch_succeeded_since_plan(&mut conn, plan, current.task_id)
+            .await
+            .unwrap(),
+        "other contexts and targets, failed fetches, and running fetches do not count",
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    tasks::complete(&mut tx, current, Completion::Succeeded(&output))
+        .await
+        .unwrap();
+    assert!(
+        tasks::fetch_succeeded_since_plan(&mut tx, plan, running.task_id)
+            .await
+            .unwrap(),
+        "completion after installation counts even for a task enqueued earlier",
+    );
+    sqlx::query(
+        "UPDATE yocto_tasks SET updated_at = (SELECT created_at FROM yocto_plans WHERE id = $1)
+         WHERE id = $2",
+    )
+    .bind(plan)
+    .bind(current.task_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assert!(
+        !tasks::fetch_succeeded_since_plan(&mut conn, plan, current.task_id)
+            .await
+            .unwrap(),
+        "a task's own success does not count",
+    );
+    assert!(
+        tasks::fetch_succeeded_since_plan(&mut conn, plan, running.task_id)
+            .await
+            .unwrap(),
+        "completion exactly at installation also counts",
+    );
+    assert!(
+        !tasks::fetch_succeeded_since_plan(&mut conn, -1, running.task_id)
+            .await
+            .unwrap(),
+        "an unknown plan does not match a successful fetch",
+    );
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn retained_blobs_pages_distinct_pairs_in_requested_domains() {
     let (fixture, root_target, epoch) = setup().await;
     let pool = fixture.db().pool();
@@ -1389,6 +1489,15 @@ async fn claim(tx: &mut PgTransaction<'_>, kind: TaskKind) -> LeasedTask {
         .expect("claim a task from the Planner queue")
         .pop()
         .expect("one pending Planner task")
+}
+
+async fn claim_fetch(tx: &mut PgTransaction<'_>, context_id: i64) -> TaskLease {
+    let id = tasks::enqueue(tx, TaskKind::Fetch, context_id, attempts(1))
+        .await
+        .expect("enqueue a fetch for the test context");
+    let lease = claim(tx, TaskKind::Fetch).await.lease;
+    assert_eq!(lease.task_id, id);
+    lease
 }
 
 async fn expire(tx: &mut PgTransaction<'_>, lease: TaskLease) {

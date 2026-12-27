@@ -479,6 +479,35 @@ pub async fn latest_fetch(
     .transpose()
 }
 
+/// Reports whether another fetch for the plan's exact context and target
+/// succeeded at or after the plan was installed.
+///
+/// Returns `false` for an unknown plan. This is an unlocked snapshot.
+///
+/// # Errors
+///
+/// Returns a database error if PostgreSQL cannot read the plan or fetch tasks.
+pub async fn fetch_succeeded_since_plan(
+    conn: &mut PgConnection,
+    plan_id: i64,
+    current_task_id: i64,
+) -> Result<bool, TaskError> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM yocto_plans p
+             JOIN yocto_tasks t
+               ON t.repository_id = p.repository_id AND t.arch = p.arch
+              AND t.context_id = p.context_id
+             WHERE p.id = $1 AND t.kind = 'fetch' AND t.state = 'succeeded'
+               AND t.id <> $2 AND t.updated_at >= p.created_at
+         )",
+    )
+    .bind(plan_id)
+    .bind(current_task_id)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Requeues expired claims or cancels exhausted tasks using the database clock.
 ///
 /// Returns the number of claims reaped. A cancelled plan can be replaced by
