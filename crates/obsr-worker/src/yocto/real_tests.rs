@@ -24,7 +24,7 @@ use anyhow::{Context as _, Result, ensure};
 use obsr_proto::{
     capability::CapabilityToken,
     worker::v1::{
-        CancelMode, JobOutcome, ResourceGrant, ResourceVector, YoctoBitbakeSnapshot,
+        CancelMode, JobOutcome, JobProgress, ResourceGrant, ResourceVector, YoctoBitbakeSnapshot,
         YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease,
         YoctoTask,
     },
@@ -36,7 +36,7 @@ use super::{
     Backend, Channels, Kvm, Mount, Podman, Release, Run, RunResult, cache, request, results,
     virtiofsd, workspace,
 };
-use crate::{cgroup::Cgroups, executor::VmType};
+use crate::{cgroup::Cgroups, executor::VmType, slot::test_progress};
 
 #[path = "real_tests_cache.rs"]
 mod cache_fixture;
@@ -207,12 +207,17 @@ impl Suite<'_> {
             &mut task,
             &[("obsr-deploy", "deploy"), ("obsr-worker-probe", "probe")],
         );
-        let (cold, run) = self.run(root, &task, false).await?;
+        let (cold, run, progress) = self.run(root, &task, false).await?;
         let expected = collected_deploy(&task, &cold, &run).await?;
         let log = build_log(&cold)?;
         ensure!(
             log.contains("do_deploy: Succeeded") && !log.contains("do_deploy_setscene: Succeeded"),
             "cold attempt did not execute the deployment task locally:\n{log}"
+        );
+        let (hits, queries) = check_sstate_progress(&progress, &log).context("cold progress")?;
+        ensure!(
+            hits == 0 && queries > 0,
+            "cold attempt should measure misses but no hits, got ({hits}, {queries})"
         );
         cache::writeback(
             &self.cache.client,
@@ -231,7 +236,7 @@ impl Suite<'_> {
         workspace::cleanup(cold.path())?;
 
         targets(&mut task, &[("obsr-worker-probe", "wait")]);
-        let (cancelled, run) = self.run(root, &task, true).await?;
+        let (cancelled, run, _) = self.run(root, &task, true).await?;
         ensure!(
             run.cancelled && run.outcome == JobOutcome::Failed && run.stdout.is_empty(),
             "running attempt did not terminate as a cancelled job"
@@ -239,7 +244,7 @@ impl Suite<'_> {
         workspace::cleanup(cancelled.path())?;
 
         targets(&mut task, &[("obsr-deploy", "deploy")]);
-        let (warm, run) = self.run(root, &task, false).await?;
+        let (warm, run, progress) = self.run(root, &task, false).await?;
         let restored = collected_deploy(&task, &warm, &run).await?;
         ensure!(
             restored == expected,
@@ -249,6 +254,12 @@ impl Suite<'_> {
         ensure!(
             self.cache.deploy_hits() > 0 && log.contains("do_deploy_setscene: Succeeded"),
             "warm attempt did not restore deployment through the worker's sstate relay:\n{log}"
+        );
+        // Cold queries must not carry over: compare only to this attempt's native summary.
+        let (hits, queries) = check_sstate_progress(&progress, &log).context("warm progress")?;
+        ensure!(
+            hits > 0,
+            "warm attempt should measure restored sstate, got ({hits}, {queries})"
         );
         ensure!(
             self.cache.download_reads() == 1,
@@ -263,7 +274,7 @@ impl Suite<'_> {
         root: &Path,
         task: &YoctoTask,
         cancel: bool,
-    ) -> Result<(TempDir, RunResult)> {
+    ) -> Result<(TempDir, RunResult, Vec<JobProgress>)> {
         let dir = tempfile::tempdir_in(root)?;
         fs::File::create_new(dir.path().join(".obsr-yocto"))?;
         fs::File::create_new(dir.path().join(".build.log"))?;
@@ -326,7 +337,7 @@ impl Suite<'_> {
         ensure!(services.remove("prserv").is_some());
         let request = serde_json::to_vec(&json)?;
         let (stop, receiver) = watch::channel(CancelMode::Unspecified);
-        let progress = cache::bind(&sockets, "progress")?;
+        let listener = cache::bind(&sockets, "progress")?;
         let memory = MEMORY_LIMIT
             + if channels.is_some() {
                 super::KVM_MEMORY_OVERHEAD
@@ -355,30 +366,46 @@ impl Suite<'_> {
             channels.as_ref(),
             receiver,
         );
-        let (result, ready) = if cancel {
-            let ready = async {
-                let found = time::timeout(JOB_TIMEOUT, async {
-                    while let Ok((mut stream, _)) = progress.accept().await {
-                        let mut value = [0; 12];
-                        if stream.read_exact(&mut value).await.is_ok() && &value == b"cancel-ready"
-                        {
-                            return true;
-                        }
-                    }
-                    false
-                })
-                .await
-                .unwrap_or(false);
-                stop.send_replace(CancelMode::Kill);
-                found
-            };
+        let mut observed = Vec::new();
+        let (result, ready) = {
             tokio::pin!(run);
-            tokio::select! {
-                result = &mut run => (result, false),
-                ready = ready => (run.await, ready),
+            if cancel {
+                let ready = async {
+                    let found = time::timeout(JOB_TIMEOUT, async {
+                        while let Ok((mut stream, _)) = listener.accept().await {
+                            let mut value = [0; 12];
+                            if stream.read_exact(&mut value).await.is_ok()
+                                && &value == b"cancel-ready"
+                            {
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                    .await
+                    .unwrap_or(false);
+                    stop.send_replace(CancelMode::Kill);
+                    found
+                };
+                tokio::select! {
+                    result = &mut run => (result, false),
+                    ready = ready => (run.await, ready),
+                }
+            } else {
+                let (progress, _lease, _cancel, mut updates) = test_progress(&task.units);
+                let relay = super::report_progress(listener, &task.units, progress);
+                tokio::pin!(relay);
+                let mut relay_running = true;
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        Some(update) = updates.recv() => observed.push(update.body),
+                        result = &mut run => break result,
+                        () = &mut relay, if relay_running => relay_running = false,
+                    }
+                };
+                (result, true)
             }
-        } else {
-            (run.await, true)
         };
         let cleanup = group.cleanup(KILL_GRACE).await;
         drop(relays);
@@ -395,7 +422,7 @@ impl Suite<'_> {
         let result = result.with_context(|| {
             format!("executor failed:\n{}", build_log(&dir).unwrap_or_default())
         })?;
-        Ok((dir, result))
+        Ok((dir, result, observed))
     }
 }
 
@@ -418,6 +445,57 @@ fn mount(src: &Path, dst: &str, readonly: bool) -> Mount {
 fn build_log(dir: &TempDir) -> Result<String> {
     let bytes = fs::read(dir.path().join(".build.log"))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn native_sstate_totals(log: &str) -> Result<(u64, u64)> {
+    let (mut hits, mut queries) = (0, 0);
+    let mut measured = false;
+    for line in log.lines() {
+        let Some((_, summary)) = line.split_once("Sstate summary:") else {
+            continue;
+        };
+        let mut fields = summary.split_ascii_whitespace();
+        let mut count = |label| -> Result<u64> {
+            ensure!(fields.next() == Some(label), "missing {label} in {line}");
+            fields
+                .next()
+                .and_then(|value| value.parse().ok())
+                .with_context(|| format!("invalid {label} count in {line}"))
+        };
+        queries += count("Wanted")?;
+        hits += count("Local")? + count("Mirrors")?;
+        measured = true;
+    }
+    ensure!(measured, "missing native BitBake sstate summary:\n{log}");
+    Ok((hits, queries))
+}
+
+fn check_sstate_progress(progress: &[JobProgress], log: &str) -> Result<(u64, u64)> {
+    let expected = native_sstate_totals(log)?;
+    let mut measured = None;
+    for update in progress {
+        match (update.sstate_hits, update.sstate_queries) {
+            (Some(hits), Some(queries)) => {
+                ensure!(hits <= queries, "sstate hits exceed queries: {update:?}");
+                if let Some((previous_hits, previous_queries)) = measured {
+                    ensure!(
+                        hits >= previous_hits && queries >= previous_queries,
+                        "sstate totals regressed from ({previous_hits}, {previous_queries}): {update:?}"
+                    );
+                }
+                measured = Some((hits, queries));
+            }
+            (None, None) => {
+                ensure!(measured.is_none(), "measured sstate totals disappeared");
+            }
+            _ => anyhow::bail!("partial sstate counters: {update:?}"),
+        }
+    }
+    ensure!(
+        measured == Some(expected),
+        "native sstate counts {expected:?} did not match progress before backend exit: {progress:?}\n{log}"
+    );
+    Ok(expected)
 }
 
 async fn collected_deploy(

@@ -33,6 +33,12 @@ pub(super) struct ProgressUpdate {
     pub body: JobProgress,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SstateCounts {
+    pub(crate) hits: u64,
+    pub(crate) queries: u64,
+}
+
 pub(crate) struct Progress {
     slot: u32,
     job_id: u64,
@@ -44,7 +50,13 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    pub(crate) fn report(&self, unit: &str, completed: u64, total: u64) {
+    pub(crate) fn report(
+        &self,
+        unit: &str,
+        completed: u64,
+        total: u64,
+        sstate: Option<SstateCounts>,
+    ) {
         let Some(lease) = *self.lease.borrow() else {
             return;
         };
@@ -66,11 +78,46 @@ impl Progress {
                     unit: unit.to_owned(),
                     completed,
                     total,
+                    sstate_hits: sstate.map(|counts| counts.hits),
+                    sstate_queries: sstate.map(|counts| counts.queries),
                     ..Default::default()
                 },
             });
         }
     }
+}
+
+#[cfg(test)]
+pub(super) type ProgressFixture = (
+    Progress,
+    watch::Sender<Option<LeaseConnection>>,
+    watch::Sender<CancelMode>,
+    mpsc::Receiver<ProgressUpdate>,
+);
+
+#[cfg(test)]
+pub(super) fn test_progress(units: &[String]) -> ProgressFixture {
+    let (lease, lease_rx) = watch::channel(Some(LeaseConnection {
+        id: 1,
+        revision: YOCTO_PROTOCOL_REVISION,
+        deadline: Instant::now() + Duration::from_secs(600),
+    }));
+    let (cancel, cancel_rx) = watch::channel(CancelMode::Unspecified);
+    let (updates, incoming) = mpsc::channel(1);
+    (
+        Progress {
+            slot: 0,
+            job_id: 1,
+            attempt: 1,
+            units: units.to_vec(),
+            lease: lease_rx,
+            cancel: cancel_rx,
+            updates,
+        },
+        lease,
+        cancel,
+        incoming,
+    )
 }
 
 pub(crate) struct Handle {
