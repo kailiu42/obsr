@@ -2051,6 +2051,8 @@ mod tests {
                 unit: unit.to_owned(),
                 completed: 1,
                 total: 2,
+                sstate_hits: Some(7),
+                sstate_queries: Some(10),
                 ..Default::default()
             },
         }
@@ -2114,6 +2116,15 @@ mod tests {
         assert_eq!(
             Pin::new(&mut requests).poll_next(cx),
             expected(GENERATION + 1, "resumed", 1)
+        );
+
+        slots.progress(sink, sample(GENERATION + 1, "backlogged"));
+        slots.progress(sink, sample(GENERATION + 1, "dropped-again"));
+        slots.finished(0, finished(true));
+        slots.report(&outbox)?;
+        assert_eq!(
+            Pin::new(&mut requests).poll_next(cx),
+            Poll::Ready(Some(request(Outgoing::JobFinished(finished(true)))))
         );
         Ok(())
     }
