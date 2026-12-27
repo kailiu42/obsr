@@ -179,6 +179,49 @@ fn package_version(value: &str, format: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+    use sha2::{Digest as _, Sha256};
+    use std::{fs, path::Path, process::Command};
+
+    #[test]
+    fn verified_native_index_digest_is_accepted_by_replay() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let index = dir.path().join("index");
+        let verifier =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("e2e/yocto/release/upgrade-index.sh");
+        for (format, contents) in [
+            ("rpm", "<repomd/>"),
+            ("ipk", "Package: obsr-precise-leaf\n"),
+        ] {
+            fs::write(&index, contents)?;
+            let expected = crate::checksum::lowercase_hex(&Sha256::digest(contents));
+            let observe = |pin: &str| {
+                Command::new("sh")
+                    .args([
+                        "-c",
+                        ". \"$1\"; verified_index_sha256 \"$2\" \"$3\"",
+                        "guest",
+                    ])
+                    .arg(&verifier)
+                    .arg(&index)
+                    .arg(pin)
+                    .output()
+            };
+            let output = observe(&expected)?;
+            assert!(output.status.success());
+            let mut upgrade = capture();
+            upgrade.format = format.into();
+            upgrade.feed_index_sha256 = String::from_utf8(output.stdout)?
+                .strip_suffix('\n')
+                .context("expected exactly one digest line from the guest")?
+                .to_owned();
+            assert_eq!(upgrade.feed_index_sha256, expected);
+            upgrade.verify(format, "x86_64")?;
+            let mismatch = observe(&"0".repeat(64))?;
+            assert!(!mismatch.status.success() && mismatch.stdout.is_empty());
+        }
+        Ok(())
+    }
 
     fn capture() -> Upgrade {
         let boot_id = "409bf798-6725-45da-a528-e61e8312a256";

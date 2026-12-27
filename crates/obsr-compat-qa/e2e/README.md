@@ -1547,6 +1547,11 @@ and an authenticated `obsr-osc`. Its module docstring defines the settings
 and two adapter callbacks: `attempt_collector` returns complete actual worker
 logs and task starts, and `pre_change` confirms the signed baseline and gets
 the sampler running before the collector pushes the changed Git commit.
+The browser must find the composition from the Layer page and open its
+leaf details. Separate pages track leaf and image progress even when the
+build-unit table paginates them differently. The installed plan generation
+may be newer than the CLI request receipt, but must describe the submitted
+Git commit and match the build attempts.
 
 During release, sample the public current tree while the new closure is
 incomplete and across the actual switch. Record both publication reads
@@ -1562,6 +1567,7 @@ either `rpm`/`rpmkeys` with Python RPM bindings or `ar`/`opkg`):
 python3 "$HELPERS/publication.py" snapshot "$PRIVATE_ARCH_ROOT" \
   --generation "$SNAPSHOT_SERIAL" --composition "$PROJECT" --repository "$REPO" \
   --arch "$ARCH" --layer "$LAYER" --image "$DISK_REL_PATH" --sdk "$SDK_REL_PATH" \
+  --rootfs-manifest "$BITBAKE_IMAGE_MANIFEST" \
   --format "$FORMAT" --key "$KEY" --fingerprint "$PIN" > release.json
 python3 "$HELPERS/publication.py" sample "$CURRENT_ARCH_URL" --phase before_closure \
   --format "$FORMAT" --key "$KEY" --fingerprint "$PIN" > sample.json
@@ -1570,7 +1576,14 @@ python3 "$HELPERS/publication.py" assemble baseline.json new.json sample-*.json 
 ```
 
 Download each terminal snapshot from the real publication service into
-private scratch. `KEY` and `PIN` come from trusted lab configuration before
+private scratch. Separately retain the BitBake `IMAGE_MANIFEST` (the concrete
+`.manifest` paired with the selected `.ext4`) from each successful image
+attempt before the deploy directory can be reused. The driver must associate
+it with the signed image origin using worker attempt records. Do not use a
+publisher-generated manifest, a mutable deploy symlink, or a planner package
+list as this independent input. The snapshot and replay use the rootfs
+inventory to detect a runtime package missing from both the feed and its
+index. `KEY` and `PIN` come from trusted lab configuration before
 the test, not from the served manifest. Keep taking `sample` observations
 while the publisher changes the live pointer (`switching`), and again after
 the new feed is confirmed (`after_switch`). Use actual status/attempt

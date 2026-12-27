@@ -23,6 +23,8 @@ from xml.etree import ElementTree as XML
 MANIFEST = "build-manifest.json"
 CHECKSUMS = "sha256sums"
 SIGNATURE = "sha256sums.asc"
+LEAF = "obsr-precise-leaf"
+ESSENTIAL = (LEAF, "obsr-release-trust", "dropbear", "packagegroup-core-ssh-dropbear")
 METADATA_LIMIT = 128 * 1024 * 1024
 FILE_LIMIT = 64 * 1024 * 1024 * 1024
 CHUNK = 1024 * 1024
@@ -400,6 +402,68 @@ def ipk_index(tree, trust, arch, feed, index_members):
     return index, proof, packages
 
 
+def runtime_package(format_name, arch, name):
+    return not name.endswith(("-dbg", "-src")) and not (
+        format_name == "rpm" and (arch in ("src", "nosrc") or name == "gpg-pubkey")
+    )
+
+
+def require_packages(expected, actual, message):
+    missing = min((identity for identity in expected if identity not in actual), default=None)
+    if missing is not None:
+        arch, name = missing
+        raise ValueError(f"{message}: {arch}/{name}")
+
+
+def verify_rootfs(contents, identities, format_name):
+    require(
+        len(contents) <= CHUNK and re.fullmatch(r"[ -~\n\r\t]+", contents),
+        "invalid BitBake image manifest text",
+    )
+    installed = set()
+    for line in contents.removesuffix("\n").split("\n"):
+        fields = line.split()
+        require(len(fields) == 3, "expected name, architecture and version in BitBake image manifest")
+        name, arch, _version = fields
+        require(
+            all(re.fullmatch(r"[A-Za-z0-9+._-]+", token) for token in (name, arch)),
+            "invalid package identity in BitBake image manifest",
+        )
+        if not runtime_package(format_name, arch, name):
+            continue
+        # OE's RPM writer maps all -> noarch and replaces hyphens in
+        # PACKAGE_ARCH. IPK uses the Architecture control field verbatim.
+        if format_name == "rpm":
+            arch = "noarch" if arch == "all" else arch.replace("-", "_")
+        require((arch, name) not in installed, f"duplicate image package: {arch}/{name}")
+        installed.add((arch, name))
+    names = {name for _, name in installed}
+    managers = ("dnf", "rpm") if format_name == "rpm" else ("opkg", "gnupg-gpg")
+    for name in (*ESSENTIAL, *managers):
+        require(name in names, f"BitBake image manifest omitted essential package: {name}")
+    require(
+        "kernel-image" in names or any(re.match(r"kernel-image-[0-9]", name) for name in names),
+        "BitBake image manifest omitted essential package: kernel-image",
+    )
+    require_packages(installed, identities, "feed omitted a package installed in the BitBake image")
+    return installed
+
+
+def rootfs_capture(tree, image, path):
+    # The lab driver supplies the real, versioned manifest from this image
+    # attempt, independently of the publisher's download and feed inventory.
+    basename = image.rsplit("/", 1)[-1]
+    require(
+        basename.endswith(".ext4") and path.name == basename.removesuffix(".ext4") + ".manifest"
+        and not path.is_symlink() and path.is_file(),
+        "BitBake image manifest is not the versioned companion of the selected ext4",
+    )
+    require(not path.resolve().is_relative_to(tree), "BitBake image manifest came from the publication download")
+    with path.open("rb") as stream:
+        contents = bounded(stream, CHUNK).decode("ascii")
+    return dict(image_path=image, manifest_name=path.name, contents=contents)
+
+
 def snapshot(args, trust):
     tree = args.root.resolve()
     require(tree.is_dir(), "private architecture download root is missing")
@@ -452,14 +516,17 @@ def snapshot(args, trust):
     require(
         paths.keys() == {path for path in files if path.endswith(suffix)}
         and {arch for arch, _ in identities} == indexes.keys()
-        and sum(name == "obsr-precise-leaf" for _, name in identities) == 1,
-        "native index does not cover the runtime closure including the fixture package",
+        and sum(name == LEAF for _, name in identities) == 1
+        and all(runtime_package(args.format, arch, name) for arch, name in identities),
+        "native index does not cover the published runtime packages including the fixture leaf",
     )
+    rootfs = rootfs_capture(tree, args.image, args.rootfs_manifest)
+    verify_rootfs(rootfs["contents"], identities, args.format)
     return dict(
         generation=args.generation, composition=args.composition, repository=args.repository,
         arch=component(args.arch), release=release, layer_project=args.layer, source_commit=source_commit,
         image_sha256=inventory[args.image]["sha256"], sdk_sha256=inventory[args.sdk]["sha256"],
-        image_origin=image_origin, sdk_origin=sdk_origin, packages=packages, indexes=indexes,
+        image_origin=image_origin, sdk_origin=sdk_origin, rootfs=rootfs, packages=packages, indexes=indexes,
         feed_generation=feed["generation"], manifest_sha256=inventory[MANIFEST]["sha256"],
         manifest_signature=manifest_signature, inventory=inventory, checksums=checksums,
         artifacts=artifacts, feed_files=files, index_signatures=signatures, index_members=members,
@@ -468,6 +535,11 @@ def snapshot(args, trust):
 
 def comparisons(baseline, new, format_name):
     old = unique(((p["arch"], p["name"]), p) for p in baseline["packages"])
+    current = unique(((p["arch"], p["name"]), p) for p in new["packages"])
+    old_rootfs = verify_rootfs(baseline["rootfs"]["contents"], old, format_name)
+    new_rootfs = verify_rootfs(new["rootfs"]["contents"], current, format_name)
+    require_packages(old_rootfs, new_rootfs, "image package disappeared after the marker change")
+    require_packages(old, current, "feed package disappeared after the marker change")
     changed = []
     for package in new["packages"]:
         arch, name, after = (package[key] for key in ("arch", "name", "version"))
@@ -617,6 +689,10 @@ def main():
     snapshot_command = commands.add_parser("snapshot")
     snapshot_command.add_argument("root", type=Path, help="complete private architecture download tree")
     snapshot_command.add_argument("--generation", required=True, type=int)
+    snapshot_command.add_argument(
+        "--rootfs-manifest", required=True, type=Path,
+        help="versioned BitBake IMAGE_MANIFEST from the successful image attempt (not a publisher download)",
+    )
     for arg in ("composition", "repository", "arch", "layer", "image", "sdk"):
         snapshot_command.add_argument("--" + arg, required=True)
     sample_command = commands.add_parser("sample")
