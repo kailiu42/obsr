@@ -54,6 +54,7 @@ pub const UNIT: &str = "image:qemux86";
 pub const ARTIFACT: &str = "disk.wic.zst";
 pub const ARTIFACT_BYTES: &[u8] = b"fixture disk bytes\n";
 pub const LOG: &[u8] = b"[0s] archived build output\n";
+const ARTIFACT_PATH: &str = "images/qemux86/disk.wic.zst";
 const SERVICE_TOKEN: &str = "osc-smoke-repostore";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const JOB: i64 = 4101;
@@ -427,7 +428,7 @@ async fn seed_adoption(
     .bind(JOB)
     .bind(ATTEMPT)
     .bind(UNIT)
-    .bind(ARTIFACT)
+    .bind(ARTIFACT_PATH)
     .bind(artifact_digest)
     .bind(i64::try_from(ARTIFACT_BYTES.len())?)
     .execute(&mut **tx)
@@ -482,7 +483,7 @@ async fn seed_repo(digest: &str) -> MockServer {
         .await;
     Mock::given(method("GET"))
         .and(path(format!("{attempt}/artifact")))
-        .and(query_param("path", ARTIFACT))
+        .and(query_param("path", ARTIFACT_PATH))
         .and(query_param("sha256", digest))
         .and(header("authorization", auth.as_str()))
         .respond_with(

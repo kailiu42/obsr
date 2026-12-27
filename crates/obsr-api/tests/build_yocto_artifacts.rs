@@ -394,8 +394,17 @@ fn binaries(response: &TestResponse) -> BinaryList {
     xml::from_str(response.text()).expect("OBS binary list")
 }
 
+fn ui_binaries(response: &TestResponse) -> Vec<Value> {
+    response.assert_status(StatusCode::OK);
+    let mut rows: Vec<Value> = serde_json::from_slice(&response.body).expect("browser binary list");
+    rows.sort_unstable_by(|a, b| a["filename"].as_str().cmp(&b["filename"].as_str()));
+    rows
+}
+
 #[tokio::test]
 async fn published_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_back() {
+    const NESTED: &str = "yocto-njThchzClLfahq35ItRVXARVw1qopxPd37saBhxbaYI--disk.wic.zst";
+
     let shard = MockServer::start().await;
     let (api, _token) = artifact_api(&shard).await;
     let tool = snapshot(&api, "Tool", "bitbake").await;
@@ -447,11 +456,14 @@ async fn published_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_b
     assert_eq!(names, ["empty", "image", "image:qemux86"]);
 
     let path = format!("{XML_TARGET}/image:qemux86");
-    let exact = binaries(&get(&api, &path).await);
-    assert_eq!(exact.binaries.len(), 1);
-    assert_eq!(exact.binaries[0].filename.as_str(), "disk.wic.zst");
-    assert_eq!(exact.binaries[0].size, Some(WireValue::Value(5)));
-    assert_eq!(exact.binaries[0].mtime, Some(WireValue::Value(200)));
+    let mut exact = binaries(&get(&api, &path).await).binaries;
+    exact.sort_unstable_by(|a, b| a.filename.as_str().cmp(b.filename.as_str()));
+    assert_eq!(exact.len(), 2);
+    for (entry, (name, size)) in exact.iter().zip([("disk.wic.zst", 5), (NESTED, 500)]) {
+        assert_eq!(entry.filename.as_str(), name);
+        assert_eq!(entry.size, Some(WireValue::Value(size)));
+        assert_eq!(entry.mtime, Some(WireValue::Value(200)));
+    }
     let base = binaries(&get(&api, &format!("{XML_TARGET}/image")).await);
     assert_eq!(base.binaries.len(), 1);
     assert_eq!(base.binaries[0].filename.as_str(), "rootfs.tar.zst");
@@ -470,10 +482,12 @@ async fn published_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_b
                 .expect("UI request"),
         )
         .await;
-    ui.assert_status(StatusCode::OK);
     assert_eq!(
-        serde_json::from_slice::<Value>(&ui.body).expect("browser binary list"),
-        json!([{"filename":"disk.wic.zst", "size":5, "mtime":200}])
+        ui_binaries(&ui),
+        [
+            json!({"filename":"disk.wic.zst", "size":5, "mtime":200}),
+            json!({"filename":NESTED, "size":500, "mtime":200}),
+        ]
     );
 
     for flags in ["<binarydownload><disable/></binarydownload>", ""] {
@@ -559,7 +573,16 @@ async fn published_metadata_is_exact_to_the_unit_and_denied_latest_never_falls_b
 
 #[tokio::test]
 async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
-    const IMAGE: &[u8] = b"\0disk";
+    const DISK: &[u8] = b"\0disk";
+    const MACHINE: &[u8] = b"\0main";
+    const RECOVERY: &[u8] = b"\0safe";
+    const MACHINE_NAME: &str = "yocto--y8YUZuHG81WM8q9JXPPrTeoJPWo8Wek2dVyvAwG1ZM--hidden.wic";
+    const RECOVERY_NAME: &str = "yocto-yKORDOt6yM4FtG6-Fu5bI8agUuL8D8p7zAEg4cwZsQU--hidden.wic";
+    const IMAGES: [(&str, &str, &[u8]); 3] = [
+        ("disk.wic", "disk.wic", DISK),
+        ("machines/qemux86/hidden.wic", MACHINE_NAME, MACHINE),
+        ("recovery/qemux86/hidden.wic", RECOVERY_NAME, RECOVERY),
+    ];
     const REPORT: &[u8] = &[b'x'; 600];
     const SHARD: &str = "/v1/yocto/Images/standard/x86_64/image:qemux86/42/2/artifact";
     const LAST_MODIFIED: &str = "Tue, 14 Nov 2023 22:13:20 GMT";
@@ -584,30 +607,35 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
         (42, 2, "succeeded"),
         sources,
         &[
-            ("image:qemux86", "disk.wic", IMAGE.len() as i64),
-            ("image:qemux86", "report.txt", REPORT.len() as i64),
-            ("image:qemux86", "nested/hidden.wic", 3),
+            (FLAVOR, IMAGES[0].0, DISK.len() as i64),
+            (FLAVOR, IMAGES[1].0, MACHINE.len() as i64),
+            (FLAVOR, IMAGES[2].0, RECOVERY.len() as i64),
+            (FLAVOR, "report.txt", REPORT.len() as i64),
             ("image", "base.wic", 3),
         ],
     )
     .await;
     published(FLAVOR, Some((42, 2)))
-        .expect(12)
+        .expect(27)
         .mount(&shard)
         .await;
     published("image", Some((42, 2)))
         .expect(1)
         .mount(&shard)
         .await;
-    let image_digest = sha256_hex(IMAGE);
+    let images = IMAGES.map(|(path, name, bytes)| (path, name, bytes, sha256_hex(bytes)));
     let report_digest = sha256_hex(REPORT);
-    for (name, digest) in [("disk.wic", &image_digest), ("report.txt", &report_digest)] {
+    for (path, digest) in images
+        .iter()
+        .map(|(path, _, _, digest)| (*path, digest))
+        .chain([("report.txt", &report_digest)])
+    {
         sqlx::query(
             "UPDATE yocto_import_artifacts SET sha256 = $1
              WHERE job_id = 42 AND attempt = 2 AND unit = 'image:qemux86' AND path = $2",
         )
         .bind(digest)
-        .bind(name)
+        .bind(path)
         .execute(api.db().pool())
         .await
         .expect("set verified artifact digest");
@@ -622,46 +650,48 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
                 format!("Bearer {SERVICE_TOKEN}"),
             ))
     };
-    let etag = format!("\"{image_digest}\"");
-    let report_etag = format!("\"{report_digest}\"");
-    request("HEAD", "disk.wic", &image_digest)
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-length", "5")
-                .insert_header("last-modified", LAST_MODIFIED)
-                .insert_header("etag", etag.as_str()),
-        )
-        .expect(2)
-        .mount(&shard)
-        .await;
-    request("GET", "disk.wic", &image_digest)
-        .and(has_header("range", "bytes=1-3"))
-        .respond_with(
-            ResponseTemplate::new(206)
-                .insert_header("content-range", "bytes 1-3/5")
-                .insert_header("etag", etag.as_str())
-                .set_body_bytes(&IMAGE[1..4]),
-        )
-        .expect(2)
-        .mount(&shard)
-        .await;
-    request("GET", "disk.wic", &image_digest)
+    for &(path, name, bytes, ref digest) in &images {
+        let etag = format!("\"{digest}\"");
+        request("HEAD", path, digest)
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-length", "5")
+                    .insert_header("last-modified", LAST_MODIFIED)
+                    .insert_header("etag", etag.as_str()),
+            )
+            .expect(2)
+            .mount(&shard)
+            .await;
+        request("GET", path, digest)
+            .and(has_header("range", "bytes=1-3"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 1-3/5")
+                    .insert_header("etag", etag.as_str())
+                    .set_body_bytes(&bytes[1..4]),
+            )
+            .expect(2)
+            .mount(&shard)
+            .await;
+        request("GET", path, digest)
+            .and(|req: &wiremock::Request| !req.headers.contains_key("range"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", LAST_MODIFIED)
+                    .insert_header("etag", etag.as_str())
+                    .set_body_bytes(bytes),
+            )
+            .expect(if name == RECOVERY_NAME { 3 } else { 4 })
+            .mount(&shard)
+            .await;
+    }
+    request("GET", "disk.wic", &images[0].3)
         .and(has_header("range", "bytes=5-"))
         .respond_with(ResponseTemplate::new(416).insert_header("content-range", "bytes */5"))
         .expect(1)
         .mount(&shard)
         .await;
-    request("GET", "disk.wic", &image_digest)
-        .and(|req: &wiremock::Request| !req.headers.contains_key("range"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("last-modified", LAST_MODIFIED)
-                .insert_header("etag", etag.as_str())
-                .set_body_bytes(IMAGE),
-        )
-        .expect(4)
-        .mount(&shard)
-        .await;
+    let report_etag = format!("\"{report_digest}\"");
     request("GET", "report.txt", &report_digest)
         .respond_with(
             ResponseTemplate::new(200)
@@ -674,49 +704,89 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
 
     let flavor = format!("{XML_TARGET}/image:qemux86");
     let cookie = api.session(BOB).await;
+    let xml = binaries(&get(&api, &flavor).await);
+    let mut names: Vec<_> = xml
+        .binaries
+        .iter()
+        .map(|binary| binary.filename.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["disk.wic", "report.txt", MACHINE_NAME, RECOVERY_NAME]
+    );
+    let ui = api
+        .send(
+            Request::get(UI_FLAVOR)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("UI request"),
+        )
+        .await;
+    assert_eq!(
+        ui_binaries(&ui)
+            .iter()
+            .map(|entry| entry["filename"].as_str().expect("listed filename"))
+            .collect::<Vec<_>>(),
+        names
+    );
+
     let build_request = |url: &str| {
         Request::builder()
             .uri(url)
             .header(header::AUTHORIZATION, format!("Bearer {BOB}"))
     };
     for (prefix, ui) in [(flavor.as_str(), false), (UI_FLAVOR, true)] {
-        let path = format!("{prefix}/disk.wic");
-        let request = || {
+        let request = |path: &str| {
             if ui {
-                Request::builder()
-                    .uri(&path)
-                    .header(header::COOKIE, &cookie)
+                Request::builder().uri(path).header(header::COOKIE, &cookie)
             } else {
-                build_request(&path)
+                build_request(path)
             }
         };
-        let head = api
-            .send(request().method(Method::HEAD).body(Body::empty()).unwrap())
-            .await;
-        head.assert_status(StatusCode::OK);
-        assert!(head.body.is_empty());
-        assert_eq!(head.headers[header::CONTENT_LENGTH], "5");
-        assert_eq!(head.headers[header::LAST_MODIFIED], LAST_MODIFIED);
-        assert_eq!(head.headers[header::ETAG], etag.as_str());
+        for (_, name, bytes, digest) in &images {
+            let path = format!("{prefix}/{name}");
+            let etag = format!("\"{digest}\"");
+            let head = api
+                .send(
+                    request(&path)
+                        .method(Method::HEAD)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            head.assert_status(StatusCode::OK);
+            assert!(head.body.is_empty());
+            assert_eq!(head.headers[header::CONTENT_LENGTH], "5");
+            assert_eq!(head.headers[header::LAST_MODIFIED], LAST_MODIFIED);
+            assert_eq!(head.headers[header::ETAG], etag.as_str());
 
-        let full = api.send(request().body(Body::empty()).unwrap()).await;
-        full.assert_status(StatusCode::OK);
-        assert_eq!(full.headers[header::CACHE_CONTROL], "no-store");
-        assert_eq!(full.headers[header::ACCEPT_RANGES], "bytes");
-        assert_eq!(full.headers[header::ETAG], etag.as_str());
-        assert_eq!(&full.body[..], IMAGE);
-        let range = api
-            .send(
-                request()
-                    .header(header::RANGE, "bytes=1-3")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-        range.assert_status(StatusCode::PARTIAL_CONTENT);
-        assert_eq!(range.headers[header::CONTENT_RANGE], "bytes 1-3/5");
-        assert_eq!(range.headers[header::CONTENT_LENGTH], "3");
-        assert_eq!(&range.body[..], &IMAGE[1..4]);
+            let full = api.send(request(&path).body(Body::empty()).unwrap()).await;
+            full.assert_status(StatusCode::OK);
+            assert_eq!(full.headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(full.headers[header::ACCEPT_RANGES], "bytes");
+            assert_eq!(full.headers[header::ETAG], etag.as_str());
+            assert_eq!(&full.body[..], *bytes);
+            let range = api
+                .send(
+                    request(&path)
+                        .header(header::RANGE, "bytes=1-3")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            range.assert_status(StatusCode::PARTIAL_CONTENT);
+            assert_eq!(range.headers[header::CONTENT_RANGE], "bytes 1-3/5");
+            assert_eq!(range.headers[header::CONTENT_LENGTH], "3");
+            assert_eq!(&range.body[..], &bytes[1..4]);
+        }
+        api.send(
+            request(&format!("{prefix}/hidden.wic"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
     }
     let unsatisfied = api
         .send(
@@ -734,7 +804,7 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
     let doc = roxmltree::Document::parse(versions.text()).expect("binary versions XML");
     let root = doc.root_element();
     assert!(root.has_tag_name("binaryversionlist"));
-    let versions: Vec<_> = root
+    let mut versions: Vec<_> = root
         .children()
         .filter(roxmltree::Node::is_element)
         .map(|node| {
@@ -743,34 +813,44 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
             (node.attribute("name"), node.attribute("sizek"))
         })
         .collect();
+    versions.sort_unstable();
     assert_eq!(
         versions,
         [
             (Some("disk.wic"), Some("0")),
-            (Some("report.txt"), Some("1"))
+            (Some("report.txt"), Some("1")),
+            (Some(MACHINE_NAME), Some("0")),
+            (Some(RECOVERY_NAME), Some("0")),
         ]
     );
 
     let archive = get(&api, &format!("{flavor}?view=cpio")).await;
     archive.assert_status(StatusCode::OK);
     assert_eq!(archive.headers[header::CONTENT_TYPE], "application/x-cpio");
+    let mut members = build_artifacts::newc_members(&archive.body);
+    members.sort_unstable_by_key(|(name, _)| *name);
     assert_eq!(
-        build_artifacts::newc_members(&archive.body),
-        [("disk.wic", IMAGE), ("report.txt", REPORT)]
+        members,
+        [
+            ("disk.wic", DISK),
+            ("report.txt", REPORT),
+            (MACHINE_NAME, MACHINE),
+            (RECOVERY_NAME, RECOVERY),
+        ]
     );
     let selected = get(
         &api,
-        &format!("{flavor}?view=cpio&binary=disk.wic&binary=disk.wic&binary=base.wic"),
+        &format!(
+            "{flavor}?view=cpio&binary=disk.wic&binary=disk.wic&binary={MACHINE_NAME}&binary=hidden.wic&binary=base.wic"
+        ),
     )
     .await;
     selected.assert_status(StatusCode::OK);
-    assert_eq!(
-        build_artifacts::newc_members(&selected.body),
-        [("disk.wic", IMAGE)]
-    );
+    let mut selected = build_artifacts::newc_members(&selected.body);
+    selected.sort_unstable_by_key(|(name, _)| *name);
+    assert_eq!(selected, [("disk.wic", DISK), (MACHINE_NAME, MACHINE)]);
     for absent in [
         format!("{flavor}/base.wic"),
-        format!("{flavor}/hidden.wic"),
         format!("{XML_TARGET}/image/disk.wic"),
     ] {
         get(&api, &absent)
@@ -779,7 +859,7 @@ async fn downloads_pin_the_variant_retry_and_digest_on_both_surfaces() {
     }
     assert_eq!(
         archive_requests(&shard).await,
-        10,
+        25,
         "no artifact may fall back to another unit, retry, or shard route"
     );
     api.close().await;
