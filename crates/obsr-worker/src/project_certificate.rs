@@ -31,15 +31,23 @@ impl fmt::Debug for ProjectCertificate {
 
 /// Safe diagnostics for a rejected project signing certificate.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[error("{}", self.reason())]
 pub(crate) enum CertificateError {
-    #[error("project signing certificate PEM exceeds the size limit")]
     TooLarge,
-    #[error("invalid project signing certificate")]
     Invalid,
-    #[error("project signing certificate is not yet active")]
     NotYetActive,
-    #[error("project signing certificate has expired")]
     Expired,
+}
+
+impl CertificateError {
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::TooLarge => "project signing certificate PEM exceeds the size limit",
+            Self::Invalid => "invalid project signing certificate",
+            Self::NotYetActive => "project signing certificate is not yet active",
+            Self::Expired => "project signing certificate has expired",
+        }
+    }
 }
 
 impl ProjectCertificate {

@@ -111,6 +111,12 @@ pub(crate) struct Seen {
     pub(crate) offset: Option<usize>,
 }
 
+struct SourceUnauthorized {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+    body: &'static str,
+}
+
 #[derive(Default)]
 struct StorageState {
     downloads: BTreeMap<String, Arc<Download>>,
@@ -118,7 +124,8 @@ struct StorageState {
     // Upload bytes are isolated by job, just like the real staging directories.
     staged: BTreeMap<(u64, String), Vec<u8>>,
     binary_fetches: usize,
-    source_fetches: usize,
+    source_leases: Vec<u64>,
+    source_unauthorized: Option<SourceUnauthorized>,
     binary_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     corrupt_binary: bool,
     patches: VecDeque<PatchFault>,
@@ -213,7 +220,39 @@ impl StoreServer {
     }
 
     pub(crate) fn source_fetches(&self) -> usize {
-        self.state.0.lock().expect("storage state").source_fetches
+        self.state
+            .0
+            .lock()
+            .expect("storage state")
+            .source_leases
+            .len()
+    }
+
+    pub(crate) fn source_leases(&self) -> Vec<u64> {
+        self.state
+            .0
+            .lock()
+            .expect("storage state")
+            .source_leases
+            .clone()
+    }
+
+    pub(crate) fn expire_next_source(
+        &self,
+        body: &'static str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (enter, entered) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        self.state
+            .0
+            .lock()
+            .expect("storage state")
+            .source_unauthorized = Some(SourceUnauthorized {
+            entered: enter,
+            release: released,
+            body,
+        });
+        (entered, release)
     }
 
     pub(crate) fn hold_binary(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -304,22 +343,32 @@ fn capability(headers: &HeaderMap) -> Option<(u64, u64)> {
 }
 
 async fn download(State(store): State<Storage>, request: Request) -> Response {
-    if capability(request.headers()).is_none() {
+    let Some((_, lease)) = capability(request.headers()) else {
         return unauthorized();
-    }
-    let (download, corrupt, gate) = {
+    };
+    let (download, corrupt, gate, fault) = {
         let mut store = store.0.lock().expect("storage state");
         let Some(download) = store.downloads.get(request.uri().path()).cloned() else {
             return StatusCode::NOT_FOUND.into_response();
         };
         if download.is_binary {
             store.binary_fetches += 1;
-            (download, store.corrupt_binary, store.binary_gate.take())
+            (
+                download,
+                store.corrupt_binary,
+                store.binary_gate.take(),
+                None,
+            )
         } else {
-            store.source_fetches += 1;
-            (download, false, None)
+            store.source_leases.push(lease);
+            (download, false, None, store.source_unauthorized.take())
         }
     };
+    if let Some(fault) = fault {
+        let _ = fault.entered.send(());
+        let _ = fault.release.await;
+        return unauthorized().map(|_| Body::from(fault.body));
+    }
     if let Some((entered, release)) = gate {
         let _ = entered.send(());
         let _ = release.await;

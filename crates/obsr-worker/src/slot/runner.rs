@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::builder::v1::{BuildLane, ServerIdentity};
@@ -12,10 +17,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tonic::Code;
-use tracing::field::Value;
+use tracing::field::{self, Value};
 
 use super::{
-    Failure, Job, Progress,
+    Failure, Job, Progress, RpcFailure,
     state::{Effect, Event, Publication},
 };
 use crate::{
@@ -31,6 +36,7 @@ use crate::{
 };
 
 const RETRY: Duration = Duration::from_millis(250);
+const PREPARE_RETRIES: u32 = 4;
 const MAX_PUBLICATION_DELAY: Duration = Duration::from_secs(10);
 struct Superseded;
 
@@ -88,14 +94,95 @@ fn lease_field(lease_id: &Option<u64>) -> &dyn Value {
     }
 }
 
-enum PrepareError {
-    Rpc(Failure),
-    Diagnostic(JobOutcome, anyhow::Error),
+/// Only fixed diagnostic text and typed status values may reach either log.
+struct PrepareError {
+    phase: &'static str,
+    reason: &'static str,
+    outcome: Option<JobOutcome>,
+    http_status: Option<u16>,
+    grpc_code: Option<Code>,
+    retries: Option<u32>,
 }
 
-impl From<Failure> for PrepareError {
-    fn from(error: Failure) -> Self {
-        Self::Rpc(error)
+impl PrepareError {
+    fn new(phase: &'static str, reason: &'static str, outcome: Option<JobOutcome>) -> Self {
+        Self {
+            phase,
+            reason,
+            outcome,
+            http_status: None,
+            grpc_code: None,
+            retries: None,
+        }
+    }
+
+    fn input(error: &inputs::InputError) -> Self {
+        let (reason, http_status) = error.diagnostic();
+        Self {
+            http_status,
+            ..Self::new("input_staging", reason, error.outcome())
+        }
+    }
+
+    fn rpc(phase: &'static str, reason: &'static str, error: RpcFailure, retries: u32) -> Self {
+        let outcome = match error.failure {
+            Failure::Fenced => None,
+            Failure::Retry => Some(JobOutcome::Badhost),
+            Failure::Outcome(outcome) => Some(outcome),
+        };
+        Self {
+            grpc_code: error.grpc_code,
+            retries: Some(retries),
+            ..Self::new(phase, reason, outcome)
+        }
+    }
+
+    async fn report(
+        self,
+        root: &Path,
+        job_id: u64,
+        attempt: u32,
+        mode: Mode,
+    ) -> Result<BuildResult, Superseded> {
+        let mode = if mode.is_followup() {
+            "followup"
+        } else {
+            "normal"
+        };
+        tracing::warn!(
+            job_id,
+            attempt,
+            mode,
+            phase = self.phase,
+            outcome = self
+                .outcome
+                .map_or("fenced", |outcome| outcome.as_str_name()),
+            reason = self.reason,
+            http_status = self.http_status,
+            grpc_code = self.grpc_code.map(field::debug),
+            retries = self.retries,
+            "input preparation failed"
+        );
+        let mut result = BuildResult::empty(self.outcome.ok_or(Superseded)?);
+        let reason = self.reason;
+        let note = match (self.http_status, self.grpc_code) {
+            (Some(status), _) => format!("input preparation failed: {reason} (HTTP {status})"),
+            (_, Some(code)) => format!("input preparation failed: {reason} (gRPC {code:?})"),
+            _ => format!("input preparation failed: {reason}"),
+        };
+        if executor::note(root, &note).await.is_err() {
+            tracing::warn!(
+                job_id,
+                attempt,
+                mode,
+                phase = self.phase,
+                outcome = JobOutcome::Badhost.as_str_name(),
+                reason = "cannot append build diagnostic",
+                "input preparation diagnostic not written"
+            );
+            result.outcome = JobOutcome::Badhost;
+        }
+        Ok(result)
     }
 }
 
@@ -338,18 +425,9 @@ impl Job {
                     .failed(JobOutcome::Failed, "job cancelled during preparation")
                     .await);
             }
-            Some(Err(PrepareError::Diagnostic(outcome, error))) => {
-                return Ok(self.failed(outcome, &error.to_string()).await);
+            Some(Err(error)) => {
+                return error.report(&self.root, self.id, self.attempt, *mode).await;
             }
-            Some(Err(PrepareError::Rpc(Failure::Outcome(outcome)))) => {
-                return Ok(self.failed(outcome, "input preparation failed").await);
-            }
-            Some(Err(PrepareError::Rpc(Failure::Retry))) => {
-                return Ok(self
-                    .failed(JobOutcome::Badhost, "cannot resolve inputs")
-                    .await);
-            }
-            Some(Err(PrepareError::Rpc(Failure::Fenced))) => return Err(Superseded),
             Some(Ok(inputs)) => inputs,
         };
         if self.execution == Execution::NativeKvm {
@@ -519,7 +597,7 @@ impl Job {
         let mut retries = 0;
         let resolved = loop {
             match self
-                .rpc(
+                .rpc_tracked(
                     |connection| {
                         connection.check_mode(plan.mode)?;
                         Ok(ResolveInputsRequest {
@@ -531,11 +609,19 @@ impl Job {
                 )
                 .await
             {
-                Err(Failure::Retry) if retries < 4 => {
+                Ok((response, _)) => break response,
+                Err(error) if error.failure == Failure::Retry && retries < PREPARE_RETRIES => {
                     retries += 1;
                     sleep(RETRY * retries).await;
                 }
-                other => break other?,
+                Err(error) => {
+                    let reason = match error.failure {
+                        Failure::Fenced => "resolve inputs fenced",
+                        Failure::Retry => "resolve inputs retries exhausted",
+                        Failure::Outcome(_) => "dispatcher rejected resolve inputs request",
+                    };
+                    return Err(PrepareError::rpc("resolve_inputs", reason, error, retries));
+                }
             }
         };
         let mut renewed = false;
@@ -552,7 +638,9 @@ impl Job {
             },
         );
         let mut prepared = loop {
-            self.connected().await?;
+            self.connected().await.map_err(|_| {
+                PrepareError::new("input_connection", "input preparation lost its lease", None)
+            })?;
             let previous = self.cap.borrow().clone();
             match inputs::prepare(
                 &self.runtime,
@@ -567,18 +655,17 @@ impl Job {
             {
                 Ok(inputs) => break inputs,
                 Err(err) if err.unauthorized() && !renewed => {
-                    self.refreshed(&previous).await?;
+                    self.refreshed(&previous).await.map_err(|_| PrepareError {
+                        http_status: Some(401),
+                        ..PrepareError::new(
+                            "capability_refresh",
+                            "no replacement for rejected storage capability",
+                            None,
+                        )
+                    })?;
                     renewed = true;
                 }
-                Err(inputs::InputError::Recipe(error)) => {
-                    return Err(PrepareError::Diagnostic(JobOutcome::Failed, error));
-                }
-                Err(err) => {
-                    return Err(err
-                        .outcome()
-                        .map_or(Failure::Fenced, Failure::Outcome)
-                        .into());
-                }
+                Err(error) => return Err(PrepareError::input(&error)),
             }
         };
         if plan.mode.is_followup() || prepared.recipe.needs_project_certificate {
@@ -589,19 +676,28 @@ impl Job {
                     &certificate,
                 )
                 .await
-                .map_err(|error| PrepareError::Diagnostic(JobOutcome::Failed, error))?;
+                .map_err(|error| {
+                    PrepareError::new("pesign_certificate", error.0, Some(JobOutcome::Failed))
+                })?;
             }
             prepared.project_certificate = Some(certificate);
         }
         if plan.mode.is_followup() {
-            self.pesign_lease().await?;
+            self.pesign_lease().await.map_err(|_| {
+                PrepareError::new(
+                    "pesign_lease",
+                    "no active lease allowing pesign follow-up",
+                    None,
+                )
+            })?;
         }
         Ok(prepared)
     }
 
     async fn project_certificate(&self, mode: Mode) -> Result<ProjectCertificate, PrepareError> {
         let mut retries = 0;
-        let (outcome, reason) = loop {
+        loop {
+            const PHASE: &str = "project_certificate";
             let result = self
                 .rpc_with(
                     self.runtime.gateway.project_certificate_client(),
@@ -616,12 +712,18 @@ impl Job {
                     true,
                 )
                 .await
-                .map(|(response, _)| response)
-                .map_err(|error| error.failure);
+                .map(|(response, _)| response);
             match result {
                 Ok(Ok(response)) => {
                     return ProjectCertificate::parse(response.certificate_pem).map_err(|error| {
-                        PrepareError::Diagnostic(JobOutcome::Failed, error.into())
+                        PrepareError {
+                            retries: Some(retries),
+                            ..PrepareError::new(
+                                "project_certificate_validation",
+                                error.reason(),
+                                Some(JobOutcome::Failed),
+                            )
+                        }
                     });
                 }
                 Ok(Err(code)) => {
@@ -636,19 +738,26 @@ impl Job {
                         }
                         _ => "dispatcher rejected project certificate request",
                     };
-                    break (JobOutcome::Failed, reason);
+                    return Err(PrepareError {
+                        grpc_code: Some(code),
+                        retries: Some(retries),
+                        ..PrepareError::new(PHASE, reason, Some(JobOutcome::Failed))
+                    });
                 }
-                Err(Failure::Retry) if retries < 4 => {
+                Err(error) if error.failure == Failure::Retry && retries < PREPARE_RETRIES => {
                     retries += 1;
                     sleep(RETRY * retries).await;
                 }
-                Err(Failure::Retry) => {
-                    break (JobOutcome::Badhost, "cannot fetch project certificate");
+                Err(error) => {
+                    let reason = match error.failure {
+                        Failure::Retry => "cannot fetch project certificate",
+                        Failure::Fenced => "project certificate request fenced",
+                        Failure::Outcome(_) => "dispatcher rejected project certificate request",
+                    };
+                    return Err(PrepareError::rpc(PHASE, reason, error, retries));
                 }
-                Err(error) => return Err(error.into()),
             }
-        };
-        Err(PrepareError::Diagnostic(outcome, anyhow::anyhow!(reason)))
+        }
     }
 
     async fn publish_kube(&self, report: kube::Report) -> Disposition {
@@ -692,6 +801,7 @@ impl Job {
         let mut cancel = self.cancel.clone();
         let mut manifest = Vec::new();
         let mut delay = RETRY;
+        let mut warned_retry = false;
         let mut uncommitted = Uncommitted::local("discard");
         loop {
             state.step(Event::Cancel(*cancel.borrow_and_update()));
@@ -741,6 +851,7 @@ impl Job {
                 Ok(event) => {
                     state.step(event);
                     delay = RETRY;
+                    warned_retry = false;
                 }
                 Err(upload::Problem { phase, rpc }) => match rpc.failure {
                     // W7: the lease, not an attempt count, bounds result retention.
@@ -756,6 +867,18 @@ impl Job {
                                 outcome = kind.outcome().as_str_name(),
                                 "retrying job result after superseded RPC"
                             );
+                        } else if !warned_retry {
+                            tracing::warn!(
+                                job_id = self.id,
+                                attempt = self.attempt,
+                                lease_id = lease_field(&rpc.lease_id),
+                                phase,
+                                outcome = kind.outcome().as_str_name(),
+                                reason = "transient_failure",
+                                grpc_code = rpc.grpc_code.map(field::debug),
+                                "retrying job result after transient failure"
+                            );
+                            warned_retry = true;
                         }
                         tokio::select! {
                             _ = sleep(delay) => delay = (delay + RETRY).min(MAX_PUBLICATION_DELAY),
@@ -798,5 +921,225 @@ impl Job {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        fmt::Debug,
+        io,
+        sync::{Arc, Mutex},
+    };
+
+    use obsr_proto::worker::v1::JobOutcome;
+    use obsr_storage_client::worker::DataPlaneError;
+    use reqwest::StatusCode;
+    use tracing::{
+        Event, Metadata, Subscriber,
+        field::{Field, Visit},
+        instrument::WithSubscriber as _,
+        span::{Attributes, Id, Record},
+    };
+
+    use super::{Mode, PrepareError};
+    use crate::inputs::InputError;
+
+    type Fields = BTreeMap<String, String>;
+
+    struct Capture(Fields);
+
+    impl Visit for Capture {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().into(), value.into());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<Fields>>>);
+
+    impl Subscriber for Warnings {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.is_event()
+                && metadata.target() == module_path!().trim_end_matches("::tests")
+                && *metadata.level() == tracing::Level::WARN
+        }
+
+        fn event(&self, event: &Event<'_>) {
+            let mut capture = Capture(Fields::new());
+            event.record(&mut capture);
+            self.0.lock().unwrap().push(capture.0);
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            unreachable!("subscriber only captures events")
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[tokio::test]
+    async fn prepare_diagnostic_uses_only_safe_fields_in_both_logs() {
+        const PRIVATE: &str =
+            "https://user:secret-password@store/input?token=capability-sentinel\ninjected-line";
+        let overflow = "pesign follow-up disk budget overflows";
+        let md5 = "source file MD5 differs from the input manifest";
+        let manifest = "duplicate source filename";
+        let local_io = "local file I/O failed while staging build inputs";
+        let disk = "insufficient local disk space for build inputs";
+        let sha256 = "storage SHA-256 differs from the job manifest";
+        let failed = JobOutcome::Failed;
+        let badhost = JobOutcome::Badhost;
+        for (mode, error, expected, reason, status) in [
+            (
+                Mode::Followup,
+                InputError::Manifest(overflow),
+                failed,
+                overflow,
+                None,
+            ),
+            (Mode::Followup, InputError::Manifest(md5), failed, md5, None),
+            (
+                Mode::Normal,
+                InputError::Manifest(manifest),
+                failed,
+                manifest,
+                None,
+            ),
+            (
+                Mode::Followup,
+                io::Error::new(io::ErrorKind::StorageFull, PRIVATE).into(),
+                badhost,
+                disk,
+                None,
+            ),
+            (
+                Mode::Normal,
+                io::Error::other(PRIVATE).into(),
+                badhost,
+                local_io,
+                None,
+            ),
+            (
+                Mode::Followup,
+                DataPlaneError::DigestMismatch.into(),
+                badhost,
+                sha256,
+                None,
+            ),
+            (
+                Mode::Normal,
+                DataPlaneError::Forbidden.into(),
+                failed,
+                "storage access forbidden",
+                Some(403),
+            ),
+            (
+                Mode::Normal,
+                DataPlaneError::NotFound.into(),
+                failed,
+                "storage object not found",
+                Some(404),
+            ),
+            (
+                Mode::Followup,
+                DataPlaneError::TooLarge.into(),
+                failed,
+                "storage size limit exceeded",
+                Some(413),
+            ),
+            (
+                Mode::Normal,
+                DataPlaneError::Status {
+                    status: StatusCode::IM_A_TEAPOT,
+                    retry_after: None,
+                }
+                .into(),
+                failed,
+                "storage request failed",
+                Some(418),
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let warnings = Warnings::default();
+            let result = PrepareError::input(&error)
+                .report(root.path(), 42, 2, mode)
+                .with_subscriber(warnings.clone())
+                .await;
+            assert_eq!(result.ok().map(|result| result.outcome), Some(expected));
+            let log = tokio::fs::read_to_string(root.path().join(".build.log"))
+                .await
+                .unwrap();
+            let suffix = status.map_or_else(String::new, |code| format!(" (HTTP {code})"));
+            assert_eq!(
+                log,
+                format!("\nobsr-worker: input preparation failed: {reason}{suffix}\n")
+            );
+
+            let events = warnings.0.lock().unwrap();
+            assert_eq!(events.len(), 1, "{events:?}");
+            let fields = &events[0];
+            assert_eq!(fields["job_id"], "42");
+            assert_eq!(fields["attempt"], "2");
+            assert_eq!(
+                fields["mode"],
+                if mode.is_followup() {
+                    "followup"
+                } else {
+                    "normal"
+                }
+            );
+            assert_eq!(fields["phase"], "input_staging");
+            assert_eq!(fields["outcome"], expected.as_str_name());
+            assert_eq!(fields["reason"], reason);
+            assert_eq!(
+                fields.get("http_status").map(String::as_str),
+                status.map(|code| code.to_string()).as_deref()
+            );
+            for sentinel in [
+                "secret-password",
+                "?token=",
+                "capability-sentinel",
+                "injected-line",
+            ] {
+                assert!(!log.contains(sentinel), "{log}");
+                assert!(
+                    fields.values().all(|value| !value.contains(sentinel)),
+                    "{fields:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_diagnostic_write_failure_maps_to_badhost_without_logging_path() {
+        let root = tempfile::tempdir().unwrap();
+        let warnings = Warnings::default();
+        let result = PrepareError::input(&InputError::Manifest("duplicate source filename"))
+            .report(&root.path().join("private-path"), 42, 2, Mode::Normal)
+            .with_subscriber(warnings.clone())
+            .await;
+        assert_eq!(
+            result.ok().map(|result| result.outcome),
+            Some(JobOutcome::Badhost)
+        );
+        let events = warnings.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["reason"], "cannot append build diagnostic");
+        assert_eq!(events[1]["outcome"], JobOutcome::Badhost.as_str_name());
+        assert!(
+            events
+                .iter()
+                .flat_map(Fields::values)
+                .all(|value| !value.contains("private-path"))
+        );
     }
 }

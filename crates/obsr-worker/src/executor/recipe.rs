@@ -1,8 +1,17 @@
 //! OBS directives read from the verified recipe, not from buildinfo.
 
-use anyhow::{Result, bail};
-
 pub(crate) const MAX_RECIPE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A fixed diagnostic that can be shown without exposing recipe contents.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct RecipeError(pub(crate) &'static str);
+
+impl RecipeError {
+    pub(super) fn check(condition: bool, reason: &'static str) -> Result<(), Self> {
+        condition.then_some(()).ok_or(Self(reason))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RecipeFeatures {
@@ -12,7 +21,7 @@ pub(crate) struct RecipeFeatures {
 }
 
 impl RecipeFeatures {
-    pub(crate) fn inspect(recipe: &[u8]) -> Result<Self> {
+    pub(crate) fn inspect(recipe: &[u8]) -> Result<Self, RecipeError> {
         let mut features = Self::default();
         for line in recipe.split(|byte| *byte == b'\n') {
             features.inspect_line(line)?;
@@ -20,7 +29,7 @@ impl RecipeFeatures {
         Ok(features)
     }
 
-    pub(crate) fn inspect_line(&mut self, line: &[u8]) -> Result<()> {
+    pub(crate) fn inspect_line(&mut self, line: &[u8]) -> Result<(), RecipeError> {
         const OBS_PACKAGE: &[u8] = b"@OBS_PACKAGE@";
         let trimmed = line.trim_ascii();
         if let Some(marker) = trimmed
@@ -32,10 +41,12 @@ impl RecipeFeatures {
                     self.needs_binaries = true;
                 }
                 b"needspubkeyforbuild" if trimmed.starts_with(b"#") => {
-                    bail!("needspubkeyforbuild is not supported");
+                    return Err(RecipeError("needspubkeyforbuild is not supported"));
                 }
                 b"needssslcertforbuild" => self.needs_project_certificate = true,
-                b"needsappxsslcertforbuild" => bail!("needsappxsslcertforbuild is not supported"),
+                b"needsappxsslcertforbuild" => {
+                    return Err(RecipeError("needsappxsslcertforbuild is not supported"));
+                }
                 _ => {}
             }
         }

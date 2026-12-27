@@ -3,12 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Result, bail, ensure};
 use obsr_proto::worker::v1::SourceInput;
 use tokio::{fs::File, io::AsyncReadExt as _};
 use x509_parser::pem::parse_x509_pem;
 
-use super::recipe::MAX_RECIPE_BYTES;
+use super::recipe::{MAX_RECIPE_BYTES, RecipeError};
 use crate::project_certificate::{ProjectCertificate, source_name_conflicts};
 
 pub(crate) const CAPABILITY: &str = "pesign-followup-v1";
@@ -30,7 +29,7 @@ impl Mode {
 }
 
 /// Checks the private handoff manifest and returns the exact expected RPM filenames.
-pub(crate) fn check_sources(sources: &[SourceInput]) -> Result<BTreeSet<String>> {
+pub(crate) fn check_sources(sources: &[SourceInput]) -> Result<BTreeSet<String>, RecipeError> {
     let mut names = BTreeSet::new();
     let mut rpms = BTreeSet::new();
     let mut archives = BTreeMap::<&str, (bool, bool)>::new();
@@ -43,40 +42,40 @@ pub(crate) fn check_sources(sources: &[SourceInput]) -> Result<BTreeSet<String>>
         } else {
             name
         };
-        ensure!(
+        RecipeError::check(
             obsr_model::types::FileName::try_from(materialized).is_ok()
                 && !name.contains('\\')
                 && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()),
-            "invalid materialized pesign source filename"
-        );
-        ensure!(
+            "invalid materialized pesign source filename",
+        )?;
+        RecipeError::check(
             names.insert(materialized),
-            "duplicate materialized pesign source filename"
-        );
-        ensure!(
+            "duplicate materialized pesign source filename",
+        )?;
+        RecipeError::check(
             !source_name_conflicts(name),
-            "source file collides with _projectcert.crt"
-        );
-        ensure!(
+            "source file collides with _projectcert.crt",
+        )?;
+        RecipeError::check(
             ![".key", ".p12", ".pfx", ".pkcs8"]
                 .iter()
                 .any(|suffix| materialized.ends_with(suffix)),
-            "private key containers are not pesign sources"
-        );
-        ensure!(
+            "private key containers are not pesign sources",
+        )?;
+        RecipeError::check(
             !non_rpm_package(materialized.as_bytes()),
-            "mixed package formats in pesign sources"
-        );
+            "mixed package formats in pesign sources",
+        )?;
         if materialized.ends_with(".spec") || materialized.ends_with(".rpm") {
-            ensure!(
+            RecipeError::check(
                 name == materialized && source.size != 0,
-                "empty or service-prefixed pesign RPM or recipe"
-            );
+                "empty or service-prefixed pesign RPM or recipe",
+            )?;
             if name.ends_with(".rpm") {
                 binary_rpm |= !name.ends_with(".src.rpm") && !name.ends_with(".nosrc.rpm");
                 rpms.insert(name.to_owned());
             } else {
-                ensure!(name == RECIPE, "unexpected recipe in pesign sources");
+                RecipeError::check(name == RECIPE, "unexpected recipe in pesign sources")?;
                 recipe = true;
             }
         } else if let Some((stem, signed)) = materialized
@@ -84,10 +83,10 @@ pub(crate) fn check_sources(sources: &[SourceInput]) -> Result<BTreeSet<String>>
             .map(|stem| (stem, true))
             .or_else(|| materialized.strip_suffix(REQUEST).map(|stem| (stem, false)))
         {
-            ensure!(
+            RecipeError::check(
                 name == materialized && !stem.is_empty() && source.size != 0,
-                "invalid pesign archive name or size"
-            );
+                "invalid pesign archive name or size",
+            )?;
             let pair = archives.entry(stem).or_default();
             if signed {
                 pair.1 = true;
@@ -95,18 +94,18 @@ pub(crate) fn check_sources(sources: &[SourceInput]) -> Result<BTreeSet<String>>
                 pair.0 = true;
             }
         } else if materialized.ends_with(".rsasign") || materialized.ends_with(".rsasign.sig") {
-            bail!("unsupported pesign archive name");
+            return Err(RecipeError("unsupported pesign archive name"));
         }
     }
-    ensure!(recipe, "missing pesign repackage recipe");
-    ensure!(binary_rpm, "missing binary RPMs for pesign repackage");
-    ensure!(
+    RecipeError::check(recipe, "missing pesign repackage recipe")?;
+    RecipeError::check(binary_rpm, "missing binary RPMs for pesign repackage")?;
+    RecipeError::check(
         !archives.is_empty()
             && archives
                 .values()
                 .all(|&(unsigned, signed)| unsigned && signed),
-        "missing matching pesign request or signature archive"
-    );
+        "missing matching pesign request or signature archive",
+    )?;
     Ok(rpms)
 }
 
@@ -132,48 +131,58 @@ pub(super) fn non_rpm_package(name: &[u8]) -> bool {
 
 /// Leap BRP embeds the first round's public certificate in the recipe. If
 /// present, it takes precedence over the injected file inside the guest.
-pub(crate) async fn check_certificate(path: &Path, certificate: &ProjectCertificate) -> Result<()> {
+pub(crate) async fn check_certificate(
+    path: &Path,
+    certificate: &ProjectCertificate,
+) -> Result<(), RecipeError> {
     let mut recipe = String::new();
     File::open(path)
-        .await?
+        .await
+        .map_err(|_| RecipeError("cannot open pesign repackage recipe"))?
         .take(MAX_RECIPE_BYTES + 1)
         .read_to_string(&mut recipe)
-        .await?;
-    ensure!(
+        .await
+        .map_err(|_| RecipeError("cannot read pesign repackage recipe as UTF-8"))?;
+    RecipeError::check(
         recipe.len() as u64 <= MAX_RECIPE_BYTES,
-        "pesign repackage recipe exceeds 16 MiB"
-    );
+        "pesign repackage recipe exceeds 16 MiB",
+    )?;
     check_embedded_certificate(&recipe, certificate)
 }
 
-fn check_embedded_certificate(recipe: &str, certificate: &ProjectCertificate) -> Result<()> {
+fn check_embedded_certificate(
+    recipe: &str,
+    certificate: &ProjectCertificate,
+) -> Result<(), RecipeError> {
     let Some((_, rest)) = recipe.split_once("\ncat >cert.crt <<EOF\n") else {
-        bail!("pesign repackage recipe lacks the Leap certificate block");
+        return Err(RecipeError(
+            "pesign repackage recipe lacks the Leap certificate block",
+        ));
     };
     let (embedded, following) = if let Some(following) = rest.strip_prefix("EOF\n") {
         ("", following)
     } else {
         rest.split_once("\nEOF\n")
-            .ok_or_else(|| anyhow::anyhow!("unterminated pesign recipe certificate block"))?
+            .ok_or(RecipeError("unterminated pesign recipe certificate block"))?
     };
-    ensure!(
+    RecipeError::check(
         !following.lines().any(|line| line == CERT_START),
-        "duplicate pesign recipe certificate block"
-    );
+        "duplicate pesign recipe certificate block",
+    )?;
     if !embedded.is_empty() {
-        ensure!(
+        RecipeError::check(
             embedded.starts_with("-----BEGIN CERTIFICATE-----\n")
                 && embedded.ends_with("\n-----END CERTIFICATE-----"),
-            "invalid embedded pesign recipe certificate"
-        );
+            "invalid embedded pesign recipe certificate",
+        )?;
         let (remaining, actual) = parse_x509_pem(embedded.as_bytes())
-            .map_err(|_| anyhow::anyhow!("invalid embedded pesign recipe certificate"))?;
+            .map_err(|_| RecipeError("invalid embedded pesign recipe certificate"))?;
         let (_, expected) = parse_x509_pem(certificate.as_bytes())
-            .map_err(|_| anyhow::anyhow!("invalid lease project certificate"))?;
-        ensure!(
+            .map_err(|_| RecipeError("invalid lease project certificate"))?;
+        RecipeError::check(
             remaining.is_empty() && actual.contents == expected.contents,
-            "pesign recipe certificate differs from the lease project certificate"
-        );
+            "pesign recipe certificate differs from the lease project certificate",
+        )?;
     }
     Ok(())
 }
@@ -206,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn requires_complete_pairs_and_preserves_all_rpms() -> Result<()> {
+    fn requires_complete_pairs_and_preserves_all_rpms() -> anyhow::Result<()> {
         assert_eq!(
             check_sources(&manifest(VALID))?,
             VALID[1..4].iter().map(|name| (*name).to_owned()).collect()
@@ -247,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_certificate_must_match_current_lease() -> Result<()> {
+    fn embedded_certificate_must_match_current_lease() -> anyhow::Result<()> {
         let pem = include_str!("../../tests/fixtures/project-certificate.pem");
         let cert = ProjectCertificate::parse(pem.as_bytes().to_vec())?;
         let recipe = |body: &str| format!("Name: pesign-repackage\n{CERT_START}\n{body}EOF\n");

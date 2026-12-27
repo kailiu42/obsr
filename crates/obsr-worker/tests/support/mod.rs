@@ -23,7 +23,9 @@ use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time::{interval, timeout};
 
-pub(crate) use self::gateway::{CertificateReply, CommitReply, GatewayServer, Published, Session};
+pub(crate) use self::gateway::{
+    CertificateReply, CommitReply, GatewayServer, Published, ResolveReply, Session,
+};
 use self::idp::{CLIENT_ID, Idp, SECRET};
 use self::storage::ReplayInputs;
 pub(crate) use self::storage::{PatchFault, StoreServer};

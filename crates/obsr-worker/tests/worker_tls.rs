@@ -27,8 +27,8 @@ use tonic::Status;
 use support::replay::{self, Scenario};
 use support::{
     BINARY, BINARY_MD5, Build, CertificateReply, CommitReply, LOG_END, LOG_START, PatchFault,
-    Published, RECIPE, RECIPE_NAME, Session, Worker, assign, assign_sources, cancel, renew,
-    revision, within,
+    Published, RECIPE, RECIPE_NAME, ResolveReply, Session, Worker, assign, assign_sources, cancel,
+    renew, revision, within,
 };
 
 const LEASE: u64 = 11;
@@ -118,15 +118,16 @@ fn outcome(finished: &JobFinished, expected: JobOutcome, committed: bool) {
 const TERMINAL_PUBLICATION: &str = "job result not committed";
 const RECLASSIFIED_PUBLICATION: &str = "job result fencing reclassified by cancellation";
 const SUPERSEDED_PUBLICATION: &str = "retrying job result after superseded RPC";
+const INPUT_PREPARATION_FAILURE: &str = "input preparation failed";
 
-fn publication_events(worker: &Worker, message: &str) -> Vec<Value> {
+fn worker_events(worker: &Worker, message: &str) -> Vec<Value> {
     // The child writes JSON logs to non-terminal stderr.
     worker
         .stderr()
         .lines()
         .filter(|line| line.contains(message))
         .map(|line| {
-            let event: Value = serde_json::from_str(line).expect("structured publication log");
+            let event: Value = serde_json::from_str(line).expect("structured worker log");
             assert_eq!(event["fields"]["message"], message);
             event
         })
@@ -134,7 +135,7 @@ fn publication_events(worker: &Worker, message: &str) -> Vec<Value> {
 }
 
 fn job_event(worker: &Worker, message: &str, job: u64, level: &str) -> Value {
-    let mut events = publication_events(worker, message)
+    let mut events = worker_events(worker, message)
         .into_iter()
         .filter(|event| event["fields"]["job_id"] == job);
     let mut event = events
@@ -910,7 +911,7 @@ async fn mtls_handshake_heartbeat_and_successful_publication() {
         worker.storage.staged(job, "meta"),
         format!("{}  demo\n{BINARY_MD5}  toolchain\n", revision()).as_bytes(),
     );
-    assert!(publication_events(&worker, TERMINAL_PUBLICATION).is_empty());
+    assert!(worker_events(&worker, TERMINAL_PUBLICATION).is_empty());
 }
 
 #[tokio::test]
@@ -1368,7 +1369,7 @@ async fn check_cancel_modes(mut worker: Worker, assignment: impl Fn(u64, u64) ->
         assert_eq!(worker.storage.staged_names(job), names);
         build.wait_for_kill().await;
     }
-    assert_eq!(publication_events(&worker, TERMINAL_PUBLICATION).len(), 1);
+    assert_eq!(worker_events(&worker, TERMINAL_PUBLICATION).len(), 1);
 }
 
 /// W4: no arrival order permits KILL to supersede DISCARD.
@@ -1595,8 +1596,8 @@ async fn fenced_and_mismatched_results_are_not_committed() {
         JobOutcome::Succeeded,
         None,
     );
-    assert!(publication_events(&worker, SUPERSEDED_PUBLICATION).is_empty());
-    assert_eq!(publication_events(&worker, TERMINAL_PUBLICATION).len(), 7);
+    assert!(worker_events(&worker, SUPERSEDED_PUBLICATION).is_empty());
+    assert_eq!(worker_events(&worker, TERMINAL_PUBLICATION).len(), 7);
     let output = worker.output();
     for private in [
         "obsrcap.fixture-",
@@ -1653,7 +1654,7 @@ async fn fencing_reclassifies_a_racing_kill_without_losing_immutable_results() {
             );
         }
     });
-    assert!(publication_events(&worker, TERMINAL_PUBLICATION).is_empty());
+    assert!(worker_events(&worker, TERMINAL_PUBLICATION).is_empty());
     assert_eq!(
         job_event(&worker, RECLASSIFIED_PUBLICATION, job, "WARN"),
         json!({
@@ -1783,7 +1784,263 @@ async fn superseded_commit_retries_with_renewed_lease() {
             }),
         );
     }
-    assert!(publication_events(&worker, TERMINAL_PUBLICATION).is_empty());
+    assert!(worker_events(&worker, TERMINAL_PUBLICATION).is_empty());
+}
+
+fn input_warning(worker: &Worker, job: u64, phase: &str, outcome: &str) -> Value {
+    let event = job_event(worker, INPUT_PREPARATION_FAILURE, job, "WARN");
+    assert_eq!(event["attempt"], 1);
+    assert_eq!(event["mode"], "normal");
+    assert_eq!(event["phase"], phase);
+    assert_eq!(event["outcome"], outcome);
+    event
+}
+
+fn assert_input_details_hidden(worker: &Worker, job: u64, detail: &str, staged: Option<&[u8]>) {
+    let output = worker.output();
+    let live = worker.gateway.live_log(job);
+    for (channel, bytes) in [
+        ("daemon", Some(output.as_bytes())),
+        ("live", Some(live.as_slice())),
+        ("uploaded", staged),
+    ] {
+        if let Some(bytes) = bytes {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains(detail), "remote details in {channel} log");
+            assert!(
+                !text.contains("obsrcap.fixture-") && !text.contains("fixture-access-"),
+                "credentials in {channel} log"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn resolve_inputs_rejection_and_exhaustion_publish_only_a_safe_failure_log() {
+    const DETAIL: &str = "private-fixture-resolve-status";
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+
+    for (job, expected, reason_excerpt, code, requests) in [
+        (1, JobOutcome::Failed, "dispatcher rejected", "Internal", 1),
+        (
+            2,
+            JobOutcome::Badhost,
+            "retries exhausted",
+            "Unavailable",
+            5,
+        ),
+    ] {
+        if requests == 1 {
+            worker
+                .gateway
+                .script_resolve([ResolveReply::Error(Status::internal(DETAIL))]);
+        } else {
+            worker
+                .gateway
+                .script_resolve([ResolveReply::Error(Status::deadline_exceeded(DETAIL))]);
+            worker.gateway.script_resolve(
+                (1..requests).map(|_| ResolveReply::Error(Status::unavailable(DETAIL))),
+            );
+        }
+        let prior_requests = worker.gateway.resolve_requests().len();
+        session.send(ToWorker::AssignJob(assign(job, LEASE))).await;
+        session.started(job).await;
+        outcome(&session.finished(job).await, expected, true);
+
+        let seen = worker.gateway.resolve_requests();
+        let calls = &seen[prior_requests..];
+        assert_eq!(calls.len(), requests);
+        assert!(
+            calls
+                .iter()
+                .all(|&call| call == (job, 1, session.access_generation, LEASE)),
+            "ResolveInputs retries changed credentials or job identity: {calls:?}"
+        );
+        assert_eq!(worker.storage.source_fetches(), 0);
+        assert_eq!(worker.storage.binary_fetches(), 0);
+        worker.gateway.check_publication(job, 1, |calls| {
+            let names: &[_] = if expected == JobOutcome::Badhost {
+                &["logfile"]
+            } else {
+                &["logfile", "meta"]
+            };
+            manifest(calls[0], expected, names);
+        });
+        let event = input_warning(&worker, job, "resolve_inputs", expected.as_str_name());
+        assert_eq!(event["grpc_code"], code);
+        let reason = event["reason"].as_str().expect("diagnostic reason");
+        assert!(reason.contains(reason_excerpt));
+        if requests > 1 {
+            assert_eq!(event["retries"], 4);
+        }
+        let bytes = worker.storage.staged(job, "logfile");
+        let log = std::str::from_utf8(&bytes).expect("UTF-8 failure log");
+        let note = format!("obsr-worker: input preparation failed: {reason} (gRPC {code})");
+        assert!(
+            log.lines().any(|line| line == note),
+            "missing diagnostic build note for {code}"
+        );
+        assert!(!log.contains(LOG_START), "build ran without inputs");
+        assert_input_details_hidden(&worker, job, DETAIL, Some(&bytes));
+    }
+}
+
+#[tokio::test]
+async fn resolve_inputs_recovers_from_retry_and_a_superseded_fence() {
+    const DETAIL: &str = "private-fixture-superseded-resolve-status";
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    let (entered, pending) = oneshot::channel();
+    let (reply, held) = oneshot::channel();
+    worker.gateway.script_resolve([
+        ResolveReply::Error(Status::unavailable(DETAIL)),
+        ResolveReply::Held {
+            entered,
+            reply: held,
+        },
+    ]);
+
+    let job = 1;
+    session.send(ToWorker::AssignJob(assign(job, LEASE))).await;
+    let started = session.started(job).await;
+    within("ResolveInputs retry on original lease", pending)
+        .await
+        .expect("held ResolveInputs RPC arrived");
+    session
+        .send(ToWorker::LeaseRenewed(renew(job, RENEWED)))
+        .await;
+    session.barrier().await;
+    reply
+        .send(Status::failed_precondition(DETAIL))
+        .expect("return fence for superseded ResolveInputs RPC");
+
+    worker.wait_build(started.slot).await.finish();
+    outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
+    assert_eq!(
+        worker.gateway.resolve_requests(),
+        [
+            (job, 1, session.access_generation, LEASE),
+            (job, 1, session.access_generation, LEASE),
+            (job, 1, session.access_generation, RENEWED),
+        ]
+    );
+    assert_eq!(worker.storage.source_leases(), [RENEWED]);
+    worker.gateway.check_publication(job, 1, |calls| {
+        assert_eq!(calls[0].request.lease_id, RENEWED);
+        manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+    });
+    assert!(worker_events(&worker, INPUT_PREPARATION_FAILURE).is_empty());
+    let log = worker.storage.staged(job, "logfile");
+    assert_input_details_hidden(&worker, job, DETAIL, Some(&log));
+}
+
+#[tokio::test]
+async fn resolve_inputs_fencing_does_not_stage_or_commit() {
+    const DETAIL: &str = "private-fixture-current-resolve-fence";
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+
+    for (job, status) in [
+        (1, Status::failed_precondition(DETAIL)),
+        (2, Status::permission_denied(DETAIL)),
+    ] {
+        let code = format!("{:?}", status.code());
+        worker.gateway.script_resolve([ResolveReply::Error(status)]);
+        session.send(ToWorker::AssignJob(assign(job, LEASE))).await;
+        session.started(job).await;
+        outcome(&session.finished(job).await, JobOutcome::Failed, false);
+        assert!(worker.storage.staged_names(job).is_empty());
+        worker.gateway.check_publication(job, 0, |_| {});
+        let event = input_warning(&worker, job, "resolve_inputs", "fenced");
+        assert_eq!(event["grpc_code"], code);
+        assert!(event["reason"].as_str().unwrap().contains("fenced"));
+        assert_input_details_hidden(&worker, job, DETAIL, None);
+    }
+    assert_eq!(
+        worker.gateway.resolve_requests(),
+        [
+            (1, 1, session.access_generation, LEASE),
+            (2, 1, session.access_generation, LEASE)
+        ]
+    );
+    assert_eq!(worker.storage.source_fetches(), 0);
+    assert_eq!(worker.storage.binary_fetches(), 0);
+    assert_eq!(worker.gateway.begin_count(), 0);
+}
+
+#[tokio::test]
+async fn input_download_recovers_with_renewed_capability_and_fences_repeated_401s() {
+    const DETAIL: &str = "private-fixture-storage-401-body";
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+
+    for (job, recovered) in [(1, true), (2, false)] {
+        let prior_sources = worker.storage.source_fetches();
+        let prior_begins = worker.gateway.begin_count();
+        let (entered, release) = worker.storage.expire_next_source(DETAIL);
+        session.send(ToWorker::AssignJob(assign(job, LEASE))).await;
+        let started = session.started(job).await;
+        within("source GET with original capability", entered)
+            .await
+            .expect("held source GET arrived");
+
+        // Rotate while the first request is in flight. The storage client
+        // retries that GET before the worker receives a staging error.
+        let (entered, second_release) = worker.storage.expire_next_source(DETAIL);
+        session
+            .send(ToWorker::LeaseRenewed(renew(job, RENEWED)))
+            .await;
+        session.barrier().await;
+        release
+            .send(())
+            .expect("return 401 for original capability");
+        within("storage client retry with refreshed capability", entered)
+            .await
+            .expect("held retried source GET arrived");
+
+        // A second rejection forces the worker to retry staging, not just
+        // repeat the individual request inside the storage client.
+        let third = (!recovered).then(|| worker.storage.expire_next_source(DETAIL));
+        second_release
+            .send(())
+            .expect("return 401 for refreshed capability");
+        if let Some((entered, release)) = third {
+            within("source GET after staging restarted", entered)
+                .await
+                .expect("held restarted source GET arrived");
+            release.send(()).expect("return terminal 401");
+            outcome(&session.finished(job).await, JobOutcome::Failed, false);
+            assert_eq!(worker.gateway.begin_count(), prior_begins);
+            assert!(worker.storage.staged_names(job).is_empty());
+            worker.gateway.check_publication(job, 0, |_| {});
+            let event = input_warning(&worker, job, "input_staging", "fenced");
+            assert_eq!(event["http_status"], 401);
+            assert_eq!(event["reason"], "storage capability rejected");
+        } else {
+            worker.wait_build(started.slot).await.finish();
+            outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
+            worker.gateway.check_publication(job, 1, |calls| {
+                assert_eq!(calls[0].capability_generation, RENEWED);
+                manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+            });
+            assert!(worker_events(&worker, INPUT_PREPARATION_FAILURE).is_empty());
+        }
+        assert_eq!(
+            &worker.storage.source_leases()[prior_sources..],
+            &[LEASE, RENEWED, RENEWED]
+        );
+        let log = recovered.then(|| worker.storage.staged(job, "logfile"));
+        assert_input_details_hidden(&worker, job, DETAIL, log.as_deref());
+    }
+    assert_eq!(
+        worker.gateway.resolve_requests(),
+        [
+            (1, 1, session.access_generation, LEASE),
+            (2, 1, session.access_generation, LEASE),
+        ],
+        "only staging should retry after a storage 401"
+    );
 }
 
 #[tokio::test]

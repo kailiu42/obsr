@@ -28,7 +28,7 @@ use crate::{
         BuildPlan,
         args::vm_disk_mib,
         pesign,
-        recipe::{MAX_RECIPE_BYTES, RecipeFeatures},
+        recipe::{MAX_RECIPE_BYTES, RecipeError, RecipeFeatures},
     },
     project_certificate::{ProjectCertificate, source_name_conflicts},
     resources::MIB,
@@ -38,13 +38,13 @@ pub(crate) const SOURCES: &str = ".build-srcdir";
 const PACKAGES: &str = ".pkgs";
 const FOLLOWUP_DISK_OVERFLOW: &str = "pesign follow-up disk budget overflows";
 
-/// A failed input preparation; messages are safe for the build log.
+/// A failed input preparation. Use `diagnostic` for logging, not `Display`.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InputError {
     #[error("{0}")]
     Manifest(&'static str),
     #[error(transparent)]
-    Recipe(anyhow::Error),
+    Recipe(RecipeError),
     #[error(transparent)]
     Storage(#[from] DataPlaneError),
 }
@@ -65,6 +65,44 @@ impl InputError {
 
     pub(crate) fn unauthorized(&self) -> bool {
         matches!(self, Self::Storage(DataPlaneError::Unauthorized))
+    }
+
+    pub(crate) fn diagnostic(&self) -> (&'static str, Option<u16>) {
+        use DataPlaneError as Error;
+
+        let error = match self {
+            Self::Manifest(reason) | Self::Recipe(RecipeError(reason)) => return (reason, None),
+            Self::Storage(error) => error,
+        };
+        match error {
+            Error::Unauthorized => ("storage capability rejected", Some(401)),
+            Error::Forbidden => ("storage access forbidden", Some(403)),
+            Error::NotFound => ("storage object not found", Some(404)),
+            Error::TooLarge => ("storage size limit exceeded", Some(413)),
+            Error::Status { status, .. } => ("storage request failed", Some(status.as_u16())),
+            Error::Conflict(kind) => (
+                match kind {
+                    ConflictKind::Fenced => "storage fenced the lease",
+                    ConflictKind::AlreadyCommitted => "storage attempt already committed",
+                    ConflictKind::Unknown => "storage request conflicted",
+                },
+                Some(409),
+            ),
+            Error::DigestMismatch => ("storage SHA-256 differs from the job manifest", None),
+            Error::Timeout => ("storage request timed out", None),
+            Error::Transport => ("storage transport failed", None),
+            Error::Unstable => ("storage transfer could not stabilize", None),
+            Error::Protocol => ("invalid storage protocol data", None),
+            Error::Io(error) if error.kind() == io::ErrorKind::StorageFull => {
+                ("insufficient local disk space for build inputs", None)
+            }
+            Error::Io(_) => ("local file I/O failed while staging build inputs", None),
+            Error::Configuration => ("invalid storage client configuration", None),
+            Error::UntrustedUrl => ("untrusted storage URL", None),
+            Error::InvalidName => ("invalid storage filename", None),
+            Error::UploadExpired => ("storage upload expired", None),
+            _ => ("storage operation failed", None),
+        }
     }
 }
 
@@ -106,7 +144,8 @@ pub(crate) async fn prepare(
 ) -> Result<PreparedInputs, InputError> {
     let budget = if plan.mode.is_followup() {
         let config = &runtime.config.build;
-        let disk = vm_disk_mib(config.vm.disk, grant).map_err(InputError::Recipe)?;
+        let disk = vm_disk_mib(config.vm.disk, grant)
+            .map_err(|_| InputError::Recipe(RecipeError("missing resource charge")))?;
         StageBudget::Followup(FollowupDisk {
             guest_disk: disk
                 .checked_mul(MIB)
@@ -139,8 +178,8 @@ pub(crate) async fn prepare(
             .iter()
             .any(|source| source_name_conflicts(&source.name))
     {
-        return Err(InputError::Recipe(anyhow::anyhow!(
-            "source file collides with _projectcert.crt"
+        return Err(InputError::Recipe(RecipeError(
+            "source file collides with _projectcert.crt",
         )));
     }
     Ok(prepared)
@@ -454,7 +493,7 @@ pub(crate) fn provenance(
 async fn inspect_recipe(path: &Path) -> Result<RecipeFeatures, InputError> {
     let file = tokio::fs::File::open(path).await?;
     let length = file.metadata().await?.len();
-    let too_large = || InputError::Recipe(anyhow::anyhow!("build recipe exceeds 16 MiB"));
+    let too_large = || InputError::Recipe(RecipeError("build recipe exceeds 16 MiB"));
     if length > MAX_RECIPE_BYTES {
         return Err(too_large());
     }
