@@ -73,6 +73,15 @@ for (const visual of visualCases) {
           name: `Delete ${resource.name}`,
           exact: true,
         });
+        const wipe = main
+          .locator(".core-toolbar")
+          .filter({
+            has: page.getByRole("link", {
+              name: resource.primary,
+              exact: true,
+            }),
+          })
+          .getByRole("button", { name: "Wipe binaries", exact: true });
         const neutral = resource.alternative
           ? [
               main.getByRole("link", {
@@ -81,7 +90,7 @@ for (const visual of visualCases) {
               }),
               rebuild,
             ]
-          : [rebuild];
+          : [rebuild, wipe];
         const { width } = visual.options.viewport;
         const rows = new Set<number>();
         for (const action of [primary, ...neutral, danger]) {
@@ -142,6 +151,10 @@ for (const visual of visualCases) {
         if (width === 1280) {
           await rebuild.focus();
           await page.keyboard.press("Tab");
+          if (resource.name === "package") {
+            await expect(wipe).toBeFocused();
+            await page.keyboard.press("Tab");
+          }
           await expect(danger).toBeFocused();
           expect(
             await danger.evaluate((el) => el.matches(":focus-visible")),
