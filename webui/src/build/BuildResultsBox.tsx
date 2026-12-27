@@ -3,7 +3,15 @@ import type { ComponentProps, ReactNode } from "react";
 import type { Schema } from "../api/client";
 import { Card } from "../components/ui/card";
 import { BuildControls } from "./BuildControls";
-import { BuildLogBadge, BuildStatusBadge } from "./BuildStatusBadge";
+import {
+  BuildLogBadge,
+  BuildStatusBadge,
+  BuildTargetBadge,
+} from "./BuildStatusBadge";
+import {
+  BuildStatusDetails,
+  BuildStatusDetailsScope,
+} from "./BuildStatusDetails";
 import { ResultsHeading } from "./ResultsHeading";
 import { buildCodes, getBuildStatus, isBuildCode } from "./status";
 import {
@@ -48,17 +56,22 @@ function TargetSummary({
 }
 
 function ResultsPanel({
+  project,
   stream,
   targets,
+  showDetails,
   renderTarget,
 }: {
+  project: string;
   stream: ComponentProps<typeof ResultsHeading>["results"];
   targets: readonly Schema["TargetEvent"][] | undefined;
+  showDetails?: boolean;
   renderTarget: (target: Schema["TargetEvent"], column: number) => ReactNode;
 }) {
   return (
     <section className="core-build-results">
       <ResultsHeading title="Build Results" results={stream} />
+      {showDetails && <BuildStatusDetails />}
       {targets && (
         <Card className="core-panel build-targets" size="sm">
           {targets.length === 0 ? (
@@ -73,7 +86,7 @@ function ResultsPanel({
                   <dt>
                     {target.repository} / {target.arch}
                     <span className="build-target-state">
-                      <BuildStatusBadge code={target.state} />
+                      <BuildTargetBadge project={project} target={target} />
                     </span>
                   </dt>
                   <dd>{renderTarget(target, column)}</dd>
@@ -97,6 +110,7 @@ export function ProjectBuildResults({
   const { data } = stream;
   return (
     <ResultsPanel
+      project={project}
       stream={stream}
       targets={data?.targets}
       renderTarget={({ repository, arch }, column) => (
@@ -122,53 +136,62 @@ export function BuildResultsBox({
 }) {
   const stream = useResultsStream(project, pkg);
   const { data: results } = stream;
+  const rows = "rows" in results ? results.rows : undefined;
   const index = "rowIndex" in results ? results.rowIndex.get(pkg) : undefined;
-  const row =
-    "rows" in results && index !== undefined ? results.rows[index] : undefined;
+  const row = index === undefined ? undefined : rows?.[index];
   return (
-    <ResultsPanel
-      stream={stream}
+    <BuildStatusDetailsScope
+      key={JSON.stringify([project, pkg])}
+      project={project}
       targets={results.targets}
-      renderTarget={(target, column) => (
-        <>
-          <BuildLogBadge
-            project={project}
-            row={row}
-            target={target}
-            column={column}
-          />
-          <Link
-            className="body-link"
-            to="/package/binaries/$project/$package/$repository/$arch"
-            params={{
-              project,
-              package: pkg,
-              repository: target.repository,
-              arch: target.arch,
-            }}
-            aria-label={`Binaries: ${target.repository} ${target.arch}`}
-          >
-            Binaries
-          </Link>
-          <Link
-            className="body-link"
-            to="/package/resources/$project/$package"
-            params={{ project, package: pkg }}
-            search={{ repository: target.repository, arch: target.arch }}
-            aria-label={`Resources: ${target.repository} ${target.arch}`}
-          >
-            Resources
-          </Link>
-          <BuildControls
-            project={project}
-            packageName={pkg}
-            target={{ repository: target.repository, arch: target.arch }}
-            canWrite={canWrite}
-            running={row?.codes[column] === "building"}
-            wipe
-          />
-        </>
-      )}
-    />
+      rows={rows}
+    >
+      <ResultsPanel
+        project={project}
+        stream={stream}
+        targets={results.targets}
+        showDetails
+        renderTarget={(target, column) => (
+          <>
+            <BuildLogBadge
+              project={project}
+              row={row}
+              target={target}
+              column={column}
+            />
+            <Link
+              className="body-link"
+              to="/package/binaries/$project/$package/$repository/$arch"
+              params={{
+                project,
+                package: pkg,
+                repository: target.repository,
+                arch: target.arch,
+              }}
+              aria-label={`Binaries: ${target.repository} ${target.arch}`}
+            >
+              Binaries
+            </Link>
+            <Link
+              className="body-link"
+              to="/package/resources/$project/$package"
+              params={{ project, package: pkg }}
+              search={{ repository: target.repository, arch: target.arch }}
+              aria-label={`Resources: ${target.repository} ${target.arch}`}
+            >
+              Resources
+            </Link>
+            <BuildControls
+              project={project}
+              packageName={pkg}
+              target={{ repository: target.repository, arch: target.arch }}
+              canWrite={canWrite}
+              running={row?.codes[column] === "building"}
+              wipe
+            />
+          </>
+        )}
+      />
+    </BuildStatusDetailsScope>
   );
 }

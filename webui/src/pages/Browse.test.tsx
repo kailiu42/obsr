@@ -295,10 +295,18 @@ test("links package statuses on a later page to their logs and leaves missing re
     const row = within(table.getByRole("row", { name: `${name} No result` }));
     expect(row.getByRole("cell", { name: "No result" })).toBeVisible();
     expect(row.getAllByRole("link")).toEqual([row.getByRole("link", { name })]);
+    expect(row.queryByRole("button")).toBeNull();
   }
+  expect(
+    table.queryByRole("button", { name: /build status details/i }),
+  ).toBeNull();
 });
 
-test("shows the worst package result, all target statuses and a package-filtered Monitor link", async () => {
+test("shows the worst package result and opens diagnostics for its targets", async () => {
+  const user = userEvent.setup();
+  const first = "nothing provides pkgconfig(liburing) needed by hello";
+  const second = "nothing provides pkgconfig(libseccomp) needed by hello";
+  const details = `${first}, ${second}`;
   server.use(
     http.get(resultsPath, () =>
       HttpResponse.json({
@@ -307,8 +315,8 @@ test("shows the worst package result, all target statuses and a package-filtered
         rows: [
           {
             package: "hello",
-            codes: ["building", "failed", null],
-            details: {},
+            codes: ["building", "unresolvable", null],
+            details: { "1": details },
           },
         ],
       } satisfies Schema["ResultMatrix"]),
@@ -316,18 +324,42 @@ test("shows the worst package result, all target statuses and a package-filtered
   );
   browse("/project/show/Factory");
   const table = await packageTable();
-  const badge = await table.findByRole("link", {
-    name: "1 failed / 3: hello build results",
+  const badge = await table.findByRole("button", {
+    name: "1 unresolvable / 3: hello build status details",
   });
-  expect(badge).toHaveTextContent("1 failed / 3");
-  expect(badge).toHaveAttribute(
-    "href",
-    "/project/monitor/Factory?package=hello",
+  await user.hover(badge);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(
+    `standard / aarch64: ${first}`,
   );
-  expect(badge).toHaveAttribute(
-    "aria-description",
-    "standard / x86_64: building; standard / aarch64: failed; testing / x86_64: No result",
+  await user.unhover(badge);
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+  act(() => table.getByRole("link", { name: "hello" }).focus());
+  await user.tab();
+  expect(badge).toHaveFocus();
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(second);
+  await user.keyboard("{Enter}");
+  expect(
+    await screen.findByRole("heading", { name: "Build status details" }),
+  ).toBeVisible();
+  const panel = within(
+    screen.getByRole("region", { name: "Build status details" }),
   );
+  expect(
+    panel.getByRole("heading", { name: "Missing dependencies" }),
+  ).toBeVisible();
+  const items = panel.getAllByRole("listitem");
+  expect(items).toHaveLength(2);
+  expect(items[0]).toHaveTextContent("pkgconfig(liburing)");
+  expect(items[1]).toHaveTextContent("pkgconfig(libseccomp)");
+  await user.click(
+    screen.getByRole("button", { name: "Copy original details" }),
+  );
+  expect(await navigator.clipboard.readText()).toBe(details);
+  await user.keyboard("{Escape}");
+  expect(badge).toHaveFocus();
+  expect(
+    table.getByRole("link", { name: "Monitor: hello build results" }),
+  ).toHaveAttribute("href", "/project/monitor/Factory?package=hello");
 });
 
 test("does not add a package status column when the result matrix has no targets", async () => {
@@ -369,7 +401,9 @@ test("a layer project hides cached build results without fetching or subscribing
   const table = await packageTable();
   expect(table.getByRole("link", { name: "hello" })).toBeVisible();
   expect(table.queryByRole("columnheader", { name: "Status" })).toBeNull();
-  expect(table.queryByRole("link", { name: /build log/i })).toBeNull();
+  expect(
+    table.queryByRole("button", { name: /build status details/i }),
+  ).toBeNull();
   expect(screen.queryByRole("heading", { name: "Build Results" })).toBeNull();
   expect(resultRequests).not.toHaveBeenCalled();
   expect(streamRequests).not.toHaveBeenCalled();
@@ -455,7 +489,16 @@ test("updates package and project build results from one matrix and one live str
   server.use(
     http.get(resultsPath, ({ request }) => {
       snapshots.push(new URL(request.url).search);
-      return HttpResponse.json(singleTargetMatrix);
+      return HttpResponse.json({
+        ...singleTargetMatrix,
+        rows: [
+          {
+            package: "hello",
+            codes: ["building"],
+            details: { "0": "Building hello.spec" },
+          },
+        ],
+      } satisfies Schema["ResultMatrix"]);
     }),
     http.get(`${resultsPath}/events`, ({ request }) => {
       streams.push(new URL(request.url).search);
@@ -468,8 +511,8 @@ test("updates package and project build results from one matrix and one live str
   try {
     browse("/project/show/Factory");
     const table = await packageTable();
-    const initial = await table.findByRole("link", {
-      name: "building: hello standard x86_64 build log",
+    const initial = await table.findByRole("button", {
+      name: "building: hello standard x86_64 build status details",
     });
     expect(initial).toBeVisible();
     expect(
@@ -479,12 +522,13 @@ test("updates package and project build results from one matrix and one live str
       expect(streams).toEqual([`?since=${singleTargetMatrix.cursor}`]),
     );
 
+    await userEvent.click(initial);
     const patch = {
       package: "hello",
       repository: "standard",
       arch: "x86_64",
       code: "succeeded",
-      details: null,
+      details: "Build completed with reproducibility warnings",
     } satisfies Schema["ResultEvent"];
     events.enqueue(
       new TextEncoder().encode(
@@ -492,10 +536,29 @@ test("updates package and project build results from one matrix and one live str
       ),
     );
     expect(
-      await table.findByRole("link", {
-        name: "succeeded: hello standard x86_64 build log",
+      await table.findByRole("button", {
+        name: "succeeded: hello standard x86_64 build status details",
       }),
     ).toBeVisible();
+    expect(
+      await screen.findByText("Build completed with reproducibility warnings"),
+    ).toBeVisible();
+    events.enqueue(
+      new TextEncoder().encode(
+        `id: live-2\nevent: result\ndata: ${JSON.stringify({
+          ...patch,
+          details: "Build completed with a missing debuginfo package",
+        })}\n\n`,
+      ),
+    );
+    expect(
+      await screen.findByText(
+        "Build completed with a missing debuginfo package",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Build completed with reproducibility warnings"),
+    ).toBeNull();
     expect(
       screen.getByRole("link", { name: "1 succeeded: standard x86_64" }),
     ).toBeVisible();

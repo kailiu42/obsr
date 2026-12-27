@@ -16,6 +16,10 @@ import { packagesOptions, projectOptions } from "../../api/queries/projects";
 import { yoctoRoleOptions } from "../../api/queries/yocto";
 import { useSession } from "../../auth";
 import { ProjectBuildResults } from "../../build/BuildResultsBox";
+import {
+  BuildStatusDetails,
+  BuildStatusDetailsScope,
+} from "../../build/BuildStatusDetails";
 import { RebuildButton } from "../../build/RebuildButton";
 import { useProjectResultsStream } from "../../build/useResultsStream";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
@@ -270,6 +274,7 @@ export function ProjectOverviewPage() {
   const { data: yocto } = useQuery(yoctoRoleOptions(project));
   const layer = isLayerProject(yocto?.role);
   const results = useProjectResultsStream(project, !layer);
+  const buildResults = layer ? undefined : results.data;
   const { data: config, isSuccess: configReadable } = useQuery({
     ...documentOptions(project, undefined, "yocto"),
     enabled: yocto?.role === "composition",
@@ -356,18 +361,22 @@ export function ProjectOverviewPage() {
           />
         </div>
       )}
-      <div className={layer ? "browse-stack" : "browse-overview"}>
-        {!layer && (
-          <Card className="core-panel browse-results" size="sm">
-            <ProjectBuildResults project={project} stream={results} />
-          </Card>
-        )}
-        <Packages
-          key={project}
-          project={project}
-          results={layer ? undefined : results.data}
-        />
-      </div>
+      <BuildStatusDetailsScope
+        key={`build-details/${project}`}
+        project={project}
+        targets={buildResults?.targets}
+        rows={buildResults?.rows}
+      >
+        <BuildStatusDetails />
+        <div className={layer ? "browse-stack" : "browse-overview"}>
+          {!layer && (
+            <Card className="core-panel browse-results" size="sm">
+              <ProjectBuildResults project={project} stream={results} />
+            </Card>
+          )}
+          <Packages key={project} project={project} results={buildResults} />
+        </div>
+      </BuildStatusDetailsScope>
     </div>
   );
 }
