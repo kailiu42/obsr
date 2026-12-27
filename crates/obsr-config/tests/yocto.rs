@@ -54,12 +54,45 @@ fn yocto_is_opt_in_and_accepts_a_zero_repository_interval() {
         .yocto
         .expect("Yocto configured");
     assert_eq!(settings.autorev_interval_secs, 900);
+    assert!(settings.precise_overrides.is_empty());
     let frozen: Prp = "My:Project/frozen".parse().unwrap();
     let fast: Prp = "My:Project/fast".parse().unwrap();
     assert_eq!(settings.autorev_overrides[&frozen], 0);
     assert_eq!(settings.autorev_overrides[&fast], 30);
     assert_eq!(settings.kirkstone.digest.as_str(), "a".repeat(64));
     assert_eq!(settings.scarthgap.core_snapshot_id, 2);
+}
+
+#[test]
+fn precise_overrides_are_opt_in_and_support_defaults_and_zero_limits() {
+    let mut config = scheduler();
+    let mut settings = yocto();
+    settings["precise_overrides"] = json!({
+        "My:Project/default": {},
+        "My:Project/custom": {"max_roots": 4, "max_remaining": 6, "max_waves": 2},
+        "My:Project/zero": {"max_roots": 0, "max_remaining": 0, "max_waves": 0}
+    });
+    config["scheduler"]["yocto"] = settings;
+    let settings = load_config(&config).unwrap().scheduler.yocto.unwrap();
+    let default: Prp = "My:Project/default".parse().unwrap();
+    let custom: Prp = "My:Project/custom".parse().unwrap();
+    let zero: Prp = "My:Project/zero".parse().unwrap();
+    assert_eq!(settings.precise_overrides[&default].max_roots, 8);
+    assert_eq!(settings.precise_overrides[&default].max_remaining, None);
+    assert_eq!(settings.precise_overrides[&default].max_waves, 3);
+    assert_eq!(settings.precise_overrides[&custom].max_roots, 4);
+    assert_eq!(settings.precise_overrides[&custom].max_remaining, Some(6));
+    assert_eq!(settings.precise_overrides[&custom].max_waves, 2);
+    assert_eq!(settings.precise_overrides[&zero].max_roots, 0);
+    assert_eq!(settings.precise_overrides[&zero].max_remaining, Some(0));
+    assert_eq!(settings.precise_overrides[&zero].max_waves, 0);
+    let omitted: Prp = "My:Project/omitted".parse().unwrap();
+    assert!(!settings.precise_overrides.contains_key(&omitted));
+    assert!(
+        jsonschema::validator_for(&schema(Component::Scheduler))
+            .unwrap()
+            .is_valid(&config)
+    );
 }
 
 #[test]
@@ -81,6 +114,15 @@ fn yocto_rejects_untrusted_origins_and_bad_executor_or_repository_pins() {
         ("/scarthgap/core_commit", json!("main")),
         ("/scarthgap/core_snapshot_id", json!(0)),
         ("/autorev_overrides", json!({"missing-repository": 0})),
+        ("/precise_overrides", json!({"missing-repository": {}})),
+        (
+            "/precise_overrides",
+            json!({"My:Project/repo": {"max_waves": -1}}),
+        ),
+        (
+            "/precise_overrides",
+            json!({"My:Project/repo": {"enabled": false}}),
+        ),
     ] {
         let mut settings = yocto();
         if let Some(field) = settings.pointer_mut(pointer) {

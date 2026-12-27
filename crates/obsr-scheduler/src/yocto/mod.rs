@@ -1,4 +1,4 @@
-//! Composition planning, batch scheduling, and recovery.
+//! Composition planning, wave scheduling, and recovery.
 
 mod context;
 mod dispatch;
@@ -34,6 +34,7 @@ use obsr_yocto::context::ContextInputs;
 use obsr_yocto::impact::History;
 use obsr_yocto::plan::{TargetResolution, ValidatedPlan};
 use obsr_yocto::result::{Activity, classify};
+use obsr_yocto::wave::PreciseLimits;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sqlx::{PgPool, PgTransaction};
@@ -75,7 +76,9 @@ pub struct YoctoOptions {
     pub autorev_interval: Duration,
     /// Optional per-repository polling interval.
     pub autorev_overrides: BTreeMap<Prp, Duration>,
-    /// Maximum automatic batch rounds in one immutable context.
+    /// Repositories that opt in to precise waves.
+    pub precise_overrides: BTreeMap<Prp, PreciseLimits>,
+    /// Maximum automatic batch rounds per dispatch cycle.
     pub max_batch_rounds: u32,
     /// Maximum concurrent download lookups against cachestore.
     pub download_probe_concurrency: usize,
@@ -359,18 +362,22 @@ async fn project_active_job(
     else {
         return Ok(recover());
     };
-    let projected_job = state
-        .lastcheck
-        .as_ref()
-        .and_then(|lastcheck| lastcheck["yocto_job_id"].as_i64())
-        .map(JobId::new);
-    let jobs = if let Some(id) = projected_job {
-        PgBuildJobs
-            .yocto_job(&mut tx, id)
-            .await?
+    let lastcheck = state.lastcheck.as_ref();
+    let wave_jobs = lastcheck.and_then(|value| value["yocto_job_ids"].as_array());
+    let batch_job = lastcheck.and_then(|value| value["yocto_job_id"].as_i64());
+    let jobs = if wave_jobs.is_some() || batch_job.is_some() {
+        let mut jobs = Vec::new();
+        for id in wave_jobs
             .into_iter()
-            .map(|job| (job.job.id, job.state))
-            .collect()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .chain(batch_job)
+        {
+            if let Some(job) = PgBuildJobs.yocto_job(&mut tx, JobId::new(id)).await? {
+                jobs.push((job.job.id, job.state));
+            }
+        }
+        jobs
     } else {
         yocto_control_jobs(&mut tx, &target.target, None, i64::MAX)
             .await?

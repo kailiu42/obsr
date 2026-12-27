@@ -112,6 +112,10 @@ pub struct SchedulerYoctoConfig {
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, u64>")]
     pub autorev_overrides: BTreeMap<Prp, u64>,
+    /// Precise scheduling limits for opted-in project/repository pairs.
+    #[serde(default)]
+    #[schemars(with = "BTreeMap<String, PreciseOverrideConfig>")]
+    pub precise_overrides: BTreeMap<Prp, PreciseOverrideConfig>,
     /// Maximum number of batch waves before a context is considered nonconvergent.
     #[serde(default = "default_batch_rounds")]
     #[schemars(range(min = 1))]
@@ -124,6 +128,25 @@ pub struct SchedulerYoctoConfig {
     #[serde(default = "default_fetch_attempts")]
     #[schemars(range(min = 1, max = 65535))]
     pub fetch_attempts: u32,
+}
+
+/// Limits for precise scheduling of one repository.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct PreciseOverrideConfig {
+    /// Maximum number of roots eligible for precise scheduling.
+    #[serde(default = "default_precise_roots")]
+    pub max_roots: usize,
+    /// Maximum remaining units; defaults to max_roots when omitted.
+    pub max_remaining: Option<usize>,
+    /// Maximum precise waves per cycle; 0 disables precise scheduling.
+    #[serde(default = "default_batch_rounds")]
+    pub max_waves: u32,
+}
+
+const fn default_precise_roots() -> usize {
+    8
 }
 
 const fn default_batch_rounds() -> u32 {
