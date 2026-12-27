@@ -27,6 +27,31 @@ fn webui_contract_matches_the_server() {
 }
 
 #[test]
+fn build_log_download_documents_current_and_snapshot_errors() {
+    let api = contract();
+    let path = "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/download";
+    let download = &api["paths"][path]["get"];
+    let which = download["parameters"]
+        .as_array()
+        .expect("log download parameters")
+        .iter()
+        .find(|parameter| parameter["name"] == "which")
+        .expect("log download selector");
+    let choices = which["schema"]["enum"].as_array().expect("selector enum");
+    for choice in ["current", "last", "last_succeeded"] {
+        assert!(choices.contains(&json!(choice)));
+    }
+    assert_eq!(which["required"], false);
+    assert!(download["responses"]["200"]["content"]["text/plain; charset=utf-8"].is_object());
+    for status in ["404", "413", "503"] {
+        assert_eq!(
+            download["responses"][status]["content"]["application/problem+json"]["schema"]["$ref"],
+            "#/components/schemas/Problem"
+        );
+    }
+}
+
+#[test]
 fn component_inventory_is_a_public_get_operation() {
     let api = contract();
     let paths = &api["paths"];

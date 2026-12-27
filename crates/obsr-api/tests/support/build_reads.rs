@@ -25,6 +25,7 @@ use obsr_model::{
     },
 };
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 
 type BuildFileKey = (Prpa, Option<MultibuildName>, FileName);
 type PackageKey = (Prpa, MultibuildName);
@@ -53,12 +54,45 @@ pub struct BuildConfigCall {
 }
 
 #[derive(Default)]
+struct LiveTimeline {
+    current: Option<LiveChunk>,
+    change: Option<(u64, LiveChange)>,
+}
+
+impl LiveTimeline {
+    fn page(&self, start: u64, max_bytes: usize) -> Option<LiveChunk> {
+        self.current.as_ref().map(|chunk| {
+            let skip = start
+                .saturating_sub(chunk.offset)
+                .min(chunk.data.len() as u64) as usize;
+            let remaining = &chunk.data[skip..];
+            let data = remaining[..max_bytes.min(remaining.len())].to_vec();
+            LiveChunk {
+                job: chunk.job,
+                offset: if data.is_empty() {
+                    start
+                } else {
+                    start.max(chunk.offset)
+                },
+                end: chunk.end,
+                data,
+            }
+        })
+    }
+}
+
+enum LiveChange {
+    Replace(Result<Option<LiveChunk>, BuildReadError>),
+    Stall(oneshot::Sender<()>),
+}
+
+#[derive(Default)]
 pub struct FakeBuildReads {
     current: Mutex<ResultList>,
     lastbuild: Mutex<ResultList>,
     queries: Mutex<Vec<ResultQuery>>,
     repository_states: Mutex<HashMap<Prpa, BuildRepoStatus>>,
-    live: Mutex<Option<LiveChunk>>,
+    live: Mutex<LiveTimeline>,
     last: Mutex<Option<Bytes>>,
     succeeded: Mutex<Option<Bytes>>,
     binaries: Mutex<HashMap<PackageKey, Vec<Binary>>>,
@@ -204,19 +238,35 @@ impl FakeBuildReads {
     }
 
     fn set_live_chunk(&self, attempt: u32, offset: u64, bytes: &[u8], end: Option<u64>) {
-        *self.live.lock().expect("live log lock") = Some(LiveChunk {
-            job: JobAttempt {
-                id: JobId::new(1),
-                attempt: Attempt::new(attempt),
-            },
-            offset,
-            data: bytes.to_vec(),
-            end,
-        });
+        *self.live.lock().expect("live log lock") = LiveTimeline {
+            current: Some(LiveChunk {
+                job: JobAttempt {
+                    id: JobId::new(1),
+                    attempt: Attempt::new(attempt),
+                },
+                offset,
+                data: bytes.to_vec(),
+                end,
+            }),
+            change: None,
+        };
     }
 
     pub fn end_live(&self) {
-        *self.live.lock().expect("live log lock") = None;
+        *self.live.lock().expect("live log lock") = LiveTimeline::default();
+    }
+
+    /// Apply a transition just before the next live read at the given offset.
+    pub fn change_live_at(&self, start: u64, change: Result<Option<LiveChunk>, BuildReadError>) {
+        self.live.lock().expect("live log lock").change =
+            Some((start, LiveChange::Replace(change)));
+    }
+
+    /// Signal entry to the next live read at the given offset, then wait for cancellation.
+    pub fn stall_live_at(&self, start: u64) -> oneshot::Receiver<()> {
+        let (entered, receiver) = oneshot::channel();
+        self.live.lock().expect("live log lock").change = Some((start, LiveChange::Stall(entered)));
+        receiver
     }
 
     pub fn set_archive(&self, which: LogSelect, bytes: &[u8]) {
@@ -480,24 +530,19 @@ impl BuildReads for FakeBuildReads {
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<Option<LiveChunk>, BuildReadError>> {
         Box::pin(async move {
-            let live = self.live.lock().expect("live log lock");
-            Ok(live.as_ref().map(|chunk| {
-                let skip = start
-                    .saturating_sub(chunk.offset)
-                    .min(chunk.data.len() as u64) as usize;
-                let remaining = &chunk.data[skip..];
-                let data = remaining[..max_bytes.min(remaining.len())].to_vec();
-                LiveChunk {
-                    job: chunk.job,
-                    offset: if data.is_empty() {
-                        start
-                    } else {
-                        start.max(chunk.offset)
-                    },
-                    end: chunk.end,
-                    data,
+            let entered = {
+                let mut live = self.live.lock().expect("live log lock");
+                match live.change.take_if(|(offset, _)| *offset == start) {
+                    Some((_, LiveChange::Stall(entered))) => entered,
+                    Some((_, LiveChange::Replace(change))) => {
+                        live.current = change?;
+                        return Ok(live.page(start, max_bytes));
+                    }
+                    None => return Ok(live.page(start, max_bytes)),
                 }
-            }))
+            };
+            let _ = entered.send(());
+            std::future::pending().await
         })
     }
 
