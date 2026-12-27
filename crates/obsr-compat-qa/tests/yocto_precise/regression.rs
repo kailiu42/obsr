@@ -256,6 +256,28 @@ fn append_start(attempt: &mut Value, event: Value) {
 }
 
 #[test]
+fn precise_leaf_rejects_image_execution_in_root_wave() {
+    let mut cell = leaf();
+    let mut single_wave = cell["batch"]["waves"][0].clone();
+    single_wave["mode"] = json!("precise");
+    single_wave
+        .as_object_mut()
+        .expect("fixture wave")
+        .remove("mode_reason");
+    let image = single_wave["attempts"][0]["starts"][2].clone();
+
+    let mut also_in_followup = cell.clone();
+    append_start(
+        &mut also_in_followup["precise"]["waves"][0]["attempts"][0],
+        image,
+    );
+    rejected(&also_in_followup, "built the image before replanning");
+
+    cell["precise"]["waves"] = json!([single_wave]);
+    rejected(&cell, "built the image before replanning");
+}
+
+#[test]
 fn leaf_rejects_extra_preparation_even_if_the_input_matches() {
     let mut cell = leaf();
     let attempt = &mut cell["precise"]["waves"][1]["attempts"][0];
@@ -325,6 +347,29 @@ fn zlib_equivalence_requires_real_root_execution_and_replan() {
     let mut still_changed = zlib(false);
     still_changed["precise"]["waves"][1]["tasks"][1]["input"] = json!(digest('4'));
     rejected(&still_changed, "downstream reuse inputs");
+}
+
+#[test]
+fn equivalent_zlib_rejects_unrelated_rebuilds_across_waves() {
+    let mut root_wave = zlib(false);
+    let unrelated = start(&root_wave["precise"]["waves"][0]["tasks"][2]);
+    append_start(
+        &mut root_wave["precise"]["waves"][0]["attempts"][0],
+        unrelated.clone(),
+    );
+    rejected(&root_wave, "rebuilt an unrelated package");
+
+    let mut followup = zlib(false);
+    let wave = &mut followup["precise"]["waves"][1];
+    wave["mode"] = json!("precise");
+    wave["expected_attempt_count"] = json!(1);
+    wave["attempts"] = json!([{
+        "job": 2, "attempt": 1, "started_at_ms": 1200, "ended_at_ms": 1800,
+        "exit_code": 0, "start_count": 1, "starts": [unrelated]
+    }]);
+    rejected(&followup, "rebuilt an unrelated package");
+    followup["precise"]["waves"][1]["attempts"][0]["starts"][0]["purpose"] = json!("prepare");
+    rejected(&followup, "rebuilt an unrelated package");
 }
 
 #[test]
