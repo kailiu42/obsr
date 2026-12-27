@@ -181,6 +181,7 @@ pub(crate) fn documented_business() -> OpenApiRouter<AppState> {
         .merge(v1::services::router())
         .merge(v1::scmsync::router())
         .merge(v1::yocto::router())
+        .merge(v1::yocto_plans::router())
         .merge(v1::layers::router())
         .merge(v1::domains::router())
         .merge(v1::credentials::router())

@@ -6,6 +6,7 @@ pub(crate) mod meta;
 pub(crate) mod scm;
 pub(crate) mod services;
 pub(crate) mod yocto;
+pub(crate) mod yocto_plan;
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};

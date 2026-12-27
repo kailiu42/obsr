@@ -4,8 +4,12 @@ pub mod support;
 use std::num::NonZeroUsize;
 
 use axum::http::{Method, StatusCode, header};
-use obsr_model::xml;
+use obsr_model::{
+    events::{EventPayload, YoctoPlanRequestedV1},
+    xml,
+};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 
 const CONFIG: &str = "/source/Compose/_yocto";
@@ -382,5 +386,129 @@ async fn composition_reference_checks_use_selected_yaml_and_current_paths_withou
     let protected_tool = api.call(Method::GET, CONFIG, Some(ALICE), "").await;
     protected_tool.assert_status(StatusCode::FORBIDDEN);
     assert_eq!(protected_tool.body, forbidden.body);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn xml_plan_requests_advance_only_selected_targets_and_roll_back_without_an_event() {
+    let api = SourceApi::start().await;
+    setup_composition(&api).await;
+    const REPOSITORIES: &str =
+        r#"<repository name="standard"><arch>x86_64</arch><arch>aarch64</arch></repository>"#;
+    let project_meta = |flags| {
+        format!(
+            r#"<project><person userid="alice" role="maintainer"/>{flags}{REPOSITORIES}</project>"#
+        )
+    };
+    meta(&api, "Compose", &project_meta("")).await;
+    api.call(Method::PUT, CONFIG, Some(ALICE), BASE_YAML)
+        .await
+        .assert_ok();
+
+    const SCOPED: &str = "plan&repository=standard&arch=x86_64";
+    command(&api, "Compose", SCOPED, Some(BOB))
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    for invalid in ["plan&repository=missing", "plan&arch=ppc64le"] {
+        command(&api, "Compose", invalid, Some(ALICE))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
+    command(&api, "Tool", "plan", Some(ADMIN))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    let pool = api.db().pool();
+    let outbox = || {
+        sqlx::query_as::<_, (i16, Value)>(
+            "SELECT version, payload FROM events WHERE kind = $1 ORDER BY id",
+        )
+        .bind(YoctoPlanRequestedV1::TYPE)
+        .fetch_all(pool)
+    };
+    assert!(outbox().await.expect("read outbox").is_empty());
+
+    let list = || api.call(Method::GET, "/source/Compose/_yocto/plan", Some(BOB), "");
+    for generation in ["1", "2"] {
+        let receipt = command(&api, "Compose", SCOPED, Some(ALICE)).await;
+        receipt.assert_api_wire_xml(StatusCode::OK);
+        let document = roxmltree::Document::parse(receipt.text()).expect("plan receipt");
+        let status = document.root_element();
+        assert_eq!(status.tag_name().name(), "status");
+        assert_eq!(status.attribute("code"), Some("ok"));
+        let receipts: Vec<_> = status
+            .children()
+            .filter(|node| node.has_tag_name("data"))
+            .map(|node| (node.attribute("name"), node.text()))
+            .collect();
+        assert_eq!(receipts, [(Some("standard/x86_64"), Some(generation))]);
+    }
+    let listing = list().await;
+    listing.assert_api_wire_xml(StatusCode::OK);
+    let document = roxmltree::Document::parse(listing.text()).expect("plan list");
+    let plans = document.root_element();
+    assert_eq!(plans.tag_name().name(), "yoctoplans");
+    let mut targets: Vec<_> = plans
+        .children()
+        .filter(|node| node.has_tag_name("target"))
+        .map(|node| {
+            (
+                node.attribute("repository"),
+                node.attribute("arch"),
+                node.attribute("requested"),
+                node.attribute("phase"),
+            )
+        })
+        .collect();
+    targets.sort_unstable();
+    assert_eq!(
+        targets,
+        [
+            (Some("standard"), Some("aarch64"), Some("0"), Some("idle")),
+            (Some("standard"), Some("x86_64"), Some("2"), Some("idle")),
+        ]
+    );
+    let filtered = api
+        .call(
+            Method::GET,
+            "/source/Compose/_yocto/plan?repository=standard&arch=aarch64",
+            Some(BOB),
+            "",
+        )
+        .await;
+    filtered.assert_api_wire_xml(StatusCode::OK);
+    let document = roxmltree::Document::parse(filtered.text()).expect("filtered plan list");
+    let [target]: [_; 1] = document
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("target"))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one selected target");
+    assert_eq!(target.attribute("arch"), Some("aarch64"));
+
+    let events = outbox().await.expect("read request events");
+    let event = json!({"project": "Compose", "repository": "standard", "arch": "x86_64"});
+    let version = i16::try_from(YoctoPlanRequestedV1::VERSION).expect("outbox version");
+    assert_eq!(events, [(version, event.clone()), (version, event)]);
+
+    // Force the final outbox write to fail after registering a request for both targets.
+    sqlx::query(
+        "ALTER TABLE events ADD CONSTRAINT reject_unscoped_plan_request
+         CHECK (kind <> 'yocto.plan.requested' OR payload ? 'repository')",
+    )
+    .execute(pool)
+    .await
+    .expect("reject future plan request events");
+    command(&api, "Compose", "plan", Some(ALICE))
+        .await
+        .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+    meta(&api, "Compose", &project_meta("<lock><enable/></lock>")).await;
+    command(&api, "Compose", SCOPED, Some(ALICE))
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "locked");
+    let after = list().await;
+    after.assert_status(StatusCode::OK);
+    assert_eq!(after.body, listing.body);
+    assert_eq!(outbox().await.expect("read outbox after failure"), events);
     api.close().await;
 }

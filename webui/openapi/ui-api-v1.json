@@ -476,6 +476,101 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions": {
+      "get": {
+        "summary": "List visible installed plans that use this layer's recipe or append.",
+        "operationId": "listYoctoCompositions",
+        "parameters": [
+          {
+            "name": "layer",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque continuation returned by the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoCompositionPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pagination query",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Layer package source is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Layer or package not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}": {
       "get": {
         "summary": "Show a project's metadata, build repositories and available edits.",
@@ -5685,6 +5780,692 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/yocto/plans": {
+      "get": {
+        "summary": "List planning targets and their requested and installed generations.",
+        "operationId": "listYoctoPlans",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/YoctoTargetPlan"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Composition not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "Request planning and return the new generation for each selected target.",
+        "operationId": "requestYoctoPlans",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/YoctoPlanScope"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/YoctoRequestedPlan"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, non-composition project or unknown target",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Planning or CSRF authorization failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}": {
+      "get": {
+        "summary": "Read the planning context, plan result and the leading groups of affected units.",
+        "operationId": "getYoctoPlan",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "plan",
+            "in": "query",
+            "description": "Plan ID; omit to read the installed plan",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoPlanDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid plan query",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Composition, target or plan not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units": {
+      "get": {
+        "summary": "List units in the installed plan, ordered by unit name.",
+        "operationId": "listYoctoPlanUnits",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Filter by package status code.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "root",
+            "in": "query",
+            "description": "Filter by the root unit named in the attribution.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Return units strictly after this unit name.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoUnitPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid unit filter or pagination",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Composition, target or plan not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}": {
+      "get": {
+        "summary": "Read a unit's source, appends, status, attribution and immediate dependencies.",
+        "operationId": "getYoctoPlanUnit",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "unit",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoUnitDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Composition, target, plan or unit not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/graph": {
+      "get": {
+        "summary": "Read a bounded dependency graph centered on a unit.",
+        "operationId": "getYoctoPlanUnitGraph",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "unit",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/YoctoGraphDirection",
+              "default": "both"
+            }
+          },
+          {
+            "name": "depth",
+            "in": "query",
+            "description": "Distance from the center. Larger values are clamped to the server limit.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "max_nodes",
+            "in": "query",
+            "description": "Node cap, including the center, bounded by the server's configured limit.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoGraph"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid graph query",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Composition, target, plan or unit not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Dependency artifacts unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/sigdiff/{task}": {
+      "get": {
+        "summary": "Read BitBake's signature difference for one task, as bounded UTF-8 text.",
+        "operationId": "getYoctoPlanUnitSigDiff",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "unit",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^do_[a-z0-9_]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoSigDiff"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid BitBake task name",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Composition, target, plan, unit or difference not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Signature difference artifacts unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/resource-capabilities/{name}": {
       "put": {
         "summary": "Register a capability label. Re-registering an existing label has no effect.",
@@ -9725,6 +10506,47 @@
           }
         }
       },
+      "YoctoComposition": {
+        "type": "object",
+        "required": ["project", "repository", "arch", "unit"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "status": {
+            "type": ["string", "null"]
+          },
+          "unit": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoCompositionPage": {
+        "type": "object",
+        "required": ["compositions", "total"],
+        "properties": {
+          "compositions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoComposition"
+            }
+          },
+          "next_cursor": {
+            "type": ["string", "null"]
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "YoctoConfigDocument": {
         "type": "object",
         "required": ["content", "rev", "sha256"],
@@ -9795,6 +10617,267 @@
           }
         }
       },
+      "YoctoGraph": {
+        "type": "object",
+        "required": ["nodes", "edges", "truncated"],
+        "properties": {
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoGraphEdge"
+            }
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "YoctoGraphEdge": {
+        "type": "object",
+        "required": ["from", "to"],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Unit that depends on `to`."
+          },
+          "to": {
+            "type": "string",
+            "description": "Unit needed by `from`."
+          }
+        }
+      },
+      "YoctoInstalledPlan": {
+        "type": "object",
+        "required": ["id", "generation", "created_at"],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "YoctoPlanContext": {
+        "type": "object",
+        "required": [
+          "digest",
+          "release",
+          "executor_image",
+          "bitbake",
+          "layers",
+          "machine",
+          "distro",
+          "targets",
+          "config_rev",
+          "autorev"
+        ],
+        "properties": {
+          "autorev": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "bitbake": {
+            "$ref": "#/components/schemas/YoctoPlanSource"
+          },
+          "config_rev": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "distro": {
+            "type": "string"
+          },
+          "executor_image": {
+            "type": "string"
+          },
+          "layers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoPlanSource"
+            }
+          },
+          "machine": {
+            "type": "string"
+          },
+          "release": {
+            "type": "string"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "YoctoPlanDetail": {
+        "type": "object",
+        "required": [
+          "id",
+          "generation",
+          "created_at",
+          "context",
+          "root_groups"
+        ],
+        "properties": {
+          "context": {
+            "$ref": "#/components/schemas/YoctoPlanContext"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/YoctoPlanFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "root_groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoPlanRootGroup"
+            }
+          },
+          "status_counts": {
+            "type": ["object", "null"],
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "YoctoPlanFailure": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoPlanPhase": {
+        "type": "string",
+        "enum": ["idle", "resolving", "planning", "failed"]
+      },
+      "YoctoPlanRootGroup": {
+        "type": "object",
+        "required": ["affected"],
+        "properties": {
+          "affected": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "origin": {
+            "type": ["string", "null"]
+          },
+          "root_unit": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "YoctoPlanScope": {
+        "type": "object",
+        "properties": {
+          "arch": {
+            "type": ["string", "null"]
+          },
+          "repository": {
+            "type": ["string", "null"]
+          }
+        },
+        "additionalProperties": false
+      },
+      "YoctoPlanSource": {
+        "type": "object",
+        "required": ["project", "commit"],
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoPlanUnit": {
+        "type": "object",
+        "required": ["unit", "pn", "layer"],
+        "properties": {
+          "layer": {
+            "type": "string"
+          },
+          "pn": {
+            "type": "string"
+          },
+          "root_unit": {
+            "type": ["string", "null"]
+          },
+          "status": {
+            "type": ["string", "null"]
+          },
+          "unit": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoRequestedPlan": {
+        "type": "object",
+        "required": ["repository", "arch", "generation"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "repository": {
+            "type": "string"
+          }
+        }
+      },
       "YoctoRoleName": {
         "type": "string",
         "enum": ["layer", "bitbake", "composition"]
@@ -9817,6 +10900,197 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "YoctoSigDiff": {
+        "type": "object",
+        "required": ["text", "bytes", "truncated"],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Original number of bytes in the diff before truncation and decoding.",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "YoctoTargetPlan": {
+        "type": "object",
+        "required": ["repository", "arch", "requested_generation", "phase"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "installed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/YoctoInstalledPlan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/YoctoPlanPhase"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "requested_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "state": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "YoctoUnitAppend": {
+        "type": "object",
+        "required": ["layer", "path", "commit"],
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoUnitDetail": {
+        "type": "object",
+        "required": [
+          "unit",
+          "pn",
+          "layer",
+          "commit",
+          "recipe_path",
+          "appends",
+          "signature"
+        ],
+        "properties": {
+          "appends": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoUnitAppend"
+            }
+          },
+          "commit": {
+            "type": "string"
+          },
+          "dependencies": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/YoctoUnitNeighbors"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_success_signature": {
+            "type": ["string", "null"]
+          },
+          "layer": {
+            "type": "string"
+          },
+          "pn": {
+            "type": "string"
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/YoctoUnitReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recipe_path": {
+            "type": "string"
+          },
+          "reverse_dependencies": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/YoctoUnitNeighbors"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sigdiff_tasks": {
+            "type": ["array", "null"],
+            "items": {
+              "type": "string"
+            }
+          },
+          "signature": {
+            "type": "string"
+          },
+          "status": {
+            "type": ["string", "null"]
+          },
+          "unit": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoUnitNeighbors": {
+        "type": "object",
+        "required": ["count", "units"],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "units": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "YoctoUnitPage": {
+        "type": "object",
+        "required": ["units"],
+        "properties": {
+          "next_cursor": {
+            "type": ["string", "null"]
+          },
+          "units": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoPlanUnit"
+            }
+          }
+        }
+      },
+      "YoctoUnitReason": {
+        "type": "object",
+        "required": ["direct"],
+        "properties": {
+          "direct": {
+            "type": "boolean"
+          },
+          "origin": {
+            "type": ["string", "null"]
+          },
+          "root_unit": {
+            "type": ["string", "null"]
           }
         }
       }

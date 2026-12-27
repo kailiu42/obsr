@@ -474,3 +474,77 @@ fn role_principal_search_documents_session_authentication_and_query_contract() {
         );
     }
 }
+
+#[test]
+fn yocto_plans_document_browser_guards_and_pagination() {
+    let api = contract();
+    let root = "/ui-api/v1/projects/{project}/yocto/plans";
+    let write = &api["paths"][root]["post"];
+    assert_eq!(write["security"], json!([{"sessionCookie": []}]));
+    assert!(
+        write["parameters"]
+            .as_array()
+            .expect("write parameters")
+            .iter()
+            .any(|param| {
+                param["in"] == "header"
+                    && param["name"] == "X-CSRF-Token"
+                    && param["required"] == true
+            })
+    );
+    let body = resolve_schema(
+        &api,
+        &write["requestBody"]["content"]["application/json"]["schema"],
+    );
+    assert!(body["properties"]["repository"].is_object());
+    assert!(body["properties"]["arch"].is_object());
+    let requested = resolve_schema(
+        &api,
+        &write["responses"]["202"]["content"]["application/json"]["schema"]["items"],
+    );
+    assert_eq!(requested["properties"]["generation"]["type"], "integer");
+
+    let target = format!("{root}/{{repo}}/{{arch}}");
+    let units = format!("{target}/units");
+    let unit = format!("{units}/{{unit}}");
+    let graph = format!("{unit}/graph");
+    let sigdiff = format!("{unit}/sigdiff/{{task}}");
+    let compositions = "/ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions";
+    for (path, query_fields) in [
+        (root, &[][..]),
+        (&target, &["plan"][..]),
+        (&units, &["status", "root", "cursor", "limit"][..]),
+        (&unit, &[][..]),
+        (&graph, &["direction", "depth", "max_nodes"][..]),
+        (&sigdiff, &[][..]),
+        (compositions, &["cursor", "limit"][..]),
+    ] {
+        let read = &api["paths"][path]["get"];
+        assert_eq!(
+            read["security"],
+            json!([{}, {"sessionCookie": []}]),
+            "{path}"
+        );
+        assert_eq!(
+            read["responses"]["default"]["$ref"], "#/components/responses/Problem",
+            "{path}"
+        );
+        let parameters = read["parameters"].as_array().expect("route parameters");
+        let query: Vec<_> = parameters.iter().filter(|p| p["in"] == "query").collect();
+        assert_eq!(query.len(), query_fields.len(), "{path}");
+        for name in query_fields {
+            assert!(
+                query
+                    .iter()
+                    .any(|p| p["name"] == *name && p["required"] == false),
+                "{path}: {name}"
+            );
+        }
+        if let Some(limit) = query.iter().find(|p| p["name"] == "limit") {
+            let schema = &limit["schema"];
+            assert_eq!(schema["minimum"].as_f64(), Some(1.0), "{path}");
+            assert_eq!(schema["maximum"].as_f64(), Some(500.0), "{path}");
+            assert_eq!(schema["default"], 100, "{path}");
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! OBS XML endpoints for Yocto project roles and composition history.
+//! OBS XML endpoints for Yocto configuration, planning, and attribution.
 
 use axum::{
     Extension, Router,
@@ -11,7 +11,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use obsr_model::types::{Login, ProjectName, Sha256};
+use obsr_model::{
+    types::{Arch, Login, MultibuildName, ProjectName, RepoName, Sha256},
+    xml::{
+        ApiStatus,
+        status::{StatusData, StatusItem},
+    },
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -19,7 +25,7 @@ use crate::{
     auth::Principal,
     error::ApiError,
     mcp::conditional::Condition,
-    source::{api_ok, invalid, scm, unsupported, xml, yocto},
+    source::{api_ok, invalid, scm, unsupported, xml, yocto, yocto_plan},
 };
 
 use super::projects::query_params;
@@ -31,12 +37,16 @@ pub(crate) fn router() -> Router<AppState> {
             get(read).put(write).post(command),
         )
         .route("/source/{project}/_yocto/history", get(history))
+        .route("/source/{project}/_yocto/plan", get(plan_status))
+        .route("/source/{project}/_yocto/why", get(why))
 }
 
 #[derive(Deserialize)]
 struct CommandQuery {
     cmd: Option<String>,
     role: Option<String>,
+    repository: Option<RepoName>,
+    arch: Option<Arch>,
 }
 
 #[derive(Deserialize)]
@@ -89,11 +99,181 @@ async fn command(
             yocto::set_role(&state, &principal, &project, role, condition).await?;
         }
         Some("sync") => scm::sync_project(&state, &principal, &project).await?,
-        Some("plan") => return Err(unsupported("plan")),
+        Some("plan") => {
+            let requested = yocto_plan::request(
+                &state,
+                &principal,
+                &project,
+                &yocto_plan::PlanScope {
+                    repository: query.repository,
+                    arch: query.arch,
+                },
+            )
+            .await?;
+            let items = std::iter::once(StatusItem::Summary("Ok".to_owned()))
+                .chain(requested.into_iter().map(|row| {
+                    StatusItem::Data(StatusData {
+                        name: format!("{}/{}", row.repository, row.arch),
+                        value: row.generation.to_string(),
+                    })
+                }))
+                .collect();
+            return xml(&ApiStatus {
+                code: "ok".to_owned(),
+                origin: None,
+                items,
+            });
+        }
         Some(_) => return Err(unsupported("cmd")),
         None => return Err(invalid("cmd")),
     }
     Ok(api_ok())
+}
+
+#[derive(Serialize)]
+#[serde(rename = "yoctoplans")]
+struct PlanStatus {
+    #[serde(rename = "target")]
+    targets: Vec<PlanTarget>,
+}
+
+#[derive(Serialize)]
+struct PlanTarget {
+    #[serde(rename = "@repository")]
+    repository: String,
+    #[serde(rename = "@arch")]
+    arch: String,
+    #[serde(rename = "@requested")]
+    requested: i64,
+    #[serde(rename = "@installed", skip_serializing_if = "Option::is_none")]
+    installed: Option<i64>,
+    #[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
+    id: Option<i64>,
+    #[serde(rename = "@created_at", skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
+    #[serde(rename = "@phase")]
+    phase: &'static str,
+    #[serde(rename = "@state", skip_serializing_if = "Option::is_none")]
+    state: Option<String>,
+}
+
+async fn plan_status(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<ProjectName>, PathRejection>,
+    query: Result<Query<yocto_plan::PlanScope>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Path(project) = path.map_err(|_| invalid("project"))?;
+    let rows = yocto_plan::list(&state, &principal, &project, &query_params(query)?).await?;
+    xml(&PlanStatus {
+        targets: rows
+            .into_iter()
+            .map(|row| PlanTarget {
+                repository: row.repository,
+                arch: row.arch,
+                requested: row.requested_generation,
+                installed: row.installed.as_ref().map(|plan| plan.generation),
+                id: row.installed.as_ref().map(|plan| plan.id),
+                created_at: row.installed.map(|plan| plan.created_at),
+                phase: row.phase.as_str(),
+                state: row.state,
+            })
+            .collect(),
+    })
+}
+
+#[derive(Deserialize)]
+struct WhyQuery {
+    repository: RepoName,
+    arch: Arch,
+    package: MultibuildName,
+    task: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename = "why")]
+struct Why {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    appends: WhyAppends,
+}
+
+#[derive(Serialize)]
+struct WhyAppends {
+    #[serde(rename = "append")]
+    items: Vec<WhyAppend>,
+}
+
+#[derive(Serialize)]
+struct WhyAppend {
+    #[serde(rename = "@layer")]
+    layer: String,
+    #[serde(rename = "@path")]
+    path: String,
+    #[serde(rename = "@commit")]
+    commit: String,
+}
+
+async fn why(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<ProjectName>, PathRejection>,
+    query: Result<Query<WhyQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Path(project) = path.map_err(|_| invalid("project"))?;
+    let query = query_params(query)?;
+    if let Some(task) = &query.task {
+        let diff = yocto_plan::sigdiff(
+            &state,
+            &principal,
+            &project,
+            &query.repository,
+            &query.arch,
+            &query.package,
+            task,
+        )
+        .await?;
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            diff.text,
+        )
+            .into_response());
+    }
+    let unit = yocto_plan::unit_attribution(
+        &state,
+        &principal,
+        &project,
+        &query.repository,
+        &query.arch,
+        &query.package,
+    )
+    .await?;
+    let (direct, root, origin) = unit.reason.map_or((None, None, None), |reason| {
+        (Some(reason.direct), reason.root_unit, reason.origin)
+    });
+    xml(&Why {
+        direct,
+        root,
+        origin,
+        appends: WhyAppends {
+            items: unit
+                .appends
+                .into_iter()
+                .map(|append| WhyAppend {
+                    layer: append.layer,
+                    path: append.path,
+                    commit: append.commit,
+                })
+                .collect(),
+        },
+    })
 }
 
 async fn read(
