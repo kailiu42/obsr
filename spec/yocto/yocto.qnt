@@ -1,7 +1,7 @@
 module yocto_bounds {
-  type Config = { packages: int, contexts: int, faults: int, attempts: int, maxRounds: int, modes: Set[str] }
-  pure val TLC: Config = { packages: 2, contexts: 2, faults: 2, attempts: 2, maxRounds: 3, modes: Set("batch", "precise") }
-  pure val SIM: Config = { packages: 3, contexts: 3, faults: 4, attempts: 2, maxRounds: 3, modes: Set("batch", "precise") }
+  type Config = { packages: int, contexts: int, faults: int, attempts: int, maxRounds: int, maxWaves: int, modes: Set[str] }
+  pure val TLC: Config = { packages: 2, contexts: 2, faults: 2, attempts: 2, maxRounds: 3, maxWaves: 2, modes: Set("batch", "precise") }
+  pure val SIM: Config = { packages: 3, contexts: 3, faults: 4, attempts: 2, maxRounds: 3, maxWaves: 2, modes: Set("batch", "precise") }
 }
 
 module yocto_core {
@@ -28,7 +28,7 @@ module yocto_core {
   type State = {
     context: int, pending: bool, epoch: int, planner: Planner, nextPlanner: int, plan: Plan, previousPlan: Plan,
     jobs: int -> Job, lastSettled: Job, nextJob: int, settleSeq: int, results: int -> Result,
-    batchRounds: int -> int,
+    batchRounds: int -> int, preciseWaves: int -> int,
     failures: Set[int], equivalent: Set[int], broken: int, merged: Set[(int, int)], faults: int,
     audit: Audit, blockedBefore: Set[int], observed: Set[str],
   }
@@ -58,12 +58,13 @@ module yocto_core {
     ("running", "failed"), ("running", "cancelled")
   )
   pure def units(c: Config): Set[int] = 1.to(c.packages)
-  // The library is a prerequisite of both the application and the image.
-  pure def deps(p: int): Set[int] = if (p == 1) Set() else Set(1)
+  // The library is a prerequisite of both dependents; package 4 is another root.
+  pure def deps(p: int): Set[int] = if (p == 1 or p == 4) Set() else Set(1)
   pure def initial(c: Config, failures: Set[int], equivalent: Set[int], broken: int): State = {
     context: 1, pending: true, epoch: 1, planner: noPlanner, nextPlanner: 1, plan: noPlan, previousPlan: noPlan,
     jobs: Map(), lastSettled: noJob, nextJob: 1, settleSeq: 0,
     results: units(c).mapBy(_ => noResult), batchRounds: 1.to(c.contexts).mapBy(_ => 0),
+    preciseWaves: 1.to(c.contexts).mapBy(_ => 0),
     failures: failures, equivalent: equivalent,
     broken: broken, merged: Set(), faults: 0,
     audit: { fenced: true, monotone: true, successProven: true, once: true, completeImport: true, edges: true, held: true },
@@ -125,14 +126,14 @@ module yocto_core {
   pure def batchLimit(x: State, c: Config): bool =
     if (x.plan.context == 0) false else x.batchRounds.get(x.plan.context) >= c.maxRounds
   pure def nonconverging(x: State, c: Config, bug: str, p: int): bool =
-    c.modes == Set("batch") and batchLimit(x, c) and actionables(x, c, bug).contains(p)
+    c.modes.contains("batch") and batchLimit(x, c) and actionables(x, c, bug).contains(p)
   pure def plannerActive(x: State): bool = x.planner.attempt != 0
   pure def queueReady(x: State): bool =
     x.plan.generation > 0 and x.plan.settledAt == x.settleSeq and not(x.plan.dispatched)
   pure def quietIn(x: State, c: Config, bug: str): bool =
     not(x.pending or plannerActive(x)) and x.jobs.keys().size() == 0 and
       (not(queueReady(x)) or actionables(x, c, bug).size() == 0 or
-        (c.modes == Set("batch") and batchLimit(x, c)))
+        (c.modes.contains("batch") and batchLimit(x, c)))
 
   pure def request(x: State, bug: str): State =
     if (bug == "coalesce_into_running" and x.planner.status == "running") x
@@ -185,7 +186,7 @@ module yocto_core {
     ...noJob, id: id, mode: mode, generation: x.plan.generation, context: x.plan.context,
     epoch: x.epoch, units: members, expected: members.mapBy(p => expected(x, p)), status: "scheduled",
   }
-  pure def enqueue(x: State, members: Set[int], mode: str): State = {
+  pure def enqueue(x: State, members: Set[int], mode: str, c: Config): State = {
     // Package IDs fix deterministic allocation within an atomic wave.
     val jobs = x.jobs
     val nextId = x.nextJob
@@ -199,11 +200,19 @@ module yocto_core {
       nextJob: nextId + (if (mode == "batch") 1 else members.size()),
       batchRounds: if (mode == "batch") x.batchRounds.set(x.plan.context, x.batchRounds.get(x.plan.context) + 1)
         else x.batchRounds,
+      preciseWaves: if (mode == "precise" and c.modes.contains("batch"))
+        x.preciseWaves.set(x.plan.context, x.preciseWaves.get(x.plan.context) + 1) else x.preciseWaves,
       plan: x.plan.with("dispatched", true), audit: x.audit.with("held", x.audit.held and noHeld),
     }, "switch", x.lastSettled.mode == "precise" and mode == "batch")
   }
+  // Batch can be chosen early for reasons abstracted away here (global
+  // config, root count, or a replan without progress). It is sticky within
+  // the cycle. The precise-only reference run does not use hybrid budgets.
   pure def canEnqueue(x: State, mode: str, c: Config, bug: str): bool =
-    c.modes.contains(mode) and (mode != "batch" or not(batchLimit(x, c))) and queueReady(x) and (
+    c.modes.contains(mode) and queueReady(x) and
+      (if (mode == "batch") not(batchLimit(x, c))
+       else not(c.modes.contains("batch")) or
+         (x.batchRounds.get(x.plan.context) == 0 and x.preciseWaves.get(x.plan.context) < c.maxWaves)) and (
       x.jobs.keys().size() == 0 or
       (bug == "runnable_key_only" and mode == "batch" and x.jobs.keys().forall(i =>
         x.jobs.get(i).mode == "batch" and not(runnableStates.contains(x.jobs.get(i).status)))) or
@@ -361,8 +370,8 @@ module yocto_core {
     }
     else if (e.kind == "IngestPlan") install(x, p.snapshot, a, bug)
     else if (e.kind == "ReplayPlan" and bug == "ingest_out_of_order") install(x, x.previousPlan, a, bug)
-    else if (e.kind == "EnqueueBatch") fenced(enqueue(x, actionables(x, c, bug), "batch"), a == x.epoch)
-    else if (e.kind == "EnqueueWave") fenced(enqueue(x, readyUnits(x, c, bug), "precise"), a == x.epoch)
+    else if (e.kind == "EnqueueBatch") fenced(enqueue(x, actionables(x, c, bug), "batch", c), a == x.epoch)
+    else if (e.kind == "EnqueueWave") fenced(enqueue(x, readyUnits(x, c, bug), "precise", c), a == x.epoch)
     else if (e.kind == "Claim") move(x, j, { ...j, attempt: j.attempt + 1, status: "dispatched" })
     else if (e.kind == "BuildUnit") build(x, j, a, false)
     else if (e.kind == "BeginSigning") move(x, j, j.with("status", "signing"))
@@ -398,7 +407,8 @@ module yocto_core {
       val r = x.results.get(a)
       val reset = { ...r, actual: noSignature, outcome: "none", exceptional: false, lastSuccess: noSignature }
       val rounds = if (x.plan.context == 0) x.batchRounds else x.batchRounds.set(x.plan.context, 0)
-      spend(request({ ...x, results: x.results.set(a, reset), batchRounds: rounds }, bug))
+      val waves = if (x.plan.context == 0) x.preciseWaves else x.preciseWaves.set(x.plan.context, 0)
+      spend(request({ ...x, results: x.results.set(a, reset), batchRounds: rounds, preciseWaves: waves }, bug))
     }
     else if (e.kind == "Reopen" and bug == "reopen_done_job") {
       val reopened = { ...j, status: "scheduled", settled: false, built: Map(), applied: Set() }
@@ -543,7 +553,8 @@ module yocto_model {
   invariant yS8 = s8(s)
   invariant yS9 = s9(s)
   invariant yS10 = s.batchRounds.keys().forall(ctx => s.batchRounds.get(ctx) <= C.maxRounds)
-  invariant safety = all { yS1, yS2, yS3, yS4, yS5, yS6, yS7, yS8, yS9, yS10 }
+  invariant yS11 = s.preciseWaves.keys().forall(ctx => s.preciseWaves.get(ctx) <= C.maxWaves)
+  invariant safety = all { yS1, yS2, yS3, yS4, yS5, yS6, yS7, yS8, yS9, yS10, yS11 }
 
   temporal fairAfterStart = all {
     weakFair(CommitPlan, s), weakFair(ReapPlan, s), weakFair(IngestPlan, s),
