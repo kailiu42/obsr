@@ -8,7 +8,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_model::service::ServiceMark;
 use obsr_model::types::{
     Attempt, BuildOutcome, FailureResolution, FileName, JobId, LeaseId, Login, Md5, MultibuildName,
-    PackageName, ProjectName, RepoName, ResourceTelemetry, Rev, Sha256, SrcMd5, VRev,
+    PackageName, ProjectName, Prpa, RepoName, ResourceTelemetry, Rev, Sha256, SrcMd5, VRev,
 };
 use obsr_model::yocto::YoctoBuildOutput;
 use obsr_proto::dataplane::MAX_RESULT_NAME_BYTES;
@@ -402,6 +402,19 @@ pub enum LogSelect {
     /// The most recent successful build's archived logfile.
     #[serde(rename = "succeeded")]
     LastSucceeded,
+}
+
+/// Identifies one imported Yocto build attempt on its repository shard.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct YoctoDownloadKey {
+    /// Build target that owns the archive.
+    pub prpa: Prpa,
+    /// Build unit that produced the archive.
+    pub unit: MultibuildName,
+    /// Durable job identity.
+    pub job: JobId,
+    /// Exact imported attempt.
+    pub attempt: Attempt,
 }
 
 /// A result file that the service must verify against the staging volume.

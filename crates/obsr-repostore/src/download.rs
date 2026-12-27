@@ -1,4 +1,5 @@
 mod followup;
+mod yocto;
 
 use std::fmt::Display;
 
@@ -51,6 +52,7 @@ type JobRoute = std::result::Result<Path<(JobId, Attempt)>, PathRejection>;
 
 pub(crate) fn routes() -> Router<RepostoreHandle> {
     Router::new()
+        .merge(yocto::routes())
         .route(REPO_BINARY_PATH, get(package_binary).head(package_binary))
         .route(REPOSITORY_BINARY_PATH, get(full_binary).head(full_binary))
         .route(FULL_SOLV_PATH, get(full_solv))
@@ -465,6 +467,15 @@ async fn full_solv(
 }
 
 pub(crate) async fn local_target(state: &RepostoreState, prpa: &Prpa) -> Result<Target, ApiError> {
+    local_target_owner(state, prpa)
+        .await
+        .map(|(target, _)| target)
+}
+
+async fn local_target_owner(
+    state: &RepostoreState,
+    prpa: &Prpa,
+) -> Result<(Target, i64), ApiError> {
     let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
     let project = PgProjects
         .get_by_name(&mut conn, prpa.project())
@@ -486,7 +497,7 @@ pub(crate) async fn local_target(state: &RepostoreState, prpa: &Prpa) -> Result<
     if owner.project_id != project.id || owner.prpa != *prpa {
         return Err(not_found());
     }
-    Ok(target)
+    Ok((target, owner.project_id))
 }
 
 async fn open_repository_file(

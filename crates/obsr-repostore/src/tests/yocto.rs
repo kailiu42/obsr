@@ -1,3 +1,5 @@
+mod downloads;
+
 use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
@@ -72,7 +74,17 @@ impl Composition {
             arch: repo.target.arch.clone(),
             epoch: leadership.epoch(),
         };
-        let context = sqlx::query_scalar(
+        let context = Self::context_for(&repo).await?;
+        Ok(Self {
+            repo,
+            context,
+            epoch,
+            graphs: BTreeMap::new(),
+        })
+    }
+
+    async fn context_for(repo: &Fixture) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
             "WITH composition AS (
                  INSERT INTO yocto_projects (project_id, role)
                  SELECT project_id, 'composition' FROM repositories WHERE id = $1
@@ -86,13 +98,7 @@ impl Composition {
         .bind(repo.target.arch.as_str())
         .bind(A)
         .fetch_one(repo.db().pool())
-        .await?;
-        Ok(Self {
-            repo,
-            context,
-            epoch,
-            graphs: BTreeMap::new(),
-        })
+        .await?)
     }
 
     async fn install(&mut self, units: Vec<YoctoPlanUnit>) -> anyhow::Result<i64> {
@@ -1280,12 +1286,25 @@ async fn recovery_removes_partially_deleted_detached_view_without_a_marker() -> 
 }
 
 fn stage_promoted_log(fixture: &Composition, lease: JobLease) -> anyhow::Result<()> {
+    let retained = fixture.retained_foo(lease)?;
+    let logfile = retained.join("logfile");
+    // Promotion prepares the proofs in the retained tree before exchanging it
+    // with the live view; an interruption after the exchange preserves them.
+    for slot in [":yocto-log=last", ":yocto-log=succeeded"] {
+        let directory = retained.join(slot);
+        std::fs::create_dir_all(&directory)?;
+        std::fs::hard_link(
+            &logfile,
+            directory.join(format!("{}.{}", lease.job.id, lease.job.attempt)),
+        )?;
+    }
+    std::fs::hard_link(retained.join(".job"), retained.join(":yocto=promoted"))?;
     let [success_log, _] = fixture.foo_archived_logs()?;
     if success_log.try_exists()? {
         std::fs::remove_file(&success_log)?;
     }
     std::fs::create_dir_all(success_log.parent().expect("archive directory"))?;
-    std::fs::hard_link(fixture.retained_foo(lease)?.join("logfile"), success_log)?;
+    std::fs::hard_link(logfile, success_log)?;
     Ok(())
 }
 
@@ -1308,6 +1327,7 @@ async fn recover_foo_twice(fixture: Composition, lease: JobLease) -> anyhow::Res
         importer::recover(&fixture.repo.store.state).await?;
         fixture.assert_foo_promoted(lease)?;
     }
+    downloads::assert_foo_downloads(&fixture, lease, b"unconfirmed", b"new").await?;
     fixture.repo.close().await;
     Ok(())
 }
@@ -1359,6 +1379,7 @@ async fn committed_batch_is_recovered_after_interrupted_publication() -> anyhow:
     assert!(!fixture.import().await?);
     assert_eq!(std::fs::read(package.join(ARTIFACT))?, b"second");
     assert_eq!(std::fs::read(package.join("logfile"))?, b"ok!");
+    downloads::assert_foo_downloads(&fixture, lease, b"second", b"ok!").await?;
     assert_eq!(
         std::fs::read(fixture.package("first")?.join("deploy/first.bin"))?,
         b"first",

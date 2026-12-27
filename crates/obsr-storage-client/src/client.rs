@@ -10,6 +10,7 @@ use obsr_model::types::{
     Attempt, FileName, JobId, Md5, MultibuildName, PackageName, ProjectName, Prp, Prpa, Sha256,
     SrcMd5,
 };
+use obsr_model::yocto::LayerPath;
 use obsr_proto::dataplane::REPR_DIGEST;
 use reqwest::header;
 use reqwest::{Body, Method, RequestBuilder, Response, StatusCode};
@@ -26,7 +27,7 @@ use crate::v1::{
     LogSelect, MAX_FOLLOWUP_METADATA_BYTES, MAX_GUARDED_WIPE_JSON_BYTES, MAX_GUARDED_WIPE_PACKAGES,
     MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES, PackageCommitRequest, PackageCommitResponse,
     PublishedListEntry, PureExpandRequest, PureExpandResponse, RepositoryVersion, SourceTreeMtimes,
-    WipeResponse, matches_sha256, repr_digest_header,
+    WipeResponse, YoctoDownloadKey, matches_sha256, repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -978,6 +979,86 @@ impl StorageClient {
             },
             Method::HEAD,
             |base| routes::job_log_url(base, job, attempt),
+            None,
+        )
+        .await
+    }
+
+    /// Opens an archived Yocto artifact from the exact imported attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the artifact or requested byte range cannot be read.
+    pub async fn get_yocto_artifact(
+        &self,
+        key: &YoctoDownloadKey,
+        path: &LayerPath,
+        sha256: &Sha256,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(key.prpa.project(), ShardKind::Repository),
+            Method::GET,
+            |base| routes::yocto_artifact_url(base, key, path, sha256),
+            range,
+        )
+        .await
+    }
+
+    /// Reads archived Yocto artifact metadata without downloading the artifact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the artifact cannot be located or read.
+    pub async fn head_yocto_artifact(
+        &self,
+        key: &YoctoDownloadKey,
+        path: &LayerPath,
+        sha256: &Sha256,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(key.prpa.project(), ShardKind::Repository),
+            Method::HEAD,
+            |base| routes::yocto_artifact_url(base, key, path, sha256),
+            None,
+        )
+        .await
+    }
+
+    /// Opens an archived Yocto logfile from the exact imported attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the selected log or requested byte range cannot be read.
+    pub async fn get_yocto_log(
+        &self,
+        key: &YoctoDownloadKey,
+        select: LogSelect,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(key.prpa.project(), ShardKind::Repository),
+            Method::GET,
+            |base| routes::yocto_log_url(base, key, select),
+            range,
+        )
+        .await
+    }
+
+    /// Reads archived Yocto logfile metadata without downloading the log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the selected log cannot be located or read.
+    pub async fn head_yocto_log(
+        &self,
+        key: &YoctoDownloadKey,
+        select: LogSelect,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(key.prpa.project(), ShardKind::Repository),
+            Method::HEAD,
+            |base| routes::yocto_log_url(base, key, select),
             None,
         )
         .await
