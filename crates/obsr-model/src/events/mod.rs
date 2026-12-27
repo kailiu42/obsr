@@ -24,6 +24,7 @@ mod project;
 mod repo;
 mod source;
 mod transfer;
+mod yocto;
 
 use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
@@ -39,6 +40,7 @@ pub use self::source::{
     LayerSyncedV1, SourceChange, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
 };
 pub use self::transfer::ArtifactTransferredV1;
+pub use self::yocto::YoctoPlanRequestedV1;
 
 /// A typed payload stored with its permanent event name and encoding version.
 pub trait EventPayload: Serialize + DeserializeOwned {
@@ -62,6 +64,8 @@ pub enum Event {
     LayerSyncedV1(LayerSyncedV1),
     /// A new Yocto composition configuration became current.
     YoctoConfigChangedV1(YoctoConfigChangedV1),
+    /// Scheduler wake-up for a Yocto plan request registered by the API.
+    YoctoPlanRequestedV1(YoctoPlanRequestedV1),
     /// Rebuild request sent by the API to the scheduler.
     RepoRebuildV1(RepoRebuildV1),
     /// Wipe request sent by the API to the scheduler and repository store.
@@ -120,6 +124,9 @@ impl Event {
             }
             (YoctoConfigChangedV1::TYPE, YoctoConfigChangedV1::VERSION) => {
                 decode_payload(payload).map(Self::YoctoConfigChangedV1)
+            }
+            (YoctoPlanRequestedV1::TYPE, YoctoPlanRequestedV1::VERSION) => {
+                decode_payload(payload).map(Self::YoctoPlanRequestedV1)
             }
             (RepoRebuildV1::TYPE, RepoRebuildV1::VERSION) => {
                 decode_payload(payload).map(Self::RepoRebuildV1)

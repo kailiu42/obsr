@@ -3,6 +3,7 @@ use obsr_model::events::{
     LayerSyncedV1, ProjectChange, ProjectChangedV1, RepoAbortJob, RepoAbortV1, RepoAbortV2,
     RepoAbortV3, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1, RepoWipeV1,
     SourceChange, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
+    YoctoPlanRequestedV1,
 };
 use obsr_model::service::{ServiceMark, ServiceRunId};
 use obsr_model::types::{
@@ -93,6 +94,51 @@ fn yocto_config_changed_v1() {
         YoctoConfigChangedV1::new(project(), 42),
         Event::YoctoConfigChangedV1,
     );
+}
+
+#[test]
+fn yocto_plan_requested_v1() {
+    assert_eq!(YoctoPlanRequestedV1::VERSION, 1);
+    let mut expected = YoctoPlanRequestedV1::new(project());
+    expected.repository = Some("Factory".parse().expect("valid repository name"));
+    expected.arch = Some("x86_64".parse().expect("valid architecture"));
+    assert_golden(
+        "yocto.plan.requested",
+        include_str!("data/events/yocto.plan.requested.v1.json"),
+        expected,
+        Event::YoctoPlanRequestedV1,
+    );
+    assert_golden(
+        "yocto.plan.requested",
+        include_str!("data/events/yocto.plan.requested.v1.project.json"),
+        YoctoPlanRequestedV1::new(project()),
+        Event::YoctoPlanRequestedV1,
+    );
+}
+
+#[test]
+fn yocto_plan_requested_v1_supports_independent_filters() {
+    let mut repository_only = YoctoPlanRequestedV1::new(project());
+    repository_only.repository = Some("Factory".parse().expect("valid repository name"));
+    let mut arch_only = YoctoPlanRequestedV1::new(project());
+    arch_only.arch = Some("x86_64".parse().expect("valid architecture"));
+
+    for (payload, expected) in [
+        (
+            json!({"project": "home:alice", "repository": "Factory"}),
+            repository_only,
+        ),
+        (
+            json!({"project": "home:alice", "arch": "x86_64"}),
+            arch_only,
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&expected).expect("encode"), payload);
+        assert_eq!(
+            Event::decode("yocto.plan.requested", 1, payload).expect("decode"),
+            Event::YoctoPlanRequestedV1(expected)
+        );
+    }
 }
 
 const SOURCE_SERVICE_V1: &str = include_str!("data/events/source.service.changed.v1.json");
@@ -483,6 +529,11 @@ fn unknown_type_and_version_preserve_the_envelope() {
             2,
             json!({"project": "home:alice", "change": "meta"}),
         ),
+        (
+            "yocto.plan.requested",
+            2,
+            json!({"project": "home:alice", "arch": "x86_64"}),
+        ),
     ] {
         let decoded = Event::decode(event_type, version, payload.clone())
             .expect("unknown pairs are not decoded as known payloads");
@@ -536,6 +587,14 @@ fn malformed_known_payloads_are_errors_not_unknown_events() {
                 "project": "home:alice", "package": "hello", "change": "commit", "rev": "latest"
             }),
         ),
+        ("yocto.plan.requested", 1, json!({"repository": "Factory"})),
+        ("yocto.plan.requested", 1, json!({"project": "home::alice"})),
+        (
+            "yocto.plan.requested",
+            1,
+            json!({"project": "home:alice", "arch": ["x86_64"]}),
+        ),
+        ("yocto.plan.requested", 1, json!(["home:alice"])),
         (
             "repo.rebuild",
             1,
