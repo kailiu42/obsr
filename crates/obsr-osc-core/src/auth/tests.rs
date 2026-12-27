@@ -935,3 +935,132 @@ async fn auto_keyring_failure_keeps_the_newest_token_authoritative_in_the_file()
         Some("file-fallback-token")
     );
 }
+
+#[cfg(target_os = "linux")]
+fn linux_keyring_fixture(dir: &Path) -> (TokenSet, std::path::PathBuf) {
+    let name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("temporary directory name");
+    let apiurl = Url::parse(&format!("https://keyring-test.invalid/{name}")).expect("test API URL");
+    let token = serde_json::from_value(json!({
+        "version": 1,
+        "apiurl": apiurl.as_str(),
+        "issuer": "https://issuer.invalid/",
+        "client_id": CLIENT,
+        "scope": "openid",
+        "access_token": USER_ACCESS,
+        "refresh_token": USER_REFRESH,
+        "token_endpoint": "https://issuer.invalid/token",
+    }))
+    .expect("legacy token record");
+    let file = dir.join(format!("{}.json", URL_SAFE_NO_PAD.encode(apiurl.as_str())));
+    (token, file)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated D-Bus session with an unlocked real Secret Service"]
+fn linux_native_keyring_roundtrip() {
+    assert!(
+        std::env::var_os("OBSR_TEST_ISOLATED_SECRET_SERVICE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some(),
+        "run on a disposable session bus with an unlocked Secret Service and set \
+         OBSR_TEST_ISOLATED_SECRET_SERVICE=1"
+    );
+
+    let dir = tempfile::tempdir().expect("temporary state");
+    let (mut token, file) = linux_keyring_fixture(dir.path());
+    let native: Arc<CredentialStore> =
+        zbus_secret_service_keyring_store::Store::new().expect("connect to Secret Service");
+    // Seed the legacy identity independently of the OBSR store.
+    let entry = Entry::new_in_store(&native, "obsr-osc", token.apiurl.as_str())
+        .expect("legacy native entry");
+    entry
+        .set_secret(&serde_json::to_vec(&token).expect("serialize legacy token"))
+        .expect("seed legacy binary record");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("Tokio runtime");
+    let open = |apiurl: &Url| Store::new(dir.path().to_owned(), apiurl, TokenMode::Keyring);
+    let store = open(&token.apiurl);
+    runtime.block_on(async {
+        let legacy = store
+            .get()
+            .await
+            .expect("read legacy entry")
+            .expect("token");
+        assert_eq!(legacy.access_token, USER_ACCESS);
+        assert_eq!(legacy.refresh_token.as_deref(), Some(USER_REFRESH));
+        token.access_token = "rotated-access-token".to_owned();
+        token.refresh_token = Some("rotated-refresh-token".to_owned());
+        let _lock = store.lock().await.expect("token cache lock");
+        store.set(&token).await.expect("overwrite native entry");
+    });
+    assert_eq!(
+        entry.get_secret().expect("native entry after overwrite"),
+        serde_json::to_vec(&token).expect("serialize rotated token")
+    );
+    assert!(!file.try_exists().expect("check for plaintext cache"));
+    drop(store);
+    let reopened = open(&token.apiurl);
+    runtime.block_on(async {
+        let saved = reopened.get().await.expect("reopen store").expect("token");
+        assert_eq!(saved.access_token, token.access_token);
+        assert_eq!(saved.refresh_token, token.refresh_token);
+        let _lock = reopened.lock().await.expect("token cache lock");
+        reopened.delete().await.expect("delete native entry");
+        assert!(reopened.get().await.expect("read after deletion").is_none());
+    });
+    assert!(matches!(
+        entry.get_secret(),
+        Err(keyring_core::Error::NoEntry)
+    ));
+    assert!(!file.try_exists().expect("check for plaintext cache"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_explicit_keyring_without_bus_fails_without_plaintext() {
+    const CHILD: &str = "OBSR_TEST_KEYRING_NO_BUS_CHILD";
+    let dir = tempfile::tempdir().expect("temporary state");
+    if std::env::var_os(CHILD).is_none() {
+        // An explicit nonexistent socket prevents discovery of the desktop bus.
+        let (_, module) = module_path!().split_once("::").expect("test module path");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg(format!(
+                "{module}::linux_explicit_keyring_without_bus_fails_without_plaintext"
+            ))
+            .env(CHILD, "1")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/no-bus", dir.path().display()),
+            )
+            .output()
+            .expect("run no-bus test subprocess");
+        assert!(
+            output.status.success(),
+            "no-bus subprocess failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (token, file) = linux_keyring_fixture(dir.path());
+    let store = Store::new(dir.path().to_owned(), &token.apiurl, TokenMode::Keyring);
+    let _lock = store.lock().await.expect("token cache lock");
+    assert!(matches!(
+        store.get().await,
+        Err(AuthError::KeyringUnavailable)
+    ));
+    assert!(matches!(
+        store.set(&token).await,
+        Err(AuthError::KeyringUnavailable)
+    ));
+    assert!(!file.try_exists().expect("check for plaintext cache"));
+}
