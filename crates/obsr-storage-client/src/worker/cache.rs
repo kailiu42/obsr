@@ -558,13 +558,40 @@ impl PlannerCacheClient {
         deadline: SystemTime,
         credential: &ServiceToken,
     ) -> Result<Upgraded, CacheError> {
+        self.connect_bbserv(domain, BbservService::Hashequiv, deadline, credential)
+            .await
+    }
+
+    /// Opens a read-only, ancestry-aware BitBake package revision stream, bounded by
+    /// `deadline`. The service may predict a revision but never allocates one.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid domains, deadlines or credentials, and unsuccessful upgrades.
+    pub async fn connect_prserv(
+        &self,
+        domain: i64,
+        deadline: SystemTime,
+        credential: &ServiceToken,
+    ) -> Result<Upgraded, CacheError> {
+        self.connect_bbserv(domain, BbservService::Prserv, deadline, credential)
+            .await
+    }
+
+    async fn connect_bbserv(
+        &self,
+        domain: i64,
+        service: BbservService,
+        deadline: SystemTime,
+        credential: &ServiceToken,
+    ) -> Result<Upgraded, CacheError> {
         let deadline = deadline
             .duration_since(UNIX_EPOCH)
             .map_err(|_| DataPlaneError::Protocol)?
             .as_millis();
         let response = self
             .0
-            .bbserv_request("planner-bbserv", domain, BbservService::Hashequiv)?
+            .bbserv_request("planner-bbserv", domain, service)?
             .header(BBSERV_DEADLINE, deadline.to_string())
             .header(AUTHORIZATION, credential.authorization().await?)
             .timeout(self.0.http.request_timeout)

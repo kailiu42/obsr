@@ -17,7 +17,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::{FromRef, Path, Request, State},
-    http::{HeaderMap, StatusCode, Version, header},
+    http::{HeaderMap, Method, StatusCode, Version, header},
     response::{IntoResponse, Response},
     routing::{any, get, head, put},
     serve::Listener as _,
@@ -34,7 +34,7 @@ use obsr_storage_client::{
     cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
     routes::{
         BBSERV_PATH, BBSERV_UPGRADE, CACHE_FETCH_PATH, CACHE_INTERNAL_PATH, CACHE_OBJECT_PATH,
-        CACHE_PLAN_PATH,
+        CACHE_PLAN_PATH, PLANNER_BBSERV_PATH, PLANNER_PRSERV_PATH,
     },
     server::{
         auth::{
@@ -63,6 +63,7 @@ const MAX_SIZE: u64 = 1024 * 1024;
 const KEY_ID: &str = "cache-fixture";
 const FETCH_TOKEN: &str = "fetch-supervisor";
 const PLANNER_TOKEN: &str = "cache-planner";
+const PLANNER_DEADLINE: Duration = Duration::from_millis(4_102_444_800_123);
 const PUBLIC_PEM: &str = "\
 -----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
@@ -218,6 +219,35 @@ async fn bbserv(
     request: Request,
 ) -> Result<Response, AuthError> {
     authorize_read(&caller, &key(domain, CacheClass::Sstate, "archive"))?;
+    Ok(bbserv_upgrade(domain, service, request))
+}
+
+async fn planner_bbserv(
+    _: PlannerServiceCaller,
+    Path(domain): Path<i64>,
+    request: Request,
+) -> Response {
+    let service = match request.uri().path().rsplit('/').next() {
+        Some("hashequiv") => "hashequiv",
+        Some("prserv") => "prserv",
+        path => panic!("unexpected Planner service: {path:?}"),
+    };
+    let target = format!("/v1/planner-bbserv/{domain}/{service}");
+    let request_target = request.uri().path_and_query().expect("request target");
+    assert_eq!(request_target.as_str(), target);
+    assert_eq!(
+        request.headers()["obsr-bbserv-deadline"],
+        PLANNER_DEADLINE.as_millis().to_string().as_str()
+    );
+    bbserv_upgrade(domain, service, request)
+}
+
+fn bbserv_upgrade(
+    domain: i64,
+    service: impl AsRef<str> + Send + 'static,
+    request: Request,
+) -> Response {
+    assert_eq!(request.method(), Method::GET);
     assert_eq!(request.version(), Version::HTTP_11);
     assert_eq!(request.headers()[header::CONNECTION], "upgrade");
     assert_eq!(request.headers()[header::UPGRADE], BBSERV_UPGRADE);
@@ -229,20 +259,18 @@ async fn bbserv(
     let upgrade = hyper::upgrade::on(request);
     tokio::spawn(async move {
         let mut stream = TokioIo::new(upgrade.await.expect("upgrade"));
-        stream
-            .write_all(service.as_bytes())
-            .await
-            .expect("send banner");
+        let banner = service.as_ref().as_bytes();
+        stream.write_all(banner).await.expect("send banner");
         let mut chunk = [0; 4];
         if stream.read_exact(&mut chunk).await.is_ok() {
             stream.write_all(&chunk).await.expect("echo raw data");
         }
     });
-    Ok((
+    (
         StatusCode::SWITCHING_PROTOCOLS,
         [(header::CONNECTION, "Upgrade"), (header::UPGRADE, protocol)],
     )
-        .into_response())
+        .into_response()
 }
 
 impl Store {
@@ -295,6 +323,8 @@ impl Fixture {
             .route(CACHE_INTERNAL_PATH, get(internal_read).head(internal_head))
             .route(CACHE_PLAN_PATH, head(planner_head))
             .route(BBSERV_PATH, get(bbserv))
+            .route(PLANNER_BBSERV_PATH, get(planner_bbserv))
+            .route(PLANNER_PRSERV_PATH, get(planner_bbserv))
             .route(
                 "/redirect-target",
                 any(|State(state): State<Store>| async move {
@@ -329,6 +359,15 @@ impl Fixture {
             temp: tempfile::tempdir().expect("temp dir"),
             task,
         }
+    }
+
+    fn planner(&self) -> PlannerCacheClient {
+        PlannerCacheClient::builder(&self.origin)
+            .expect("trusted origin")
+            .ca_pem(self.pem.as_bytes())
+            .create_timeout(Duration::from_secs(3))
+            .build_planner()
+            .expect("planner client")
     }
 
     fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
@@ -799,12 +838,7 @@ async fn only_trusted_fetch_credentials_can_ingest_downloads() {
 async fn download_head_returns_only_valid_metadata_and_never_follows_redirects() {
     for protocol in Protocol::ALL {
         let fixture = Fixture::start(protocol).await;
-        let planner = PlannerCacheClient::builder(&fixture.origin)
-            .expect("trusted origin")
-            .ca_pem(fixture.pem.as_bytes())
-            .create_timeout(Duration::from_secs(3))
-            .build_planner()
-            .expect("planner client");
+        let planner = fixture.planner();
         let credential = ServiceToken::new(fixture.file("planner-token", PLANNER_TOKEN.as_bytes()));
         let service = ServiceToken::new(fixture.file("service", b"generic-storage-service"));
         let bytes = Bytes::from_static(b"download mirror object");
@@ -1102,24 +1136,74 @@ async fn bbserv_uses_tls_http1_upgrade_and_exposes_the_raw_stream() {
         (BbservService::Hashequiv, b"hashequiv".as_slice()),
         (BbservService::Prserv, b"prserv"),
     ] {
-        let mut stream = fixture
+        let stream = fixture
             .client
             .connect_bbserv(DOMAIN, service, &token)
             .await
             .expect("authenticated Upgrade");
-        timeout(Duration::from_secs(2), async {
-            let mut bytes = [0; 9];
-            let received = &mut bytes[..banner.len()];
-            stream.read_exact(received).await.expect("receive banner");
-            assert_eq!(received, banner);
-            stream.write_all(b"ping").await.expect("send raw data");
-            stream
-                .read_exact(&mut bytes[..4])
-                .await
-                .expect("receive echo");
-            assert_eq!(&bytes[..4], b"ping");
-        })
-        .await
-        .expect("raw stream round trip");
+        assert_bbserv_round_trip(stream, banner).await;
     }
+}
+
+#[tokio::test]
+async fn planner_bbserv_upgrades_exact_routes_over_same_origin_https() {
+    let fixture = Fixture::start(Protocol::H2).await;
+    let planner = fixture.planner();
+    let credential = ServiceToken::new(fixture.file("planner-token", PLANNER_TOKEN.as_bytes()));
+    let deadline = UNIX_EPOCH + PLANNER_DEADLINE;
+
+    let hashserv = planner
+        .connect_hashserv(DOMAIN, deadline, &credential)
+        .await
+        .expect("authenticated hashequiv Upgrade");
+    assert_bbserv_round_trip(hashserv, b"hashequiv").await;
+
+    let prserv = planner
+        .connect_prserv(DOMAIN, deadline, &credential)
+        .await
+        .expect("authenticated prserv Upgrade");
+    assert_bbserv_round_trip(prserv, b"prserv").await;
+}
+
+#[tokio::test]
+async fn planner_prserv_rejects_invalid_domain_http_errors_and_malformed_upgrade() {
+    let fixture = Fixture::start(Protocol::H2).await;
+    let planner = fixture.planner();
+    let credential = ServiceToken::new(fixture.file("planner-token", PLANNER_TOKEN.as_bytes()));
+    let foreign = ServiceToken::new(fixture.file("fetch-token", FETCH_TOKEN.as_bytes()));
+    let deadline = UNIX_EPOCH + PLANNER_DEADLINE;
+
+    for domain in [0, -1] {
+        assert!(matches!(
+            planner.connect_prserv(domain, deadline, &credential).await,
+            Err(CacheError::Transfer(DataPlaneError::Protocol))
+        ));
+    }
+    assert!(matches!(
+        planner.connect_prserv(DOMAIN, deadline, &foreign).await,
+        Err(CacheError::Transfer(DataPlaneError::Forbidden))
+    ));
+    assert!(matches!(
+        planner
+            .connect_prserv(ANCESTOR, deadline, &credential)
+            .await,
+        Err(CacheError::Transfer(DataPlaneError::Protocol))
+    ));
+}
+
+async fn assert_bbserv_round_trip(mut stream: reqwest::Upgraded, banner: &[u8]) {
+    timeout(Duration::from_secs(2), async {
+        let mut bytes = [0; 9];
+        let received = &mut bytes[..banner.len()];
+        stream.read_exact(received).await.expect("receive banner");
+        assert_eq!(received, banner);
+        stream.write_all(b"ping").await.expect("send raw data");
+        stream
+            .read_exact(&mut bytes[..4])
+            .await
+            .expect("receive echo");
+        assert_eq!(&bytes[..4], b"ping");
+    })
+    .await
+    .expect("raw stream round trip");
 }

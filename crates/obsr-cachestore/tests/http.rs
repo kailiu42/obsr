@@ -37,10 +37,11 @@ use obsr_storage_client::{
     worker::{BbservService, CacheClient, CacheError, DataPlaneError, PlannerCacheClient},
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader},
     net::{TcpListener, TcpStream},
     time::{sleep, timeout},
 };
@@ -1172,6 +1173,309 @@ async fn bbserv_upgrade_checks_ancestry_and_never_writes_outside_session_domain(
         0
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn planner_prserv_predicts_from_the_nearest_series_without_allocating() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut tx = pool.begin().await.expect("setup transaction");
+    let parent = domains::create_domain(&mut tx, "pr-parent", None)
+        .await
+        .expect("parent")
+        .id;
+    let child = domains::create_domain(&mut tx, "pr-child", None)
+        .await
+        .expect("child")
+        .id;
+    let unrelated = domains::create_domain(&mut tx, "pr-unrelated", None)
+        .await
+        .expect("unrelated")
+        .id;
+    domains::set_parent(&mut tx, child, Some(parent))
+        .await
+        .expect("lineage");
+    tx.commit().await.expect("commit setup");
+
+    let temp = tempfile::tempdir().expect("volume");
+    let app = app(store(temp.path(), 0).await, pool.clone());
+    let (listener, ca) = tls().await;
+    let origin = format!("https://{}", listener.local_addr().expect("address"));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let worker = CacheClient::builder(&origin)
+        .expect("worker client")
+        .ca_pem(ca.as_bytes())
+        .read_timeout(LIMIT)
+        .build()
+        .expect("worker TLS client");
+    let planner = PlannerCacheClient::builder(&origin)
+        .expect("planner client")
+        .ca_pem(ca.as_bytes())
+        .read_timeout(LIMIT)
+        .build_planner()
+        .expect("planner TLS client");
+    let token_path = temp.path().join("planner-token");
+    tokio::fs::write(&token_path, PLANNER)
+        .await
+        .expect("planner credential");
+    let credential = ServiceToken::new(token_path);
+    let acl = token(&[
+        (parent, true, true),
+        (child, true, true),
+        (unrelated, true, true),
+    ]);
+    let version = "demo-1.0";
+    let unrelated_version = "other-1.0";
+
+    {
+        let mut pr = begin_pr(
+            worker
+                .connect_bbserv(parent, BbservService::Prserv, &acl)
+                .await
+                .expect("worker parent PR upgrade"),
+        )
+        .await;
+        for (checksum, expected) in [("a", 0), ("b", 1)] {
+            assert_eq!(
+                bbserv_command(&mut pr, pr_command("get-pr", version, checksum)).await,
+                json!({"value": expected})
+            );
+        }
+    }
+    {
+        let mut pr = begin_pr(
+            worker
+                .connect_bbserv(unrelated, BbservService::Prserv, &acl)
+                .await
+                .expect("worker unrelated PR upgrade"),
+        )
+        .await;
+        assert_eq!(
+            bbserv_command(&mut pr, pr_command("get-pr", unrelated_version, "a")).await,
+            json!({"value": 0})
+        );
+    }
+
+    let mut pr = begin_pr(
+        planner
+            .connect_prserv(child, SystemTime::now() + LIMIT, &credential)
+            .await
+            .expect("planner child PR upgrade"),
+    )
+    .await;
+    assert_eq!(
+        bbserv_command(&mut pr, json!({"is-readonly": {}})).await,
+        json!({"readonly": true})
+    );
+    for (checksum, expected) in [("b", 1), ("a", 2), ("a", 2), ("c", 2), ("b", 1)] {
+        assert_eq!(
+            bbserv_command(&mut pr, pr_command("get-pr", version, checksum)).await,
+            json!({"value": expected}),
+            "planner prediction for checksum {checksum}"
+        );
+    }
+    assert_eq!(
+        bbserv_command(&mut pr, pr_command("test-pr", unrelated_version, "a")).await,
+        json!({"value": null}),
+        "the unrelated domain is not visible"
+    );
+
+    // The complete parent history still ends at B=1, and predictions have not created a child series.
+    let parent_history = [("a".to_owned(), 0), ("b".to_owned(), 1)];
+    assert_eq!(stored_pr_values(pool, parent).await, parent_history);
+    assert!(stored_pr_values(pool, child).await.is_empty());
+
+    let mut child_writer = begin_pr(
+        worker
+            .connect_bbserv(child, BbservService::Prserv, &acl)
+            .await
+            .expect("worker child PR upgrade"),
+    )
+    .await;
+    assert_eq!(
+        bbserv_command(&mut child_writer, pr_command("get-pr", version, "b")).await,
+        json!({"value": 0}),
+        "the worker allocates locally, independently of the parent"
+    );
+    for (checksum, expected) in [("b", 0), ("c", 1)] {
+        assert_eq!(
+            bbserv_command(&mut pr, pr_command("get-pr", version, checksum)).await,
+            json!({"value": expected}),
+            "the child series shadows the parent for checksum {checksum}"
+        );
+    }
+    assert_eq!(stored_pr_values(pool, child).await, [("b".to_owned(), 0)]);
+    assert_eq!(stored_pr_values(pool, parent).await, parent_history);
+    task.abort();
+}
+
+#[tokio::test]
+async fn planner_prserv_requires_planner_identity_and_one_future_deadline() {
+    let temp = tempfile::tempdir().expect("volume");
+    let app = app(store(temp.path(), 0).await, lazy_pool());
+    let acl = token(&[(2, true, true)]);
+    let future = (SystemTime::now() + LIMIT)
+        .duration_since(UNIX_EPOCH)
+        .expect("wall time")
+        .as_millis()
+        .to_string();
+    for (identity, deadlines, expected) in [
+        (None, &[future.as_str()][..], StatusCode::UNAUTHORIZED),
+        (Some(SERVICE), &[future.as_str()], StatusCode::FORBIDDEN),
+        (
+            Some(acl.as_str()),
+            &[future.as_str()],
+            StatusCode::FORBIDDEN,
+        ),
+        (Some(PLANNER), &[], StatusCode::BAD_REQUEST),
+        (
+            Some(PLANNER),
+            &[future.as_str(), future.as_str()],
+            StatusCode::BAD_REQUEST,
+        ),
+        (Some(PLANNER), &["0"], StatusCode::REQUEST_TIMEOUT),
+    ] {
+        let mut request = Request::get("/v1/planner-bbserv/2/prserv")
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, BBSERV_UPGRADE);
+        if let Some(identity) = identity {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {identity}"));
+        }
+        for deadline in deadlines {
+            request = request.header(BBSERV_DEADLINE, *deadline);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).expect("upgrade request"))
+            .await
+            .expect("upgrade rejection");
+        assert_eq!(
+            response.status(),
+            expected,
+            "credential present: {}, deadline headers: {deadlines:?}",
+            identity.is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn planner_bbserv_rejects_cross_protocol_handshakes_and_prserv_expires() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut tx = pool.begin().await.expect("setup transaction");
+    let domain = domains::create_domain(&mut tx, "planner-pr-protocol", None)
+        .await
+        .expect("domain")
+        .id;
+    tx.commit().await.expect("commit setup");
+    let temp = tempfile::tempdir().expect("volume");
+    let app = app(store(temp.path(), 0).await, pool.clone());
+    let (listener, ca) = tls().await;
+    let origin = format!("https://{}", listener.local_addr().expect("address"));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let planner = PlannerCacheClient::builder(&origin)
+        .expect("planner client")
+        .ca_pem(ca.as_bytes())
+        .read_timeout(LIMIT)
+        .build_planner()
+        .expect("planner TLS client");
+    let token_path = temp.path().join("planner-token");
+    tokio::fs::write(&token_path, PLANNER)
+        .await
+        .expect("planner credential");
+    let credential = ServiceToken::new(token_path);
+
+    // The incorrect handshakes must close each stream before its session deadline.
+    let deadline = SystemTime::now() + Duration::from_secs(30);
+    let pr = planner
+        .connect_prserv(domain, deadline, &credential)
+        .await
+        .expect("planner PR upgrade");
+    let hash = planner
+        .connect_hashserv(domain, deadline, &credential)
+        .await
+        .expect("planner hash upgrade");
+    for (stream, handshake) in [
+        (pr, "OEHASHEQUIV 1.1\nneeds-headers: true\n\n"),
+        (hash, "PRSERVICE 1.0\nneeds-headers: true\n\n"),
+    ] {
+        let mut io = BufReader::new(stream);
+        io.write_all(handshake.as_bytes())
+            .await
+            .expect("send mismatched handshake");
+        assert_eq!(
+            timeout(LIMIT, io.read_line(&mut String::new()))
+                .await
+                .expect("reject mismatched handshake promptly")
+                .expect("read EOF after mismatched handshake"),
+            0,
+            "unexpected reply to {handshake:?}"
+        );
+    }
+
+    let mut pr = begin_pr(
+        planner
+            .connect_prserv(
+                domain,
+                SystemTime::now() + Duration::from_secs(3),
+                &credential,
+            )
+            .await
+            .expect("short-lived planner PR upgrade"),
+    )
+    .await;
+    assert_eq!(
+        bbserv_command(&mut pr, json!({"is-readonly": {}})).await,
+        json!({"readonly": true}),
+        "the session serves commands before its deadline"
+    );
+    assert_eq!(
+        timeout(LIMIT, pr.read_line(&mut String::new()))
+            .await
+            .expect("deadline closes the upgraded stream")
+            .expect("read EOF after deadline"),
+        0
+    );
+    task.abort();
+}
+
+async fn begin_pr(
+    mut io: impl AsyncRead + AsyncWrite + Unpin,
+) -> BufReader<impl AsyncRead + AsyncWrite + Unpin> {
+    io.write_all(b"PRSERVICE 1.0\n\n")
+        .await
+        .expect("PR handshake");
+    BufReader::new(io)
+}
+
+fn pr_command(command: &str, version: &str, checksum: &str) -> Value {
+    json!({(command): {"version": version, "pkgarch": "x86_64", "checksum": checksum}})
+}
+
+async fn bbserv_command(
+    io: &mut BufReader<impl AsyncRead + AsyncWrite + Unpin>,
+    command: Value,
+) -> Value {
+    let command = format!("{command}\n");
+    io.write_all(command.as_bytes())
+        .await
+        .expect("send BitBake command");
+    let mut reply = String::new();
+    timeout(LIMIT, io.read_line(&mut reply))
+        .await
+        .expect("BitBake reply deadline")
+        .expect("read BitBake reply");
+    serde_json::from_str(&reply).expect("BitBake JSON reply")
+}
+
+async fn stored_pr_values(pool: &PgPool, domain: i64) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT checksum, value FROM yocto_pr_values WHERE domain_id = $1 ORDER BY value, checksum",
+    )
+    .bind(domain)
+    .fetch_all(pool)
+    .await
+    .expect("inspect stored PR values")
 }
 
 #[tokio::test]

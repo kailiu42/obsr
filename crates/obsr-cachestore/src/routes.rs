@@ -24,7 +24,7 @@ use obsr_storage_client::{
     cache::{CacheClass, CacheKey},
     routes::{
         BBSERV_DEADLINE, BBSERV_PATH, BBSERV_UPGRADE, CACHE_FETCH_PATH, CACHE_INTERNAL_PATH,
-        CACHE_OBJECT_PATH, CACHE_PLAN_PATH, PLANNER_BBSERV_PATH,
+        CACHE_OBJECT_PATH, CACHE_PLAN_PATH, PLANNER_BBSERV_PATH, PLANNER_PRSERV_PATH,
     },
     server::{
         auth::{
@@ -117,7 +117,18 @@ pub fn router(
         .route(CACHE_INTERNAL_PATH, get(internal_read).head(internal_head))
         .route(CACHE_PLAN_PATH, get(planner_read).put(planner_put))
         .route(BBSERV_PATH, get(bbserv))
-        .route(PLANNER_BBSERV_PATH, get(planner_bbserv))
+        .route(
+            PLANNER_BBSERV_PATH,
+            get(|state, shutdown, caller, path, request| {
+                planner_bbserv(state, shutdown, caller, path, request, Protocol::Hash)
+            }),
+        )
+        .route(
+            PLANNER_PRSERV_PATH,
+            get(|state, shutdown, caller, path, request| {
+                planner_bbserv(state, shutdown, caller, path, request, Protocol::Pr)
+            }),
+        )
         .with_state(CacheState {
             store,
             bbserv: Arc::new(Server::new(pool.clone(), Default::default())),
@@ -381,6 +392,7 @@ async fn planner_bbserv(
     _: PlannerServiceCaller,
     Path(domain): Path<String>,
     request: Request<Body>,
+    protocol: Protocol,
 ) -> Result<Response, Response> {
     let domain = parse_domain(&domain).ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
     if !is_upgrade(&request) {
@@ -412,7 +424,7 @@ async fn planner_bbserv(
         domain,
         Access::ReadOnly,
         parents.into_iter().map(|parent| parent.id).collect(),
-        Protocol::Hash,
+        protocol,
     );
     Ok(serve_upgrade(
         state, shutdown, request, permit, deadline, domain, session,
