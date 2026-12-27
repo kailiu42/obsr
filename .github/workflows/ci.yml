@@ -187,6 +187,7 @@ jobs:
           --exclude obsr-source --exclude obsr-scheduler --exclude obsr-publisher
           --features obsr-storage-client/buildinfo
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
+      - run: cargo run -p obsr-compat-qa --locked -- mcp inventory
 
   test-ui-contracts:
     needs: changes

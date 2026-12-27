@@ -1,0 +1,512 @@
+# Required case IDs for the RFC-0007 v2 inventory. These are planned
+# acceptance requirements, not observed coverage or execution results.
+# Exclusions cite a matching entry in contracts/v1/operations.json.
+
+[[exclusions]]
+reason = "IdP owns account and group changes. The profile endpoint cannot persist profile changes or watchlists."
+ref = "api:DELETE /group/{title}"
+entries = [
+    "api:DELETE /group/{title}",
+    "api:POST /group/{title}",
+    "api:POST /person",
+    "api:POST /person/{login}",
+    "api:PUT /group/{title}",
+    "api:PUT /person/{login}",
+]
+
+[[exclusions]]
+reason = "Browser session or resource discovery plumbing, not a tool."
+ref = "api:GET /.well-known/oauth-protected-resource"
+entries = [
+    "api:GET /.well-known/oauth-protected-resource",
+    "api:GET /ui-api/v1/auth/callback",
+    "api:GET /ui-api/v1/auth/logout/redirect",
+    "api:GET {configured_metadata_path}",
+]
+
+[[exclusions]]
+reason = "Trusted-client secret handoff; this endpoint is not available through MCP."
+ref = "api:GET /obsr/v1/handoffs/{id}"
+entries = [
+    "api:GET /obsr/v1/handoffs/{id}",
+    "api:POST /obsr/v1/handoffs/{id}/credential",
+    "api:POST /obsr/v1/handoffs/{id}/token",
+]
+
+[[exclusions]]
+reason = "Only the explicitly classified cmd variants may be mapped; no unrestricted command dispatch."
+ref = "api:POST /build/{project}"
+entries = [
+    "api:POST /build/{project}",
+    "api:POST /source/{project}",
+    "api:POST /source/{project}/_yocto",
+    "api:POST /source/{project}/{package}",
+    "api:POST /worker",
+]
+
+[[exclusions]]
+reason = "MCP selects the GET search variant; no POST search passthrough."
+ref = "api:POST /search/channel"
+entries = [
+    "api:POST /search/channel",
+    "api:POST /search/channel/binary",
+    "api:POST /search/channel/binary/id",
+    "api:POST /search/issue",
+    "api:POST /search/missing_owner",
+    "api:POST /search/owner",
+    "api:POST /search/package",
+    "api:POST /search/package/id",
+    "api:POST /search/package_id",
+    "api:POST /search/person",
+    "api:POST /search/project",
+    "api:POST /search/project/id",
+    "api:POST /search/project_id",
+    "api:POST /search/published/binary/id",
+    "api:POST /search/published/pattern/id",
+    "api:POST /search/published/repoinfo/id",
+    "api:POST /search/released/binary",
+    "api:POST /search/released/binary/id",
+    "api:POST /search/repository/id",
+]
+
+[[exclusions]]
+reason = "API rejects PUT for attribute instances; only POST is supported."
+ref = "api:PUT /source/{project}/_attribute"
+entries = [
+    "api:PUT /source/{project}/_attribute",
+    "api:PUT /source/{project}/_attribute/{attribute}",
+    "api:PUT /source/{project}/{package}/_attribute",
+    "api:PUT /source/{project}/{package}/_attribute/{attribute}",
+    "api:PUT /source/{project}/{package}/{binary}/_attribute",
+    "api:PUT /source/{project}/{package}/{binary}/_attribute/{attribute}",
+]
+
+[[exclusions]]
+reason = "Cookie-backed browser authentication, session, or logout; MCP authenticates each call and reads the private principal."
+ref = "openapi:GET /ui-api/v1/auth/login"
+entries = [
+    "openapi:GET /ui-api/v1/auth/login",
+    "openapi:GET /ui-api/v1/session",
+    "openapi:POST /ui-api/v1/auth/logout",
+]
+
+[[exclusions]]
+reason = "API rejects modification of the IdP-managed identity mirror."
+ref = "variants:DELETE /group/{title}"
+entries = [
+    "variants:DELETE /group/{title}",
+    "variants:POST /group/{title} cmd=add_user",
+    "variants:POST /group/{title} cmd=remove_user",
+    "variants:POST /group/{title} cmd=set_email",
+    "variants:POST /person cmd=register",
+    "variants:POST /person/changepasswd",
+    "variants:POST /person/register",
+    "variants:POST /person/{login} cmd=change_password",
+    "variants:POST /person/{login} cmd=delete",
+    "variants:POST /person/{login} cmd=lock",
+    "variants:PUT /group/{title}",
+    "variants:PUT /person/changepasswd",
+    "variants:PUT /person/register",
+]
+
+[[exclusions]]
+reason = "Yocto synchronization status is part of the HTTP API, not the v1 MCP tool contract."
+ref = "api:GET /source/{project}/_yocto/sync"
+entries = ["api:GET /source/{project}/_yocto/sync"]
+
+[[exclusions]]
+reason = "Yocto planning status is part of the HTTP API, not the v1 MCP tool contract."
+ref = "api:GET /source/{project}/_yocto/plan"
+entries = [
+    "api:GET /source/{project}/_yocto/plan",
+    "openapi:GET /ui-api/v1/projects/{project}/yocto/plans",
+]
+
+[[exclusions]]
+reason = "Yocto unit attribution is part of the HTTP API, not the v1 MCP tool contract."
+ref = "api:GET /source/{project}/_yocto/why"
+entries = [
+    "api:GET /source/{project}/_yocto/why",
+    "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}",
+]
+
+[[exclusions]]
+reason = "Yocto composition aggregation is part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions"
+entries = ["openapi:GET /ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions"]
+
+[[exclusions]]
+reason = "Yocto planning context is part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}"]
+
+[[exclusions]]
+reason = "Yocto plan units are part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units"]
+
+[[exclusions]]
+reason = "Yocto dependency graphs are part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/graph"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/graph"]
+
+[[exclusions]]
+reason = "Yocto signature differences are part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/sigdiff/{task}"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/sigdiff/{task}"]
+
+[[exclusions]]
+reason = "Yocto planning requests are part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:POST /ui-api/v1/projects/{project}/yocto/plans"
+entries = [
+    "openapi:POST /ui-api/v1/projects/{project}/yocto/plans",
+    "variants:POST /source/{project}/_yocto cmd=plan",
+]
+
+[[exclusions]]
+reason = "This named command or view is rejected by the OBSR API."
+ref = "variants:GET /source/{project} view=info"
+entries = [
+    "variants:GET /source/{project} view=info",
+    "variants:GET /source/{project} view=issues",
+    "variants:GET /source/{project} view=productlist",
+    "variants:GET /source/{project} view=verboseproductlist",
+    "variants:GET /source/{project} view=versions",
+    "variants:POST /source/{project} cmd=addchannels",
+    "variants:POST /source/{project} cmd=copy",
+    "variants:POST /source/{project} cmd=createmaintenanceincident",
+    "variants:POST /source/{project} cmd=createpatchinfo",
+    "variants:POST /source/{project} cmd=freezelink",
+    "variants:POST /source/{project} cmd=modifychannels",
+    "variants:POST /source/{project} cmd=move",
+    "variants:POST /source/{project} cmd=release",
+    "variants:POST /source/{project} cmd=remove_flag",
+    "variants:POST /source/{project} cmd=set_flag",
+    "variants:POST /source/{project} cmd=showlinked",
+    "variants:POST /source/{project}/{package} cmd=addchannels",
+    "variants:POST /source/{project}/{package} cmd=addcontainers",
+    "variants:POST /source/{project}/{package} cmd=collectbuildenv",
+    "variants:POST /source/{project}/{package} cmd=createSpecFileTemplate",
+    "variants:POST /source/{project}/{package} cmd=enablechannel",
+    "variants:POST /source/{project}/{package} cmd=fork",
+    "variants:POST /source/{project}/{package} cmd=importchannel",
+    "variants:POST /source/{project}/{package} cmd=instantiate",
+    "variants:POST /source/{project}/{package} cmd=linktobranch",
+    "variants:POST /source/{project}/{package} cmd=rebuild",
+    "variants:POST /source/{project}/{package} cmd=release",
+    "variants:POST /source/{project}/{package} cmd=remove_flag",
+    "variants:POST /source/{project}/{package} cmd=servicediff",
+    "variants:POST /source/{project}/{package} cmd=set_flag",
+    "variants:POST /source/{project}/{package} cmd=showlinked",
+    "variants:POST /source/{project}/{package} cmd=updatepatchinfo",
+    "variants:POST /worker cmd=checkconstraints",
+]
+
+[[exclusions]]
+reason = "The API rejects blame on package metadata, including _project."
+ref = "variants:GET /source/{project}/{package}/_meta view=blame"
+entries = [
+    "variants:GET /source/{project}/{package}/_meta view=blame",
+]
+
+[[exclusions]]
+reason = "The API rejects blame on source files, including historical _config."
+ref = "variants:GET /source/{project}/{package}/{file} view=blame"
+entries = [
+    "variants:GET /source/{project}/{package}/{file} view=blame",
+]
+
+[[exclusions]]
+reason = "Formats a package URL, without sending an HTTP request."
+ref = "osc:obsr-osc-core/src/remote/collaboration/copy:package_url"
+entries = [
+    "osc:obsr-osc-core/src/remote/collaboration/copy:package_url",
+]
+
+[[exclusions]]
+reason = "Internal response adapter; its callers select the operation and target."
+ref = "osc:obsr-osc-core/src/remote/commit:receive"
+entries = [
+    "osc:obsr-osc-core/src/remote/commit:receive",
+]
+
+[[exclusions]]
+reason = "Generic transport prohibited as a tool; typed call sites select routes."
+ref = "osc:obsr-osc-core/src/remote/mod:send"
+entries = [
+    "osc:obsr-osc-core/src/remote/mod:send",
+]
+
+[[exclusions]]
+reason = "Internal search helper inventoried at its concrete typed callers."
+ref = "osc:obsr-osc-core/src/remote/search:collection"
+entries = [
+    "osc:obsr-osc-core/src/remote/search:collection",
+]
+
+[[exclusions]]
+reason = "Internal service POST helper; typed callers select the command and no generic POST dispatch is exposed."
+ref = "osc:obsr-osc-core/src/remote/service:post_service"
+entries = [
+    "osc:obsr-osc-core/src/remote/service:post_service",
+]
+
+[[exclusions]]
+reason = "Internal XML directory transport, inventoried at concrete typed callers."
+ref = "osc:obsr-osc-core/src/remote/source:directory"
+entries = [
+    "osc:obsr-osc-core/src/remote/source:directory",
+]
+
+[[exclusions]]
+reason = "The identity mirror cannot be changed through group/person metadata writes."
+ref = "osc_excluded_variants:obsr-osc-core/src/remote/source:meta_put"
+entries = [
+    "osc_excluded_variants:obsr-osc-core/src/remote/source:meta_put",
+]
+
+[[exclusions]]
+reason = "The generic osc api command permits arbitrary paths/methods; MCP exposes only typed operation and selector mappings."
+ref = "osc:obsr-osc/src/commands/api:run"
+entries = [
+    "osc:obsr-osc/src/commands/api:run",
+]
+
+[actions]
+"obsr_artifact_read.binaries_download" = { positive = "obsr_artifact_read.binaries_download.read-equivalence", negative = "obsr_artifact_read.binaries_download.invalid-parameters" }
+"obsr_artifact_read.binaries_list" = { positive = "obsr_artifact_read.binaries_list.read-equivalence", negative = "obsr_artifact_read.binaries_list.invalid-parameters" }
+"obsr_artifact_read.cpio" = { positive = "obsr_artifact_read.cpio.read-equivalence", negative = "obsr_artifact_read.cpio.invalid-parameters" }
+"obsr_artifact_read.download_build_binary" = { positive = "obsr_artifact_read.download_build_binary.read-equivalence", negative = "obsr_artifact_read.download_build_binary.invalid-parameters" }
+"obsr_artifact_read.download_build_log" = { positive = "obsr_artifact_read.download_build_log.read-equivalence", negative = "obsr_artifact_read.download_build_log.invalid-parameters" }
+"obsr_artifact_read.get_build_log" = { positive = "obsr_artifact_read.get_build_log.read-equivalence", negative = "obsr_artifact_read.get_build_log.invalid-parameters" }
+"obsr_artifact_read.list_build_binaries" = { positive = "obsr_artifact_read.list_build_binaries.read-equivalence", negative = "obsr_artifact_read.list_build_binaries.invalid-parameters" }
+"obsr_artifact_read.log_get" = { positive = "obsr_artifact_read.log_get.read-equivalence", negative = "obsr_artifact_read.log_get.invalid-parameters" }
+"obsr_artifact_read.log_metadata" = { positive = "obsr_artifact_read.log_metadata.read-equivalence", negative = "obsr_artifact_read.log_metadata.invalid-parameters" }
+"obsr_artifact_read.published_descendant" = { positive = "obsr_artifact_read.published_descendant.read-equivalence", negative = "obsr_artifact_read.published_descendant.invalid-parameters" }
+"obsr_artifact_read.published_projects" = { positive = "obsr_artifact_read.published_projects.read-equivalence", negative = "obsr_artifact_read.published_projects.invalid-parameters" }
+"obsr_artifact_read.published_publishedpath" = { positive = "obsr_artifact_read.published_publishedpath.read-equivalence", negative = "obsr_artifact_read.published_publishedpath.invalid-parameters" }
+"obsr_artifact_read.published_repositories" = { positive = "obsr_artifact_read.published_repositories.read-equivalence", negative = "obsr_artifact_read.published_repositories.invalid-parameters" }
+"obsr_artifact_read.published_repository" = { positive = "obsr_artifact_read.published_repository.read-equivalence", negative = "obsr_artifact_read.published_repository.invalid-parameters" }
+"obsr_artifact_read.published_status" = { positive = "obsr_artifact_read.published_status.read-equivalence", negative = "obsr_artifact_read.published_status.invalid-parameters" }
+"obsr_artifact_read.repository_uploads" = { positive = "obsr_artifact_read.repository_uploads.read-equivalence", negative = "obsr_artifact_read.repository_uploads.invalid-parameters" }
+"obsr_artifact_read.stream_build_log" = { positive = "obsr_artifact_read.stream_build_log.read-equivalence", negative = "obsr_artifact_read.stream_build_log.invalid-parameters" }
+"obsr_artifact_write.repository_delete" = { positive = "obsr_artifact_write.repository_delete.write-equivalence", negative = "obsr_artifact_write.repository_delete.unauthorized" }
+"obsr_artifact_write.repository_put" = { positive = "obsr_artifact_write.repository_put.write-equivalence", negative = "obsr_artifact_write.repository_put.unauthorized" }
+"obsr_build_evaluate.buildinfo" = { positive = "obsr_build_evaluate.buildinfo.evaluation-equivalence", negative = "obsr_build_evaluate.buildinfo.unauthorized" }
+"obsr_build_read.buildconfig_get" = { positive = "obsr_build_read.buildconfig_get.read-equivalence", negative = "obsr_build_read.buildconfig_get.invalid-parameters" }
+"obsr_build_read.buildinfo_get" = { positive = "obsr_build_read.buildinfo_get.read-equivalence", negative = "obsr_build_read.buildinfo_get.invalid-parameters" }
+"obsr_build_read.get_isolation" = { positive = "obsr_build_read.get_isolation.read-equivalence", negative = "obsr_build_read.get_isolation.invalid-parameters" }
+"obsr_build_read.get_project_result_summary" = { positive = "obsr_build_read.get_project_result_summary.read-equivalence", negative = "obsr_build_read.get_project_result_summary.invalid-parameters" }
+"obsr_build_read.get_project_results" = { positive = "obsr_build_read.get_project_results.read-equivalence", negative = "obsr_build_read.get_project_results.invalid-parameters" }
+"obsr_build_read.history_jobs" = { positive = "obsr_build_read.history_jobs.read-equivalence", negative = "obsr_build_read.history_jobs.invalid-parameters" }
+"obsr_build_read.history_package" = { positive = "obsr_build_read.history_package.read-equivalence", negative = "obsr_build_read.history_package.invalid-parameters" }
+"obsr_build_read.history_project_jobs" = { positive = "obsr_build_read.history_project_jobs.read-equivalence", negative = "obsr_build_read.history_project_jobs.invalid-parameters" }
+"obsr_build_read.listing_architectures" = { positive = "obsr_build_read.listing_architectures.read-equivalence", negative = "obsr_build_read.listing_architectures.invalid-parameters" }
+"obsr_build_read.listing_packages" = { positive = "obsr_build_read.listing_packages.read-equivalence", negative = "obsr_build_read.listing_packages.invalid-parameters" }
+"obsr_build_read.listing_projects" = { positive = "obsr_build_read.listing_projects.read-equivalence", negative = "obsr_build_read.listing_projects.invalid-parameters" }
+"obsr_build_read.listing_repositories" = { positive = "obsr_build_read.listing_repositories.read-equivalence", negative = "obsr_build_read.listing_repositories.invalid-parameters" }
+"obsr_build_read.project_result_events" = { positive = "obsr_build_read.project_result_events.read-equivalence", negative = "obsr_build_read.project_result_events.invalid-parameters" }
+"obsr_build_read.repository_status" = { positive = "obsr_build_read.repository_status.read-equivalence", negative = "obsr_build_read.repository_status.invalid-parameters" }
+"obsr_build_read.results_binaries" = { positive = "obsr_build_read.results_binaries.read-equivalence", negative = "obsr_build_read.results_binaries.invalid-parameters" }
+"obsr_build_read.results_get" = { positive = "obsr_build_read.results_get.read-equivalence", negative = "obsr_build_read.results_get.invalid-parameters" }
+"obsr_build_read.results_summary" = { positive = "obsr_build_read.results_summary.read-equivalence", negative = "obsr_build_read.results_summary.invalid-parameters" }
+"obsr_build_read.results_versions" = { positive = "obsr_build_read.results_versions.read-equivalence", negative = "obsr_build_read.results_versions.invalid-parameters" }
+"obsr_build_write.abort" = { positive = "obsr_build_write.abort.write-equivalence", negative = "obsr_build_write.abort.unauthorized" }
+"obsr_build_write.rebuild" = { positive = "obsr_build_write.rebuild.write-equivalence", negative = "obsr_build_write.rebuild.unauthorized" }
+"obsr_build_write.rebuild_packages" = { positive = "obsr_build_write.rebuild_packages.write-equivalence", negative = "obsr_build_write.rebuild_packages.unauthorized" }
+"obsr_build_write.restart" = { positive = "obsr_build_write.restart.write-equivalence", negative = "obsr_build_write.restart.unauthorized" }
+"obsr_build_write.send_sysrq" = { positive = "obsr_build_write.send_sysrq.write-equivalence", negative = "obsr_build_write.send_sysrq.unauthorized" }
+"obsr_build_write.unpublish" = { positive = "obsr_build_write.unpublish.write-equivalence", negative = "obsr_build_write.unpublish.unauthorized" }
+"obsr_build_write.wipe" = { positive = "obsr_build_write.wipe.write-equivalence", negative = "obsr_build_write.wipe.unauthorized" }
+"obsr_diag_dev_read.container_log" = { positive = "obsr_diag_dev_read.container_log.read-equivalence", negative = "obsr_diag_dev_read.container_log.invalid-parameters" }
+"obsr_diag_dev_read.events" = { positive = "obsr_diag_dev_read.events.read-equivalence", negative = "obsr_diag_dev_read.events.invalid-parameters" }
+"obsr_diag_dev_read.pg_activity" = { positive = "obsr_diag_dev_read.pg_activity.read-equivalence", negative = "obsr_diag_dev_read.pg_activity.invalid-parameters" }
+"obsr_diag_dev_read.pg_backlog" = { positive = "obsr_diag_dev_read.pg_backlog.read-equivalence", negative = "obsr_diag_dev_read.pg_backlog.invalid-parameters" }
+"obsr_diag_dev_read.pg_locks" = { positive = "obsr_diag_dev_read.pg_locks.read-equivalence", negative = "obsr_diag_dev_read.pg_locks.invalid-parameters" }
+"obsr_diag_dev_read.pods" = { positive = "obsr_diag_dev_read.pods.read-equivalence", negative = "obsr_diag_dev_read.pods.invalid-parameters" }
+"obsr_diag_read.daemons" = { positive = "obsr_diag_read.daemons.read-equivalence", negative = "obsr_diag_read.daemons.invalid-parameters" }
+"obsr_diag_read.dispatcher_queue" = { positive = "obsr_diag_read.dispatcher_queue.read-equivalence", negative = "obsr_diag_read.dispatcher_queue.invalid-parameters" }
+"obsr_diag_read.failures" = { positive = "obsr_diag_read.failures.read-equivalence", negative = "obsr_diag_read.failures.invalid-parameters" }
+"obsr_diag_read.metrics" = { positive = "obsr_diag_read.metrics.read-equivalence", negative = "obsr_diag_read.metrics.invalid-parameters" }
+"obsr_diag_read.scheduler_explain" = { positive = "obsr_diag_read.scheduler_explain.read-equivalence", negative = "obsr_diag_read.scheduler_explain.invalid-parameters" }
+"obsr_diag_read.scheduler_queues" = { positive = "obsr_diag_read.scheduler_queues.read-equivalence", negative = "obsr_diag_read.scheduler_queues.invalid-parameters" }
+"obsr_diag_read.storage" = { positive = "obsr_diag_read.storage.read-equivalence", negative = "obsr_diag_read.storage.invalid-parameters" }
+"obsr_diag_read.workers" = { positive = "obsr_diag_read.workers.read-equivalence", negative = "obsr_diag_read.workers.invalid-parameters" }
+"obsr_identity_read.group_for_person" = { positive = "obsr_identity_read.group_for_person.read-equivalence", negative = "obsr_identity_read.group_for_person.invalid-parameters" }
+"obsr_identity_read.group_list" = { positive = "obsr_identity_read.group_list.read-equivalence", negative = "obsr_identity_read.group_list.invalid-parameters" }
+"obsr_identity_read.group_show" = { positive = "obsr_identity_read.group_show.read-equivalence", negative = "obsr_identity_read.group_show.invalid-parameters" }
+"obsr_identity_read.person_show" = { positive = "obsr_identity_read.person_show.read-equivalence", negative = "obsr_identity_read.person_show.invalid-parameters" }
+"obsr_instance_read.about" = { positive = "obsr_instance_read.about.read-equivalence", negative = "obsr_instance_read.about.invalid-parameters" }
+"obsr_instance_read.architecture" = { positive = "obsr_instance_read.architecture.read-equivalence", negative = "obsr_instance_read.architecture.invalid-parameters" }
+"obsr_instance_read.architectures" = { positive = "obsr_instance_read.architectures.read-equivalence", negative = "obsr_instance_read.architectures.invalid-parameters" }
+"obsr_instance_read.configuration" = { positive = "obsr_instance_read.configuration.read-equivalence", negative = "obsr_instance_read.configuration.invalid-parameters" }
+"obsr_instance_read.current_principal" = { positive = "obsr_instance_read.current_principal.read-equivalence", negative = "obsr_instance_read.current_principal.invalid-parameters" }
+"obsr_instance_read.get_components" = { positive = "obsr_instance_read.get_components.read-equivalence", negative = "obsr_instance_read.get_components.invalid-parameters" }
+"obsr_instance_read.get_configuration" = { positive = "obsr_instance_read.get_configuration.read-equivalence", negative = "obsr_instance_read.get_configuration.invalid-parameters" }
+"obsr_instance_read.get_worker_status" = { positive = "obsr_instance_read.get_worker_status.read-equivalence", negative = "obsr_instance_read.get_worker_status.invalid-parameters" }
+"obsr_instance_read.list_architectures" = { positive = "obsr_instance_read.list_architectures.read-equivalence", negative = "obsr_instance_read.list_architectures.invalid-parameters" }
+"obsr_instance_read.workerstatus" = { positive = "obsr_instance_read.workerstatus.read-equivalence", negative = "obsr_instance_read.workerstatus.invalid-parameters" }
+"obsr_instance_write.put_configuration" = { positive = "obsr_instance_write.put_configuration.write-equivalence", negative = "obsr_instance_write.put_configuration.unauthorized" }
+"obsr_instance_write.update_configuration" = { positive = "obsr_instance_write.update_configuration.write-equivalence", negative = "obsr_instance_write.update_configuration.unauthorized" }
+"obsr_key_read.get_project_key" = { positive = "obsr_key_read.get_project_key.read-equivalence", negative = "obsr_key_read.get_project_key.invalid-parameters" }
+"obsr_key_read.keyinfo" = { positive = "obsr_key_read.keyinfo.read-equivalence", negative = "obsr_key_read.keyinfo.invalid-parameters" }
+"obsr_key_read.pubkey" = { positive = "obsr_key_read.pubkey.read-equivalence", negative = "obsr_key_read.pubkey.invalid-parameters" }
+"obsr_key_write.change_project_key" = { positive = "obsr_key_write.change_project_key.write-equivalence", negative = "obsr_key_write.change_project_key.unauthorized" }
+"obsr_key_write.create_key" = { positive = "obsr_key_write.create_key.write-equivalence", negative = "obsr_key_write.create_key.unauthorized" }
+"obsr_key_write.delete_project_key" = { positive = "obsr_key_write.delete_project_key.write-equivalence", negative = "obsr_key_write.delete_project_key.unauthorized" }
+"obsr_key_write.delete_pubkey" = { positive = "obsr_key_write.delete_pubkey.write-equivalence", negative = "obsr_key_write.delete_pubkey.unauthorized" }
+"obsr_key_write.extend_key" = { positive = "obsr_key_write.extend_key.write-equivalence", negative = "obsr_key_write.extend_key.unauthorized" }
+"obsr_meta_read.attribute_history" = { positive = "obsr_meta_read.attribute_history.read-equivalence", negative = "obsr_meta_read.attribute_history.invalid-parameters" }
+"obsr_meta_read.attribute_history_named" = { positive = "obsr_meta_read.attribute_history_named.read-equivalence", negative = "obsr_meta_read.attribute_history_named.invalid-parameters" }
+"obsr_meta_read.binary_attribute_history" = { positive = "obsr_meta_read.binary_attribute_history.read-equivalence", negative = "obsr_meta_read.binary_attribute_history.invalid-parameters" }
+"obsr_meta_read.binary_attribute_history_named" = { positive = "obsr_meta_read.binary_attribute_history_named.read-equivalence", negative = "obsr_meta_read.binary_attribute_history_named.invalid-parameters" }
+"obsr_meta_read.get_package_flags" = { positive = "obsr_meta_read.get_package_flags.read-equivalence", negative = "obsr_meta_read.get_package_flags.invalid-parameters" }
+"obsr_meta_read.get_package_meta" = { positive = "obsr_meta_read.get_package_meta.read-equivalence", negative = "obsr_meta_read.get_package_meta.invalid-parameters" }
+"obsr_meta_read.get_package_role_principals" = { positive = "obsr_meta_read.get_package_role_principals.read-equivalence", negative = "obsr_meta_read.get_package_role_principals.invalid-parameters" }
+"obsr_meta_read.get_package_roles" = { positive = "obsr_meta_read.get_package_roles.read-equivalence", negative = "obsr_meta_read.get_package_roles.invalid-parameters" }
+"obsr_meta_read.get_prjconf" = { positive = "obsr_meta_read.get_prjconf.read-equivalence", negative = "obsr_meta_read.get_prjconf.invalid-parameters" }
+"obsr_meta_read.get_project_flags" = { positive = "obsr_meta_read.get_project_flags.read-equivalence", negative = "obsr_meta_read.get_project_flags.invalid-parameters" }
+"obsr_meta_read.get_project_meta" = { positive = "obsr_meta_read.get_project_meta.read-equivalence", negative = "obsr_meta_read.get_project_meta.invalid-parameters" }
+"obsr_meta_read.get_project_role_principals" = { positive = "obsr_meta_read.get_project_role_principals.read-equivalence", negative = "obsr_meta_read.get_project_role_principals.invalid-parameters" }
+"obsr_meta_read.get_project_roles" = { positive = "obsr_meta_read.get_project_roles.read-equivalence", negative = "obsr_meta_read.get_project_roles.invalid-parameters" }
+"obsr_meta_read.list_definitions" = { positive = "obsr_meta_read.list_definitions.read-equivalence", negative = "obsr_meta_read.list_definitions.invalid-parameters" }
+"obsr_meta_read.list_namespaces" = { positive = "obsr_meta_read.list_namespaces.read-equivalence", negative = "obsr_meta_read.list_namespaces.invalid-parameters" }
+"obsr_meta_read.package_attribute_history" = { positive = "obsr_meta_read.package_attribute_history.read-equivalence", negative = "obsr_meta_read.package_attribute_history.invalid-parameters" }
+"obsr_meta_read.package_attribute_history_named" = { positive = "obsr_meta_read.package_attribute_history_named.read-equivalence", negative = "obsr_meta_read.package_attribute_history_named.invalid-parameters" }
+"obsr_meta_read.show_binary_attributes" = { positive = "obsr_meta_read.show_binary_attributes.read-equivalence", negative = "obsr_meta_read.show_binary_attributes.invalid-parameters" }
+"obsr_meta_read.show_binary_attributes_by_name" = { positive = "obsr_meta_read.show_binary_attributes_by_name.read-equivalence", negative = "obsr_meta_read.show_binary_attributes_by_name.invalid-parameters" }
+"obsr_meta_read.show_definition" = { positive = "obsr_meta_read.show_definition.read-equivalence", negative = "obsr_meta_read.show_definition.invalid-parameters" }
+"obsr_meta_read.show_namespace" = { positive = "obsr_meta_read.show_namespace.read-equivalence", negative = "obsr_meta_read.show_namespace.invalid-parameters" }
+"obsr_meta_read.show_package_attributes" = { positive = "obsr_meta_read.show_package_attributes.read-equivalence", negative = "obsr_meta_read.show_package_attributes.invalid-parameters" }
+"obsr_meta_read.show_package_attributes_by_name" = { positive = "obsr_meta_read.show_package_attributes_by_name.read-equivalence", negative = "obsr_meta_read.show_package_attributes_by_name.invalid-parameters" }
+"obsr_meta_read.show_project_attributes" = { positive = "obsr_meta_read.show_project_attributes.read-equivalence", negative = "obsr_meta_read.show_project_attributes.invalid-parameters" }
+"obsr_meta_read.show_project_attributes_by_name" = { positive = "obsr_meta_read.show_project_attributes_by_name.read-equivalence", negative = "obsr_meta_read.show_project_attributes_by_name.invalid-parameters" }
+"obsr_meta_write.delete_binary_attributes_by_name" = { positive = "obsr_meta_write.delete_binary_attributes_by_name.write-equivalence", negative = "obsr_meta_write.delete_binary_attributes_by_name.unauthorized" }
+"obsr_meta_write.delete_definition" = { positive = "obsr_meta_write.delete_definition.write-equivalence", negative = "obsr_meta_write.delete_definition.unauthorized" }
+"obsr_meta_write.delete_namespace" = { positive = "obsr_meta_write.delete_namespace.write-equivalence", negative = "obsr_meta_write.delete_namespace.unauthorized" }
+"obsr_meta_write.delete_package_attributes_by_name" = { positive = "obsr_meta_write.delete_package_attributes_by_name.write-equivalence", negative = "obsr_meta_write.delete_package_attributes_by_name.unauthorized" }
+"obsr_meta_write.delete_project_attributes_by_name" = { positive = "obsr_meta_write.delete_project_attributes_by_name.write-equivalence", negative = "obsr_meta_write.delete_project_attributes_by_name.unauthorized" }
+"obsr_meta_write.put_definition" = { positive = "obsr_meta_write.put_definition.write-equivalence", negative = "obsr_meta_write.put_definition.unauthorized" }
+"obsr_meta_write.put_namespace" = { positive = "obsr_meta_write.put_namespace.write-equivalence", negative = "obsr_meta_write.put_namespace.unauthorized" }
+"obsr_meta_write.put_package_flags" = { positive = "obsr_meta_write.put_package_flags.write-equivalence", negative = "obsr_meta_write.put_package_flags.unauthorized" }
+"obsr_meta_write.put_package_meta" = { positive = "obsr_meta_write.put_package_meta.write-equivalence", negative = "obsr_meta_write.put_package_meta.unauthorized" }
+"obsr_meta_write.put_package_roles" = { positive = "obsr_meta_write.put_package_roles.write-equivalence", negative = "obsr_meta_write.put_package_roles.unauthorized" }
+"obsr_meta_write.put_prjconf" = { positive = "obsr_meta_write.put_prjconf.write-equivalence", negative = "obsr_meta_write.put_prjconf.unauthorized" }
+"obsr_meta_write.put_project_flags" = { positive = "obsr_meta_write.put_project_flags.write-equivalence", negative = "obsr_meta_write.put_project_flags.unauthorized" }
+"obsr_meta_write.put_project_meta" = { positive = "obsr_meta_write.put_project_meta.write-equivalence", negative = "obsr_meta_write.put_project_meta.unauthorized" }
+"obsr_meta_write.put_project_roles" = { positive = "obsr_meta_write.put_project_roles.write-equivalence", negative = "obsr_meta_write.put_project_roles.unauthorized" }
+"obsr_meta_write.replace_binary_attributes" = { positive = "obsr_meta_write.replace_binary_attributes.write-equivalence", negative = "obsr_meta_write.replace_binary_attributes.unauthorized" }
+"obsr_meta_write.replace_binary_attributes_by_name" = { positive = "obsr_meta_write.replace_binary_attributes_by_name.write-equivalence", negative = "obsr_meta_write.replace_binary_attributes_by_name.unauthorized" }
+"obsr_meta_write.replace_package_attributes" = { positive = "obsr_meta_write.replace_package_attributes.write-equivalence", negative = "obsr_meta_write.replace_package_attributes.unauthorized" }
+"obsr_meta_write.replace_package_attributes_by_name" = { positive = "obsr_meta_write.replace_package_attributes_by_name.write-equivalence", negative = "obsr_meta_write.replace_package_attributes_by_name.unauthorized" }
+"obsr_meta_write.replace_project_attributes" = { positive = "obsr_meta_write.replace_project_attributes.write-equivalence", negative = "obsr_meta_write.replace_project_attributes.unauthorized" }
+"obsr_meta_write.replace_project_attributes_by_name" = { positive = "obsr_meta_write.replace_project_attributes_by_name.write-equivalence", negative = "obsr_meta_write.replace_project_attributes_by_name.unauthorized" }
+"obsr_project_read.get_package" = { positive = "obsr_project_read.get_package.read-equivalence", negative = "obsr_project_read.get_package.invalid-parameters" }
+"obsr_project_read.get_project" = { positive = "obsr_project_read.get_project.read-equivalence", negative = "obsr_project_read.get_project.invalid-parameters" }
+"obsr_project_read.list_packages" = { positive = "obsr_project_read.list_packages.read-equivalence", negative = "obsr_project_read.list_packages.invalid-parameters" }
+"obsr_project_read.list_projects" = { positive = "obsr_project_read.list_projects.read-equivalence", negative = "obsr_project_read.list_projects.invalid-parameters" }
+"obsr_project_write.create_package" = { positive = "obsr_project_write.create_package.write-equivalence", negative = "obsr_project_write.create_package.unauthorized" }
+"obsr_project_write.create_project" = { positive = "obsr_project_write.create_project.write-equivalence", negative = "obsr_project_write.create_project.unauthorized" }
+"obsr_project_write.delete_empty_project" = { positive = "obsr_project_write.delete_empty_project.write-equivalence", negative = "obsr_project_write.delete_empty_project.unauthorized" }
+"obsr_project_write.delete_package" = { positive = "obsr_project_write.delete_package.write-equivalence", negative = "obsr_project_write.delete_package.unauthorized" }
+"obsr_project_write.delete_project" = { positive = "obsr_project_write.delete_project.write-equivalence", negative = "obsr_project_write.delete_project.unauthorized" }
+"obsr_project_write.lock_package" = { positive = "obsr_project_write.lock_package.write-equivalence", negative = "obsr_project_write.lock_package.unauthorized" }
+"obsr_project_write.lock_project" = { positive = "obsr_project_write.lock_project.write-equivalence", negative = "obsr_project_write.lock_project.unauthorized" }
+"obsr_project_write.put_project_repositories" = { positive = "obsr_project_write.put_project_repositories.write-equivalence", negative = "obsr_project_write.put_project_repositories.unauthorized" }
+"obsr_project_write.undelete_package" = { positive = "obsr_project_write.undelete_package.write-equivalence", negative = "obsr_project_write.undelete_package.unauthorized" }
+"obsr_project_write.undelete_project" = { positive = "obsr_project_write.undelete_project.write-equivalence", negative = "obsr_project_write.undelete_project.unauthorized" }
+"obsr_project_write.unlock_package" = { positive = "obsr_project_write.unlock_package.write-equivalence", negative = "obsr_project_write.unlock_package.unauthorized" }
+"obsr_project_write.unlock_project" = { positive = "obsr_project_write.unlock_project.write-equivalence", negative = "obsr_project_write.unlock_project.unauthorized" }
+"obsr_resource_read.get_build_resources" = { positive = "obsr_resource_read.get_build_resources.read-equivalence", negative = "obsr_resource_read.get_build_resources.invalid-parameters" }
+"obsr_resource_read.get_package_resource_policy" = { positive = "obsr_resource_read.get_package_resource_policy.read-equivalence", negative = "obsr_resource_read.get_package_resource_policy.invalid-parameters" }
+"obsr_resource_read.get_project_resource_policy" = { positive = "obsr_resource_read.get_project_resource_policy.read-equivalence", negative = "obsr_resource_read.get_project_resource_policy.invalid-parameters" }
+"obsr_resource_read.get_resource_options" = { positive = "obsr_resource_read.get_resource_options.read-equivalence", negative = "obsr_resource_read.get_resource_options.invalid-parameters" }
+"obsr_resource_read.get_resource_pools" = { positive = "obsr_resource_read.get_resource_pools.read-equivalence", negative = "obsr_resource_read.get_resource_pools.invalid-parameters" }
+"obsr_resource_read.get_resource_statistics" = { positive = "obsr_resource_read.get_resource_statistics.read-equivalence", negative = "obsr_resource_read.get_resource_statistics.invalid-parameters" }
+"obsr_resource_write.delete_resource_capability" = { positive = "obsr_resource_write.delete_resource_capability.write-equivalence", negative = "obsr_resource_write.delete_resource_capability.unauthorized" }
+"obsr_resource_write.put_package_resource_policy" = { positive = "obsr_resource_write.put_package_resource_policy.write-equivalence", negative = "obsr_resource_write.put_package_resource_policy.unauthorized" }
+"obsr_resource_write.put_project_resource_policy" = { positive = "obsr_resource_write.put_project_resource_policy.write-equivalence", negative = "obsr_resource_write.put_project_resource_policy.unauthorized" }
+"obsr_resource_write.put_resource_capability" = { positive = "obsr_resource_write.put_resource_capability.write-equivalence", negative = "obsr_resource_write.put_resource_capability.unauthorized" }
+"obsr_resource_write.reset_build_resource_profile" = { positive = "obsr_resource_write.reset_build_resource_profile.write-equivalence", negative = "obsr_resource_write.reset_build_resource_profile.unauthorized" }
+"obsr_scm_admin_write.add_egress_origin" = { positive = "obsr_scm_admin_write.add_egress_origin.write-equivalence", negative = "obsr_scm_admin_write.add_egress_origin.unauthorized" }
+"obsr_scm_admin_write.delete_scm_credential" = { positive = "obsr_scm_admin_write.delete_scm_credential.write-equivalence", negative = "obsr_scm_admin_write.delete_scm_credential.unauthorized" }
+"obsr_scm_admin_write.grant_domain_scm_credential" = { positive = "obsr_scm_admin_write.grant_domain_scm_credential.write-equivalence", negative = "obsr_scm_admin_write.grant_domain_scm_credential.unauthorized" }
+"obsr_scm_admin_write.grant_project_scm_credential" = { positive = "obsr_scm_admin_write.grant_project_scm_credential.write-equivalence", negative = "obsr_scm_admin_write.grant_project_scm_credential.unauthorized" }
+"obsr_scm_admin_write.register_scm_credential" = { positive = "obsr_scm_admin_write.register_scm_credential.write-equivalence", negative = "obsr_scm_admin_write.register_scm_credential.unauthorized" }
+"obsr_scm_admin_write.remove_egress_origin" = { positive = "obsr_scm_admin_write.remove_egress_origin.write-equivalence", negative = "obsr_scm_admin_write.remove_egress_origin.unauthorized" }
+"obsr_scm_admin_write.revoke_domain_scm_credential" = { positive = "obsr_scm_admin_write.revoke_domain_scm_credential.write-equivalence", negative = "obsr_scm_admin_write.revoke_domain_scm_credential.unauthorized" }
+"obsr_scm_admin_write.revoke_project_scm_credential" = { positive = "obsr_scm_admin_write.revoke_project_scm_credential.write-equivalence", negative = "obsr_scm_admin_write.revoke_project_scm_credential.unauthorized" }
+"obsr_scm_read.get_package_scmsync" = { positive = "obsr_scm_read.get_package_scmsync.read-equivalence", negative = "obsr_scm_read.get_package_scmsync.invalid-parameters" }
+"obsr_scm_read.get_project_scmsync" = { positive = "obsr_scm_read.get_project_scmsync.read-equivalence", negative = "obsr_scm_read.get_project_scmsync.invalid-parameters" }
+"obsr_scm_read.list_egress_origins" = { positive = "obsr_scm_read.list_egress_origins.read-equivalence", negative = "obsr_scm_read.list_egress_origins.invalid-parameters" }
+"obsr_scm_read.list_scm_credentials" = { positive = "obsr_scm_read.list_scm_credentials.read-equivalence", negative = "obsr_scm_read.list_scm_credentials.invalid-parameters" }
+"obsr_scm_write.put_package_scmsync" = { positive = "obsr_scm_write.put_package_scmsync.write-equivalence", negative = "obsr_scm_write.put_package_scmsync.unauthorized" }
+"obsr_scm_write.put_project_scmsync" = { positive = "obsr_scm_write.put_project_scmsync.write-equivalence", negative = "obsr_scm_write.put_project_scmsync.unauthorized" }
+"obsr_scm_write.sync_package_scmsync" = { positive = "obsr_scm_write.sync_package_scmsync.write-equivalence", negative = "obsr_scm_write.sync_package_scmsync.unauthorized" }
+"obsr_scm_write.sync_project" = { positive = "obsr_scm_write.sync_project.write-equivalence", negative = "obsr_scm_write.sync_project.unauthorized" }
+"obsr_scm_write.sync_project_scmsync" = { positive = "obsr_scm_write.sync_project_scmsync.write-equivalence", negative = "obsr_scm_write.sync_project_scmsync.unauthorized" }
+"obsr_search_read.channel" = { positive = "obsr_search_read.channel.read-equivalence", negative = "obsr_search_read.channel.invalid-parameters" }
+"obsr_search_read.channel_binary" = { positive = "obsr_search_read.channel_binary.read-equivalence", negative = "obsr_search_read.channel_binary.invalid-parameters" }
+"obsr_search_read.channel_binary_id" = { positive = "obsr_search_read.channel_binary_id.read-equivalence", negative = "obsr_search_read.channel_binary_id.invalid-parameters" }
+"obsr_search_read.issue" = { positive = "obsr_search_read.issue.read-equivalence", negative = "obsr_search_read.issue.invalid-parameters" }
+"obsr_search_read.missing_owner" = { positive = "obsr_search_read.missing_owner.read-equivalence", negative = "obsr_search_read.missing_owner.invalid-parameters" }
+"obsr_search_read.owner" = { positive = "obsr_search_read.owner.read-equivalence", negative = "obsr_search_read.owner.invalid-parameters" }
+"obsr_search_read.package" = { positive = "obsr_search_read.package.read-equivalence", negative = "obsr_search_read.package.invalid-parameters" }
+"obsr_search_read.package_id" = { positive = "obsr_search_read.package_id.read-equivalence", negative = "obsr_search_read.package_id.invalid-parameters" }
+"obsr_search_read.person" = { positive = "obsr_search_read.person.read-equivalence", negative = "obsr_search_read.person.invalid-parameters" }
+"obsr_search_read.project" = { positive = "obsr_search_read.project.read-equivalence", negative = "obsr_search_read.project.invalid-parameters" }
+"obsr_search_read.project_id" = { positive = "obsr_search_read.project_id.read-equivalence", negative = "obsr_search_read.project_id.invalid-parameters" }
+"obsr_search_read.published_binary_id" = { positive = "obsr_search_read.published_binary_id.read-equivalence", negative = "obsr_search_read.published_binary_id.invalid-parameters" }
+"obsr_search_read.published_pattern_id" = { positive = "obsr_search_read.published_pattern_id.read-equivalence", negative = "obsr_search_read.published_pattern_id.invalid-parameters" }
+"obsr_search_read.published_repoinfo_id" = { positive = "obsr_search_read.published_repoinfo_id.read-equivalence", negative = "obsr_search_read.published_repoinfo_id.invalid-parameters" }
+"obsr_search_read.released_binary" = { positive = "obsr_search_read.released_binary.read-equivalence", negative = "obsr_search_read.released_binary.invalid-parameters" }
+"obsr_search_read.released_binary_id" = { positive = "obsr_search_read.released_binary_id.read-equivalence", negative = "obsr_search_read.released_binary_id.invalid-parameters" }
+"obsr_search_read.repository_id" = { positive = "obsr_search_read.repository_id.read-equivalence", negative = "obsr_search_read.repository_id.invalid-parameters" }
+"obsr_service_read.get_source_services" = { positive = "obsr_service_read.get_source_services.read-equivalence", negative = "obsr_service_read.get_source_services.invalid-parameters" }
+"obsr_service_read.project_services" = { positive = "obsr_service_read.project_services.read-equivalence", negative = "obsr_service_read.project_services.invalid-parameters" }
+"obsr_service_read.source_service_events" = { positive = "obsr_service_read.source_service_events.read-equivalence", negative = "obsr_service_read.source_service_events.invalid-parameters" }
+"obsr_service_read.wait" = { positive = "obsr_service_read.wait.read-equivalence", negative = "obsr_service_read.wait.invalid-parameters" }
+"obsr_service_write.merge" = { positive = "obsr_service_write.merge.write-equivalence", negative = "obsr_service_write.merge.unauthorized" }
+"obsr_service_write.merge_source_services" = { positive = "obsr_service_write.merge_source_services.write-equivalence", negative = "obsr_service_write.merge_source_services.unauthorized" }
+"obsr_service_write.run" = { positive = "obsr_service_write.run.write-equivalence", negative = "obsr_service_write.run.unauthorized" }
+"obsr_service_write.run_source_services" = { positive = "obsr_service_write.run_source_services.write-equivalence", negative = "obsr_service_write.run_source_services.unauthorized" }
+"obsr_source_read.diff" = { positive = "obsr_source_read.diff.read-equivalence", negative = "obsr_source_read.diff.invalid-parameters" }
+"obsr_source_read.directory" = { positive = "obsr_source_read.directory.read-equivalence", negative = "obsr_source_read.directory.invalid-parameters" }
+"obsr_source_read.get_file" = { positive = "obsr_source_read.get_file.read-equivalence", negative = "obsr_source_read.get_file.invalid-parameters" }
+"obsr_source_read.get_source_file" = { positive = "obsr_source_read.get_source_file.read-equivalence", negative = "obsr_source_read.get_source_file.invalid-parameters" }
+"obsr_source_read.history" = { positive = "obsr_source_read.history.read-equivalence", negative = "obsr_source_read.history.invalid-parameters" }
+"obsr_source_read.linkdiff" = { positive = "obsr_source_read.linkdiff.read-equivalence", negative = "obsr_source_read.linkdiff.invalid-parameters" }
+"obsr_source_read.list_files" = { positive = "obsr_source_read.list_files.read-equivalence", negative = "obsr_source_read.list_files.invalid-parameters" }
+"obsr_source_read.list_revisions" = { positive = "obsr_source_read.list_revisions.read-equivalence", negative = "obsr_source_read.list_revisions.invalid-parameters" }
+"obsr_source_write.branch" = { positive = "obsr_source_write.branch.write-equivalence", negative = "obsr_source_write.branch.unauthorized" }
+"obsr_source_write.commit" = { positive = "obsr_source_write.commit.write-equivalence", negative = "obsr_source_write.commit.unauthorized" }
+"obsr_source_write.commit_file_list" = { positive = "obsr_source_write.commit_file_list.write-equivalence", negative = "obsr_source_write.commit_file_list.unauthorized" }
+"obsr_source_write.commit_sources" = { positive = "obsr_source_write.commit_sources.write-equivalence", negative = "obsr_source_write.commit_sources.unauthorized" }
+"obsr_source_write.copy" = { positive = "obsr_source_write.copy.write-equivalence", negative = "obsr_source_write.copy.unauthorized" }
+"obsr_source_write.delete_file" = { positive = "obsr_source_write.delete_file.write-equivalence", negative = "obsr_source_write.delete_file.unauthorized" }
+"obsr_source_write.delete_upload_revision" = { positive = "obsr_source_write.delete_upload_revision.write-equivalence", negative = "obsr_source_write.delete_upload_revision.unauthorized" }
+"obsr_source_write.put_file" = { positive = "obsr_source_write.put_file.write-equivalence", negative = "obsr_source_write.put_file.unauthorized" }
+"obsr_source_write.upload_source_blob" = { positive = "obsr_source_write.upload_source_blob.write-equivalence", negative = "obsr_source_write.upload_source_blob.unauthorized" }
+"obsr_token_read.list_token" = { positive = "obsr_token_read.list_token.read-equivalence", negative = "obsr_token_read.list_token.invalid-parameters" }
+"obsr_token_write.create_token" = { positive = "obsr_token_write.create_token.write-equivalence", negative = "obsr_token_write.create_token.unauthorized" }
+"obsr_token_write.edit_token" = { positive = "obsr_token_write.edit_token.write-equivalence", negative = "obsr_token_write.edit_token.unauthorized" }
+"obsr_token_write.revoke_token" = { positive = "obsr_token_write.revoke_token.write-equivalence", negative = "obsr_token_write.revoke_token.unauthorized" }
+"obsr_token_write.trigger" = { positive = "obsr_token_write.trigger.write-equivalence", negative = "obsr_token_write.trigger.unauthorized" }
+"obsr_yocto_read.config_history" = { positive = "obsr_yocto_read.config_history.read-equivalence", negative = "obsr_yocto_read.config_history.invalid-parameters" }
+"obsr_yocto_read.get_config" = { positive = "obsr_yocto_read.get_config.read-equivalence", negative = "obsr_yocto_read.get_config.invalid-parameters" }
+"obsr_yocto_read.get_layer_diff" = { positive = "obsr_yocto_read.get_layer_diff.read-equivalence", negative = "obsr_yocto_read.get_layer_diff.invalid-parameters" }
+"obsr_yocto_read.get_layer_file" = { positive = "obsr_yocto_read.get_layer_file.read-equivalence", negative = "obsr_yocto_read.get_layer_file.invalid-parameters" }
+"obsr_yocto_read.get_layer_tree" = { positive = "obsr_yocto_read.get_layer_tree.read-equivalence", negative = "obsr_yocto_read.get_layer_tree.invalid-parameters" }
+"obsr_yocto_read.get_yocto_config" = { positive = "obsr_yocto_read.get_yocto_config.read-equivalence", negative = "obsr_yocto_read.get_yocto_config.invalid-parameters" }
+"obsr_yocto_read.get_yocto_role" = { positive = "obsr_yocto_read.get_yocto_role.read-equivalence", negative = "obsr_yocto_read.get_yocto_role.invalid-parameters" }
+"obsr_yocto_read.list_layer_snapshots" = { positive = "obsr_yocto_read.list_layer_snapshots.read-equivalence", negative = "obsr_yocto_read.list_layer_snapshots.invalid-parameters" }
+"obsr_yocto_read.list_yocto_config_revisions" = { positive = "obsr_yocto_read.list_yocto_config_revisions.read-equivalence", negative = "obsr_yocto_read.list_yocto_config_revisions.invalid-parameters" }
+"obsr_yocto_read.list_yocto_domains" = { positive = "obsr_yocto_read.list_yocto_domains.read-equivalence", negative = "obsr_yocto_read.list_yocto_domains.invalid-parameters" }
+"obsr_yocto_write.create_yocto_domain" = { positive = "obsr_yocto_write.create_yocto_domain.write-equivalence", negative = "obsr_yocto_write.create_yocto_domain.unauthorized" }
+"obsr_yocto_write.delete_yocto_domain" = { positive = "obsr_yocto_write.delete_yocto_domain.write-equivalence", negative = "obsr_yocto_write.delete_yocto_domain.unauthorized" }
+"obsr_yocto_write.put_config" = { positive = "obsr_yocto_write.put_config.write-equivalence", negative = "obsr_yocto_write.put_config.unauthorized" }
+"obsr_yocto_write.put_yocto_config" = { positive = "obsr_yocto_write.put_yocto_config.write-equivalence", negative = "obsr_yocto_write.put_yocto_config.unauthorized" }
+"obsr_yocto_write.put_yocto_project_domain" = { positive = "obsr_yocto_write.put_yocto_project_domain.write-equivalence", negative = "obsr_yocto_write.put_yocto_project_domain.unauthorized" }
+"obsr_yocto_write.put_yocto_role" = { positive = "obsr_yocto_write.put_yocto_role.write-equivalence", negative = "obsr_yocto_write.put_yocto_role.unauthorized" }
+"obsr_yocto_write.set_role" = { positive = "obsr_yocto_write.set_role.write-equivalence", negative = "obsr_yocto_write.set_role.unauthorized" }
+"obsr_yocto_write.update_yocto_domain" = { positive = "obsr_yocto_write.update_yocto_domain.write-equivalence", negative = "obsr_yocto_write.update_yocto_domain.unauthorized" }

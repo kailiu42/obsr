@@ -34,6 +34,10 @@ pub(crate) enum Command {
     BaseArchive(BaseArchiveArgs),
     /// Seed the build base of a disposable instance and wait for the packages to be indexed.
     SeedBase(SeedBaseArgs),
+    /// Download and verify the signed Debian snapshot before obtaining an admin token.
+    PrepareDebianBase(PrepareDebianBaseArgs),
+    /// Seed obsr-e2e:debianbase with the signed Debian build inputs and wait for indexing.
+    SeedDebianBase(SeedDebianBaseArgs),
 }
 
 #[derive(clap::Args)]
@@ -65,6 +69,29 @@ pub(crate) struct SeedBaseArgs {
     _admin_token_stdin: bool,
     #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
     poll_ms: u64,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct PrepareDebianBaseArgs {
+    /// Directory for cached Debian snapshot objects.
+    #[arg(long)]
+    cache: PathBuf,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct SeedDebianBaseArgs {
+    /// API endpoint for the disposable instance.
+    #[arg(long)]
+    api: String,
+    /// CA certificate bundle for the API.
+    #[arg(long)]
+    ca: PathBuf,
+    /// Directory for cached Debian snapshot objects.
+    #[arg(long)]
+    cache: PathBuf,
+    /// Read the admin bearer token from standard input, never from the command line.
+    #[arg(long = "admin-token-stdin", required = true)]
+    _admin_token_stdin: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum, Debug)]
@@ -181,6 +208,8 @@ pub(crate) async fn execute(
         Command::Run(args) => return run(args, root, artifacts).await,
         Command::BaseArchive(args) => base::base_archive(args, &root).await?,
         Command::SeedBase(args) => base::seed_base(args, &root).await?,
+        Command::PrepareDebianBase(args) => debian::prepare_debian_base(args, &root).await?,
+        Command::SeedDebianBase(args) => debian::seed_debian_base(args, &root).await?,
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -9,6 +9,17 @@ schema validation.
 For the full RPM lifecycle on a disposable cluster, see the
 [kind end-to-end runbook](e2e/README.md).
 
+Check the MCP operation inventory without starting OBSR:
+
+```sh
+cargo run -p obsr-compat-qa --locked -- mcp inventory
+```
+
+The command reconciles the published API, Web and osc inventory with the QA
+requirements and writes `target/compat/report/inventory-diff.json`. A clean
+inventory does not imply runtime coverage. Use the
+[MCP Kind run](e2e/README.md#mcp-acceptance) for live evidence.
+
 ## Leap kernel and EFI signing
 
 On a disposable x86-64 Linux build host with KVM, run the upstream baseline

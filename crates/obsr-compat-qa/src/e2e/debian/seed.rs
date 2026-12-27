@@ -1,16 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, Method, StatusCode, redirect};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, redirect};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 use super::BASE;
-use crate::e2e::{Run, exec};
+use crate::e2e::exec::{self, Commands, read_admin_token};
+use crate::e2e::{PrepareDebianBaseArgs, Run, SeedDebianBaseArgs, obs};
+use crate::http;
 
 const SNAPSHOT: &str = "https://snapshot.debian.org/archive/debian/20260601T000000Z/";
 const SNAPSHOT_TIME: &str = "1780272000";
@@ -35,6 +37,7 @@ const SIGNERS: [&str; 3] = [
 const MAX_BATCH_BYTES: u64 = 32 * 1024 * 1024;
 const CPIO_END_RESERVE: u64 = 1024;
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Blob<'a> {
@@ -355,31 +358,77 @@ pub(super) fn seed_paths(run: &Run) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
-impl Run {
-    async fn verify_debian_index(
-        &self,
-        mirrors: &Client,
-        cache: &Path,
+struct Seed<'a> {
+    cache: PathBuf,
+    packages: Vec<Package<'a>>,
+    repository: String,
+}
+
+impl<'a> Seed<'a> {
+    async fn prepare(
+        commands: &Commands<'_>,
         fixture: &Path,
-        packages: &[Package<'_>],
+        cache_root: &Path,
+        lock: &'a str,
+    ) -> Result<Self> {
+        let seed = Self {
+            cache: cache_root.join(CACHE),
+            packages: parse_lock(lock)?,
+            repository: format!("/build/{BASE}/standard/x86_64/_repository"),
+        };
+        fs::create_dir_all(&seed.cache)?;
+        let mirrors = Client::builder()
+            .redirect(redirect::Policy::custom(|attempt| {
+                // snapshot.debian.org redirects package paths to its content-addressed store.
+                if attempt.previous().len() < 3
+                    && attempt.url().scheme() == "https"
+                    && attempt.url().host_str() == Some("snapshot.debian.org")
+                {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        seed.verify_index(commands, &mirrors, fixture).await?;
+        for package in &seed.packages {
+            package
+                .blob
+                .cache(
+                    &mirrors,
+                    package.path,
+                    &seed.cache.join(package.filename),
+                    &seed.cache,
+                    commands.private(),
+                )
+                .await
+                .with_context(|| {
+                    format!("verifying Debian snapshot package {}", package.filename)
+                })?;
+        }
+        Ok(seed)
+    }
+
+    async fn verify_index(
+        &self,
+        commands: &Commands<'_>,
+        mirrors: &Client,
+        fixture: &Path,
     ) -> Result<()> {
+        let cache = &self.cache;
+        let private = commands.private();
         let release = cache.join("Release");
         let signature = cache.join("Release.gpg");
         for (blob, name, file) in [
             (RELEASE, "Release", &release),
             (SIGNATURE, "Release.gpg", &signature),
         ] {
-            blob.cache(
-                mirrors,
-                &format!("{DIST}/{name}"),
-                file,
-                cache,
-                &self.private,
-            )
-            .await?;
+            blob.cache(mirrors, &format!("{DIST}/{name}"), file, cache, private)
+                .await?;
         }
 
-        let home = tempfile::tempdir_in(&self.private)?;
+        let home = tempfile::tempdir_in(private)?;
         let gpg = || {
             let mut command = Command::new("gpg");
             command
@@ -392,10 +441,11 @@ impl Run {
                 .arg(home.path());
             command
         };
-        self.exec(gpg().arg("--import").arg(fixture.join("seed-keyring.asc")))
+        commands
+            .exec(gpg().arg("--import").arg(fixture.join("seed-keyring.asc")))
             .await?;
         // Evaluate expiry at the pinned historical snapshot, not replay time.
-        let status = self
+        let status = commands
             .exec(
                 gpg()
                     .args([
@@ -413,48 +463,43 @@ impl Run {
         let release = fs::read_to_string(release)?;
         let index = cache.join("Packages.xz");
         release_index(&release)?
-            .cache(
-                mirrors,
-                &format!("{DIST}/{INDEX}"),
-                &index,
-                cache,
-                &self.private,
+            .cache(mirrors, &format!("{DIST}/{INDEX}"), &index, cache, private)
+            .await?;
+        let expanded = tempfile::NamedTempFile::new_in(private)?;
+        commands
+            .exec(
+                Command::new("sh")
+                    .args(["-c", "xz -dc -- \"$1\" > \"$2\"", "sh"])
+                    .arg(index)
+                    .arg(expanded.path()),
             )
             .await?;
-        let expanded = tempfile::NamedTempFile::new_in(&self.private)?;
-        self.exec(
-            Command::new("sh")
-                .args(["-c", "xz -dc -- \"$1\" > \"$2\"", "sh"])
-                .arg(index)
-                .arg(expanded.path()),
-        )
-        .await?;
-        index_contains(BufReader::new(expanded.as_file()), packages)
+        index_contains(BufReader::new(expanded.as_file()), &self.packages)
     }
 
-    async fn upload_debian_batch(
+    async fn upload_batch(
         &self,
-        path: &str,
-        cache: &Path,
+        commands: &Commands<'_>,
+        put: &impl Fn(&str) -> RequestBuilder,
         packages: &[Package<'_>],
         batch: usize,
     ) -> Result<()> {
-        let archive = tempfile::NamedTempFile::new_in(&self.private)?;
-        let mut names = tempfile::NamedTempFile::new_in(&self.private)?;
+        let archive = tempfile::NamedTempFile::new_in(commands.private())?;
+        let mut names = tempfile::NamedTempFile::new_in(commands.private())?;
         for package in packages {
             writeln!(names, "{}", package.filename)?;
         }
-        self.exec(
-            Command::new("sh")
-                .args(["-c", "cpio -o -H newc < \"$1\" > \"$2\"", "sh"])
-                .arg(names.path())
-                .arg(archive.path())
-                .current_dir(cache),
-        )
-        .await?;
-        let path = format!("{path}/seed-{batch}.cpio");
-        let status = self
-            .admin_request(Method::PUT, &path)
+        commands
+            .exec(
+                Command::new("sh")
+                    .args(["-c", "cpio -o -H newc < \"$1\" > \"$2\"", "sh"])
+                    .arg(names.path())
+                    .arg(archive.path())
+                    .current_dir(&self.cache),
+            )
+            .await?;
+        let path = format!("{}/seed-{batch}.cpio", self.repository);
+        let status = put(&path)
             .header("Content-Type", "application/x-cpio")
             .body(fs::read(archive.path())?)
             .send()
@@ -464,50 +509,12 @@ impl Run {
         Ok(())
     }
 
-    /// Verifies, imports and waits for the locked Debian build root.
-    pub(in crate::e2e) async fn debian_seed(&mut self) -> Result<()> {
-        let fixture = self.root.join(FIXTURE);
-        let lock =
-            fs::read_to_string(fixture.join("lock.tsv")).context("reading Debian seed lock")?;
-        let packages = parse_lock(&lock)?;
-        let cache = self.cache.join(CACHE);
-        fs::create_dir_all(&cache)?;
-        let mirrors = Client::builder()
-            .redirect(redirect::Policy::custom(|attempt| {
-                // snapshot.debian.org redirects package paths to its content-addressed store.
-                if attempt.previous().len() < 3
-                    && attempt.url().scheme() == "https"
-                    && attempt.url().host_str() == Some("snapshot.debian.org")
-                {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
-            .timeout(Duration::from_secs(120))
-            .build()?;
-        self.verify_debian_index(&mirrors, &cache, &fixture, &packages)
-            .await?;
-        for package in &packages {
-            package
-                .blob
-                .cache(
-                    &mirrors,
-                    package.path,
-                    &cache.join(package.filename),
-                    &cache,
-                    &self.private,
-                )
-                .await
-                .with_context(|| {
-                    format!("verifying Debian snapshot package {}", package.filename)
-                })?;
-        }
-
-        // Downloads and cache verification can outlive the project setup token.
-        self.login_admin().await?;
-        let path = format!("/build/{BASE}/standard/x86_64/_repository");
-        let mut remaining = packages.as_slice();
+    async fn upload(
+        &self,
+        commands: &Commands<'_>,
+        put: impl Fn(&str) -> RequestBuilder,
+    ) -> Result<()> {
+        let mut remaining = self.packages.as_slice();
         for batch in 1.. {
             if remaining.is_empty() {
                 break;
@@ -523,21 +530,26 @@ impl Run {
                 })
                 .count();
             let (entries, rest) = remaining.split_at(count);
-            self.upload_debian_batch(&path, &cache, entries, batch)
-                .await?;
+            self.upload_batch(commands, &put, entries, batch).await?;
             remaining = rest;
         }
-        let mut missing = packages.iter().map(|p| p.filename).collect::<Vec<_>>();
+        Ok(())
+    }
+
+    async fn wait(
+        &self,
+        poll: Duration,
+        mut get: impl AsyncFnMut(&str) -> Result<String>,
+    ) -> Result<()> {
+        let mut missing = self.packages.iter().map(|p| p.filename).collect::<Vec<_>>();
         timeout(READY_TIMEOUT, async {
             loop {
-                self.refresh().await?;
-                let listing = self.get(&path).await?;
-                missing = missing_packages(&listing, &packages)?;
+                let listing = get(&self.repository).await?;
+                missing = missing_packages(&listing, &self.packages)?;
                 if missing.is_empty() {
-                    fs::write(self.artifacts.join("debian-seed.tsv"), &lock)?;
-                    return Ok::<_, anyhow::Error>(());
+                    return Ok(());
                 }
-                sleep(self.poll).await;
+                sleep(poll).await;
             }
         })
         .await
@@ -547,6 +559,84 @@ impl Run {
                 missing.join(", ")
             )
         })?
+    }
+}
+
+pub(in crate::e2e) async fn prepare_debian_base(
+    args: PrepareDebianBaseArgs,
+    root: &Path,
+) -> Result<()> {
+    let fixture = root.canonicalize()?.join(FIXTURE);
+    let lock = fs::read_to_string(fixture.join("lock.tsv")).context("reading Debian seed lock")?;
+    let work = tempfile::tempdir()?;
+    let private = work.path().canonicalize()?;
+    Seed::prepare(
+        &Commands::Standalone(&private),
+        &fixture,
+        &path::absolute(args.cache)?,
+        &lock,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(in crate::e2e) async fn seed_debian_base(args: SeedDebianBaseArgs, root: &Path) -> Result<()> {
+    let token = read_admin_token()?;
+    let api = http::credential_url(&args.api)?;
+    let api = api.as_str().trim_end_matches('/');
+    let client = obs::client(Some(&args.ca))?;
+    let fixture = root.canonicalize()?.join(FIXTURE);
+    let lock = fs::read_to_string(fixture.join("lock.tsv")).context("reading Debian seed lock")?;
+    let work = tempfile::tempdir()?;
+    let private = work.path().canonicalize()?;
+    let commands = Commands::Standalone(&private);
+    let seed = Seed::prepare(&commands, &fixture, &path::absolute(args.cache)?, &lock).await?;
+    let request = |method, path: &str| {
+        client
+            .request(method, format!("{api}{path}"))
+            .bearer_auth(&token)
+    };
+    for (resource, filename, content_type) in [
+        ("_meta", "base.xml", "application/xml"),
+        ("_config", "prjconf", "text/plain"),
+    ] {
+        let path = format!("/source/{BASE}/{resource}");
+        let status = request(Method::PUT, &path)
+            .header("Content-Type", content_type)
+            .body(fs::read(fixture.join(filename))?)
+            .send()
+            .await?
+            .status();
+        ensure!(status.is_success(), "PUT {path}: {status}");
+    }
+    seed.upload(&commands, |path| request(Method::PUT, path))
+        .await?;
+    seed.wait(DEFAULT_POLL, async |path| {
+        obs::get(request(Method::GET, path), path).await
+    })
+    .await
+}
+
+impl Run {
+    /// Verifies, imports and waits for the locked Debian build root.
+    pub(in crate::e2e) async fn debian_seed(&mut self) -> Result<()> {
+        let fixture = self.root.join(FIXTURE);
+        let lock =
+            fs::read_to_string(fixture.join("lock.tsv")).context("reading Debian seed lock")?;
+        let seed = Seed::prepare(&Commands::Nightly(self), &fixture, &self.cache, &lock).await?;
+        // Downloads and cache verification can outlive the project setup token.
+        self.login_admin().await?;
+        seed.upload(&Commands::Nightly(self), |path| {
+            self.admin_request(Method::PUT, path)
+        })
+        .await?;
+        seed.wait(self.poll, async |path| {
+            self.refresh().await?;
+            self.get(path).await
+        })
+        .await?;
+        fs::write(self.artifacts.join("debian-seed.tsv"), lock)?;
+        Ok(())
     }
 }
 

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, IsTerminal, Read as _, Seek as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{self, Path};
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use tokio::process::Command;
 
-use super::{BaseArchiveArgs, Run, SeedBaseArgs, exec, obs};
+use super::exec::{Commands, read_admin_token};
+use super::{BaseArchiveArgs, Run, SeedBaseArgs, obs};
 use crate::{cpio, http};
 
 const REPOSITORY: &str = "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/";
@@ -79,57 +80,33 @@ fn read_lock(root: &Path) -> Result<Vec<Package>> {
     Ok(packages)
 }
 
-enum ArchiveCommands<'a> {
-    Nightly(&'a Run),
-    Standalone(&'a Path),
-}
-
-impl ArchiveCommands<'_> {
-    fn private(&self) -> &Path {
-        match self {
-            Self::Nightly(run) => &run.private,
-            Self::Standalone(private) => private,
-        }
-    }
-
-    async fn exec(&self, cmd: &mut Command) -> Result<String> {
-        if let Self::Nightly(run) = self {
-            return run.exec(cmd).await;
-        }
-        let output = exec::capture(cmd, self.private()).await?;
-        ensure!(
-            output.status.success(),
-            "{} failed ({}): {}",
-            cmd.as_std().get_program().to_string_lossy(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim_end()
-        );
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    }
-
-    async fn verify_rpm(&self, package: &Package, path: &Path, rpmdb: &Path) -> Result<()> {
-        let digest = self.exec(Command::new("sha256sum").arg(path)).await?;
-        ensure!(
-            digest.split_whitespace().next() == Some(package.sha256.as_str()),
-            "sha256 mismatch for {}",
-            package.filename()
-        );
-        let signature = self
-            .exec(
-                Command::new("rpmkeys")
-                    .arg("--dbpath")
-                    .arg(rpmdb)
-                    .arg("--checksig")
-                    .arg(path),
-            )
-            .await?;
-        ensure!(
-            signature.to_ascii_lowercase().contains("signature"),
-            "RPM is not signed: {}",
-            package.filename()
-        );
-        Ok(())
-    }
+async fn verify_rpm(
+    commands: &Commands<'_>,
+    package: &Package,
+    path: &Path,
+    rpmdb: &Path,
+) -> Result<()> {
+    let digest = commands.exec(Command::new("sha256sum").arg(path)).await?;
+    ensure!(
+        digest.split_whitespace().next() == Some(package.sha256.as_str()),
+        "sha256 mismatch for {}",
+        package.filename()
+    );
+    let signature = commands
+        .exec(
+            Command::new("rpmkeys")
+                .arg("--dbpath")
+                .arg(rpmdb)
+                .arg("--checksig")
+                .arg(path),
+        )
+        .await?;
+    ensure!(
+        signature.to_ascii_lowercase().contains("signature"),
+        "RPM is not signed: {}",
+        package.filename()
+    );
+    Ok(())
 }
 
 async fn build_archive(
@@ -137,7 +114,7 @@ async fn build_archive(
     cache: &Path,
     out: &Path,
     packages: &[Package],
-    commands: ArchiveCommands<'_>,
+    commands: Commands<'_>,
 ) -> Result<()> {
     let parent = out
         .parent()
@@ -174,7 +151,10 @@ async fn build_archive(
     for package in packages {
         let cached = cache.join(package.filename());
         if cached.exists() {
-            if commands.verify_rpm(package, &cached, &rpmdb).await.is_ok() {
+            if verify_rpm(&commands, package, &cached, &rpmdb)
+                .await
+                .is_ok()
+            {
                 continue;
             }
             fs::remove_file(&cached)?;
@@ -194,7 +174,7 @@ async fn build_archive(
         let bytes = response.error_for_status()?.bytes().await?;
         let tmp = tempfile::NamedTempFile::new_in(cache)?;
         fs::write(tmp.path(), bytes)?;
-        commands.verify_rpm(package, tmp.path(), &rpmdb).await?;
+        verify_rpm(&commands, package, tmp.path(), &rpmdb).await?;
         tmp.persist(&cached)?;
     }
     let names = commands.private().join("base-files");
@@ -313,7 +293,7 @@ pub(super) async fn base_archive(args: BaseArchiveArgs, root: &Path) -> Result<(
         &cache,
         &out,
         &packages,
-        ArchiveCommands::Standalone(&private),
+        Commands::Standalone(&private),
     )
     .await
 }
@@ -343,17 +323,7 @@ fn project_meta(root: &Path, project: &str) -> Result<String> {
 }
 
 pub(super) async fn seed_base(args: SeedBaseArgs, root: &Path) -> Result<()> {
-    let stdin = io::stdin();
-    ensure!(
-        !stdin.is_terminal(),
-        "refusing to read admin token from a terminal; pipe it into stdin"
-    );
-    let token = io::read_to_string(stdin.lock()).context("reading admin token from stdin")?;
-    let token = token.trim_end();
-    ensure!(
-        !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-        "invalid admin token on stdin"
-    );
+    let token = read_admin_token()?;
     let project = &args.project;
     ensure!(
         !project.is_empty()
@@ -375,7 +345,7 @@ pub(super) async fn seed_base(args: SeedBaseArgs, root: &Path) -> Result<()> {
     let request = |method, path: &str| {
         client
             .request(method, format!("{api}{path}"))
-            .bearer_auth(token)
+            .bearer_auth(&token)
     };
     obs::set_download_url(request(Method::PUT, "/configuration"), &download_url).await?;
     request(Method::PUT, &format!("/source/{project}/_meta"))
@@ -410,7 +380,7 @@ impl Run {
             &self.cache,
             &archive,
             &packages,
-            ArchiveCommands::Nightly(self),
+            Commands::Nightly(self),
         )
         .await?;
         // A cold cache can take longer than the initial login's lifetime.
