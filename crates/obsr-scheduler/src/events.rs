@@ -20,6 +20,7 @@ use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
     LayerSyncedV1, ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1,
     RepoScanV1, RepoWipeV1, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
+    YoctoPlanRequestedV1,
 };
 use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
 use obsr_model::yocto::{YoctoConfig, YoctoRole};
@@ -46,7 +47,11 @@ const KINDS: [&str; 8] = [
 ];
 const SERVICE_KINDS: [&str; 1] = [SourceServiceChangedV1::TYPE];
 const TRANSFER_KINDS: [&str; 1] = [ArtifactTransferredV1::TYPE];
-const YOCTO_KINDS: [&str; 2] = [LayerSyncedV1::TYPE, YoctoConfigChangedV1::TYPE];
+const YOCTO_KINDS: [&str; 3] = [
+    LayerSyncedV1::TYPE,
+    YoctoConfigChangedV1::TYPE,
+    YoctoPlanRequestedV1::TYPE,
+];
 
 pub(crate) async fn consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
     let kinds = KINDS.map(str::to_owned);
@@ -75,7 +80,8 @@ pub(crate) async fn transfer_consumer(pool: &PgPool, arch: &Arch) -> Result<Even
 
 pub(crate) async fn yocto_consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
     let kinds = YOCTO_KINDS.map(str::to_owned);
-    Ok(EventConsumer::register(pool, &format!("scheduler:{arch}:yocto:v1"), Some(&kinds)).await?)
+    // The old cursor may already have skipped retained plan requests.
+    Ok(EventConsumer::register(pool, &format!("scheduler:{arch}:yocto:v2"), Some(&kinds)).await?)
 }
 
 pub(crate) async fn process_batch(
@@ -156,6 +162,18 @@ pub(crate) async fn process_yocto_batch(
                 Some(Event::YoctoConfigChangedV1(event)) => {
                     wake.extend(state.repositories(&event.project, None));
                     counts[1] += 1;
+                }
+                Some(Event::YoctoPlanRequestedV1(event)) => {
+                    if matches_arch(event.arch.as_ref(), &epoch.arch) {
+                        wake.extend(
+                            state
+                                .repositories(&event.project, event.repository.as_ref())
+                                .filter(|id| {
+                                    state.targets[id].yocto_role == Some(YoctoRole::Composition)
+                                }),
+                        );
+                    }
+                    counts[2] += 1;
                 }
                 _ => {}
             }
@@ -894,13 +912,14 @@ mod tests {
     };
     use obsr_db::testing::TestDb;
     use obsr_db::yocto::config::{self, NewYoctoConfig};
+    use obsr_db::yocto::plans;
     use obsr_db::yocto::projects::install_role;
-    use obsr_db::yocto::rebuilds::pending_rebuilds;
+    use obsr_db::yocto::rebuilds::{pending_rebuilds, request_rebuild};
     use obsr_model::events::{
         AbortMode, BuildFinishedV1, Event, EventPayload, LayerSyncedV1, ProjectChange,
         ProjectChangedV1, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoRebuildV1,
         RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1, SourceServiceChangedV1,
-        YoctoConfigChangedV1,
+        YoctoConfigChangedV1, YoctoPlanRequestedV1,
     };
     use obsr_model::service::{ServiceMark, ServiceRunId};
     use obsr_model::types::{
@@ -927,6 +946,234 @@ mod tests {
     use crate::runtime::fixtures::{Fixture, SRCMD5, empty_storage};
     use crate::state::ArchState;
     use crate::status::BuildAverage;
+
+    #[tokio::test]
+    async fn yocto_plan_requests_wake_only_matching_composition_targets() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let mut tx = pool.begin().await?;
+        for kind in [DbShardKind::Src, DbShardKind::Repo] {
+            PgStorageShards
+                .register_shard(
+                    &mut tx,
+                    NewStorageShard {
+                        kind,
+                        name: "main",
+                        internal_url: "https://shard.test",
+                        external_url: "https://shard.test",
+                        default: ShardDefault::Promote,
+                    },
+                )
+                .await?;
+        }
+        for (name, role, repositories) in [
+            (
+                "Composition",
+                YoctoRole::Composition,
+                &["standard", "other"][..],
+            ),
+            ("Unrelated", YoctoRole::Composition, &["standard"][..]),
+            ("Layer", YoctoRole::Layer, &["standard"][..]),
+            ("BitBake", YoctoRole::Bitbake, &["standard"][..]),
+        ] {
+            let project = PgProjects.create(&mut tx, &name.parse()?).await?;
+            let mut meta = ProjectMetaSpec::default();
+            for repository in repositories {
+                meta.children.repositories.push(RepositorySpec {
+                    name: repository.parse()?,
+                    rebuild: None,
+                    block: None,
+                    linked_build: None,
+                    paths: Vec::new(),
+                    architectures: vec![fixture.epoch.arch.clone(), "aarch64".parse()?],
+                });
+            }
+            PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+            install_role(&mut tx, project.id, role).await?;
+        }
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        let composition = "Composition".parse()?;
+        let standard = state
+            .repositories(&composition, Some(&"standard".parse()?))
+            .next()
+            .context("standard composition repository")?;
+        let other = state
+            .repositories(&composition, Some(&"other".parse()?))
+            .next()
+            .context("other composition repository")?;
+        for id in [standard, other] {
+            plans::request(&mut tx, &state.targets[&id].target).await?;
+        }
+        tx.commit().await?;
+
+        let consumer = yocto_consumer(pool, &fixture.epoch.arch).await?;
+        let mut queue = Lookat::default();
+        for (project, repo, arch, expected) in [
+            (
+                "Composition",
+                Some("standard"),
+                Some("x86_64"),
+                &[standard][..],
+            ),
+            ("Composition", Some("other"), None, &[other][..]),
+            ("Composition", None, Some("x86_64"), &[standard, other][..]),
+            ("Composition", None, None, &[standard, other][..]),
+            ("Composition", None, Some("aarch64"), &[][..]),
+            ("Composition", Some("missing"), None, &[][..]),
+            ("Project", Some("standard"), None, &[][..]),
+            ("Layer", None, None, &[][..]),
+            ("BitBake", None, None, &[][..]),
+        ] {
+            let mut event = YoctoPlanRequestedV1::new(project.parse()?);
+            event.repository = repo.map(str::parse).transpose()?;
+            event.arch = arch.map(str::parse).transpose()?;
+            append_event(pool, &consumer, &event).await?;
+            process_yocto_batch(&consumer, &fixture.epoch, &state, &mut queue).await?;
+            let mut actual = Vec::new();
+            while let Some(id) = queue.pop(0) {
+                actual.push(id);
+            }
+            actual.sort_unstable();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "{event:?}");
+        }
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn yocto_plan_request_survives_consumer_upgrade_and_replay_is_wake_only() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let arch = &fixture.epoch.arch;
+        let target = &fixture.target;
+        let old_kinds = [LayerSyncedV1::TYPE, YoctoConfigChangedV1::TYPE].map(str::to_owned);
+        let old = EventConsumer::register(
+            pool,
+            &format!("scheduler:{arch}:yocto:v1"),
+            Some(&old_kinds),
+        )
+        .await?;
+
+        let mut tx = pool.begin().await?;
+        let project_id = sqlx::query_scalar("SELECT id FROM projects WHERE name = 'Project'")
+            .fetch_one(&mut *tx)
+            .await?;
+        install_role(&mut tx, project_id, YoctoRole::Composition).await?;
+        let unit = "core-image-minimal".parse::<MultibuildName>()?;
+        let installed_generation =
+            request_rebuild(&mut tx, &fixture.epoch, target, std::slice::from_ref(&unit)).await?;
+        let plan_id: i64 = sqlx::query_scalar(
+            "WITH context AS (
+                 INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
+                 VALUES ($1, $2, repeat('a', 64), '{}') RETURNING id
+             ), task AS (
+                 INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
+                                          max_attempts, attempt, generation, settled_at)
+                 SELECT 'plan', id, $1, $2, 'succeeded', 1, 1, $3, 0 FROM context
+                 RETURNING id, context_id
+             ), plan AS (
+                 INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
+                                          settled_at, task_id, blob_sha256)
+                 SELECT context_id, $1, $2, $4, $3, 0, id, repeat('b', 64) FROM task
+                 RETURNING id
+             )
+             UPDATE yocto_targets SET current_plan_id = plan.id FROM plan
+             WHERE repository_id = $1 AND arch = $2 RETURNING plan.id",
+        )
+        .bind(target.repository_id)
+        .bind(arch.as_str())
+        .bind(installed_generation)
+        .bind(fixture.epoch.epoch)
+        .fetch_one(&mut *tx)
+        .await?;
+        PgPrpaState
+            .store_if_changed(
+                &mut tx,
+                &fixture.epoch,
+                target,
+                &PrpaStateUpdate {
+                    state: RepoStateCode::Finished,
+                    details: None,
+                    dirty: false,
+                    packstatus: PackStatusSnapshot {
+                        format: 1,
+                        packages: BTreeMap::from([(
+                            unit,
+                            PackageStatus {
+                                code: PackageCode::Succeeded,
+                                details: None,
+                            },
+                        )]),
+                    },
+                    lastcheck: Some(json!({"yocto_plan_id": plan_id})),
+                },
+            )
+            .await?;
+        let mut state = ArchState::default();
+        state.reload(&mut tx, arch).await?;
+        let generation = plans::request(&mut tx, target).await?;
+        let mut request = YoctoPlanRequestedV1::new("Project".parse()?);
+        request.repository = Some("standard".parse()?);
+        request.arch = Some(arch.clone());
+        append_payload(&mut tx, &request).await?;
+        append_payload(&mut tx, &request).await?;
+        // A retained marker after both requests proves that v1 passed them.
+        let marker = append_payload(
+            &mut tx,
+            &LayerSyncedV1::new(
+                "UnrelatedLayer".parse()?,
+                "0123456789abcdef0123456789abcdef01234567".parse()?,
+                1,
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+
+        let mut conn = pool.acquire().await?;
+        let planning = plans::state(&mut conn, target)
+            .await?
+            .context("planning state")?;
+        assert_eq!(planning.requested_generation, generation);
+        assert_eq!(planning.current_plan_id, Some(plan_id));
+        let prpa = PgPrpaState
+            .load(&mut conn, target)
+            .await?
+            .context("PRPA state")?;
+        let rebuilds = pending_rebuilds(&mut conn, target).await?;
+        drop(conn);
+
+        wait_for_event(&old, marker).await?;
+        let mut queue = Lookat::default();
+        process_yocto_batch(&old, &fixture.epoch, &state, &mut queue).await?;
+        assert_eq!(queue.pop(0), None);
+
+        let consumer = yocto_consumer(pool, arch).await?;
+        for replay in [false, true] {
+            if replay {
+                append_event(pool, &consumer, &request).await?;
+            }
+            process_yocto_batch(&consumer, &fixture.epoch, &state, &mut queue).await?;
+            assert_eq!(queue.pop(0), Some(target.repository_id));
+            assert_eq!(queue.pop(0), None);
+
+            let mut conn = pool.acquire().await?;
+            assert_eq!(plans::state(&mut conn, target).await?, Some(planning));
+            assert_eq!(
+                PgPrpaState.load(&mut conn, target).await?.as_ref(),
+                Some(&prpa)
+            );
+            assert_eq!(pending_rebuilds(&mut conn, target).await?, rebuilds);
+        }
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn yocto_events_wake_current_referrers_without_dirtying() -> Result<()> {
@@ -1413,18 +1660,26 @@ mod tests {
         consumer: &EventConsumer,
         event: &E,
     ) -> Result<()> {
-        let payload = serde_json::to_value(event)?;
         let mut conn = pool.acquire().await?;
-        let id = append(
-            &mut conn,
+        let id = append_payload(&mut conn, event).await?;
+        drop(conn);
+        wait_for_event(consumer, id).await
+    }
+
+    async fn append_payload<E: EventPayload>(conn: &mut PgConnection, event: &E) -> Result<i64> {
+        let payload = serde_json::to_value(event)?;
+        Ok(append(
+            conn,
             &NewEvent {
                 kind: E::TYPE,
                 version: i16::try_from(E::VERSION)?,
                 payload: &payload,
             },
         )
-        .await?;
-        drop(conn);
+        .await?)
+    }
+
+    async fn wait_for_event(consumer: &EventConsumer, id: i64) -> Result<()> {
         // Other test databases can hold back the cluster-wide snapshot xmin.
         // Leave the visible batch unacknowledged for process_batch.
         tokio::time::timeout(Duration::from_secs(5), async {
