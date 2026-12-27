@@ -833,3 +833,137 @@ fn truncated_zstd_arch_package_is_rejected_instead_of_hanging() {
     );
     assert!(errors[2].contains("not an arch package"), "{errors:?}");
 }
+
+fn rpm_lead_and_header_intro(cnt: u32, dsize: u32) -> Vec<u8> {
+    let mut bytes = vec![0_u8; 96 + 16];
+    bytes[..4].copy_from_slice(&0xedab_eedb_u32.to_be_bytes());
+    bytes[78] = 0;
+    bytes[79] = 5; // RPM v5 signature header
+    bytes[96..100].copy_from_slice(&0x8ead_e801_u32.to_be_bytes());
+    bytes[104..108].copy_from_slice(&cnt.to_be_bytes());
+    bytes[108..112].copy_from_slice(&dsize.to_be_bytes());
+    bytes
+}
+
+fn rpm_header_intro(magic: u32, cnt: u32, dsize: u32) -> [u8; 16] {
+    let mut intro = [0_u8; 16];
+    intro[..4].copy_from_slice(&magic.to_be_bytes());
+    intro[8..12].copy_from_slice(&cnt.to_be_bytes());
+    intro[12..16].copy_from_slice(&dsize.to_be_bytes());
+    intro
+}
+
+fn minimal_valid_rpm(name: &str, version: &str, release: &str, arch: &str) -> Vec<u8> {
+    let mut rpm = rpm_lead_and_header_intro(1, 0);
+    // Minimal 1-entry signature header body (16 bytes, 8-byte aligned).
+    rpm.extend_from_slice(&[0_u8; 16]);
+
+    // Minimal main header with NAME (1000), VERSION (1001), RELEASE (1002), ARCH (1022).
+    let mut store = Vec::new();
+    let mut index = Vec::new();
+    for (tag, value) in [
+        (1000_u32, name),
+        (1001_u32, version),
+        (1002_u32, release),
+        (1022_u32, arch),
+    ] {
+        let offset = u32::try_from(store.len()).expect("header store offset");
+        store.extend_from_slice(value.as_bytes());
+        store.push(0);
+        index.extend_from_slice(&tag.to_be_bytes());
+        index.extend_from_slice(&6_u32.to_be_bytes()); // RPM_STRING_TYPE
+        index.extend_from_slice(&offset.to_be_bytes());
+        index.extend_from_slice(&1_u32.to_be_bytes());
+    }
+    let store_len = u32::try_from(store.len()).expect("header store length");
+    rpm.extend_from_slice(&rpm_header_intro(0x8ead_e801, 4, store_len));
+    rpm.extend_from_slice(&index);
+    rpm.extend_from_slice(&store);
+    rpm
+}
+
+#[test]
+fn malformed_rpm_headers_are_rejected_without_leaking_or_poisoning_pool() {
+    let fixtures = FixtureDirectory::new();
+    let dir = &fixtures.0;
+
+    let mut zero_len_sig = rpm_lead_and_header_intro(0, 0);
+    zero_len_sig.extend_from_slice(&[0_u8; 32]);
+
+    let mut truncated_sig = rpm_lead_and_header_intro(1, 0);
+    truncated_sig.extend_from_slice(&[0_u8; 8]);
+
+    let valid_sig = {
+        let mut bytes = rpm_lead_and_header_intro(1, 0);
+        bytes.extend_from_slice(&[0_u8; 16]);
+        bytes
+    };
+
+    let mut truncated_main_intro = valid_sig.clone();
+    truncated_main_intro.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+
+    let mut bad_main_magic = valid_sig.clone();
+    bad_main_magic.extend_from_slice(&rpm_header_intro(0x0000_0000, 1, 8));
+
+    let mut main_cnt_overflow = valid_sig.clone();
+    main_cnt_overflow.extend_from_slice(&rpm_header_intro(0x8ead_e801, 0x10000, 0));
+
+    let mut main_dsize_overflow = valid_sig.clone();
+    main_dsize_overflow.extend_from_slice(&rpm_header_intro(0x8ead_e801, 1, 0x1000_0000));
+
+    let mut truncated_main_body = valid_sig;
+    truncated_main_body.extend_from_slice(&rpm_header_intro(0x8ead_e801, 1, 8));
+    truncated_main_body.extend_from_slice(&[0_u8; 4]);
+
+    let mut pool = Pool::new();
+    pool.set_disttype(DistType::Rpm);
+
+    for (name, bytes) in [
+        ("zero-len-sig.rpm", zero_len_sig),
+        ("truncated-sig.rpm", truncated_sig),
+        ("truncated-main-intro.rpm", truncated_main_intro),
+        ("bad-main-magic.rpm", bad_main_magic),
+        ("main-cnt-overflow.rpm", main_cnt_overflow),
+        ("main-dsize-overflow.rpm", main_dsize_overflow),
+        ("truncated-main-body.rpm", truncated_main_body),
+    ] {
+        std::fs::write(dir.join(name), bytes).expect("write malformed rpm");
+        let bin = BinRef {
+            path: Path::new(name),
+            id: name,
+        };
+        assert!(
+            pool.repo_from_bins("bad", dir, &[bin]).is_err(),
+            "{name} should be rejected"
+        );
+    }
+
+    let valid_name = "demo-1.0-1.noarch.rpm";
+    std::fs::write(
+        dir.join(valid_name),
+        minimal_valid_rpm("demo", "1.0", "1", "noarch"),
+    )
+    .expect("write valid minimal rpm");
+    let repo = pool
+        .repo_from_bins(
+            "good",
+            dir,
+            &[BinRef {
+                path: Path::new(valid_name),
+                id: "valid",
+            }],
+        )
+        .expect("pool remains usable after rejected rpm headers");
+    let ids: Vec<_> = pool.packages(repo).collect();
+    assert_eq!(ids.len(), 1);
+    let data = pool.pkg(ids[0]).expect("imported rpm").data();
+    assert_eq!(
+        (
+            data.name.as_str(),
+            data.version.as_str(),
+            data.release.as_deref(),
+            data.arch.as_str()
+        ),
+        ("demo", "1.0", Some("1"), "noarch")
+    );
+}

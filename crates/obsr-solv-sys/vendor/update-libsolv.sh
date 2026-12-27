@@ -28,6 +28,14 @@ fi
 
 mkdir -- "$work/libsolv"
 git -C "$source_checkout" archive "$commit" | tar -x -C "$work/libsolv"
+if [[ -d "$vendor/patches" ]]; then
+    shopt -s nullglob
+    patches=("$vendor/patches"/*.patch)
+    shopt -u nullglob
+    for patch in "${patches[@]}"; do
+        (cd -- "$work/libsolv" && GIT_CEILING_DIRECTORIES="$work" git apply "$patch")
+    done
+fi
 if [[ -e "$vendor/libsolv" ]]; then
     mv -- "$vendor/libsolv" "$work/previous"
 fi
