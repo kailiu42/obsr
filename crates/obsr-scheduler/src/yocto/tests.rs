@@ -1,7 +1,7 @@
 use anyhow::Context as _;
 use obsr_db::advisory;
 use obsr_db::build::{
-    BuildError, ReaperEpoch,
+    BuildError, ReaperEpoch, Target,
     jobs::{
         BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease, PgBuildJobQueue,
         PgBuildJobs, YoctoBuildJob, YoctoCommit, yocto_control_jobs,
@@ -136,6 +136,7 @@ impl Composition {
                 },
                 autorev_interval: Duration::from_secs(600),
                 autorev_overrides: BTreeMap::new(),
+                precise_overrides: BTreeMap::new(),
                 max_batch_rounds: 3,
                 download_probe_concurrency: 16,
                 fetch_attempts: 3,
@@ -840,6 +841,361 @@ async fn assign(pool: &PgPool, id: JobId) -> Result<JobLease> {
     PgBuildJobs.mark_started(&mut tx, lease).await?;
     tx.commit().await?;
     Ok(lease)
+}
+
+#[tokio::test]
+async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
+    use std::collections::BTreeSet;
+
+    use obsr_db::yocto::views::{self, WaveFilter};
+    use obsr_yocto::wave::PreciseLimits;
+    use results::{YoctoAppliedUnit, YoctoImportStart};
+
+    async fn probe(
+        _: &YoctoOptions,
+        domains: &[i64],
+        paths: BTreeSet<&LayerPath>,
+    ) -> Result<dispatch::Downloads> {
+        Ok(dispatch::Downloads {
+            inputs: paths
+                .into_iter()
+                .map(|path| {
+                    Ok(YoctoInputRef {
+                        domain: domains[0],
+                        kind: YoctoInputKind::Download,
+                        path: path.to_string(),
+                        sha256: DIGEST.parse()?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            missing: BTreeSet::new(),
+        })
+    }
+
+    async fn settle(
+        pool: &PgPool,
+        target: &Target,
+        job: &YoctoBuildJob,
+        units: &[(&str, &str)],
+    ) -> Result<()> {
+        let lease = assign(pool, job.job.id).await?;
+        let report: YoctoBuildOutput = serde_json::from_value(json!({
+            "schema_version": 1,
+            "units": units.iter().map(|(unit, signature)| json!({
+                "unit": unit,
+                "status": {"code": "succeeded", "actual_signature": signature}
+            })).collect::<Vec<_>>()
+        }))?;
+        let mut tx = pool.begin().await?;
+        PgBuildJobs
+            .commit_yocto_result(
+                &mut tx,
+                job.repo_shard_id,
+                lease,
+                YoctoCommit {
+                    outcome: &BuildOutcome::Succeeded,
+                    manifest: &[],
+                    output: Some(&report),
+                    telemetry: None,
+                    resolution: None,
+                },
+            )
+            .await?;
+        tx.commit().await?;
+        let mut tx = pool.begin().await?;
+        let YoctoImportStart::Pending(import) = results::begin_import(
+            &mut tx,
+            job.repo_shard_id,
+            target,
+            lease.job,
+            lease.lease_id,
+            &report,
+        )
+        .await?
+        else {
+            anyhow::bail!("first import should not replay");
+        };
+        let applied = units
+            .iter()
+            .map(|(unit, signature)| {
+                Ok::<_, anyhow::Error>(YoctoAppliedUnit {
+                    unit: unit.parse()?,
+                    state: YoctoResultState::Succeeded,
+                    actual_signature: Some(signature.parse()?),
+                    details: None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        import.apply(&applied, &[]).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let fixture = Fixture::new(test.db()).await;
+    let epoch = &fixture.epoch;
+    let mut composition = Composition::new(pool, &fixture).await?;
+    composition.options.precise_overrides.insert(
+        Prp::new(
+            composition.target.project.clone(),
+            composition.target.repository.clone(),
+        ),
+        PreciseLimits {
+            max_waves: 2,
+            ..PreciseLimits::default()
+        },
+    );
+    let target = &composition.target.target;
+    let dispatch = composition.dispatcher(pool, epoch);
+    let units = || {
+        let mut base = planned_unit("base", "base", &[]);
+        base["missing_sstate"] = json!(["do_compile"]);
+        base["downloads"] = json!([
+            {"filename": "base.tar", "source_uri": "https://example.test/base.tar"}
+        ]);
+        let mut tool = planned_unit("tool:native", "tool-native", &[]);
+        tool["downloads"] = json!([
+            {"filename": "tool.tar", "source_uri": "https://example.test/tool.tar"}
+        ]);
+        vec![
+            planned_unit("kernel", "linux", &["adapter"]),
+            planned_unit("adapter", "adapter", &["base", "tool:native"]),
+            base,
+            tool,
+        ]
+    };
+    initialize(pool, &composition, epoch).await?;
+    let (initial, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
+    dispatch
+        .run(
+            &initial,
+            frozen_context(pool, &initial).await?,
+            &plan,
+            Recheck::Idle,
+            probe,
+        )
+        .await?;
+    let batch = composition.job(pool).await?;
+    assert_eq!(batch.task_spec.mode, YoctoJobMode::Batch);
+    assert_eq!(
+        batch.task_spec.mode_reason,
+        Some(YoctoModeReason::ColdStart)
+    );
+    settle(
+        pool,
+        target,
+        &batch,
+        &[
+            ("base", DIGEST),
+            ("tool:native", DIGEST),
+            ("adapter", DIGEST),
+            ("kernel", DIGEST),
+        ],
+    )
+    .await?;
+    composition.check(pool, epoch).await?;
+    let (confirmed, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
+    dispatch
+        .run(
+            &confirmed,
+            frozen_context(pool, &confirmed).await?,
+            &plan,
+            Recheck::Idle,
+            probe,
+        )
+        .await?;
+
+    let forced = ["base".parse()?, "tool:native".parse()?];
+    let mut tx = pool.begin().await?;
+    rebuilds::request_rebuild(&mut tx, epoch, target, &forced).await?;
+    tx.commit().await?;
+    composition.check(pool, epoch).await?;
+    let next_signature = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let mut changed = units();
+    for unit in &mut changed {
+        unit["signature"] = json!(next_signature);
+    }
+    for root in &mut changed[2..] {
+        root["reason"] = json!({
+            "direct": [{"kind": "file", "layer": "Core", "path": "meta/linux.bb"}]
+        });
+    }
+    let (view, plan) = install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
+    let input = frozen_context(pool, &view).await?;
+    dispatch
+        .run(&view, input, &plan, Recheck::Idle, probe)
+        .await?;
+    let mut conn = pool.acquire().await?;
+    let jobs = yocto_control_jobs(&mut conn, target, None, 10).await?;
+    assert_eq!(jobs.len(), 2);
+    let mut precise = BTreeMap::new();
+    for entry in jobs {
+        let job = PgBuildJobs
+            .yocto_job(&mut conn, entry.job.id)
+            .await?
+            .context("precise job")?;
+        assert_eq!(job.task_spec.mode, YoctoJobMode::Precise);
+        let members = results::job_units(&mut conn, job.job.id).await?;
+        let [member] = members.as_slice() else {
+            anyhow::bail!("precise job must have one member");
+        };
+        precise.insert(member.unit.to_string(), job);
+    }
+    assert_eq!(
+        precise.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["base", "tool:native"]
+    );
+    for (unit, pn, path) in [
+        ("base", "base", "base.tar"),
+        ("tool:native", "tool-native", "tool.tar"),
+    ] {
+        let job = &precise[unit];
+        assert_eq!(
+            job.task_spec
+                .execution
+                .as_ref()
+                .context("execution")?
+                .targets,
+            [pn]
+        );
+        assert_eq!(job.task_spec.ignore_sstate, [pn]);
+        let [input] = job.task_spec.inputs.as_slice() else {
+            anyhow::bail!("precise job must only freeze its own download");
+        };
+        assert_eq!(input.path, path);
+    }
+    drop(conn);
+    settle(pool, target, &precise["base"], &[("base", next_signature)]).await?;
+    composition.check(pool, epoch).await?;
+    let mut conn = pool.acquire().await?;
+    let waves = views::plan_waves(
+        &mut conn,
+        composition.target.project_id,
+        target,
+        &WaveFilter {
+            after: None,
+            limit: 10,
+        },
+    )
+    .await?;
+    assert_eq!(waves[0].mode, Some(YoctoJobMode::Precise));
+    assert_eq!(waves[0].settled_jobs, 1);
+    assert!(waves[0].elapsed.is_none());
+    drop(conn);
+    assert!(!composition.snapshot(pool).await?.plan_active);
+    settle(
+        pool,
+        target,
+        &precise["tool:native"],
+        &[("tool:native", next_signature)],
+    )
+    .await?;
+    composition.check(pool, epoch).await?;
+    let mut conn = pool.acquire().await?;
+    let waves = views::plan_waves(
+        &mut conn,
+        composition.target.project_id,
+        target,
+        &WaveFilter {
+            after: None,
+            limit: 10,
+        },
+    )
+    .await?;
+    assert_eq!(waves[0].settled_jobs, 2);
+    assert!(waves[0].elapsed.is_some());
+    assert_eq!(waves[1].mode, Some(YoctoJobMode::Batch));
+    assert!(waves[1].elapsed.is_some());
+    drop(conn);
+    assert!(composition.snapshot(pool).await?.plan_active);
+    let (follow_up, plan) =
+        install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
+    // Reconstruct the dispatcher; progress and wave counts must come from PG.
+    composition
+        .dispatcher(pool, epoch)
+        .run(
+            &follow_up,
+            frozen_context(pool, &follow_up).await?,
+            &plan,
+            Recheck::Idle,
+            probe,
+        )
+        .await?;
+    let job = composition.job(pool).await?;
+    assert_eq!(job.task_spec.mode, YoctoJobMode::Precise);
+    let mut conn = pool.acquire().await?;
+    let members = results::job_units(&mut conn, job.job.id).await?;
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].unit.as_str(), "adapter");
+    let [closure_input] = job.task_spec.inputs.as_slice() else {
+        anyhow::bail!("the adapter job only needs base's missing sstate source");
+    };
+    assert_eq!(closure_input.path, "base.tar");
+    drop(conn);
+    settle(pool, target, &job, &[("adapter", next_signature)]).await?;
+    composition.check(pool, epoch).await?;
+
+    let (fallback, plan) = install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
+    dispatch
+        .run(
+            &fallback,
+            frozen_context(pool, &fallback).await?,
+            &plan,
+            Recheck::Idle,
+            probe,
+        )
+        .await?;
+    let job = composition.job(pool).await?;
+    assert_eq!(job.task_spec.mode, YoctoJobMode::Batch);
+    assert_eq!(
+        job.task_spec.mode_reason,
+        Some(YoctoModeReason::PreciseNotConverged)
+    );
+    assert_eq!(
+        job.task_spec
+            .execution
+            .as_ref()
+            .context("execution")?
+            .targets,
+        ["virtual/kernel"]
+    );
+    settle(pool, target, &job, &[("kernel", next_signature)]).await?;
+    composition.check(pool, epoch).await?;
+
+    let (converged, plan) = install_fixture_plan(pool, &composition, epoch, changed).await?;
+    dispatch
+        .run(
+            &converged,
+            frozen_context(pool, &converged).await?,
+            &plan,
+            Recheck::Idle,
+            probe,
+        )
+        .await?;
+    let state = composition.status(pool).await?.content;
+    assert_eq!(state.state, RepoStateCode::Finished);
+    assert!(
+        state
+            .packstatus
+            .packages
+            .values()
+            .all(|pkg| pkg.code == PackageCode::Succeeded)
+    );
+    let mut conn = pool.acquire().await?;
+    let context_id = converged.effective.context("effective context")?.input.id;
+    let rounds = plans::dispatch_history(&mut conn, target, context_id)
+        .await?
+        .rounds
+        .context("dispatch history")?;
+    assert_eq!(
+        (rounds.precise_waves, rounds.batch_rounds, rounds.fell_back),
+        (2, 1, true)
+    );
+    drop(conn);
+    drop(fixture);
+    test.close().await;
+    Ok(())
 }
 
 #[tokio::test]
