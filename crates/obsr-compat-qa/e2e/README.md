@@ -1551,7 +1551,17 @@ The browser must find the composition from the Layer page and open its
 leaf details. Separate pages track leaf and image progress even when the
 build-unit table paginates them differently. The installed plan generation
 may be newer than the CLI request receipt, but must describe the submitted
-Git commit and match the build attempts.
+Git commit. A precise build can compile the leaf in one plan and build
+the image or SDK after replanning. Capture all dispatched waves of the
+same target, source commit and context up to convergence, including a wave
+that started before the CLI receipt. The attempt callback must collect all
+wave jobs, not just jobs on the last installed plan; report the leaf compile
+signature from the attempt that actually ran it. Keep the plan identity on
+each attempt, visible progress sample and published artifact origin.
+Check `osc yocto why` and the visible leaf signature difference while the
+first changed wave is installed. A later same-commit replan may have no
+leaf diff. The terminal plan remains the reference for terminal UI and
+build results, but it need not have dispatched any jobs itself.
 
 During release, sample the public current tree while the new closure is
 incomplete and across the actual switch. Record both publication reads

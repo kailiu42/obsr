@@ -47,6 +47,7 @@ struct Cli {
     changed_sync: String,
     before_plan: Plan,
     after_plan: Plan,
+    why_plan_id: u64,
     root: String,
     direct_causes: u64,
     compile_diff_sha256: String,
@@ -67,12 +68,24 @@ struct Build {
     plan_id: u64,
     generation: u64,
     source_commit: String,
+    context_digest: String,
     leaf_signature: String,
     compile_signature: String,
     artifact_results: BTreeMap<String, UnitResult>,
     dispatched_jobs: usize,
+    waves: Vec<Wave>,
     jobs: Vec<Job>,
     attempts: Vec<Attempt>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wave {
+    plan_id: u64,
+    generation: u64,
+    source_commit: String,
+    context_digest: String,
+    dispatched_jobs: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,6 +103,14 @@ struct Job {
     job_id: u64,
     attempt: u32,
     state: String,
+    mode: Mode,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Batch,
+    Precise,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +140,7 @@ struct CompileStart {
 struct Browser {
     before: Attribution,
     after: Attribution,
+    changed_root: Attribution,
     compile_diff_sha256: String,
     graph: Graph,
     progress: Vec<Progress>,
@@ -130,6 +152,7 @@ struct Attribution {
     composition: String,
     repository: String,
     arch: String,
+    plan_id: u64,
     generation: u64,
     unit: String,
     layer: String,
@@ -175,6 +198,22 @@ impl Workflow {
         })
     }
 
+    pub(super) fn has_image_origin(
+        &self,
+        changed: bool,
+        plan_id: u64,
+        job_id: u64,
+        attempt: u64,
+    ) -> bool {
+        self.has_origin(changed, plan_id, job_id, attempt)
+            && (!changed
+                || self.after.precise_root().is_none_or(|root| {
+                    self.after
+                        .wave(plan_id)
+                        .is_some_and(|wave| wave.generation > root.generation)
+                }))
+    }
+
     pub(super) fn verify(&self) -> Result<()> {
         ensure!(
             [
@@ -218,7 +257,7 @@ impl Workflow {
             self.baseline_generation > 0
                 && self.generation > self.baseline_generation
                 && self.after.plan_id != self.before.plan_id
-                && self.after.leaf_signature != self.before.leaf_signature
+                && self.browser.changed_root.signature != self.before.leaf_signature
                 && self.after.compile_signature != self.before.compile_signature,
             "installed plan, leaf signature and compile signature must move"
         );
@@ -273,6 +312,18 @@ impl Cli {
 }
 
 impl Build {
+    fn wave(&self, plan_id: u64) -> Option<&Wave> {
+        self.waves.iter().find(|wave| wave.plan_id == plan_id)
+    }
+
+    fn precise_root(&self) -> Option<&Wave> {
+        self.waves.first().filter(|wave| {
+            self.jobs
+                .iter()
+                .any(|job| job.plan_id == wave.plan_id && job.mode == Mode::Precise)
+        })
+    }
+
     fn verify(
         &self,
         workflow: &Workflow,
@@ -284,6 +335,7 @@ impl Build {
             self.plan_id > 0
                 && self.generation == generation
                 && self.source_commit == commit
+                && sha256(&self.context_digest)
                 && sha256(&self.leaf_signature)
                 && task_signature(&self.compile_signature),
             "build identity or signatures do not match the installed source generation"
@@ -305,24 +357,59 @@ impl Build {
                 && self.attempts.len() == self.dispatched_jobs,
             "generation {generation}: dispatch inventory and attempt logs disagree"
         );
-        let mut jobs = BTreeSet::new();
+        let mut previous = if incremental {
+            (workflow.baseline_generation, workflow.before.plan_id)
+        } else {
+            (0, 0)
+        };
+        let mut inventory = BTreeMap::new();
+        for wave in &self.waves {
+            ensure!(
+                wave.source_commit == commit && wave.context_digest == self.context_digest,
+                "generation {}: wave used a different source commit or planning context",
+                wave.generation
+            );
+            ensure!(
+                wave.generation > previous.0
+                    && wave.plan_id > previous.1
+                    && wave.generation <= generation
+                    && wave.plan_id <= self.plan_id
+                    && (wave.generation == generation) == (wave.plan_id == self.plan_id)
+                    && wave.dispatched_jobs > 0,
+                "generation {}: wave does not advance the verified plan history",
+                wave.generation
+            );
+            previous = (wave.generation, wave.plan_id);
+            inventory.insert(wave.plan_id, wave.dispatched_jobs);
+        }
+        let mut jobs = BTreeMap::new();
         for job in &self.jobs {
             // The public wave inventory shows the latest attempt; do not let a retry
             // hide earlier compile starts from the incremental assertion.
+            let remaining = inventory.get_mut(&job.plan_id).filter(|count| **count > 0);
             ensure!(
-                job.plan_id == self.plan_id
+                remaining.is_some()
                     && job.job_id > 0
                     && job.attempt == 1
                     && job.state == "done"
-                    && jobs.insert((job.plan_id, job.job_id, job.attempt)),
+                    && jobs
+                        .insert(job.job_id, (job.plan_id, job.attempt))
+                        .is_none(),
                 "generation {generation}: dispatched job was from another plan, did not import, \
                  retried or was duplicated"
             );
+            if let Some(count) = remaining {
+                *count -= 1;
+            }
         }
-        let mut leaf_compiled = false;
+        ensure!(
+            inventory.into_values().all(|count| count == 0),
+            "generation {generation}: dispatch inventory omitted jobs from a verified wave"
+        );
+        let mut leaf_compiled_in = BTreeSet::new();
         for attempt in &self.attempts {
             ensure!(
-                jobs.remove(&(attempt.plan_id, attempt.job_id, attempt.attempt))
+                jobs.remove(&attempt.job_id) == Some((attempt.plan_id, attempt.attempt))
                     && attempt.backend == workflow.backend
                     && attempt.exit_code == 0
                     && attempt.log_complete
@@ -343,7 +430,7 @@ impl Build {
                         start.signature == self.compile_signature,
                         "generation {generation}: leaf compiled a different task signature"
                     );
-                    leaf_compiled = true;
+                    leaf_compiled_in.insert(attempt.plan_id);
                 } else {
                     ensure!(
                         !incremental,
@@ -353,34 +440,68 @@ impl Build {
             }
         }
         ensure!(
-            leaf_compiled,
+            !leaf_compiled_in.is_empty(),
             "generation {generation}: no actual ordinary leaf {COMPILE} start"
         );
+        if incremental && let Some(root) = self.precise_root() {
+            ensure!(
+                leaf_compiled_in.contains(&root.plan_id) && self.waves.len() > 1,
+                "precise build did not compile the changed leaf before replanning"
+            );
+        }
         Ok(())
     }
 }
 
 impl Browser {
     fn verify(&self, workflow: &Workflow) -> Result<()> {
-        for (attribution, build) in [
-            (&self.before, &workflow.before),
-            (&self.after, &workflow.after),
-        ] {
+        let check = |attribution: &Attribution, build: &Build, id, generation| {
             ensure!(
                 attribution.composition == workflow.composition
                     && attribution.repository == workflow.repository
                     && attribution.arch == workflow.arch
-                    && attribution.generation == build.generation
+                    && attribution.plan_id == id
+                    && attribution.generation == generation
                     && attribution.unit == workflow.leaf
                     && attribution.layer == workflow.layer
                     && attribution.recipe_path == workflow.recipe_path
                     && attribution.source_commit == build.source_commit
-                    && attribution.signature == build.leaf_signature,
+                    && sha256(&attribution.signature),
                 "browser attribution disagrees with installed build source, target or signature"
             );
-        }
+            Ok(())
+        };
+        check(
+            &self.before,
+            &workflow.before,
+            workflow.before.plan_id,
+            workflow.baseline_generation,
+        )?;
+        check(
+            &self.after,
+            &workflow.after,
+            workflow.after.plan_id,
+            workflow.generation,
+        )?;
         ensure!(
-            self.after.root == workflow.leaf
+            self.before.signature == workflow.before.leaf_signature
+                && self.after.signature == workflow.after.leaf_signature,
+            "browser terminal signature disagrees with the installed plan"
+        );
+        let root = workflow
+            .after
+            .waves
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no changed wave"))?;
+        check(
+            &self.changed_root,
+            &workflow.after,
+            root.plan_id,
+            root.generation,
+        )?;
+        ensure!(
+            self.changed_root.root == workflow.leaf
+                && workflow.cli.why_plan_id == root.plan_id
                 && self.compile_diff_sha256 == workflow.cli.compile_diff_sha256,
             "browser root or {COMPILE} difference disagrees with osc"
         );
@@ -400,7 +521,10 @@ impl Browser {
         let mut advanced = false;
         for point in &self.progress {
             ensure!(
-                point.generation == workflow.generation
+                workflow
+                    .after
+                    .wave(point.plan_id)
+                    .is_some_and(|wave| { wave.generation == point.generation })
                     && (point.unit == workflow.leaf || point.unit == workflow.image)
                     && point.total > 0
                     && point.completed <= point.total
@@ -462,7 +586,7 @@ mod tests {
     use anyhow::Result;
     use serde_json::json;
 
-    use super::{CompileStart, Workflow};
+    use super::{Attempt, CompileStart, Job, Mode, Wave, Workflow};
 
     fn fixture() -> Result<Workflow> {
         let digest = "d".repeat(64);
@@ -471,6 +595,7 @@ mod tests {
                 "plan_id": plan,
                 "generation": generation,
                 "source_commit": source,
+                "context_digest": digest,
                 "leaf_signature": signature,
                 "compile_signature": task_signature,
                 "artifact_results": {
@@ -478,7 +603,13 @@ mod tests {
                     "image": { "code": "succeeded", "log_bytes": 984, "log_sha256": digest },
                 },
                 "dispatched_jobs": 1,
-                "jobs": [{ "plan_id": plan, "job_id": job, "attempt": 1, "state": "done" }],
+                "waves": [{
+                    "plan_id": plan, "generation": generation, "source_commit": source,
+                    "context_digest": digest, "dispatched_jobs": 1,
+                }],
+                "jobs": [{
+                    "plan_id": plan, "job_id": job, "attempt": 1, "state": "done", "mode": "batch",
+                }],
                 "attempts": [{
                     "plan_id": plan, "job_id": job, "attempt": 1, "backend": "kvm",
                     "exit_code": 0, "log_complete": true, "log_bytes": 281, "log_sha256": digest,
@@ -486,10 +617,10 @@ mod tests {
                 }],
             })
         };
-        let attribution = |generation, commit, signature, root| {
+        let attribution = |plan, generation, commit, signature, root| {
             json!({
                 "composition": "Composition", "repository": "images", "arch": "x86_64",
-                "generation": generation, "unit": "leaf", "layer": "Layer",
+                "plan_id": plan, "generation": generation, "unit": "leaf", "layer": "Layer",
                 "recipe_path": "recipes/leaf/leaf.bb", "source_commit": commit,
                 "signature": signature, "root": root,
             })
@@ -525,16 +656,94 @@ mod tests {
                 "config_before_sha256": digest, "config_after_sha256": digest,
                 "baseline_sync": "idle", "changed_sync": "idle",
                 "before_plan": plan(6), "after_plan": plan(8),
-                "root": "leaf", "direct_causes": 1, "compile_diff_sha256": digest,
+                "why_plan_id": 26, "root": "leaf", "direct_causes": 1, "compile_diff_sha256": digest,
             },
             "browser": {
-                "before": attribution(6, &parent, &old_signature, "Not recorded"),
-                "after": attribution(8, &child, &new_signature, "leaf"),
+                "before": attribution(25, 6, &parent, &old_signature, "Not recorded"),
+                "after": attribution(26, 8, &child, &new_signature, "Not recorded"),
+                "changed_root": attribution(26, 8, &child, &new_signature, "leaf"),
                 "compile_diff_sha256": digest,
                 "graph": { "dependency": "zlib", "expanded_dependency": "libc" },
                 "progress": [point(3), point(6)],
             },
         }))?)
+    }
+
+    fn precise_fixture() -> Result<Workflow> {
+        let mut workflow = fixture()?;
+        let build = &mut workflow.after;
+        build.jobs[0].mode = Mode::Precise;
+        build.waves.push(Wave {
+            plan_id: 27,
+            generation: 9,
+            source_commit: build.source_commit.clone(),
+            context_digest: build.context_digest.clone(),
+            dispatched_jobs: 1,
+        });
+        build.jobs.push(Job {
+            plan_id: 27,
+            job_id: 20,
+            attempt: 1,
+            state: "done".into(),
+            mode: Mode::Precise,
+        });
+        build.attempts.push(Attempt {
+            plan_id: 27,
+            job_id: 20,
+            attempt: 1,
+            backend: workflow.backend.clone(),
+            exit_code: 0,
+            log_complete: true,
+            log_bytes: 301,
+            log_sha256: "c".repeat(64),
+            compile_starts: vec![],
+        });
+        build.dispatched_jobs = 2;
+        // The receipt followed the automatic leaf plan. A final, no-job plan
+        // then converged, so neither the leaf nor the image used that plan ID.
+        workflow.cli.after_plan.requested_generation = 9;
+        build.plan_id = 28;
+        build.generation = 10;
+        workflow.generation = 10;
+        workflow.browser.after.plan_id = 28;
+        workflow.browser.after.generation = 10;
+        let point = &mut workflow.browser.progress[1];
+        point.plan_id = 27;
+        point.generation = 9;
+        point.job_id = 20;
+        point.unit.clone_from(&workflow.image);
+        Ok(workflow)
+    }
+
+    #[test]
+    fn precise_image_publishes_from_a_later_wave_not_the_terminal_plan() -> Result<()> {
+        let mut workflow = precise_fixture()?;
+        let later_progress = &workflow.browser.progress[1];
+        workflow.browser.progress.push(super::Progress {
+            completed: 10,
+            unit: later_progress.unit.clone(),
+            ..*later_progress
+        });
+        workflow.verify()?;
+        assert!(workflow.has_image_origin(true, 27, 20, 1));
+        assert!(!workflow.has_image_origin(true, 26, 19, 1));
+        assert!(!workflow.has_image_origin(true, 28, 20, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn precise_history_rejects_other_commits_and_non_advancing_waves() -> Result<()> {
+        let mut workflow = precise_fixture()?;
+        workflow.after.waves[1].source_commit = workflow.baseline_commit.clone();
+        let error = workflow
+            .verify()
+            .expect_err("unrelated source wave accepted");
+        assert!(error.to_string().contains("different source commit"));
+        workflow.after.waves[1].source_commit = workflow.changed_commit.clone();
+        workflow.after.waves[1].generation = workflow.after.waves[0].generation;
+        let error = workflow.verify().expect_err("non-advancing wave accepted");
+        assert!(error.to_string().contains("does not advance"));
+        Ok(())
     }
 
     #[test]
