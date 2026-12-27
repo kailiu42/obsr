@@ -1,3 +1,5 @@
+use std::io::{self, IsTerminal, Read};
+
 use anyhow::Result;
 use obsr_model::types::{Login, TriggerOperation, TriggerTokenId};
 use obsr_osc_core::remote::Remote;
@@ -17,6 +19,13 @@ pub(crate) struct TokenArgs {
     /// Invoke the operation selected by this token, without using OIDC.
     #[arg(short, long, value_name = "TOKEN", allow_hyphen_values = true)]
     trigger: Option<String>,
+    /// Trigger without OIDC using a token from non-interactive stdin.
+    ///
+    /// Write one token (1–4096 visible ASCII bytes), optionally followed by LF
+    /// or CRLF, then close stdin. Invalid input exits 2; read or request
+    /// failures exit 1; server acceptance exits 0.
+    #[arg(long, conflicts_with_all = ["create", "delete", "trigger"])]
+    trigger_stdin: bool,
     /// Operation to authorize when creating a token. On trigger, the token selects the operation.
     #[arg(short, long, value_name = "OPERATION")]
     operation: Option<Operation>,
@@ -57,9 +66,14 @@ pub(crate) async fn run(context: &Context, args: TokenArgs) -> Result<()> {
     selection.set_release = args.set_release.as_deref();
 
     let host = context.active();
-    if let Some(secret) = &args.trigger {
-        let credential =
-            TriggerCredential::new(secret).map_err(|err| wrong_args(err.to_string()))?;
+    if args.trigger_stdin || args.trigger.is_some() {
+        let credential = match &args.trigger {
+            Some(secret) => trigger_credential(secret)?,
+            // Keep the current-thread runtime responsive to Ctrl-C while waiting for EOF.
+            None => tokio::task::spawn_blocking(read_trigger_stdin)
+                .await
+                .map_err(|_| anyhow::anyhow!("could not read the operation token from stdin"))??,
+        };
         let client = context.client(Some(host))?;
         let remote = Remote::new(&client, &host.apiurl)?;
         remote.trigger_token(credential, selection).await?;
@@ -77,7 +91,9 @@ pub(crate) async fn run(context: &Context, args: TokenArgs) -> Result<()> {
     .iter()
     .any(Option::is_some)
     {
-        return Err(wrong_options("trigger filters require --trigger"));
+        return Err(wrong_options(
+            "trigger filters require --trigger or --trigger-stdin",
+        ));
     }
     let management = if args.create {
         let operation = args
@@ -89,11 +105,13 @@ pub(crate) async fn run(context: &Context, args: TokenArgs) -> Result<()> {
         }
     } else {
         if args.operation.is_some() {
-            return Err(wrong_options("--operation requires --create or --trigger"));
+            return Err(wrong_options(
+                "--operation requires --create, --trigger or --trigger-stdin",
+            ));
         }
         if target.is_some() {
             return Err(wrong_args(
-                "PROJECT and PACKAGE require --create or --trigger",
+                "PROJECT and PACKAGE require --create, --trigger or --trigger-stdin",
             ));
         }
         match args.delete.as_deref() {
@@ -150,6 +168,43 @@ pub(crate) async fn run(context: &Context, args: TokenArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn trigger_credential(secret: &str) -> Result<TriggerCredential> {
+    TriggerCredential::new(secret).map_err(|err| wrong_args(err.to_string()))
+}
+
+fn read_trigger_stdin() -> Result<TriggerCredential> {
+    const MAX_TOKEN_BYTES: usize = 4096;
+    let mut stdin = io::stdin().lock();
+    if stdin.is_terminal() {
+        return Err(wrong_args("--trigger-stdin requires non-interactive stdin"));
+    }
+
+    // Allow a CRLF terminator plus one sentinel byte to detect oversized input.
+    let mut bytes = [0; MAX_TOKEN_BYTES + 3];
+    let mut len = 0;
+    while len < bytes.len() {
+        match stdin.read(&mut bytes[len..]) {
+            Ok(0) => break,
+            Ok(read) => len += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => anyhow::bail!("could not read the operation token from stdin"),
+        }
+    }
+    let input = &bytes[..len];
+    let token = if let Some(line) = input.strip_suffix(b"\n") {
+        line.strip_suffix(b"\r").unwrap_or(line)
+    } else {
+        input
+    };
+    if token.is_empty() || token.len() > MAX_TOKEN_BYTES || !token.iter().all(u8::is_ascii_graphic)
+    {
+        return Err(wrong_args(
+            "stdin must contain one operation token of 1–4096 visible ASCII bytes",
+        ));
+    }
+    trigger_credential(std::str::from_utf8(token)?)
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
