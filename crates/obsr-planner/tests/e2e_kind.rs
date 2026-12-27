@@ -42,8 +42,38 @@
 //! The suite retains its real requests, receipts, and domain caches for review;
 //! re-seed fresh fixture domains and targets before repeating it.
 //!
+//! Each release also needs a `prserv` object with `predict_context_id`,
+//! `allocated_context_id`, `failed_context_id`, and `worker_capability` (a
+//! local file path). Seed three fixed contexts on distinct composition targets,
+//! each explicitly targeting `virtual/kernel` and `obsr-kind-pr`. The first two
+//! contexts share a new root cache domain; the third uses another new root
+//! domain. Neither domain may have existing PR state. Publish `PR_RECIPE`
+//! at `PR_PATH` in a fixture layer, substituting `PR_VERSION` and `PR_ARCH`
+//! for `@VERSION@` and `@ARCH@`, and replacing `@EXPECTED@` with
+//! `[["b",1],["b",1]]` (predict and failed) or `[["b",1],["a",2]]` (allocated).
+//! Keep the trailing newline. The test verifies the exact source digest before
+//! running the plan.
+//! These are native BitBake client probes, not package builds or changes to
+//! the existing non-feed cold/hot recipes.
+//!
+//! Each `worker_capability` file must contain a valid Worker job capability
+//! from this disposable cluster granting read and write for that release's
+//! normal PR domain, not a planner service credential. Keep it valid through
+//! both allocations (the file is reread).
+//! For the failure control, configure the deployed planner's cachestore origin
+//! (`CACHESTORE_URL`) to use an operator-owned TLS fixture reverse proxy that
+//! returns HTTP 503 only for `/v1/planner-bbserv/<failed-domain>/prserv` for the
+//! two failure domains. This rejects the native cooker's startup PR ping before
+//! it parses the recipe. Forward all other traffic unchanged to real
+//! cachestore, including authorization, deadline, and HTTP/1.1 upgrades;
+//! provision the proxy CA in the controller. The test runner's
+//! `cachestore_url` can still point directly at cachestore. Do not modify
+//! sandbox policy or disable the inert preflight.
+//! Use a short planner lease in this fixture: the one-attempt failure case
+//! waits for normal controller lease reaping to cancel the task.
+//!
 //! To also exercise online work, add an `online` object to **both** release
-//! fixtures. Omit both objects for the original cold/hot-only acceptance.
+//! fixtures. Omit both objects to run only the offline acceptance.
 //! Each `online` object contains:
 //! - `resolve_context_id`: an unresolved context whose `core-image-minimal`
 //!   closure includes a demo recipe using `AUTOREV` on a private Git repo,
@@ -132,6 +162,7 @@ use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId, ShardKind,
     ShardRouter, StorageClient,
     cache::{AttributionKind, CacheClass, CacheKey},
+    routes::BBSERV_UPGRADE,
     v1::layers::LayerManifest,
     worker::CacheClient,
 };
@@ -144,7 +175,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256 as Sha256Hasher};
 use sqlx::PgPool;
-use tokio::{process::Command, time};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    process::Command,
+    time,
+};
 use url::Url;
 
 #[path = "e2e_kind/online.rs"]
@@ -163,6 +198,50 @@ const CANARY_UNIT: &str = "obsr-kind-canary";
 const CANARY_PATH: &str = "recipes-test/obsr-kind-canary/obsr-kind-canary.bb";
 const MARKER_WRITTEN: &str = "planner kind canary: marker written";
 const BOUNDARY_CHECKED: &str = "planner kind canary: boundaries checked";
+const PR_UNIT: &str = "obsr-kind-pr";
+const PR_PATH: &str = "recipes-test/obsr-kind-pr/obsr-kind-pr.bb";
+const PR_VERSION: &str = "obsr-kind-pr-1.0";
+const PR_ARCH: &str = "x86_64";
+const PREDICTED: &[(&str, i64)] = &[("b", 1), ("b", 1)];
+const ALLOCATED: &[(&str, i64)] = &[("b", 1), ("a", 2)];
+const PR_CHECKED: &str = "planner kind pr: native revisions checked";
+const PR_UNAVAILABLE: &str = "PRservice 127.0.0.1:18585 not available";
+
+const PR_RECIPE: &str = r#"SUMMARY = "Disposable planner PR canary"
+LICENSE = "CLOSED"
+INHIBIT_DEFAULT_DEPS = "1"
+
+do_obsr_pr() {
+    :
+}
+addtask obsr_pr before do_build
+
+python () {
+    import asyncio
+    from prserv.client import PRAsyncClient
+
+    # Only the runner-managed local relay is allowed; never speak to an origin
+    # chosen by the layer.
+    endpoint = d.getVar("PRSERV_HOST")
+    if endpoint != "127.0.0.1:18585":
+        bb.fatal("planner kind pr: missing runner-managed relay")
+    host, port = endpoint.split(":")
+    expected = @EXPECTED@
+
+    async def probe():
+        async with PRAsyncClient() as client:
+            await client.connect_tcp(host, int(port))
+            for checksum, revision in expected:
+                actual = await client.getPR("@VERSION@", "@ARCH@", checksum)
+                if type(actual) is not int or actual != revision:
+                    bb.fatal("planner kind pr: %s expected %d, got %r" % (checksum, revision, actual))
+            if await client.is_readonly() is not True:
+                bb.fatal("planner kind pr: relay was not read-only")
+
+    asyncio.run(asyncio.wait_for(probe(), timeout=30))
+    bb.warn("planner kind pr: native revisions checked")
+}
+"#;
 
 const CANARY_RECIPE: &str = r#"SUMMARY = "Disposable planner isolation canary"
 LICENSE = "CLOSED"
@@ -231,8 +310,18 @@ struct ReleaseFixture {
     cold_context_id: i64,
     edited_context_id: i64,
     edited_unit: MultibuildName,
+    prserv: PrFixture,
     #[serde(default)]
     online: Option<online::Release>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrFixture {
+    predict_context_id: i64,
+    allocated_context_id: i64,
+    failed_context_id: i64,
+    worker_capability: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -776,15 +865,18 @@ struct ParseCounts {
     parsed: u64,
     marker_written: bool,
     boundary_checked: bool,
+    pr_checked: bool,
 }
 
 fn parse_counts(logs: &[u8]) -> Result<ParseCounts> {
     let mut found = None;
     let mut marker_written = false;
     let mut boundary_checked = false;
+    let mut pr_checked = false;
     for line in String::from_utf8_lossy(logs).lines() {
         marker_written |= line.ends_with(MARKER_WRITTEN);
         boundary_checked |= line.ends_with(BOUNDARY_CHECKED);
+        pr_checked |= line.ends_with(PR_CHECKED);
         if let Some((cached, parsed)) = line
             .strip_prefix("BitBake recipes: ")
             .and_then(|line| line.strip_suffix(" parsed"))
@@ -806,6 +898,7 @@ fn parse_counts(logs: &[u8]) -> Result<ParseCounts> {
         parsed,
         marker_written,
         boundary_checked,
+        pr_checked,
     })
 }
 
@@ -1211,7 +1304,16 @@ async fn exercise(
     previous: Option<i64>,
     edited_unit: &MultibuildName,
 ) -> Result<(ValidatedPlan, ParseCounts)> {
-    let (ctx, _) = seed;
+    let run = enqueue_plan(pool, epoch, &seed.0, previous).await?;
+    install_plan(cluster, storage, pool, epoch, seed, run, edited_unit).await
+}
+
+async fn enqueue_plan(
+    pool: &PgPool,
+    epoch: &SchedulerEpoch,
+    ctx: &Context,
+    previous: Option<i64>,
+) -> Result<PlanRun> {
     let mut tx = pool.begin().await?;
     let generation = plans::request(&mut tx, &ctx.target).await?;
     let task_id = plans::start_plan(
@@ -1225,20 +1327,11 @@ async fn exercise(
     .await?
     .context("new generation did not enqueue a planner task")?;
     tx.commit().await?;
-    install_plan(
-        cluster,
-        storage,
-        pool,
-        epoch,
-        seed,
-        PlanRun {
-            task_id,
-            generation,
-            previous,
-        },
-        edited_unit,
-    )
-    .await
+    Ok(PlanRun {
+        task_id,
+        generation,
+        previous,
+    })
 }
 
 async fn install_plan(
@@ -1424,21 +1517,19 @@ async fn release(
     Ok(())
 }
 
-async fn canary_recipe(
+async fn pinned_recipe(
     source: &StorageClient,
     inputs: &ContextInputs,
-    tail: &str,
+    path: &str,
+    expected: &str,
 ) -> Result<(ProjectName, LayerPath)> {
-    let mut digest = Sha256Hasher::new();
-    digest.update(CANARY_RECIPE);
-    digest.update(tail);
-    let digest = hex::encode(digest.finalize());
-    let size = (CANARY_RECIPE.len() + tail.len()) as u64;
+    let digest = hex::encode(Sha256Hasher::digest(expected));
+    let size = expected.len() as u64;
     let mut recipe = None;
     for layer in &inputs.layers {
         let path = match &layer.subdir {
-            Some(subdir) => format!("{subdir}/{CANARY_PATH}"),
-            None => CANARY_PATH.to_owned(),
+            Some(subdir) => format!("{subdir}/{path}"),
+            None => path.to_owned(),
         };
         let manifest = manifest(source, &layer.project, layer.snapshot_id).await?;
         if let Some(entry) = manifest.entries.iter().find(|e| e.path.as_str() == path) {
@@ -1450,11 +1541,226 @@ async fn canary_recipe(
                     && recipe
                         .replace((layer.project.clone(), path.parse()?))
                         .is_none(),
-                "fixture must contain exactly one copy of the expected canary recipe"
+                "fixture must contain exactly one copy of the expected recipe {path}"
             );
         }
     }
-    recipe.context("fixture is missing the pinned canary recipe")
+    recipe.with_context(|| format!("fixture is missing the pinned recipe {path}"))
+}
+
+fn pr_recipe(expected: &[(&str, i64)]) -> String {
+    PR_RECIPE
+        .replace("@EXPECTED@", &json!(expected).to_string())
+        .replace("@VERSION@", PR_VERSION)
+        .replace("@ARCH@", PR_ARCH)
+}
+
+struct PrWorker {
+    http: reqwest::Client,
+    origin: Url,
+}
+
+impl PrWorker {
+    fn new(origin: &str, ca: &[u8]) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .https_only(true)
+            .http1_only()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .tls_certs_only(reqwest::Certificate::from_pem_bundle(ca)?)
+            .build()?;
+        Ok(Self {
+            http,
+            origin: Url::parse(origin)?,
+        })
+    }
+
+    async fn allocate(
+        &self,
+        capability: &ServiceToken,
+        domain: i64,
+        checksum: &str,
+        expected: i64,
+    ) -> Result<()> {
+        use reqwest::{StatusCode, header};
+
+        // Use the existing Worker upgrade, with no Planner or database write.
+        let mut url = self.origin.clone();
+        url.set_path(&format!("/v1/bbserv/{domain}/prserv"));
+        time::timeout(Duration::from_secs(30), async {
+            let response = self
+                .http
+                .get(url)
+                .header(header::AUTHORIZATION, capability.authorization().await?)
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, BBSERV_UPGRADE)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            ensure!(
+                response.status() == StatusCode::SWITCHING_PROTOCOLS
+                    && response.headers().get(header::UPGRADE)
+                        == Some(&header::HeaderValue::from_static(BBSERV_UPGRADE)),
+                "Worker PR upgrade rejected for domain {domain}: {}",
+                response.status()
+            );
+            let mut stream = BufReader::new(
+                response
+                    .upgrade()
+                    .await
+                    .map_err(reqwest::Error::without_url)?,
+            );
+            let request = json!({"get-pr": {
+                "version": PR_VERSION, "pkgarch": PR_ARCH, "checksum": checksum,
+            }});
+            stream
+                .write_all(format!("PRSERVICE 1.0\n\n{request}\n").as_bytes())
+                .await?;
+            let mut reply = String::new();
+            stream.read_line(&mut reply).await?;
+            let value: Value = serde_json::from_str(&reply)?;
+            ensure!(
+                value["value"].as_i64() == Some(expected),
+                "Worker did not allocate {checksum}={expected} in PR domain {domain}"
+            );
+            Ok(())
+        })
+        .await
+        .context("Worker PR request timed out")?
+    }
+}
+
+async fn pr_history(pool: &PgPool, domain: i64, expected: &[(&str, i64)]) -> Result<()> {
+    let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT version, pkgarch, checksum, value
+         FROM yocto_pr_values WHERE domain_id = $1 ORDER BY value, checksum",
+    )
+    .bind(domain)
+    .fetch_all(pool)
+    .await?;
+    ensure!(
+        rows.iter()
+            .map(|(version, arch, checksum, value)| {
+                (version.as_str(), arch.as_str(), checksum.as_str(), *value)
+            })
+            .eq(expected
+                .iter()
+                .map(|&(checksum, value)| (PR_VERSION, PR_ARCH, checksum, value))),
+        "unexpected persisted PR history in domain {domain}: {rows:?}"
+    );
+    Ok(())
+}
+
+async fn failed_pr_task(pool: &PgPool, task_id: i64) -> Result<()> {
+    loop {
+        let (state, attempt, no_output): (String, i32, bool) = sqlx::query_as(
+            "SELECT state::text, attempt, output IS NULL FROM yocto_tasks WHERE id = $1",
+        )
+        .bind(task_id)
+        .fetch_one(pool)
+        .await?;
+        match state.as_str() {
+            "pending" | "running" => time::sleep(POLL).await,
+            // A cache outage is infrastructure failure, not a terminal recipe
+            // failure or a successful plan. This fixture permits one attempt.
+            "cancelled" if attempt == 1 && no_output => return Ok(()),
+            _ => bail!("failed PR relay task {task_id} unexpectedly reached {state}"),
+        }
+    }
+}
+
+async fn prserv_acceptance(
+    cluster: &Cluster<'_>,
+    storage: &Storage,
+    db: &Db,
+    worker: &PrWorker,
+    (release, fixture): (&str, &PrFixture),
+    domains: &mut BTreeSet<i64>,
+    elections: &mut BTreeMap<String, Leadership>,
+) -> Result<()> {
+    let pool = db.pool();
+    let predicted = load(pool, fixture.predict_context_id, release).await?;
+    let allocated = load(pool, fixture.allocated_context_id, release).await?;
+    let failed = load(pool, fixture.failed_context_id, release).await?;
+    let domain = predicted.1.domain_id;
+    let failed_domain = failed.1.domain_id;
+    ensure!(
+        predicted.0.target != allocated.0.target
+            && predicted.0.target != failed.0.target
+            && allocated.0.target != failed.0.target
+            && domain == allocated.1.domain_id
+            && domains.insert(domain)
+            && domains.insert(failed_domain),
+        "PR fixtures require three distinct targets and two unused domains"
+    );
+    for domain in [domain, failed_domain] {
+        let is_root: bool =
+            sqlx::query_scalar("SELECT parent_id IS NULL FROM yocto_domains WHERE id = $1")
+                .bind(domain)
+                .fetch_one(pool)
+                .await?;
+        ensure!(
+            is_root && cluster.claim(domain).await?.is_null(),
+            "PR fixture must start with an unused root cache domain"
+        );
+        pr_history(pool, domain, &[]).await?;
+    }
+    for (ctx, inputs) in [&predicted, &allocated, &failed] {
+        ensure!(
+            inputs.targets.iter().any(|target| target == PR_UNIT),
+            "each PR fixture must explicitly target {PR_UNIT}"
+        );
+        unused_plan_target(pool, ctx).await?;
+    }
+    let unit = PR_UNIT.parse()?;
+    let capability = ServiceToken::new(&fixture.worker_capability);
+    for (seed, expected, checksum, revision, history) in [
+        (&predicted, PREDICTED, "a", 0, &[("a", 0)][..]),
+        (&allocated, ALLOCATED, "b", 1, &[("a", 0), ("b", 1)][..]),
+    ] {
+        let (project, path) =
+            pinned_recipe(&storage.source, &seed.1, PR_PATH, &pr_recipe(expected)).await?;
+        worker
+            .allocate(&capability, domain, checksum, revision)
+            .await?;
+        pr_history(pool, domain, history).await?;
+        let epoch = scheduler_epoch(db, elections, &seed.0).await?;
+        let (plan, counts) = exercise(cluster, storage, pool, &epoch, seed, None, &unit).await?;
+        ensure!(
+            counts.pr_checked
+                && plan
+                    .unit(&unit)
+                    .is_some_and(|unit| unit.layer == project && unit.recipe_path == path),
+            "context {} did not run the pinned native PR probe",
+            seed.0.id
+        );
+        pr_history(pool, domain, history).await?;
+    }
+
+    pinned_recipe(&storage.source, &failed.1, PR_PATH, &pr_recipe(PREDICTED)).await?;
+    let epoch = scheduler_epoch(db, elections, &failed.0).await?;
+    let task_id = enqueue_plan(pool, &epoch, &failed.0, None).await?.task_id;
+    let (logs, ()) = time::timeout(PLAN_TIMEOUT, async {
+        tokio::try_join!(
+            cluster.observe(
+                task_id,
+                failed_domain,
+                &failed.1.executor_image,
+                "plan",
+                None
+            ),
+            failed_pr_task(pool, task_id)
+        )
+    })
+    .await
+    .context("timed out observing failed native PR relay")??;
+    ensure!(
+        String::from_utf8_lossy(&logs).contains(PR_UNAVAILABLE),
+        "failed PR task did not report native cooker PR startup failure"
+    );
+    unused_plan_target(pool, &failed.0).await?;
+    pr_history(pool, failed_domain, &[]).await
 }
 
 async fn isolation(
@@ -1484,8 +1790,20 @@ async fn isolation(
     let probe_recipe = PROBE_RECIPE
         .replace("@HOSTS@", &json!(hosts).to_string())
         .replace("@PORT@", &CANARY_PORT.to_string());
-    let marker_path = canary_recipe(&storage.source, &marker.1, MARKER_RECIPE).await?;
-    let probe_path = canary_recipe(&storage.source, &probe.1, &probe_recipe).await?;
+    let marker_path = pinned_recipe(
+        &storage.source,
+        &marker.1,
+        CANARY_PATH,
+        &[CANARY_RECIPE, MARKER_RECIPE].concat(),
+    )
+    .await?;
+    let probe_path = pinned_recipe(
+        &storage.source,
+        &probe.1,
+        CANARY_PATH,
+        &[CANARY_RECIPE, &probe_recipe].concat(),
+    )
+    .await?;
     let unit = CANARY_UNIT.parse()?;
     for (seed, (project, path), writing) in
         [(&marker, marker_path, true), (&probe, probe_path, false)]
@@ -1555,6 +1873,7 @@ async fn kind_kata_planner_cold_and_hot() -> Result<()> {
     )
     .map_err(reqwest::Error::without_url)?;
     let ca = fs::read(&fixture.cachestore_ca)?;
+    let worker = PrWorker::new(&fixture.cachestore_url, &ca)?;
     let mirror = online
         .then(|| online::Mirror::new(&fixture.cachestore_url, &ca))
         .transpose()?;
@@ -1591,6 +1910,17 @@ async fn kind_kata_planner_cold_and_hot() -> Result<()> {
         )
         .await
         .with_context(|| format!("planner acceptance for {name}"))?;
+        prserv_acceptance(
+            &cluster,
+            &storage,
+            &db,
+            &worker,
+            (name, &fixture.prserv),
+            &mut domains,
+            &mut elections,
+        )
+        .await
+        .with_context(|| format!("native planner PR acceptance for {name}"))?;
         if let (Some(fixture), Some(mirror)) = (&fixture.online, &mirror) {
             online::Acceptance::new(&cluster, &storage, &db, mirror)
                 .release(name, fixture, &mut domains, &mut elections)
