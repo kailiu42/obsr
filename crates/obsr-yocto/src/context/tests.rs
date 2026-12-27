@@ -1,4 +1,5 @@
 use super::*;
+use crate::wave::Baseline;
 
 const INPUT: &str = r#"{
     "config_rev": 17,
@@ -102,5 +103,40 @@ fn mounts_do_not_alias_namespaces_or_expand_long_names() {
         mount
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+}
+
+#[test]
+fn scheduling_baseline_distinguishes_source_updates_from_global_changes() {
+    let last = context();
+    let mut current = last.clone();
+    current.config_rev += 1;
+    current.layers[0].snapshot_id += 1;
+    current.layers[0].commit = last.layers[1].commit.clone();
+    current
+        .revisions
+        .insert("alpha".to_owned(), last.revisions["zeta"].clone());
+    assert_ne!(
+        current.digest().expect("digest"),
+        last.digest().expect("digest")
+    );
+    assert_eq!(Baseline::compare(&current, None), Baseline::Missing);
+    assert_eq!(
+        Baseline::compare(&current, Some(&last)),
+        Baseline::Compatible
+    );
+
+    current.layers.swap(0, 1);
+    assert_eq!(
+        Baseline::compare(&current, Some(&last)),
+        Baseline::GlobalConfigChanged
+    );
+    current.layers.swap(0, 1);
+    current
+        .local_conf
+        .push_str("\nINHERIT += \"buildhistory\"\n");
+    assert_eq!(
+        Baseline::compare(&current, Some(&last)),
+        Baseline::GlobalConfigChanged
     );
 }

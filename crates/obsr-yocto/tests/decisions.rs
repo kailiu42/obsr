@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use obsr_model::types::{MultibuildName, Sha256};
 use obsr_model::yocto::{
-    YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoSchemaVersion, YoctoUnitResult,
-    YoctoUnitStatus,
+    YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoModeReason, YoctoSchemaVersion,
+    YoctoUnitResult, YoctoUnitStatus,
 };
 use obsr_yocto::batch;
 use obsr_yocto::impact::{History, analyze};
@@ -12,11 +12,13 @@ use obsr_yocto::result::{
     Activity, AttemptKey, Code, Current, Delivery, Error, PinnedJob, Settlement, Status, classify,
     confirm_successes, settle, settle_lost,
 };
+use obsr_yocto::wave::{Baseline, Decision, Phase, PreciseLimits, decide};
 use proptest::prelude::*;
 use serde_json::json;
 
 const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEXT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const REVISION: &str = "1111111111111111111111111111111111111111";
 const KEY: AttemptKey = AttemptKey {
     job_id: 9,
     attempt: 2,
@@ -542,4 +544,341 @@ fn visible_progress_codes_and_skips_follow_obs_contract() {
         Status::skipped(&YoctoSkipReason::MissingTarget).code,
         Code::Unresolvable
     );
+}
+
+#[derive(Clone, Copy)]
+struct Recipe {
+    deps: u16,
+    root: bool,
+    changed: bool,
+    fails: bool,
+}
+
+fn wave_plan(recipes: &[Recipe], autorev: bool) -> ValidatedPlan {
+    let names: Vec<_> = (0..recipes.len()).map(|i| format!("recipe-{i}")).collect();
+    let mut units: Vec<_> = recipes
+        .iter()
+        .zip(&names)
+        .enumerate()
+        .map(|(i, (recipe, pn))| {
+            let dependencies: Vec<_> = names[..i]
+                .iter()
+                .enumerate()
+                .filter_map(|(j, name)| (recipe.deps & (1 << j) != 0).then_some(name))
+                .collect();
+            let mut unit = json!({
+                "pn": pn, "unit": pn, "kind": "recipe", "layer": "meta",
+                "recipe_path": "input.bb", "dependencies": dependencies,
+                "signature": if recipe.changed { NEXT } else { FIRST },
+            });
+            if autorev && i == 0 {
+                unit["reason"] = json!({
+                    "direct": [],
+                    "origin": { "kind": "autorev", "pn": pn, "revision": REVISION },
+                });
+            } else if recipe.root {
+                unit["reason"] = json!({
+                    "direct": [{ "kind": "file", "layer": "meta", "path": "input.bb" }],
+                });
+            }
+            unit
+        })
+        .collect();
+    for (pn, kind) in [("image", "image"), ("sdk", "sdk")] {
+        units.push(json!({
+            "pn": pn, "unit": pn, "kind": kind, "layer": "meta",
+            "recipe_path": "input.bb", "dependencies": names, "signature": NEXT,
+        }));
+    }
+    let context = PlanContext {
+        layers: BTreeMap::from([(
+            "meta".parse().expect("layer"),
+            LayerSnapshot {
+                commit: REVISION.parse().expect("layer revision"),
+                regular_files: BTreeSet::from(["input.bb".parse().expect("file")]),
+            },
+        )]),
+        targets: ["image", "sdk:do_populate_sdk"].map(str::to_owned).into(),
+        resolved_autorev: if autorev {
+            BTreeMap::from([(
+                "recipe-0".to_owned(),
+                REVISION.parse().expect("AUTOREV revision"),
+            )])
+        } else {
+            BTreeMap::new()
+        },
+        ..PlanContext::default()
+    };
+    let bytes = serde_json::to_vec(&json!({"schema_version": 1, "units": units}))
+        .expect("fixture serialization");
+    parse_plan(&bytes, &context).expect("valid wave plan")
+}
+
+fn successful_baseline(plan: &ValidatedPlan) -> BTreeMap<MultibuildName, History> {
+    plan.topological()
+        .map(|unit| {
+            (
+                unit.unit.clone(),
+                History {
+                    last_success: Some(sha(FIRST)),
+                    ..History::default()
+                },
+            )
+        })
+        .collect()
+}
+
+fn changed_recipe(root: bool, deps: u16) -> Recipe {
+    Recipe {
+        deps,
+        root,
+        changed: true,
+        fails: false,
+    }
+}
+
+#[test]
+fn root_threshold_does_not_count_transitive_impact_or_targets() {
+    let none = BTreeSet::new();
+    for roots in [0, 1, 8, 9] {
+        let mut recipes = vec![changed_recipe(true, 0); roots];
+        if roots != 0 {
+            recipes.extend([changed_recipe(false, 1); 6]);
+        }
+        let plan = wave_plan(&recipes, false);
+        let history = successful_baseline(&plan);
+        let impact = analyze(&plan, &history, &none);
+        let expected = if roots == 0 {
+            Decision::Precise(impact.changed_targets().to_vec())
+        } else if roots <= 8 {
+            Decision::Precise(impact.roots().to_vec())
+        } else {
+            Decision::Batch(YoctoModeReason::RootsOverThreshold)
+        };
+        assert_eq!(
+            decide(
+                &impact,
+                Some(PreciseLimits::default()),
+                Baseline::Compatible,
+                Phase::Initial,
+                2,
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn autorev_runs_one_root_then_only_image_and_sdk_after_hash_cut() {
+    let mut recipes = vec![changed_recipe(false, 0)];
+    recipes.extend([changed_recipe(false, 1); 9]);
+    let first = wave_plan(&recipes, true);
+    let mut history = successful_baseline(&first);
+    let none = BTreeSet::new();
+    let limits = Some(PreciseLimits::default());
+    let impact = analyze(&first, &history, &none);
+    assert_eq!(
+        decide(&impact, limits, Baseline::Compatible, Phase::Initial, 2),
+        Decision::Precise(vec![&name("recipe-0")])
+    );
+    history
+        .get_mut(&name("recipe-0"))
+        .expect("root")
+        .last_success = Some(sha(NEXT));
+    let phase = Phase::Precise {
+        waves: 1,
+        progressed: true,
+    };
+    let impact = analyze(&first, &history, &none);
+    assert_eq!(
+        decide(&impact, limits, Baseline::Compatible, phase, 2),
+        Decision::Batch(YoctoModeReason::PreciseNotConverged)
+    );
+    for recipe in &mut recipes[1..] {
+        recipe.changed = false;
+    }
+    let second = wave_plan(&recipes, true);
+    let impact = analyze(&second, &history, &none);
+    assert_eq!(
+        decide(&impact, limits, Baseline::Compatible, phase, 2),
+        Decision::Precise(vec![&name("image"), &name("sdk")])
+    );
+}
+
+#[test]
+fn waves_respect_transitive_dependencies_and_sticky_batch_budget() {
+    // Two independent roots feed a diamond. The left branch is already
+    // successful but still connects the changed top to a pending root.
+    let plan = wave_plan(
+        &[
+            changed_recipe(true, 0),
+            changed_recipe(true, 0),
+            Recipe {
+                changed: false,
+                ..changed_recipe(false, 0b01)
+            },
+            changed_recipe(false, 0b10),
+            changed_recipe(true, 0b1100),
+        ],
+        false,
+    );
+    let history = successful_baseline(&plan);
+    let impact = analyze(&plan, &history, &BTreeSet::new());
+    let limits = Some(PreciseLimits::default());
+    let select = |phase| decide(&impact, limits, Baseline::Compatible, phase, 1);
+    assert_eq!(
+        select(Phase::Initial),
+        Decision::Precise(vec![&name("recipe-0"), &name("recipe-1")])
+    );
+    let fallback = YoctoModeReason::PreciseNotConverged;
+    for (waves, progressed) in [(1, false), (3, true)] {
+        assert_eq!(
+            select(Phase::Precise { waves, progressed }),
+            Decision::Batch(fallback)
+        );
+    }
+    assert_eq!(
+        select(Phase::Batch {
+            rounds: 1,
+            reason: fallback
+        }),
+        Decision::BatchExhausted
+    );
+
+    // An unchanged intermediate cannot make its dependent root independent.
+    let forced = BTreeSet::from([name("recipe-0")]);
+    let mut history = history;
+    history
+        .get_mut(&name("recipe-1"))
+        .expect("recipe")
+        .last_success = Some(sha(NEXT));
+    history
+        .get_mut(&name("recipe-3"))
+        .expect("recipe")
+        .last_success = Some(sha(NEXT));
+    history
+        .get_mut(&name("recipe-0"))
+        .expect("recipe")
+        .last_success = Some(sha(NEXT));
+    let impact = analyze(&plan, &history, &forced);
+    let phase = Phase::Precise {
+        waves: 1,
+        progressed: true,
+    };
+    assert_eq!(
+        decide(&impact, limits, Baseline::Compatible, phase, 1),
+        Decision::Precise(vec![&name("recipe-0")])
+    );
+    assert_eq!(
+        decide(&impact, limits, Baseline::Compatible, Phase::Initial, 1),
+        Decision::Batch(fallback)
+    );
+}
+
+#[test]
+fn disabled_cold_and_global_config_changes_choose_batch() {
+    let plan = wave_plan(&[changed_recipe(true, 0)], false);
+    let history = successful_baseline(&plan);
+    let impact = analyze(&plan, &history, &BTreeSet::new());
+    let limits = Some(PreciseLimits::default());
+    for (limits, baseline, reason) in [
+        (None, Baseline::Compatible, YoctoModeReason::PreciseDisabled),
+        (limits, Baseline::Missing, YoctoModeReason::ColdStart),
+        (
+            limits,
+            Baseline::GlobalConfigChanged,
+            YoctoModeReason::GlobalConfigChanged,
+        ),
+    ] {
+        assert_eq!(
+            decide(&impact, limits, baseline, Phase::Initial, 1),
+            Decision::Batch(reason)
+        );
+    }
+}
+
+// Model identical native outcomes in either mode. In a batch, keep-going
+// reevaluates blocked dependencies as each preceding member completes.
+fn execute_wave(
+    plan: &ValidatedPlan,
+    history: &mut BTreeMap<MultibuildName, History>,
+    units: &[&MultibuildName],
+    failures: &BTreeSet<MultibuildName>,
+) {
+    let none = BTreeSet::new();
+    for &unit in units {
+        if analyze(plan, history, &none).changed().contains(&unit) {
+            let signature = plan.unit(unit).expect("wave unit").signature.clone();
+            let record = history.get_mut(unit).expect("baseline");
+            if failures.contains(unit) {
+                record.failed = Some(signature);
+            } else {
+                record.last_success = Some(signature);
+            }
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn precise_and_batch_converge_to_the_same_unit_states_and_signatures(
+        graph in prop::collection::vec((any::<u16>(), any::<bool>(), any::<bool>(), any::<bool>()), 0..12),
+        root_limit in 0..10usize,
+        remaining_limit in 0..10usize,
+        wave_limit in 0..5u32,
+    ) {
+        let recipes: Vec<_> = graph.into_iter().map(|(deps, root, changed, fails)| {
+            Recipe { deps, root, changed, fails }
+        }).collect();
+        let failures = recipes.iter().enumerate()
+            .filter(|(_, recipe)| recipe.fails)
+            .map(|(i, _)| name(&format!("recipe-{i}")))
+            .collect();
+        let plan = wave_plan(&recipes, false);
+        let mut batch = successful_baseline(&plan);
+        let mut precise = batch.clone();
+        let none = BTreeSet::new();
+        let impact = analyze(&plan, &batch, &none);
+        execute_wave(&plan, &mut batch, impact.changed(), &failures);
+
+        let limits = Some(PreciseLimits {
+            max_roots: root_limit,
+            max_remaining: remaining_limit,
+            max_waves: wave_limit,
+        });
+        let mut phase = Phase::Initial;
+        let mut converged = false;
+        for _ in 0..=wave_limit + 1 {
+            let impact = analyze(&plan, &precise, &none);
+            phase = match decide(&impact, limits, Baseline::Compatible, phase, 1) {
+                Decision::Converged => {
+                    converged = true;
+                    break;
+                }
+                Decision::Precise(units) => {
+                    execute_wave(&plan, &mut precise, &units, &failures);
+                    let remaining = analyze(&plan, &precise, &none);
+                    let progressed = units.iter().any(|unit| !remaining.changed().contains(unit));
+                    let waves = match phase {
+                        Phase::Initial => 1,
+                        Phase::Precise { waves, .. } => waves + 1,
+                        Phase::Batch { .. } => return Err(TestCaseError::fail("batch must be sticky")),
+                    };
+                    Phase::Precise { waves, progressed }
+                }
+                Decision::Batch(reason) => {
+                    execute_wave(&plan, &mut precise, impact.changed(), &failures);
+                    Phase::Batch { rounds: 1, reason }
+                }
+                Decision::BatchExhausted => return Err(TestCaseError::fail("fixed outcomes converge")),
+            };
+        }
+        prop_assert!(converged);
+        prop_assert!(analyze(&plan, &batch, &none).changed().is_empty());
+        prop_assert_eq!(
+            classify(&plan, &precise, &BTreeMap::new()),
+            classify(&plan, &batch, &BTreeMap::new())
+        );
+        prop_assert_eq!(precise, batch);
+    }
 }
