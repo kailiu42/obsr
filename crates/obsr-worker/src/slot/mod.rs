@@ -64,9 +64,9 @@ impl Progress {
                     attempt: self.attempt,
                     lease_id: lease.id,
                     unit: unit.to_owned(),
-                    sequence: 0,
                     completed,
                     total,
+                    ..Default::default()
                 },
             });
         }
