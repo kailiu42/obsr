@@ -9,6 +9,7 @@ pub mod search;
 pub mod service;
 pub mod source;
 pub mod token;
+pub mod yocto;
 
 use reqwest::header::HeaderMap;
 use reqwest::{Method, Response};

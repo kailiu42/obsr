@@ -115,6 +115,8 @@ pub(crate) enum Command {
     Blame(commands::cat::Args),
     /// Read or edit OBS metadata.
     Meta(commands::meta::Args),
+    /// Manage Yocto configuration, synchronization, planning, and attribution.
+    Yocto(commands::yocto::Args),
     /// Search projects, packages, or published binaries.
     #[command(visible_alias = "se")]
     Search(commands::search::SearchArgs),
