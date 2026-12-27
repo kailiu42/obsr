@@ -2,7 +2,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test } from "vitest";
 import type { Schema } from "../api/client";
-import { BuildTargetBadge } from "./BuildStatusBadge";
+import { BuildLogBadge, BuildTargetBadge } from "./BuildStatusBadge";
 import {
   BuildStatusDetails,
   BuildStatusDetailsScope,
@@ -17,6 +17,37 @@ const target: Schema["TargetEvent"] = {
   dirty: false,
 };
 const other = { ...target, arch: "aarch64", details: "different reason" };
+
+test.each([
+  ["broken", "Source configuration cannot be read"],
+  ["blocked", "Waiting for compiler-runtime"],
+  ["unresolvable", "nothing provides libfoo"],
+] as const)(
+  "previews the %s package reason on hover and keyboard focus",
+  async (code, details) => {
+    const user = userEvent.setup();
+    const row = { package: "hello", codes: [code], details: { "0": details } };
+    render(
+      <BuildStatusDetailsScope
+        project="Factory"
+        targets={[target]}
+        rows={[row]}
+      >
+        <BuildLogBadge project="Factory" target={target} row={row} column={0} />
+      </BuildStatusDetailsScope>,
+    );
+    const badge = screen.getByRole("button", {
+      name: `${code}: hello standard x86_64 build status details`,
+    });
+    await user.hover(badge);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(details);
+    await user.unhover(badge);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    await user.tab();
+    expect(badge).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(details);
+  },
+);
 
 function results(targets: Schema["TargetEvent"][]) {
   return (
@@ -78,4 +109,8 @@ test("keeps the selected target after reordering and drops cleared details", asy
   expect(
     screen.queryByRole("button", { name: /x86_64 target status details/ }),
   ).toBeNull();
+  expect(
+    screen.getByRole("button", { name: /aarch64 target status details/ })
+      .parentElement,
+  ).toHaveFocus();
 });

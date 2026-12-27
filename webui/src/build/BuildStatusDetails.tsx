@@ -27,7 +27,7 @@ export type StatusSelection =
 type OpenDetails = (selection: StatusSelection, trigger: HTMLElement) => void;
 const OpenDetailsContext = createContext<OpenDetails | null>(null);
 const DetailsContext = createContext<{
-  close: () => void;
+  close: (restoreFocus: boolean) => void;
   selection: StatusSelection | null;
   project: string;
   targets: readonly Schema["TargetEvent"][] | undefined;
@@ -56,12 +56,14 @@ export function BuildStatusDetailsScope({
     trigger.current = element;
     setSelection({ ...selection });
   }, []);
-  const close = useCallback(() => {
+  const close = useCallback((restoreFocus: boolean) => {
     setSelection(null);
-    (trigger.current?.isConnected
-      ? trigger.current
-      : fallback.current
-    )?.focus();
+    if (restoreFocus) {
+      (trigger.current?.isConnected
+        ? trigger.current
+        : fallback.current
+      )?.focus();
+    }
     trigger.current = null;
   }, []);
   const value = useMemo(
@@ -234,22 +236,40 @@ export function BuildStatusDetails() {
     }
   }
   const visible = diagnostics.length > 0;
+  const panel = useRef<HTMLElement>(null);
+  const lastFocused = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const title = useId();
   useLayoutEffect(() => {
     if (!selection) return;
     if (visible) heading.current?.focus();
-    else close?.();
+    else {
+      const active = document.activeElement;
+      // Removing a focused diagnostic action can reset focus to the body.
+      close?.(
+        panel.current?.contains(active) === true ||
+          (active === document.body &&
+            lastFocused.current?.isConnected === false),
+      );
+    }
   }, [selection, visible, close]);
-  if (!visible) return null;
+  if (!selection) return null;
   return (
     <section
+      ref={panel}
       aria-labelledby={title}
       className="core-panel build-details"
+      onFocus={(event) => {
+        lastFocused.current = event.target;
+      }}
+      onBlur={(event) => {
+        if (event.relatedTarget || event.target.isConnected)
+          lastFocused.current = null;
+      }}
       onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.stopPropagation();
-          close?.();
+          close?.(true);
         }
       }}
     >
@@ -257,7 +277,12 @@ export function BuildStatusDetails() {
         <h2 id={title} ref={heading} tabIndex={-1}>
           Build status details
         </h2>
-        <Button type="button" size="sm" variant="outline" onClick={close}>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => close?.(true)}
+        >
           Close details
         </Button>
       </div>

@@ -9,6 +9,120 @@ const refreshedDetails = "nothing provides pkgconfig(liburing) needed by hello";
 const liveDetails = "nothing provides pkgconfig(libseccomp) needed by hello";
 const additionalDetails = "nothing provides pkgconfig(libcap) needed by hello";
 
+function statusMatrix(
+  code: Schema["ResultEvent"]["code"],
+  details: string,
+): Schema["ResultMatrix"] {
+  return {
+    ...matrix,
+    targets: matrix.targets.slice(0, 1),
+    rows: [{ package: "hello", codes: [code], details: { "0": details } }],
+  };
+}
+
+for (const { surface, url, tabFrom, key } of [
+  {
+    surface: "Package Build Results",
+    url: "/package/show/Factory/hello",
+    tabFrom: "Binaries: standard x86_64",
+    key: "Shift+Tab",
+  },
+  {
+    surface: "Project Monitor",
+    url: monitor,
+    tabFrom: "hello",
+    key: "Tab",
+  },
+]) {
+  for (const { code, details } of [
+    { code: "broken", details: "hello.spec could not be parsed" },
+    { code: "blocked", details: "waiting for liburing to finish building" },
+    { code: "unresolvable", details: refreshedDetails },
+  ] as const) {
+    test(`${surface} previews ${code} details on hover and keyboard focus`, async ({
+      page,
+    }) => {
+      await page.route("**/results?*", (route) =>
+        route.fulfill({ json: statusMatrix(code, details) }),
+      );
+      await page.goto(url);
+      const badge = page.getByRole("button", {
+        name: `${code}: hello standard x86_64 build status details`,
+        exact: true,
+      });
+      const tooltip = page.getByRole("tooltip");
+      await badge.hover();
+      await expect(tooltip).toContainText(details);
+      await page.mouse.move(0, 0);
+      await expect(tooltip).toHaveCount(0);
+
+      await page.getByRole("link", { name: tabFrom, exact: true }).focus();
+      await page.keyboard.press(key);
+      await expect(badge).toBeFocused();
+      await expect(tooltip).toContainText(details);
+    });
+  }
+}
+
+test("Project Monitor dismisses cleared details without interrupting the package filter", async ({
+  page,
+}) => {
+  const code = "unresolvable";
+  const change = {
+    package: "hello",
+    repository: "standard",
+    arch: "x86_64",
+    code,
+    details: null,
+  } satisfies Schema["ResultEvent"];
+  let publish!: () => void;
+  const event = new Promise<void>((resolve) => {
+    publish = resolve;
+  });
+  await page.route("**/results?*", (route) =>
+    route.fulfill({ json: statusMatrix(code, refreshedDetails) }),
+  );
+  await page.route("**/results/events?*", async (route) => {
+    await event;
+    await route.fulfill({
+      contentType: "text/event-stream",
+      body: `id: cleared\nevent: result\ndata: ${JSON.stringify(change)}\n\n`,
+    });
+  });
+
+  try {
+    await page.goto(monitor);
+    await page
+      .getByRole("button", {
+        name: `${code}: hello standard x86_64 build status details`,
+        exact: true,
+      })
+      .click();
+    const panel = page.getByRole("region", { name: "Build status details" });
+    await expect(panel.getByRole("listitem")).toContainText(refreshedDetails);
+    const filter = page.getByLabel("Package name");
+    await filter.focus();
+    await page.keyboard.type("he");
+    await expect(filter).toHaveValue("he");
+    await expect(filter).toBeFocused();
+    await expect(panel).toBeVisible();
+
+    publish();
+    await expect(
+      page.getByRole("link", {
+        name: `${code}: hello standard x86_64 build log`,
+        exact: true,
+      }),
+    ).toHaveAttribute("href", log);
+    await expect(panel).toHaveCount(0);
+    await expect(filter).toBeFocused();
+    await page.keyboard.type("llo");
+    await expect(filter).toHaveValue("hello");
+  } finally {
+    publish();
+  }
+});
+
 for (const { surface, url, pkg } of [
   {
     surface: "project summary",
