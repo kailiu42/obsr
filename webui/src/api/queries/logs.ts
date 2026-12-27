@@ -18,10 +18,6 @@ export function logUrl(target: LogTarget) {
   );
 }
 
-export function logDownloadUrl(target: LogTarget, which: "current" | "last") {
-  return `${logUrl(target)}/download?which=${which}`;
-}
-
 export async function readLog(
   path: LogTarget,
   query: { tail_bytes: number } | { offset: number },
