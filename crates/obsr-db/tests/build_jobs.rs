@@ -14,6 +14,8 @@ mod build_job_transitions;
 mod build_score_refresh;
 #[path = "common/failure_retry.rs"]
 mod failure_retry;
+#[path = "common/kill_building_job.rs"]
+mod kill_building_job;
 #[path = "common/paused_runtime.rs"]
 mod paused_runtime;
 #[path = "common/pricing_inputs.rs"]
@@ -35,7 +37,7 @@ use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode,
     CancelOutcome, CancelScope, CommitStatus, FailureStage, JobAttempt, JobLease, MatchCursor,
     NewBuildJob, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile, cancel_package_job,
-    control_jobs, lock_control_job, notify_sysrq,
+    control_jobs, kill_building_job, lock_control_job, notify_sysrq,
 };
 use obsr_db::build::scheduling::{list_scheduled_for_scoring, list_target_jobs};
 use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
@@ -1699,6 +1701,7 @@ async fn package_cancellation_fences_a_former_leader_and_a_leader_on_another_arc
     let live_id = fixture.schedule("fenced:live", false).await;
     let live = fixture.claim_one().await.item.lease;
     assert_eq!(live.job.id, live_id);
+    fixture.start_build(live).await;
     let live_package = "fenced:live".parse().expect("valid package");
     let name = "fenced:cancel";
     let package = name.parse().expect("valid package");
@@ -1770,6 +1773,9 @@ async fn package_cancellation_fences_a_former_leader_and_a_leader_on_another_arc
             CancelMode::Discard,
         )
         .await;
+        assert!(matches!(result, Err(BuildError::Fenced)), "{result:?}");
+        let result =
+            kill_building_job(&mut tx, epoch, &fixture.target, &live_package, live.job).await;
         assert!(matches!(result, Err(BuildError::Fenced)), "{result:?}");
         tx.commit().await.expect("commit the rejected cancellation");
     }

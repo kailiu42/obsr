@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    Arch, JobId, MultibuildName, PackageCode, ProjectName, Prpa, PublicationGeneration, RepoName,
-    RepositoryId,
+    Arch, Attempt, JobId, MultibuildName, PackageCode, ProjectName, Prpa, PublicationGeneration,
+    RepoName, RepositoryId,
 };
 
 use super::EventPayload;
@@ -225,6 +225,47 @@ impl RepoAbortV3 {
 impl EventPayload for RepoAbortV3 {
     const TYPE: &'static str = "repo.abort";
     const VERSION: u16 = 3;
+}
+
+/// Requests cancellation of a single running job attempt without restarting it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct RepoAbortV4 {
+    /// Name of the selected build target.
+    pub target: Prpa,
+    /// Identity of the target repository at acceptance.
+    pub repository_id: i64,
+    /// Package or build flavor of the selected job.
+    pub package: MultibuildName,
+    /// Job selected for cancellation.
+    pub job_id: JobId,
+    /// Running attempt selected for cancellation. Do not cancel a different attempt.
+    pub attempt: Attempt,
+}
+
+impl RepoAbortV4 {
+    /// Creates a request bound to the accepted repository, job, and running attempt.
+    #[must_use]
+    pub fn new(
+        target: Prpa,
+        repository_id: i64,
+        package: MultibuildName,
+        job_id: JobId,
+        attempt: Attempt,
+    ) -> Self {
+        Self {
+            target,
+            repository_id,
+            package,
+            job_id,
+            attempt,
+        }
+    }
+}
+
+impl EventPayload for RepoAbortV4 {
+    const TYPE: &'static str = "repo.abort";
+    const VERSION: u16 = 4;
 }
 
 /// Requests a high-priority rescan of one repository and architecture.

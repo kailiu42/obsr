@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use obsr_db::advisory;
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobSelector, BuildJobState, JobAttempt, MatchCursor, NewYoctoBuildJob,
-    PgBuildJobQueue, PgBuildJobs, YoctoClaim, YoctoDomainCaps, yocto_control_jobs,
+    BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CancelOutcome, JobAttempt,
+    MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, YoctoClaim, YoctoDomainCaps,
+    kill_building_job, yocto_control_jobs,
 };
 use obsr_db::build::reservations::{self, ReservationRequest};
 use obsr_db::build::{BuildError, SchedulerEpoch, Target};
@@ -290,18 +291,10 @@ async fn racing_claims_recheck_the_frozen_domain_limit_and_retry_the_page() {
 async fn assignment_checks_routes_membership_and_the_exact_live_lease() {
     let f = Fixture::new().await;
     let first = f.schedule(ARCH, 1, f.primary, 0, -1.0).await;
-    let plan = f.plan().await;
+    let units = ["recipe:variant"];
+    let plan = f.plan(&units).await;
     let id = f.schedule(ARCH, 2, f.primary, plan, 0.0).await;
-    sqlx::query(
-        "INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
-         VALUES ($1, $2, 'recipe:variant', $3)",
-    )
-    .bind(id.get())
-    .bind(plan)
-    .bind(DIGEST)
-    .execute(f.pool())
-    .await
-    .unwrap();
+    f.pin_units(id, plan, &units).await;
 
     let target = f.target(ARCH);
     let name = "recipe:variant".parse().unwrap();
@@ -367,6 +360,131 @@ async fn assignment_checks_routes_membership_and_the_exact_live_lease() {
             .is_none()
     );
     drop(conn);
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn kill_requires_the_building_attempt_and_its_only_pinned_unit() {
+    let f = Fixture::new().await;
+    let units = ["recipe:variant"];
+    let plan = f.plan(&units).await;
+    let id = f.schedule(ARCH, 0, f.primary, plan, 0.0).await;
+    f.pin_units(id, plan, &units).await;
+    let target = f.target(ARCH);
+    let epoch = f.epoch(ARCH);
+    let unit = units[0].parse().unwrap();
+    let scheduled = JobAttempt {
+        id,
+        attempt: Attempt::new(0),
+    };
+
+    let mut tx = f.pool().begin().await.unwrap();
+    assert_eq!(
+        kill_building_job(&mut tx, &epoch, &target, &unit, scheduled)
+            .await
+            .unwrap(),
+        None,
+        "a scheduled job must not be cancelled"
+    );
+    tx.commit().await.unwrap();
+
+    let lease = f.first_claim(ARCH).await.unwrap().item.lease;
+    assert_eq!(lease.job.id, id);
+    let mut tx = f.pool().begin().await.unwrap();
+    assert_eq!(
+        kill_building_job(&mut tx, &epoch, &target, &unit, lease.job)
+            .await
+            .unwrap(),
+        None,
+        "a dispatched job must not be cancelled"
+    );
+    tx.commit().await.unwrap();
+
+    let wrong_unit = "recipe:other".parse().unwrap();
+    let mut tx = f.pool().begin().await.unwrap();
+    PgBuildJobs.mark_started(&mut tx, lease).await.unwrap();
+    for (unit, job) in [(&wrong_unit, lease.job), (&unit, scheduled)] {
+        assert_eq!(
+            kill_building_job(&mut tx, &epoch, &target, unit, job)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = f.pool().begin().await.unwrap();
+    assert_eq!(
+        PgBuildJobs
+            .renew(&mut tx, lease, LEASE)
+            .await
+            .unwrap()
+            .cancel,
+        None
+    );
+    tx.commit().await.unwrap();
+
+    for changed in [true, false] {
+        let mut tx = f.pool().begin().await.unwrap();
+        assert_eq!(
+            kill_building_job(&mut tx, &epoch, &target, &unit, lease.job)
+                .await
+                .unwrap(),
+            Some(CancelOutcome::Requested {
+                mode: CancelMode::Kill,
+                changed,
+            })
+        );
+        tx.commit().await.unwrap();
+    }
+    let mut tx = f.pool().begin().await.unwrap();
+    assert_eq!(
+        PgBuildJobs
+            .renew(&mut tx, lease, LEASE)
+            .await
+            .unwrap()
+            .cancel,
+        Some(CancelMode::Kill)
+    );
+    tx.commit().await.unwrap();
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn kill_cannot_cancel_a_batch_shared_by_multiple_yocto_units() {
+    let f = Fixture::new().await;
+    let units = ["recipe:variant", "another-recipe"];
+    let plan = f.plan(&units).await;
+    let id = f.schedule(ARCH, 0, f.primary, plan, 0.0).await;
+    f.pin_units(id, plan, &units).await;
+    let target = f.target(ARCH);
+    let epoch = f.epoch(ARCH);
+    let lease = f.first_claim(ARCH).await.unwrap().item.lease;
+    assert_eq!(lease.job.id, id);
+
+    let mut tx = f.pool().begin().await.unwrap();
+    PgBuildJobs.mark_started(&mut tx, lease).await.unwrap();
+    for unit in units {
+        let unit = unit.parse().unwrap();
+        assert_eq!(
+            kill_building_job(&mut tx, &epoch, &target, &unit, lease.job)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = f.pool().begin().await.unwrap();
+    assert_eq!(
+        PgBuildJobs
+            .renew(&mut tx, lease, LEASE)
+            .await
+            .unwrap()
+            .cancel,
+        None
+    );
+    tx.commit().await.unwrap();
     f.db.close().await;
 }
 
@@ -559,7 +677,11 @@ impl Fixture {
         let spec = YoctoJobSpec {
             version: YoctoSchemaVersion::V1,
             plan_id: plan.max(1),
-            mode: YoctoJobMode::Precise,
+            mode: if slot == 0 {
+                YoctoJobMode::Batch
+            } else {
+                YoctoJobMode::Precise
+            },
             mode_reason: None,
             execution: Some(execution),
             inputs: vec![],
@@ -616,7 +738,7 @@ impl Fixture {
         JobId::new(id)
     }
 
-    async fn plan(&self) -> i64 {
+    async fn plan(&self, units: &[&str]) -> i64 {
         sqlx::query_scalar(
             "WITH context AS (
                  INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
@@ -630,17 +752,34 @@ impl Fixture {
                  INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
                                           settled_at, task_id, blob_sha256)
                  SELECT context_id, $1, $2, 1, 1, 0, id, $3 FROM task RETURNING id
+             ), plan_units AS (
+                 INSERT INTO yocto_plan_units (plan_id, unit, pn, layer, recipe_path, appends, signature)
+                 SELECT id, unit, 'fixture-recipe', 'layer', 'recipe.bb', '[]', $3
+                 FROM plan CROSS JOIN unnest($4::text[]) AS units(unit)
              )
-             INSERT INTO yocto_plan_units (plan_id, unit, pn, layer, recipe_path, appends, signature)
-             SELECT id, 'recipe:variant', 'fixture-recipe', 'layer', 'recipe.bb', '[]', $3 FROM plan
-             RETURNING plan_id",
+             SELECT id FROM plan",
         )
         .bind(self.repository)
         .bind(ARCH)
         .bind(DIGEST)
+        .bind(units)
         .fetch_one(self.pool())
         .await
         .expect("insert installed plan and unit membership")
+    }
+
+    async fn pin_units(&self, id: JobId, plan: i64, units: &[&str]) {
+        sqlx::query(
+            "INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
+             SELECT $1, $2, unit, $3 FROM unnest($4::text[]) AS units(unit)",
+        )
+        .bind(id.get())
+        .bind(plan)
+        .bind(DIGEST)
+        .bind(units)
+        .execute(self.pool())
+        .await
+        .expect("pin plan units to the Yocto job");
     }
 }
 
