@@ -91,12 +91,19 @@ after launch. The serial console is for diagnostics, not settlement.
   running if one fails. Optional `units` restricts which OBSR units the job
   may report. Artifact paths are relative to `/obsr/work/artifacts`.
   With an explicit `units` list, build may also connect to a job-local Unix
-  stream at `/obsr/sockets/progress`. Each UTF-8 JSON line is
-  `{"unit":"recipe:native","completed":2,"total":5}`. Counts refer to the
-  unit's actual BitBake runqueue tasks, including final skips after an sstate
-  restore. The runner omits progress if it cannot determine the task counts
-  and drops updates instead of waiting for a reader. A final update may be
-  missing; use the stdout report for outcomes.
+  stream at `/obsr/sockets/progress`. Each UTF-8 JSON line contains a `unit`,
+  its `completed` and `total` runqueue task counts (including final skips
+  after an sstate restore), and optionally both `sstate_hits` and
+  `sstate_queries`, for example:
+  `{"unit":"recipe:native","completed":2,"total":5,"sstate_hits":3,"sstate_queries":8}`.
+  The optional pair is an unsigned 64-bit cumulative snapshot for the whole
+  build attempt, not for the named unit. Each native BitBake `Sstate summary`
+  contributes `Local + Mirrors` hits out of `Wanted` queries, excluding
+  `Current`. The pair is omitted until measured; an observed summary with no
+  queries is distinct from no measurement. A snapshot may be sent without a
+  change in the unit's task counts. The runner omits progress if it cannot
+  determine the task counts and drops updates instead of waiting for a reader.
+  A final update may be missing; use the stdout report for outcomes.
   Build also collects BitBake task lifecycle messages and available task
   output into bounded `/obsr/work/logs/<unit>.log` parts for the listed units.
   A unit without attributed events has no part. These files are diagnostic,

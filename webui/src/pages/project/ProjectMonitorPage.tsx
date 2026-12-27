@@ -198,7 +198,6 @@ export function ProjectMonitorPage() {
         <Button
           type="button"
           variant="outline"
-          className="build-action-outline"
           onClick={() =>
             void navigate({ search: {}, replace: true, resetScroll: false })
           }

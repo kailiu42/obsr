@@ -48,6 +48,43 @@ export function computedColors<Key extends string>(
   }, tokens) as Promise<Record<Key, string>>;
 }
 
+export function contrastRatio(
+  page: Page,
+  foreground: string,
+  background: string,
+  surface: string,
+) {
+  return page.evaluate(
+    ({ foreground, background, surface }) => {
+      // Canvas resolves OKLCH and color-mix to sRGB and composites alpha.
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext("2d")!;
+      const paint = (color: string) => {
+        context.fillStyle = color;
+        context.fillRect(0, 0, 1, 1);
+      };
+      const luminance = () => {
+        const [r = 0, g = 0, b = 0] = context.getImageData(0, 0, 1, 1).data;
+        const linear = (byte: number) => {
+          const value = byte / 255;
+          return value <= 0.04045
+            ? value / 12.92
+            : ((value + 0.055) / 1.055) ** 2.4;
+        };
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+      };
+      paint(surface);
+      paint(background);
+      const base = luminance();
+      paint(foreground);
+      const ink = luminance();
+      return (Math.max(base, ink) + 0.05) / (Math.min(base, ink) + 0.05);
+    },
+    { foreground, background, surface },
+  );
+}
+
 export async function auditVisual(
   page: Page,
   info: TestInfo,

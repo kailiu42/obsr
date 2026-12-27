@@ -41,6 +41,14 @@ function PackageBuildStatus() {
   return <div>Build status: {row?.codes[0]}</div>;
 }
 
+test("cancels a rebuild and returns focus to the page action", async () => {
+  const { user, dialog } = await openRebuild();
+  await user.click(dialog.getByRole("button", { name: "Cancel" }));
+
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.getByRole("button", { name: rebuildName })).toHaveFocus();
+});
+
 test("accepts an empty 202 for a package-only rebuild and refreshes its results", async () => {
   let csrf: string | null = null;
   let body: unknown;

@@ -2,6 +2,7 @@
 
 mod backoff;
 pub(super) mod journal;
+mod markers;
 mod plan;
 pub(crate) mod retained;
 
@@ -32,6 +33,8 @@ use crate::upload::{ManifestError, read_manifest};
 
 pub(crate) use self::backoff::Backoff;
 use self::journal::{Action, Journal, Package};
+pub(crate) use self::journal::{read_marker, read_promotion};
+pub(crate) use self::markers::log_marker_matches;
 pub(crate) use self::plan::PlanError;
 use super::Progress;
 

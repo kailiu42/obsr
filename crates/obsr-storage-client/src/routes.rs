@@ -4,13 +4,14 @@ use obsr_model::types::{
     Attempt, FileName, JobId, Md5, MultibuildName, PackageName, Producer, ProjectName, Prp, Prpa,
     Sha256, SrcMd5,
 };
+use obsr_model::yocto::LayerPath;
 use obsr_proto::dataplane::{InvalidResultName, validate_result_name};
 use thiserror::Error;
 use url::Url;
 
 use crate::v1::layers::TreePath;
 use crate::v1::services::{ServiceAttempt, ServiceInput};
-use crate::v1::{BuildMetaKind, CpioQuery, LogSelect, RepositoryUploadOptions};
+use crate::v1::{BuildMetaKind, CpioQuery, LogSelect, RepositoryUploadOptions, YoctoDownloadKey};
 
 /// Service shard identity.
 pub const SHARD_PATH: &str = "/v1/shard";
@@ -142,6 +143,11 @@ pub const CONDITIONAL_WIPE_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_wipe-
 pub const PACKAGE_LOG_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/_log";
 /// Service-facing logfile staged by a committed job attempt.
 pub const JOB_LOG_PATH: &str = "/v1/jobs/{job}/{attempt}/_log";
+/// Service-facing artifact archived from an imported Yocto attempt.
+pub const YOCTO_ARTIFACT_PATH: &str =
+    "/v1/yocto/{project}/{repo}/{arch}/{unit}/{job}/{attempt}/artifact";
+/// Service-facing logfile archived from an imported Yocto attempt.
+pub const YOCTO_LOG_PATH: &str = "/v1/yocto/{project}/{repo}/{arch}/{unit}/{job}/{attempt}/log";
 /// Service-facing generated build requirements for a package.
 pub const GENBUILDREQS_PATH: &str =
     "/v1/repo/{project}/{repo}/{arch}/{package}/_generated_buildreqs";
@@ -869,13 +875,8 @@ pub fn package_log_url(
     which: LogSelect,
 ) -> Result<Url, RouteError> {
     let mut url = repo_url(base, target, [package.as_str(), "_log"])?;
-    url.query_pairs_mut().append_pair(
-        "which",
-        match which {
-            LogSelect::Last => "last",
-            LogSelect::LastSucceeded => "succeeded",
-        },
-    );
+    url.query_pairs_mut()
+        .append_pair("which", log_select_value(which));
     Ok(url)
 }
 
@@ -886,6 +887,47 @@ pub fn package_log_url(
 /// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
 pub fn job_log_url(base: &Url, job: JobId, attempt: Attempt) -> Result<Url, RouteError> {
     job_url(base, job, attempt, "_log")
+}
+
+/// Builds the service URL for an artifact from the exact imported Yocto attempt.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn yocto_artifact_url(
+    base: &Url,
+    key: &YoctoDownloadKey,
+    path: &LayerPath,
+    sha256: &Sha256,
+) -> Result<Url, RouteError> {
+    let mut url = yocto_download_url(base, key, "artifact")?;
+    url.query_pairs_mut()
+        .append_pair("path", path.as_str())
+        .append_pair("sha256", sha256.as_str());
+    Ok(url)
+}
+
+/// Builds the service URL for an archived logfile from the exact imported Yocto attempt.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn yocto_log_url(
+    base: &Url,
+    key: &YoctoDownloadKey,
+    select: LogSelect,
+) -> Result<Url, RouteError> {
+    let mut url = yocto_download_url(base, key, "log")?;
+    url.query_pairs_mut()
+        .append_pair("select", log_select_value(select));
+    Ok(url)
+}
+
+fn log_select_value(select: LogSelect) -> &'static str {
+    match select {
+        LogSelect::Last => "last",
+        LogSelect::LastSucceeded => "succeeded",
+    }
 }
 
 /// Builds the service URL for a package's generated build requirements.
@@ -995,6 +1037,27 @@ fn job_url(base: &Url, job: JobId, attempt: Attempt, name: &str) -> Result<Url, 
     append(
         base,
         ["v1", "jobs", &job.to_string(), &attempt.to_string(), name],
+    )
+}
+
+fn yocto_download_url(
+    base: &Url,
+    key: &YoctoDownloadKey,
+    representation: &str,
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "yocto",
+            key.prpa.project().as_str(),
+            key.prpa.repository().as_str(),
+            key.prpa.arch().as_str(),
+            key.unit.as_str(),
+            &key.job.to_string(),
+            &key.attempt.to_string(),
+            representation,
+        ],
     )
 }
 

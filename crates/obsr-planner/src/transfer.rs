@@ -72,7 +72,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(305);
 const TRANSFER_CONCURRENCY: usize = 32;
-const HASH_CONCURRENCY: usize = 8;
+const BBSERV_CONCURRENCY: usize = 8;
 const REQUEST_BURST: u32 = 256;
 const REQUESTS_PER_SECOND: u32 = 256;
 const PREVIOUS_REQUEST_LIMIT: usize = 8 * 1024 * 1024;
@@ -379,7 +379,7 @@ impl Transfer {
             prepare_cancel: cancel.child_token(),
             cancel,
             transfers: Arc::new(Semaphore::new(TRANSFER_CONCURRENCY)),
-            sessions: Arc::new(Semaphore::new(HASH_CONCURRENCY)),
+            sessions: Arc::new(Semaphore::new(BBSERV_CONCURRENCY)),
             rate: Mutex::new(Rate {
                 last: now,
                 available: REQUEST_COST * REQUEST_BURST,
@@ -451,7 +451,14 @@ impl Transfer {
             .route("/v1/fetch-manifest", get(fetch_manifest))
             .route("/v1/prepared", post(prepared))
             .route("/v1/sstate/{*name}", get(sstate))
-            .route("/v1/hashserv", get(hashserv))
+            .route(
+                "/v1/hashserv",
+                get(|State(transfer), request| bbserv(transfer, request, Bbserv::Hashserv)),
+            )
+            .route(
+                "/v1/prserv",
+                get(|State(transfer), request| bbserv(transfer, request, Bbserv::Prserv)),
+            )
             .route("/v1/egress", get(egress))
             .route("/v1/output", put(put_output))
             .route("/v1/targets", put(put_targets))
@@ -902,24 +909,36 @@ fn relay(
     downstream
 }
 
-async fn hashserv(
-    State(transfer): State<Arc<Transfer>>,
+enum Bbserv {
+    Hashserv,
+    Prserv,
+}
+
+async fn bbserv(
+    transfer: Arc<Transfer>,
     mut request: Request,
+    service: Bbserv,
 ) -> HttpResult<impl IntoResponse> {
     let (_, attempt) = transfer.authorize(request.headers(), Some(Role::Proxy))?;
     if !valid_upgrade(request.version(), request.headers()) {
         return Err(StatusCode::UPGRADE_REQUIRED);
     }
     let permit = attempt.throttle(&attempt.sessions)?;
+    let domain = attempt.key.domain_id;
+    let deadline = attempt.upstream_deadline;
+    let token = &transfer.cache_token;
     let upstream = attempt
-        .bounded(
-            Role::Proxy,
-            transfer.cache.connect_hashserv(
-                attempt.key.domain_id,
-                attempt.upstream_deadline,
-                &transfer.cache_token,
-            ),
-        )
+        .bounded(Role::Proxy, async {
+            match service {
+                Bbserv::Hashserv => {
+                    transfer
+                        .cache
+                        .connect_hashserv(domain, deadline, token)
+                        .await
+                }
+                Bbserv::Prserv => transfer.cache.connect_prserv(domain, deadline, token).await,
+            }
+        })
         .await?
         .map_err(|error| attempt.proxy_failure(error))?;
     let upgrade = hyper::upgrade::on(&mut request);
@@ -928,7 +947,7 @@ async fn hashserv(
         let _ = attempt
             .bounded(Role::Proxy, async {
                 if let Ok(stream) = upgrade.await {
-                    let mut upstream = HashservUpstream {
+                    let mut upstream = BbservUpstream {
                         stream: upstream,
                         failed: &attempt.upstream_failed,
                     };
@@ -948,12 +967,12 @@ async fn hashserv(
 }
 
 /// Mark I/O errors on the cache stream, not errors on the runner's connection.
-struct HashservUpstream<'a> {
+struct BbservUpstream<'a> {
     stream: reqwest::Upgraded,
     failed: &'a AtomicBool,
 }
 
-impl HashservUpstream<'_> {
+impl BbservUpstream<'_> {
     fn record<T>(&self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         if let Poll::Ready(Err(_)) = &result {
             self.failed.store(true, Ordering::Relaxed);
@@ -962,7 +981,7 @@ impl HashservUpstream<'_> {
     }
 }
 
-impl AsyncRead for HashservUpstream<'_> {
+impl AsyncRead for BbservUpstream<'_> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -973,7 +992,7 @@ impl AsyncRead for HashservUpstream<'_> {
     }
 }
 
-impl AsyncWrite for HashservUpstream<'_> {
+impl AsyncWrite for BbservUpstream<'_> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -1507,6 +1526,7 @@ mod tests {
         CatalogFuture, ProjectPlacement, ShardCatalog, ShardEndpoint, ShardRouter,
     };
     use obsr_yocto::context::{BitbakeInput, LayerInput};
+    use tokio::io::AsyncReadExt as _;
     use tower::ServiceExt as _;
 
     use super::*;
@@ -1590,6 +1610,203 @@ mod tests {
             request = request.header(header::AUTHORIZATION, format!("Bearer {ticket}"));
         }
         Ok(router.clone().oneshot(request.body(body)?).await?)
+    }
+
+    #[tokio::test]
+    async fn bbserv_relays_share_attempt_permissions_and_lifetime() -> Result<()> {
+        let fixtures = tempfile::tempdir()?;
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+        let cert_path = fixtures.path().join("tls.crt");
+        let key_path = fixtures.path().join("tls.key");
+        let token_path = fixtures.path().join("cache-token");
+        let pem = cert.cert.pem();
+        tokio::fs::write(&cert_path, &pem).await?;
+        tokio::fs::write(&key_path, cert.signing_key.serialize_pem()).await?;
+        tokio::fs::write(&token_path, "fixture-cache-token").await?;
+        let tls = acceptor(&cert_path, &key_path)?;
+        let cache_socket = TcpListener::bind("127.0.0.1:0").await?;
+        let cache_url = format!("https://{}", cache_socket.local_addr()?);
+        let cache_router = Router::new()
+            .route("/v1/planner-bbserv/3/prserv", get(test_bbserv_upstream))
+            .route("/v1/planner-bbserv/3/hashequiv", get(test_bbserv_upstream));
+        let mut upstream = JoinSet::new();
+        upstream.spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                    incoming = cache_socket.accept() => {
+                        let (stream, _) = incoming.expect("accept test cache connection");
+                        connections.spawn(serve_connection(stream, tls.clone(), cache_router.clone()));
+                    }
+                }
+            }
+        });
+
+        let (mut transfer, inputs, tickets) = setup()?;
+        let state = Arc::get_mut(&mut transfer).unwrap();
+        state.cache = PlannerCacheClient::builder(&cache_url)?
+            .ca_pem(pem.as_bytes())
+            .build_planner()?;
+        state.cache_token = ServiceToken::new(token_path);
+        let socket = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", socket.local_addr()?);
+        let router = transfer.clone().router();
+        let mut downstream = JoinSet::new();
+        downstream.spawn(async { axum::serve(socket, router).await });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let request = |path: &str, ticket: &str| {
+            client
+                .get(format!("{url}/v1/{path}"))
+                .bearer_auth(ticket)
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, BBSERV_UPGRADE)
+        };
+
+        let attempt = transfer.register(
+            ATTEMPT,
+            &tickets,
+            &inputs,
+            None,
+            Duration::from_secs(30),
+            false,
+        )?;
+        for ticket in [
+            tickets.prepare.as_str(),
+            tickets.send.as_str(),
+            &"a".repeat(64),
+        ] {
+            let response = request("prserv", ticket).send().await?;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let response = request("prserv", &tickets.proxy)
+            .header(header::UPGRADE, "unexpected")
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+
+        let mut sessions = Vec::new();
+        for i in 0..BBSERV_CONCURRENCY {
+            let (path, marker) = if i % 2 == 0 {
+                ("prserv", b"prserv".as_slice())
+            } else {
+                ("hashserv", b"hashequiv".as_slice())
+            };
+            let response = request(path, &tickets.proxy).send().await?;
+            assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+            let mut stream = response.upgrade().await?;
+            let mut greeting = vec![0; marker.len()];
+            time::timeout(Duration::from_secs(5), stream.read_exact(&mut greeting)).await??;
+            assert_eq!(greeting, marker);
+            stream.write_all(b"query").await?;
+            let mut echo = [0; 5];
+            time::timeout(Duration::from_secs(5), stream.read_exact(&mut echo)).await??;
+            assert_eq!(&echo, b"query");
+            sessions.push(stream);
+        }
+        for path in ["prserv", "hashserv"] {
+            let response = request(path, &tickets.proxy).send().await?;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+        let mut closed = sessions.pop().unwrap();
+        closed.shutdown().await?;
+        assert_eq!(
+            time::timeout(Duration::from_secs(5), closed.read_u8())
+                .await?
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+        // The TCP EOF can reach the runner just before the relay drops its permit.
+        drop(time::timeout(Duration::from_secs(5), attempt.attempt.sessions.acquire()).await??);
+        let response = request("prserv", &tickets.proxy).send().await?;
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        attempt.revoke();
+        assert_eq!(
+            time::timeout(Duration::from_secs(5), sessions[0].read_u8())
+                .await?
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+        let response = request("prserv", &tickets.proxy).send().await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let tickets = Tickets::generate()?;
+        let expiring = transfer.register(
+            ATTEMPT,
+            &tickets,
+            &inputs,
+            None,
+            Duration::from_secs(2),
+            false,
+        )?;
+        let response = request("prserv", &tickets.proxy).send().await?;
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut stream = response.upgrade().await?;
+        let mut greeting = [0; 6];
+        time::timeout(Duration::from_secs(5), stream.read_exact(&mut greeting)).await??;
+        assert_eq!(&greeting, b"prserv");
+        time::sleep_until(expiring.attempt.deadline).await;
+        assert_eq!(
+            time::timeout(Duration::from_secs(5), stream.read_u8())
+                .await?
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+        let response = request("prserv", &tickets.proxy).send().await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        drop(expiring);
+        upstream.shutdown().await;
+        let tickets = Tickets::generate()?;
+        let unavailable = transfer.register(
+            ATTEMPT,
+            &tickets,
+            &inputs,
+            None,
+            Duration::from_secs(30),
+            false,
+        )?;
+        let response = request("prserv", &tickets.proxy).send().await?;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(unavailable.upstream(), Upstream::Failed);
+        Ok(())
+    }
+
+    async fn test_bbserv_upstream(mut request: Request) -> Response {
+        if !request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .is_some_and(|value| value == "Bearer fixture-cache-token")
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let marker = request.uri().path().rsplit('/').next().unwrap().to_owned();
+        let upgrade = hyper::upgrade::on(&mut request);
+        tokio::spawn(async move {
+            let mut io = TokioIo::new(upgrade.await?);
+            io.write_all(marker.as_bytes()).await?;
+            let mut query = [0; 5];
+            io.read_exact(&mut query).await?;
+            io.write_all(&query).await?;
+            let mut sink = tokio::io::sink();
+            tokio::io::copy(&mut io, &mut sink).await?;
+            io.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        (
+            StatusCode::SWITCHING_PROTOCOLS,
+            [
+                (header::CONNECTION, "upgrade"),
+                (header::UPGRADE, BBSERV_UPGRADE),
+            ],
+        )
+            .into_response()
     }
 
     #[tokio::test]

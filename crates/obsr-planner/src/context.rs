@@ -195,7 +195,12 @@ pub(crate) async fn prepare(
         })).collect::<Vec<_>>(),
         "bitbake_commit": inputs.bitbake.commit,
         "jobs": s.settings.jobs,
-        "cache": {"parse": offline, "sstate": {"unix": "sstate.sock"}, "hashserv": {"unix": "hashserv.sock"}},
+        "cache": {
+            "parse": offline,
+            "sstate": {"unix": "sstate.sock"},
+            "hashserv": {"unix": "hashserv.sock"},
+            "prserv": {"unix": "prserv.sock"},
+        },
     });
     if let Some(core) = &inputs.core_project {
         request["core_project"] = json!(core);

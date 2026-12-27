@@ -238,8 +238,7 @@ function BindingRow({
         <TableCell className="tw:px-3">
           <Button
             type="button"
-            variant="destructive"
-            size="sm"
+            variant="destructive-outline"
             onClick={remove}
             aria-label={`Remove ${roles[role]} from ${kind} ${principal}`}
           >
@@ -335,7 +334,7 @@ function AddBinding({
         >
           Add a direct role
         </legend>
-        <div className="tw:flex tw:flex-wrap tw:items-end tw:gap-3 tw:[&_select]:h-9 tw:[&_select]:w-full tw:[&_select]:rounded-md tw:[&_select]:border tw:[&_select]:border-input tw:[&_select]:bg-background tw:[&_select]:px-2 tw:[&_select]:text-sm tw:[&_select]:text-foreground tw:[&_select]:focus-visible:outline-2 tw:[&_select]:focus-visible:outline-offset-1 tw:[&_select]:focus-visible:outline-focus tw:[&_select]:disabled:opacity-50">
+        <div className="core-toolbar tw:items-end! tw:[&_select]:h-9 tw:[&_select]:w-full tw:[&_select]:rounded-md tw:[&_select]:border tw:[&_select]:border-input tw:[&_select]:bg-background tw:[&_select]:px-2 tw:[&_select]:text-sm tw:[&_select]:text-foreground tw:[&_select]:focus-visible:outline-2 tw:[&_select]:focus-visible:outline-offset-1 tw:[&_select]:focus-visible:outline-focus tw:[&_select]:disabled:opacity-50">
           <div className="tw:grid tw:w-full tw:gap-1.5 tw:sm:w-auto">
             <label className="tw:text-sm tw:font-medium" htmlFor={`${id}-kind`}>
               Assign to

@@ -78,6 +78,8 @@ impl StorageMetrics {
             Some(routes::FULL_SOLV_PATH) => "full_solv",
             Some(routes::PACKAGE_LOG_PATH) => "package_log",
             Some(routes::JOB_LOG_PATH) => "job_log",
+            Some(routes::YOCTO_ARTIFACT_PATH) => "yocto_artifact",
+            Some(routes::YOCTO_LOG_PATH) => "yocto_log",
             Some(routes::GENBUILDREQS_PATH) => "generated_buildreqs",
             Some(path) if path.ends_with(routes::WORKER_BINARY_PATH) => "worker_binary_read",
             Some(path) if path.ends_with(routes::WORKER_UPLOAD_PATH) => "worker_result_upload",

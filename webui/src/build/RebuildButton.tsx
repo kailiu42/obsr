@@ -77,15 +77,7 @@ export function RebuildButton({
       }}
     >
       {canRebuild && (
-        <DialogTrigger
-          render={
-            <Button
-              type="button"
-              variant="outline"
-              className="build-action-outline build-rebuild-trigger"
-            />
-          }
-        >
+        <DialogTrigger render={<Button type="button" variant="outline" />}>
           <RotateCw aria-hidden="true" />
           Trigger Rebuild
         </DialogTrigger>
@@ -167,7 +159,6 @@ export function RebuildButton({
                 <Button
                   type="button"
                   variant="outline"
-                  className="build-action-outline"
                   disabled={details.isFetching}
                   onClick={() => void details.refetch()}
                 >
@@ -186,13 +177,7 @@ export function RebuildButton({
           )}
           <DialogFooter>
             <DialogClose
-              render={
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="build-action-outline"
-                />
-              }
+              render={<Button type="button" variant="outline" />}
               disabled={rebuild.isPending}
             >
               Cancel

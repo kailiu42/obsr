@@ -188,7 +188,7 @@ export function AssignmentEditor<T>({
           {problemMessage(save.error)}
         </div>
       )}
-      <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-3">
+      <div className="core-toolbar">
         <span
           className="tw:text-sm tw:text-muted-foreground tw:empty:sr-only tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
           role="status"
@@ -235,7 +235,7 @@ export function AssignmentEditor<T>({
               ),
             )}
           </fieldset>
-          <div className="tw:flex tw:flex-wrap tw:gap-2">
+          <div className="core-toolbar">
             {mayWrite && (
               <Button
                 type="button"

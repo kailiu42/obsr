@@ -11,6 +11,7 @@ mod workspace;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
+    future::Future,
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
@@ -46,7 +47,7 @@ use crate::{
     cgroup::JobCgroup,
     config::WorkerConfig,
     executor::{self, VmType},
-    slot::{Job, Progress},
+    slot::{Job, Progress, SstateCounts},
 };
 pub(crate) use kvm::MEMORY_OVERHEAD as KVM_MEMORY_OVERHEAD;
 use kvm::{Channels, Kvm};
@@ -55,6 +56,7 @@ use podman::Podman;
 const CACHE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GC_PERIOD: Duration = Duration::from_secs(600);
 const PROGRESS_LINE_BYTES: usize = 4096;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -785,9 +787,19 @@ async fn execute_job(
         let relays = cache::relays(host.cache.clone(), job.cap.clone(), task, &sockets, &spool,
             settings.cache_object_bytes.min(charged.disk_bytes))
             .map_err(|_| "could not open Yocto cache relays")?;
-        let listener = cache::bind(&sockets, "progress")
-            .map_err(|_| "could not open Yocto progress relay")?;
-        let progress = report_progress(listener, &task.units, progress);
+        let progress = progress.and_then(|progress| match cache::bind(&sockets, "progress") {
+            Ok(listener) => Some((listener, progress)),
+            Err(error) => {
+                tracing::debug!(%error, "could not open Yocto progress relay");
+                None
+            }
+        });
+        let progress = async {
+            if let Some((listener, progress)) = progress {
+                report_progress(listener, &task.units, progress).await;
+            }
+            std::future::pending::<()>().await;
+        };
         let channels = backend.channels().map_err(|_| "could not open Yocto guest channels")?;
         let request = request(task, context, grant.jobs, channels.as_ref().map(Channels::cache_ports))
             .map_err(|_| "could not encode Yocto request")?;
@@ -825,7 +837,7 @@ async fn execute_job(
         let finished = tokio::select! {
             biased;
             result = &mut run => result,
-            () = progress => run.await,
+            () = progress => unreachable!("progress relay stays idle when unavailable"),
             () = writes => unreachable!("writeback loop does not terminate"),
         };
         let cleanup = group.cleanup(config.build.kill_grace).await;
@@ -1051,36 +1063,103 @@ struct ProgressLine {
     unit: String,
     completed: u64,
     total: u64,
+    // Malformed optional telemetry must not invalidate otherwise valid progress.
+    #[serde(default, deserialize_with = "progress_counter")]
+    sstate_hits: Option<u64>,
+    #[serde(default, deserialize_with = "progress_counter")]
+    sstate_queries: Option<u64>,
 }
 
-async fn report_progress(listener: UnixListener, units: &[String], progress: Option<Progress>) {
-    let Some(progress) = progress else {
-        return std::future::pending().await;
+fn progress_counter<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_u64())
+}
+
+struct ProgressRelay {
+    progress: Progress,
+    next: Instant,
+    sstate: Option<SstateCounts>,
+    pending: Option<ProgressLine>,
+}
+
+impl ProgressRelay {
+    fn record(&mut self, line: ProgressLine) {
+        let previous = self.sstate;
+        if let (Some(hits), Some(queries)) = (line.sstate_hits, line.sstate_queries)
+            && hits <= queries
+            // Both matches and misses can only accumulate across batches.
+            && previous.is_none_or(|counts| {
+                hits >= counts.hits && queries - hits >= counts.queries - counts.hits
+            })
+        {
+            self.sstate = Some(SstateCounts { hits, queries });
+        }
+        if Instant::now() >= self.next {
+            self.pending = None;
+            self.send(line);
+        } else if previous != self.sstate || self.pending.is_some() {
+            self.pending = Some(line);
+        }
+    }
+
+    fn send(&mut self, line: ProgressLine) {
+        self.next = Instant::now() + PROGRESS_INTERVAL;
+        self.progress
+            .report(&line.unit, line.completed, line.total, self.sstate);
+    }
+
+    async fn while_waiting<T>(&mut self, io: impl Future<Output = T>) -> T {
+        if self.pending.is_some() {
+            tokio::pin!(io);
+            tokio::select! {
+                biased;
+                () = time::sleep_until(self.next) => {
+                    if let Some(line) = self.pending.take() {
+                        self.send(line);
+                    }
+                }
+                result = &mut io => return result,
+            }
+            // Keep the same read and timeout after flushing a pending sample.
+            io.await
+        } else {
+            io.await
+        }
+    }
+}
+
+async fn report_progress(listener: UnixListener, units: &[String], progress: Progress) {
+    let mut relay = ProgressRelay {
+        progress,
+        next: Instant::now(),
+        sstate: None,
+        pending: None,
     };
     let mut bytes = Vec::new();
-    let mut next = Instant::now();
-    while let Ok((stream, _)) = listener.accept().await {
+    while let Ok((stream, _)) = relay.while_waiting(listener.accept()).await {
         let mut reader = BufReader::new(stream);
         loop {
             bytes.clear();
             let mut line = (&mut reader).take(PROGRESS_LINE_BYTES as u64 + 1);
-            let Ok(Ok(size)) =
-                time::timeout(Duration::from_secs(120), line.read_until(b'\n', &mut bytes)).await
+            let Ok(Ok(size)) = relay
+                .while_waiting(time::timeout(
+                    Duration::from_secs(120),
+                    line.read_until(b'\n', &mut bytes),
+                ))
+                .await
             else {
                 break;
             };
             if size == 0 || size > PROGRESS_LINE_BYTES || !bytes.ends_with(b"\n") {
                 break;
             }
-            let now = Instant::now();
-            if now >= next
-                && let Ok(record) = serde_json::from_slice::<ProgressLine>(&bytes)
+            if let Ok(record) = serde_json::from_slice::<ProgressLine>(&bytes)
                 && record.total > 0
                 && record.completed <= record.total
                 && units.contains(&record.unit)
             {
-                next = now + Duration::from_millis(50);
-                progress.report(&record.unit, record.completed, record.total);
+                relay.record(record);
             }
         }
     }
@@ -1090,6 +1169,135 @@ async fn report_progress(listener: UnixListener, units: &[String], progress: Opt
 mod tests {
     use super::*;
     use obsr_proto::worker::v1::{YoctoBitbakeSnapshot, YoctoLayerSnapshot, YoctoMode};
+    use tokio::{io::AsyncWriteExt as _, net::UnixStream};
+
+    #[tokio::test]
+    async fn yocto_progress_flushes_last_snapshot_without_another_task_or_connection() -> Result<()>
+    {
+        let units = ["app".to_owned(), "image".to_owned()];
+        let (progress, _lease, _cancel, mut updates) = crate::slot::test_progress(&units);
+        let dir = tempfile::tempdir()?;
+        let listener = cache::bind(dir.path(), "progress")?;
+        let exchange = async {
+            let mut client = UnixStream::connect(dir.path().join("progress")).await?;
+            client
+                .write_all(
+                    br#"{"unit":"app","completed":0,"total":2}
+{"unit":"image","completed":0,"total":1,"sstate_hits":0,"sstate_queries":0}
+{"unit":"unknown","completed":0,"total":1,"sstate_hits":10,"sstate_queries":10}
+{"unit":"image","completed":2,"total":1,"sstate_hits":10,"sstate_queries":10}
+{"unit":"image","completed":0,"total":1,"sstate_hits":2,"sstate_queries":3}
+"#,
+                )
+                .await?;
+            drop(client);
+            let first = updates
+                .recv()
+                .await
+                .context("missing legacy progress")?
+                .body;
+            assert_eq!(
+                (first.unit.as_str(), first.sstate_hits, first.sstate_queries),
+                ("app", None, None)
+            );
+            let next = updates
+                .recv()
+                .await
+                .context("missing pending snapshot")?
+                .body;
+            assert_eq!(
+                (
+                    next.unit.as_str(),
+                    next.completed,
+                    next.sstate_hits,
+                    next.sstate_queries
+                ),
+                ("image", 0, Some(2), Some(3))
+            );
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::select! {
+            result = time::timeout(Duration::from_secs(2), exchange) => result?,
+            () = report_progress(listener, &units, progress) => anyhow::bail!("progress relay exited"),
+        }
+    }
+
+    #[tokio::test]
+    async fn yocto_progress_preserves_last_valid_counts_and_fences_old_leases() -> Result<()> {
+        let (progress, lease, cancel, mut updates) =
+            crate::slot::test_progress(&["app".to_owned()]);
+        let mut relay = ProgressRelay {
+            progress,
+            next: Instant::now(),
+            sstate: None,
+            pending: None,
+        };
+        let record = |relay: &mut ProgressRelay, optional: &str| -> Result<()> {
+            relay.next = Instant::now();
+            relay.record(serde_json::from_str(&format!(
+                r#"{{"unit":"app","completed":1,"total":2{optional}}}"#
+            ))?);
+            Ok(())
+        };
+
+        record(&mut relay, r#","sstate_hits":0,"sstate_queries":0"#)?;
+        let body = updates.try_recv()?.body;
+        assert_eq!((body.sstate_hits, body.sstate_queries), (Some(0), Some(0)));
+        record(&mut relay, r#","sstate_hits":0,"sstate_queries":6"#)?;
+        let body = updates.try_recv()?.body;
+        assert_eq!((body.sstate_hits, body.sstate_queries), (Some(0), Some(6)));
+        record(&mut relay, r#","sstate_hits":3,"sstate_queries":9"#)?;
+        let mut renewed = lease.send_replace(None).context("missing test lease")?;
+        record(&mut relay, r#","sstate_hits":4,"sstate_queries":10"#)?;
+        let body = updates.try_recv()?.body;
+        assert_eq!(
+            (body.lease_id, body.sstate_hits, body.sstate_queries),
+            (1, Some(3), Some(9))
+        );
+        assert!(updates.try_recv().is_err());
+        renewed.id += 1;
+        lease.send_replace(Some(renewed));
+
+        for optional in [
+            "",
+            r#","sstate_hits":4,"sstate_queries":10"#, // duplicate
+            r#","sstate_hits":3,"sstate_queries":10"#, // regressed hit count
+            r#","sstate_hits":4,"sstate_queries":9"#,  // regressed query count
+            r#","sstate_hits":6,"sstate_queries":11"#, // regressed miss count
+            r#","sstate_hits":11,"sstate_queries":10"#,
+            r#","sstate_hits":4"#,
+            r#","sstate_hits":"5","sstate_queries":11"#,
+            r#","sstate_hits":-1,"sstate_queries":11"#,
+            r#","sstate_hits":4,"sstate_queries":18446744073709551616"#,
+        ] {
+            record(&mut relay, optional)?;
+            let body = updates.try_recv()?.body;
+            assert_eq!(
+                (
+                    body.lease_id,
+                    body.completed,
+                    body.sstate_hits,
+                    body.sstate_queries
+                ),
+                (2, 1, Some(4), Some(10)),
+                "{optional}"
+            );
+        }
+        cancel.send_replace(CancelMode::Kill);
+        record(&mut relay, "")?;
+        assert!(updates.try_recv().is_err());
+        cancel.send_replace(CancelMode::Unspecified);
+        renewed.deadline = Instant::now();
+        lease.send_replace(Some(renewed));
+        record(&mut relay, "")?;
+        assert!(updates.try_recv().is_err());
+        renewed.deadline = Instant::now() + Duration::from_secs(60);
+        renewed.revision = obsr_proto::YOCTO_PROTOCOL_REVISION - 1;
+        lease.send_replace(Some(renewed));
+        record(&mut relay, "")?;
+        assert!(updates.try_recv().is_err());
+        Ok(())
+    }
 
     #[test]
     fn successful_backend_with_failed_cgroup_cleanup_is_log_only_badhost() {

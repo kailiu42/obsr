@@ -936,13 +936,16 @@ pub(crate) fn toleration() -> Value {
 }
 
 fn proxy_startup_probe(retry_seconds: u32, online: bool) -> Value {
+    let egress = if online {
+        " && test -f /obsr/sockets/egress-ready"
+    } else {
+        ""
+    };
     // The default initial delay is zero and the API omits it on round-trip.
     json!({
-        "exec": {"command": ["/bin/sh", "-ec", if online {
-            "test -S /obsr/sockets/sstate.sock && test -S /obsr/sockets/hashserv.sock && test -f /obsr/sockets/egress-ready"
-        } else {
-            "test -S /obsr/sockets/sstate.sock && test -S /obsr/sockets/hashserv.sock"
-        }]},
+        "exec": {"command": ["/bin/sh", "-ec", format!(
+            "test -S /obsr/sockets/sstate.sock && test -S /obsr/sockets/hashserv.sock && test -S /obsr/sockets/prserv.sock{egress}"
+        )]},
         "failureThreshold": retry_seconds,
         "periodSeconds": 1, "timeoutSeconds": 1, "successThreshold": 1,
     })
@@ -1223,6 +1226,36 @@ fn normalize_pod_template(actual: &mut Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_startup_requires_prserv_in_both_modes_and_egress_only_online() -> Result<()> {
+        use std::{fs, os::unix::net::UnixListener, process::Command};
+
+        let temp = tempfile::tempdir()?;
+        let run_probe = |online| {
+            let probe = proxy_startup_probe(90, online);
+            let command = probe["exec"]["command"].as_array().unwrap();
+            Command::new(command[0].as_str().unwrap())
+                .arg(command[1].as_str().unwrap())
+                .arg(command[2].as_str().unwrap().replace("/obsr/sockets/", "./"))
+                .current_dir(temp.path())
+                .status()
+                .map(|status| status.success())
+        };
+        let _sstate = UnixListener::bind(temp.path().join("sstate.sock"))?;
+        let _hashserv = UnixListener::bind(temp.path().join("hashserv.sock"))?;
+        let egress = temp.path().join("egress-ready");
+        fs::write(&egress, [])?;
+        assert!(!run_probe(false)?);
+        assert!(!run_probe(true)?);
+
+        let _prserv = UnixListener::bind(temp.path().join("prserv.sock"))?;
+        assert!(run_probe(true)?);
+        fs::remove_file(egress)?;
+        assert!(run_probe(false)?);
+        assert!(!run_probe(true)?);
+        Ok(())
+    }
 
     #[test]
     fn pack_volume_rounds_up_the_disk_budget_including_headroom() {

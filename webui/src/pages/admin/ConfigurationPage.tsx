@@ -226,13 +226,12 @@ function ConfigurationSettings() {
             {adminProblemMessage(save.error)}
           </p>
           {dirtyGroups.length > 0 && (
-            <div className="tw:flex tw:flex-wrap tw:gap-2">
+            <div className="core-toolbar">
               {dirtyGroups.map(({ id, label }) => (
                 <Button
                   key={id}
                   type="button"
                   variant="outline"
-                  size="sm"
                   onClick={() => {
                     selectGroup(id);
                     tabRefs.current[id]?.focus();
@@ -330,7 +329,7 @@ function ConfigurationSettings() {
           </TabsContent>
         ))}
       </Tabs>
-      <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-3">
+      <div className="core-toolbar">
         <Button type="submit" disabled={!canSave}>
           {save.isPending ? "Saving…" : "Save changes"}
         </Button>

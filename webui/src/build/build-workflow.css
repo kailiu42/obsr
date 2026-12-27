@@ -44,15 +44,6 @@
   border-color: currentColor;
 }
 
-.core-monitor .build-results-heading,
-.core-build-results .build-results-heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-
 .build-results-heading h2,
 .build-refresh-state,
 .core-build-results :is(dl, dd, p),
@@ -194,23 +185,12 @@
   gap: 0.625rem;
 }
 
-.build-rebuild-trigger,
 .core-rebuild-dialog [data-slot="button"],
 .core-build-results [data-slot="button"],
 .core-monitor [data-slot="button"],
 .core-live-log [data-slot="button"],
 .core-source-services [data-slot="button"] {
   min-block-size: var(--target-size);
-}
-
-.build-action-outline {
-  border-color: var(--focus);
-}
-
-.build-action-outline[aria-disabled="true"] {
-  border-style: dashed;
-  color: var(--muted-text);
-  cursor: not-allowed;
 }
 
 .build-rebuild-feedback {

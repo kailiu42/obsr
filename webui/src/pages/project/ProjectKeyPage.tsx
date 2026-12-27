@@ -358,7 +358,7 @@ function ProjectKey({ project }: { project: string }) {
           <h3 className="tw:m-0 tw:text-base tw:font-semibold">
             Manage project key
           </h3>
-          <div className="tw:flex tw:flex-wrap tw:gap-2">
+          <div className="core-toolbar">
             {actions.map((action) => {
               const { label, operation } = confirmation[action];
               if (
@@ -375,7 +375,7 @@ function ProjectKey({ project }: { project: string }) {
                       ? "default"
                       : action === "extend"
                         ? "outline"
-                        : "destructive"
+                        : "destructive-outline"
                   }
                   disabled={writesBlocked}
                   aria-haspopup="dialog"
