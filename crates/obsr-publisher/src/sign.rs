@@ -16,6 +16,8 @@ use obsr_storage_client::sign::{
 use sha2::{Digest as _, Sha256};
 use tokio::{fs, sync::Semaphore, task};
 
+use crate::policy::PolicyKey;
+
 // Decoder work must not occupy signer slots, or vice versa.
 static INDEX_SIGNERS: Semaphore = Semaphore::const_new(4);
 
@@ -229,6 +231,40 @@ pub(crate) async fn yocto(
     .await
 }
 
+pub(crate) async fn feed(
+    signer: &SignClient,
+    project: &ProjectName,
+    key: &PolicyKey,
+    indexes: Vec<(PathBuf, bool)>,
+) -> Result<()> {
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    let prepared = signer
+        .prepare(project.as_str(), SignatureType::Binary, None)
+        .await?;
+    ensure!(
+        prepared.key_id() == key.id
+            && prepared
+                .fingerprint()
+                .eq_ignore_ascii_case(&key.fingerprint),
+        "feed signing key changed"
+    );
+    for (source, rpm) in indexes {
+        // opkg verifies Packages after decompression, including when its
+        // configured source type is src/gz.
+        sign_detached(
+            signer,
+            prepared.clone(),
+            source,
+            if rpm { "asc" } else { "sig" },
+            rpm,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn detached(
     signer: &SignClient,
     project: &ProjectName,
@@ -243,7 +279,7 @@ async fn detached(
         fingerprint: prepared.fingerprint().to_owned(),
     };
     for source in sources {
-        sign_detached(signer, prepared.clone(), source, export_key).await?;
+        sign_detached(signer, prepared.clone(), source, "asc", export_key).await?;
     }
     Ok(identity)
 }
@@ -252,6 +288,7 @@ async fn sign_detached(
     signer: &SignClient,
     prepared: Detached<SigParams>,
     source: PathBuf,
+    extension: &'static str,
     export_key: bool,
 ) -> Result<()> {
     let (source, digest) = task::spawn_blocking(move || -> Result<_> {
@@ -274,7 +311,7 @@ async fn sign_detached(
             &key,
             signature.fingerprint(),
         )?;
-        File::create_new(source.with_added_extension("asc"))?.write_all(armor.as_bytes())?;
+        File::create_new(source.with_added_extension(extension))?.write_all(armor.as_bytes())?;
         if export_key {
             File::create_new(source.with_added_extension("key"))?.write_all(key.as_bytes())?;
         }

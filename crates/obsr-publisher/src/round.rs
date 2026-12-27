@@ -80,7 +80,7 @@ pub struct Staged {
 
 enum Generator {
     Packages(Box<Metadata>, RepoFormat),
-    Yocto(yocto::Publication),
+    Yocto(yocto::StagedPublication),
 }
 
 /// Repository metadata is ready for detached signing.
@@ -214,13 +214,10 @@ impl Snapshot<Staged> {
             Generator::Packages(metadata, format) => {
                 metadata.write(&tree, format, createrepo).await?
             }
-            Generator::Yocto(publication) => {
-                let paths = task::spawn_blocking(move || publication.write(&tree)).await??;
-                (
-                    self.round.fence.project().clone(),
-                    SigningTargets::Yocto(paths),
-                )
-            }
+            Generator::Yocto(publication) => (
+                self.round.fence.project().clone(),
+                SigningTargets::Yocto(publication.meta(tree).await?, createrepo.to_owned()),
+            ),
         };
         Ok(Snapshot {
             round: self.round,
@@ -260,9 +257,16 @@ impl Snapshot<MetaReady> {
             SigningTargets::Apk(key, paths) => sign::apk(signer, &project, key, paths)
                 .await
                 .context("signing APK indexes")?,
-            SigningTargets::Yocto(paths) => sign::yocto(signer, &project, &tree, paths)
+            SigningTargets::Yocto(publication, createrepo) => publication
+                .sign(
+                    &directory,
+                    &project,
+                    expected.context("missing Yocto signing policy")?,
+                    signer,
+                    &createrepo,
+                )
                 .await
-                .context("signing Yocto checksums")?,
+                .context("signing Yocto publication")?,
         };
         if let Some(expected) = expected {
             ensure!(

@@ -275,16 +275,16 @@ impl Dispatch<'_> {
                 // blocked by terminal failures or skipped prerequisites.
                 if state.state != RepoStateCode::from("unresolvable") {
                     state.state = RepoStateCode::Finished;
-                    publication::checkpoint(
-                        &mut tx,
-                        self.target,
-                        installed,
-                        context_id,
-                        plan,
-                        &mut state,
-                    )
-                    .await?;
                 }
+                publication::checkpoint(
+                    &mut tx,
+                    self.target,
+                    installed,
+                    context_id,
+                    plan,
+                    &mut state,
+                )
+                .await?;
                 next
             }
             Write::Fetch(_) => {

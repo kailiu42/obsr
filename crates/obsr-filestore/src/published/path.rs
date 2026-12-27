@@ -24,7 +24,7 @@ pub enum PublishedFormat {
     Arch,
     /// Alpine packages with apk metadata.
     Apk,
-    /// Yocto deployment artifacts beneath their producing units.
+    /// Yocto deployment artifacts and native package feeds.
     Yocto,
 }
 
@@ -49,21 +49,18 @@ pub enum PublishedKind {
     Package,
     /// A source or debug payload subject to source access controls.
     SourceOrDebug,
-    /// A detached signature accompanying a package.
+    /// A detached signature accompanying a package or index.
     Signature,
-    /// A Yocto deployment file without a package role.
+    /// A Yocto deployment or feed metadata file without a package role.
     YoctoArtifact,
 }
 
-/// An artifact's canonical path relative to the served tree.
-///
-/// Only allowlisted build artifacts can be linked here; generators write their
-/// index, signature and key files separately.
+/// An artifact or metadata file's canonical path relative to the served tree.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PublishedPath {
     path: String,
     slash: usize,
-    build_start: usize,
+    build_start: Option<usize>,
     format: PublishedFormat,
     kind: PublishedKind,
     build_filename: Option<String>,
@@ -191,7 +188,7 @@ impl PublishedPath {
         Ok(Self {
             path: format!("{directory}/{filename}"),
             slash: directory.len(),
-            build_start: directory.len() + 1,
+            build_start: Some(directory.len() + 1),
             format,
             kind,
             build_filename: None,
@@ -213,6 +210,58 @@ impl PublishedPath {
     /// exceeding 1024 bytes or 32 components.
     pub fn yocto(arch: &Arch, unit: &MultibuildName, relative: &str) -> Result<Self, StoreError> {
         Self::yocto_path(arch, unit, relative, None)
+    }
+
+    /// Constructs `<arch>/feed/<package_arch>/<relative>` for a native Yocto feed.
+    ///
+    /// Only flat RPM and IPK packages, opkg indexes and signatures, and metadata
+    /// beneath `repodata/` are allowed. A feed path does not imply a build location.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsafe architectures, unrecognized files, and noncanonical or
+    /// oversized relative paths.
+    pub fn yocto_feed(arch: &Arch, package_arch: &str, relative: &str) -> Result<Self, StoreError> {
+        let arch = arch.as_str();
+        if !valid_yocto_arch(arch)
+            || !valid_component(package_arch)
+            || !package_arch
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !package_arch.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
+            })
+            || !valid_yocto_relative(relative)
+            || relative
+                .split('/')
+                .any(|component| component.starts_with('.'))
+        {
+            return Err(StoreError::InvalidPath);
+        }
+        let kind = match relative.split_once('/') {
+            Some(("repodata", "repomd.xml.asc")) => PublishedKind::Signature,
+            Some(("repodata", _)) => PublishedKind::YoctoArtifact,
+            Some(_) => return Err(StoreError::InvalidPath),
+            None => match relative {
+                "Packages" | "Packages.gz" => PublishedKind::YoctoArtifact,
+                "Packages.sig" => PublishedKind::Signature,
+                _ if relative.ends_with(".rpm") || relative.ends_with(".ipk") => {
+                    PublishedKind::Package
+                }
+                _ => return Err(StoreError::InvalidPath),
+            },
+        };
+        let path = format!("{arch}/feed/{package_arch}/{relative}");
+        let slash = path.len() - relative.rsplit('/').next().unwrap_or(relative).len() - 1;
+        Ok(Self {
+            path,
+            slash,
+            build_start: None,
+            format: PublishedFormat::Yocto,
+            kind,
+            build_filename: None,
+        })
     }
 
     /// Constructs an attempt-specific destination for a retained Yocto artifact.
@@ -242,9 +291,7 @@ impl PublishedPath {
         retained: Option<(JobId, Attempt)>,
     ) -> Result<Self, StoreError> {
         let arch = arch.as_str();
-        if !valid_component(arch)
-            || arch == PUBLISHED
-            || arch.chars().any(char::is_control)
+        if !valid_yocto_arch(arch)
             || !valid_component(unit.as_str())
             || Self::yocto_unit_reserved(unit)
             || !valid_yocto_relative(relative)
@@ -262,7 +309,7 @@ impl PublishedPath {
         Ok(Self {
             path,
             slash,
-            build_start,
+            build_start: Some(build_start),
             format: PublishedFormat::Yocto,
             kind: PublishedKind::YoctoArtifact,
             build_filename: None,
@@ -305,14 +352,14 @@ impl PublishedPath {
         &self.path[self.slash + 1..]
     }
 
-    pub(super) fn build_location(&self) -> (Option<&str>, &str) {
-        let parent =
-            (self.build_start < self.slash).then(|| &self.path[self.build_start..self.slash]);
+    pub(super) fn build_location(&self) -> Result<(Option<&str>, &str), StoreError> {
+        let start = self.build_start.ok_or(StoreError::InvalidPath)?;
+        let parent = (start < self.slash).then(|| &self.path[start..self.slash]);
         let name = self
             .build_filename
             .as_deref()
             .unwrap_or_else(|| self.filename());
-        (parent, name)
+        Ok((parent, name))
     }
 
     /// Returns the format that permits this destination.
@@ -336,6 +383,19 @@ impl fmt::Display for PublishedPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+fn valid_yocto_arch(arch: &str) -> bool {
+    valid_component(arch) && arch != PUBLISHED && !arch.chars().any(char::is_control)
+}
+
+pub(super) fn yocto_build_location(relative: &str) -> Result<(Option<&str>, &str), StoreError> {
+    if !valid_yocto_relative(relative) {
+        return Err(StoreError::InvalidPath);
+    }
+    Ok(relative
+        .rsplit_once('/')
+        .map_or((None, relative), |(parent, name)| (Some(parent), name)))
 }
 
 fn valid_yocto_relative(path: &str) -> bool {

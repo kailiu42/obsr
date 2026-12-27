@@ -18,7 +18,7 @@ use obsr_db::{
 };
 use obsr_model::{
     scm::CommitSha,
-    yocto::{YoctoConfig, YoctoRelease, YoctoRole, YoctoSchemaVersion},
+    yocto::{YoctoConfig, YoctoFeed, YoctoFeedFormat, YoctoRelease, YoctoRole, YoctoSchemaVersion},
 };
 use obsr_yocto::context::{BitbakeInput, ContextInputs, LayerInput, layer_mount};
 use sqlx::PgConnection;
@@ -146,11 +146,24 @@ pub(super) async fn load(
         layers,
         machine: repository.machine,
         distro: config.distro,
-        local_conf: config.conf.unwrap_or_default(),
+        local_conf: local_conf(config.conf.unwrap_or_default(), config.feed),
         targets: config.targets,
         revisions: Default::default(),
         config_rev: revision.rev,
     }))
+}
+
+fn local_conf(mut conf: String, feed: Option<YoctoFeed>) -> String {
+    if let Some(feed) = feed.filter(|feed| feed.enabled) {
+        if !conf.is_empty() && !conf.ends_with('\n') {
+            conf.push('\n');
+        }
+        conf.push_str(match feed.format {
+            YoctoFeedFormat::Rpm => "PACKAGE_CLASSES = \"package_rpm\"\n",
+            YoctoFeedFormat::Ipk => "PACKAGE_CLASSES = \"package_ipk\"\n",
+        });
+    }
+    conf
 }
 
 async fn source_snapshot(

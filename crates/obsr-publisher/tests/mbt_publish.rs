@@ -179,6 +179,61 @@ async fn incomplete_projection_preserves_the_served_snapshot() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn delayed_flip_cannot_restore_withdrawn_input() -> Result<()> {
+    // Replay the pointer/withdrawal sequence of M2's feed batch witness with
+    // actual generic RPM inputs. Yocto closure selection and feed files are
+    // exercised by publish_round, not simulated as RPM files in this driver.
+    let mut trace = Trace::start().await?;
+    trace.apply_steps(1, 1, &["EnvImport"]).await?;
+    trace.apply_steps(1, 1, SEAL_ROUND).await?;
+    trace.apply_steps(1, 1, &["Switch", "Flip", "Ack"]).await?;
+    let old = trace.project().await?;
+
+    trace.apply_steps(1, 2, &["EnvImport"]).await?;
+    trace.apply_steps(1, 1, SEAL_ROUND).await?;
+    trace.apply_steps(1, 1, &["Switch", "LockLoss"]).await?;
+    trace.apply_steps(2, 1, &["Acquire", "RecoverPub"]).await?;
+    let advanced = trace.project().await?;
+    ensure!(
+        advanced.current > old.current
+            && advanced.current == advanced.pg
+            && advanced
+                .snapshots
+                .get(&advanced.current)
+                .is_some_and(|dir| {
+                    dir.inputs == BTreeSet::from([1, 2]) && dir.withdrawals.is_empty()
+                }),
+        "new input did not publish alongside the retained input: {advanced:?}"
+    );
+
+    trace.apply_steps(2, 1, &["Withdraw"]).await?;
+    trace
+        .apply_steps(2, 1, &["Begin", "Stage", "Meta", "SignMeta", "Seal"])
+        .await?;
+    trace.apply_steps(2, 1, &["Switch", "Flip", "Ack"]).await?;
+    let removed = trace.project().await?;
+    ensure!(
+        removed.current > advanced.current
+            && removed.current == removed.pg
+            && removed.pg_applied == BTreeSet::from([1])
+            && removed.snapshots.get(&removed.current).is_some_and(|dir| {
+                dir.inputs == BTreeSet::from([1, 2]) && dir.withdrawals == BTreeSet::from([1])
+            })
+            && !removed.pending,
+        "withdrawal did not remove just the captured input: {removed:?}"
+    );
+
+    trace.apply_steps(1, 1, &["Flip"]).await?;
+    let delayed = trace.project().await?;
+    ensure!(
+        delayed.pg == removed.pg && delayed.current == removed.current,
+        "delayed flip restored the withdrawn input: {delayed:?}"
+    );
+    trace.fixture.close().await;
+    Ok(())
+}
+
 struct Replay<'run> {
     runtime: Runtime,
     trace: Option<Trace>,
