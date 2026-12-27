@@ -90,7 +90,7 @@ async fn enqueue_locked(
         return Err(BuildError::Conflict);
     }
     let (digest, generation): (String, i64) = sqlx::query_as(
-        "UPDATE yocto_plans AS plan SET dispatched = true
+        "UPDATE yocto_plans AS plan SET dispatched = true, dispatched_job_count = $4
          FROM yocto_targets AS target
          WHERE target.repository_id = $1 AND target.arch = $2
            AND plan.id = target.current_plan_id AND plan.id = $3
@@ -101,6 +101,7 @@ async fn enqueue_locked(
     .bind(target.repository_id)
     .bind(target.arch.as_str())
     .bind(spec.plan_id)
+    .bind(i64::try_from(jobs.len()).map_err(|_| BuildError::InvalidInput)?)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(BuildError::Conflict)?;
@@ -199,7 +200,7 @@ impl YoctoResultState {
         }
     }
 
-    fn parse(status: &str) -> Result<Self, BuildError> {
+    pub(super) fn parse(status: &str) -> Result<Self, BuildError> {
         match status {
             "succeeded" => Ok(Self::Succeeded),
             "finished" => Ok(Self::Finished),

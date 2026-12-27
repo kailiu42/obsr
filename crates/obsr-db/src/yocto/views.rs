@@ -1,15 +1,24 @@
-//! Read-only views of Yocto planning state.
+//! Read-only views of Yocto planning, execution, and adopted results.
 //!
 //! Each query observes one database snapshot. To compose reads (including
 //! authorization, plan selection, and unit pages) against the same snapshot,
 //! pass a connection in a `REPEATABLE READ READ ONLY` transaction. Resolve and
-//! authorize the requested project and referenced layers before exposing data.
+//! authorize the requested project and referenced sources before exposing data.
 
 mod consumers;
+mod history;
 mod units;
+mod waves;
 
 pub use consumers::{ConsumerCursor, ConsumerMatch, LayerConsumer, layer_consumers};
+pub use history::{
+    HistoryCursor, HistoryProvenance, HistorySource, HistorySources, UnitHistoryRow, unit_history,
+};
 pub use units::{RootGroup, UnitDetail, UnitFilter, UnitRow, root_groups, unit, units};
+pub use waves::{
+    JobUnitFilter, JobUnitRow, PlanWave, WaveAdoptionCounts, WaveCursor, WaveFilter, WaveJobFilter,
+    WaveJobRow, WaveJobs, WaveRetention, job_units, plan_waves, wave_jobs,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
