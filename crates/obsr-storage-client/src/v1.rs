@@ -404,6 +404,15 @@ pub enum LogSelect {
     LastSucceeded,
 }
 
+/// Identifies the attempt holding a Yocto unit's published success view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YoctoPublishedSuccess {
+    /// Durable job identity for looking up the original provenance.
+    pub job_id: JobId,
+    /// Exact published attempt, including attempts adopted by promotion.
+    pub attempt: Attempt,
+}
+
 /// Identifies one imported Yocto build attempt on its repository shard.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct YoctoDownloadKey {
