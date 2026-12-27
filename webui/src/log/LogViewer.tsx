@@ -8,13 +8,12 @@ import {
   Play,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Schema } from "../api/client";
 import { logUrl, type LogTarget } from "../api/queries/logs";
 import { getBuildStatus } from "../build/status";
 import { Button } from "../components/ui/button";
 import { logLine, maxLogErrors, type LogBuffer } from "./logBuffer";
 import { highlightLogLine } from "./logHighlight";
-import { useLiveLog } from "./useLiveLog";
+import type { LiveLog } from "./useLiveLog";
 import "../build/build-workflow.css";
 
 const lineHeight = 22;
@@ -40,12 +39,11 @@ function renderLine(line: string, highlight: boolean) {
 
 export function LogViewer({
   target,
-  snapshot,
+  log: { buffer, job, mode, error },
 }: {
   target: LogTarget;
-  snapshot: Schema["BuildLog"];
+  log: LiveLog;
 }) {
-  const { buffer, job, mode, error } = useLiveLog(target, snapshot);
   const updating =
     mode === "live" || mode === "polling" || mode === "catching-up";
   const [following, setFollowing] = useState(true);

@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import type { ComponentProps, ReactNode } from "react";
 import type { Schema } from "../api/client";
 import { Card } from "../components/ui/card";
+import { BuildControls } from "./BuildControls";
 import { BuildLogBadge, BuildStatusBadge } from "./BuildStatusBadge";
 import { ResultsHeading } from "./ResultsHeading";
 import { buildCodes, getBuildStatus, isBuildCode } from "./status";
@@ -67,7 +68,7 @@ function ResultsPanel({
               {targets.map((target, column) => (
                 <div
                   className="build-target"
-                  key={`${target.repository}/${target.arch}`}
+                  key={JSON.stringify([target.repository, target.arch])}
                 >
                   <dt>
                     {target.repository} / {target.arch}
@@ -113,13 +114,17 @@ export function ProjectBuildResults({
 export function BuildResultsBox({
   project,
   pkg,
+  canWrite,
 }: {
   project: string;
   pkg: string;
+  canWrite: boolean;
 }) {
   const stream = useResultsStream(project, pkg);
   const { data: results } = stream;
-  const row = "rows" in results ? results.rows[0] : undefined;
+  const index = "rowIndex" in results ? results.rowIndex.get(pkg) : undefined;
+  const row =
+    "rows" in results && index !== undefined ? results.rows[index] : undefined;
   return (
     <ResultsPanel
       stream={stream}
@@ -154,6 +159,14 @@ export function BuildResultsBox({
           >
             Resources
           </Link>
+          <BuildControls
+            project={project}
+            packageName={pkg}
+            target={{ repository: target.repository, arch: target.arch }}
+            canWrite={canWrite}
+            running={row?.codes[column] === "building"}
+            wipe
+          />
         </>
       )}
     />
