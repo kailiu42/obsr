@@ -13,6 +13,7 @@ pub(crate) enum Hint {
     Exhausted(Arch),
     Cancel(JobId),
     Sysrq(SysrqHint),
+    BadhostCleared(String),
     Resync,
 }
 
@@ -31,6 +32,7 @@ fn parse(payload: &str) -> Option<Notice<'_>> {
             Hint::Cancel(JobId::new(id))
         }
         "sysrq" => Hint::Sysrq(payload.parse().ok()?),
+        "badhost-cleared" if !value.is_empty() => Hint::BadhostCleared(value.to_owned()),
         "worker" => {
             let (worker, session) = value.rsplit_once(':')?;
             if worker.is_empty() {

@@ -35,6 +35,7 @@ fn record_count(pool: &str, result: &'static str, count: u64) {
 pub(crate) async fn create(
     g: &Gateway,
     worker: &WorkerHello,
+    worker_incarnation: Option<&str>,
     job: JobId,
     free: ResourceVector,
     capacity: ResourceVector,
@@ -78,6 +79,7 @@ pub(crate) async fn create(
         &mut tx,
         &ReservationRequest {
             worker_id: &worker.worker_id,
+            worker_incarnation,
             job_id: job,
             reserved: demand,
             starts_at,

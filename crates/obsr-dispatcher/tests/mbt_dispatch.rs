@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobState, CancelMode, FailureStage, JobAttempt, JobLease,
-    PgBuildJobQueue, PgBuildJobs,
+    BuildAssignment, BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, FailureStage,
+    JobAttempt, JobLease, PgBuildJobQueue, PgBuildJobs,
 };
 use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerRepository};
 use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, sizing_pools, telemetry};
@@ -67,6 +67,9 @@ fn dispatch_regressions() -> Result<()> {
         ("supersedeInit", 7),
         ("reapCancelledInit", 8),
         ("resourceRetryInit", 13),
+        ("badhostClearInit", 15),
+        ("badhostRestartInit", 12),
+        ("badhostLateInit", 7),
     ] {
         replay("dispatch_mbt_regress", init, 1, steps, "0x1".into())?;
     }
@@ -156,6 +159,9 @@ impl Driver for Replay<'_> {
                 | "supersedeInit"
                 | "reapCancelledInit"
                 | "resourceRetryInit"
+                | "badhostClearInit"
+                | "badhostRestartInit"
+                | "badhostLateInit"
         );
         if init {
             self.history.clear();
@@ -342,6 +348,9 @@ struct Assignment {
 struct Worker {
     route: usize,
     generation: u64,
+    incarnation: u64,
+    advertised_incarnation: Option<String>,
+    session_id: String,
     connection: Option<FakeWorker>,
 }
 
@@ -458,7 +467,7 @@ impl Trace {
             redis,
         };
         for w in 1..=WORKERS.len() {
-            trace.connect(w, w, None).await?;
+            trace.connect(w, w, None, true).await?;
         }
         Ok(trace)
     }
@@ -511,8 +520,13 @@ impl Trace {
             ImportFail(j: usize) => self.settle(j, Settle::ImportFail).await?,
             WorkerCrash(w: usize) => self.crash(w),
             SessionDrop(w: usize) => { self.workers[w - 1].connection = None; }
-            ReplayConnect(w: usize, d: usize) => self.connect(w, d, None).await?,
+            ReplayConnect(w: usize, d: usize, explicit: bool) => {
+                self.connect(w, d, None, explicit).await?;
+            }
             Reconnect(j: usize) => self.resume(j).await?,
+            ClearBadhost(w: usize) => self.clear_badhost(w).await?,
+            ReplayCheckBlocked(w: usize) => self.check_badhost_blocked(w).await?,
+            ReplayStaleClaim(w: usize) => self.check_stale_claim(w).await?,
             LeaderFailover => self.failover().await?,
             RedisLoss => self.live.store.lose(),
             RedisRecover => self.live.store.recover(),
@@ -675,12 +689,20 @@ impl Trace {
             .context("worker session closed")
     }
 
-    async fn connect(&mut self, w: usize, route: usize, resume: Option<JobLease>) -> Result<()> {
+    async fn connect(
+        &mut self,
+        w: usize,
+        route: usize,
+        resume: Option<JobLease>,
+        explicit: bool,
+    ) -> Result<()> {
         let worker = &mut self.workers[w - 1];
         worker.connection = None;
         let mut hello = testing::hello(WORKERS[w - 1], 1);
         hello.pool = POOL.into();
         hello.protocol_revision = RESOURCE_PROTOCOL;
+        hello.incarnation = explicit.then(|| format!("mbt-process-{}", worker.incarnation));
+        let advertised_incarnation = hello.incarnation.clone();
         // Kata meets the default VM policy and can report executor OOM kills.
         hello.sandbox = "kata".into();
         hello.execution_class = v1::ExecutionClass::Kata.into();
@@ -695,14 +717,17 @@ impl Trace {
         let mut client = self.replicas[route - 1].server.client();
         let mut connection =
             FakeWorker::connect(&mut client, testing::WORKER_BEARER, hello).await?;
+        let Some(ToWorker::Welcome(welcome)) = timeout(STEP_TIMEOUT, connection.recv()).await??
+        else {
+            bail!("worker {w} did not receive Welcome");
+        };
         ensure!(
-            matches!(
-                timeout(STEP_TIMEOUT, connection.recv()).await??,
-                Some(ToWorker::Welcome(welcome)) if welcome.protocol_revision == RESOURCE_PROTOCOL
-            ),
-            "worker {w} did not receive Welcome"
+            welcome.protocol_revision == RESOURCE_PROTOCOL,
+            "unexpected worker protocol revision"
         );
         worker.connection = Some(connection);
+        worker.session_id = welcome.session_id;
+        worker.advertised_incarnation = advertised_incarnation;
         worker.generation += 1;
         worker.route = route;
         Ok(())
@@ -740,8 +765,14 @@ impl Trace {
         let old = self.assignment(j)?;
         let w = old.token.worker;
         let old_lease = old.lease;
-        self.connect(w, self.workers[w - 1].route, Some(old_lease))
-            .await?;
+        let worker = &self.workers[w - 1];
+        self.connect(
+            w,
+            worker.route,
+            Some(old_lease),
+            worker.advertised_incarnation.is_some(),
+        )
+        .await?;
         loop {
             match self.recv(w).await? {
                 ToWorker::Drain(_) => {}
@@ -1026,8 +1057,66 @@ impl Trace {
         Ok(())
     }
 
+    async fn clear_badhost(&self, w: usize) -> Result<()> {
+        let mut tx = self.pg.db().pool().begin().await?;
+        ensure!(
+            PgWorkers
+                .clear_badhost(&mut tx, WORKERS[w - 1])
+                .await?
+                .is_some(),
+            "cannot clear badhost for an unregistered worker"
+        );
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn check_badhost_blocked(&self, w: usize) -> Result<()> {
+        let incarnation = self.workers[w - 1].advertised_incarnation.clone();
+        // The trace has one scheduled job. Probe the real queue instead of
+        // waiting on a stream that has no negative assignment response.
+        ensure!(
+            self.probe_claim(w, incarnation).await?.is_empty(),
+            "badhost worker {w} could still claim the job"
+        );
+        Ok(())
+    }
+
+    async fn check_stale_claim(&self, w: usize) -> Result<()> {
+        let prior = self.workers[w - 1]
+            .incarnation
+            .checked_sub(1)
+            .context("worker has not restarted")?;
+        ensure!(
+            matches!(
+                self.probe_claim(w, Some(format!("mbt-process-{prior}")))
+                    .await,
+                Err(BuildError::Fenced)
+            ),
+            "stale worker incarnation was not fenced"
+        );
+        Ok(())
+    }
+
+    async fn probe_claim(
+        &self,
+        w: usize,
+        incarnation: Option<String>,
+    ) -> Result<Vec<Claim<BuildAssignment>>, BuildError> {
+        let selector = BuildJobSelector {
+            arch: self.fixture.target.arch.clone(),
+            host_arch: self.fixture.target.arch.clone(),
+            session_id: self.workers[w - 1].session_id.clone(),
+            worker_incarnation: incarnation,
+        };
+        PgBuildJobQueue::new(self.pg.db())
+            .claim(&selector, 1, LEASE, WORKERS[w - 1])
+            .await
+    }
+
     fn crash(&mut self, w: usize) {
-        self.workers[w - 1].connection = None;
+        let worker = &mut self.workers[w - 1];
+        worker.connection = None;
+        worker.incarnation += 1;
         for job in self.jobs.values_mut() {
             if job
                 .last_lease

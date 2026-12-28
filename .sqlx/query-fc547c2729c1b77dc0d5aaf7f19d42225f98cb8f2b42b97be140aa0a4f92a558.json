@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, attempt, package_name, state, srcmd5, job_name, cancel_mode, worker_id,\n                ready_at, result, CASE WHEN state = 'scheduled' THEN wait_reason END AS wait_reason\n         FROM build_jobs\n         WHERE repository_id = $1 AND arch = $2 AND kind = 'package'\n           AND state IN ('scheduled', 'dispatched', 'building', 'signing', 'finished')\n         ORDER BY package_name, id",
+  "query": "SELECT id, attempt, package_name, state, srcmd5, job_name, cancel_mode, worker_id,\n                ready_at, result, CASE WHEN state = 'scheduled' THEN wait_reason END AS wait_reason,\n                CASE WHEN state = 'scheduled' AND badhost_wait_workers IS NOT NULL\n                     THEN badhost_wait_seconds(\n                         badhosts, badhost_generations, badhost_wait_workers, badhost_wait_checked_at\n                     ) END AS badhost_wait_seconds\n         FROM build_jobs\n         WHERE repository_id = $1 AND arch = $2 AND kind = 'package'\n           AND state IN ('scheduled', 'dispatched', 'building', 'signing', 'finished')\n         ORDER BY package_name, id",
   "describe": {
     "columns": [
       {
@@ -118,6 +118,12 @@
         "name": "wait_reason",
         "type_info": "Text",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "badhost_wait_seconds",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -137,8 +143,9 @@
       true,
       false,
       true,
+      null,
       null
     ]
   },
-  "hash": "a29940694a74195540a07420ae9213606865dec81b862270261874020068a06b"
+  "hash": "fc547c2729c1b77dc0d5aaf7f19d42225f98cb8f2b42b97be140aa0a4f92a558"
 }

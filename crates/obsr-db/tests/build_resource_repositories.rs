@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use obsr_db::build::reservations::{self, ReservationRequest, WorkerReservation};
+use obsr_db::build::workers::PgWorkers;
 use obsr_db::build::{BuildError, ReaperEpoch, Target, policies, profiles, telemetry};
 use obsr_db::leader::LeaderElector;
 use obsr_db::testing::TestDb;
@@ -1214,6 +1215,7 @@ async fn reservation_request<'a>(
         .expect("read database time");
     ReservationRequest {
         worker_id,
+        worker_incarnation: None,
         job_id,
         reserved: ResourceVector {
             cpu_millis: 2000,
@@ -1666,7 +1668,7 @@ async fn reservations_reject_badhosts_exhausted_attempts_and_unsupported_archite
     let unsupported = seed_reservation_job(&fixture, "unsupported", "s390x").await;
     sqlx::query(
         "UPDATE build_jobs SET badhosts = jsonb_build_object(
-             'worker', statement_timestamp() + interval '1 hour') WHERE id = $1",
+             'worker', statement_timestamp() + interval '24 hours') WHERE id = $1",
     )
     .bind(penalized.get())
     .execute(pool)
@@ -1705,6 +1707,33 @@ async fn reservations_reject_badhosts_exhausted_attempts_and_unsupported_archite
     .execute(pool)
     .await
     .expect("expire worker's badhost penalty");
-    hold_reservation(pool, &request).await;
+    let mut tx = pool.begin().await.expect("begin replacement registration");
+    PgWorkers
+        .register_incarnation(&mut tx, "worker", Some("current-process"))
+        .await
+        .expect("register the worker's current incarnation");
+    tx.commit().await.expect("publish the registration");
+    let mut tx = pool.begin().await.expect("begin stale reservation");
+    assert!(
+        reservations::reserve(
+            &mut tx,
+            &ReservationRequest {
+                worker_incarnation: Some("old-process"),
+                ..request
+            },
+        )
+        .await
+        .expect("check reservation by a stale process")
+        .is_none()
+    );
+    tx.commit().await.expect("end stale reservation");
+    hold_reservation(
+        pool,
+        &ReservationRequest {
+            worker_incarnation: Some("current-process"),
+            ..request
+        },
+    )
+    .await;
     fixture.test.close().await;
 }

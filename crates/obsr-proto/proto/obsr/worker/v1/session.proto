@@ -51,6 +51,9 @@ message Hello {
   ExecutionClass execution_class = 16;
   // "yocto" advertises support for the Yocto messages at revision 3 or later.
   repeated string capabilities = 17;
+  // Opaque process ID, unchanged on reconnect and replaced on process restart.
+  // If present, use 1–128 UTF-8 bytes without NUL. Legacy workers omit it.
+  optional string incarnation = 18;
 }
 
 // Unspecified and unrecognized values do not satisfy VM or KVM isolation.

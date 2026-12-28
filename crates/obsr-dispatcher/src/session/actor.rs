@@ -182,6 +182,13 @@ impl Connection {
                 BuildError::InvalidInput => Status::invalid_argument("invalid worker registration"),
                 other => unavailable(other),
             })?;
+        PgWorkers
+            .register_incarnation(&mut tx, &profile.worker_id, hello.incarnation.as_deref())
+            .await
+            .map_err(|error| match error {
+                BuildError::InvalidInput => Status::invalid_argument("invalid worker incarnation"),
+                other => unavailable(other),
+            })?;
         let worker = PgWorkers
             .get(&mut tx, &profile.worker_id)
             .await
@@ -227,7 +234,13 @@ impl Connection {
         )
         .await?;
 
-        let claims = SessionClaims::new(gateway, profile.clone(), &session_id, self.claim_until);
+        let claims = SessionClaims::new(
+            gateway,
+            profile.clone(),
+            &session_id,
+            hello.incarnation,
+            self.claim_until,
+        );
         let mut actor = Actor {
             gateway,
             outbox,
@@ -511,6 +524,11 @@ impl Actor<'_> {
                     Ok(Hint::Job(arch)) => {
                         if self.claims.supports(&arch) {
                             self.claims.wake();
+                        }
+                    }
+                    Ok(Hint::BadhostCleared(worker_id)) => {
+                        if worker_id == self.profile.worker_id {
+                            self.claims.restart_scan();
                         }
                     }
                     Ok(Hint::Exhausted(_)) => {}

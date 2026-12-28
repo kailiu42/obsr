@@ -13,7 +13,9 @@ use obsr_db::build::meta::{
 use obsr_db::build::prpa_state::{
     PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
 };
+use obsr_db::build::scheduling::WaitDiagnostic;
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository};
+use obsr_db::build::workers::PgWorkers;
 use obsr_db::events::EventConsumer;
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
@@ -1291,6 +1293,115 @@ async fn sysrq_hints(fixture: &Fixture, dispatch: &mut impl Subscription) -> Res
 }
 
 #[tokio::test]
+async fn status_reports_badhost_countdown_without_identifying_workers() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Building,
+            None,
+            false,
+            [(&fixture.package, PackageCode::Scheduled, None)],
+        )
+        .await?;
+    let id = leader.enqueue(&fixture, &fixture.package, false, 1).await?;
+    let db = fixture.db.db();
+    let pool = db.pool();
+    sqlx::query(
+        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
+                              host_labels, worker_version, protocol_revision, slots,
+                              badhost_generation)
+         VALUES ('early-host', 'worker', 'pool', $1, ARRAY[$1::text], 'kvm', '{}', 'test', 2, 4, 3),
+                ('later-host', 'worker', 'pool', $1, ARRAY[$1::text], 'kvm', '{}', 'test', 2, 4, 0)",
+    )
+    .bind(fixture.target.arch.as_str())
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE build_jobs SET badhosts = jsonb_build_object(
+             'early-host', statement_timestamp() + interval '123.25 seconds',
+             'later-host', statement_timestamp() + interval '4 minutes'
+         ), badhost_generations = '{\"early-host\":3,\"later-host\":0}' WHERE id = $1",
+    )
+    .bind(id.get())
+    .execute(pool)
+    .await?;
+
+    let reaper = LeaderElector::new(db)
+        .acquire(ReaperEpoch::ELECTION_NAME, "build-facade-badhost")
+        .await?
+        .context("fixture reaper leadership")?;
+    let fence = ReaperEpoch {
+        epoch: reaper.epoch(),
+    };
+    let queue = PgBuildJobQueue::new(db);
+    let query = ResultQuery::new(fixture.prpa.project().clone());
+    for invalidate in [
+        "UPDATE build_jobs SET badhost_wait_checked_at = statement_timestamp() - interval '31 seconds' WHERE id = $1",
+        "UPDATE build_jobs SET badhosts = jsonb_set(badhosts, '{early-host}', to_jsonb(statement_timestamp())) WHERE id = $1",
+    ] {
+        queue
+            .refresh_wait_reasons(&fence, None, 1, |job| {
+                assert_eq!(job.id, id);
+                assert_eq!(
+                    job.active_badhosts,
+                    [("early-host".into(), 3), ("later-host".into(), 0)].into()
+                );
+                Some(WaitDiagnostic::Badhost(job.active_badhosts.clone()))
+            })
+            .await?;
+
+        let result = status(&fixture, &query).await?;
+        let (code, details) = package_status(&result, PACKAGE)?;
+        assert_eq!(code, PackageCode::Scheduled);
+        let [detail] = details else {
+            anyhow::bail!("expected one bad-host detail, got {details:?}");
+        };
+        let remaining: u32 = detail
+            .strip_prefix("badhost: all eligible workers cooling down; retry in ")
+            .and_then(|value| value.strip_suffix('s'))
+            .context("bad-host countdown text")?
+            .parse()?;
+        assert!((1..=124).contains(&remaining), "{detail}");
+        let xml = result_xml(result)?;
+        assert!(xml.contains(r#"code="scheduled""#), "{xml}");
+        assert!(
+            !xml.contains("early-host") && !xml.contains("later-host"),
+            "{xml}"
+        );
+
+        sqlx::query(invalidate).bind(id.get()).execute(pool).await?;
+        assert_eq!(
+            package_status(&status(&fixture, &query).await?, PACKAGE)?,
+            (PackageCode::Scheduled, &[][..])
+        );
+    }
+
+    // Simulate refreshing after the early worker leaves the candidate set.
+    queue
+        .refresh_wait_reasons(&fence, None, 1, |job| {
+            assert_eq!(job.active_badhosts, [("later-host".into(), 0)].into());
+            Some(WaitDiagnostic::Badhost(job.active_badhosts.clone()))
+        })
+        .await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(package_status(&result, PACKAGE)?.1.len(), 1);
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        PgWorkers.clear_badhost(&mut tx, "later-host").await?,
+        Some(1)
+    );
+    tx.commit().await?;
+    assert_eq!(
+        package_status(&status(&fixture, &query).await?, PACKAGE)?,
+        (PackageCode::Scheduled, &[][..])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()> {
     let shard = MockServer::start().await;
     let fixture = Fixture::start(&shard).await;
@@ -1363,7 +1474,7 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
         ),
     ] {
         queue
-            .refresh_wait_reasons(&fence, None, 1, |_| Some(reason))
+            .refresh_wait_reasons(&fence, None, 1, |_| Some(reason.into()))
             .await?;
         let result = status(&fixture, &query).await?;
         assert_eq!(
@@ -2008,6 +2119,7 @@ async fn claim_target(fixture: &Fixture, target: &Target) -> Result<JobLease> {
     Ok(PgBuildJobQueue::new(fixture.db.db())
         .claim(
             &BuildJobSelector {
+                worker_incarnation: None,
                 arch: arch.clone(),
                 host_arch: arch.clone(),
                 session_id: "session".into(),

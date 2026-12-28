@@ -896,6 +896,7 @@ async fn install_key(pool: &PgPool, owner: Option<i64>) -> i64 {
 fn selector() -> BuildJobSelector {
     let arch: obsr_model::types::Arch = "x86_64".parse().expect("valid build architecture");
     BuildJobSelector {
+        worker_incarnation: None,
         host_arch: arch.clone(),
         arch,
         session_id: "followup-test-session".into(),

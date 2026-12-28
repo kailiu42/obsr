@@ -1,6 +1,7 @@
 use std::sync::mpsc;
 
 use obsr_db::build::jobs::MatchCursor;
+use obsr_db::build::scheduling::WaitDiagnostic;
 use obsr_db::build::{BuildError, ReaperEpoch};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
@@ -9,6 +10,59 @@ use obsr_model::types::{Attempt, JobId, WaitReason};
 use tokio::sync::oneshot;
 
 use super::{ARCH, DEADLINE, Fixture, LEASE, OTHER_ARCH, caps, grant, selector};
+
+#[tokio::test]
+async fn yocto_badhost_diagnosis_ignores_old_generations_and_rounds_up() {
+    let f = Fixture::new().await;
+    let id = f.schedule(ARCH, 1, f.primary, 0, 0.0).await;
+    sqlx::query(
+        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
+                              host_labels, worker_version, protocol_revision, slots,
+                              badhost_generation)
+         VALUES ('cooling', 'worker', 'pool', $1, ARRAY[$1::text], 'kvm', '{}', 'test', 3, 1, 2),
+                ('restarted', 'worker', 'pool', $1, ARRAY[$1::text], 'kvm', '{}', 'test', 3, 1, 4)",
+    )
+    .bind(ARCH)
+    .execute(f.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE build_jobs SET badhosts = jsonb_build_object(
+             'cooling', statement_timestamp() + interval '2 minutes',
+             'restarted', statement_timestamp() + interval '2 minutes'
+         ), badhost_generations = '{\"cooling\":2,\"restarted\":3}' WHERE id = $1",
+    )
+    .bind(id.get())
+    .execute(f.pool())
+    .await
+    .unwrap();
+
+    let (leader, fence) = elect_reaper(&f).await;
+    f.queue
+        .refresh_yocto_wait_reasons(&fence, None, 2, &caps(), |job| {
+            assert_eq!(job.active_badhosts, [("cooling".into(), 2)].into());
+            Some(WaitDiagnostic::Badhost(job.active_badhosts.clone()))
+        })
+        .await
+        .unwrap();
+
+    // Set and read the short interval against the same statement clock, without sleeping.
+    let seconds: Option<i64> = sqlx::query_scalar(
+        "UPDATE build_jobs SET badhosts =
+             jsonb_build_object('cooling', statement_timestamp() + interval '1.001 seconds')
+         WHERE id = $1
+         RETURNING badhost_wait_seconds(
+             badhosts, badhost_generations, badhost_wait_workers, badhost_wait_checked_at
+         )",
+    )
+    .bind(id.get())
+    .fetch_one(f.pool())
+    .await
+    .unwrap();
+    assert_eq!(seconds, Some(2));
+    drop(leader);
+    f.db.close().await;
+}
 
 #[tokio::test]
 async fn wait_reasons_follow_capacity_in_the_frozen_write_domain() {
@@ -46,12 +100,12 @@ async fn wait_reasons_follow_capacity_in_the_frozen_write_domain() {
                 if job.id == primary_waiting {
                     assert_eq!((domain.id, domain.name.as_str()), (f.primary, "limited"));
                     assert!(job.domain_full, "one active job fills the named override");
-                    Some(WaitReason::Capacity)
+                    Some(WaitReason::Capacity.into())
                 } else {
                     assert_eq!(job.id, fallback_waiting);
                     assert_eq!((domain.id, domain.name.as_str()), (f.fallback, "fallback"));
                     assert_eq!(job.domain_full, fallback_full, "the default cap is two");
-                    fallback_full.then_some(WaitReason::NoWorker)
+                    fallback_full.then_some(WaitReason::NoWorker.into())
                 }
             })
             .await
@@ -77,7 +131,7 @@ async fn wait_reasons_follow_capacity_in_the_frozen_write_domain() {
     assert_eq!(f.queue.requeue_expired(&fence, 1).await.unwrap(), 1);
     f.queue
         .refresh_yocto_wait_reasons(&fence, None, 4, &caps, |job| {
-            job.domain_full.then_some(WaitReason::Capacity)
+            job.domain_full.then_some(WaitReason::Capacity.into())
         })
         .await
         .expect("refresh after returning a slot to the primary domain");
@@ -106,7 +160,7 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
     f.queue
         .refresh_wait_reasons(&fence, None, 10, |job| {
             assert_eq!(job.id, package);
-            Some(WaitReason::Isolation)
+            Some(WaitReason::Isolation.into())
         })
         .await
         .expect("seed the ordinary package wait reason");
@@ -121,10 +175,10 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
             if job.id == legacy {
                 assert_eq!(job.arch.as_str(), OTHER_ARCH);
                 assert!(job.domain.is_none());
-                Some(WaitReason::NoWorker)
+                Some(WaitReason::NoWorker.into())
             } else {
                 assert_eq!(job.id, first);
-                Some(WaitReason::Capacity)
+                Some(WaitReason::Capacity.into())
             }
         })
         .await
@@ -137,7 +191,7 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
         .queue
         .refresh_yocto_wait_reasons(&fence, cursor, 2, &caps(), |job| {
             seen.push(job.id);
-            Some(WaitReason::Capabilities)
+            Some(WaitReason::Capabilities.into())
         })
         .await
         .expect("classify the last page");
@@ -148,7 +202,7 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
     f.queue
         .refresh_wait_reasons(&fence, None, 10, |job| {
             assert_eq!(job.id, package);
-            Some(WaitReason::WorkerPool)
+            Some(WaitReason::WorkerPool.into())
         })
         .await
         .expect("reclassify only the ordinary package");
@@ -170,7 +224,9 @@ async fn wait_reason_refresh_does_not_stamp_a_concurrently_claimed_and_requeued_
     let id = f.schedule(ARCH, 1, f.primary, 0, 0.0).await;
     let (leader, fence) = elect_reaper(&f).await;
     f.queue
-        .refresh_yocto_wait_reasons(&fence, None, 2, &caps(), |_| Some(WaitReason::NoWorker))
+        .refresh_yocto_wait_reasons(&fence, None, 2, &caps(), |_| {
+            Some(WaitReason::NoWorker.into())
+        })
         .await
         .expect("seed a reason that the claim should clear");
     assert_eq!(job_reason(&f, id).await.as_deref(), Some("no_worker"));
@@ -213,7 +269,7 @@ async fn wait_reason_refresh_does_not_stamp_a_concurrently_claimed_and_requeued_
             committed
                 .recv_timeout(DEADLINE)
                 .expect("the claim and requeue must commit before the classifier returns");
-            Some(WaitReason::Combined)
+            Some(WaitReason::Combined.into())
         })
         .await
         .expect("finish the refresh of the old attempt");

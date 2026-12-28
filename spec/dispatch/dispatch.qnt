@@ -62,11 +62,11 @@ module dispatch {
 
   type Token = { attempt: int, lease: int, worker: int }
   type Message = { kind: str, token: Token, payload: str }
-  type Penalty = { ticks: int, replica: int }
+  type Penalty = { ticks: int, replica: int, generation: int }
   type Row = {
     status: str, attempt: int, lastLease: int, leaseTicks: int,
     worker: int, session: int, cancel: str, committed: str, sign: bool,
-    resourceRetries: int,
+    resourceRetries: int, claimedBadhostGeneration: int,
     badhosts: int -> Penalty
   }
   type Job = {
@@ -77,7 +77,10 @@ module dispatch {
     replaces: int,
     superseded: bool
   }
-  type Worker = { route: int, session: int, online: bool, draining: bool }
+  type Worker = {
+    route: int, session: int, online: bool, draining: bool, restarted: bool,
+    incarnation: int, badhostGeneration: int
+  }
   type Ghost = {
     issuanceOk: bool, commitOk: bool, monotone: bool, transitionOk: bool, epochOk: bool,
     badhostOk: bool, renewOk: bool, lastEdge: (str, str), edgesSeen: Set[(str, str)]
@@ -92,12 +95,13 @@ module dispatch {
   pure val CANCEL_MODES = Set("kill", "discard", "badhost")
   pure val MESSAGE_KINDS = Set("assign", "cancel", "renew", "commit", "finish")
   pure val NO_EDGE = ("", "")
-  pure val NO_PENALTY = { ticks: 0, replica: 0 }
+  pure val NO_PENALTY = { ticks: 0, replica: 0, generation: 0 }
 
   pure val emptyJob: Job = {
     row: {
       status: "absent", attempt: 0, lastLease: 0, leaseTicks: 0, worker: 0, session: 0,
-      cancel: "", committed: "", sign: false, resourceRetries: 0, badhosts: WORKERS.mapBy(_ => NO_PENALTY)
+      cancel: "", committed: "", sign: false, resourceRetries: 0,
+      claimedBadhostGeneration: 0, badhosts: WORKERS.mapBy(_ => NO_PENALTY)
     },
     accepted: false, informed: "", heartbeat: 0, messages: Set(),
     replaces: 0, superseded: false
@@ -106,11 +110,12 @@ module dispatch {
   pure val initialState: State = {
     jobs: JOBS.mapBy(_ => emptyJob),
     workers: WORKERS.mapBy(w => {
-      route: BOUNDS.routes.get(w), session: 1, online: true, draining: false
+      route: BOUNDS.routes.get(w), session: 1, online: true, draining: false,
+      restarted: false, incarnation: 1, badhostGeneration: 0
     }),
     sequence: 0, epoch: 1, redis: true,
     faults: Map("crash" -> 0, "session" -> 0, "leader" -> 0, "redis" -> 0,
-                "loss" -> 0, "duplicate" -> 0),
+                "loss" -> 0, "duplicate" -> 0, "clear" -> 0),
     ghost: {
       issuanceOk: true, commitOk: true, monotone: true, transitionOk: true, epochOk: true,
       badhostOk: true, renewOk: true, lastEdge: NO_EDGE, edgesSeen: Set()
@@ -180,12 +185,14 @@ module dispatch {
     else if (f == "leader") FAILOVER_BUDGET
     else if (f == "redis") REDIS_LOSS_BUDGET
     else if (f == "loss") LOSS_BUDGET
+    else if (f == "clear") FAULT_BUDGET
     else DUPLICATE_BUDGET
 
   def faultAvailable(f: str): bool =
     state.faults.get(f) < faultLimit(f) and
     (state.faults.get("crash") + state.faults.get("session") + state.faults.get("leader")
-      + state.faults.get("redis") + state.faults.get("loss") + state.faults.get("duplicate"))
+      + state.faults.get("redis") + state.faults.get("loss") + state.faults.get("duplicate")
+      + state.faults.get("clear"))
       < FAULT_BUDGET
 
   pure def spend(s: State, f: str): State =
@@ -224,17 +231,25 @@ module dispatch {
   def occupied(w: int): int =
     JOBS.filter(j => active(row(j)) and row(j).worker == w).size()
 
-  def mayClaim(j: int, d: int, w: int): bool = {
+  pure def effectiveTicks(s: State, a: Row, w: int): int = {
+    val ban = a.badhosts.get(w)
+    if (ban.generation == s.workers.get(w).badhostGeneration) ban.ticks else 0
+  }
+
+  // Zero is a legacy Hello with no incarnation to fence.
+  def mayClaimWith(j: int, d: int, w: int, incarnation: int): bool = {
     val a = row(j)
     val ban = a.badhosts.get(w)
     val cap = MAX_ATTEMPTS + (if (BUGS.contains("claim_no_attempt_cap")) 1 else 0)
     all {
       a.status == "scheduled", a.attempt < cap,
       worker(w).online, not(worker(w).draining), worker(w).route == d,
+      incarnation == 0 or incarnation == worker(w).incarnation,
       occupied(w) < SLOTS.get(w),
-      ban.ticks == 0 or (BUGS.contains("badhost_in_memory") and ban.replica != d)
+      effectiveTicks(state, a, w) == 0 or (BUGS.contains("badhost_in_memory") and ban.replica != d)
     }
   }
+  def mayClaim(j: int, d: int, w: int): bool = mayClaimWith(j, d, w, worker(w).incarnation)
 
   // PgBuildJobQueue::claim_matching / DispatchQueue::claim -> assign -> AssignJob.
   action claimAt(j: int, d: int, w: int): bool = {
@@ -242,6 +257,7 @@ module dispatch {
     val nextLease = state.sequence + 1
     val assigned = a.row.with("status", "dispatched").with("attempt", a.row.attempt + 1)
       .with("lastLease", nextLease).with("worker", w).with("session", worker(w).session)
+      .with("claimedBadhostGeneration", worker(w).badhostGeneration)
       .with("leaseTicks", LEASE_TICKS).with("committed", "").with("cancel", "")
     val claimed = queued(a.with("row", assigned)
       .with("heartbeat", if (state.redis) HEARTBEAT_TICKS else 0),
@@ -250,7 +266,7 @@ module dispatch {
     all {
       mayClaim(j, d, w),
       state' = updated.with("ghost", updated.ghost.with("badhostOk",
-        updated.ghost.badhostOk and a.row.badhosts.get(w).ticks == 0))
+        updated.ghost.badhostOk and effectiveTicks(state, a.row, w) == 0))
     }
   }
   action claimFor(j: int): bool = {
@@ -440,13 +456,18 @@ module dispatch {
       val nextRow = nextJob.row.with("committed", m.payload).with("cancel", "")
       val ban = {
         ticks: BADHOST_TICKS,
+        generation: a.row.claimedBadhostGeneration,
         replica: if (BUGS.contains("badhost_in_memory"))
           s.workers.get(m.token.worker).route else 0
       }
       val completed = nextJob.with("row", if (retry) nextRow.with("badhosts",
         nextRow.badhosts.set(m.token.worker, ban)) else nextRow)
       val updated = writeJob(s, j, completed)
-      updated.with("ghost", updated.ghost.with("commitOk", updated.ghost.commitOk and live))
+      val cleared = a.row.claimedBadhostGeneration != s.workers.get(m.token.worker).badhostGeneration
+      updated.with("ghost", updated.ghost
+        .with("commitOk", updated.ghost.commitOk and live)
+        .with("badhostOk", updated.ghost.badhostOk and
+          (not(retry and cleared) or effectiveTicks(updated, completed.row, m.token.worker) == 0)))
     }
   }
 
@@ -467,7 +488,8 @@ module dispatch {
       .with("resourceRetries", a.row.resourceRetries + 1)
     val updated = writeJob(s, j, waiting.with("row",
       if (BUGS.contains("resource_retry_writes_badhost")) nextRow.with("badhosts",
-        nextRow.badhosts.set(m.token.worker, { ticks: BADHOST_TICKS, replica: 0 }))
+        nextRow.badhosts.set(m.token.worker,
+          { ticks: BADHOST_TICKS, replica: 0, generation: s.workers.get(m.token.worker).badhostGeneration }))
       else nextRow))
     updated.with("ghost", updated.ghost.with("commitOk", updated.ghost.commitOk and live))
   }
@@ -605,7 +627,7 @@ module dispatch {
   action crashAt(w: int): bool = all {
     faultAvailable("crash"), worker(w).online,
     state' = spend(state
-      .with("workers", state.workers.setBy(w, x => x.with("online", false)))
+      .with("workers", state.workers.setBy(w, x => x.with("online", false).with("restarted", true)))
       .with("jobs", JOBS.mapBy(j =>
         if (active(row(j)) and row(j).worker == w)
         job(j).with("accepted", false).with("informed", "")
@@ -626,20 +648,40 @@ module dispatch {
 
   // Hello opens the new session; each ResumeJob invokes a separate fenced
   // PgBuildJobs::hand_over. The previous session's messages stay in flight.
-  action connectAt(w: int, d: int): bool = all {
+  // An omitted incarnation never advances the durable generation or forgets
+  // the last explicit incarnation. Reconnecting the same process does neither.
+  action connectWithAt(w: int, d: int, explicit: bool): bool = all {
     not(worker(w).online), DISPATCHERS.contains(d),
-    state' = state.with("workers", state.workers.setBy(w, x =>
-      x.with("online", true).with("route", d).with("session", x.session + 1)))
+    state' = state.with("workers", state.workers.setBy(w, x => {
+      val change = if (explicit and x.restarted) 1 else 0
+      x.with("online", true).with("route", d).with("session", x.session + 1)
+        .with("restarted", x.restarted and not(explicit))
+        .with("incarnation", x.incarnation + change)
+        .with("badhostGeneration", x.badhostGeneration + change)
+    }))
   }
+  action connectAt(w: int, d: int): bool = connectWithAt(w, d, true)
   action connectFor(w: int): bool = {
     nondet d = DISPATCHERS.oneOf()
-    connectAt(w, d)
+    nondet explicit = Bool.oneOf()
+    connectWithAt(w, d, explicit)
+  }
+  // The admin operation affects only this worker and does not touch leases.
+  action clearBadhostAt(w: int): bool = all {
+    faultAvailable("clear"), WORKERS.contains(w),
+    state' = spend(state.with("workers", state.workers.setBy(w, x =>
+      x.with("badhostGeneration", x.badhostGeneration + 1))), "clear")
+  }
+  action ClearBadhost = {
+    nondet w = WORKERS.oneOf()
+    clearBadhostAt(w)
   }
   action resumeAt(j: int): bool = {
     val a = job(j)
     // The worker on inactive rows is irrelevant; avoid reading past the map.
     val w = if (active(a.row)) worker(a.row.worker)
-            else { route: 0, session: 0, online: false, draining: false }
+            else { route: 0, session: 0, online: false, draining: false, restarted: false,
+              incarnation: 0, badhostGeneration: 0 }
     val lease = if (BUGS.contains("handover_reuses_lease")) a.row.lastLease else state.sequence + 1
     all {
       a.accepted, lockLive(a.row, token(a.row)), a.row.cancel == "",
@@ -697,7 +739,7 @@ module dispatch {
     Enqueue, Claim, Start, Heartbeat, Renew, Commit, Finish, RequestCancel,
     Supersede, Drain, Deliver, ResourceRetry, DropMessage, DuplicateMessage, Reap, GiveUp,
     SignSettle, Import, ImportFail, WorkerCrash, SessionDrop, Connect,
-    Reconnect, LeaderFailover, RedisLoss, RedisRecover, Tick, Idle
+    Reconnect, ClearBadhost, LeaderFailover, RedisLoss, RedisRecover, Tick, Idle
   }
 
   def knownTokens(j: int): Set[Token] =
@@ -721,8 +763,8 @@ module dispatch {
   // D-S7: a locally accepted job belongs to exactly one worker/slot.
   invariant dS7 = WORKERS.forall(w =>
     JOBS.filter(j => job(j).accepted and row(j).worker == w).size() <= SLOTS.get(w))
-  // D-S8: measure the penalty against the actual selected worker, not the
-  // claiming dispatcher's potentially incomplete view.
+  // D-S8: active penalties fence the actual selected worker, independently
+  // of dispatcher routing. An old-generation result cannot restore a ban.
   invariant dS8 = state.ghost.badhostOk
   // D-S9: a successful renew carries any persisted cancellation in the reply.
   invariant dS9 = state.ghost.renewOk
@@ -732,7 +774,7 @@ module dispatch {
     row(j).resourceRetries <= RESOURCE_RETRIES,
     resourceQueued(row(j)) implies all {
       row(j).resourceRetries > 0, row(j).attempt < MAX_ATTEMPTS,
-      row(j).badhosts.get(row(j).worker).ticks == 0
+      effectiveTicks(state, row(j), row(j).worker) == 0
     }
   })
   invariant reapWithoutRedis = JOBS.forall(j =>

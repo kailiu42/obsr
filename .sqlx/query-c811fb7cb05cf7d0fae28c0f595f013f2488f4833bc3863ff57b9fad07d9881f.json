@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT incarnation, badhost_generation FROM workers WHERE worker_id = $1 FOR SHARE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "incarnation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "incarnation"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "badhost_generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "badhost_generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "c811fb7cb05cf7d0fae28c0f595f013f2488f4833bc3863ff57b9fad07d9881f"
+}

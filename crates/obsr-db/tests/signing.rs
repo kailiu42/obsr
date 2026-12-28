@@ -2398,6 +2398,7 @@ async fn signing_repository_obeys_the_transition_matrix() {
     let builds = PgBuildJobQueue::new(test.db())
         .claim(
             &BuildJobSelector {
+                worker_incarnation: None,
                 host_arch: arch.clone(),
                 arch,
                 session_id: "signing-transitions".into(),

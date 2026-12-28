@@ -2,8 +2,11 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
-    fs, iter,
+    fs,
+    io::{self, Read},
+    iter,
     path::Path,
+    sync::LazyLock,
 };
 
 use anyhow::{Context, Result, bail};
@@ -11,6 +14,12 @@ use obsr_proto::worker::v1::{CrateVersion, ExecutionClass, Hardware, Hello, Linu
 use rustix::{fs::statvfs, io::Errno};
 
 use crate::{component, config::WorkerConfig, executor::VmType, resources::MIB};
+
+static INCARNATION: LazyLock<io::Result<String>> = LazyLock::new(|| {
+    let mut bytes = [0; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex::encode(bytes))
+});
 
 /// Probe the host and assemble the initial worker advertisement. The session adds resume entries.
 pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
@@ -77,6 +86,12 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
         capacity: None,
         execution_class: ExecutionClass::Unspecified as i32,
         capabilities: Vec::new(),
+        incarnation: Some(
+            INCARNATION
+                .as_deref()
+                .map_err(|error| anyhow::anyhow!("generating worker process incarnation: {error}"))?
+                .to_owned(),
+        ),
     })
 }
 

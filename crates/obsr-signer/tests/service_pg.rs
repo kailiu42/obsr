@@ -393,6 +393,7 @@ async fn claim_pesign_build(queue: &PgBuildJobQueue) -> JobLease {
     let [claim]: [_; 1] = queue
         .claim(
             &BuildJobSelector {
+                worker_incarnation: None,
                 host_arch: arch.clone(),
                 arch,
                 session_id: "pesign-test-session".into(),

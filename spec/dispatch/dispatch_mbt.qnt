@@ -35,7 +35,8 @@ module dispatch_mbt {
   action ReplayConnect = {
     nondet w = WORKERS.filter(w => not(worker(w).online)).oneOf()
     nondet d = DISPATCHERS.oneOf()
-    connectAt(w, d)
+    nondet explicit = Bool.oneOf()
+    connectWithAt(w, d, explicit)
   }
   action ReplayReap = {
     nondet j = JOBS.filter(j => reapReady(job(j), state.redis)).oneOf()
@@ -75,7 +76,7 @@ module dispatch_mbt {
     ReplayEnqueue, ReplayClaim, Start, Heartbeat, Renew, ReplayCommit, Finish,
     ReplayCancel, ReplaySupersede, Drain, ReplayDeliver, ReplayResourceRetry, DropMessage, ReplayDuplicate,
     ReplayReap, ReplayGiveUp, SignSettle, Import, ImportFail, WorkerCrash,
-    SessionDrop, ReplayConnect, Reconnect, LeaderFailover, RedisLoss, RedisRecover,
+    SessionDrop, ReplayConnect, Reconnect, ClearBadhost, LeaderFailover, RedisLoss, RedisRecover,
     Tick, Idle
   }
 }

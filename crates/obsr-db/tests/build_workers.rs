@@ -111,6 +111,7 @@ async fn worker_with_reservation() -> (TestDb, WorkerHello) {
         &mut tx,
         &ReservationRequest {
             worker_id: &worker.worker_id,
+            worker_incarnation: None,
             job_id: JobId::new(job_id),
             reserved: ResourceVector {
                 cpu_millis: 2_000,
@@ -503,6 +504,87 @@ async fn unknown_stored_execution_class_does_not_hide_the_worker() {
     assert_eq!(stored.hello, worker);
     tx.commit().await.expect("commit registration");
     test.close().await;
+}
+
+#[tokio::test]
+async fn explicit_incarnation_changes_clear_badhost_but_legacy_hello_does_not()
+-> Result<(), BuildError> {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let worker = hello("builder:incarnation");
+    let worker_id = &worker.worker_id;
+    let mut tx = pool.begin().await?;
+    PgWorkers.register(&mut tx, &worker, OWNER).await?;
+
+    let max_length = "é".repeat(64);
+    let over_length = "é".repeat(65);
+    for invalid in ["", "boot\0id", over_length.as_str()] {
+        assert!(matches!(
+            PgWorkers
+                .register_incarnation(&mut tx, worker_id, Some(invalid))
+                .await,
+            Err(BuildError::InvalidInput)
+        ));
+    }
+    for (advertised, expected) in [
+        (None, (None, 0)),
+        (Some(max_length.as_str()), (Some(max_length.as_str()), 1)),
+        (None, (Some(max_length.as_str()), 1)),
+        (Some(max_length.as_str()), (Some(max_length.as_str()), 1)),
+        (Some("Host A / boot:02"), (Some("Host A / boot:02"), 2)),
+    ] {
+        PgWorkers
+            .register_incarnation(&mut tx, worker_id, advertised)
+            .await?;
+        let (stored, generation): (Option<String>, i64) = sqlx::query_as(
+            "SELECT incarnation, badhost_generation FROM workers WHERE worker_id = $1",
+        )
+        .bind(worker_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!((stored.as_deref(), generation), expected);
+    }
+    tx.commit().await?;
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn administrative_badhost_clear_serializes_with_incarnation_change() -> Result<(), BuildError>
+{
+    let (test, worker) = worker_with_reservation().await;
+    let pool = test.db().pool();
+    let worker_id = &worker.worker_id;
+    let mut registration = pool.begin().await?;
+    PgWorkers
+        .register(&mut registration, &worker, OWNER)
+        .await?;
+    PgWorkers
+        .register_incarnation(&mut registration, worker_id, Some("boot-a"))
+        .await?;
+
+    let blocker = pid(&mut registration).await;
+    let mut clear = pool.begin().await?;
+    let blocked = pid(&mut clear).await;
+    let (cleared, committed) =
+        tokio::join!(PgWorkers.clear_badhost(&mut clear, worker_id), async {
+            wait_for_blocker(pool, blocker, blocked).await;
+            registration.commit().await
+        });
+    committed?;
+    assert_eq!(cleared?, Some(2));
+    assert_eq!(PgWorkers.clear_badhost(&mut clear, "unknown").await?, None);
+    clear.commit().await?;
+
+    let (incarnation, generation): (String, i64) =
+        sqlx::query_as("SELECT incarnation, badhost_generation FROM workers WHERE worker_id = $1")
+            .bind(worker_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!((incarnation.as_str(), generation), ("boot-a", 2));
+    assert!(reservation_exists(pool, worker_id).await);
+    test.close().await;
+    Ok(())
 }
 
 #[tokio::test]

@@ -256,6 +256,7 @@ async fn project_boot_settles_before_build_start_without_a_grant_or_telemetry() 
                 arch: arch.clone(),
                 host_arch: arch.clone(),
                 session_id: "old-session".into(),
+                worker_incarnation: None,
             },
             1,
             settings().lease_duration.as_std(),

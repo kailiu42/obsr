@@ -1,0 +1,95 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH assigned AS (\n               UPDATE build_jobs j SET state = 'dispatched', attempt = attempt + 1,\n                   lease_id = nextval('build_job_lease_seq'),\n                   lease_expires_at = clock_timestamp() + $1::bigint * interval '1 microsecond',\n                   worker_id = $2, session_id = $3, host_arch = $4,\n                   dispatched_at = clock_timestamp(), started_at = NULL, finished_at = NULL,\n                   manifest = NULL, manifest_digest = NULL, committed_lease_id = NULL, committed_at = NULL,\n                   resource_grant = jsonb_set($5::jsonb, '{attempt}', to_jsonb(j.attempt + 1)),\n                   wait_reason = NULL, badhost_wait_workers = NULL, badhost_wait_checked_at = NULL,\n                   claimed_badhost_generation = $6,\n                   updated_at = clock_timestamp()\n               WHERE j.id = ANY($7::bigint[])\n                   AND (badhost_deadline(j.badhosts, j.badhost_generations, $2, $6)\n                       > clock_timestamp()) IS NOT TRUE\n                   AND ($8 OR NOT EXISTS (SELECT 1 FROM build_followups f WHERE f.job_id = j.id))\n               RETURNING j.id, j.attempt, j.lease_id, j.lease_expires_at, j.job_name, j.buildinfo, j.dispatch_score\n           ), released AS (\n               DELETE FROM dispatch_reservations r USING assigned WHERE r.job_id = assigned.id\n           )\n           SELECT id, attempt, lease_id AS \"lease_id!\", lease_expires_at AS \"lease_expires_at!\",\n               job_name, buildinfo FROM assigned ORDER BY dispatch_score DESC, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lease_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "lease_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "lease_expires_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "lease_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "job_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "job_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "buildinfo",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "buildinfo"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "Int8Array",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "873a7a640c8559e4500218a4d5148fd8183389639690073ce976b05aa83da297"
+}

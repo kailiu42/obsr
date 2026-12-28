@@ -35,6 +35,8 @@ pub struct WorkerReservation {
 pub struct ReservationRequest<'a> {
     /// Worker whose capacity is held.
     pub worker_id: &'a str,
+    /// Process incarnation advertised by the worker, if available.
+    pub worker_incarnation: Option<&'a str>,
     /// Scheduled job to reserve for.
     pub job_id: JobId,
     /// CPU, memory and disk capacity to hold.
@@ -67,21 +69,29 @@ pub async fn reserve(
     let arch = sqlx::query_scalar::<_, String>(
         "SELECT arch FROM build_jobs WHERE id = $1 AND kind = 'package' AND state = 'scheduled'
          AND cancel_requested_at IS NULL AND attempt < max_attempts
-         AND ((badhosts ->> $2::text)::timestamptz > clock_timestamp()) IS NOT TRUE
          FOR NO KEY UPDATE",
     )
     .bind(request.job_id.get())
-    .bind(request.worker_id)
     .fetch_optional(&mut **tx)
     .await?;
     let Some(arch) = arch else {
         return Ok(None);
     };
     let pool = sqlx::query_scalar::<_, String>(
-        "SELECT pool FROM workers WHERE worker_id = $1 AND $2 = ANY(build_arches) FOR SHARE",
+        "WITH worker AS MATERIALIZED (
+             SELECT pool, badhost_generation FROM workers
+             WHERE worker_id = $1 AND $2 = ANY(build_arches)
+                 AND ($3::text IS NULL OR incarnation = $3)
+             FOR SHARE
+         )
+         SELECT worker.pool FROM worker CROSS JOIN build_jobs j
+         WHERE j.id = $4 AND (badhost_deadline(j.badhosts, j.badhost_generations, $1,
+             worker.badhost_generation) > clock_timestamp()) IS NOT TRUE",
     )
     .bind(request.worker_id)
     .bind(&arch)
+    .bind(request.worker_incarnation)
+    .bind(request.job_id.get())
     .fetch_optional(&mut **tx)
     .await?;
     let Some(pool) = pool else {
@@ -150,6 +160,9 @@ pub async fn renew(
            AND r.expires_at > clock_timestamp() AND $5 > clock_timestamp()
            AND j.id = r.job_id AND j.kind = 'package' AND j.state = 'scheduled'
            AND j.cancel_requested_at IS NULL
+           AND (badhost_deadline(j.badhosts, j.badhost_generations, $1, coalesce(
+               (SELECT badhost_generation FROM workers WHERE worker_id = $1), 0))
+               > clock_timestamp()) IS NOT TRUE
          RETURNING r.worker_id, r.job_id, r.pool, r.arch, r.reserved,
                    r.starts_at, r.expires_at, r.generation",
     )

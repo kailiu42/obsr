@@ -76,9 +76,9 @@ async fn wait_reason_pages_skip_locked_rows_and_do_not_rewrite_unchanged_rows() 
             assert_eq!(job.repository_id, fixture.target.repository_id);
             assert_eq!(job.policy.worker_pool.as_deref(), Some("preferred"));
             if job.id == same {
-                Some(WaitReason::Isolation)
+                Some(WaitReason::Isolation.into())
             } else {
-                Some(WaitReason::WorkerPool)
+                Some(WaitReason::WorkerPool.into())
             }
         }),
     )
@@ -106,7 +106,7 @@ async fn wait_reason_pages_skip_locked_rows_and_do_not_rewrite_unchanged_rows() 
             seen.push(job.id);
             match job.package_name.as_str() {
                 "clear" => None,
-                "later" => Some(WaitReason::Capabilities),
+                "later" => Some(WaitReason::Capabilities.into()),
                 package => panic!("unexpected package in second page: {package}"),
             }
         })
@@ -134,7 +134,7 @@ async fn wait_reason_refresh_cannot_stamp_a_job_claimed_during_classification() 
     let (leader, fence) = fixture.elect_reaper().await;
     fixture
         .queue
-        .refresh_wait_reasons(&fence, None, 2, |_| Some(WaitReason::NoWorker))
+        .refresh_wait_reasons(&fence, None, 2, |_| Some(WaitReason::NoWorker.into()))
         .await
         .expect("seed the reason before assignment");
     assert_eq!(job_reason(&fixture, id).await.as_deref(), Some("no_worker"));
@@ -169,7 +169,7 @@ async fn wait_reason_refresh_cannot_stamp_a_job_claimed_during_classification() 
                     .expect("claim must commit before the classifier returns"),
                 id,
             );
-            Some(WaitReason::Combined)
+            Some(WaitReason::Combined.into())
         })
         .await
         .expect("finish refresh after the concurrent claim");

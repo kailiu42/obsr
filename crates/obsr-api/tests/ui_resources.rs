@@ -93,6 +93,7 @@ async fn put_meta(api: &SourceApi, path: &str, xml: &str) {
 
 fn selector(prpa: &Prpa, worker: &str) -> BuildJobSelector {
     BuildJobSelector {
+        worker_incarnation: None,
         arch: prpa.arch().clone(),
         host_arch: prpa.arch().clone(),
         session_id: format!("session-{worker}"),

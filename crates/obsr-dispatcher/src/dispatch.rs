@@ -434,6 +434,7 @@ impl Round<'_> {
             arch: hold.arch.clone(),
             host_arch: self.selector.host_arch.clone(),
             session_id: self.selector.session_id.clone(),
+            worker_incarnation: self.selector.worker_incarnation.clone(),
         };
         let snapshot = self.gateway.0.sizing.snapshot(
             self.mode,
@@ -573,6 +574,7 @@ async fn claim_package(
         reservations::create(
             round.gateway,
             round.profile,
+            round.selector.worker_incarnation.as_deref(),
             id,
             round.free,
             capacity,
@@ -777,6 +779,7 @@ impl SessionClaims {
         gateway: &Gateway,
         profile: Arc<WorkerHello>,
         session: &str,
+        worker_incarnation: Option<String>,
         claim_until: Instant,
     ) -> Self {
         let now = Instant::now();
@@ -790,6 +793,7 @@ impl SessionClaims {
                     arch: arch.clone(),
                     host_arch: profile.host_arch.clone(),
                     session_id: session.to_owned(),
+                    worker_incarnation: worker_incarnation.clone(),
                 }),
                 cursor: MatchCursor::default(),
                 idle_since: now,

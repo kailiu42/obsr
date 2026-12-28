@@ -1,7 +1,7 @@
 // Liveness quotient of dispatch(BOUNDS = HEAL, BUGS = Set()).
 //
 // Fix any j in HEAL.jobs. Keep its durable phase and attempts, lease and
-// heartbeat countdowns, the maximum of its worker penalty countdowns, and the
+// heartbeat countdowns, the maximum of its effective worker penalty countdowns, and the
 // facts represented by cancel/report/pending/reserved below. Ignore penalties
 // once the job leaves the runnable states. Capacity is the existence of an online,
 // non-draining worker, irrespective of penalties. Since worker availability
@@ -29,7 +29,7 @@
 //
 // Every concrete step projects to a step below or Idle for this j, including
 // faults at arbitrary points. Only disconnect, connect, handover, message
-// loss, Redis loss/recovery, and drain may need to spend a disturbance.
+// loss, Redis loss/recovery, drain and explicit badhost clears may need to spend a disturbance.
 // Duplicate delivery uses the normal delivery effect; the keep flag is
 // immaterial to this quotient. Failover changes neither the retained facts
 // nor the availability of a current-epoch action. Off-job traffic stutters
@@ -168,6 +168,7 @@ module progress_relation {
       if (q.reserved) release
       else Set(
         release,
+        moveTo(q, "scheduled"), // A late badhost commit from a cleared generation.
         moveTo(q.with("penalty", HEAL.badhostTicks), "scheduled"),
         if (not(q.cancel) and q.attempt < HEAL.attempts)
           moveTo(q, "scheduled").map(r => r.with("healed", true)) else Set(),
@@ -208,7 +209,9 @@ module progress_relation {
       val handover = if (live(q) and not(q.cancel) and not(q.report))
         Set(q.with("lease", HEAL.leaseTicks).with("report", true).with("pending", false))
       else Set()
-      candidates.union(handover).exclude(Set(q))
+      val clear = 0.to(q.penalty).map(p => q.with("penalty", p))
+      val restart = clear.map(r => r.with("capacity", true))
+      candidates.union(handover).union(clear).union(restart).exclude(Set(q))
         .map(successor => successor.with("changesLeft", q.changesLeft - 1))
     }
 

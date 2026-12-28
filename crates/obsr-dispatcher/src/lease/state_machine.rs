@@ -10,7 +10,7 @@ use super::{self as lease, Event, Phase};
 const JOB: u64 = 1;
 const LEASE: i64 = 12;
 const HEARTBEAT_TTL: i64 = 18;
-const BADHOST: i64 = 86_400;
+const BADHOST: i64 = 15 * 60;
 
 #[derive(Clone, Copy, Debug)]
 enum Version {

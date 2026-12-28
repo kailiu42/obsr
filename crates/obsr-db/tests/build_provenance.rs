@@ -697,6 +697,7 @@ impl Fixture {
         let [claim]: [_; 1] = PgBuildJobQueue::new(self.db())
             .claim(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     host_arch: self.target.arch.clone(),
                     arch: self.target.arch.clone(),
                     session_id: "provenance-worker-session".into(),

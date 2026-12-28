@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id FROM build_jobs j\n             WHERE j.arch = $1 AND j.kind = $3 AND j.state = 'scheduled'\n                 AND j.attempt < j.max_attempts\n                 AND (badhost_deadline(j.badhosts, j.badhost_generations, $4, $5)\n                     > clock_timestamp()) IS NOT TRUE\n                 AND ($6 OR NOT EXISTS (SELECT 1 FROM build_followups f WHERE f.job_id = j.id))\n             ORDER BY j.dispatch_score DESC, j.id LIMIT $2 FOR UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c72572908216ad0fb726af663a98f809819927a65a04089bf566b158937ce55b"
+}

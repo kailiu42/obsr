@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 
 use super::BuildError;
 use crate::error::constraint;
+use crate::wakeup::{self, Topic};
 
 /// Hardware advertised by a worker.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +190,74 @@ pub trait WorkerRepository: Sync {
 /// PostgreSQL worker registry.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PgWorkers;
+
+impl PgWorkers {
+    /// Records an explicit incarnation and clears prior badhost exclusions if it changed.
+    ///
+    /// Call only after successful registration in the same transaction, while it
+    /// holds the worker row lock. An absent incarnation leaves the stored value
+    /// and generation unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::InvalidInput`] for an empty incarnation, one over
+    /// 128 UTF-8 bytes, or one containing NUL; returns a database error if the
+    /// update fails.
+    pub async fn register_incarnation(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        worker_id: &str,
+        incarnation: Option<&str>,
+    ) -> Result<(), BuildError> {
+        let Some(incarnation) = incarnation else {
+            return Ok(());
+        };
+        if incarnation.is_empty() || incarnation.len() > 128 || incarnation.contains('\0') {
+            return Err(BuildError::InvalidInput);
+        }
+        sqlx::query(
+            "UPDATE workers
+             SET incarnation = $2, badhost_generation = badhost_generation + 1
+             WHERE worker_id = $1 AND incarnation IS DISTINCT FROM $2",
+        )
+        .bind(worker_id)
+        .bind(incarnation)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Clears prior badhost exclusions by advancing the worker's generation.
+    ///
+    /// Returns the new generation, or `None` for an unknown worker ID. On
+    /// commit, notifies the dispatcher to reconsider that worker. Does not
+    /// change worker availability or leases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::InvalidInput`] for an ID containing NUL, or a
+    /// database error if the update or notification fails.
+    pub async fn clear_badhost(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        worker_id: &str,
+    ) -> Result<Option<i64>, BuildError> {
+        if worker_id.contains('\0') {
+            return Err(BuildError::InvalidInput);
+        }
+        let generation = sqlx::query_scalar(
+            "UPDATE workers SET badhost_generation = badhost_generation + 1
+             WHERE worker_id = $1 RETURNING badhost_generation",
+        )
+        .bind(worker_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if generation.is_some() {
+            wakeup::notify(tx, Topic::Dispatch, &format!("badhost-cleared:{worker_id}")).await?;
+        }
+        Ok(generation)
+    }
+}
 
 /// Assigns a display-cache generation while the worker's registration row is locked.
 ///

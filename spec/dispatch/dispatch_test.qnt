@@ -192,6 +192,25 @@ module dispatch_test {
     .then(Tick).then(Tick).then(claimAt(1, 2, 1))
     .expect(row(1).worker == 1 and row(1).attempt == 2 and dS8)
 
+  run badhostClearIsWorkerSpecificTest = init.then(enqueueAt(1, 1, false)).then(claimAt(1, 1, 1))
+    .then(accept).then(commitAt(1, "badhost")).then(deliverCommit("badhost"))
+    .then(claimAt(1, 2, 2)).then(accept).then(commitAt(1, "badhost")).then(deliverCommit("badhost"))
+    .then(clearBadhostAt(1)).expect(effectiveTicks(state, row(1), 1) == 0
+      and effectiveTicks(state, row(1), 2) == BADHOST_TICKS and dS8)
+
+  run badhostRestartNeedsExplicitIncarnationTest = init.then(enqueueAt(1, 1, false))
+    .then(claimAt(1, 1, 1)).then(accept).then(commitAt(1, "badhost")).then(deliverCommit("badhost"))
+    .then(crashAt(1)).then(connectWithAt(1, 2, false)).expect(not(mayClaim(1, 2, 1)))
+    .then(sessionDropAt(1)).then(connectAt(1, 2))
+    .expect(not(mayClaimWith(1, 2, 1, 1)) and mayClaimWith(1, 2, 1, 0))
+    .then(claimAt(1, 2, 1)).expect(dS8)
+
+  run badhostClearDoesNotFenceLiveCommitTest = init.then(enqueueAt(1, 1, false))
+    .then(claimAt(1, 1, 1)).then(accept).then(commitAt(1, "badhost"))
+    .then(clearBadhostAt(1)).expect(lockLive(row(1), token(row(1))))
+    .then(deliverCommit("badhost"))
+    .expect(row(1).committed == "badhost" and mayClaim(1, 1, 1) and dS2 and dS8)
+
   run dS9WitnessTest = init.then(enqueueAt(1, 1, false)).then(claimAt(1, 1, 1))
     .then(accept).then(startAt(1)).then(Tick)
     .then(requestCancelAt(1, 1, "kill")).then(dropAt(1, onWire("cancel", "kill")))

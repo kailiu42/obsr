@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, attempt, arch, repository_id, package_name,\n                resource_floor AS \"resource_floor: Json<ResourceVector>\", retry_jobs_cap\n         FROM build_jobs\n         WHERE id > $1 AND kind = 'package' AND state = 'scheduled' AND attempt < max_attempts\n         ORDER BY id LIMIT $2",
+  "query": "SELECT id, attempt, arch, repository_id, package_name,\n                resource_floor AS \"resource_floor: Json<ResourceVector>\", retry_jobs_cap,\n                CASE WHEN badhosts <> '{}'::jsonb\n                     THEN active_badhost_generations(badhosts, badhost_generations) END\n                    AS \"active_badhosts: Json<BTreeMap<String, i64>>\"\n         FROM build_jobs\n         WHERE id > $1 AND kind = 'package' AND state = 'scheduled' AND attempt < max_attempts\n         ORDER BY id LIMIT $2",
   "describe": {
     "columns": [
       {
@@ -79,6 +79,12 @@
             "name": "retry_jobs_cap"
           }
         }
+      },
+      {
+        "ordinal": 7,
+        "name": "active_badhosts: Json<BTreeMap<String, i64>>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -94,8 +100,9 @@
       false,
       false,
       true,
-      true
+      true,
+      null
     ]
   },
-  "hash": "2f7499708896cd2ed5dac8e035d18349e80837240f911061483a7ee172f552a3"
+  "hash": "d0b973217d0e07dbdcc270293cdb1187827524090459d667160c6fe60ae360a5"
 }

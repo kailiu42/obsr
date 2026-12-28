@@ -131,6 +131,9 @@ impl PgBuildJobs {
                  badhosts = CASE WHEN $8::bigint IS NOT NULL THEN j.badhosts || jsonb_build_object(
                      j.worker_id, live.checked_at + $8::bigint * interval '1 microsecond')
                      ELSE j.badhosts END,
+                 badhost_generations = CASE WHEN $8::bigint IS NOT NULL THEN
+                     j.badhost_generations || jsonb_build_object(j.worker_id, j.claimed_badhost_generation)
+                     ELSE j.badhost_generations END,
                  resource_retries = coalesce($9, j.resource_retries),
                  weak_retry_used = coalesce($10, j.weak_retry_used),
                  race_retry_used = coalesce($11, j.race_retry_used),

@@ -48,8 +48,10 @@ impl PgBuildJobs {
                       resource_grant AS "grant!: Json<GrantRecord>", resource_retries,
                       weak_retry_used, race_retry_used,
                       ARRAY(
-                          SELECT key FROM jsonb_each_text(badhosts)
-                          WHERE value::timestamptz > statement_timestamp()
+                          SELECT excluded.worker_id FROM jsonb_object_keys(badhosts) AS excluded(worker_id)
+                          LEFT JOIN workers w ON w.worker_id = excluded.worker_id
+                          WHERE badhost_deadline(badhosts, badhost_generations, excluded.worker_id,
+                              coalesce(w.badhost_generation, 0)) > statement_timestamp()
                       ) AS "badhosts!"
                FROM build_jobs
                WHERE id = $1 AND attempt = $2 AND kind IN ('package', 'yocto_build')
