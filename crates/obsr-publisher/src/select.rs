@@ -1303,6 +1303,39 @@ impl PackageSelection {
         for group in &self.manifest.groups {
             group.validate(format)?;
         }
+        let versioned = self.manifest.policy_digest.is_some();
+        let signing = |group: &Group| -> Result<Option<(&str, &str)>> {
+            let signature = group
+                .transfer
+                .as_ref()
+                .and_then(|receipt| receipt.signature.as_ref());
+            if !versioned && signature.is_none() {
+                return Ok(None);
+            }
+            let key = self
+                .verification_key
+                .as_deref()
+                .context("missing package key")?;
+            let fingerprint = fingerprint.context("missing signing key")?;
+            ensure!(
+                signature.is_none_or(|s| s.fingerprint.eq_ignore_ascii_case(fingerprint)),
+                "transfer receipt signing key differs from the publication key"
+            );
+            Ok(Some((key, fingerprint)))
+        };
+        self.manifest.reconcile_source_rpms(|group| {
+            let path = group.primary.path(format, &group.arch)?;
+            let file = if group.from_build {
+                build_reader(area, id, group)?.open_artifact(&path)?
+            } else {
+                previous()?.open_artifact(&path)?
+            };
+            // Check even the groups that will not be linked, including their
+            // transfer receipts and the digest of the pinned source bytes.
+            group
+                .primary
+                .verify_source_rpm(file, &mut buffer, signing(group)?)
+        })?;
         let mut pending = destinations(&self.manifest.groups)?;
         for groups in self
             .manifest
@@ -1383,17 +1416,7 @@ impl PackageSelection {
                     }
                     continue;
                 }
-                if self.manifest.policy_digest.is_some() || transfer_signature.is_some() {
-                    let key = self
-                        .verification_key
-                        .as_deref()
-                        .context("missing package key")?;
-                    let fingerprint = fingerprint.context("missing signing key")?;
-                    ensure!(
-                        transfer_signature
-                            .is_none_or(|s| s.fingerprint.eq_ignore_ascii_case(fingerprint)),
-                        "transfer receipt signing key differs from the publication key"
-                    );
+                if let Some((key, fingerprint)) = signing(group)? {
                     if let Some(signature) = &group.signature {
                         group.primary.verify_signed(
                             package,

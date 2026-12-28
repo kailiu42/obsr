@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::fs::File;
 use std::io::{self, Read};
 
@@ -18,6 +18,7 @@ use sqlx::PgConnection;
 
 use crate::policy::RepoFormat;
 
+use super::base_package;
 use super::transfer::{FileReceipt, Receipt};
 
 const VERSION: u32 = 2;
@@ -261,6 +262,86 @@ impl Manifest {
                 .then_with(|| a.package.cmp(&b.package))
                 .then_with(|| a.primary.filename.cmp(&b.primary.filename))
         });
+    }
+
+    pub(super) fn reconcile_source_rpms(
+        &mut self,
+        mut verify: impl FnMut(&Group) -> Result<u32>,
+    ) -> Result<()> {
+        if self.format != RepoFormat::RpmMd {
+            return Ok(());
+        }
+        let mut candidates: HashMap<_, (_, Vec<_>)> = HashMap::new();
+        for (index, group) in self.groups.iter().enumerate() {
+            let target = group.primary.target.as_str();
+            if target.starts_with("src/") && target.ends_with(".src.rpm") {
+                match candidates.entry((&group.arch, target)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert((index, Vec::new()));
+                    }
+                    Entry::Occupied(mut entry) => entry.get_mut().1.push(index),
+                }
+            }
+        }
+
+        let mut discard = HashSet::new();
+        'destination: for ((_, target), (first_index, rest)) in candidates {
+            let first = &self.groups[first_index];
+            let same_bytes = |a: &Group, b: &Group| {
+                a.primary.size == b.primary.size && a.primary.sha256 == b.primary.sha256
+            };
+            if rest.iter().all(|&i| same_bytes(first, &self.groups[i])) {
+                continue;
+            }
+
+            // Only different build units of the same proven source package
+            // qualify. Check the whole bucket before dropping any origin.
+            let Some(origin) = first.provenance else {
+                continue;
+            };
+            let base = base_package(&first.package);
+            let mut packages = HashSet::with_capacity(rest.len() + 1);
+            packages.insert(&first.package);
+            let mut winner = first;
+            for &i in &rest {
+                let group = &self.groups[i];
+                if group
+                    .provenance
+                    .is_none_or(|p| p.package_id != origin.package_id)
+                    || base_package(&group.package) != base
+                    || !packages.insert(&group.package)
+                {
+                    continue 'destination;
+                }
+                // The base name sorts before its `:<flavor>` suffixes.
+                if group.package.as_str() < winner.package.as_str() {
+                    winner = group;
+                }
+            }
+            let epoch = verify(first)?;
+            for &i in &rest {
+                ensure!(
+                    verify(&self.groups[i])? == epoch,
+                    "conflicting repository destination {target}: different source RPM epochs"
+                );
+            }
+            // Keep all independent origins of the winning bytes. The sealed
+            // tree cannot represent the losing bytes under the same path.
+            discard.extend(
+                std::iter::once(first_index)
+                    .chain(rest)
+                    .filter(|&i| !same_bytes(winner, &self.groups[i])),
+            );
+        }
+        if !discard.is_empty() {
+            let mut index = 0;
+            self.groups.retain(|_| {
+                let keep = !discard.contains(&index);
+                index += 1;
+                keep
+            });
+        }
+        Ok(())
     }
 }
 
@@ -562,13 +643,51 @@ impl Artifact {
         {
             let headers = RpmHeaders::read(&mut reader, self.size)
                 .with_context(|| format!("invalid RPM headers for {}", self.target))?;
-            let signature = header_signature(&headers.metadata).with_context(|| {
-                format!("missing or ambiguous RPM signature for {}", self.target)
-            })?;
-            verify_binary_detached(&mut headers.header.as_slice(), &signature, key, fingerprint)
-                .with_context(|| format!("invalid RPM signature for {}", self.target))?;
+            self.verify_rpm_signature(&headers, key, fingerprint)?;
         }
         self.verify_remaining(reader, buffer)
+    }
+
+    pub(super) fn verify_source_rpm(
+        &self,
+        file: File,
+        buffer: &mut [u8],
+        signing: Option<(&str, &str)>,
+    ) -> Result<u32> {
+        let mut reader = HashReader::new(file.take(self.size.saturating_add(1)));
+        let epoch = {
+            let headers = RpmHeaders::read(&mut reader, self.size)
+                .with_context(|| format!("invalid source RPM headers for {}", self.target))?;
+            let rpm = &headers.metadata;
+            let filename = self.filename.as_str().strip_suffix(".src.rpm");
+            let identity = [rpm.get_release()?, rpm.get_version()?, rpm.get_name()?];
+            ensure!(
+                headers.is_source_package()
+                    && filename.is_some_and(|name| name.rsplitn(3, '-').eq(identity)),
+                "invalid source RPM identity for {}",
+                self.target
+            );
+            if let Some((key, fingerprint)) = signing {
+                self.verify_rpm_signature(&headers, key, fingerprint)?;
+            }
+            headers
+                .epoch()
+                .with_context(|| format!("invalid source RPM epoch for {}", self.target))?
+        };
+        self.verify_remaining(reader, buffer)?;
+        Ok(epoch)
+    }
+
+    fn verify_rpm_signature(
+        &self,
+        headers: &RpmHeaders,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<()> {
+        let signature = header_signature(&headers.metadata)
+            .with_context(|| format!("missing or ambiguous RPM signature for {}", self.target))?;
+        verify_binary_detached(&mut headers.header.as_slice(), &signature, key, fingerprint)
+            .with_context(|| format!("invalid RPM signature for {}", self.target))
     }
 
     fn verify_remaining(&self, mut reader: HashReader<impl Read>, buffer: &mut [u8]) -> Result<()> {
