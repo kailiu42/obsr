@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT repository_id, arch, kind, package_name, max_attempts, worker_id AS \"worker_id!\",\n                      resource_grant AS \"grant!: Json<GrantRecord>\", resource_retries,\n                      weak_retry_used, race_retry_used,\n                      ARRAY(\n                          SELECT key FROM jsonb_each_text(badhosts)\n                          WHERE value::timestamptz > statement_timestamp()\n                      ) AS \"badhosts!\"\n               FROM build_jobs\n               WHERE id = $1 AND attempt = $2 AND kind IN ('package', 'yocto_build')\n                   AND state IN ('dispatched', 'building')\n                   AND resource_grant -> 'attempt' = to_jsonb(attempt)",
+  "query": "SELECT repository_id, arch, kind, package_name, max_attempts, worker_id AS \"worker_id!\",\n                      resource_grant AS \"grant!: Json<GrantRecord>\", resource_retries,\n                      weak_retry_used, race_retry_used,\n                      ARRAY(\n                          SELECT excluded.worker_id FROM jsonb_object_keys(badhosts) AS excluded(worker_id)\n                          LEFT JOIN workers w ON w.worker_id = excluded.worker_id\n                          WHERE badhost_deadline(badhosts, badhost_generations, excluded.worker_id,\n                              coalesce(w.badhost_generation, 0)) > statement_timestamp()\n                      ) AS \"badhosts!\"\n               FROM build_jobs\n               WHERE id = $1 AND attempt = $2 AND kind IN ('package', 'yocto_build')\n                   AND state IN ('dispatched', 'building')\n                   AND resource_grant -> 'attempt' = to_jsonb(attempt)",
   "describe": {
     "columns": [
       {
@@ -140,5 +140,5 @@
       null
     ]
   },
-  "hash": "c05cb3c24346771bc5c163a97bfe3ef1eb9759a0567edaccfa892d6dc99974a5"
+  "hash": "37c0525d400690c82df83250db24a12a2cba15254406066b49a3314792fb8b00"
 }

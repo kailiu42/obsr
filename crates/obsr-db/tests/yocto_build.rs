@@ -1275,7 +1275,8 @@ async fn cancellation_fences_results_except_for_the_requested_outcome() {
                     CommitStatus::Accepted
                 );
                 let row: (String, bool) = sqlx::query_as(
-                    "SELECT state, (badhosts->>'worker')::timestamptz = committed_at + interval '24 hours'
+                    "SELECT state, badhost_deadline(badhosts, badhost_generations, 'worker', 0)
+                         = committed_at + interval '15 minutes'
                      FROM build_jobs WHERE id = $1",
                 )
                 .bind(lease.job.id.get())

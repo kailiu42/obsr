@@ -9,18 +9,19 @@ use std::time::Duration;
 use obsr_db::advisory;
 use obsr_db::build::jobs::{
     BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CancelOutcome, JobAttempt,
-    MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, YoctoClaim, YoctoDomainCaps,
-    kill_building_job, yocto_control_jobs,
+    MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, YoctoClaim, YoctoCommit,
+    YoctoDomainCaps, kill_building_job, yocto_control_jobs,
 };
 use obsr_db::build::reservations::{self, ReservationRequest};
+use obsr_db::build::workers::PgWorkers;
 use obsr_db::build::{BuildError, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::lease::Claim;
 use obsr_db::testing::{TestDb, expire_build_job_lease, yocto_execution};
 use obsr_db::yocto::results::{YoctoWaveJob, enqueue_precise_wave};
 use obsr_model::types::{
-    Attempt, ExecutionClass, GrantRecord, IsolationPolicy, JobId, MultibuildName, ProjectName,
-    ResourceGrant, ResourceVector, SizingMode,
+    Attempt, BuildOutcome, ExecutionClass, GrantRecord, IsolationPolicy, JobId, MultibuildName,
+    ProjectName, ResourceGrant, ResourceVector, SizingMode,
 };
 use obsr_model::yocto::{
     YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef, YoctoSchemaVersion,
@@ -44,6 +45,67 @@ const GRANT: ResourceVector = ResourceVector {
 };
 
 #[tokio::test]
+async fn late_yocto_badhost_uses_the_generation_at_claim() {
+    let f = Fixture::new().await;
+    let id = f.schedule(ARCH, 1, f.primary, 0, 1.0).await;
+    sqlx::query(
+        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
+                              host_labels, worker_version, protocol_revision, slots, badhost_generation)
+         VALUES ($1, $1, 'pool', $2, ARRAY[$2::text], 'kvm', '{}', 'test', 2, 1, 7)",
+    )
+    .bind(WORKER)
+    .bind(ARCH)
+    .execute(f.pool())
+    .await
+    .expect("register the Yocto worker");
+    let lease = f.first_claim(ARCH).await.expect("first claim").item.lease;
+    let mut tx = f.pool().begin().await.expect("begin worker clear");
+    PgWorkers
+        .clear_badhost(&mut tx, WORKER)
+        .await
+        .expect("clear badhost");
+    tx.commit()
+        .await
+        .expect("commit clear before accepting the old result");
+    let mut tx = f.pool().begin().await.expect("begin Yocto settlement");
+    PgBuildJobs
+        .commit_yocto_result(
+            &mut tx,
+            f.shard,
+            lease,
+            YoctoCommit {
+                outcome: &BuildOutcome::BadHost,
+                manifest: &[],
+                output: None,
+                telemetry: None,
+                resolution: None,
+            },
+        )
+        .await
+        .expect("clear did not fence the active lease");
+    tx.commit().await.expect("settle the lease");
+    let penalized_generation: Option<i64> = sqlx::query_scalar(
+        "SELECT (badhost_generations ->> $2::text)::bigint FROM build_jobs WHERE id = $1",
+    )
+    .bind(id.get())
+    .bind(WORKER)
+    .fetch_one(f.pool())
+    .await
+    .expect("read the generation penalized by the late result");
+    assert_eq!(penalized_generation, Some(7));
+    let claim = f
+        .first_claim(ARCH)
+        .await
+        .expect("the late result does not penalize the current generation");
+    assert_eq!(claim.item.lease.job.id, id);
+    assert_eq!(
+        claim.item.lease.job.attempt.get(),
+        lease.job.attempt.get() + 1,
+    );
+    f.db.close().await;
+}
+
+#[tokio::test]
 async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
     let f = Fixture::new().await;
     let yocto = f.schedule(ARCH, 1, f.primary, 0, 0.0).await;
@@ -64,7 +126,7 @@ async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
     .await
     .expect("override policy at the composition and a colliding package");
     sqlx::query(
-        "UPDATE build_jobs SET badhosts = jsonb_build_object($2::text, clock_timestamp() + interval '1 hour')
+        "UPDATE build_jobs SET badhosts = jsonb_build_object($2::text, clock_timestamp() + interval '24 hours')
          WHERE id = $1",
     )
     .bind(yocto.get())
@@ -107,6 +169,7 @@ async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
     .unwrap();
     let request = ReservationRequest {
         worker_id: WORKER,
+        worker_incarnation: None,
         job_id: yocto,
         reserved: GRANT,
         starts_at: now,
@@ -885,6 +948,7 @@ impl Fixture {
 
 fn selector(arch: &str) -> BuildJobSelector {
     BuildJobSelector {
+        worker_incarnation: None,
         arch: arch.parse().expect("valid fixture target architecture"),
         host_arch: arch.parse().expect("valid fixture host architecture"),
         session_id: format!("session-{arch}"),

@@ -68,6 +68,7 @@ impl Build {
         let lease = PgBuildJobQueue::new(db.db())
             .claim(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     arch: prpa.arch().clone(),
                     host_arch: prpa.arch().clone(),
                     session_id: "session-worker".into(),

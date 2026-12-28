@@ -16,7 +16,7 @@ module dispatch_induction {
   pure def rank(s: M::State): int = {
     val f = s.faults
     val used = f.get("crash") + f.get("session") + f.get("leader")
-      + f.get("redis") + f.get("loss") + f.get("duplicate")
+      + f.get("redis") + f.get("loss") + f.get("duplicate") + f.get("clear")
     val resumes = M::JOBS.filter(j => {
       val a = s.jobs.get(j)
       if (M::active(a.row) and a.accepted) {
@@ -39,8 +39,8 @@ module dispatch_induction {
     } else false
     val pending = live and a.messages.exists(m =>
       (m.kind == "commit" or m.kind == "finish") and m.token == M::token(r))
-    val first = r.badhosts.get(1).ticks
-    val second = r.badhosts.get(2).ticks
+    val first = M::effectiveTicks(s, r, 1)
+    val second = M::effectiveTicks(s, r, 2)
     val maximum = if (first > second) first else second
     {
       phase: r.status, attempt: r.attempt, lease: r.leaseTicks, heartbeat: a.heartbeat,
@@ -104,7 +104,8 @@ module dispatch_induction {
     nondet n = 0.to(M::MAX_ATTEMPTS).oneOf()
     nondet banned = M::WORKERS.powerset().oneOf()
     nondet redis = Bool.oneOf()
-    val bans = M::WORKERS.mapBy(w => {ticks: if (banned.contains(w)) M::BADHOST_TICKS else 0, replica: 0})
+    val bans = M::WORKERS.mapBy(w =>
+      {ticks: if (banned.contains(w)) M::BADHOST_TICKS else 0, replica: 0, generation: 0})
     val r = M::emptyJob.row.with("status", phase).with("attempt", n)
       .with("badhosts", bans).with("lastLease", 2)
     val a = M::emptyJob.with("row", r).with("messages", deliveries(r))
@@ -144,11 +145,30 @@ module dispatch_induction {
     nondet n = 1.to(M::MAX_ATTEMPTS - 1).oneOf()
     nondet banned = M::WORKERS.exclude(Set(w)).powerset().oneOf()
     nondet redis = Bool.oneOf()
-    val bans = M::WORKERS.mapBy(x => {ticks: if (banned.contains(x)) M::BADHOST_TICKS else 0, replica: 0})
+    val bans = M::WORKERS.mapBy(x =>
+      {ticks: if (banned.contains(x)) M::BADHOST_TICKS else 0, replica: 0, generation: 0})
     val r = M::emptyJob.row.with("status", "scheduled").with("attempt", n).with("worker", w)
       .with("committed", "failed").with("resourceRetries", M::RESOURCE_RETRIES)
       .with("badhosts", bans).with("lastLease", 2)
     M::state' = basis(j, M::emptyJob.with("row", r).with("messages", deliveries(r)), redis)
+  }
+
+  // A generation advance need not touch the job row. Cover both an
+  // ineffective persisted ban and a live assignment claimed before the clear.
+  action cleared = {
+    nondet j = M::JOBS.oneOf()
+    nondet w = M::WORKERS.oneOf()
+    nondet phase = Set("scheduled", "building").oneOf()
+    val active = phase == "building"
+    val ban = M::NO_PENALTY.with("ticks", M::BADHOST_TICKS)
+    val r = M::emptyJob.row.with("status", phase).with("attempt", 1)
+      .with("lastLease", 2).with("worker", w)
+      .with("session", if (active) 1 else 0).with("leaseTicks", if (active) M::LEASE_TICKS else 0)
+      .with("badhosts", M::WORKERS.mapBy(_ => ban))
+    val a = M::emptyJob.with("row", r)
+      .with("messages", if (active) Set(M::message("commit", M::token(r), "badhost")) else Set())
+    val s = basis(j, a, true)
+    M::state' = s.with("workers", s.workers.setBy(w, worker => worker.with("badhostGeneration", 1)))
   }
 
   // Exercise the unique-key exclusion itself, including when the other
@@ -168,7 +188,7 @@ module dispatch_induction {
   action traceStep = all { previous' = M::state, M::step, checked' = true }
   action init = all {
     checked' = false, previous' = M::initialState,
-    any { M::init, inactive, running, healed, reserved }
+    any { M::init, inactive, running, healed, cleared, reserved }
   }
   action step = all { not(checked), traceStep }
 

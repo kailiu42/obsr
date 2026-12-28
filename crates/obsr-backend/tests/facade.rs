@@ -717,6 +717,7 @@ impl Fixture {
         PgBuildJobQueue::new(self.db.db())
             .claim(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     arch: arch.clone(),
                     host_arch: arch.clone(),
                     session_id: format!("session-{worker}"),

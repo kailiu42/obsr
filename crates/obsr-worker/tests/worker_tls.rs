@@ -1135,6 +1135,12 @@ async fn rev2_advertises_capacity_after_each_start_until_draining() {
 async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() {
     let mut worker = Worker::with_resources(2, "30s").await;
     let mut session = worker.connect().await;
+    let incarnation = session
+        .hello
+        .incarnation
+        .clone()
+        .filter(|id| !id.is_empty())
+        .expect("worker advertises a process incarnation");
     let capacity = vector(1_000, 120, 124);
     let occupied = vector(600, 32, 40);
     let charge = vector(400, 80, 80);
@@ -1168,6 +1174,10 @@ async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() 
     session.cut().await;
 
     let mut session = worker.connect().await;
+    assert_eq!(
+        session.hello.incarnation.as_deref(),
+        Some(incarnation.as_str())
+    );
     assert_eq!(
         session.hello.resume,
         [ResumeJob {
@@ -1209,6 +1219,13 @@ async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() 
     worker.allow_kills();
     worker.restart().await;
     let mut session = worker.connect().await;
+    let restarted = session
+        .hello
+        .incarnation
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .expect("restarted worker advertises a process incarnation");
+    assert_ne!(restarted, incarnation);
     assert!(session.hello.resume.is_empty());
     session.welcome_revision(2).await;
     assert_free(&mut session, 2, capacity).await;
@@ -2231,12 +2248,14 @@ async fn oidc_refresh_reads_rotated_secret_and_resumes_active_build() {
     let job = 1;
     let build = begin(&worker, &mut session, job).await;
     let original = session.access_generation;
+    let incarnation = session.hello.incarnation.clone();
     worker.rotate_secret();
     session = worker.connect().await;
     assert!(
         session.access_generation > original,
         "reconnected with original OIDC token"
     );
+    assert_eq!(session.hello.incarnation, incarnation);
     assert_eq!(
         session.hello.resume,
         [ResumeJob {

@@ -566,6 +566,7 @@ async fn dispatcher_drill_keeps_queue_evidence_when_heartbeat_and_probes_fail() 
     let claims = PgBuildJobQueue::new(db.db())
         .claim(
             &BuildJobSelector {
+                worker_incarnation: None,
                 arch: ARCH.parse()?,
                 host_arch: "aarch64".parse()?,
                 session_id: "diagnostic-test-session".into(),

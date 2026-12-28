@@ -16,7 +16,11 @@ pub(super) fn job(status: &mut PackageStatus, job: &TargetJob) {
     }
     match job.state {
         BuildJobState::Scheduled => {
-            if let Some(reason) = job.wait_reason {
+            if let Some(seconds) = job.badhost_wait_seconds {
+                status.details = Some(format!(
+                    "badhost: all eligible workers cooling down; retry in {seconds}s"
+                ));
+            } else if let Some(reason) = job.wait_reason {
                 let detail = match reason {
                     WaitReason::NoWorker => "no worker available for this architecture",
                     WaitReason::Isolation => "no worker meets the isolation policy",

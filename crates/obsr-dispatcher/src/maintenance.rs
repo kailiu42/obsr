@@ -16,6 +16,7 @@ use crate::{Gateway, liveness::Heartbeat, matching, reservations, sizing};
 const FOLD_LIMIT: u32 = 64;
 const REFIT_LIMIT: u32 = 32;
 const WAIT_LIMIT: u32 = 256;
+const WAIT_INTERVAL_SECONDS: u64 = 15;
 const RESERVATION_INTERVAL_SECONDS: u64 = 15;
 
 fn interval(seconds: u64) -> Interval {
@@ -172,20 +173,24 @@ async fn partitions(g: &Gateway) {
 
 async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
     let queue = PgBuildJobQueue::new(&g.0.db);
-    let mut timer = interval(15);
-    loop {
+    let snapshot_lifetime = Duration::from_secs(WAIT_INTERVAL_SECONDS);
+    let mut timer = interval(WAIT_INTERVAL_SECONDS);
+    'ticks: loop {
         timer.tick().await;
-        let workers = match online_workers(g).await {
-            Ok(Some(workers)) => workers,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(%error, "scheduled job wait reason snapshot failed");
-                continue;
-            }
+        let mut sampled_at = time::Instant::now();
+        let Some(mut workers) = wait_workers(g).await else {
+            continue;
         };
         for lane in [matching::JobLane::Package, matching::JobLane::Yocto] {
             let mut after = None;
             loop {
+                if sampled_at.elapsed() >= snapshot_lifetime {
+                    sampled_at = time::Instant::now();
+                    let Some(fresh) = wait_workers(g).await else {
+                        continue 'ticks;
+                    };
+                    workers = fresh;
+                }
                 let result = match lane {
                     matching::JobLane::Package => {
                         queue
@@ -219,6 +224,16 @@ async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
                     }
                 }
             }
+        }
+    }
+}
+
+async fn wait_workers(g: &Gateway) -> Option<Vec<WorkerHello>> {
+    match online_workers(g).await {
+        Ok(workers) => workers,
+        Err(error) => {
+            tracing::warn!(%error, "scheduled job wait reason snapshot failed");
+            None
         }
     }
 }

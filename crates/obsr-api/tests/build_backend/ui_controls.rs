@@ -368,6 +368,7 @@ async fn start_job(build: &Build, id: JobId) -> Result<JobLease> {
     let lease = PgBuildJobQueue::new(db)
         .claim_matching(
             &BuildJobSelector {
+                worker_incarnation: None,
                 arch: build.prpa.arch().clone(),
                 host_arch: build.prpa.arch().clone(),
                 session_id: "replacement-session".into(),

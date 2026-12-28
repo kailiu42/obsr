@@ -262,6 +262,15 @@ async fn dispatch_fencing_migrates_jobs_above_the_default_attempt_limit() {
         .expect("read dispatch fencing constraints after expansion");
     assert_eq!(unvalidated, [false, false]);
 
+    sqlx::query(
+        "UPDATE build_jobs SET badhosts = jsonb_build_object(
+             'worker', '2030-01-02T00:00:00Z',
+             'earlier-worker', '2029-12-31T23:00:00Z'
+         ) WHERE package_name = 'retryable'",
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed deadlines written before worker generations");
     migrate::run(db)
         .await
         .expect("validate constraints and build the exhausted jobs index");
@@ -287,10 +296,23 @@ async fn dispatch_fencing_migrates_jobs_above_the_default_attempt_limit() {
                 String::from("scheduled"),
                 2,
                 5,
-                true
+                false
             ),
         ]
     );
+    let deadlines: (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT (badhosts ->> 'worker')::timestamptz = '2030-01-02T00:00:00Z'::timestamptz,
+                badhost_deadline(badhosts, badhost_generations, 'worker', 0)
+                    = '2030-01-01T00:15:00Z'::timestamptz,
+                badhost_deadline(badhosts, badhost_generations, 'earlier-worker', 0)
+                    < '2030-01-01T00:00:00Z'::timestamptz,
+                badhost_deadline(badhosts, badhost_generations, 'worker', 1) IS NULL
+         FROM build_jobs WHERE package_name = 'retryable'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("check effective deadlines across the migration");
+    assert_eq!(deadlines, (true, true, true, true));
     let validated: Vec<bool> = sqlx::query_scalar(CHECKS)
         .fetch_all(db.pool())
         .await

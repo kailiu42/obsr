@@ -684,6 +684,7 @@ async fn building_jobs_are_sorted_and_scoped_to_the_exact_target() {
             .queue
             .claim(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     arch: epoch.arch.clone(),
                     host_arch: epoch.arch.clone(),
                     ..selector("session")
@@ -2519,6 +2520,7 @@ async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
 fn selector(session: &str) -> BuildJobSelector {
     let arch: obsr_model::types::Arch = "x86_64".parse().expect("valid architecture");
     BuildJobSelector {
+        worker_incarnation: None,
         host_arch: arch.clone(),
         arch,
         session_id: session.into(),

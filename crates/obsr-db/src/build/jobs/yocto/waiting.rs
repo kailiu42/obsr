@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use obsr_model::types::{Arch, EffectivePolicy, JobId, ResourceVector, WaitReason};
+use obsr_model::types::{Arch, EffectivePolicy, JobId, ResourceVector};
 use sqlx::PgTransaction;
 use sqlx::types::Json;
 
@@ -8,6 +8,7 @@ use super::super::{
     BuildError, PgBuildJobQueue, ReaperEpoch, policies, pool, waiting::store_reasons,
 };
 use super::claim::{YoctoDomainCaps, YoctoDomainRef, domain_load};
+use crate::build::scheduling::WaitDiagnostic;
 
 /// A scheduled Yocto job and its current inputs for wait-reason classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,10 +31,12 @@ pub struct WaitingYoctoJob {
     /// Whether the write domain's active job count meets its cap in this snapshot.
     /// Always false when the domain is absent.
     pub domain_full: bool,
+    /// Workers with an active exclusion for their current generation at the database snapshot.
+    pub active_badhosts: BTreeMap<String, i64>,
 }
 
 impl PgBuildJobQueue {
-    /// Classifies a page of scheduled Yocto jobs and stores only changed wait reasons.
+    /// Classifies Yocto jobs, updating changed reasons and renewing bad-host evidence.
     ///
     /// Domain capacity is advisory here: callers can report worker admission failures
     /// even for a full domain. Claiming still enforces capacity under the dispatch lock.
@@ -53,7 +56,7 @@ impl PgBuildJobQueue {
         after: Option<JobId>,
         limit: u32,
         caps: &YoctoDomainCaps,
-        classify: impl FnMut(&WaitingYoctoJob) -> Option<WaitReason> + Send,
+        classify: impl FnMut(&WaitingYoctoJob) -> Option<WaitDiagnostic> + Send,
     ) -> Result<Option<JobId>, BuildError> {
         if limit == 0 {
             return Err(BuildError::InvalidInput);
@@ -70,13 +73,16 @@ async fn refresh_in_tx(
     after: Option<JobId>,
     limit: u32,
     caps: &YoctoDomainCaps,
-    mut classify: impl FnMut(&WaitingYoctoJob) -> Option<WaitReason> + Send,
+    mut classify: impl FnMut(&WaitingYoctoJob) -> Option<WaitDiagnostic> + Send,
 ) -> Result<Option<JobId>, BuildError> {
     fence.fence(tx).await?;
     let rows = sqlx::query!(
         r#"SELECT id, attempt, arch, repository_id,
                   resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
-                  (task_spec #>> '{execution,domain_chain,0}')::bigint AS domain_id
+                  (task_spec #>> '{execution,domain_chain,0}')::bigint AS domain_id,
+                  CASE WHEN badhosts <> '{}'::jsonb
+                       THEN active_badhost_generations(badhosts, badhost_generations) END
+                      AS "active_badhosts: Json<BTreeMap<String, i64>>"
            FROM build_jobs
            WHERE id > $1 AND kind = 'yocto_build' AND state = 'scheduled' AND attempt < max_attempts
            ORDER BY id LIMIT $2"#,
@@ -109,7 +115,7 @@ async fn refresh_in_tx(
             .await?;
     let mut ids = Vec::with_capacity(rows.len());
     let mut attempts = Vec::with_capacity(rows.len());
-    let mut reasons = Vec::with_capacity(rows.len());
+    let mut diagnostics = Vec::with_capacity(rows.len());
     for (row, policy) in rows.into_iter().zip(policies) {
         let domain = row.domain_id.and_then(|id| domains.get(&id));
         let job = WaitingYoctoJob {
@@ -125,11 +131,12 @@ async fn refresh_in_tx(
             policy,
             domain: domain.map(|(domain, _)| domain.clone()),
             domain_full: domain.is_some_and(|(_, full)| *full),
+            active_badhosts: row.active_badhosts.map(|value| value.0).unwrap_or_default(),
         };
         ids.push(row.id);
         attempts.push(row.attempt);
-        reasons.push(classify(&job).map(WaitReason::as_str));
+        diagnostics.push(classify(&job));
     }
-    store_reasons(tx, &ids, &attempts, &reasons).await?;
+    store_reasons(tx, &ids, &attempts, &diagnostics).await?;
     Ok(next)
 }

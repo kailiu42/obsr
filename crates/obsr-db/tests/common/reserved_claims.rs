@@ -59,6 +59,7 @@ async fn reserve(fixture: &Fixture, job_id: JobId) -> WorkerReservation {
         &mut tx,
         &ReservationRequest {
             worker_id: WORKER,
+            worker_incarnation: None,
             job_id,
             reserved: CAPACITY,
             starts_at: now + Duration::minutes(2),
@@ -295,7 +296,7 @@ async fn badhost_and_attempt_exhaustion_leave_the_hold_without_pricing() {
     let pool = fixture.test.db().pool();
     sqlx::query(
         "UPDATE build_jobs
-         SET badhosts = jsonb_build_object($2::text, clock_timestamp() + interval '1 minute')
+         SET badhosts = jsonb_build_object($2::text, clock_timestamp() + interval '24 hours')
          WHERE id = $1",
     )
     .bind(id.get())

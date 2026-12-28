@@ -1,6 +1,7 @@
 //! Durable build jobs, scheduler state, worker registrations, and result indexes.
 
 pub mod aggregate;
+mod badhost;
 pub mod binaries;
 pub mod diagnostic_queue;
 pub mod diagnostics;

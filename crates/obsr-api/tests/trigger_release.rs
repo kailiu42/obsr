@@ -296,6 +296,7 @@ impl Fixture {
         let lease = PgBuildJobQueue::new(db)
             .claim(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     arch: prpa.arch().clone(),
                     host_arch: prpa.arch().clone(),
                     session_id: "release-test".into(),

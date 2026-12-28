@@ -1,9 +1,12 @@
 //! Fenced classification of scheduled jobs without blocking dispatch.
 
-use obsr_model::types::{Arch, EffectivePolicy, JobId, MultibuildName, ResourceVector, WaitReason};
+use std::collections::BTreeMap;
+
+use obsr_model::types::{Arch, EffectivePolicy, JobId, MultibuildName, ResourceVector};
 use sqlx::PgTransaction;
 use sqlx::types::Json;
 
+use super::super::scheduling::WaitDiagnostic;
 use super::{BuildError, PgBuildJobQueue, ReaperEpoch, job_write, policies, pool};
 
 /// A scheduled job and the effective policy a worker must satisfy.
@@ -24,10 +27,12 @@ pub struct WaitingJob {
     pub retry_jobs_cap: Option<u32>,
     /// Effective control-plane policy for the destination package.
     pub policy: EffectivePolicy,
+    /// Workers with an active exclusion for their current generation at the database snapshot.
+    pub active_badhosts: BTreeMap<String, i64>,
 }
 
 impl PgBuildJobQueue {
-    /// Classifies a page of eligible jobs and stores only changed wait reasons.
+    /// Classifies a page of eligible jobs, updating changed reasons and renewing bad-host evidence.
     ///
     /// Each page commits independently. Continue from the returned ID when the scan
     /// filled the page, even if a job was claimed or locked before the update. The
@@ -42,7 +47,7 @@ impl PgBuildJobQueue {
         fence: &ReaperEpoch,
         after: Option<JobId>,
         limit: u32,
-        classify: impl FnMut(&WaitingJob) -> Option<WaitReason> + Send,
+        classify: impl FnMut(&WaitingJob) -> Option<WaitDiagnostic> + Send,
     ) -> Result<Option<JobId>, BuildError> {
         if limit == 0 {
             return Err(BuildError::InvalidInput);
@@ -58,12 +63,15 @@ async fn refresh_in_tx(
     fence: &ReaperEpoch,
     after: Option<JobId>,
     limit: u32,
-    mut classify: impl FnMut(&WaitingJob) -> Option<WaitReason> + Send,
+    mut classify: impl FnMut(&WaitingJob) -> Option<WaitDiagnostic> + Send,
 ) -> Result<Option<JobId>, BuildError> {
     fence.fence(tx).await?;
     let rows = sqlx::query!(
         r#"SELECT id, attempt, arch, repository_id, package_name,
-                resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap
+                resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
+                CASE WHEN badhosts <> '{}'::jsonb
+                     THEN active_badhost_generations(badhosts, badhost_generations) END
+                    AS "active_badhosts: Json<BTreeMap<String, i64>>"
          FROM build_jobs
          WHERE id > $1 AND kind = 'package' AND state = 'scheduled' AND attempt < max_attempts
          ORDER BY id LIMIT $2"#,
@@ -93,7 +101,7 @@ async fn refresh_in_tx(
     let policies = policies::load_effective_batch(tx, &keys).await?;
     let mut ids = Vec::with_capacity(rows.len());
     let mut attempts = Vec::with_capacity(rows.len());
-    let mut reasons = Vec::with_capacity(rows.len());
+    let mut diagnostics = Vec::with_capacity(rows.len());
     for ((row, package_name), policy) in rows.into_iter().zip(policies) {
         let job = WaitingJob {
             id: JobId::new(row.id),
@@ -107,12 +115,13 @@ async fn refresh_in_tx(
                 .transpose()
                 .map_err(|_| BuildError::InvalidInput)?,
             policy,
+            active_badhosts: row.active_badhosts.map(|value| value.0).unwrap_or_default(),
         };
         ids.push(row.id);
         attempts.push(row.attempt);
-        reasons.push(classify(&job).map(WaitReason::as_str));
+        diagnostics.push(classify(&job));
     }
-    store_reasons(tx, &ids, &attempts, &reasons).await?;
+    store_reasons(tx, &ids, &attempts, &diagnostics).await?;
     Ok(next)
 }
 
@@ -120,22 +129,40 @@ pub(super) async fn store_reasons(
     tx: &mut PgTransaction<'_>,
     ids: &[i64],
     attempts: &[i32],
-    reasons: &[Option<&str>],
+    diagnostics: &[Option<WaitDiagnostic>],
 ) -> Result<(), BuildError> {
+    let mut reasons = Vec::with_capacity(diagnostics.len());
+    let mut badhosts = Vec::with_capacity(diagnostics.len());
+    for diagnostic in diagnostics {
+        let (reason, workers) = match diagnostic {
+            Some(WaitDiagnostic::Other(reason)) => (Some(reason.as_str()), None),
+            Some(WaitDiagnostic::Badhost(workers)) => (None, Some(Json(workers))),
+            None => (None, None),
+        };
+        reasons.push(reason);
+        badhosts.push(workers);
+    }
     sqlx::query!(
         "WITH locked AS MATERIALIZED (
-             SELECT j.id, reason.value
-             FROM unnest($1::bigint[], $2::integer[], $3::text[]) AS reason(id, attempt, value)
+             SELECT j.id, reason.value, reason.badhosts
+             FROM unnest($1::bigint[], $2::integer[], $3::text[], $4::jsonb[])
+                 AS reason(id, attempt, value, badhosts)
              JOIN build_jobs j ON j.id = reason.id AND j.attempt = reason.attempt
              WHERE j.state = 'scheduled' AND j.attempt < j.max_attempts
-               AND j.wait_reason IS DISTINCT FROM reason.value
+               AND (j.wait_reason IS DISTINCT FROM reason.value
+                    OR j.badhost_wait_workers IS DISTINCT FROM reason.badhosts
+                    OR reason.badhosts IS NOT NULL)
              ORDER BY j.id FOR UPDATE OF j SKIP LOCKED
          )
-         UPDATE build_jobs j SET wait_reason = locked.value
+         UPDATE build_jobs j SET wait_reason = locked.value,
+             badhost_wait_workers = locked.badhosts,
+             badhost_wait_checked_at = CASE WHEN locked.badhosts IS NOT NULL
+                                            THEN transaction_timestamp() END
          FROM locked WHERE j.id = locked.id",
         ids,
         attempts,
-        reasons as _,
+        &reasons as _,
+        &badhosts as _,
     )
     .execute(&mut **tx)
     .await

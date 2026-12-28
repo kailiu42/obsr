@@ -190,6 +190,7 @@ async fn expired_hold_survives_replica_exit_until_deadline_and_rev_one_uses_slot
             &mut tx,
             &reservations::ReservationRequest {
                 worker_id: "reconnecting",
+                worker_incarnation: None,
                 job_id: reserved,
                 reserved: CAPACITY,
                 starts_at: now,
@@ -255,6 +256,7 @@ async fn expired_hold_survives_replica_exit_until_deadline_and_rev_one_uses_slot
             &mut tx,
             &reservations::ReservationRequest {
                 worker_id: "legacy-packing",
+                worker_incarnation: None,
                 job_id: reserved,
                 reserved: CAPACITY,
                 starts_at: now,
@@ -564,6 +566,7 @@ async fn only_a_short_profiled_job_backfills_a_hold() {
         &mut tx,
         &reservations::ReservationRequest {
             worker_id: "backfilling",
+            worker_incarnation: None,
             job_id: large,
             reserved: CAPACITY,
             starts_at: now + time::Duration::seconds(30),
@@ -644,6 +647,7 @@ async fn leader_releases_cancelled_offline_and_shadow_reservations() {
             &mut tx,
             &reservations::ReservationRequest {
                 worker_id: worker,
+                worker_incarnation: None,
                 job_id: job,
                 reserved: CAPACITY,
                 starts_at: now,

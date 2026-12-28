@@ -30,6 +30,8 @@ enum Command {
     Migrate(cmd::migrate::Args),
     /// Provision local accounts.
     User(cmd::user::Args),
+    /// Manage worker registrations.
+    Worker(cmd::worker::Args),
     /// Check storage consistency.
     Fsck(cmd::fsck::Args),
     /// Inspect and backfill the search indexes and projections.
@@ -68,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Config(args) => cmd::config::run(args).await,
         Command::Migrate(args) => cmd::migrate::run(args).await,
         Command::User(args) => cmd::user::run(args).await,
+        Command::Worker(args) => cmd::worker::run(args).await,
         Command::Fsck(args) => cmd::fsck::run(args).await,
         Command::Search(args) => cmd::search::run(args).await,
     }

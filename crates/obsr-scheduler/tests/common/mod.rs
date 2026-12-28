@@ -633,6 +633,7 @@ impl Fixture {
         let claims = queue
             .claim_matching(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     arch: self.epoch.arch.clone(),
                     host_arch: self.epoch.arch.clone(),
                     session_id: "scenario-session".into(),

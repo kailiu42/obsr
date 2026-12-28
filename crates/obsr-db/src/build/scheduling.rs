@@ -161,6 +161,8 @@ pub struct TargetJob {
     pub state: BuildJobState,
     /// Why no worker matched this job, if it is still scheduled and has been classified.
     pub wait_reason: Option<WaitReason>,
+    /// Seconds until the first eligible worker's exclusion expires, if all are cooling down.
+    pub badhost_wait_seconds: Option<i64>,
     /// Source checksum selected for the build.
     pub srcmd5: SrcMd5,
     /// OBS backend job name.
@@ -173,6 +175,21 @@ pub struct TargetJob {
     pub ready_at: OffsetDateTime,
     /// Committed build outcome, if any.
     pub result: Option<BuildOutcome>,
+}
+
+/// The dispatcher's classification of why no worker can run a scheduled job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitDiagnostic {
+    /// No worker meets the architecture, policy, or capacity requirements.
+    Other(WaitReason),
+    /// Every eligible worker has an active bad-host exclusion, keyed by worker ID and generation.
+    Badhost(BTreeMap<String, i64>),
+}
+
+impl From<WaitReason> for WaitDiagnostic {
+    fn from(reason: WaitReason) -> Self {
+        Self::Other(reason)
+    }
 }
 
 /// A queued job and the inputs needed to recompute its dispatch priority.
@@ -557,7 +574,11 @@ pub async fn list_target_jobs(
 ) -> Result<Vec<TargetJob>, BuildError> {
     sqlx::query!(
         "SELECT id, attempt, package_name, state, srcmd5, job_name, cancel_mode, worker_id,
-                ready_at, result, CASE WHEN state = 'scheduled' THEN wait_reason END AS wait_reason
+                ready_at, result, CASE WHEN state = 'scheduled' THEN wait_reason END AS wait_reason,
+                CASE WHEN state = 'scheduled' AND badhost_wait_workers IS NOT NULL
+                     THEN badhost_wait_seconds(
+                         badhosts, badhost_generations, badhost_wait_workers, badhost_wait_checked_at
+                     ) END AS badhost_wait_seconds
          FROM build_jobs
          WHERE repository_id = $1 AND arch = $2 AND kind = 'package'
            AND state IN ('scheduled', 'dispatched', 'building', 'signing', 'finished')
@@ -577,6 +598,7 @@ pub async fn list_target_jobs(
                 .wait_reason
                 .as_deref()
                 .and_then(|reason| reason.parse().ok()),
+            badhost_wait_seconds: row.badhost_wait_seconds,
             srcmd5: row.srcmd5.try_into()?,
             job_name: row.job_name,
             cancel_mode: row

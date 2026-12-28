@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
+use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{
     BuildJobRepository, CancelMode, CommitStatus, FailureStage, JobLease, MatchCursor,
     PgBuildJobQueue, PgBuildJobs,
 };
+use obsr_db::build::workers::PgWorkers;
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::testing::{expire_build_job_badhost, expire_build_job_lease};
@@ -12,7 +14,159 @@ use obsr_model::types::{BuildOutcome, JobId};
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 
-use super::{Fixture, LEASE, expect_hint, selector};
+use super::{DEADLINE, Fixture, LEASE, expect_hint, selector};
+
+#[tokio::test]
+async fn clear_and_restart_do_not_fence_existing_leases_or_reapply_late_badhosts() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.test.db().pool();
+    let id = fixture.schedule("generation-fencing", false).await;
+    let worker = "generation-worker";
+    sqlx::query(
+        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
+                              host_labels, worker_version, protocol_revision, slots, incarnation)
+         VALUES ($1, $1, 'pool', 'x86_64', ARRAY['x86_64'], 'kvm', '{}', 'test', 2, 1, 'first')",
+    )
+    .bind(worker)
+    .execute(pool)
+    .await
+    .expect("register a worker with an explicit incarnation");
+    let mut first_process = selector("first-session");
+    first_process.worker_incarnation = Some("first".into());
+    let first = fixture
+        .queue
+        .claim(&first_process, 1, LEASE, worker)
+        .await
+        .expect("assign the registered worker")
+        .pop()
+        .expect("first attempt")
+        .item
+        .lease;
+
+    let mut tx = fixture.begin().await;
+    assert_eq!(
+        PgWorkers
+            .clear_badhost(&mut tx, worker)
+            .await
+            .expect("clear the registered worker"),
+        Some(1),
+    );
+    tx.commit().await.expect("durably clear badhost");
+    assert_eq!(
+        fixture
+            .commit(first, &BuildOutcome::BadHost, &[])
+            .await
+            .expect("settle the old lease"),
+        CommitStatus::Accepted,
+    );
+    let second = fixture
+        .queue
+        .claim(&first_process, 1, LEASE, worker)
+        .await
+        .expect("claim after accepting the old generation's result")
+        .pop()
+        .expect("late result did not reapply the cleared penalty")
+        .item
+        .lease;
+    assert_eq!(second.job.id, id);
+    assert_eq!(
+        fixture
+            .commit(second, &BuildOutcome::BadHost, &[])
+            .await
+            .expect("settle the new lease"),
+        CommitStatus::Accepted,
+    );
+
+    let mut tx = fixture.begin().await;
+    PgWorkers
+        .register_incarnation(&mut tx, worker, Some("first"))
+        .await
+        .expect("reconnect the same process");
+    tx.commit().await.expect("commit same-process registration");
+    assert!(
+        fixture
+            .queue
+            .claim(&first_process, 1, LEASE, worker)
+            .await
+            .expect("same process retains the penalty")
+            .is_empty()
+    );
+    let fresh = fixture.schedule("racing-registration", false).await;
+    let mut tx = fixture.begin().await;
+    sqlx::query("SELECT worker_id FROM workers WHERE worker_id = $1 FOR NO KEY UPDATE")
+        .bind(worker)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("hold the registration lock");
+    let (scanned, scanned_rx) = tokio::sync::oneshot::channel();
+    let racing = tokio::spawn({
+        let queue = fixture.queue.clone();
+        let old_process = first_process.clone();
+        async move {
+            let mut scanned = Some(scanned);
+            queue
+                .claim_matching(
+                    &old_process,
+                    1,
+                    LEASE,
+                    worker,
+                    &mut MatchCursor::default(),
+                    |candidate| {
+                        if candidate.id != fresh {
+                            return false;
+                        }
+                        if let Some(scanned) = scanned.take() {
+                            let _ = scanned.send(());
+                        }
+                        true
+                    },
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(DEADLINE, scanned_rx)
+        .await
+        .expect("candidate scan does not wait on the registration lock")
+        .expect("old process found a candidate");
+    PgWorkers
+        .register_incarnation(&mut tx, worker, Some("second"))
+        .await
+        .expect("register a replacement process");
+    tx.commit().await.expect("commit replacement process");
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, racing)
+            .await
+            .expect("racing claim observes the committed registration")
+            .expect("join the racing claim"),
+        Err(BuildError::Fenced),
+    ));
+    assert!(matches!(
+        fixture.queue.claim(&first_process, 1, LEASE, worker).await,
+        Err(BuildError::Fenced),
+    ));
+    let mut second_process = selector("second-session");
+    second_process.worker_incarnation = Some("second".into());
+    let third = fixture
+        .queue
+        .claim_matching(
+            &second_process,
+            1,
+            LEASE,
+            worker,
+            &mut MatchCursor::default(),
+            |candidate| candidate.id == id,
+        )
+        .await
+        .expect("claim as the replacement process")
+        .pop()
+        .expect("old penalty was cleared");
+    assert_eq!(third.item.lease.job.id, id);
+    assert_eq!(
+        third.item.lease.job.attempt.get(),
+        second.job.attempt.get() + 1
+    );
+    fixture.close().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn claimers_respect_the_attempt_cap_and_the_scheduler_can_fail_exhausted_jobs() {

@@ -127,6 +127,7 @@ fn worker_session_messages_round_trip() {
             }),
             execution_class: ExecutionClass::Kvm as i32,
             capabilities: vec!["network".into(), "nested-virt".into()],
+            incarnation: Some("process-1".into()),
         }),
         RequestMessage::Heartbeat(Heartbeat {
             slots: vec![
@@ -200,7 +201,7 @@ fn hello_build_metadata_preserves_v1_wire_tags() {
 }
 
 #[test]
-fn hello_capacity_fields_preserve_v1_wire_compatibility() {
+fn hello_capacity_and_incarnation_fields_preserve_v1_wire_compatibility() {
     let legacy = b"\x0a\x01w\x12\x01p\x1a\x03x86\x22\x03x86\x22\x03arm\
                    \x2a\x11\x0a\x03avx\x10\x08\x18\x04\x20\x10\x28\x20\x30\x40\x38\x01\
                    \x32\x03kvm\x3a\x03ssd\x42\x06\x0a\x01v\x12\x01f\
@@ -242,6 +243,7 @@ fn hello_capacity_fields_preserve_v1_wire_compatibility() {
         capacity: None,
         execution_class: ExecutionClass::Unspecified as i32,
         capabilities: Vec::new(),
+        incarnation: None,
     };
     assert_eq!(
         Hello::decode(&legacy[..]).expect("decode legacy Hello"),
@@ -255,10 +257,12 @@ fn hello_capacity_fields_preserve_v1_wire_compatibility() {
     });
     hello.execution_class = ExecutionClass::Kvm as i32;
     hello.capabilities = vec!["foo".into(), "bar".into()];
+    hello.incarnation = Some("process-1".into());
     assert_additive_wire_fields::<_, legacy::Hello>(
         &hello,
         legacy,
-        b"\x7a\x06\x08\x01\x10\x02\x18\x03\x80\x01\x01\x8a\x01\x03foo\x8a\x01\x03bar",
+        b"\x7a\x06\x08\x01\x10\x02\x18\x03\x80\x01\x01\x8a\x01\x03foo\x8a\x01\x03bar\
+          \x92\x01\x09process-1",
     );
 }
 

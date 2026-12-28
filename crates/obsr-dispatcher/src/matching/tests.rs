@@ -1,4 +1,6 @@
-use obsr_db::build::workers::WorkerHardware;
+use std::collections::BTreeMap;
+
+use obsr_db::build::{scheduling::WaitDiagnostic, workers::WorkerHardware};
 use obsr_model::types::{
     EffectivePolicy, ExecutionClass, IsolationPolicy, ResourceVector, WaitReason,
 };
@@ -6,7 +8,7 @@ use obsr_proto::worker::v1::{self as wire, Hello};
 use obsr_proto::{RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
 use proptest::prelude::*;
 
-use super::policy::admit;
+use super::policy::{admit, classify_wait};
 use super::{JobLane, execution_class, profile, supports_yocto};
 
 fn worker() -> Hello {
@@ -226,6 +228,66 @@ fn only_legacy_workers_can_use_sandbox_as_isolation_evidence() {
 }
 
 proptest! {
+    #[test]
+    fn badhost_requires_a_nonempty_set_of_eligible_workers_all_excluded(
+        candidates in prop::collection::vec(
+            (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()),
+            0..32,
+        ),
+        yocto in any::<bool>(),
+        domain_full in any::<bool>(),
+    ) {
+        let lane = if yocto { JobLane::Yocto } else { JobLane::Package };
+        let target = "aarch64".parse().expect("valid arch");
+        let policy = EffectivePolicy {
+            isolation_policy: IsolationPolicy::Kvm,
+            worker_pool: Some("pool".into()),
+            ..EffectivePolicy::default()
+        };
+        let mut workers = Vec::new();
+        let mut exclusions = BTreeMap::new();
+        let mut eligible = BTreeMap::new();
+        let mut found_available = false;
+        for (index, (arch, pool, kvm, yocto_worker, fits, blocked)) in candidates.into_iter().enumerate() {
+            let worker_id = format!("worker-{index}");
+            let generation = index as i64 + 1;
+            workers.push(profile(&Hello {
+                worker_id: worker_id.clone(),
+                buildarch: vec![if arch { "aarch64" } else { "x86_64" }.into()],
+                pool: if pool { "pool" } else { "other" }.into(),
+                protocol_revision: YOCTO_PROTOCOL_REVISION,
+                execution_class: if kvm { wire::ExecutionClass::Kvm } else { wire::ExecutionClass::Container }.into(),
+                capabilities: if yocto_worker { vec![YOCTO_CAPABILITY.into()] } else { Vec::new() },
+                slots: if fits { 2 } else { 1 },
+                ..worker()
+            }).expect("valid worker"));
+            if blocked {
+                exclusions.insert(worker_id.clone(), generation);
+            }
+            if arch && pool && kvm && yocto_worker == yocto && fits {
+                eligible.insert(worker_id, generation);
+                found_available |= !blocked;
+            }
+        }
+        // Durable exclusions may also belong to workers absent from the online snapshot.
+        exclusions.insert("offline".into(), 7);
+        let result = classify_wait(
+            lane,
+            &target,
+            &policy,
+            yocto && domain_full,
+            &exclusions,
+            &workers,
+            |worker| worker.slots == 2,
+        );
+        if !eligible.is_empty() && !(yocto && domain_full) {
+            let expected = (!found_available).then_some(WaitDiagnostic::Badhost(eligible));
+            prop_assert_eq!(result, expected);
+        } else {
+            prop_assert!(matches!(result, Some(WaitDiagnostic::Other(_))));
+        }
+    }
+
     #[test]
     fn tightening_policy_cannot_admit_new_workers(
         wire_class in 0..5i32,

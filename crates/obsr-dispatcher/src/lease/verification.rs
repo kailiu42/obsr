@@ -6,6 +6,7 @@ use obsr_db::build::jobs::{BADHOST_PENALTY, BuildJobState, CancelMode};
 use obsr_db::transitions::StateMachine;
 use obsr_model::types::ResourceVector;
 
+use super::badhost::effective_badhost_excluded;
 use super::{
     Event, PHASE_TRANSITIONS, Phase, backoff, badhost_deadline, badhost_excluded, credit, db_edges,
     fits, from_wire, matches, merge, model_cancel, not_after, reap_ready, renew_due,
@@ -135,6 +136,23 @@ fn badhost_penalty_saturates_at_the_timestamp_limit() {
         assert!(badhost_excluded(until, until - 1));
         assert!(badhost_excluded(until, now));
     }
+}
+
+#[kani::proof]
+fn badhost_effective_window_requires_matching_generation_and_live_deadline() {
+    let deadline: Option<i64> = kani::any();
+    let generation: Option<i64> = kani::any();
+    let current: i64 = kani::any();
+    let now: i64 = kani::any();
+    let expected = match (deadline, generation) {
+        (None, _) => false,
+        (Some(until), Some(recorded)) => recorded == current && now < until,
+        (Some(until), None) => current == 0 && i128::from(now) + (86_400 - 900) < i128::from(until),
+    };
+    assert_eq!(
+        effective_badhost_excluded(deadline, generation, current, now),
+        expected
+    );
 }
 
 #[kani::proof]

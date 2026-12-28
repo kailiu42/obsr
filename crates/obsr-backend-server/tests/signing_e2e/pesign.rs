@@ -108,6 +108,7 @@ async fn pesign_source_is_private_and_only_the_repackage_is_imported() -> Result
     assert!(remaining.is_empty());
 
     let selector = BuildJobSelector {
+        worker_incarnation: None,
         arch: fixture.build.target.arch.clone(),
         host_arch: fixture.build.target.arch.clone(),
         session_id: "pesign-test".into(),

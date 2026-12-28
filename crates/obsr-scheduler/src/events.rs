@@ -2364,6 +2364,7 @@ mod tests {
         let lease = PgBuildJobQueue::new(test.db())
             .claim_matching(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     arch: fixture.epoch.arch.clone(),
                     host_arch: fixture.epoch.arch.clone(),
                     session_id: "abort-session".into(),
@@ -2560,6 +2561,7 @@ mod tests {
         let claims = PgBuildJobQueue::new(test.db())
             .claim_matching(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     arch: fixture.epoch.arch.clone(),
                     host_arch: fixture.epoch.arch.clone(),
                     session_id: "restart-session".into(),

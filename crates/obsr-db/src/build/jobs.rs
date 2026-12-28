@@ -21,8 +21,8 @@ use super::binaries::BinaryFile;
 use super::meta::meta_md5;
 use super::reservations::{self, WorkerReservation};
 use super::{
-    BuildError, ReaperEpoch, SchedulerEpoch, Target, history, policies, profiles, provenance,
-    telemetry,
+    BuildError, ReaperEpoch, SchedulerEpoch, Target, badhost, history, policies, profiles,
+    provenance, telemetry,
 };
 use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
@@ -56,8 +56,8 @@ pub use yocto::{
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
 
-/// Exclude a worker from this job for one day after accepting its bad-host result.
-pub const BADHOST_PENALTY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Exclude the assigned worker generation for 15 minutes after accepting its bad-host result.
+pub const BADHOST_PENALTY: Duration = Duration::from_secs(15 * 60);
 
 /// State of a job in the scheduler, dispatcher, signing, or import pipeline.
 ///
@@ -960,6 +960,9 @@ impl PgBuildJobs {
                  badhosts = CASE WHEN $8::bigint IS NOT NULL THEN j.badhosts || jsonb_build_object(
                      j.worker_id, live.checked_at + $8::bigint * interval '1 microsecond')
                      ELSE j.badhosts END,
+                 badhost_generations = CASE WHEN $8::bigint IS NOT NULL THEN
+                     j.badhost_generations || jsonb_build_object(j.worker_id, j.claimed_badhost_generation)
+                     ELSE j.badhost_generations END,
                  resource_retries = coalesce($9, j.resource_retries),
                  weak_retry_used = coalesce($10, j.weak_retry_used),
                  race_retry_used = coalesce($11, j.race_retry_used),
@@ -1981,6 +1984,8 @@ pub struct BuildJobSelector {
     pub host_arch: Arch,
     /// Current worker session.
     pub session_id: String,
+    /// Process incarnation advertised by the worker, if supported by its protocol.
+    pub worker_incarnation: Option<String>,
 }
 
 /// Lightweight job data available to a matcher without loading buildinfo.
@@ -2214,6 +2219,8 @@ async fn reserved_in_tx(
     worker: DispatchWorker<'_>,
     price: impl FnOnce(&WorkerReservation, &PricedCandidate) -> Option<GrantRecord> + Send,
 ) -> Result<ReservedClaim, BuildError> {
+    let generation =
+        badhost::generation(tx, worker.id, selector.worker_incarnation.as_deref()).await?;
     // Don't lock the reservation before the job: assignment takes those locks
     // in the opposite order. Eligibility is rechecked under the job row lock.
     let Some(reservation) = reservations::active_for_worker(tx, worker.id).await? else {
@@ -2234,13 +2241,15 @@ async fn reserved_in_tx(
            WHERE j.id = $1 AND arch = $2 AND j.kind = 'package' AND j.state = 'scheduled'
                AND attempt < max_attempts
                AND cancel_requested_at IS NULL
-               AND ((badhosts ->> $3::text)::timestamptz > clock_timestamp()) IS NOT TRUE
+               AND (badhost_deadline(j.badhosts, j.badhost_generations, $3, $5)
+                   > clock_timestamp()) IS NOT TRUE
                AND ($4 OR f.job_id IS NULL)
            FOR UPDATE OF j SKIP LOCKED"#,
         id,
         selector.arch.as_str(),
         worker.id,
         worker.pesign_followups,
+        generation,
     )
     .fetch_optional(&mut **tx)
     .await?;
@@ -2253,9 +2262,9 @@ async fn reserved_in_tx(
         return Ok(ReservedClaim::Held(reservation));
     };
     let mut claimed = assign(tx, selector, 1, micros, worker, Some(&[id]), Some(&grant)).await?;
-    Ok(ReservedClaim::Claimed(
-        claimed.pop().ok_or(BuildError::Fenced)?,
-    ))
+    Ok(claimed
+        .pop()
+        .map_or(ReservedClaim::Held(reservation), ReservedClaim::Claimed))
 }
 
 async fn matching_in_tx(
@@ -2267,6 +2276,8 @@ async fn matching_in_tx(
     cursor: &MatchCursor,
     mut matches: impl FnMut(&Candidate) -> bool + Send,
 ) -> Result<(Vec<Claim<BuildAssignment>>, MatchCursor), BuildError> {
+    let generation =
+        badhost::generation(tx, worker.id, selector.worker_incarnation.as_deref()).await?;
     let mut matched = Vec::new();
     let (mut cursor_score, mut cursor_id) = cursor.0.unwrap_or((f64::INFINITY, 0));
     let mut scanned = 0;
@@ -2278,6 +2289,7 @@ async fn matching_in_tx(
             (cursor_score, cursor_id),
             page_size,
             worker,
+            generation,
             false,
         )
         .await?;
@@ -2321,11 +2333,22 @@ async fn priced_in_tx(
     cursor: &MatchCursor,
     mut price: impl FnMut(&[PricedCandidate]) -> Option<(JobId, GrantRecord)> + Send,
 ) -> Result<(Option<Claim<BuildAssignment>>, MatchCursor), BuildError> {
+    let generation =
+        badhost::generation(tx, worker.id, selector.worker_incarnation.as_deref()).await?;
     let mut position = cursor.0.unwrap_or((f64::INFINITY, 0));
     let mut scanned = 0;
     while scanned < MATCH_BUDGET {
         let page_size = MATCH_BATCH.min(MATCH_BUDGET - scanned);
-        let page = candidate_page(tx, &selector.arch, position, page_size, worker, true).await?;
+        let page = candidate_page(
+            tx,
+            &selector.arch,
+            position,
+            page_size,
+            worker,
+            generation,
+            true,
+        )
+        .await?;
         let Some(last) = page.last() else {
             break;
         };
@@ -2346,8 +2369,9 @@ async fn priced_in_tx(
                 Some(&grant),
             )
             .await?;
-            let claim = claimed.pop().ok_or(BuildError::Fenced)?;
-            return Ok((Some(claim), MatchCursor::default()));
+            if let Some(claim) = claimed.pop() {
+                return Ok((Some(claim), MatchCursor::default()));
+            }
         }
         scanned += page_len;
         if page_len < page_size {
@@ -2383,6 +2407,7 @@ async fn candidate_page(
     (score, id): (f64, i64),
     size: i64,
     worker: DispatchWorker<'_>,
+    generation: i64,
     priced: bool,
 ) -> Result<Vec<CandidateRow>, BuildError> {
     // Separate tied and lower scores so both index scans start at the cursor.
@@ -2403,7 +2428,8 @@ async fn candidate_page(
                WHERE arch = $1 AND j.kind = $8 AND j.state = 'scheduled'
                    AND dispatch_score = $2 AND j.id > $3
                    AND attempt < max_attempts
-                   AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
+                   AND (badhost_deadline(j.badhosts, j.badhost_generations, $5, $9)
+                       > clock_timestamp()) IS NOT TRUE
                    AND ($7 OR f.job_id IS NULL)
                ORDER BY j.id LIMIT $4 FOR UPDATE OF j SKIP LOCKED
            ), lower AS (
@@ -2420,7 +2446,8 @@ async fn candidate_page(
                LEFT JOIN build_followups f ON f.job_id = j.id
                WHERE arch = $1 AND j.kind = $8 AND j.state = 'scheduled' AND dispatch_score < $2
                    AND attempt < max_attempts
-                   AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
+                   AND (badhost_deadline(j.badhosts, j.badhost_generations, $5, $9)
+                       > clock_timestamp()) IS NOT TRUE
                    AND ($7 OR f.job_id IS NULL)
                ORDER BY dispatch_score DESC, j.id
                LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE OF j SKIP LOCKED
@@ -2442,6 +2469,7 @@ async fn candidate_page(
         priced,
         worker.pesign_followups,
         worker.kind.as_str(),
+        generation,
     )
     .fetch_all(connection)
     .await?)
@@ -2756,50 +2784,70 @@ async fn assign_rows(
     matching: Option<&[i64]>,
     grant: Option<&GrantRecord>,
 ) -> Result<Vec<AssignedRow>, BuildError> {
-    // The direct legacy claim can lock a newer job version than its statement
-    // snapshot. A changed attempt could have produced a follow-up not visible
-    // in that snapshot. Matching and pricing paths already hold the job lock.
+    let picked;
+    let ids = if let Some(ids) = matching {
+        // Matching and pricing paths already hold the job locks.
+        ids
+    } else {
+        let generation =
+            badhost::generation(tx, worker.id, selector.worker_incarnation.as_deref()).await?;
+        picked = sqlx::query_scalar!(
+            "SELECT j.id FROM build_jobs j
+             WHERE j.arch = $1 AND j.kind = $3 AND j.state = 'scheduled'
+                 AND j.attempt < j.max_attempts
+                 AND (badhost_deadline(j.badhosts, j.badhost_generations, $4, $5)
+                     > clock_timestamp()) IS NOT TRUE
+                 AND ($6 OR NOT EXISTS (SELECT 1 FROM build_followups f WHERE f.job_id = j.id))
+             ORDER BY j.dispatch_score DESC, j.id LIMIT $2 FOR UPDATE SKIP LOCKED",
+            selector.arch.as_str(),
+            limit,
+            worker.kind.as_str(),
+            worker.id,
+            generation,
+            worker.pesign_followups,
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+        &picked
+    };
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The worker lock serializes this snapshot with both clear and process replacement.
+    // The job keeps the generation it was assigned under even if the live worker changes.
+    let generation =
+        badhost::lock_generation(tx, worker.id, selector.worker_incarnation.as_deref()).await?;
     sqlx::query_as!(
         AssignedRow,
-        r#"WITH picked AS (
-               SELECT j.id, j.attempt AS picked_attempt
-               FROM build_jobs j
-               WHERE arch = $1 AND j.kind = $10 AND j.state = 'scheduled'
-                   AND attempt < max_attempts
-                   AND ((badhosts ->> $4::text)::timestamptz > clock_timestamp()) IS NOT TRUE
-                   AND ($6::bigint[] IS NULL OR j.id = ANY($6))
-                   AND ($9 OR NOT EXISTS (SELECT 1 FROM build_followups f WHERE f.job_id = j.id))
-               ORDER BY dispatch_score DESC, j.id LIMIT $2 FOR UPDATE SKIP LOCKED
-           ), assigned AS (
+        r#"WITH assigned AS (
                UPDATE build_jobs j SET state = 'dispatched', attempt = attempt + 1,
                    lease_id = nextval('build_job_lease_seq'),
-                   lease_expires_at = clock_timestamp() + $3::bigint * interval '1 microsecond',
-                   worker_id = $4, session_id = $5, host_arch = $7,
+                   lease_expires_at = clock_timestamp() + $1::bigint * interval '1 microsecond',
+                   worker_id = $2, session_id = $3, host_arch = $4,
                    dispatched_at = clock_timestamp(), started_at = NULL, finished_at = NULL,
                    manifest = NULL, manifest_digest = NULL, committed_lease_id = NULL, committed_at = NULL,
-                   resource_grant = jsonb_set($8::jsonb, '{attempt}', to_jsonb(j.attempt + 1)),
-                   wait_reason = NULL,
+                   resource_grant = jsonb_set($5::jsonb, '{attempt}', to_jsonb(j.attempt + 1)),
+                   wait_reason = NULL, badhost_wait_workers = NULL, badhost_wait_checked_at = NULL,
+                   claimed_badhost_generation = $6,
                    updated_at = clock_timestamp()
-               FROM picked WHERE j.id = picked.id
-                   AND ($9 OR $6::bigint[] IS NOT NULL OR picked.picked_attempt = (
-                       SELECT observed.attempt FROM build_jobs observed WHERE observed.id = picked.id
-                   ))
+               WHERE j.id = ANY($7::bigint[])
+                   AND (badhost_deadline(j.badhosts, j.badhost_generations, $2, $6)
+                       > clock_timestamp()) IS NOT TRUE
+                   AND ($8 OR NOT EXISTS (SELECT 1 FROM build_followups f WHERE f.job_id = j.id))
                RETURNING j.id, j.attempt, j.lease_id, j.lease_expires_at, j.job_name, j.buildinfo, j.dispatch_score
            ), released AS (
                DELETE FROM dispatch_reservations r USING assigned WHERE r.job_id = assigned.id
            )
            SELECT id, attempt, lease_id AS "lease_id!", lease_expires_at AS "lease_expires_at!",
                job_name, buildinfo FROM assigned ORDER BY dispatch_score DESC, id"#,
-        selector.arch.as_str(),
-        limit,
         micros,
         worker.id,
         selector.session_id.as_str(),
-        matching,
         selector.host_arch.as_str(),
         grant.map(Json) as _,
+        generation,
+        ids,
         worker.pesign_followups,
-        worker.kind.as_str(),
     )
     .fetch_all(&mut **tx)
     .await

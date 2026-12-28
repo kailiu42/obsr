@@ -421,6 +421,120 @@ async fn badhost_for_one_worker_does_not_exhaust_the_arch() {
 }
 
 #[tokio::test]
+async fn a_worker_with_outstanding_credit_can_claim_after_badhost_clear() {
+    const WORKER: &str = "pool:clear-badhost";
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let mut worker = replica.worker(WORKER, 1).await;
+    let id = fixture.enqueue("badhost-clear").await;
+    let initial = assign(&mut worker).await;
+    let request = rpc_request(
+        CommitResultRequest {
+            outcome: JobOutcome::Badhost.into(),
+            boot_failure: None,
+            ..failed_result(&initial)
+        },
+        WORKER_BEARER,
+        Some(&initial.capability_token),
+    )
+    .expect("build BADHOST result");
+    let result = replica
+        .rpc()
+        .commit_result(request)
+        .await
+        .expect("publish BADHOST result");
+    assert_eq!(
+        result.into_inner().status,
+        i32::from(CommitResultStatus::Accepted)
+    );
+    worker
+        .send(Request::JobFinished(JobFinished {
+            job_id: initial.job_id,
+            attempt: initial.attempt,
+            outcome: JobOutcome::Badhost.into(),
+            committed: true,
+        }))
+        .await
+        .expect("report finished BADHOST attempt");
+
+    let hooks = lane_hooks(&replica.gateway);
+    let (_, batches) = hooks.batch_counts();
+    ready(&worker, 1).await;
+    timeout(DEADLINE, hooks.wait_for_batches(batches + 1))
+        .await
+        .expect("dispatcher scanned with the exclusion still in effect");
+    let before_clear = fixture.location(id).await;
+    assert_eq!(before_clear.state, BuildJobState::Scheduled);
+    assert_eq!(before_clear.job.attempt.get(), 1);
+
+    let mut tx = fixture.db().pool().begin().await.expect("start clear");
+    PgWorkers
+        .clear_badhost(&mut tx, WORKER)
+        .await
+        .expect("clear worker exclusion")
+        .expect("worker exists");
+    tx.commit().await.expect("commit clear and wakeup");
+
+    let retried = timeout(Duration::from_secs(2), assigned(&mut worker))
+        .await
+        .expect("worker reclaimed the job without another Ready or the idle poll");
+    assert_eq!(retried.job_id, initial.job_id);
+    assert_eq!(retried.attempt, initial.attempt + 1);
+    assert_ne!(retried.lease_id, initial.lease_id);
+
+    drop((worker, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn badhost_survives_reconnect_and_clears_after_worker_restart() -> anyhow::Result<()> {
+    const WORKER: &str = "pool:restart-badhost";
+    const ORIGINAL: &str = "original-process";
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let mut profile = hello(WORKER, 1);
+    profile.incarnation = Some(ORIGINAL.into());
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
+    let id = fixture.enqueue("badhost-restart").await;
+    let initial = assign(&mut worker).await;
+    let request = rpc_request(
+        CommitResultRequest {
+            outcome: JobOutcome::Badhost.into(),
+            ..failed_result(&initial)
+        },
+        WORKER_BEARER,
+        Some(&initial.capability_token),
+    )?;
+    let result = replica.rpc().commit_result(request).await?.into_inner();
+    assert_eq!(result.status, i32::from(CommitResultStatus::Accepted));
+    drop(worker);
+
+    for incarnation in [Some(ORIGINAL), None, Some(ORIGINAL)] {
+        // Observe this connection's first scan, not a previous session's rescan.
+        let peer = fixture.replica(None).await;
+        let hooks = lane_hooks(&peer.gateway);
+        profile.incarnation = incarnation.map(str::to_owned);
+        let (worker, _) = peer.connect(WORKER_BEARER, profile.clone()).await;
+        ready(&worker, 1).await;
+        timeout(DEADLINE, hooks.wait_for_batches(1)).await?;
+        let location = fixture.location(id).await;
+        assert_eq!(location.state, BuildJobState::Scheduled);
+        assert_eq!(location.job.attempt.get(), initial.attempt);
+    }
+
+    profile.incarnation = Some("replacement-process".into());
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
+    let retried = assign(&mut worker).await;
+    assert_eq!(retried.job_id, initial.job_id);
+    assert_eq!(retried.attempt, initial.attempt + 1);
+    assert_ne!(retried.lease_id, initial.lease_id);
+
+    drop((worker, replica));
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn empty_arch_still_short_circuits() {
     let fixture = Fixture::start().await;
     let replica = fixture.replica(None).await;

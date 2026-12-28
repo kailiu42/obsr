@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
+
 use obsr_db::build::{
     jobs::{WaitingJob, WaitingYoctoJob},
+    scheduling::WaitDiagnostic,
     workers::WorkerHello,
 };
 use obsr_model::types::{
@@ -87,15 +90,15 @@ pub(crate) fn wait_reason(
     job: &WaitingJob,
     workers: &[WorkerHello],
     g: &Gateway,
-) -> Option<WaitReason> {
+) -> Option<WaitDiagnostic> {
     classify_wait(
         JobLane::Package,
         &job.arch,
         &job.policy,
-        job.resource_floor,
         false,
+        &job.active_badhosts,
         workers,
-        g,
+        retry_capacity(g, &job.policy, job.resource_floor),
     )
 }
 
@@ -103,34 +106,54 @@ pub(crate) fn yocto_wait_reason(
     job: &WaitingYoctoJob,
     workers: &[WorkerHello],
     g: &Gateway,
-) -> Option<WaitReason> {
+) -> Option<WaitDiagnostic> {
     job.domain.as_ref()?;
     classify_wait(
         JobLane::Yocto,
         &job.arch,
         &job.policy,
-        job.resource_floor,
         job.domain_full,
+        &job.active_badhosts,
         workers,
-        g,
+        retry_capacity(g, &job.policy, job.resource_floor),
     )
 }
 
-fn classify_wait(
+fn retry_capacity<'a>(
+    g: &'a Gateway,
+    policy: &EffectivePolicy,
+    floor: Option<ResourceVector>,
+) -> impl Fn(&WorkerHello) -> bool + 'a {
+    let floor = floor.map(|floor| retry_floor(policy, floor));
+    move |worker| {
+        floor.is_none_or(|floor| {
+            if worker.protocol_revision == 1 {
+                g.0.sizing.legacy_retry_fits(worker, floor)
+            } else {
+                g.0.sizing
+                    .mode(&g.0.settings.sizing, &worker.pool, worker.protocol_revision)
+                    != SizingMode::Enforce
+                    || has_retry_capacity(worker, floor)
+            }
+        })
+    }
+}
+
+pub(super) fn classify_wait(
     lane: JobLane,
     target: &Arch,
     policy: &EffectivePolicy,
-    floor: Option<ResourceVector>,
     domain_full: bool,
+    active_badhosts: &BTreeMap<String, i64>,
     workers: &[WorkerHello],
-    g: &Gateway,
-) -> Option<WaitReason> {
+    fits: impl Fn(&WorkerHello) -> bool,
+) -> Option<WaitDiagnostic> {
     let mut arch = false;
     let mut isolation = false;
     let mut pool = false;
     let mut capabilities = false;
     let mut capacity_blocked = false;
-    let floor = floor.map(|floor| retry_floor(policy, floor));
+    let mut excluded = BTreeMap::new();
     for worker in workers
         .iter()
         .filter(|worker| worker.build_arches.contains(target))
@@ -144,34 +167,31 @@ fn classify_wait(
             };
         if i && p && c {
             if domain_full {
-                return Some(WaitReason::Capacity);
+                return Some(WaitReason::Capacity.into());
             }
-            if floor.is_none_or(|floor| {
-                if worker.protocol_revision == 1 {
-                    g.0.sizing.legacy_retry_fits(worker, floor)
-                } else {
-                    g.0.sizing
-                        .mode(&g.0.settings.sizing, &worker.pool, worker.protocol_revision)
-                        != SizingMode::Enforce
-                        || has_retry_capacity(worker, floor)
-                }
-            }) {
-                return None;
+            if fits(worker) {
+                let generation = active_badhosts.get(&worker.worker_id)?;
+                excluded.insert(worker.worker_id.clone(), *generation);
+            } else {
+                capacity_blocked = true;
             }
-            capacity_blocked = true;
         }
         isolation |= i;
         pool |= p;
         capabilities |= c;
     }
-    if capacity_blocked {
-        return Some(WaitReason::Capacity);
+    if !excluded.is_empty() {
+        return Some(WaitDiagnostic::Badhost(excluded));
     }
-    Some(match (arch, isolation, pool, capabilities) {
+    if capacity_blocked {
+        return Some(WaitReason::Capacity.into());
+    }
+    let reason = match (arch, isolation, pool, capabilities) {
         (false, _, _, _) => WaitReason::NoWorker,
         (_, false, _, _) => WaitReason::Isolation,
         (_, _, false, _) => WaitReason::WorkerPool,
         (_, _, _, false) => WaitReason::Capabilities,
         _ => WaitReason::Combined,
-    })
+    };
+    Some(reason.into())
 }

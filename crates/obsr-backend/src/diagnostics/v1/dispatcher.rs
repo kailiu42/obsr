@@ -654,6 +654,7 @@ mod tests {
         let claims = PgBuildJobQueue::new(db.db())
             .claim(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     arch: arch.clone(),
                     host_arch: host,
                     session_id: "private-session".into(),

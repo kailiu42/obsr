@@ -10,7 +10,7 @@ use crate::{advisory, lease::Claim, pool};
 use super::super::{
     BuildError, BuildJobSelector, CandidateRow, DispatchKind, DispatchWorker, JobLease,
     MATCH_BATCH, MATCH_BUDGET, MatchCursor, PgBuildJobQueue, PricedCandidate, assign_rows,
-    assignment_args, candidate_page, policies, profiles,
+    assignment_args, badhost, candidate_page, policies, profiles,
 };
 
 /// Worker payload of a claimed Yocto job.
@@ -138,11 +138,22 @@ async fn claim_in_tx(
     sqlx::query!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut **tx)
         .await?;
+    let generation =
+        badhost::generation(tx, worker.id, selector.worker_incarnation.as_deref()).await?;
     let mut position = cursor.0.unwrap_or((f64::INFINITY, 0));
     let mut scanned = 0;
     while scanned < MATCH_BUDGET {
         let page_size = MATCH_BATCH.min(MATCH_BUDGET - scanned);
-        let page = candidate_page(tx, &selector.arch, position, page_size, worker, true).await?;
+        let page = candidate_page(
+            tx,
+            &selector.arch,
+            position,
+            page_size,
+            worker,
+            generation,
+            true,
+        )
+        .await?;
         let Some(last) = page.last() else {
             break;
         };
@@ -191,10 +202,12 @@ async fn claim_in_tx(
                 Some(&grant),
             )
             .await?;
-            let claim = rows
-                .pop()
-                .ok_or(BuildError::Fenced)?
-                .claim(|lease, job_name, _| Ok(YoctoClaim { lease, job_name }))?;
+            let Some(row) = rows.pop() else {
+                gate.rollback().await?;
+                candidates.remove(index);
+                continue;
+            };
+            let claim = row.claim(|lease, job_name, _| Ok(YoctoClaim { lease, job_name }))?;
             gate.commit().await?;
             return Ok((Some(claim), MatchCursor::default()));
         }

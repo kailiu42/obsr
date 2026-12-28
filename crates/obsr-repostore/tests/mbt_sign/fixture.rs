@@ -492,6 +492,7 @@ async fn commit(
     let lease = PgBuildJobQueue::new(db)
         .claim(
             &BuildJobSelector {
+                worker_incarnation: None,
                 arch: target.arch.clone(),
                 host_arch: target.arch.clone(),
                 session_id: "session".into(),

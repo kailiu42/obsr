@@ -328,7 +328,7 @@ async fn assert_waiter(fixture: &Fixture, id: JobId) {
             assert_eq!(job.resource_floor, Some(FLOOR));
             assert_eq!(job.retry_jobs_cap, Some(3));
             classified = true;
-            Some(WaitReason::NoWorker)
+            Some(WaitReason::NoWorker.into())
         })
         .await
         .expect("classify the retried job using its revised bounds");
@@ -827,11 +827,25 @@ async fn retry_context_requires_a_current_active_priced_attempt_and_ignores_expi
     .await
     .expect("change the current policy after dispatch");
     sqlx::query(
+        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
+                              host_labels, worker_version, protocol_revision, slots, badhost_generation)
+         VALUES ('current-generation', 'worker', 'pool', 'x86_64', ARRAY['x86_64'],
+                 'kvm', '{}', 'test', 2, 1, 2),
+                ('stale-generation', 'worker', 'pool', 'x86_64', ARRAY['x86_64'],
+                 'kvm', '{}', 'test', 2, 1, 2)",
+    )
+    .execute(pool)
+    .await
+    .expect("register workers with an advanced generation");
+    sqlx::query(
         "UPDATE build_jobs SET
              badhosts = jsonb_build_object(
-                 'excluded', clock_timestamp() + interval '1 hour',
-                 'expired', clock_timestamp() - interval '1 second'
+                 'excluded', clock_timestamp() + interval '24 hours',
+                 'expired', clock_timestamp() + interval '23 hours',
+                 'current-generation', clock_timestamp() + interval '15 minutes',
+                 'stale-generation', clock_timestamp() + interval '15 minutes'
              ),
+             badhost_generations = '{\"current-generation\":2,\"stale-generation\":1}',
              resource_grant = jsonb_set(resource_grant, '{attempt}', to_jsonb(attempt - 1)),
              max_attempts = 4, resource_retries = 1, weak_retry_used = true
          WHERE id = $1",
@@ -880,7 +894,10 @@ async fn retry_context_requires_a_current_active_priced_attempt_and_ignores_expi
     assert_eq!(dispatched.arch, fixture.target.arch);
     assert_eq!(dispatched.max_attempts, 4);
     assert_eq!(dispatched.worker_id, "worker");
-    assert_eq!(dispatched.badhosts, HashSet::from(["excluded".into()]));
+    assert_eq!(
+        dispatched.badhosts,
+        HashSet::from(["excluded".into(), "current-generation".into()]),
+    );
     fixture.start_build(priced).await;
     assert_eq!(
         PgBuildJobs
