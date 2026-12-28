@@ -60,11 +60,13 @@ KEYCLOAK_SECRET_REFS = {
     **{env: ("obsr-keycloak-test-users", f"{user}-password") for user, (_, _, env) in TEST_USERS.items()},
 }
 GIB = 1024**3
+# Minimum quota for the rendered Staging bundle, including Deployment surge
+# and one deployer Job. The namespace may need more for other workloads.
 COMPUTE_QUOTA = {
-    ("requests", "cpu"): 8,
-    ("limits", "cpu"): 12,
-    ("requests", "memory"): 16 * GIB,
-    ("limits", "memory"): 24 * GIB,
+    ("requests", "cpu"): 12,
+    ("limits", "cpu"): 26,
+    ("requests", "memory"): 20 * GIB,
+    ("limits", "memory"): 32 * GIB,
 }
 WORKLOADS = {
     ("Job", "migrate", None),
@@ -1023,7 +1025,7 @@ def expect_rejection(bundle, expected):
     raise ContractError(f"expected rejection for {expected!r}, but Staging passed")
 
 
-def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
+def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer, peak_compute):
     bundle = (chart, databases, keycloak, deployer, clean_deployer)
 
     changed = deepcopy(chart)
@@ -1067,7 +1069,10 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
         "name": "contract-init",
         "image": pod["containers"][0]["image"],
         "securityContext": {"allowPrivilegeEscalation": True, "capabilities": {"drop": ["ALL"]}},
-        "resources": {"requests": {"cpu": "8", "memory": "1Mi"}, "limits": {"cpu": "12", "memory": "1Mi"}},
+        "resources": {
+            scope: {"cpu": str(COMPUTE_QUOTA[scope, "cpu"]), "memory": "1Mi"}
+            for scope in ("requests", "limits")
+        },
     }
     init_containers = pod.setdefault("initContainers", [])
     init_containers.append(init)
@@ -1124,8 +1129,18 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
         mutate(find_object(changed, kind))
         expect_rejection((chart, databases, changed, deployer, clean_deployer), expected)
 
-    keycloak_case("Deployment", lambda doc: doc["spec"].update(strategy={"type": "RollingUpdate"}),
-                  "quota exceeded: limits.cpu")
+    surge_keycloak = deepcopy(keycloak)
+    deployment = find_object(surge_keycloak, "Deployment")
+    container, = pod_template(deployment)["spec"]["containers"]
+    cpu_limits = container["resources"]["limits"]
+    # Fill the available quota with one replica, so only the surge exceeds it.
+    spare_cpu = COMPUTE_QUOTA["limits", "cpu"] - peak_compute["limits", "cpu"]
+    cpu = quantity(cpu_limits["cpu"], "Keycloak limits.cpu") + spare_cpu
+    cpu_limits["cpu"] = f"{int(cpu * 1000)}m"
+    check_bundle(chart, databases, surge_keycloak, deployer, clean_deployer)
+    deployment["spec"]["strategy"] = {"type": "RollingUpdate"}
+    expect_rejection((chart, databases, surge_keycloak, deployer, clean_deployer),
+                     "quota exceeded: limits.cpu")
     keycloak_case("HTTPRoute", lambda doc: doc["spec"]["parentRefs"][0].update(sectionName="https"),
                   "unexpected Gateway parent")
     keycloak_case("HTTPRoute", lambda doc: doc["spec"]["rules"][0]["matches"][0]["path"].update(value="/"),
@@ -1251,7 +1266,7 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
     work["medium"] = "Memory"
     expect_rejection((*bundle[:-1], changed), "work volume must be disk-backed")
     del work["medium"]
-    pod["containers"][0]["resources"]["limits"]["cpu"] = "12"
+    pod["containers"][0]["resources"]["limits"]["cpu"] = str(COMPUTE_QUOTA["limits", "cpu"])
     expect_rejection((*bundle[:-1], changed), "quota exceeded: limits.cpu")
 
     for index, workload in ((3, DEPLOYER), (4, CLEAN_DEPLOYER)):
@@ -1289,7 +1304,7 @@ def main():
         print(f"Staging peak: {summary}, requests.storage={storage / GIB:g}Gi, "
               f"PostgreSQL connections={connections}/{max_connections}")
         if args.negative:
-            check_negative_cases(*bundle)
+            check_negative_cases(*bundle, compute)
     except ContractError as exc:
         raise SystemExit(f"Staging contract: {exc}") from None
 
