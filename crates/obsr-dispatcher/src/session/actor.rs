@@ -93,12 +93,34 @@ pub async fn open(
         let Ok(terminal) = outbox.reserve().await else {
             return;
         };
+        let gateway = connection.gateway.clone();
+        let mut session_buf = Uuid::encode_buffer();
+        let session_id: &str = connection
+            .session
+            .hyphenated()
+            .encode_lower(&mut session_buf);
+        let mut registered = None;
         let result = tokio::select! {
             biased;
             () = stop.cancelled() => Err(Status::unavailable("worker session superseded or dispatcher shutting down")),
             () = timer::sleep_until(expires) => Err(Status::unavailable("worker session expired")),
-            result = connection.serve(&outbox, &stop) => result,
+            result = connection.serve(&outbox, &stop, session_id, &mut registered) => result,
         };
+        // The transport can close before the last Ready is read, and stop or
+        // expiry can cancel serve. Revoke only this registration after it stops.
+        if let Some((profile, generation)) = registered {
+            record_readiness(
+                gateway.0.redis.as_ref(),
+                &profile.worker_id,
+                Readiness {
+                    session: session_id,
+                    generation,
+                    accepting: false,
+                },
+                gateway.0.settings.heartbeat_ttl.as_std(),
+            )
+            .await;
+        }
         if let Err(status) = result {
             terminal.send(Err(status));
         }
@@ -139,7 +161,13 @@ struct Connection {
 }
 
 impl Connection {
-    async fn serve(mut self, outbox: &Outbox, stop: &CancellationToken) -> Result<(), Status> {
+    async fn serve(
+        mut self,
+        outbox: &Outbox,
+        stop: &CancellationToken,
+        session_id: &str,
+        registered: &mut Option<(Arc<WorkerHello>, i64)>,
+    ) -> Result<(), Status> {
         let first = timer::timeout(HELLO_TIMEOUT, self.stream.message())
             .await
             .map_err(|_| Status::deadline_exceeded("worker did not send Hello"))??;
@@ -209,14 +237,14 @@ impl Connection {
             .map_err(unavailable)?;
         registration.before_commit();
         tx.commit().await.map_err(unavailable)?;
+        *registered = Some((Arc::clone(&profile), build_registration));
         registration.after_commit();
 
-        let session_id = self.session.to_string();
         record_readiness(
             gateway.0.redis.as_ref(),
             &profile.worker_id,
             Readiness {
-                session: &session_id,
+                session: session_id,
                 generation: build_registration,
                 accepting: false,
             },
@@ -228,14 +256,14 @@ impl Connection {
                 redis.clone(),
                 profile.worker_id.clone(),
                 build_registration,
-                session_id.clone(),
+                session_id.to_owned(),
                 worker_build::metadata(&hello.worker_version, hello.git_commit, hello.crates),
             )
         });
         send(
             outbox,
             Response::Welcome(Welcome {
-                session_id: session_id.clone(),
+                session_id: session_id.to_owned(),
                 protocol_revision: profile.protocol_revision,
                 heartbeat_interval: u32::try_from(
                     gateway.0.settings.heartbeat_interval().as_secs(),
@@ -248,7 +276,7 @@ impl Connection {
         let claims = SessionClaims::new(
             gateway,
             profile.clone(),
-            &session_id,
+            session_id,
             hello.incarnation,
             self.claim_until,
         );
@@ -283,7 +311,7 @@ struct Actor<'session> {
     gateway: &'session Gateway,
     outbox: &'session Outbox,
     profile: Arc<WorkerHello>,
-    session_id: String,
+    session_id: &'session str,
     generation: i64,
     stop: &'session CancellationToken,
     claims: SessionClaims,
@@ -593,7 +621,7 @@ impl Actor<'_> {
 
     fn readiness(&self) -> Readiness<'_> {
         Readiness {
-            session: &self.session_id,
+            session: self.session_id,
             generation: self.generation,
             accepting: self.accepting && self.can_claim(),
         }
@@ -824,7 +852,7 @@ impl Actor<'_> {
             .hand_over(
                 &mut tx,
                 previous,
-                &self.session_id,
+                self.session_id,
                 self.gateway.0.settings.lease_duration.as_std(),
             )
             .await;
@@ -944,7 +972,7 @@ impl Actor<'_> {
             .hand_over(
                 &mut tx,
                 previous,
-                &self.session_id,
+                self.session_id,
                 self.gateway.0.settings.lease_duration.as_std(),
             )
             .await
