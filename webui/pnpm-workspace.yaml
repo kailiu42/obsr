@@ -1,9 +1,40 @@
 minimumReleaseAge: 1440
 allowBuilds: {}
 ignoreScripts: true
+# Give tools that use the legacy JS compiler API their own TypeScript.
+packageExtensions:
+  openapi-typescript:
+    dependencies: &legacyCompiler
+      typescript: "5.9.3"
+  typescript-eslint:
+    dependencies: *legacyCompiler
+  "@typescript-eslint/eslint-plugin":
+    dependencies: *legacyCompiler
+  "@typescript-eslint/parser":
+    dependencies: *legacyCompiler
+  "@typescript-eslint/project-service":
+    dependencies: *legacyCompiler
+  "@typescript-eslint/tsconfig-utils":
+    dependencies: *legacyCompiler
+  "@typescript-eslint/type-utils":
+    dependencies: *legacyCompiler
+  "@typescript-eslint/typescript-estree":
+    dependencies: *legacyCompiler
+  "@typescript-eslint/utils":
+    dependencies: *legacyCompiler
+  ts-api-utils:
+    dependencies: *legacyCompiler
 overrides:
-  # Remove when openapi-ts/openapi-typescript#2723 adds TypeScript 6 support.
-  "openapi-typescript>typescript:peer": "^5.9.3 || ~6.0.3"
+  "openapi-typescript>typescript:peer": "-"
+  "typescript-eslint>typescript:peer": "-"
+  "@typescript-eslint/eslint-plugin>typescript:peer": "-"
+  "@typescript-eslint/parser>typescript:peer": "-"
+  "@typescript-eslint/project-service>typescript:peer": "-"
+  "@typescript-eslint/tsconfig-utils>typescript:peer": "-"
+  "@typescript-eslint/type-utils>typescript:peer": "-"
+  "@typescript-eslint/typescript-estree>typescript:peer": "-"
+  "@typescript-eslint/utils>typescript:peer": "-"
+  "ts-api-utils>typescript:peer": "-"
 permissions:
   "@tanstack/react-router":
     skills: false
