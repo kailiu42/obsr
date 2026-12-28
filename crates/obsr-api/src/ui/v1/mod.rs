@@ -13,6 +13,7 @@ pub(super) mod keys;
 pub(super) mod layers;
 pub(super) mod logs;
 pub(super) mod meta;
+pub(super) mod package_diff;
 pub(super) mod rebuild;
 pub(super) mod resource_policy;
 pub(super) mod resource_pools;

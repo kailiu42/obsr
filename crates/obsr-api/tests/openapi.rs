@@ -174,6 +174,53 @@ fn source_transfers_use_raw_bytes_instead_of_json_arrays() {
 }
 
 #[test]
+fn package_diffs_document_only_committed_revision_selectors() {
+    let api = contract();
+    let prefix = "/ui-api/v1/projects/{project}/packages/{package}";
+    for (suffix, operation_id, baseline) in [
+        ("diff", "getPackageDiff", true),
+        ("linkdiff", "getPackageLinkDiff", false),
+    ] {
+        let operation = &api["paths"][format!("{prefix}/{suffix}")]["get"];
+        assert_eq!(operation["operationId"], operation_id);
+        let parameters = operation["parameters"].as_array().expect("parameters");
+        let query: Vec<_> = parameters.iter().filter(|p| p["in"] == "query").collect();
+        assert_eq!(query.len(), if baseline { 2 } else { 1 });
+        let rev = query.iter().find(|p| p["name"] == "rev").expect("rev");
+        assert_eq!(rev["required"], true);
+        assert_eq!(rev["schema"]["minimum"], 1);
+        if baseline {
+            let orev = query.iter().find(|p| p["name"] == "orev").expect("orev");
+            assert_eq!(orev["required"], false);
+            assert_eq!(orev["schema"]["minimum"], 0);
+        }
+        for status in ["400", "403", "404", "409", "413"] {
+            assert_eq!(
+                operation["responses"][status]["content"]["application/problem+json"]["schema"]["$ref"],
+                "#/components/schemas/Problem"
+            );
+        }
+    }
+    let schemas = &api["components"]["schemas"];
+    let revision = &schemas["DiffRevision"]["properties"];
+    for field in ["project", "package", "rev", "srcmd5"] {
+        assert_eq!(revision[field]["type"], "string", "{field}");
+    }
+    let file = &schemas["DiffFile"];
+    let required = file["required"].as_array().expect("required fields");
+    for field in ["oldName", "newName", "diff", "lines", "shown"] {
+        assert!(required.contains(&json!(field)), "{field}");
+        assert!(
+            file["properties"][field]["type"]
+                .as_array()
+                .expect("nullable field type")
+                .contains(&json!("null")),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn management_operations_document_browser_guards_and_conflicts() {
     let api = contract();
     let paths = &api["paths"];

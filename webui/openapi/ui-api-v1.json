@@ -2165,6 +2165,122 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/packages/{package}/diff": {
+      "get": {
+        "summary": "Compare a committed revision with an earlier or explicitly selected revision of the same package.",
+        "operationId": "getPackageDiff",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rev",
+            "in": "query",
+            "description": "Committed target revision",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "orev",
+            "in": "query",
+            "description": "Baseline revision; defaults to the previous revision. Zero selects the empty tree.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackageDiff"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Source access denied",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Package or revision not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Source inputs changed during comparison",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Source diff exceeds its budget",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/packages/{package}/files": {
       "get": {
         "summary": "List files in the selected source tree.",
@@ -2480,6 +2596,111 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/linkdiff": {
+      "get": {
+        "summary": "Compare a committed package link against the source it links to.",
+        "operationId": "getPackageLinkDiff",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rev",
+            "in": "query",
+            "description": "Committed link revision",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackageDiff"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter or revision is not a link",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Source access denied",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Package, link source or revision not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Source inputs changed during comparison",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Source diff exceeds its budget",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
           {
             "sessionCookie": []
           }
@@ -8567,9 +8788,76 @@
           }
         }
       },
+      "DiffFile": {
+        "type": "object",
+        "required": [
+          "state",
+          "oldName",
+          "newName",
+          "diff",
+          "binary",
+          "lines",
+          "shown",
+          "truncated"
+        ],
+        "properties": {
+          "binary": {
+            "type": "boolean"
+          },
+          "diff": {
+            "type": ["string", "null"],
+            "description": "Unified diff text, or null if the comparison has no diff body for this entry."
+          },
+          "lines": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "newName": {
+            "type": ["string", "null"]
+          },
+          "oldName": {
+            "type": ["string", "null"]
+          },
+          "shown": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/DiffState"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
       "DiffKind": {
         "type": "string",
         "enum": ["added", "deleted", "modified", "mode_changed"]
+      },
+      "DiffRevision": {
+        "type": "object",
+        "required": ["project", "package", "rev", "srcmd5"],
+        "properties": {
+          "package": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "rev": {
+            "type": "string",
+            "description": "Resolved revision number or source digest for an expanded link side."
+          },
+          "srcmd5": {
+            "type": "string"
+          }
+        }
+      },
+      "DiffState": {
+        "type": "string",
+        "enum": ["added", "deleted", "changed", "renamed"]
       },
       "DiffSummary": {
         "type": "object",
@@ -9324,6 +9612,24 @@
           },
           "url": {
             "type": ["string", "null"]
+          }
+        }
+      },
+      "PackageDiff": {
+        "type": "object",
+        "required": ["old", "new", "files"],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiffFile"
+            }
+          },
+          "new": {
+            "$ref": "#/components/schemas/DiffRevision"
+          },
+          "old": {
+            "$ref": "#/components/schemas/DiffRevision"
           }
         }
       },

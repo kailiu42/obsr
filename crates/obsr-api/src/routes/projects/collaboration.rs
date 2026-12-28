@@ -260,14 +260,22 @@ pub(crate) async fn pure_diff(
     subject: &Subject,
     options: DiffOptions,
 ) -> Result<Response, ApiError> {
+    let SourceDiff { content_type, body } = read_diff(state, subject, options).await?;
+    Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
+}
+
+pub(crate) async fn read_diff(
+    state: &AppState,
+    subject: &Subject,
+    options: DiffOptions,
+) -> Result<SourceDiff, ApiError> {
     check_origin(options.old_project.as_ref(), options.old_package.as_ref())?;
     let access = DiffAccess::new(state, subject, &options);
-    let SourceDiff { content_type, body } = state
+    state
         .sources
         .diff_sources_pure(options, &access)
         .await
-        .map_err(command_error)?;
-    Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
+        .map_err(command_error)
 }
 
 fn parse<T: DeserializeOwned>(uri: &Uri) -> Result<T, ApiError> {
