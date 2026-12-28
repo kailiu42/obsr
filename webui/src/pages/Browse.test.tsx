@@ -312,7 +312,11 @@ test("shows the worst package result and opens diagnostics for its targets", asy
       HttpResponse.json({
         cursor: matrix.cursor,
         targets: [
-          { ...matrix.targets[0]!, details: "Publishing repository" },
+          {
+            ...matrix.targets[0]!,
+            state: "broken",
+            details: "Repository metadata is missing",
+          },
           ...matrix.targets.slice(1, 3),
         ],
         rows: [
@@ -359,7 +363,15 @@ test("shows the worst package result and opens diagnostics for its targets", asy
     "colspan",
     String(table.getAllByRole("columnheader").length),
   );
-  expect(panel.getByText("Building hello.spec", { exact: true })).toBeVisible();
+  expect(panel.queryByText("Building hello.spec", { exact: true })).toBeNull();
+  expect(
+    table.getByRole("link", {
+      name: "building: hello standard x86_64 build log",
+    }),
+  ).toHaveAttribute(
+    "href",
+    "/package/live_build_log/Factory/hello/standard/x86_64",
+  );
   expect(
     panel.getByRole("heading", { name: "Missing dependencies" }),
   ).toBeVisible();
@@ -399,7 +411,9 @@ test("shows the worst package result and opens diagnostics for its targets", asy
   expect(targetPanel.closest(".build-target")).toBe(
     target.closest(".build-target"),
   );
-  expect(within(targetPanel).getByText("Publishing repository")).toBeVisible();
+  expect(
+    within(targetPanel).getByText("Repository metadata is missing"),
+  ).toBeVisible();
   await user.click(target);
   expect(target).toHaveAttribute("aria-expanded", "false");
   expect(target).toHaveFocus();
@@ -543,8 +557,8 @@ test("updates package and project build results from one matrix and one live str
         rows: [
           {
             package: "hello",
-            codes: ["building"],
-            details: { "0": "Building hello.spec" },
+            codes: ["broken"],
+            details: { "0": "Build description is missing" },
           },
         ],
       } satisfies Schema["ResultMatrix"]);
@@ -561,11 +575,11 @@ test("updates package and project build results from one matrix and one live str
     browse("/project/show/Factory");
     const table = await packageTable();
     const initial = await table.findByRole("button", {
-      name: "building: hello standard x86_64 build status details",
+      name: "broken: hello standard x86_64 build status details",
     });
     expect(initial).toBeVisible();
     expect(
-      screen.getByRole("link", { name: "1 building: standard x86_64" }),
+      screen.getByRole("link", { name: "1 broken: standard x86_64" }),
     ).toBeVisible();
     await waitFor(() =>
       expect(streams).toEqual([`?since=${singleTargetMatrix.cursor}`]),
@@ -612,10 +626,29 @@ test("updates package and project build results from one matrix and one live str
       screen.getByRole("link", { name: "1 succeeded: standard x86_64" }),
     ).toBeVisible();
     expect(
-      screen.queryByRole("link", { name: "1 building: standard x86_64" }),
+      screen.queryByRole("link", { name: "1 broken: standard x86_64" }),
     ).toBeNull();
     expect(snapshots).toEqual(["?view=matrix"]);
     expect(streams).toEqual([`?since=${singleTargetMatrix.cursor}`]);
+    events.enqueue(
+      new TextEncoder().encode(
+        `id: live-3\nevent: result\ndata: ${JSON.stringify({
+          ...patch,
+          code: "building",
+          details: "Building hello.spec",
+        })}\n\n`,
+      ),
+    );
+    const liveLog = await table.findByRole("link", {
+      name: "building: hello standard x86_64 build log",
+    });
+    expect(liveLog).toHaveAttribute(
+      "href",
+      "/package/live_build_log/Factory/hello/standard/x86_64",
+    );
+    expect(
+      screen.queryByRole("region", { name: "Build status details" }),
+    ).toBeNull();
   } finally {
     events.close();
   }

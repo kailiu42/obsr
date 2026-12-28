@@ -13,7 +13,7 @@ import {
 import type { Schema } from "../api/client";
 import { Button } from "../components/ui/button";
 import { diagnosticGroups, groupDiagnostics } from "./diagnostics";
-import { getBuildStatus } from "./status";
+import { buildDiagnostic, getBuildStatus } from "./status";
 
 type TargetKey = Pick<Schema["TargetEvent"], "repository" | "arch">;
 export type StatusSelection =
@@ -346,7 +346,9 @@ function collectDiagnostics(
         selection.package === undefined ? target.state : row?.codes[column];
       const details =
         selection.package === undefined ? target.details : row?.details[column];
-      if (code && details?.trim()) diagnostics.push({ target, code, details });
+      if (code && details && buildDiagnostic(code, details)) {
+        diagnostics.push({ target, code, details });
+      }
     }
   }
   return diagnostics;

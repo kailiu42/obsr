@@ -66,11 +66,13 @@ function wrapTargetDetails(content: ReactNode, open: boolean) {
 
 function ResultsPanel({
   project,
+  pkg,
   stream,
   targets,
   renderTarget,
 }: {
   project: string;
+  pkg?: string;
   stream: ComponentProps<typeof ResultsHeading>["results"];
   targets: readonly Schema["TargetEvent"][] | undefined;
   renderTarget: (
@@ -95,7 +97,11 @@ function ResultsPanel({
                     <dt>
                       {target.repository} / {target.arch}
                       <span className="build-target-state">
-                        <BuildTargetBadge project={project} target={target} />
+                        <BuildTargetBadge
+                          project={project}
+                          pkg={pkg}
+                          target={target}
+                        />
                       </span>
                     </dt>
                     <dd>{renderTarget(target, column, rowKey)}</dd>
@@ -162,6 +168,7 @@ export function BuildResultsBox({
     >
       <ResultsPanel
         project={project}
+        pkg={pkg}
         stream={stream}
         targets={results.targets}
         renderTarget={(target, column, rowKey) => (

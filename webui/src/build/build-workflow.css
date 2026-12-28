@@ -44,6 +44,12 @@
   border-color: currentColor;
 }
 
+.build-inline-log-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
 .build-status-trigger {
   display: inline-flex;
   align-items: center;
