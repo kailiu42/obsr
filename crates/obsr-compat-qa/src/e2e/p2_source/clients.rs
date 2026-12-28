@@ -429,14 +429,7 @@ impl Checks<'_> {
                 exit.is_some_and(|code| code != 0) && check_conflict(&result.stderr)
             }
             Expected::UnknownLocalService(name) => {
-                let message = if self.lane.client.is_python() {
-                    format!(
-                        "*** Error: Package obs-service-{name} is required for this operation\n"
-                    )
-                } else {
-                    "unsupported source service\n".to_owned()
-                };
-                exit == Some(1) && result.stdout.is_empty() && result.stderr == message.as_bytes()
+                unknown_local_service(self.lane.client, name, exit, &result.stdout, &result.stderr)
             }
         };
         let cause = diagnostic(&result.stdout, &result.stderr);
@@ -490,6 +483,28 @@ enum Expected {
     Success,
     Conflict,
     UnknownLocalService(&'static str),
+}
+
+fn unknown_local_service(
+    client: Client,
+    name: &str,
+    exit: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> bool {
+    if exit != Some(1) || !stdout.is_empty() {
+        return false;
+    }
+    if client.is_python() {
+        // osc 1.28.0 prints PackageNotInstalled's single-element tuple.
+        stderr
+            == format!(
+                "*** Error: Package ('obs-service-{name}',) is required for this operation\n"
+            )
+            .as_bytes()
+    } else {
+        stderr == b"unsupported source service\n"
+    }
 }
 
 fn diagnostic(stdout: &[u8], stderr: &[u8]) -> &'static str {
@@ -724,5 +739,49 @@ impl Run {
             failures.len()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Client, unknown_local_service};
+
+    #[test]
+    fn unknown_local_service_requires_the_pinned_client_diagnostic() {
+        let name = "obsr_compat_missing_localonly";
+        // From osc 5471c710's PackageNotInstalled and stderr formatter.
+        let python = b"*** Error: Package ('obs-service-obsr_compat_missing_localonly',) is required for this operation\n";
+        let rust = b"unsupported source service\n";
+        for (client, expected, other) in [
+            (Client::Python, python.as_slice(), rust.as_slice()),
+            (Client::OraclePython, python.as_slice(), rust.as_slice()),
+            (Client::Rust, rust.as_slice(), python.as_slice()),
+            (Client::OracleRust, rust.as_slice(), python.as_slice()),
+        ] {
+            assert!(unknown_local_service(client, name, Some(1), b"", expected));
+            assert!(!unknown_local_service(client, name, Some(1), b"", other));
+            assert!(!unknown_local_service(
+                client,
+                name,
+                Some(1),
+                b"",
+                b"connection refused\n"
+            ));
+            assert!(!unknown_local_service(client, name, Some(2), b"", expected));
+            assert!(!unknown_local_service(
+                client,
+                name,
+                Some(1),
+                b"Sending probe.spec\n",
+                expected
+            ));
+        }
+        assert!(!unknown_local_service(
+            Client::Python,
+            "another_service",
+            Some(1),
+            b"",
+            python
+        ));
     }
 }
