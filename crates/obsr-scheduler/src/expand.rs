@@ -366,13 +366,17 @@ fn expand_package(
         request
             .direct
             .extend(add.iter().map(|dep| BString::from(dep.as_str())));
+        // OBS filters recipe prereqs before deferring them to build expansion.
+        let info = &recipe.info;
         request.deferred.extend(
-            recipe
-                .info
-                .prereqs
+            info.prereqs
                 .iter()
                 .filter(|dep| {
-                    !dep.starts_with(b"/") || config.fileprovides.contains_key(dep.as_slice())
+                    !dep.starts_with(b"%")
+                        && (!dep.starts_with(b"/")
+                            || config.fileprovides.contains_key(dep.as_slice()))
+                        && !info.deps.contains(dep)
+                        && !info.subpacks.contains(dep)
                 })
                 .cloned(),
         );
@@ -1069,7 +1073,10 @@ fn sort<'a>(
 mod tests {
     use std::sync::Arc;
 
-    use obsr_buildrecipe::{prjconf::read_config, recipe::RecipeInfo};
+    use obsr_buildrecipe::{
+        prjconf::read_config,
+        recipe::{RecipeContext, RecipeInfo, RecipeParser},
+    };
 
     use super::*;
 
@@ -1214,6 +1221,148 @@ mod tests {
         assert!(build.contains(&BString::from("addon")));
         assert!(build.contains(&BString::from("helper")));
         assert!(!build.contains(&BString::from("alternate")));
+    }
+
+    fn expand_spec(
+        name: &str,
+        body: &str,
+        config: &[u8],
+        providers: &[&str],
+    ) -> Result<Pending, String> {
+        let config = read_config(b"x86_64", config);
+        let file = format!("{name}.spec");
+        let spec = format!("Name: {name}\nVersion: 1\nRelease: 1\n{body}\n");
+        let info = RecipeParser::new(RecipeType::Spec, &config)
+            .expect("spec parser")
+            .parse(
+                spec.as_bytes(),
+                &RecipeContext::for_package(name.as_bytes()),
+            )
+            .expect("valid spec");
+        let recipe = PreparedRecipe {
+            file: file.parse().expect("recipe filename"),
+            kind: RecipeType::Spec,
+            info: Arc::new(info),
+        };
+
+        let binaries: Vec<_> = providers
+            .iter()
+            .map(|&name| BinaryInfo {
+                name: name.into(),
+                arch: "noarch".into(),
+                version: "1".into(),
+                provides: vec![format!("{name} = 1")],
+                ..BinaryInfo::default()
+            })
+            .collect();
+        let mut pool = Pool::new();
+        pool.repo_from_data("Main/default", &binaries)
+            .expect("repository");
+        pool.create_whatprovides(RepoOrder::Ordered)
+            .expect("provider index");
+        let hashes = pool.prepare_hashes("Main/default", &Default::default());
+        let engine = Expander::new(&mut pool, &config_for_solv(&config).expect("valid config"));
+        let adapter = SolvExpander {
+            pool: &mut pool,
+            engine: &engine,
+            missing: None,
+        };
+        let mut env = BuildEnv::new(&config, adapter);
+        expand_package(
+            &mut env,
+            &config,
+            &hashes,
+            &mut ExpansionState::default(),
+            &recipe,
+            &[],
+            &[],
+        )
+    }
+
+    #[test]
+    fn unresolved_rpm_prerequisite_macros_do_not_block_docbook_builds() {
+        for (name, declaration) in [
+            ("docbook-xsl", "Requires(pre): %{_bindir}/xmlcatalog"),
+            ("docbook_4", "Requires(pre): %{_bindir}/xmlcatalog"),
+            ("iso_ent", "Requires(pre): %{_bindir}/sgml-register-catalog"),
+            (
+                "other",
+                "Requires(post): %_bindir/xmlcatalog\nPreReq: %{unexpanded_prefix}/tool",
+            ),
+        ] {
+            let body = format!("BuildRequires: base\n{declaration}");
+            let pending = expand_spec(name, &body, b"Type: spec", &["base"])
+                .expect("resolve direct build dependencies");
+            assert_eq!(pending.tracked, [BString::from("base")], "{name}");
+            assert_eq!(
+                pending
+                    .build
+                    .unwrap_or_else(|error| panic!("{name}: {error}")),
+                [BString::from("base")],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_prerequisite_paths_require_a_fileprovides_mapping() {
+        let body =
+            "%define _bindir /usr/bin\nBuildRequires: base\nRequires(pre): %{_bindir}/xmlcatalog";
+        for config in [
+            b"Type: spec".as_slice(),
+            b"Type: spec\nFileProvides: /usr/bin/xmlcatalog file-provider",
+        ] {
+            let pending = expand_spec("docbook-xsl", body, config, &["base", "file-provider"])
+                .expect("resolve direct build dependencies");
+            assert_eq!(pending.tracked, [BString::from("base")]);
+            let build = pending.build.expect("resolve build environment");
+            if config == b"Type: spec" {
+                assert_eq!(build, [BString::from("base")]);
+            } else {
+                assert_eq!(build, ["base", "file-provider"].map(BString::from));
+            }
+        }
+    }
+
+    #[test]
+    fn prereqs_skip_current_outputs_but_install_external_dependencies() {
+        let pending = expand_spec(
+            "fixture",
+            "BuildRequires: base\nPreReq: base fixture fixture-tools helper\n%package tools",
+            b"Type: spec",
+            &["base", "helper"],
+        )
+        .expect("resolve direct build dependencies");
+        assert_eq!(pending.tracked, [BString::from("base")]);
+        assert_eq!(
+            pending.build.expect("resolve external build inputs"),
+            ["base", "helper"].map(BString::from)
+        );
+    }
+
+    #[test]
+    fn missing_real_dependencies_still_block_build_expansion() {
+        for dependency in ["helper", "helper%unknown"] {
+            let pending = expand_spec(
+                "fixture",
+                &format!("BuildRequires: base\nRequires(post): {dependency}"),
+                b"Type: spec",
+                &["base"],
+            )
+            .expect("resolve direct build dependencies");
+            assert_eq!(
+                pending.build.unwrap_err(),
+                format!("nothing provides {dependency}")
+            );
+        }
+
+        let result = expand_spec(
+            "fixture",
+            "BuildRequires: missing\nPreReq: %{_bindir}/xmlcatalog",
+            b"Type: spec",
+            &[],
+        );
+        assert_eq!(result.err().as_deref(), Some("nothing provides missing"));
     }
 
     #[test]
