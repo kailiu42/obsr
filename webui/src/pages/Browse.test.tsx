@@ -288,7 +288,7 @@ test("applies the pending filter at the new page size", async () => {
 
 test("can change the page size for this visit when storage writes fail", async () => {
   const requests = mockPackageList(() => catalog);
-  browse(overview);
+  const history = browse(overview);
   const size = await screen.findByLabelText("Packages per page");
   const storage = vi
     .spyOn(Storage.prototype, "setItem")
@@ -302,7 +302,25 @@ test("can change the page size for this visit when storage writes fail", async (
       "aria-rowcount",
       "26",
     );
-    expect(requests.at(-1)).toEqual({ limit: "25", offset: "0" });
+    await userEvent.click(screen.getByRole("button", { name: "Page 2" }));
+    await (await packageTable()).findByRole("link", { name: "pkg-026" });
+    expect(requests).toEqual([
+      { limit: "50", offset: "0" },
+      { limit: "25", offset: "0" },
+      { limit: "25", offset: "25" },
+    ]);
+
+    await act(async () => history.push("/project"));
+    await screen.findByRole("searchbox", { name: "Search projects" });
+    await act(async () => history.back());
+    expect(await screen.findByLabelText("Packages per page")).toHaveValue("50");
+    await (await packageTable()).findByRole("link", { name: "pkg-051" });
+    expect(requests).toEqual([
+      { limit: "50", offset: "0" },
+      { limit: "25", offset: "0" },
+      { limit: "25", offset: "25" },
+      { limit: "50", offset: "50" },
+    ]);
   } finally {
     storage.mockRestore();
   }

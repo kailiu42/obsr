@@ -1,10 +1,10 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import {
   Link,
-  useLoaderDeps,
   useLocation,
   useNavigate,
   useParams,
+  useRouteContext,
   useRouter,
   useRouterState,
 } from "@tanstack/react-router";
@@ -36,11 +36,7 @@ import { ScmsyncStatus } from "../../scmsync/ScmsyncStatus";
 import { useCreationReturnFocus } from "../CreationDialog";
 import { isLayerProject } from "./isLayerProject";
 import { PackageBuildStatus } from "./PackageBuildStatus";
-import {
-  packageListRequest,
-  packageListUrl,
-  readPackageListSearch,
-} from "./packageListSearch";
+import { packageListUrl, readPackageListSearch } from "./packageListSearch";
 import {
   packagePageSizes,
   parsePackagePageSize,
@@ -61,16 +57,9 @@ function Packages({
   project: string;
   results: ReturnType<typeof useProjectResultsStream>["data"];
 }) {
-  const deps = useLoaderDeps({ from: overview });
-  const [unsavedSize, setUnsavedSize] = useState<{
-    project: string;
-    size: (typeof packagePageSizes)[number];
-  }>();
-  if (unsavedSize && unsavedSize.project !== project) setUnsavedSize(undefined);
-  const search =
-    unsavedSize?.project === project
-      ? packageListRequest(deps, unsavedSize.size)
-      : deps;
+  const { packagePagination, packageRequest: search } = useRouteContext({
+    from: overview,
+  });
   const { q, page, pageSize } = search;
   const location = useLocation();
   const navigate = useNavigate({ from: overview });
@@ -253,9 +242,13 @@ function Packages({
                 const size = parsePackagePageSize(event.currentTarget.value);
                 if (size === undefined) return;
                 clearTimeout(timer.current);
-                setUnsavedSize(
-                  writePackagePageSize(size) ? undefined : { project, size },
-                );
+                if (writePackagePageSize(size))
+                  delete packagePagination.unsaved;
+                else
+                  packagePagination.unsaved = {
+                    pathname: location.pathname,
+                    size,
+                  };
                 void navigate({
                   search: packageListUrl(readPackageListSearch({ q: filter })),
                   resetScroll: false,

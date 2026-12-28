@@ -1,5 +1,5 @@
 import {
-  createRootRoute,
+  createRootRouteWithContext,
   createRoute,
   createRouter,
   lazyRouteComponent,
@@ -51,7 +51,10 @@ import {
   packageListRequest,
   validatePackageListSearch,
 } from "./pages/project/packageListSearch";
-import { readPackagePageSize } from "./pages/project/packagePageSizePreference";
+import {
+  readPackagePageSize,
+  type PackagePageSize,
+} from "./pages/project/packagePageSizePreference";
 import { ProjectRepositoriesPage } from "./pages/project/ProjectRepositoriesPage";
 import { ProjectMonitorPage } from "./pages/project/ProjectMonitorPage";
 import { PackageOverviewPage } from "./pages/package/PackageOverviewPage";
@@ -60,7 +63,11 @@ import { LiveBuildLogPage } from "./pages/package/LiveBuildLogPage";
 import { withTabs } from "./components/ScrollableTabs";
 import { isLayerProject } from "./pages/project/isLayerProject";
 
-const rootRoute = createRootRoute({
+type AppRouterContext = {
+  packagePagination: { unsaved?: { pathname: string; size: PackagePageSize } };
+};
+
+const rootRoute = createRootRouteWithContext<AppRouterContext>()({
   component: AppShell,
   notFoundComponent: NotFoundPage,
   errorComponent: RootErrorPage,
@@ -352,7 +359,7 @@ const routes = [
     path: "/project/show/$project",
     component: withTabs(ProjectOverviewPage),
     validateSearch: validatePackageListSearch,
-    beforeLoad: ({ location, params }) => {
+    beforeLoad: async ({ location, params, search, context }) => {
       if (Object.hasOwn(location.search, "pageSize")) {
         throw redirect({
           to: "/project/show/$project",
@@ -362,13 +369,18 @@ const routes = [
           replace: true,
         });
       }
-    },
-    loaderDeps: ({ search }) =>
-      packageListRequest(search, readPackagePageSize()),
-    loader: async ({ params: { project }, deps }) => {
+      const { project } = params;
+      const { unsaved } = context.packagePagination;
+      // Resolve the visit preference for each navigation, even at the same URL.
+      const request = packageListRequest(
+        search,
+        unsaved?.pathname === location.pathname
+          ? unsaved.size
+          : readPackagePageSize(),
+      );
       const [, , , role] = await Promise.all([
         queryClient.ensureQueryData(projectOptions(project)),
-        queryClient.ensureQueryData(packagesOptions(project, deps)),
+        queryClient.ensureQueryData(packagesOptions(project, request)),
         queryClient.prefetchQuery(projectScmsyncOptions(project)),
         loadYoctoRole(project),
       ]);
@@ -377,6 +389,7 @@ const routes = [
           documentOptions(project, undefined, "yocto"),
         );
       }
+      return { packageRequest: request };
     },
   }),
   createRoute({
@@ -597,14 +610,22 @@ const routes = [
 const routeTree = rootRoute.addChildren(routes);
 
 export function createAppRouter(history?: RouterHistory) {
-  return createRouter({
+  const packagePagination: AppRouterContext["packagePagination"] = {};
+  const router = createRouter({
     routeTree,
     history,
+    context: { packagePagination },
     notFoundMode: "root",
     pathParamsAllowedCharacters: [":"],
     defaultErrorComponent: RouteErrorPage,
     scrollRestoration: true,
   });
+  router.subscribe("onBeforeNavigate", ({ toLocation }) => {
+    if (packagePagination.unsaved?.pathname !== toLocation.pathname) {
+      delete packagePagination.unsaved;
+    }
+  });
+  return router;
 }
 declare module "@tanstack/react-router" {
   interface Register {
