@@ -3697,6 +3697,7 @@ dependencies = [
  "metrics",
  "moka",
  "obsr-backend",
+ "obsr-buildrecipe",
  "obsr-config",
  "obsr-db",
  "obsr-model",

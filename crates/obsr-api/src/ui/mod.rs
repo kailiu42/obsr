@@ -168,6 +168,7 @@ pub(crate) fn documented_business() -> OpenApiRouter<AppState> {
         .merge(v1::keys::router())
         .merge(v1::binaries::router())
         .merge(v1::assignments::router())
+        .merge(v1::flag_baseline::router())
         .merge(v1::create::router())
         .merge(v1::commit::router())
         .merge(v1::rebuild::router())

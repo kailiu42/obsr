@@ -711,6 +711,79 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/flag-baseline": {
+      "get": {
+        "summary": "Read project flag inheritance before package rules",
+        "operationId": "getProjectFlagBaseline",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project flag baseline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFlagBaseline"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/flags": {
       "get": {
         "operationId": "getProjectFlags",
@@ -7981,6 +8054,14 @@
           }
         }
       },
+      "BaselineSource": {
+        "type": "string",
+        "enum": ["project", "config", "default", "unavailable"]
+      },
+      "BaselineState": {
+        "type": "string",
+        "enum": ["enable", "disable"]
+      },
       "BuildBinary": {
         "type": "object",
         "required": ["filename", "size", "mtime"],
@@ -8784,6 +8865,34 @@
           }
         }
       },
+      "InheritedFlag": {
+        "type": "object",
+        "required": ["state", "source", "repository", "arch"],
+        "properties": {
+          "arch": {
+            "type": ["string", "null"],
+            "description": "Matched project rule's architecture, or null when unrestricted or not a project rule."
+          },
+          "repository": {
+            "type": ["string", "null"],
+            "description": "Matched project rule's repository, or null when unrestricted or not a project rule."
+          },
+          "source": {
+            "$ref": "#/components/schemas/BaselineSource"
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BaselineState",
+                "description": "Null only when the flag cannot be resolved."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "InstanceConfiguration": {
         "type": "object",
         "required": [
@@ -9513,6 +9622,54 @@
           },
           "url": {
             "type": ["string", "null"]
+          }
+        }
+      },
+      "ProjectFlagBaseline": {
+        "type": "object",
+        "required": ["version", "targets"],
+        "properties": {
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectFlagTarget"
+            },
+            "description": "All declared targets, in project repository and architecture order."
+          },
+          "version": {
+            "type": "string",
+            "description": "Opaque refresh token for this projection. Not an ETag for package writes."
+          }
+        }
+      },
+      "ProjectFlagTarget": {
+        "type": "object",
+        "required": [
+          "repository",
+          "arch",
+          "build",
+          "publish",
+          "useforbuild",
+          "debuginfo"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "build": {
+            "$ref": "#/components/schemas/InheritedFlag"
+          },
+          "debuginfo": {
+            "$ref": "#/components/schemas/InheritedFlag"
+          },
+          "publish": {
+            "$ref": "#/components/schemas/InheritedFlag"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "useforbuild": {
+            "$ref": "#/components/schemas/InheritedFlag"
           }
         }
       },
