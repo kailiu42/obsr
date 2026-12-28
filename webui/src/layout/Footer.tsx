@@ -1,22 +1,42 @@
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { homeProjectName, places } from "./places";
+import { configurationOptions } from "../api/queries/instance";
 
-export function Footer({ login }: { login?: string }) {
+function ConfiguredInstanceName() {
+  const configuration = useQuery(configurationOptions());
+  return (
+    <strong>
+      {(configuration.isSuccess && configuration.data.name.trim()) || "OBSR"}
+    </strong>
+  );
+}
+
+export function Footer({ isAdmin }: { isAdmin: boolean }) {
   return (
     <footer id="footer">
-      <div className="shell-container shell-footer-links">
-        <strong>OBSR</strong>
-        <Link to={places.projects.to}>{places.projects.label}</Link>
-        <Link to={places.components.to}>{places.components.label}</Link>
-        {login && (
-          <Link
-            to={places.homeProject.to}
-            params={{ project: homeProjectName(login) }}
-          >
-            {places.homeProject.label}
-          </Link>
-        )}
-      </div>
+      <nav
+        className="shell-container shell-footer-links"
+        aria-label="Site information"
+      >
+        {isAdmin ? <ConfiguredInstanceName /> : <strong>OBSR</strong>}
+        <Link to="/about">About</Link>
+        <Link to="/docs">Documentation</Link>
+        <Link to="/api-docs">API</Link>
+        <a
+          href="https://github.com/kailiu42/obsr"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          GitHub
+        </a>
+        <a
+          href="https://github.com/kailiu42/obsr/issues"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Issues
+        </a>
+      </nav>
     </footer>
   );
 }

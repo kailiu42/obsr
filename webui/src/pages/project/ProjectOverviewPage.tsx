@@ -8,7 +8,7 @@ import {
   useRouterState,
   useSearch,
 } from "@tanstack/react-router";
-import { FolderPlus, LockKeyhole, PackagePlus } from "lucide-react";
+import { FolderPlus, LockKeyhole, PackagePlus, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
 import { documentOptions } from "../../api/queries/meta";
@@ -31,6 +31,7 @@ import { Button, buttonVariants } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import { Input } from "../../components/ui/input";
 import { VirtualTable } from "../../components/VirtualTable";
+import { useProjectShortcuts } from "../../layout/projectShortcuts";
 import { ScmsyncStatus } from "../../scmsync/ScmsyncStatus";
 import { useCreationReturnFocus } from "../CreationDialog";
 import { isLayerProject } from "./isLayerProject";
@@ -291,6 +292,31 @@ function Packages({
   );
 }
 
+function ProjectFavorite({ project }: { project: string }) {
+  const { identity, favorites, toggleFavorite, recordVisit } =
+    useProjectShortcuts();
+  const favorite = favorites.includes(project);
+  const recordedProject = useRef<string>(undefined);
+  useEffect(() => {
+    // Resolving a session can finish a visit; switching identities must not
+    // copy an already recorded visit to the new identity.
+    if (identity === undefined || recordedProject.current === project) return;
+    recordedProject.current = project;
+    recordVisit(project);
+  }, [identity, project, recordVisit]);
+  return (
+    <Button
+      variant="outline"
+      aria-pressed={favorite}
+      disabled={identity === undefined}
+      onClick={() => toggleFavorite(project)}
+    >
+      <Star aria-hidden="true" fill={favorite ? "currentColor" : "none"} />
+      Favorite project
+    </Button>
+  );
+}
+
 export function ProjectOverviewPage() {
   const { project } = useParams({ from: "/project/show/$project" });
   const { data } = useSuspenseQuery(projectOptions(project));
@@ -352,58 +378,57 @@ export function ProjectOverviewPage() {
         </p>
       )}
       <ScmsyncStatus key={project} project={project} />
-      {showActions && (
-        <div className="core-toolbar">
-          {composition && (
-            <Link
-              className={buttonVariants()}
-              data-slot="button"
-              to="/projects/$project/yocto-builds"
-              params={{ project }}
-            >
-              Yocto Builds
-            </Link>
-          )}
-          {signedIn && canCreatePackage && (
-            <Link
-              className={buttonVariants()}
-              data-slot="button"
-              data-create-trigger="package"
-              to="/package/new/$project"
-              params={{ project }}
-            >
-              <PackagePlus aria-hidden="true" />
-              Create Package
-            </Link>
-          )}
-          {signedIn && create_subproject && (
-            <Link
-              className={buttonVariants({ variant: "outline" })}
-              data-slot="button"
-              data-create-trigger="subproject"
-              to="/project/new"
-              search={{ namespace: project }}
-            >
-              <FolderPlus aria-hidden="true" />
-              Create Subproject
-            </Link>
-          )}
-          {signedIn && !composition && (
-            <RebuildButton
-              key={`rebuild/${project}`}
-              project={project}
-              canRebuild={canRebuild ?? false}
-            />
-          )}
-          {signedIn && (
-            <DeleteResourceDialog
-              key={`delete/${project}`}
-              project={project}
-              canDelete={canDelete === true}
-            />
-          )}
-        </div>
-      )}
+      <div className="core-toolbar">
+        <ProjectFavorite key={project} project={project} />
+        {composition && (
+          <Link
+            className={buttonVariants()}
+            data-slot="button"
+            to="/projects/$project/yocto-builds"
+            params={{ project }}
+          >
+            Yocto Builds
+          </Link>
+        )}
+        {signedIn && canCreatePackage && (
+          <Link
+            className={buttonVariants()}
+            data-slot="button"
+            data-create-trigger="package"
+            to="/package/new/$project"
+            params={{ project }}
+          >
+            <PackagePlus aria-hidden="true" />
+            Create Package
+          </Link>
+        )}
+        {signedIn && create_subproject && (
+          <Link
+            className={buttonVariants({ variant: "outline" })}
+            data-slot="button"
+            data-create-trigger="subproject"
+            to="/project/new"
+            search={{ namespace: project }}
+          >
+            <FolderPlus aria-hidden="true" />
+            Create Subproject
+          </Link>
+        )}
+        {showActions && signedIn && !composition && (
+          <RebuildButton
+            key={`rebuild/${project}`}
+            project={project}
+            canRebuild={canRebuild ?? false}
+          />
+        )}
+        {showActions && signedIn && (
+          <DeleteResourceDialog
+            key={`delete/${project}`}
+            project={project}
+            canDelete={canDelete === true}
+          />
+        )}
+      </div>
       <BuildStatusDetailsScope
         key={`build-details/${project}`}
         project={project}

@@ -20,6 +20,12 @@ Use **Theme** in the top navigation to choose **Light**, **Dark**, or
 **System**. The browser remembers your choice; **System** follows your
 device's appearance setting.
 
+Use **Monitor** in the top navigation to choose a project for live build
+status. Recently visited projects appear first; no project opens until you
+choose one. Administrators can open **Worker Monitor** from the same page.
+The footer links to **About**, **Documentation**, **API Documentation**,
+and the OBSR GitHub repository and issue tracker.
+
 ## Browsing projects and builds
 
 **Show all projects** remembers your choice in this browser. Open

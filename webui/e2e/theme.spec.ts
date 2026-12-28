@@ -153,7 +153,7 @@ test("persists Light, Dark and System across reloads and preserves the theme on 
   await expectScheme(page, "dark");
   const originalDocument = await page.evaluate(() => performance.timeOrigin);
   await page
-    .getByRole("navigation", { name: "Places", exact: true })
+    .getByRole("navigation", { name: "Site", exact: true })
     .getByRole("link", { name: "Projects", exact: true })
     .click();
   await expect(page).toHaveURL("/project");

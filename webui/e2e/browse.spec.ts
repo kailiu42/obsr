@@ -355,7 +355,7 @@ test("remembers project visibility across pages and reloads, with temporary URL 
   await page.getByRole("link", { name: "Factory", exact: true }).click();
   await expect(page).toHaveURL("/project/show/Factory");
   await page
-    .getByRole("navigation", { name: "Places" })
+    .getByRole("navigation", { name: "Site", exact: true })
     .getByRole("link", { name: "Projects", exact: true })
     .click();
   await expect(toggle).toBeChecked();

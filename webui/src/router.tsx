@@ -143,6 +143,38 @@ const routes = [
   createRoute({ getParentRoute, path: "/", component: HomePage }),
   createRoute({
     getParentRoute,
+    path: "/monitor",
+    component: lazyRouteComponent(
+      () => import("./pages/MonitorPage"),
+      "MonitorPage",
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/about",
+    component: lazyRouteComponent(
+      () => import("./pages/SiteInfoPages"),
+      "AboutPage",
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/docs",
+    component: lazyRouteComponent(
+      () => import("./pages/SiteInfoPages"),
+      "DocsPage",
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/api-docs",
+    component: lazyRouteComponent(
+      () => import("./pages/SiteInfoPages"),
+      "ApiDocsPage",
+    ),
+  }),
+  createRoute({
+    getParentRoute,
     path: places.components.to,
     component: lazyRouteComponent(
       () => import("./pages/ComponentsPage"),

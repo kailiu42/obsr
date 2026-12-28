@@ -1,0 +1,82 @@
+import { Link } from "@tanstack/react-router";
+import { House, X } from "lucide-react";
+import { useId } from "react";
+import { Button } from "../components/ui/button";
+import { homeProjectName, places } from "./places";
+import { useProjectShortcuts } from "./projectShortcuts";
+import "../styles/quick-access.css";
+
+const exactPage = { exact: true, includeSearch: false };
+
+export function QuickAccess() {
+  const { identity, favorites, recent, removeFavorite } = useProjectShortcuts();
+  const login = identity?.startsWith("user:") ? identity.slice(5) : undefined;
+  const favoritesHeading = useId();
+  const recentHeading = useId();
+
+  return (
+    <div className="quick-access">
+      {login && (
+        <Link
+          to={places.homeProject.to}
+          params={{ project: homeProjectName(login) }}
+          activeOptions={exactPage}
+          preload={false}
+        >
+          <House size={17} aria-hidden="true" />
+          {places.homeProject.label}
+        </Link>
+      )}
+      <section aria-labelledby={favoritesHeading}>
+        <h2 id={favoritesHeading}>Favorites</h2>
+        {favorites.length ? (
+          <ul>
+            {favorites.map((project) => (
+              <li key={project}>
+                <Link
+                  to="/project/show/$project"
+                  params={{ project }}
+                  activeOptions={exactPage}
+                  preload={false}
+                >
+                  {project}
+                </Link>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={`Remove ${project} from favorites`}
+                  onClick={() => removeFavorite(project)}
+                >
+                  <X aria-hidden="true" />
+                </Button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p>Star a project to add it here.</p>
+        )}
+      </section>
+      <section aria-labelledby={recentHeading}>
+        <h2 id={recentHeading}>Recent</h2>
+        {recent.length ? (
+          <ul>
+            {recent.map((project) => (
+              <li key={project}>
+                <Link
+                  to="/project/show/$project"
+                  params={{ project }}
+                  activeOptions={exactPage}
+                  preload={false}
+                >
+                  {project}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p>Projects you visit appear here.</p>
+        )}
+      </section>
+    </div>
+  );
+}

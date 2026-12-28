@@ -1,17 +1,18 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useLocation } from "@tanstack/react-router";
 import {
   Boxes,
   ChevronDown,
   Gauge,
-  House,
   KeyRound,
   LogIn,
   LogOut,
+  Menu,
   Settings2,
   Shield,
   UserRound,
   Workflow,
 } from "lucide-react";
+import { useRef, useState } from "react";
 import type { Session } from "../api/client";
 import { Button, buttonVariants } from "../components/ui/button";
 import {
@@ -20,11 +21,18 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../components/ui/dropdown-menu";
 import { ThemeMenu } from "../theme/ThemeMenu";
-import { homeProjectName, places } from "./places";
+import { places } from "./places";
+
+const destinations = [places.projects, places.monitor, places.components];
+const adminDestinations = [
+  { to: "/admin/configuration", label: "Site Configuration", icon: Settings2 },
+  { to: "/admin/workers", label: "Worker Monitor", icon: Workflow },
+  { to: "/admin/resources", label: "Resource Sizing", icon: Gauge },
+  { to: "/admin/sources", label: "Source Access", icon: KeyRound },
+] as const;
 
 interface TopNavigationProps {
   user?: Session["user"];
@@ -41,6 +49,19 @@ export function TopNavigation({
   onLogout,
   logoutPending,
 }: TopNavigationProps) {
+  const pathname = useLocation({ select: (location) => location.pathname });
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const mobileTrigger = useRef<HTMLButtonElement>(null);
+  const adminPopup = useRef<HTMLDivElement>(null);
+  const inAdmin = pathname === "/admin" || pathname.startsWith("/admin/");
+
+  function closeMobileMenu() {
+    if (mobileOpen && mobileTrigger.current?.getClientRects().length) {
+      mobileTrigger.current.focus();
+    }
+    setMobileOpen(false);
+  }
+
   return (
     <header id="top-navigation-area" className="shell-header">
       <nav className="shell-top" aria-label="Site">
@@ -50,36 +71,122 @@ export function TopNavigation({
           </span>
           OBSR
         </Link>
-        {user?.is_admin === true && (
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              aria-label="Site Admin"
-              render={<Button className="shell-admin" variant="ghost" />}
-            >
-              <Shield aria-hidden="true" />
-              <span>Site Admin</span>
-              <ChevronDown aria-hidden="true" className="shell-chevron" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="shell-menu">
-              <DropdownMenuItem render={<Link to="/admin/configuration" />}>
-                <Settings2 aria-hidden="true" />
-                Site Configuration
-              </DropdownMenuItem>
-              <DropdownMenuItem render={<Link to="/admin/workers" />}>
-                <Workflow aria-hidden="true" />
-                Worker Monitor
-              </DropdownMenuItem>
-              <DropdownMenuItem render={<Link to="/admin/resources" />}>
-                <Gauge aria-hidden="true" />
-                Resource Sizing
-              </DropdownMenuItem>
-              <DropdownMenuItem render={<Link to="/admin/sources" />}>
-                <KeyRound aria-hidden="true" />
-                Source Access
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+        <div
+          className="shell-global"
+          onBlur={(event) => {
+            if (
+              event.relatedTarget &&
+              !event.currentTarget.contains(event.relatedTarget) &&
+              !adminPopup.current?.contains(event.relatedTarget)
+            ) {
+              setMobileOpen(false);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (
+              mobileOpen &&
+              event.key === "Escape" &&
+              !event.defaultPrevented &&
+              event.currentTarget.contains(event.target as Node)
+            ) {
+              event.preventDefault();
+              closeMobileMenu();
+            }
+          }}
+        >
+          <Button
+            ref={mobileTrigger}
+            className="shell-global-toggle"
+            variant="ghost"
+            aria-label="Menu"
+            aria-controls="shell-global-destinations"
+            aria-expanded={mobileOpen}
+            onClick={() => setMobileOpen(!mobileOpen)}
+          >
+            <Menu aria-hidden="true" />
+            <span>Menu</span>
+          </Button>
+          <ul
+            id="shell-global-destinations"
+            className="shell-global-destinations"
+            data-open={mobileOpen}
+          >
+            {destinations.map(({ to, label }) => (
+              <li key={to}>
+                <Link
+                  className="shell-global-link"
+                  to={to}
+                  activeOptions={{
+                    exact:
+                      to !== "/project" ||
+                      pathname.startsWith("/project/monitor/"),
+                    includeSearch: false,
+                  }}
+                  activeProps={{
+                    "aria-current":
+                      pathname === to || pathname === `${to}/`
+                        ? "page"
+                        : "location",
+                  }}
+                  inactiveProps={{
+                    "aria-current":
+                      (to === "/monitor" &&
+                        pathname.startsWith("/project/monitor/")) ||
+                      (to === "/project" && pathname.startsWith("/package/"))
+                        ? "location"
+                        : undefined,
+                  }}
+                  onClick={closeMobileMenu}
+                >
+                  {label}
+                </Link>
+              </li>
+            ))}
+            {user?.is_admin === true && (
+              <li>
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    aria-current={inAdmin ? "location" : undefined}
+                    render={
+                      <Button className="shell-global-link" variant="ghost" />
+                    }
+                  >
+                    <Shield aria-hidden="true" />
+                    Admin
+                    <ChevronDown aria-hidden="true" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent
+                    ref={adminPopup}
+                    align="start"
+                    className="shell-menu"
+                  >
+                    {adminDestinations.map(({ to, label, icon: Icon }) => (
+                      <DropdownMenuItem
+                        key={to}
+                        render={
+                          <Link
+                            to={to}
+                            activeOptions={{ includeSearch: false }}
+                            activeProps={{
+                              "aria-current":
+                                pathname === to || pathname === `${to}/`
+                                  ? "page"
+                                  : "location",
+                            }}
+                          />
+                        }
+                        onClick={closeMobileMenu}
+                      >
+                        <Icon aria-hidden="true" />
+                        {label}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </li>
+            )}
+          </ul>
+        </div>
         <span className="shell-top-spacer" />
         {user ? (
           <DropdownMenu>
@@ -97,23 +204,11 @@ export function TopNavigation({
                     {user.realname}
                   </DropdownMenuLabel>
                 )}
-                <DropdownMenuItem
-                  render={
-                    <Link
-                      to={places.homeProject.to}
-                      params={{ project: homeProjectName(user.login) }}
-                    />
-                  }
-                >
-                  <House aria-hidden="true" />
-                  {places.homeProject.label}
+                <DropdownMenuItem onClick={onLogout} disabled={logoutPending}>
+                  <LogOut aria-hidden="true" />
+                  Log Out
                 </DropdownMenuItem>
               </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={onLogout} disabled={logoutPending}>
-                <LogOut aria-hidden="true" />
-                Log Out
-              </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         ) : login ? (

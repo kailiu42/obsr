@@ -105,7 +105,9 @@ for (const resource of resources) {
     );
 
     await page.goto(resource.from);
-    const link = page.getByRole("link", { name, exact: true });
+    const link = page
+      .getByRole("main")
+      .getByRole("link", { name, exact: true });
     await link.click();
     await expect(page).toHaveURL(resource.overview);
     const action = `Delete ${resource.kind}`;
@@ -222,14 +224,11 @@ for (const { width, height, mobile } of [
     await expect(trigger).toBeFocused();
     await expect(page).toHaveURL(packagePath);
 
-    const places = page.getByRole("navigation", {
-      name: "Places",
-      exact: true,
-    });
+    const site = page.getByRole("navigation", { name: "Site", exact: true });
     if (mobile) {
-      await places.getByRole("button", { name: "Places", exact: true }).click();
+      await site.getByRole("button", { name: "Menu", exact: true }).click();
     }
-    await places.getByRole("link", { name: "Projects", exact: true }).click();
+    await site.getByRole("link", { name: "Projects", exact: true }).click();
     await expect(page).toHaveURL("/project");
   });
 }

@@ -11,6 +11,10 @@ import { places } from "./places";
 
 const sections: Record<string, string> = {
   [places.components.to]: places.components.label,
+  "/monitor": "Monitor",
+  "/about": "About",
+  "/docs": "Documentation",
+  "/api-docs": "API Documentation",
   "/admin/configuration": "Site Configuration",
   "/admin/workers": "Worker Monitor",
   "/admin/resources": "Resource Sizing",

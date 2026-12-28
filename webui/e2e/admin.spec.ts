@@ -53,14 +53,16 @@ for (const [visitor, session, message] of [
       await page.goto(path);
       await expect(page.getByRole("main").getByText(message)).toBeVisible();
       await expect(
-        page.getByRole("banner").getByRole("button", { name: "Site Admin" }),
+        page
+          .getByRole("banner")
+          .getByRole("button", { name: "Admin", exact: true }),
       ).toHaveCount(0);
     }
     expect(adminRequests).toEqual([]);
   });
 }
 
-test("an administrator can open both admin pages from the Site Admin menu", async ({
+test("an administrator can open both admin pages from the Admin menu", async ({
   page,
 }) => {
   await mockSession(page, admin);
@@ -72,7 +74,7 @@ test("an administrator can open both admin pages from the Site Admin menu", asyn
 
   const adminMenu = page
     .getByRole("banner")
-    .getByRole("button", { name: "Site Admin" });
+    .getByRole("button", { name: "Admin", exact: true });
   await adminMenu.press("Enter");
   await page
     .getByRole("menuitem", { name: "Site Configuration", exact: true })
@@ -97,17 +99,23 @@ test("entering an admin page rechecks a previously authorized session before fet
   page,
 }) => {
   let session: Session = admin;
-  let fetchedConfiguration = false;
+  let configurationRequests = 0;
   await page.route(sessionPath, (route) => route.fulfill({ json: session }));
   await page.route(configurationPath, (route) => {
-    fetchedConfiguration = true;
+    configurationRequests += 1;
     return route.fulfill({ json: configuration });
   });
   await page.goto("/");
   const toggle = page
     .getByRole("banner")
-    .getByRole("button", { name: "Site Admin" });
+    .getByRole("button", { name: "Admin", exact: true });
   await expect(toggle).toBeVisible();
+  await expect(
+    page
+      .getByRole("contentinfo")
+      .getByText(configuration.name, { exact: true }),
+  ).toBeVisible();
+  const requestsBeforeRevocation = configurationRequests;
   session = authenticated;
   await toggle.press("Enter");
   await page
@@ -118,7 +126,10 @@ test("entering an admin page rechecks a previously authorized session before fet
     page.getByText("Only site administrators can access this page."),
   ).toBeVisible();
   await expect(toggle).toHaveCount(0);
-  expect(fetchedConfiguration).toBe(false);
+  await expect(
+    page.getByRole("contentinfo").getByText("OBSR", { exact: true }),
+  ).toBeVisible();
+  expect(configurationRequests).toBe(requestsBeforeRevocation);
 });
 
 test("configuration keeps edits across tabs and retries a failed refresh after saving", async ({

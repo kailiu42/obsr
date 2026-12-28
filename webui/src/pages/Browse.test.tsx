@@ -126,6 +126,75 @@ test("loads only the bounded page selected by a direct package link", async () =
   expect(requests).toEqual([{ limit: "25", offset: "50" }]);
 });
 
+test("stars an accessible project without metadata or edit rights and records only successful visits", async () => {
+  const favoritesKey = "obsr:project-shortcuts:anonymous:favorites";
+  const recentKey = "obsr:project-shortcuts:anonymous:recent";
+  window.localStorage.removeItem(favoritesKey);
+  window.localStorage.removeItem(recentKey);
+  server.use(
+    http.get(projectPath, () =>
+      HttpResponse.json({
+        ...project,
+        title: "",
+        description: "",
+        permissions: {
+          edit_meta: false,
+          edit_prjconf: false,
+          create_subproject: false,
+          create_package: false,
+          rebuild: false,
+        },
+      }),
+    ),
+    http.get("/ui-api/v1/projects/Unavailable", () =>
+      problemResponse({
+        status: 403,
+        title: "Unavailable",
+        type: "about:blank",
+        code: "unavailable",
+      }),
+    ),
+  );
+  try {
+    const history = browse(overview);
+    const user = userEvent.setup();
+    const star = await screen.findByRole("button", {
+      name: "Favorite project",
+      pressed: false,
+    });
+    await waitFor(() => expect(star).toBeEnabled());
+    const quickAccess = within(screen.getByRole("complementary"));
+    const favorites = within(
+      quickAccess.getByRole("region", { name: "Favorites" }),
+    );
+    const recent = within(quickAccess.getByRole("region", { name: "Recent" }));
+    expect(
+      quickAccess.queryByRole("link", { name: "Your Home Project" }),
+    ).toBeNull();
+    expect(await recent.findByRole("link", { name: "Factory" })).toBeVisible();
+
+    await user.click(star);
+    expect(star).toHaveAttribute("aria-pressed", "true");
+    expect(favorites.getByRole("link", { name: "Factory" })).toBeVisible();
+    await user.click(
+      favorites.getByRole("button", { name: "Remove Factory from favorites" }),
+    );
+    expect(star).toHaveAttribute("aria-pressed", "false");
+    expect(favorites.getByText("Star a project to add it here.")).toBeVisible();
+
+    act(() => history.push("/project/show/Unavailable"));
+    expect(
+      await screen.findByRole("heading", { name: "Access denied" }),
+    ).toBeVisible();
+    expect(recent.getAllByRole("link").map((link) => link.textContent)).toEqual(
+      ["Factory"],
+    );
+  } finally {
+    window.localStorage.removeItem(favoritesKey);
+    window.localStorage.removeItem(recentKey);
+  }
+});
+
 test.each([
   ["page=-2&pageSize=500", "50"],
   ["page=9007199254740991&pageSize=100", "100"],

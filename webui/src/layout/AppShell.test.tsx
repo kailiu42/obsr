@@ -25,7 +25,7 @@ function sidebar() {
   return within(screen.getByRole("complementary"));
 }
 
-test("offers public Places links but not a home project to an anonymous visitor", async () => {
+test("offers Components in global navigation but no personal home to visitors", async () => {
   server.use(
     http.get("/ui-api/v1/components", () =>
       HttpResponse.json({ components: [], errors: [] }),
@@ -34,17 +34,14 @@ test("offers public Places links but not a home project to an anonymous visitor"
   const router = renderShell();
   await screen.findByRole("link", { name: "Log In" });
 
-  const places = sidebar();
+  expect(sidebar().queryByRole("link", { name: "Projects" })).toBeNull();
   expect(
-    places.getByRole("link", { name: "Projects" }).getAttribute("href"),
-  ).toBe("/project");
-  expect(places.queryByRole("link", { name: "Your Home Project" })).toBeNull();
+    sidebar().queryByRole("link", { name: "Your Home Project" }),
+  ).toBeNull();
+  const site = within(screen.getByRole("navigation", { name: "Site" }));
   const footer = within(screen.getByRole("contentinfo"));
-  const components = footer.getByRole("link", { name: "Components" });
-  expect(footer.getAllByRole("link")).toEqual([
-    footer.getByRole("link", { name: "Projects" }),
-    components,
-  ]);
+  const components = site.getByRole("link", { name: "Components" });
+  expect(footer.queryByRole("link", { name: "Components" })).toBeNull();
   await userEvent.click(components);
   expect(
     await screen.findByRole("heading", { name: "Components" }),
@@ -62,35 +59,28 @@ test("offers a signed-in visitor a link to their own home project", async () => 
   renderShell();
   const user = userEvent.setup();
   const account = await screen.findByRole("button", { name: "alice" });
-  for (const region of ["complementary", "contentinfo"]) {
-    const homeProject = within(screen.getByRole(region)).getByRole("link", {
-      name: "Your Home Project",
-    });
-    expect(decodeURIComponent(homeProject.getAttribute("href") ?? "")).toBe(
-      "/project/show/home:alice",
-    );
-  }
-  account.focus();
-  await user.keyboard("{Enter}");
-  const menuLink = await screen.findByRole("menuitem", {
+  const homeProject = sidebar().getByRole("link", {
     name: "Your Home Project",
   });
-  expect(decodeURIComponent(menuLink.getAttribute("href") ?? "")).toBe(
+  expect(decodeURIComponent(homeProject.getAttribute("href") ?? "")).toBe(
     "/project/show/home:alice",
   );
-  await user.keyboard("{Escape}");
-  await user.click(
-    within(screen.getByRole("contentinfo")).getByRole("link", {
-      name: "Components",
-    }),
-  );
+  account.focus();
+  await user.keyboard("{Enter}");
   expect(
-    await screen.findByRole("heading", { name: "Components" }),
-  ).toBeVisible();
+    within(await screen.findByRole("menu")).queryByRole("menuitem", {
+      name: "Your Home Project",
+    }),
+  ).toBeNull();
+  expect(
+    within(screen.getByRole("contentinfo")).queryByRole("link", {
+      name: "Your Home Project",
+    }),
+  ).toBeNull();
 });
 
 test("a session-expired response prompts for sign-in without leaving the current route", async () => {
-  const returnTo = "/project/show/example?view=packages#details";
+  const returnTo = "/project/show/Factory?view=packages#details";
   let expired = false;
   server.use(
     http.get("/ui-api/v1/session", () =>
@@ -104,6 +94,12 @@ test("a session-expired response prompts for sign-in without leaving the current
 
   const user = userEvent.setup();
   const router = renderShell(returnTo);
+  await user.click(
+    await screen.findByRole("button", { name: "Favorite project" }),
+  );
+  expect(
+    sidebar().getByRole("button", { name: "Remove Factory from favorites" }),
+  ).toBeVisible();
   await user.click(await screen.findByRole("button", { name: "alice" }));
   await user.click(await screen.findByRole("menuitem", { name: "Log Out" }));
   await waitFor(() =>
@@ -111,6 +107,9 @@ test("a session-expired response prompts for sign-in without leaving the current
       sidebar().queryByRole("link", { name: "Your Home Project" }),
     ).toBeNull(),
   );
+  expect(
+    sidebar().queryByRole("button", { name: "Remove Factory from favorites" }),
+  ).toBeNull();
 
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toMatch(/session.*expired/i);
