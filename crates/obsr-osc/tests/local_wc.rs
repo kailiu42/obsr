@@ -122,6 +122,70 @@ fn status_verbose_quiet_and_explicit_filename_filters() -> TestResult {
 }
 
 #[test]
+fn add_prefers_local_files_to_source_urls() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    configure(dir.path(), API)?;
+    let root = dir.path().join("pkg");
+    let package = init_package(
+        &root,
+        &Url::parse(API)?,
+        "P",
+        "pkg",
+        &CheckoutOptions::default(),
+    )?;
+    fs::write(root.join("git@.service.in"), b"[Service]\n")?;
+    fs::write(root.join("local.git"), b"local source\n")?;
+    assert_osc(
+        dir.path(),
+        &root,
+        &["add", "git@.service.in", "local.git"],
+        0,
+        "A    git@.service.in\nA    local.git\n",
+        "",
+    )?;
+    assert_eq!(
+        package.store.to_be_added()?,
+        ["git@.service.in", "local.git"]
+    );
+    Ok(())
+}
+
+#[test]
+fn add_distinguishes_source_urls_from_missing_git_at_names() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    configure(dir.path(), API)?;
+    for url in [
+        "git@example.com:org/repo.git",
+        "git@example.com:org/repo",
+        "git://example.com/repo",
+        "https://example.com/repo",
+        "http://example.com/repo",
+        "ftp://example.com/repo",
+        "example.com/repo.git",
+    ] {
+        assert_osc(
+            dir.path(),
+            dir.path(),
+            &["add", url],
+            1,
+            "",
+            "Adding source URLs is not supported yet.\n",
+        )?;
+    }
+    for name in ["git@missing", "git@missing.git", "git@:repo", "git@host:"] {
+        assert_osc(
+            dir.path(),
+            dir.path(),
+            &["add", name],
+            1,
+            "",
+            &format!("file '{name}' does not exist\n"),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn project_add_and_remove_outputs_and_tracker_round_trip() -> TestResult {
     let dir = tempfile::tempdir()?;
     configure(dir.path(), API)?;
