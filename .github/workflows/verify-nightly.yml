@@ -106,6 +106,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
       OBSR_REQUIRE_XMLLINT: '1'
       PROPTEST_CASES: '20000'
     steps:
@@ -113,16 +115,58 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      - name: Report disk usage before restoring Rust cache
+        run: |
+          df -h || true
+          df -i || true
+          du -sh target "${CARGO_HOME:-$HOME/.cargo}/registry" 2>/dev/null || true
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Report disk usage after restoring Rust cache
+        run: |
+          df -h || true
+          df -i || true
+          du -sh target "${CARGO_HOME:-$HOME/.cargo}/registry" 2>/dev/null || true
       # obsr-solv-sys builds the vendored libsolv and runs bindgen.
       - run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils
       - name: Pull test images
-        run: bash .github/scripts/pull-test-images.sh
+        run: |
+          report_disk_usage() {
+            df -h || true
+            df -i || true
+            docker system df || true
+          }
+          echo 'Disk usage before pulling test images:'
+          report_disk_usage
+          trap 'echo "Disk usage after pulling test images:"; report_disk_usage' EXIT
+          bash .github/scripts/pull-test-images.sh
       - name: Run workspace tests with a fresh Proptest seed
         run: |
           set -euo pipefail
           seed=$(od -An -N8 -tu8 /dev/urandom | tr -d '[:space:]')
           printf 'PROPTEST_RNG_SEED=%s\n' "$seed"
+
+          (
+            # Wait on an asynchronous timer so TERM can interrupt the sampler
+            # and reap the timer rather than leave it running.
+            trap 'if [[ -n ${!:-} ]]; then kill "$!" 2>/dev/null || true; wait "$!" || true; fi; exit 0' TERM
+            while true; do
+              df -h . || true
+              df -i . || true
+              sleep 60 &
+              wait "$!"
+            done
+          ) &
+          sampler=$!
+          finish() {
+            kill "$sampler" 2>/dev/null || true
+            wait "$sampler" || true
+            echo 'Disk usage after workspace tests:'
+            df -h || true
+            df -i || true
+            du -sh target "${CARGO_HOME:-$HOME/.cargo}/registry" 2>/dev/null || true
+            docker system df || true
+          }
+          trap finish EXIT
           PROPTEST_RNG_SEED="$seed" cargo test --workspace --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
