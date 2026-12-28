@@ -100,6 +100,8 @@ pub enum Recipe<'a> {
     /// No applicable recipe file exists.
     #[default]
     Missing,
+    /// An RPM multibuild base has flavors but no applicable spec.
+    MissingBaseSpec,
     /// A usable RPM recipe.
     Rpm,
     /// An independently evaluated import, never a worker job.

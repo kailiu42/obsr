@@ -481,6 +481,74 @@ async fn multibuild_golden_cases() -> Result<()> {
 }
 
 #[tokio::test]
+async fn multibuild_base_without_matching_spec_schedules_only_flavors() -> Result<()> {
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Starter:
+    config: "Type: spec"
+    packages:
+      000release-packages:
+        files:
+          _multibuild: |
+            <multibuild>
+              <package>openSUSE-release</package>
+              <package>openSUSE-release-appliance</package>
+            </multibuild>
+          openSUSE-release.spec: |
+            Name: openSUSE-release
+            Version: 1
+            Release: 1
+          openSUSE-release-appliance.spec: |
+            Name: openSUSE-release-appliance
+            Version: 1
+            Release: 1
+          stub.spec: |
+            Name: stub
+            Version: 1
+            Release: 1
+"#,
+    )
+    .await?;
+    let base: MultibuildName = "000release-packages".parse()?;
+    let flavors = [
+        (
+            "000release-packages:openSUSE-release",
+            "openSUSE-release.spec",
+        ),
+        (
+            "000release-packages:openSUSE-release-appliance",
+            "openSUSE-release-appliance.spec",
+        ),
+    ];
+
+    let initial = f.check(STARTER).await?;
+    assert_eq!(initial.created, 2);
+    let packages = &initial.state.packstatus.packages;
+    assert_eq!(packages[&base].code, PackageCode::Excluded);
+    for (package, recipe) in flavors {
+        let name: MultibuildName = package.parse()?;
+        assert_eq!(packages[&name].code, PackageCode::Scheduled);
+        let lease = f.claim(STARTER, package).await?;
+        assert_recipe(&f, lease.job.id, recipe).await?;
+    }
+    assert_eq!(f.job_count(STARTER).await?, 2);
+
+    let repeated = f.check(STARTER).await?;
+    assert_eq!(repeated.created, 0);
+    assert_eq!(
+        repeated.state.packstatus.packages[&base].code,
+        PackageCode::Excluded
+    );
+    assert_eq!(f.job_count(STARTER).await?, 2);
+    for (package, _) in flavors {
+        assert!(f.try_claim(STARTER, package).await?.is_none(), "{package}");
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_linked_flavor_keeps_its_original_base_package_id() -> Result<()> {
     let mut f = Fixture::start_inline(
         r#"
