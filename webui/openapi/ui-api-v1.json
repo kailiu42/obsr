@@ -911,6 +911,189 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/job-history": {
+      "get": {
+        "summary": "List settled jobs across visible targets and packages, newest first.",
+        "operationId": "listJobHistory",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "query",
+            "description": "Exact package name, including any build flavor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "description": "Exact repository name.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "query",
+            "description": "Exact architecture.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Inclusive finish time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Exclusive finish time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "description": "Exact build outcome.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "min_duration",
+            "in": "query",
+            "description": "Inclusive minimum elapsed whole seconds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "max_duration",
+            "in": "query",
+            "description": "Inclusive maximum elapsed whole seconds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "worker",
+            "in": "query",
+            "description": "Exact worker ID.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "description": "Literal substring of the scheduling reason.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Continuation from the previous page with the same filters and visible scope.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildHistoryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path, history filters or cursor",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A required composition source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/key": {
       "get": {
         "summary": "Show the effective public signing key and available key operations.",
@@ -2147,6 +2330,188 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/packages/{package}/build-history": {
+      "get": {
+        "summary": "List successful builds of the exact package or build flavor, newest first.",
+        "operationId": "listBuildHistory",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "description": "Exact repository name.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "query",
+            "description": "Exact architecture.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Inclusive finish time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Exclusive finish time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "description": "Exact build outcome.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "min_duration",
+            "in": "query",
+            "description": "Inclusive minimum elapsed whole seconds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "max_duration",
+            "in": "query",
+            "description": "Inclusive maximum elapsed whole seconds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "worker",
+            "in": "query",
+            "description": "Exact worker ID.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "description": "Literal substring of the scheduling reason.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Continuation from the previous page with the same filters and visible scope.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildHistoryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path, history filters or cursor",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A required composition source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or source package not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/packages/{package}/commits": {
       "post": {
         "summary": "Apply edits to the checked-in source tree and create a revision.",
@@ -3184,6 +3549,173 @@
                 }
               }
             },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/jobs/{job_id}/attempts/{attempt}/log": {
+      "get": {
+        "summary": "Read one archived attempt. Never substitutes staged, live or latest output.",
+        "operationId": "getBuildAttemptLog",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "attempt",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 2147483647,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "First byte to return. Defaults to zero. Mutually exclusive with tail_bytes.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "tail_bytes",
+            "in": "query",
+            "description": "Read this many bytes from the end instead of the next 64 KiB page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "maximum": 1048576,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildLog"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required when anonymous reads are disabled",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Attempt or exact archive unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "416": {
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8226,6 +8758,31 @@
           }
         }
       },
+      "AttemptLogLocator": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BuildHistoryTarget"
+          },
+          {
+            "type": "object",
+            "required": ["package", "job_id", "attempt"],
+            "properties": {
+              "attempt": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "job_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "package": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "Route identifiers for the exact archived attempt. The archive may have expired."
+      },
       "AttemptResources": {
         "type": "object",
         "required": ["job_id", "attempt", "grant", "shadow_grant", "reasons"],
@@ -8308,6 +8865,128 @@
         "type": "string",
         "enum": ["build", "publish", "useforbuild", "debuginfo"]
       },
+      "BuildHistoryItem": {
+        "type": "object",
+        "required": [
+          "target",
+          "package",
+          "base_package",
+          "flavor",
+          "job_id",
+          "attempt",
+          "versrel",
+          "bcnt",
+          "rev",
+          "srcmd5",
+          "started_at",
+          "finished_at",
+          "duration_seconds",
+          "code",
+          "worker",
+          "reason",
+          "failure_reason",
+          "log"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "base_package": {
+            "type": "string"
+          },
+          "bcnt": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "code": {
+            "type": "string"
+          },
+          "duration_seconds": {
+            "type": ["integer", "null"],
+            "format": "int64"
+          },
+          "failure_reason": {
+            "type": ["string", "null"]
+          },
+          "finished_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "flavor": {
+            "type": ["string", "null"]
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "log": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AttemptLogLocator"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "package": {
+            "type": "string"
+          },
+          "reason": {
+            "type": ["string", "null"]
+          },
+          "rev": {
+            "type": ["string", "null"]
+          },
+          "srcmd5": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "target": {
+            "$ref": "#/components/schemas/BuildHistoryTarget"
+          },
+          "versrel": {
+            "type": "string"
+          },
+          "worker": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "BuildHistoryPage": {
+        "type": "object",
+        "required": ["items", "next_cursor"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BuildHistoryItem"
+            }
+          },
+          "next_cursor": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "BuildHistoryTarget": {
+        "type": "object",
+        "required": ["project", "repository", "arch"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        }
+      },
       "BuildLog": {
         "type": "object",
         "required": [
@@ -8323,7 +9002,7 @@
           "attempt": {
             "type": ["integer", "null"],
             "format": "int32",
-            "description": "Only live logs have an active attempt.",
+            "description": "The active live attempt or the explicitly requested historical attempt.",
             "minimum": 0
           },
           "end_offset": {

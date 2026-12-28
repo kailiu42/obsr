@@ -17,6 +17,73 @@ const UI_LOG: &str =
 const SHARD_LOG: &str = "/v1/yocto/Images/standard/x86_64/image:qemux86/100/2/log";
 
 #[tokio::test]
+async fn historical_log_proves_the_yocto_unit_before_reading_its_archive() {
+    let (api, shard, _token, target, mut sources) = fixture().await;
+    sources["layers"] = json!([snapshot(&api, "Historical", "layer").await]);
+    adopt_attempt(
+        &api,
+        &target,
+        (100, 2, "succeeded"),
+        sources,
+        &[(FLAVOR, "image.img", 5)],
+    )
+    .await;
+
+    const EXACT: &str = "/v1/repo/Images/standard/x86_64/image:qemux86/_log/100/2";
+    Mock::given(method("HEAD"))
+        .and(path(EXACT))
+        .respond_with(ResponseTemplate::new(200).insert_header("content-length", "5"))
+        .expect(1)
+        .mount(&shard)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(EXACT))
+        .and(has_header("range", "bytes=1-4"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 1-4/5")
+                .set_body_bytes(b"nit\n"),
+        )
+        .expect(1)
+        .mount(&shard)
+        .await;
+
+    let base = UI_LOG.strip_suffix("/log").expect("base UI route");
+    let response = get(&api, &format!("{base}/jobs/100/attempts/2/log?offset=1")).await;
+    response.assert_status(StatusCode::OK);
+    let page: Value = serde_json::from_slice(&response.body).expect("log page");
+    assert_eq!(page["attempt"], 2);
+    assert_eq!(page["text"], "nit\n");
+    assert_eq!(page["end_offset"], 5);
+    get(&api, &format!("{base}/jobs/100/attempts/1/log"))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    let wrong_unit = base.replace("/image:qemux86/", "/image/");
+    get(&api, &format!("{wrong_unit}/jobs/100/attempts/2/log"))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    api.call(
+        Method::PUT,
+        "/source/Historical/_meta",
+        Some(ADMIN),
+        r#"<project><sourceaccess><disable/></sourceaccess><repository name="layer"/></project>"#,
+    )
+    .await
+    .assert_ok();
+    get(&api, &format!("{base}/jobs/100/attempts/2/log"))
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    assert_eq!(
+        shard
+            .received_requests()
+            .await
+            .expect("shard requests")
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn published_promotion_survives_pruning_and_a_failed_current_attempt() {
     const FILE: &str = "/build/Images/standard/x86_64/image:qemux86/disk.wic";
     const IMAGE: &[u8] = b"\0promoted";

@@ -13,8 +13,8 @@ use obsr_db::{
         projects,
         results::{self, YoctoResultState, YoctoStoredUnit},
         views::{
-            self, ConsumerCursor, HistoryProvenance, PlanRef, PlanView, UnitHistoryRow, WaveCursor,
-            WaveFilter,
+            self, ConsumerCursor, HistoryProvenance, PlanRef, PlanView, UnitAttemptStatus,
+            UnitHistoryRow, WaveCursor, WaveFilter,
         },
     },
 };
@@ -978,6 +978,67 @@ pub(crate) async fn build_log_selection(
         .await?
         .map(|success| success.job);
     Ok(Some(LogSelection { archived, pending }))
+}
+
+/// Distribution history must not expose a composition's batch jobs as units.
+pub(crate) async fn is_composition(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+) -> Result<bool, ApiError> {
+    let (mut tx, actor) = read_snapshot(state, principal).await?;
+    let composition = composition_scope(&mut tx, &actor, &mut ReferenceMemo::default(), project)
+        .await?
+        .is_some();
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(composition)
+}
+
+/// Authorize the exact historical unit, not the current result for its name.
+pub(crate) async fn authorize_unit_attempt_log(
+    state: &AppState,
+    principal: &Principal,
+    prpa: &Prpa,
+    unit: &MultibuildName,
+    job: JobAttempt,
+) -> Result<bool, ApiError> {
+    let (mut tx, actor) = read_snapshot(state, principal).await?;
+    let mut memo = ReferenceMemo::default();
+    let Some(scope) = composition_scope(&mut tx, &actor, &mut memo, prpa.project()).await? else {
+        return Ok(false);
+    };
+    scope.download_binaries(Some(prpa.repository()), Some(prpa.arch()))?;
+    let id = scope.id();
+    let target = views::targets(&mut tx, id, Some(prpa.repository()), Some(prpa.arch()))
+        .await
+        .map_err(ApiError::internal)?
+        .pop()
+        .ok_or_else(ApiError::missing)?
+        .target;
+    let record = views::unit_attempt_history(&mut tx, id, &target, unit, job)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::missing)?;
+    match (record.status, record.provenance.as_ref()) {
+        (_, Some(proof)) => {
+            if !history_visible(&mut tx, &actor, &mut memo, Some(proof)).await? {
+                return Err(references_forbidden());
+            }
+        }
+        (UnitAttemptStatus::Succeeded, None) => return Err(ApiError::missing()),
+        (UnitAttemptStatus::Finished, None) => {
+            authorized_plan(
+                &mut tx,
+                &actor,
+                &mut memo,
+                &target,
+                PlanRef::Id(record.plan_id),
+            )
+            .await?;
+        }
+    }
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(true)
 }
 
 async fn recorded_unit(

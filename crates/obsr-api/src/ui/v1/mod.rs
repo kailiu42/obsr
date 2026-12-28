@@ -9,6 +9,7 @@ pub(super) mod delete;
 pub(super) mod domains;
 pub(super) mod egress;
 pub(super) mod flag_baseline;
+pub(super) mod history;
 pub(super) mod instance;
 pub(super) mod keys;
 pub(super) mod layers;
