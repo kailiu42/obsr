@@ -15,6 +15,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     app::AppState,
+    architecture_readiness::scheduler_arches,
     auth::Principal,
     authz::{Denial, LockMode, Subject},
     build::{access::authorize_package_commands, control::commands},
@@ -210,12 +211,13 @@ async fn list_architectures(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Architecture>>, UiError> {
     let architectures = architecture_catalog(&state).await?;
+    let schedulers = scheduler_arches(&state).await;
     Ok(Json(
         architectures
             .into_iter()
             .map(|entry| Architecture {
+                available: schedulers.binary_search(&entry.name).is_ok(),
                 name: entry.name.into(),
-                available: entry.available,
             })
             .collect(),
     ))

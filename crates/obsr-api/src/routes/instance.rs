@@ -1,4 +1,4 @@
-use std::{collections::HashSet, str};
+use std::str;
 
 use axum::{
     Extension, Router,
@@ -14,8 +14,8 @@ use axum::{
 use obsr_db::{
     advisory,
     config::{
-        Architecture as StoredArchitecture, ArchitectureAvailability,
-        Configuration as StoredConfiguration, ConfigurationRepository, PgConfiguration,
+        Architecture as StoredArchitecture, Configuration as StoredConfiguration,
+        ConfigurationRepository, PgConfiguration,
     },
 };
 use obsr_model::{
@@ -26,10 +26,11 @@ use obsr_model::{
         directory::{DirectoryEntry, DirectoryItem},
     },
 };
-use sqlx::{PgConnection, PgTransaction};
+use sqlx::PgTransaction;
 
 use crate::{
     app::AppState,
+    architecture_readiness::scheduler_arches,
     authz::Subject,
     error::ApiError,
     mcp::{
@@ -68,7 +69,7 @@ pub(crate) fn about_data() -> About {
     }
 }
 
-/// Loads the instance's architecture names and current scheduling availability.
+/// Loads the instance's architecture catalog.
 pub(crate) async fn architecture_catalog(
     state: &AppState,
 ) -> Result<Vec<StoredArchitecture>, ApiError> {
@@ -140,48 +141,24 @@ pub(crate) async fn read_configuration(
     state: &AppState,
     internal: bool,
     subject: Option<Extension<Subject>>,
-) -> Result<(StoredConfiguration, Schedulers), ApiError> {
+) -> Result<(StoredConfiguration, Vec<Arch>), ApiError> {
     if internal {
         subject
             .ok_or_else(ApiError::authentication_required)?
             .require_admin()?;
-        // The settings and scheduler list must belong to the same write snapshot.
-        let mut tx = configuration_lock(state).await?;
-        let snapshot = configuration_snapshot(&mut tx).await?;
-        tx.commit().await.map_err(ApiError::internal)?;
-        return Ok(snapshot);
     }
+    let schedulers = scheduler_arches(state).await;
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    configuration_snapshot(&mut conn).await
-}
-
-async fn configuration_snapshot(
-    conn: &mut PgConnection,
-) -> Result<(StoredConfiguration, Schedulers), ApiError> {
     let settings = PgConfiguration
-        .get(conn)
+        .get(&mut conn)
         .await
         .map_err(ApiError::internal)?;
-    Ok((settings, enabled_schedulers(conn).await?))
-}
-
-async fn enabled_schedulers(conn: &mut PgConnection) -> Result<Schedulers, ApiError> {
-    let architectures = PgConfiguration
-        .list_architectures(conn)
-        .await
-        .map_err(ApiError::internal)?;
-    Ok(Schedulers {
-        arches: architectures
-            .into_iter()
-            .filter(|arch| arch.available)
-            .map(|arch| arch.name)
-            .collect(),
-    })
+    Ok((settings, schedulers))
 }
 
 pub(crate) fn configuration_etag(
     config: StoredConfiguration,
-    schedulers: Schedulers,
+    schedulers: Vec<Arch>,
 ) -> Result<String, ApiError> {
     conditional::etag(&render_configuration(config, schedulers))
 }
@@ -193,7 +170,7 @@ pub(crate) fn configuration_etag(
 ///
 /// [`configuration_constants.rb`]: https://github.com/openSUSE/open-build-service/blob/d0db5019b2/src/api/app/models/concerns/configuration_constants.rb
 /// [`_configuration.xml.builder`]: https://github.com/openSUSE/open-build-service/blob/d0db5019b2/src/api/app/views/models/_configuration.xml.builder
-fn render_configuration(config: StoredConfiguration, schedulers: Schedulers) -> Configuration {
+fn render_configuration(config: StoredConfiguration, schedulers: Vec<Arch>) -> Configuration {
     let mut settings = vec![
         Setting::Title(config.title),
         Setting::Description(config.description),
@@ -242,7 +219,7 @@ fn render_configuration(config: StoredConfiguration, schedulers: Schedulers) -> 
     settings.extend(config.tos_url.map(Setting::TosUrl));
     settings.extend(config.code_of_conduct.map(Setting::CodeOfConduct));
     settings.extend(config.default_tracker.map(Setting::DefaultTracker));
-    settings.push(Setting::Schedulers(schedulers));
+    settings.push(Setting::Schedulers(Schedulers { arches: schedulers }));
     Configuration { settings }
 }
 
@@ -293,34 +270,32 @@ async fn configuration_lock(state: &AppState) -> Result<PgTransaction<'_>, ApiEr
 pub(crate) async fn write_configuration(
     state: &AppState,
     condition: &Condition,
-    apply: impl FnOnce(&mut StoredConfiguration) -> Result<Option<Schedulers>, ApiError>,
+    apply: impl FnOnce(&mut StoredConfiguration) -> Result<(), ApiError>,
 ) -> Result<Option<String>, ApiError> {
+    // Use the same scheduler snapshot for the precondition and the receipt.
+    let schedulers = if condition.expected().is_some() {
+        Some(scheduler_arches(state).await)
+    } else {
+        None
+    };
     let mut tx = configuration_lock(state).await?;
     let mut settings = PgConfiguration
         .get(&mut tx)
         .await
         .map_err(ApiError::internal)?;
-    if condition.expected().is_some() {
-        let tag = configuration_etag(settings.clone(), enabled_schedulers(&mut tx).await?)?;
+    if let Some(schedulers) = &schedulers {
+        let tag = configuration_etag(settings.clone(), schedulers.clone())?;
         condition.check(Some(&tag))?;
     }
-    let schedulers = apply(&mut settings)?;
+    apply(&mut settings)?;
     PgConfiguration
         .update(&mut tx, &settings)
         .await
         .map_err(ApiError::internal)?;
-    if let Some(schedulers) = schedulers {
-        update_schedulers(&mut tx, schedulers).await?;
-    }
     let enforce_project_keys = settings.enforce_project_keys;
-    let tag = if condition.expected().is_some() {
-        Some(configuration_etag(
-            settings,
-            enabled_schedulers(&mut tx).await?,
-        )?)
-    } else {
-        None
-    };
+    let tag = schedulers
+        .map(|schedulers| configuration_etag(settings, schedulers))
+        .transpose()?;
     tx.commit().await.map_err(ApiError::internal)?;
     state.authz.invalidate_settings().await;
     if enforce_project_keys
@@ -349,8 +324,7 @@ pub(crate) fn configuration_receipt(
 fn apply_settings(
     config: &mut StoredConfiguration,
     requested: Configuration,
-) -> Result<Option<Schedulers>, ApiError> {
-    let mut schedulers = None;
+) -> Result<(), ApiError> {
     for setting in requested.settings {
         match setting {
             Setting::Title(value) => config.title = value,
@@ -406,44 +380,15 @@ fn apply_settings(
                 config.unlisted_projects_filter_description = Some(value);
             }
             Setting::CodeOfConduct(value) => config.code_of_conduct = Some(value),
-            Setting::Schedulers(value) => schedulers = Some(value),
+            Setting::Schedulers(_) => read_only_setting("schedulers"),
             _ => return Err(invalid_configuration("Unsupported configuration setting")),
         }
     }
-    Ok(schedulers)
+    Ok(())
 }
 
 fn read_only_setting(setting: &'static str) {
     tracing::warn!(setting, "Ignoring read-only configuration setting");
-}
-
-async fn update_schedulers(
-    tx: &mut PgTransaction<'_>,
-    schedulers: Schedulers,
-) -> Result<(), ApiError> {
-    let mut requested: HashSet<_> = schedulers.arches.into_iter().collect();
-    let architectures = PgConfiguration
-        .list_architectures(tx)
-        .await
-        .map_err(ApiError::internal)?;
-    for arch in architectures {
-        let available = requested.remove(&arch.name);
-        if arch.available != available {
-            let availability = if available {
-                ArchitectureAvailability::Available
-            } else {
-                ArchitectureAvailability::Unavailable
-            };
-            PgConfiguration
-                .set_available(tx, &arch.name, availability)
-                .await
-                .map_err(ApiError::internal)?;
-        }
-    }
-    if !requested.is_empty() {
-        return Err(unknown_architecture());
-    }
-    Ok(())
 }
 
 fn invalid_configuration(summary: &'static str) -> ApiError {
@@ -453,7 +398,6 @@ fn invalid_configuration(summary: &'static str) -> ApiError {
 #[cfg(test)]
 mod tests {
     use obsr_db::testing::TestDb;
-    use obsr_model::xml::configuration::Schedulers;
 
     use super::{ConfigurationRepository, PgConfiguration, model_xml, render_configuration};
 
@@ -488,7 +432,7 @@ mod tests {
         config.ymp_url = Some("https://obs.example.test/ymp".into());
 
         // An empty scheduler list leaves no nested opening tags to collect.
-        let rendered = render_configuration(config, Schedulers::default());
+        let rendered = render_configuration(config, Vec::new());
         let xml = model_xml::to_string(&rendered).expect("serialize configuration");
         let elements: Vec<_> = xml
             .split('<')

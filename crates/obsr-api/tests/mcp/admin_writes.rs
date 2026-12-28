@@ -242,8 +242,8 @@ async fn instance_xml_and_json_share_the_same_conditional_write_lock() {
         .expect("XML configuration revision");
     assert_eq!(json_read["revision"], revision);
 
-    let xml_body = "<configuration><title>XML writer</title></configuration>";
-    let json_body = r#"{"title":"JSON writer"}"#;
+    let xml_body = "<configuration><title>XML writer</title><schedulers><arch>aarch64</arch></schedulers></configuration>";
+    let json_body = r#"{"title":"JSON writer","schedulers":["x86_64"]}"#;
     for (action, body) in [
         ("update_configuration", xml_body),
         ("put_configuration", json_body),
@@ -273,6 +273,7 @@ async fn instance_xml_and_json_share_the_same_conditional_write_lock() {
     );
     let (xml_won, written, stale) = conditional_winner(first, second);
     let current = admin.read(json).await;
+    assert_eq!(current["data"]["schedulers"], json!([]));
     assert_eq!(
         current["data"]["title"],
         if xml_won { "XML writer" } else { "JSON writer" }

@@ -9,6 +9,7 @@ use obsr_backend::{
 use obsr_config::{FileSource, LoadOptions, components::ApiConfig};
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::redis::{Redis, RedisConnection, RedisOptions};
+use obsr_model::types::Arch;
 use obsr_telemetry::{LogFormat, LogOptions};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -99,9 +100,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         api = api.with_yocto_artifacts(Arc::new(artifacts));
     }
     if let Some(buildinfo) = config.buildinfo {
+        let scheduler_arches = buildinfo
+            .endpoints
+            .keys()
+            .map(|key| Arch::try_from(key.as_str()))
+            .collect::<Result<_, _>>()
+            .context("read buildinfo scheduler architectures")?;
         let buildinfo = BuildInfoService::new(buildinfo.endpoints, BUILDINFO_CLIENT_TOKEN)
             .context("configure buildinfo schedulers")?;
-        api = api.with_buildinfo_service(Arc::new(buildinfo));
+        api = api
+            .with_scheduler_arches(scheduler_arches)
+            .with_buildinfo_service(Arc::new(buildinfo));
     }
     let (listener, admin_listener) = tokio::try_join!(
         TcpListener::bind(config.api.listen),

@@ -1,6 +1,6 @@
 //! Public build metadata and live component status.
 
-use std::{borrow::Cow, time::Duration};
+use std::borrow::Cow;
 
 use axum::{Json, extract::State};
 use obsr_backend::{WorkerComponent, WorkerComponentStatus};
@@ -8,17 +8,16 @@ use obsr_db::build::workers::is_component_version;
 use obsr_model::types::KNOWN_ARCHS;
 use serde::Serialize;
 use time::{UtcOffset, format_description::well_known::Rfc3339};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::timeout_at;
 use utoipa::ToSchema;
 
 use crate::{
     app::AppState,
+    architecture_readiness::{self, ArchitectureReadiness},
     component::{CRATES, GIT_COMMIT, VERSION, WORKSPACE_CRATES},
     components::{ProbeFailure, ProbeStatus, Report, Target},
     ui::COMPONENTS_PATH,
 };
-
-const ROUND_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Serialize, ToSchema)]
 pub(in crate::ui) struct ComponentStatusResponse {
@@ -26,6 +25,8 @@ pub(in crate::ui) struct ComponentStatusResponse {
     components: Vec<Component>,
     /// Groups for which no status could be collected.
     errors: Vec<ComponentGroupError>,
+    /// Readiness for recognized architectures, or null if the inventory is unavailable.
+    architecture_readiness: Option<Vec<ArchitectureReadiness>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -258,26 +259,38 @@ fn workspace_crates(entries: impl Iterator<Item = (String, String)>) -> Vec<Comp
 pub(in crate::ui) async fn get_components(
     State(state): State<AppState>,
 ) -> Json<ComponentStatusResponse> {
-    let deadline = Instant::now() + ROUND_TIMEOUT;
+    let deadline = architecture_readiness::status_deadline();
     let probes = state
         .component_probes
         .as_deref()
         .filter(|probes| !probes.is_empty());
-    let (control_plane, workers) = tokio::join!(
+    let (control_plane, workers, inventory, snapshot) = tokio::join!(
         async {
             match probes {
                 Some(probes) => probes.collect(deadline).await,
                 None => Vec::new(),
             }
         },
+        architecture_readiness::worker_components(&state, deadline),
+        architecture_readiness::inventory(&state, deadline),
         async {
-            let backend = state.worker_components.as_deref()?;
-            timeout_at(deadline, backend.worker_components())
+            let backend = state.workers.as_deref()?;
+            timeout_at(deadline, backend.worker_status())
                 .await
                 .ok()?
                 .ok()
-        }
+        },
     );
+    let architecture_readiness = inventory
+        .summarize(
+            &state.scheduler_arches,
+            workers.as_deref(),
+            snapshot.as_ref(),
+        )
+        .map(|mut rows| {
+            rows.retain(|row| KNOWN_ARCHS.contains(&row.arch.as_str()));
+            rows
+        });
     let mut errors = Vec::new();
     if probes.is_none() {
         errors.push(ComponentGroupError::ControlPlaneUnconfigured);
@@ -299,5 +312,9 @@ pub(in crate::ui) async fn get_components(
             .enumerate()
             .map(|(index, worker)| Component::worker(index, worker)),
     );
-    Json(ComponentStatusResponse { components, errors })
+    Json(ComponentStatusResponse {
+        components,
+        errors,
+        architecture_readiness,
+    })
 }

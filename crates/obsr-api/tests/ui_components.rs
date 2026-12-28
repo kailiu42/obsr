@@ -1,9 +1,13 @@
 //! Public Components API contracts, including partial availability and redaction.
 
+#[path = "support/architecture_readiness.rs"]
+mod architecture_readiness;
 #[path = "support/backend.rs"]
 mod backend;
 #[path = "support/ui_session.rs"]
 pub mod ui_session;
+#[path = "support/workers.rs"]
+mod workers;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
@@ -115,6 +119,7 @@ async fn anonymous_reads_are_no_store_without_opening_other_ui_operations() {
     );
     let result = inventory(&router, Request::get(COMPONENTS)).await;
     assert_eq!(ids(&result), ["api"]);
+    assert_eq!(result["architecture_readiness"], json!([]));
     assert_eq!(
         result["errors"],
         json!(["control_plane_unconfigured", "workers_unavailable"])
@@ -466,6 +471,29 @@ async fn register_worker(
 }
 
 #[tokio::test]
+async fn public_readiness_combines_scheduler_and_worker_inventory() {
+    let (db, cache) = tokio::join!(TestDb::start(), TestRedis::start());
+    let api = Api::new(
+        &ui_session::config(),
+        db.db().pool().clone(),
+        Some(cache.redis().clone()),
+        backend::sources(&db),
+    )
+    .expect("assemble API with the cache");
+    let router = architecture_readiness::configure(api, db.db(), cache.redis())
+        .await
+        .router();
+    let result = inventory(&router, Request::get(COMPONENTS)).await;
+    assert_eq!(
+        result["architecture_readiness"],
+        architecture_readiness::expected()
+    );
+    drop(router);
+    cache.close().await;
+    db.close().await;
+}
+
+#[tokio::test]
 async fn worker_inventory_uses_registration_order_and_handles_cache_or_registry_loss() {
     let (db, cache) = tokio::join!(TestDb::start(), TestRedis::start());
     let signer = status_server(ResponseTemplate::new(200).set_body_json(json!({
@@ -536,6 +564,8 @@ async fn worker_inventory_uses_registration_order_and_handles_cache_or_registry_
         ["api", "signer-1", "worker-1", "worker-2", "worker-3"]
     );
     assert_eq!(result["errors"], json!([]));
+    assert_eq!(result["architecture_readiness"][0]["arch"], "aarch64");
+    assert_eq!(result["architecture_readiness"][1]["arch"], "x86_64");
     let workers = &result["components"].as_array().expect("component array")[2..];
     let first = &workers[0];
     assert_eq!(first["status"], "online");
@@ -623,6 +653,7 @@ async fn worker_inventory_uses_registration_order_and_handles_cache_or_registry_
     .expect("worker registry must not hold up the response");
     assert_eq!(ids(&timed_out), ["api", "signer-1"]);
     assert_eq!(timed_out["errors"], json!(["workers_unavailable"]));
+    assert_eq!(timed_out.get("architecture_readiness"), Some(&Value::Null));
     assert_eq!(timed_out["components"][1]["status"], "healthy");
     locked.rollback().await.expect("release worker registry");
 
@@ -630,6 +661,10 @@ async fn worker_inventory_uses_registration_order_and_handles_cache_or_registry_
     let unavailable = inventory(&router, Request::get(COMPONENTS)).await;
     assert_eq!(ids(&unavailable), ["api", "signer-1"]);
     assert_eq!(unavailable["errors"], json!(["workers_unavailable"]));
+    assert_eq!(
+        unavailable.get("architecture_readiness"),
+        Some(&Value::Null)
+    );
     assert_eq!(unavailable["components"][1]["status"], "healthy");
     cache.close().await;
     db.close().await;

@@ -157,7 +157,7 @@
         ]
       },
       "put": {
-        "summary": "Update instance settings as an administrator. Registration and password policy are ignored.",
+        "summary": "Update instance settings as an administrator. Read-only settings are ignored.",
         "operationId": "putConfiguration",
         "parameters": [
           {
@@ -7888,6 +7888,50 @@
           }
         }
       },
+      "ArchitectureReadiness": {
+        "type": "object",
+        "required": ["arch", "scheduler_state", "workers", "readiness"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "readiness": {
+            "$ref": "#/components/schemas/Readiness"
+          },
+          "scheduler_state": {
+            "$ref": "#/components/schemas/SchedulerState"
+          },
+          "workers": {
+            "$ref": "#/components/schemas/ArchitectureWorkerCounts"
+          }
+        }
+      },
+      "ArchitectureWorkerCounts": {
+        "type": "object",
+        "required": ["online", "available", "building", "offline"],
+        "properties": {
+          "available": {
+            "type": ["integer", "null"],
+            "description": "Online workers that can build this architecture and have a free, accepting slot.\nNull if availability could not be established.",
+            "minimum": 0
+          },
+          "building": {
+            "type": ["integer", "null"],
+            "description": "Workers with an active assignment targeting this architecture, even if offline.\nNull if assignments could not be read.",
+            "minimum": 0
+          },
+          "offline": {
+            "type": ["integer", "null"],
+            "description": "Registered workers without a live heartbeat. Null if liveness is unknown.",
+            "minimum": 0
+          },
+          "online": {
+            "type": ["integer", "null"],
+            "description": "Online workers, including busy workers. Null if liveness is unknown.",
+            "minimum": 0
+          }
+        }
+      },
       "AttemptResources": {
         "type": "object",
         "required": ["job_id", "attempt", "grant", "shadow_grant", "reasons"],
@@ -8300,6 +8344,13 @@
         "type": "object",
         "required": ["components", "errors"],
         "properties": {
+          "architecture_readiness": {
+            "type": ["array", "null"],
+            "items": {
+              "$ref": "#/components/schemas/ArchitectureReadiness"
+            },
+            "description": "Readiness for recognized architectures, or null if the inventory is unavailable."
+          },
           "components": {
             "type": "array",
             "items": {
@@ -8393,7 +8444,8 @@
             "items": {
               "type": "string"
             },
-            "description": "Replace the enabled architecture list when supplied. An empty list disables all schedulers."
+            "description": "Legacy input. Ignored; scheduler architectures are read-only.",
+            "deprecated": true
           },
           "theme": {
             "type": ["string", "null"]
@@ -8829,11 +8881,16 @@
             "description": "Always `deny`; account registration is managed by the identity provider."
           },
           "schedulers": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Architectures enabled for scheduling."
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Scheduler architectures derived from deployment configuration and live status.",
+            "readOnly": true
           },
           "theme": {
             "type": ["string", "null"]
@@ -9617,6 +9674,10 @@
           }
         }
       },
+      "Readiness": {
+        "type": "string",
+        "enum": ["ready", "no_workers", "no_scheduler", "offline", "unknown"]
+      },
       "RebuildRequest": {
         "type": "object",
         "description": "Filters for a rebuild within a single project.",
@@ -10212,6 +10273,10 @@
             "minimum": 0
           }
         }
+      },
+      "SchedulerState": {
+        "type": "string",
+        "enum": ["missing", "dead", "booting", "running", "unknown"]
       },
       "SchedulerStatus": {
         "type": "object",
@@ -11050,6 +11115,13 @@
           "schedulers"
         ],
         "properties": {
+          "architecture_readiness": {
+            "type": ["array", "null"],
+            "items": {
+              "$ref": "#/components/schemas/ArchitectureReadiness"
+            },
+            "description": "Architecture readiness, or null if the inventory could not be established."
+          },
           "blocked": {
             "type": "array",
             "items": {

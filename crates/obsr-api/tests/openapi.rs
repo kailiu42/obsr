@@ -83,6 +83,60 @@ fn component_inventory_is_a_public_get_operation() {
 }
 
 #[test]
+fn status_operations_document_architecture_readiness() {
+    let api = contract();
+    for path in ["/ui-api/v1/components", "/ui-api/v1/workerstatus"] {
+        let success = &api["paths"][path]["get"]["responses"]["200"];
+        let response = resolve_schema(&api, &success["content"]["application/json"]["schema"]);
+        let readiness = &response["properties"]["architecture_readiness"];
+        assert_eq!(readiness["type"], json!(["array", "null"]), "{path}");
+        let row = &resolve_schema(&api, &readiness["items"])["properties"];
+        assert_eq!(row["arch"]["type"], "string", "{path}");
+        assert_eq!(
+            resolve_schema(&api, &row["scheduler_state"])["enum"],
+            json!(["missing", "dead", "booting", "running", "unknown"]),
+            "{path}"
+        );
+        assert_eq!(
+            resolve_schema(&api, &row["readiness"])["enum"],
+            json!(["ready", "no_workers", "no_scheduler", "offline", "unknown"]),
+            "{path}"
+        );
+        let counts = &resolve_schema(&api, &row["workers"])["properties"];
+        for count in ["online", "available", "building", "offline"] {
+            assert_eq!(
+                counts[count]["type"],
+                json!(["integer", "null"]),
+                "{path}: {count}"
+            );
+        }
+    }
+}
+
+#[test]
+fn configuration_documents_scheduler_architectures_as_read_only() {
+    let api = contract();
+    let operations = &api["paths"]["/ui-api/v1/configuration"];
+    let response = resolve_schema(
+        &api,
+        &operations["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+    );
+    assert_eq!(response["properties"]["schedulers"]["readOnly"], true);
+    let edit = resolve_schema(
+        &api,
+        &operations["put"]["requestBody"]["content"]["application/json"]["schema"],
+    );
+    assert_eq!(edit["properties"]["schedulers"]["deprecated"], true);
+    assert!(
+        edit["properties"]["schedulers"]["description"]
+            .as_str()
+            .expect("legacy scheduler input description")
+            .to_ascii_lowercase()
+            .contains("ignored")
+    );
+}
+
+#[test]
 fn resource_pool_reads_document_session_authentication() {
     let api = contract();
     for (path, operation_id) in [
