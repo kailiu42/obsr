@@ -46,7 +46,7 @@ use obsr_scheduler::{
     solv::{RepositorySolv, SolvProvider},
     sources::{RecipeSource, SourceProvider, Sources},
 };
-use obsr_solv::{BinaryInfo, DistType, Pool};
+use obsr_solv::{BinRef, BinaryInfo, DistType, Pool};
 use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId, ShardKind,
     ShardRouter, StorageClient,
@@ -965,6 +965,58 @@ impl Fixture {
             .await
     }
 
+    pub async fn update_rpm_selection_from_bins(
+        &self,
+        project: &str,
+        dir: &Path,
+        bins: &[BinRef<'_>],
+    ) -> Result<()> {
+        let files = read_rpm_uploads(dir, bins)?;
+        let mut tx = self.pool().begin().await?;
+        let target = &self.target(project).target;
+        let generation = PgBinaries.full_generation(&mut tx, target).await?;
+        let (generation, entries) = replace_results(
+            &mut tx,
+            target,
+            &Producer::Volatile,
+            &files,
+            generation,
+            RepositoryFormat::Rpm,
+        )
+        .await?;
+        PgBinaries
+            .set_full_entries(&mut tx, target, &entries, generation)
+            .await?;
+        let generation = PgBinaries
+            .full_generation(&mut tx, target)
+            .await?
+            .try_into()?;
+        // Like repostore's full/solv.rs, reread the actual RPMs through the
+        // selected :full paths. BinaryInfo round-tripping loses file lists.
+        let ids: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.binary_id.to_string())
+            .collect();
+        let bins: Vec<_> = entries
+            .iter()
+            .zip(&ids)
+            .map(|(entry, id)| BinRef {
+                path: Path::new(entry.name.as_str()),
+                id,
+            })
+            .collect();
+        let mut pool = Pool::new();
+        let repo = pool.repo_from_bins(project, dir, &bins)?;
+        let snapshot = SolvSnapshot {
+            generation,
+            bytes: pool.solv_bytes(repo)?.into(),
+            after_read: None,
+        };
+        tx.commit().await?;
+        self.solv.store(project, snapshot);
+        Ok(())
+    }
+
     async fn update_selection(
         &self,
         project: &str,
@@ -1170,11 +1222,11 @@ fn binary_extension(format: RepositoryFormat) -> &'static str {
 }
 
 fn binary_file(
-    binary: BinaryInfo,
+    mut binary: BinaryInfo,
     origin: BinaryOrigin,
     format: RepositoryFormat,
 ) -> Result<BinaryFile> {
-    let release = binary.release.context("fixture binary release")?;
+    let release = binary.release.take().context("fixture binary release")?;
     let suffix = binary_extension(format);
     let filename = match format {
         RepositoryFormat::Rpm => format!(
@@ -1194,37 +1246,76 @@ fn binary_file(
     .parse()?;
     Ok(BinaryFile {
         filename,
-        kind: BinaryKind::Package(Box::new(BinaryPackage {
-            name: binary.name,
-            epoch: binary.epoch.as_deref().unwrap_or("0").parse()?,
-            version: binary.version,
-            release,
-            arch: binary.arch.parse()?,
-            hdrmd5: binary
-                .hdrmd5
-                .context("fixture binary header checksum")?
-                .parse()?,
-            deps: BinaryDeps {
-                provides: binary.provides,
-                requires: binary.requires,
-                conflicts: binary.conflicts,
-                obsoletes: binary.obsoletes,
-                recommends: binary.recommends,
-                suggests: binary.suggests,
-                supplements: binary.supplements,
-                enhances: binary.enhances,
-                source: if format == RepositoryFormat::Arch {
-                    None
-                } else {
-                    binary.source
-                },
-            },
-        })),
+        kind: binary_kind(binary, release, format)?,
         sha256: "0".repeat(64).parse()?,
         size: 1,
         mtime: OffsetDateTime::UNIX_EPOCH,
         origin,
     })
+}
+
+fn binary_kind(
+    binary: BinaryInfo,
+    release: String,
+    format: RepositoryFormat,
+) -> Result<BinaryKind> {
+    Ok(BinaryKind::Package(Box::new(BinaryPackage {
+        name: binary.name,
+        epoch: binary.epoch.as_deref().unwrap_or("0").parse()?,
+        version: binary.version,
+        release,
+        arch: binary.arch.parse()?,
+        hdrmd5: binary
+            .hdrmd5
+            .context("fixture binary header checksum")?
+            .parse()?,
+        deps: BinaryDeps {
+            provides: binary.provides,
+            requires: binary.requires,
+            conflicts: binary.conflicts,
+            obsoletes: binary.obsoletes,
+            recommends: binary.recommends,
+            suggests: binary.suggests,
+            supplements: binary.supplements,
+            enhances: binary.enhances,
+            source: if format == RepositoryFormat::Arch {
+                None
+            } else {
+                binary.source
+            },
+        },
+    })))
+}
+
+fn read_rpm_uploads(dir: &Path, bins: &[BinRef<'_>]) -> Result<Vec<BinaryFile>> {
+    let mut pool = Pool::new();
+    let repo = pool.repo_from_bins("import", dir, bins)?;
+    let files = pool
+        .packages(repo)
+        .map(|id| {
+            let mut header = pool.pkg(id).context("missing RPM header")?.data();
+            let path = header.path.take().context("missing RPM filename")?;
+            let sha256 = header.id.take().context("missing RPM SHA-256")?.parse()?;
+            let size = fs::metadata(dir.join(&path))?.len();
+            // Match repostore's headers::convert_header for the indexed
+            // metadata, including the header's source package and all deps.
+            let release = header.release.take().unwrap_or_default();
+            Ok(BinaryFile {
+                filename: path.parse()?,
+                kind: binary_kind(header, release, RepositoryFormat::Rpm)?,
+                sha256,
+                size,
+                mtime: OffsetDateTime::UNIX_EPOCH,
+                origin: BinaryOrigin::Upload,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        files.len() == bins.len(),
+        "skipped RPM in {}",
+        dir.display(),
+    );
+    Ok(files)
 }
 
 async fn replace_results(
