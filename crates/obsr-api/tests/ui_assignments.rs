@@ -466,3 +466,420 @@ async fn structured_edits_preserve_other_sections_and_share_the_full_meta_tag() 
     }
     api.close().await;
 }
+
+const CORE_BASELINE: &str = "/ui-api/v1/projects/Core/flag-baseline";
+const PACKAGE_FLAGS: &str = "/ui-api/v1/projects/Core/packages/pkg/flags";
+
+async fn put_source_fixture(api: &SourceApi, path: &str, content: impl Into<Body>) {
+    api.call(Method::PUT, path, Some(ADMIN), content)
+        .await
+        .assert_status(StatusCode::OK);
+}
+
+async fn read_baseline(api: &SourceApi, browser: &Browser, path: &str) -> Value {
+    let body = json_body(&browser.get(api, path).await);
+    assert!(
+        body["version"]
+            .as_str()
+            .is_some_and(|version| !version.is_empty()),
+        "{path}: missing baseline version"
+    );
+    body
+}
+
+fn baseline_flag(state: Option<&str>, source: &str) -> Value {
+    json!({"state": state, "source": source, "repository": null, "arch": null})
+}
+
+fn project_flag(state: &str, repository: Option<&str>, arch: Option<&str>) -> Value {
+    json!({"state": state, "source": "project", "repository": repository, "arch": arch})
+}
+
+#[tokio::test]
+async fn flag_baseline_preserves_target_order_and_resolves_project_and_inherited_flags() {
+    let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    for (path, content) in [
+        (
+            "/source/Origin/_meta",
+            r#"<project><repository name="standard">
+                <arch>x86_64</arch><arch>aarch64</arch><arch>i586</arch>
+            </repository></project>"#,
+        ),
+        (
+            "/source/Base/_meta",
+            r#"<project><repository name="standard">
+                <path project="Origin" repository="standard"/>
+                <arch>x86_64</arch><arch>aarch64</arch><arch>i586</arch>
+            </repository></project>"#,
+        ),
+        (
+            "/source/Core/_meta",
+            r#"<project>
+                <build>
+                    <disable arch="aarch64"/>
+                    <disable repository="zeta" arch="x86_64"/>
+                    <enable repository="zeta"/>
+                </build>
+                <publish><enable repository="alpha"/><disable/></publish>
+                <useforbuild><disable arch="i586"/></useforbuild>
+                <debuginfo><enable repository="alpha" arch="aarch64"/></debuginfo>
+                <repository name="zeta">
+                    <path project="Base" repository="standard"/>
+                    <arch>x86_64</arch><arch>aarch64</arch>
+                </repository>
+                <repository name="alpha">
+                    <path project="Base" repository="standard"/>
+                    <arch>i586</arch><arch>aarch64</arch>
+                </repository>
+            </project>"#,
+        ),
+        (
+            "/source/Origin/_config",
+            "Type: spec\n%ifarch x86_64 aarch64\nBuildFlags: debuginfo\n%endif\n",
+        ),
+        (
+            "/source/Base/_config",
+            "%ifarch aarch64\nBuildFlags: debuginfo:0\n%endif\n",
+        ),
+    ] {
+        put_source_fixture(&api, path, content).await;
+    }
+    let baseline = read_baseline(&api, &admin, CORE_BASELINE).await;
+    assert_eq!(
+        baseline["targets"],
+        json!([
+            {
+                "repository": "zeta", "arch": "x86_64",
+                "build": project_flag("disable", Some("zeta"), Some("x86_64")),
+                "publish": project_flag("disable", None, None),
+                "useforbuild": baseline_flag(Some("enable"), "default"),
+                "debuginfo": baseline_flag(Some("enable"), "config"),
+            },
+            {
+                "repository": "zeta", "arch": "aarch64",
+                "build": project_flag("enable", Some("zeta"), None),
+                "publish": project_flag("disable", None, None),
+                "useforbuild": baseline_flag(Some("enable"), "default"),
+                "debuginfo": baseline_flag(Some("disable"), "config"),
+            },
+            {
+                "repository": "alpha", "arch": "i586",
+                "build": baseline_flag(Some("enable"), "default"),
+                "publish": project_flag("enable", Some("alpha"), None),
+                "useforbuild": project_flag("disable", None, Some("i586")),
+                "debuginfo": baseline_flag(Some("disable"), "default"),
+            },
+            {
+                "repository": "alpha", "arch": "aarch64",
+                "build": project_flag("disable", None, Some("aarch64")),
+                "publish": project_flag("enable", Some("alpha"), None),
+                "useforbuild": baseline_flag(Some("enable"), "default"),
+                "debuginfo": project_flag("enable", Some("alpha"), Some("aarch64")),
+            },
+        ])
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn flag_baseline_disable_wins_same_scope_in_both_rule_orders() {
+    let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    put_source_fixture(
+        &api,
+        "/source/Core/_meta",
+        r#"<project><repository name="standard"><arch>x86_64</arch><arch>aarch64</arch></repository></project>"#,
+    )
+    .await;
+    // Metadata writes forbid duplicate scopes; seed both legacy orders in this
+    // test's isolated database to exercise the read path with conflicting rules.
+    sqlx::raw_sql(
+        "ALTER TABLE flags DROP CONSTRAINT flags_scope_key;
+         INSERT INTO flags (project_id, kind, state, repository, arch, position)
+         SELECT projects.id, 'build', r.state, 'standard', r.arch, r.position
+         FROM projects CROSS JOIN (VALUES
+             ('enable', 'x86_64', 0), ('disable', 'x86_64', 1),
+             ('disable', 'aarch64', 2), ('enable', 'aarch64', 3)
+         ) AS r(state, arch, position)
+         WHERE projects.name = 'Core';",
+    )
+    .execute(api.db().pool())
+    .await
+    .expect("seed same-scope project flags in both orders");
+
+    let baseline = read_baseline(&api, &admin, CORE_BASELINE).await;
+    for (index, arch) in ["x86_64", "aarch64"].into_iter().enumerate() {
+        assert_eq!(baseline["targets"][index]["arch"], arch);
+        assert_eq!(
+            baseline["targets"][index]["build"],
+            project_flag("disable", Some("standard"), Some(arch))
+        );
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn flag_baseline_handles_empty_targets_and_both_maintenance_build_defaults() {
+    let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    put_source_fixture(&api, "/source/Core/_meta", "<project/>").await;
+    assert_eq!(
+        read_baseline(&api, &admin, CORE_BASELINE).await["targets"],
+        json!([])
+    );
+    for (rules, x86_build, arm_build) in [
+        (
+            "",
+            baseline_flag(Some("disable"), "default"),
+            baseline_flag(Some("disable"), "default"),
+        ),
+        (
+            r#"<build><disable arch="x86_64"/></build>"#,
+            project_flag("disable", None, Some("x86_64")),
+            baseline_flag(Some("enable"), "default"),
+        ),
+    ] {
+        put_source_fixture(
+            &api,
+            "/source/Maintenance/_meta",
+            format!(
+                r#"<project kind="maintenance_release">{rules}
+                    <repository name="standard"><arch>x86_64</arch><arch>aarch64</arch></repository>
+                </project>"#
+            ),
+        )
+        .await;
+        let baseline = read_baseline(
+            &api,
+            &admin,
+            "/ui-api/v1/projects/Maintenance/flag-baseline",
+        )
+        .await;
+        for (index, expected) in [x86_build, arm_build].into_iter().enumerate() {
+            let row = &baseline["targets"][index];
+            assert_eq!(row["build"], expected);
+            assert_eq!(row["publish"], baseline_flag(Some("enable"), "default"));
+            assert_eq!(row["useforbuild"], baseline_flag(Some("enable"), "default"));
+        }
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn flag_baseline_conceals_hidden_root_and_ignores_hidden_config_revisions() {
+    const HIDDEN_BASELINE: &str = "/ui-api/v1/projects/HiddenOrigin/flag-baseline";
+    let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    let bob = Browser::login(&api, BOB).await;
+    let missing = bob.request_get(&api, HIDDEN_BASELINE).await;
+    problem(&missing, StatusCode::NOT_FOUND);
+    for (path, content) in [
+        (
+            "/source/HiddenOrigin/_meta",
+            r#"<project><access><disable/></access>
+                <repository name="secret"><arch>x86_64</arch></repository>
+            </project>"#,
+        ),
+        (
+            "/source/Core/_meta",
+            r#"<project><publish><disable/></publish>
+                <repository name="standard">
+                    <path project="HiddenOrigin" repository="secret"/>
+                    <arch>x86_64</arch>
+                </repository>
+            </project>"#,
+        ),
+        ("/source/Core/_config", "Type: spec\n"),
+    ] {
+        put_source_fixture(&api, path, content).await;
+    }
+    let denied = bob.request_get(&api, HIDDEN_BASELINE).await;
+    problem(&denied, StatusCode::NOT_FOUND);
+    assert_eq!(json_body(&missing), json_body(&denied));
+
+    let mut restricted = None;
+    for state in ["enable", "disable"] {
+        let switch = if state == "enable" { "1" } else { "0" };
+        put_source_fixture(
+            &api,
+            "/source/HiddenOrigin/_config",
+            format!("Type: spec\nBuildFlags: debuginfo:{switch}\n"),
+        )
+        .await;
+        let visible = read_baseline(&api, &admin, CORE_BASELINE).await;
+        assert_eq!(
+            visible["targets"][0]["debuginfo"],
+            baseline_flag(Some(state), "config")
+        );
+        let current = read_baseline(&api, &bob, CORE_BASELINE).await;
+        assert_eq!(
+            current["targets"],
+            json!([{
+                "repository": "standard", "arch": "x86_64",
+                "build": baseline_flag(Some("enable"), "default"),
+                "publish": project_flag("disable", None, None),
+                "useforbuild": baseline_flag(Some("enable"), "default"),
+                "debuginfo": baseline_flag(None, "unavailable"),
+            }])
+        );
+        assert!(!current.to_string().contains("HiddenOrigin"));
+        assert!(!current.to_string().contains("secret"));
+        if let Some(previous) = &restricted {
+            assert_eq!(&current, previous);
+        }
+        restricted = Some(current);
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn flag_baseline_leaves_only_config_dependent_flags_unavailable() {
+    let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    put_source_fixture(
+        &api,
+        "/source/Core/_meta",
+        r#"<project>
+            <debuginfo><enable arch="aarch64"/></debuginfo>
+            <repository name="standard"><arch>x86_64</arch><arch>aarch64</arch></repository>
+        </project>"#,
+    )
+    .await;
+    let missing = read_baseline(&api, &admin, CORE_BASELINE).await;
+    assert_eq!(
+        missing["targets"],
+        json!([
+            {
+                "repository": "standard", "arch": "x86_64",
+                "build": baseline_flag(Some("enable"), "default"),
+                "publish": baseline_flag(Some("enable"), "default"),
+                "useforbuild": baseline_flag(Some("enable"), "default"),
+                "debuginfo": baseline_flag(None, "unavailable"),
+            },
+            {
+                "repository": "standard", "arch": "aarch64",
+                "build": baseline_flag(Some("enable"), "default"),
+                "publish": baseline_flag(Some("enable"), "default"),
+                "useforbuild": baseline_flag(Some("enable"), "default"),
+                "debuginfo": project_flag("enable", None, Some("aarch64")),
+            },
+        ])
+    );
+    for invalid in [
+        "Type: spec\nBuildFlags: debuginfo\nFromScratch:\n",
+        "Type: spec\nBuildFlags: debuginfo\n%ifarch aarch64\nType: dsc\n%endif\n",
+    ] {
+        put_source_fixture(&api, "/source/Core/_config", invalid).await;
+        let baseline = read_baseline(&api, &admin, CORE_BASELINE).await;
+        assert_eq!(baseline["targets"], missing["targets"], "{invalid}");
+    }
+    put_source_fixture(
+        &api,
+        "/source/Origin/_meta",
+        r#"<project><repository name="host"><arch>aarch64</arch></repository></project>"#,
+    )
+    .await;
+    put_source_fixture(
+        &api,
+        "/source/Core/_config",
+        "Type: spec\nBuildFlags: debuginfo\n",
+    )
+    .await;
+    for dependency in ["path", "hostsystem"] {
+        put_source_fixture(
+            &api,
+            "/source/Core/_meta",
+            format!(
+                r#"<project><debuginfo><enable arch="aarch64"/></debuginfo>
+                    <repository name="standard">
+                        <{dependency} project="Origin" repository="host"/>
+                        <arch>x86_64</arch><arch>aarch64</arch>
+                    </repository></project>"#
+            ),
+        )
+        .await;
+        let baseline = read_baseline(&api, &admin, CORE_BASELINE).await;
+        assert_eq!(baseline["targets"], missing["targets"]);
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn flag_baseline_refreshes_upstream_config_without_affecting_package_etags() {
+    let api = SourceApi::start().await;
+    let alice = Browser::login(&api, ALICE).await;
+    for (path, content) in [
+        (
+            "/source/Base/_meta",
+            r#"<project><repository name="standard"><arch>x86_64</arch></repository></project>"#,
+        ),
+        (
+            "/source/Core/_meta",
+            r#"<project><repository name="standard">
+                <path project="Base" repository="standard"/><arch>x86_64</arch>
+            </repository></project>"#,
+        ),
+        (
+            "/source/Core/pkg/_meta",
+            r#"<package><person userid="alice" role="maintainer"/></package>"#,
+        ),
+        (
+            "/source/Base/_config",
+            "Type: spec\nBuildFlags: debuginfo:0\n",
+        ),
+    ] {
+        put_source_fixture(&api, path, content).await;
+    }
+    let original_package = alice.get(&api, PACKAGE_FLAGS).await;
+    let original_baseline = read_baseline(&api, &alice, CORE_BASELINE).await;
+    assert_eq!(
+        original_baseline["targets"][0]["debuginfo"],
+        baseline_flag(Some("disable"), "config")
+    );
+    assert_eq!(
+        read_baseline(&api, &alice, CORE_BASELINE).await,
+        original_baseline
+    );
+    put_source_fixture(
+        &api,
+        "/source/Base/_config",
+        "Type: spec\nBuildFlags: debuginfo\n",
+    )
+    .await;
+    let refreshed = read_baseline(&api, &alice, CORE_BASELINE).await;
+    assert_ne!(refreshed["version"], original_baseline["version"]);
+    assert_eq!(
+        refreshed["targets"][0]["debuginfo"],
+        baseline_flag(Some("enable"), "config")
+    );
+    put_source_fixture(
+        &api,
+        "/source/Base/_config",
+        "Type: spec\nBuildFlags: debuginfo\n# Same switch, new configuration revision.\n",
+    )
+    .await;
+    let baseline = read_baseline(&api, &alice, CORE_BASELINE).await;
+    assert_ne!(baseline["version"], refreshed["version"]);
+    assert_eq!(baseline["targets"], refreshed["targets"]);
+
+    let rules =
+        json!({"flags":[{"kind":"debuginfo","state":"disable","repository":null,"arch":null}]});
+    let saved = api
+        .send(alice.put(PACKAGE_FLAGS, tag(&original_package), &rules))
+        .await;
+    saved.assert_status(StatusCode::OK);
+    assert_ne!(tag(&saved), tag(&original_package));
+    assert_eq!(json_body(&saved), rules);
+    assert_eq!(read_baseline(&api, &alice, CORE_BASELINE).await, baseline);
+
+    let stale = api
+        .send(alice.put(PACKAGE_FLAGS, tag(&original_package), &json!({"flags":[]})))
+        .await;
+    problem(&stale, StatusCode::PRECONDITION_FAILED);
+    let package = alice.get(&api, PACKAGE_FLAGS).await;
+    assert_eq!(tag(&package), tag(&saved));
+    assert_eq!(json_body(&package), rules);
+    assert_eq!(read_baseline(&api, &alice, CORE_BASELINE).await, baseline);
+    api.close().await;
+}

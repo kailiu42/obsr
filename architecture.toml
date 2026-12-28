@@ -258,6 +258,7 @@ allowed-dependencies = []
 domain = "obsr-api"
 allowed-dependencies = [
     "obsr-backend",
+    "obsr-buildrecipe",
     "obsr-model",
     "obsr-config",
     "obsr-db",

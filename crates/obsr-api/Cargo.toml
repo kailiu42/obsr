@@ -24,6 +24,7 @@ md-5.workspace = true
 metrics.workspace = true
 moka.workspace = true
 obsr-backend.workspace = true
+obsr-buildrecipe.workspace = true
 obsr-config.workspace = true
 obsr-db = { workspace = true, features = ["redis"] }
 obsr-model.workspace = true
