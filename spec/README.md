@@ -289,6 +289,216 @@ wall-clock skew, `Sysrq`, or `UpgradeRequired`. `Drain` stops new claims;
 it does not interrupt running work. Signing and publishing internals
 belong to M2 below.
 
+## Worker lifecycle: drain, shutdown, and slot retirement
+
+[`worker/lifecycle.qnt`](worker/lifecycle.qnt) specifies one worker process,
+separately from M1's durable queue and from the builder upload session.
+The implementation baseline is OBSR-576 ([#585](https://github.com/kailiu42/obsr/pull/585)).
+The capacity projection belongs to OBSR-627 ([#590](https://github.com/kailiu42/obsr/pull/590))
+and the end-to-end acceptance to OBSR-641. Process exit and recovery of
+matching queue capacity are different obligations.
+
+### Mode and slot transitions
+
+The implementation references below are in
+[`obsr-worker/src/session/mod.rs`](../crates/obsr-worker/src/session/mod.rs).
+`Exited` and the intermediate close are model states; the implementation
+ends the request stream and returns from `run`, rather than storing either
+state in `Mode`.
+
+| Source | Event / slot condition | Target and implementation effect |
+| --- | --- | --- |
+| Startup | New process | `Supervisor::new` starts `Accepting`; `run` and `Slots::recover` restore persisted Kube slots before connecting. A recovered slot is occupied in `AwaitingResume(None)`. No server-side eligibility before a valid `Ready`. |
+| `Accepting` | Ordinary assignment, completion, pause, cooldown, or connection change | Same mode. `Slots::assign` admits new work only through lease, capacity and policy gates. Admission fences can withdraw or suppress capacity without changing supervisor mode. |
+| `Accepting` | `Incoming::Drain` or `slot::Event::Drain` | `control`/`event` call `Supervisor::drain`: enter `Draining`, record server or host source and lower local readiness. `serve` tries to withdraw capacity (`free_slots=0`, zero resource vector at revision 2+). Do not start a shutdown grace timer or cancel existing work just because of drain. |
+| `Draining` | Occupied; repeated drain, late assignment, lease or token expiry, or reconnect | Remain `Draining`; do not admit a new attempt. Existing attempts may still renew, resume and report under their own fences. A host fault takes precedence over a management drain. Reconnect does not clear the source, reset mode or publish positive `Ready`. |
+| `Draining` | All entries `None`, including on entry | At the next local exit check, `serve` or `during_connect` takes the exit path. Online, try withdrawal, end the request stream and wait at most 2 s for the peer in `run`; if sending fails, the disconnected path still exits without waiting for a reconnection. `shutdown_result` returns success for management drain and failure for host drain (or upgrade). |
+| `Accepting` / `Draining` | First SIGTERM or `UpgradeRequired` (including during handshake) | `terminate`/`upgrade` call `shutdown`: enter `Grace` with a deadline, or `Preserving` for Kube deferred start. Upgrade is a sticky failure; `signalled` makes a repeated SIGTERM in `Grace` set its deadline to now. |
+| `Grace` | Empty / deadline reached while occupied | Empty can exit. On deadline, `advance_shutdown` requests `Badhost` stop on occupied slots and enters `Reporting` for `max(shutdown_grace, 1s)`. |
+| `Reporting` | Empty / deadline reached while occupied | Empty can exit. On deadline, reject leases, invalidate running handles and enter `Discarding`. |
+| `Discarding` | Any `Running` / only `Terminal` or `None` | `exit` waits for running work to stop, then allows exit without requiring every slot to have been reported and cleared. This is the forced shutdown path, not ordinary drain. |
+| `Preserving` | Any occupancy | End the controller session, retaining Kube recovery records rather than synthesizing a finish. Recovery and persistence failures take an explicit error path. |
+| `Exited` | Any event | Absorbing for this process. Restart creates another process; a new session alone does not. |
+
+Later drain events can record a host fault but do not undo a stronger
+shutdown mode. Heartbeats alone cannot restore admission. A token refresh
+or `Welcome` does not extend an existing shutdown deadline.
+
+| Slot axis / source | Event and next state | Implementation boundary |
+| --- | --- | --- |
+| Occupancy: `None` | A new admissible `AssignJob` creates `Running`; restore a persisted slot separately as occupied | `Slots::assign` / `recover`. A duplicate job/attempt does not launch a second runner; a newer valid lease can confirm that attempt's resume. |
+| Placement: ordinary / Kube | Ordinary launches with `Reported`; Kube goes `Pending → Scheduled → Reported`, and on disconnect `Reported → Scheduled` | `assign`, `started`, `report_starts`, `disconnected`. `Reported` here refers to `JobStarted`, not completion. |
+| Lease: `Held` / `AwaitingResume` | On disconnect, `Held → AwaitingResume` retains the old deadline. A valid renewal or newer resume grant returns to `Held`; deadline or rejection leads to `Rejected`, invalidating a running handle | `Slots::disconnected`, `renew`, `expire`, `Assignment::renew`/`reject`. On Kube, a new generation must be persisted before it is used. Expiry does not empty the slot. |
+| Work: `Running` | Matching `Finished` creates `Terminal(Finished, queued=false)`. A matching `Unschedulable` while `Pending` creates `Terminal(Unschedulable, queued=false)` and starts cooldown | `Slots::finished` / `unschedulable` fence by slot and job/attempt. |
+| Work: `Terminal`, not queued | If allowed to send, queue the report and set `queued=true`. A failed send is not a receipt; disconnect resets undelivered queued reports | `Slots::report` / `disconnected`. Awaiting resume blocks sending; an unschedulable rejection is sent only with a held lease. |
+| Work: `Terminal`, queued | When `Requests::poll_next` consumes the frame, it emits a local `Receipt`. `Slots::reported` clears the matching job/attempt only after `forget` succeeds where required; a rejection receipt also matches the lease generation | Receipt is **not** a remote delivery or durable commit ACK. Queueing alone never frees a slot. Stale completion or rejection events cannot free another attempt or a newer generation's rejection. |
+| Kube: `Terminal(Unschedulable, queued=false)` with `Rejected` lease | `forget` succeeds, then clear | `Slots::retire_rejected` is a separate legal retirement path; not a license to clear arbitrary terminal results offline. |
+
+### Interface to M1
+
+This is a mapping at the protocol boundary, not a product model, a proof
+of refinement for all executions or a transfer of fairness between models.
+In particular, local state changes do not by themselves authorize PG writes.
+
+| Worker-side step | M1 action or stutter |
+| --- | --- |
+| A new assignment starts occupying a local slot | M1 `Claim` first reserves and sends; `Deliver(assign)` models acceptance of the current attempt. The accepted `JobStarted` corresponds to `Start`. Local duplicate or rejected admission is not a second `Claim`. |
+| Server observes capacity withdrawal or disables the worker | `Drain` stops new claims for the worker in M1. Local drain before server observation, local readiness and capacity arithmetic stutter at this boundary; M1 does not model Ready delivery or the XML projection. |
+| Session breaks, opens or hands over an occupied attempt | `SessionDrop`, `Connect`, and per-attempt `Reconnect` (fenced lease rotation), respectively. Local backoff, authentication, receipt of `Welcome` and restoring local persisted state are not additional M1 claims or durable writes. M1's `WorkerCrash` is a separate fault, not ordinary drain completion. |
+| Heartbeat and successful lease maintenance | M1 `Heartbeat` refreshes observation TTLs; `Renew` and `Deliver(renew)` model renewal and response. Local lease invalidation stutters on the durable row. M1 `Tick` and fenced `Reap` handle lease expiry and durable recovery independently. |
+| Result commit or reporting | `Commit` and its fenced `Deliver` concern `CommitResult`; uncommitted `JobFinished` maps to `Finish` and potentially to release on `Deliver(finish)`. `ResourceRetry`, if taken, is a server decision. A locally staged report, Receipt and slot retirement are not those deliveries. Local slot release stutters on the durable row; remote release or reaping must still take place when needed. |
+| Local check, event processing, forced stop or bounded close | Stutter on M1 state unless a separate protocol event above is observed; for example, peer-observed stream loss corresponds to `SessionDrop` as an interface event. Local clock progress is not itself a durable lease write. |
+
+M1's `allDrainedCounterexampleTest` remains necessary: even after a
+successful process exit, if every worker stays unavailable, a scheduled
+job can remain queued forever. Neither a heartbeat nor an assumed automatic
+restart discharges D-L1 or D-L5.
+
+### Bounded verification
+
+Run the checks listed under [Running the checks](#running-the-checks)
+(`typecheck`, `test`, `sim`, `mutants`, `transitions --check`), then run
+these from the repository root with the same pinned tools:
+
+```sh
+spec/scripts/quint-ci.sh tlc worker safety
+spec/scripts/quint-ci.sh tlc worker liveness
+export PATH="$PWD/spec/node_modules/.bin:$PATH"
+cargo test -p obsr-worker --lib
+cargo test -p obsr-worker --test worker_tls
+cargo test -p obsr-worker --features mbt --lib lifecycle
+cargo test -p obsr-worker --features mbt --test mbt_lifecycle
+```
+
+Safety uses no fairness. It checks no new non-`Accepting` work or positive
+`Ready`, withdrawal and stale-event fencing, no early release by ordinary
+drain, and management success vs host failure. The finite lifecycle
+abstraction represents one process with one or two slots, first and
+subsequent sessions, two lease generations, and bounded timers. Reusing
+abstract session classes permits repeated disconnect without claiming a
+bound on real reconnections. Token and lease countdowns are bounded by
+three ticks, and phase and close timers by two; these are abstract ticks,
+not production wall-clock durations. The safety pass checks one slot with
+up to two assignments, lease fencing and one Kube restart, plus a two-slot
+native profile with one assignment per slot. The simulator combines both
+slots with reuse and Kube actions. The liveness pass checks the single-slot
+native profile, including online, handshake and backoff exits. These passes
+are not an exhaustive product of the profiles. Check reachability of empty,
+single and double occupancy, both drain sources and their orderings,
+handshake and backoff, token expiry, failed sends, repeat SIGTERM, upgrade
+and preservation across the deterministic tests and finite passes.
+
+Liveness checks `□((Draining ∧ empty) ⇒ ◇Exited)`. A local check with empty
+drain selects close/exit rather than another heartbeat; merely enabling
+exit would not suffice. The fair actions are local loop scheduling
+(`LocalTurn`) and clock progress (`Tick`); bounded close can complete
+locally even if the peer never replies. There is **no fairness on exit,
+successful authentication, connection, or network delivery**. Nonempty
+drain additionally needs the runner to finish and its report to be
+consumed or retired legally; a stuck runner or a permanent partition
+with an undelivered terminal result is a counterexample to unconditional
+nonempty progress. A `Terminal` slot is not empty. The separate SIGTERM
+timeout path does not prove ordinary drain can discard results.
+
+Run `spec/scripts/quint-ci.sh tlc worker legacy` for the `worker_old_live`
+negative control. The runner requires a native liveness violation with a
+cycle: an empty drained process continues taking loop turns without
+exiting (the old `Drain(empty) → heartbeat*` behavior). A tool error does
+not count.
+The safety mutations target empty-drain looping, release at queue time
+without Receipt, and mode reset on reconnect. The separate XML regression
+targets resurrection of `<idle>` by a heartbeat after withdrawal.
+
+The Rust replay drives idle drain, busy host drain, and resume-after-drain
+traces from [`worker/replay.qnt`](worker/replay.qnt) through the private
+supervisor and a loopback TLS session. Setting `QUINT_SEED` also selects
+a reproducible trace from those three schedules. The replay checks sampled
+protocol and process observations, not the whole deployment. Passing replay
+does not prove the implementation exhaustively, and successful simulation
+is not a TLC proof.
+Record the bounds, generated/distinct states, observations, and any
+counterexample from `spec/out/worker/tlc-*.log`. Save the simulation seed
+and mutant trace with failures. A timeout or a missing required witness is
+not a pass.
+
+### Coverage and deployment risk inventory
+
+This inventory records the approved OBSR-577 §3 audit against RFC-0002
+§§6–8. The evidence is source, existing regressions and deployment
+declarations, not a probe of Staging or a claim that these fault campaigns
+passed. P0 was confirmed on the pre-fix baseline; P1 are plausible pool or
+publication stalls, and P2 extends coverage. Only P0 is in scope for this
+implementation verification; P1/P2 entries are verification handoffs.
+A leftover build root alone does not identify the original Staging fault.
+
+| Priority / responsibility | Evidence and premise | Counterexample or gap | Verification entrypoint / acceptance |
+| --- | --- | --- | --- |
+| P0 — worker exit (OBSR-576/640); dispatcher/backend capacity (OBSR-627); compat QA (OBSR-641) | `Supervisor::serve`/`during_connect`, M1 `Drain`, dispatcher `liveness.rs::HeartbeatDocument` and backend `worker_status.rs`. An empty worker runs its next local check even without a new session. The remote consistency boundary is dispatcher observation of withdrawal or disable, not local intent. | Old empty drain kept sending heartbeats without exit; a partially idle draining worker could still appear idle. A lost withdrawal can leave the old view alive until fencing or TTL expiry. | Worker checks above, `cargo test -p obsr-backend --test facade worker_status`, and QA with real PG/Valkey: partial idle → withdraw → renew/report → stream EOF; test lost withdrawal/TTL, old-session writes, new session before `Ready`, return of real capacity, and durable disable. |
+| P1 — worker host / rollout | `obsr-worker/src/lib.rs` startup reclaims stale roots/cgroups; `executor/process.rs` preserves `Unreaped` evidence; `rollout/shadow.rs` and `rollout/store.rs` distinguish local drain from durable `stop_rollout`. Restart requires safe cleanup and re-established fencing. | Reusing a root with a surviving process is unsafe; stop-store failure can leave the rest of the pool running. A local drain is not evidence of pool-wide stop, nor is an audited manual release a zombie state. | Worker host fault injection at startup/reap, plus the worker `rollout` tests and `crates/obsr-compat-qa/e2e/builder-rollout-local.sh` on an isolated host: no root reuse while occupied, no advertise before safe cleanup, persistent stop across restart, explicit stop-write failure and isolation. |
+| P1 — worker / scratch / kube | `obsr-worker/src/kube/execution.rs` journals intent; `obsr-scratch/src/bin/obsr-scratch/node.rs::reconcile_attempt` and `obsr-scratch/src/volume.rs::erase` reconcile/erase local scratch; `obsr-kube/src/workload.rs::delete_foreground` deletes by UID. Native KVM quarantine is process-local and depends on startup preflight to re-establish isolation. | A missing node, orphan volume or unknown identity can require an operator. Restart does not confer proof of erasure or license to reclaim another job's volume or capacity. | Kube worker and scratch integration fixtures plus the [K3s disposable validation](../deploy/helm/obsr/docs/k3s-pod-worker.md#benign-validation): inject crashes at reserve → journal → revoke → delete Job → verify erased. Check one allocation per request, no early credit release, and distinguish retryable failure, durable isolation and operator action. |
+| P1 — backend / data-db | `obsr-scheduler/src/{leader,runtime,events,checker}.rs` uses fenced leadership, recovery and sweep; `obsr-publisher/src/select/checkpoints.rs` waits on dirty Finished. Recovery needs usable PG and eventually stable input, not an assumed next event. | A fatal error may require restart; if sweep/cursor logic skips dirty Finished, publication waits indefinitely with no new event. | Extend scheduler `scenario` and publisher `publish_round`/`lock_loss` fixtures with two real PG leaders; model epoch, cursor, dirty, pending, generation, outbox, and Ack together. Old epoch cannot write; re-evaluate after inputs stabilize, resend the same generation when needed, do not Ack unresolved work, and allow Ack when no request is needed. |
+| P1 — sizing / dispatcher / data-db | `obsr-sizing/src/{retry,packing}.rs`, `obsr-dispatcher/src/{dispatch,reservations}.rs`: resource retry ceiling 3; weak evidence and race retries have separate limits. Holds expire, release on mismatch and are generation-fenced; renewal does not move `starts_at`. Progress needs stable matching capacity and bounded competition. | A floor under `Enforce` can exceed every host; fragmentation or a continuous stream of short jobs may starve an old job. An expired hold is not permission for a stale writer to free its replacement. | Two-worker, three-resource budget model plus real PG replay from dispatcher `packing_reservations`/`enforce_sizing`: cover the 64-candidate window, pagination, prediction error and offline workers. Check idempotent accounting and generation fencing; expected backfill completion must precede `starts_at`. Under eventual matching capacity and bounded competition, check that the old job is claimed; otherwise report why it cannot fit, without lowering its floor. |
+| P1 — OIDC / dispatcher / worker | `obsr-oidc/src/token.rs` supplies original token expiry; dispatcher `session/actor.rs` stops new claims at `claim_until` but permits legitimate renewal until `auth_until`; worker `gateway.rs` obtains new tokens and short sessions do not reset backoff. Capacity recovery needs eventual usable tokens and connectivity. | Very short tokens may permit no claims; persistent IdP failure may prevent all reconnection. A late in-flight claim cannot give an expired session new authority. | Dispatcher `gateway_auth`/`session_protocol` and worker gateway/`worker_tls` fixtures with a controlled clock: exercise before/at/after both deadlines, in-flight claims, short tokens and failed refresh followed by recovery. Require a new session to recover leases, and drain handling even during backoff. |
+| P2 — scheduler / worker / data-db | M3's finite fault budget, one remapping per taskhash, and monotonic claims per job. Operational prerequisites are separate from the bounded proof. | Repeated remapping, leader loss during settlement, or permanent lack of a qualified Yocto worker is not ruled out by the bounded model. | M3 Quint checks below plus PG replay for leader switch, stale attempt, no-output settlement and successive remaps. Resolve/fetch, sstate/GC, quota, trust domain, Redis progress and PR service need their own checks. |
+
+**Audit the premises in the deployed environment:**
+
+- **M1:** D-L1/D-L5 need eventual sustained matching, online, non-draining
+  capacity; the sole `x86_64` worker in the audited Staging scenario
+  violates this premise while drained. D-L2 cancellation and D-L3 expiry
+  recovery do not need free capacity, but do need time, PG, the reaper,
+  and per-job fair progress. D-L4 assumes fair enqueue of an already
+  reserved replacement revision, not fair arrival of all inputs. Verify
+  PG transaction/epoch fencing and reaping under Valkey loss with real
+  fault replay. M1 does not prove transport delivery, clock agreement,
+  constraint matching, upgrades, log streaming, Sysrq or preemption.
+- **M2:** P-L1 needs fair restart and pointer repair, not a signer.
+  P-L2 also needs import to emit a durable publication request (the dirty
+  checkpoint risk above). P-L2/3/4 and P-L5 need eventually stable signing
+  and key services where signing is required. Inspect the deployed Helm
+  architecture scheduler, publisher sidecar and signer. On the actual
+  storage, verify a single writer, locking, atomic rename, and file and
+  directory fsync ordering; RWO alone proves none of them. Key rotation,
+  format/content, downloads and hooks use separate tests.
+- **M3:** Y-L1 needs a fair planner or superseding requests (`broken`
+  from parse failure counts as planned). Y-L2 needs eventual qualified
+  capacity and recovery/settlement. Y-L3 also needs source and equivalence
+  updates to stop. A single node does not guarantee Yocto capability;
+  finite faults are not an SLA.
+- **systemd:** [`obsr-worker@.service`](../deploy/worker/obsr-worker@.service)
+  declares `Restart=on-failure`, `RestartSec=5s` and
+  `TimeoutStopSec=12min`. Neither a still-running drained process nor a
+  clean exit restarts automatically. After administrative re-enable,
+  explicitly start the worker if needed. Check the effective unit and
+  overrides (`systemctl cat`, `systemctl show`, and the unit journal),
+  including start limits and repeated preflight failures.
+- **Kubernetes:** [`pod-worker/controller.yaml`](../deploy/helm/obsr/templates/pod-worker/controller.yaml)
+  declares a single-replica `Recreate` Deployment and a RWO PVC.
+  The controller container can restart even after exit 0; readiness
+  failure is not a restart condition. Inspect the effective restart policy,
+  Pod `lastState`, events, PVC/recovery state and backoff. Durable disable
+  must keep rejecting claims across restarts. For long-term disable stop
+  the controller; do not rely on readiness or automatic restart to clear
+  isolation.
+- **Single-node Staging:** The [deployment guide](../deploy/staging/README.md)
+  declares one replica each of PG, Valkey and Keycloak, not continuous
+  availability. OBSR-641's post-merge single-worker acceptance records the
+  effective unit/Pod policy, PID, exit reason, clean recovery, and XML
+  observations. At `/build/_workerstatus` verify no `<idle>` once the
+  current session's withdrawal/disable is projected; preserve legitimate
+  `building` and other existing states. On lost withdrawal the old view
+  converges after stream invalidation or TTL expiry; late heartbeats must
+  not renew a replacement session. `osc workerinfo` uses `/worker/{id}`
+  and does not substitute for this XML check. After recovery and re-enable,
+  submit a real matching RPM build and verify a new lease and completion;
+  while disabled verify no claim. Run disruptive failure injection on
+  disposable fixtures, not as a Staging gate.
+
+Monitor queued work with zero matching claimable capacity, oldest dirty
+checkpoint, hold age, authentication failures and isolation reasons.
+When a recovery window is exceeded, distinguish intentional disable,
+repair needed, and capacity replacement. Heartbeat count is not capacity.
+
 ## M2: signing and publishing
 
 ### Commit order, recovery, and fencing
