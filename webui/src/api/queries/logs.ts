@@ -11,6 +11,45 @@ export type LogTarget = {
 
 const logPath =
   "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log";
+const attemptLogPath =
+  "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/jobs/{job_id}/attempts/{attempt}/log";
+
+export function attemptLogOptions(
+  target: LogTarget,
+  jobId: number,
+  attempt: number,
+  offset: number,
+  login: string | undefined,
+) {
+  const path = { ...target, job_id: jobId, attempt };
+  return queryOptions({
+    queryKey: keys.attemptLog(path, offset, login),
+    queryFn: async ({ signal }) => {
+      // Offset selects the API's bounded page. Advance by its byte cursor,
+      // which can differ from both the page limit and the decoded text length.
+      const page = unwrap(
+        await api.GET(attemptLogPath, {
+          params: { path, query: { offset } },
+          signal,
+        }),
+      );
+      if (
+        page.state !== "archived" ||
+        page.attempt !== attempt ||
+        page.start_offset !== offset ||
+        !Number.isSafeInteger(page.end_offset) ||
+        page.end_offset < offset ||
+        (page.end_offset === offset && page.text !== "")
+      ) {
+        throw new Error("Unexpected archived log page");
+      }
+      return page;
+    },
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
+  });
+}
 
 export function logUrl(target: LogTarget) {
   return logPath.replace(/\{(\w+)\}/g, (_, key: keyof LogTarget) =>

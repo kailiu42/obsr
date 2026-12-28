@@ -30,6 +30,7 @@ import { resultsOptions } from "./api/queries/results";
 import { binariesOptions } from "./api/queries/binaries";
 import { rolesOptions } from "./api/queries/assignments";
 import { logOptions } from "./api/queries/logs";
+import { historySearch } from "./api/queries/history";
 import { documentOptions } from "./api/queries/meta";
 import { projectScmsyncOptions } from "./api/queries/scmsync";
 import { yoctoRoleOptions } from "./api/queries/yocto";
@@ -489,10 +490,49 @@ const routes = [
   }),
   createRoute({
     getParentRoute,
+    path: "/project/job_history/$project",
+    validateSearch: historySearch,
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/project/JobHistoryPage"),
+        "JobHistoryPage",
+      ),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/package/build_history/$project/$package",
+    validateSearch: historySearch,
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/package/BuildHistoryPage"),
+        "BuildHistoryPage",
+      ),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
     path: "/package/live_build_log/$project/$package/$repository/$arch",
     component: withTabs(LiveBuildLogPage),
-    loader: async ({ params }) => {
-      await queryClient.ensureQueryData(logOptions(params));
+    validateSearch: (search): { jobId?: number; attempt?: number } => {
+      if (search.jobId === undefined && search.attempt === undefined) return {};
+      const jobId = snapshotId(search.jobId);
+      const attempt =
+        search.attempt === 0 || search.attempt === "0"
+          ? 0
+          : snapshotId(search.attempt);
+      if (
+        jobId === undefined ||
+        attempt === undefined ||
+        attempt > 2_147_483_647
+      ) {
+        throw new Error("Invalid archived build attempt.");
+      }
+      return { jobId, attempt };
+    },
+    loaderDeps: ({ search }) => ({ archive: search.jobId !== undefined }),
+    loader: async ({ params, deps }) => {
+      if (!deps.archive) await queryClient.ensureQueryData(logOptions(params));
     },
   }),
   createRoute({

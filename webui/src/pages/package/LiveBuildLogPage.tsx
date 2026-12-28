@@ -1,5 +1,5 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
-import { useParams } from "@tanstack/react-router";
+import { useParams, useSearch } from "@tanstack/react-router";
 import { logOptions, logUrl, type LogTarget } from "../../api/queries/logs";
 import { packageOptions } from "../../api/queries/packages";
 import { useSession } from "../../auth";
@@ -7,11 +7,25 @@ import { BuildControls } from "../../build/BuildControls";
 import { sourcePackageName } from "../../build/sourcePackage";
 import { LogViewer } from "../../log/LogViewer";
 import { useLiveLog } from "../../log/useLiveLog";
+import { ArchivedBuildLog } from "./ArchivedBuildLog";
 
 export function LiveBuildLogPage() {
   const target = useParams({
     from: "/package/live_build_log/$project/$package/$repository/$arch",
   });
+  const { jobId, attempt } = useSearch({
+    from: "/package/live_build_log/$project/$package/$repository/$arch",
+  });
+  if (jobId !== undefined && attempt !== undefined) {
+    return (
+      <ArchivedBuildLog
+        key={`${logUrl(target)}:${jobId}:${attempt}`}
+        target={target}
+        jobId={jobId}
+        attempt={attempt}
+      />
+    );
+  }
   return <TargetLog key={logUrl(target)} target={target} />;
 }
 

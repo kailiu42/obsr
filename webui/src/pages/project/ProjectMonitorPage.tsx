@@ -255,6 +255,14 @@ export function ProjectMonitorPage() {
         </Button>
       </search>
       <div className="monitor-context">
+        <Link
+          className="body-link"
+          to="/project/job_history/$project"
+          params={{ project }}
+          search={{ repository, arch, package: pkg }}
+        >
+          View job history
+        </Link>
         <p className="core-muted" role="status">
           {filtered.length
             ? `${filtered.length} of ${rows.length} packages`
