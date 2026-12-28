@@ -1,12 +1,12 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import {
   Link,
+  useLoaderDeps,
   useLocation,
   useNavigate,
   useParams,
   useRouter,
   useRouterState,
-  useSearch,
 } from "@tanstack/react-router";
 import { FolderPlus, LockKeyhole, PackagePlus, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -37,10 +37,15 @@ import { useCreationReturnFocus } from "../CreationDialog";
 import { isLayerProject } from "./isLayerProject";
 import { PackageBuildStatus } from "./PackageBuildStatus";
 import {
+  packageListRequest,
   packageListUrl,
-  packagePageSizes,
   readPackageListSearch,
 } from "./packageListSearch";
+import {
+  packagePageSizes,
+  parsePackagePageSize,
+  writePackagePageSize,
+} from "./packagePageSizePreference";
 import { isKirkstone, kirkstoneAdvisory } from "./yoctoRelease";
 
 type PackageItem = Schema["SourceSummary"];
@@ -56,7 +61,16 @@ function Packages({
   project: string;
   results: ReturnType<typeof useProjectResultsStream>["data"];
 }) {
-  const search = readPackageListSearch(useSearch({ from: overview }));
+  const deps = useLoaderDeps({ from: overview });
+  const [unsavedSize, setUnsavedSize] = useState<{
+    project: string;
+    size: (typeof packagePageSizes)[number];
+  }>();
+  if (unsavedSize && unsavedSize.project !== project) setUnsavedSize(undefined);
+  const search =
+    unsavedSize?.project === project
+      ? packageListRequest(deps, unsavedSize.size)
+      : deps;
   const { q, page, pageSize } = search;
   const location = useLocation();
   const navigate = useNavigate({ from: overview });
@@ -88,10 +102,7 @@ function Packages({
 
   function applyFilter(value: string) {
     clearTimeout(timer.current);
-    const next = readPackageListSearch({
-      q: value,
-      pageSize: intended.pageSize,
-    });
+    const next = readPackageListSearch({ q: value });
     void navigate({
       search: packageListUrl(next),
       replace: true,
@@ -103,12 +114,12 @@ function Packages({
   useEffect(() => {
     if (page > lastPage && !navigating) {
       void navigate({
-        search: packageListUrl({ q, page: lastPage, pageSize }),
+        search: packageListUrl({ q, page: lastPage }),
         replace: true,
         resetScroll: false,
       });
     }
-  }, [lastPage, navigate, navigating, page, pageSize, q]);
+  }, [lastPage, navigate, navigating, page, q]);
 
   function goToPage(next: number) {
     clearTimeout(timer.current);
@@ -239,14 +250,14 @@ function Packages({
             <select
               value={pageSize}
               onChange={(event) => {
+                const size = parsePackagePageSize(event.currentTarget.value);
+                if (size === undefined) return;
                 clearTimeout(timer.current);
+                setUnsavedSize(
+                  writePackagePageSize(size) ? undefined : { project, size },
+                );
                 void navigate({
-                  search: packageListUrl(
-                    readPackageListSearch({
-                      q: filter,
-                      pageSize: event.currentTarget.value,
-                    }),
-                  ),
+                  search: packageListUrl(readPackageListSearch({ q: filter })),
                   resetScroll: false,
                 });
               }}

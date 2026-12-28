@@ -1,6 +1,6 @@
 import type { Locator } from "@playwright/test";
 import type { Schema } from "../src/api/client";
-import { files, packageList } from "../src/test/fixtures/p1";
+import { files, packageList, project } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 import { expectStableColumns } from "./support/visual";
 
@@ -381,8 +381,17 @@ test("keeps a 1,000-package list bounded across navigation, history and reload",
   );
 
   const overview = "/project/show/Factory";
-  await page.goto(`${overview}?page=3&pageSize=25`);
   const table = page.getByRole("table", { name: "Packages" });
+  const size = page.getByRole("combobox", { name: "Packages per page" });
+  await page.goto(overview);
+  await size.selectOption("25");
+  await expect(table).toHaveAttribute("aria-rowcount", "26");
+  await expect(page).toHaveURL(overview);
+  requests.length = 0;
+
+  await page.goto(`${overview}?page=3&pageSize=100`);
+  await expect(page).toHaveURL(`${overview}?page=3`);
+  await expect(size).toHaveValue("25");
   const filter = page.getByRole("searchbox", { name: "Filter packages" });
   const first = { limit: "25", offset: "50", q: null };
   const next = { limit: "25", offset: "75", q: null };
@@ -433,6 +442,70 @@ test("keeps a 1,000-package list bounded across navigation, history and reload",
   await expect(table.getByRole("link", { name: "package-0002" })).toBeVisible();
   await expect(table).toHaveAttribute("aria-rowcount", "26");
   expect(requests).toEqual([filtered]);
+});
+
+test("remembers packages per page after opening a package, switching project and reloading", async ({
+  page,
+}) => {
+  const factory = "/project/show/Factory";
+  const other = "/project/show/Other";
+  const otherPackages = Array.from({ length: 30 }, (_, i) => ({
+    name: `other-${i + 1}`,
+    title: "",
+  }));
+  await page.route(
+    (url) => url.pathname === "/ui-api/v1/projects",
+    (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            { name: "Factory", title: "" },
+            { name: "Other", title: "" },
+          ],
+          next_cursor: null,
+        },
+      }),
+  );
+  await page.route("**/ui-api/v1/projects/Other", (route) =>
+    route.fulfill({ json: { ...project, name: "Other", title: "Other" } }),
+  );
+  await page.route("**/ui-api/v1/projects/Other/packages?*", (route) =>
+    route.fulfill({
+      json: packageList(
+        new URL(route.request().url()).searchParams,
+        otherPackages,
+      ),
+    }),
+  );
+  const size = page.getByRole("combobox", { name: "Packages per page" });
+  const table = page.getByRole("table", { name: "Packages" });
+  await page.goto(factory);
+  await size.selectOption("25");
+  await expect(size).toHaveValue("25");
+  await expect(page).toHaveURL(factory);
+  await table.getByRole("link", { name: "hello", exact: true }).click();
+  await expect(page).toHaveURL("/package/show/Factory/hello");
+  await page.goBack();
+  await expect(page).toHaveURL(factory);
+  await expect(size).toHaveValue("25");
+  await expect(
+    table.getByRole("link", { name: "hello", exact: true }),
+  ).toBeVisible();
+
+  await page
+    .getByRole("navigation", { name: "Site", exact: true })
+    .getByRole("link", { name: "Projects", exact: true })
+    .click();
+  await page.getByRole("link", { name: "Other", exact: true }).click();
+  for (const reload of [false, true]) {
+    if (reload) await page.reload();
+    await expect(page).toHaveURL(other);
+    await expect(size).toHaveValue("25");
+    await expect(
+      table.getByRole("link", { name: "other-1", exact: true }),
+    ).toBeVisible();
+    await expect(table).toHaveAttribute("aria-rowcount", "26");
+  }
 });
 
 test("remembers project visibility across pages and reloads, with temporary URL overrides", async ({

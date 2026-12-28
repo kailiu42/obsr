@@ -1,10 +1,12 @@
-export const packagePageSizes = [25, 50, 100] as const;
-type PageSize = (typeof packagePageSizes)[number];
+import type { PackagePageSize } from "./packagePageSizePreference";
 
-export type PackageListSearch = {
+type PackageListSearch = {
   q: string;
   page: number;
-  pageSize: PageSize;
+};
+
+export type PackageListRequest = PackageListSearch & {
+  pageSize: PackagePageSize;
 };
 
 function integer(value: unknown) {
@@ -16,8 +18,6 @@ function integer(value: unknown) {
 export function readPackageListSearch(
   search: Record<string, unknown>,
 ): PackageListSearch {
-  const size = integer(search.pageSize);
-  const pageSize = packagePageSizes.find((option) => option === size) ?? 50;
   const page = integer(search.page);
   const q = search.q;
   return {
@@ -28,21 +28,28 @@ export function readPackageListSearch(
           ? String(q)
           : "",
     page:
-      typeof page === "number" &&
-      Number.isSafeInteger(page) &&
-      page >= 1 &&
-      Number.isSafeInteger((page - 1) * pageSize)
+      typeof page === "number" && Number.isSafeInteger(page) && page >= 1
         ? page
         : 1,
-    pageSize,
   };
 }
 
-export function packageListUrl({ q, page, pageSize }: PackageListSearch) {
+export function packageListUrl({ q, page }: PackageListSearch) {
   return {
     q: q || undefined,
     page: page === 1 ? undefined : page,
-    pageSize: pageSize === 50 ? undefined : pageSize,
+  };
+}
+
+export function packageListRequest(
+  search: Record<string, unknown>,
+  pageSize: PackagePageSize,
+): PackageListRequest {
+  const { q, page } = readPackageListSearch(search);
+  return {
+    q,
+    page: Number.isSafeInteger((page - 1) * pageSize) ? page : 1,
+    pageSize,
   };
 }
 

@@ -48,9 +48,10 @@ import {
 } from "./pages/project/projectListPreference";
 import { ProjectOverviewPage } from "./pages/project/ProjectOverviewPage";
 import {
-  readPackageListSearch,
+  packageListRequest,
   validatePackageListSearch,
 } from "./pages/project/packageListSearch";
+import { readPackagePageSize } from "./pages/project/packagePageSizePreference";
 import { ProjectRepositoriesPage } from "./pages/project/ProjectRepositoriesPage";
 import { ProjectMonitorPage } from "./pages/project/ProjectMonitorPage";
 import { PackageFlagsPage } from "./pages/package/PackageFlagsPage";
@@ -352,7 +353,19 @@ const routes = [
     path: "/project/show/$project",
     component: withTabs(ProjectOverviewPage),
     validateSearch: validatePackageListSearch,
-    loaderDeps: ({ search }) => readPackageListSearch(search),
+    beforeLoad: ({ location, params }) => {
+      if (Object.hasOwn(location.search, "pageSize")) {
+        throw redirect({
+          to: "/project/show/$project",
+          params,
+          search: validatePackageListSearch(location.search),
+          hash: location.hash,
+          replace: true,
+        });
+      }
+    },
+    loaderDeps: ({ search }) =>
+      packageListRequest(search, readPackagePageSize()),
     loader: async ({ params: { project }, deps }) => {
       const [, , , role] = await Promise.all([
         queryClient.ensureQueryData(projectOptions(project)),
