@@ -84,6 +84,13 @@ export const keys = {
   resourceStatistics: (login: string, days: number) =>
     ["resourceStatistics", login, days] as const,
   results: (project: string) => ["project", project, "results"] as const,
+  history: (
+    project: string,
+    pkg: string | undefined,
+    builds: boolean,
+    query: object,
+    login?: string,
+  ) => ["project", project, "history", pkg, builds, query, login] as const,
   document: (
     project: string,
     pkg: string | undefined,
@@ -91,4 +98,6 @@ export const keys = {
   ) => ["project", project, "document", pkg, kind] as const,
   log: (project: string, pkg: string, repository: string, arch: string) =>
     ["project", project, "log", pkg, repository, arch] as const,
+  attemptLog: (path: object, offset: number, login?: string) =>
+    ["attempt-log", path, offset, login] as const,
 };

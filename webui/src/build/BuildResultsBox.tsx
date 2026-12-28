@@ -231,6 +231,19 @@ export function BuildResultsBox({
             >
               Resources
             </Link>
+            <Link
+              className="body-link"
+              to="/package/build_history/$project/$package"
+              params={{ project, package: pkg }}
+              search={{
+                repository: target.repository,
+                arch: target.arch,
+                mode: "jobs",
+              }}
+              aria-label={`Build history: ${target.repository} ${target.arch}`}
+            >
+              History
+            </Link>
             <BuildControls
               project={project}
               packageName={pkg}

@@ -40,13 +40,15 @@ function renderLine(line: string, highlight: boolean) {
 export function LogViewer({
   target,
   log: { buffer, job, mode, error },
+  exactArchive = false,
 }: {
   target: LogTarget;
   log: LiveLog;
+  exactArchive?: boolean;
 }) {
   const updating =
     mode === "live" || mode === "polling" || mode === "catching-up";
-  const [following, setFollowing] = useState(true);
+  const [following, setFollowing] = useState(!exactArchive);
   const [highlight, setHighlight] = useState(true);
   const [selection, setSelection] = useState<ErrorSelection | null>(null);
   const jumpPending = useRef(false);
@@ -180,8 +182,9 @@ export function LogViewer({
 
   const which = mode === "archived" ? "last" : "current";
   const download = `${logUrl(target)}/download?which=${which}`;
-  const status =
-    job.code === "building"
+  const status = exactArchive
+    ? "Archived output"
+    : job.code === "building"
       ? mode === "archived"
         ? "Build finished"
         : "Building"
@@ -263,26 +266,30 @@ export function LogViewer({
               Next error
             </Button>
           </div>
-          <a
-            className="body-link log-file-link"
-            href={download}
-            target="_blank"
-            rel="noreferrer"
-          >
-            <ExternalLink aria-hidden="true" />
-            Raw log
-          </a>
-          <a
-            className="body-link log-file-link"
-            href={download}
-            download={`${target.package}-${target.repository}-${target.arch}.log`}
-          >
-            <Download aria-hidden="true" />
-            Download full log
-          </a>
+          {!exactArchive && (
+            <>
+              <a
+                className="body-link log-file-link"
+                href={download}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <ExternalLink aria-hidden="true" />
+                Raw log
+              </a>
+              <a
+                className="body-link log-file-link"
+                href={download}
+                download={`${target.package}-${target.repository}-${target.arch}.log`}
+              >
+                <Download aria-hidden="true" />
+                Download full log
+              </a>
+            </>
+          )}
         </div>
       )}
-      {buffer.truncated && (
+      {buffer.truncated && !exactArchive && (
         <p className="core-muted">
           Earlier output is hidden. Download the full log to see it.
         </p>

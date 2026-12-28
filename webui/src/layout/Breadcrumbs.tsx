@@ -30,6 +30,7 @@ const sections: Record<string, string> = {
   "/projects/$project/packages/$package/files/new": "Add File",
   "/repositories/$project": "Repositories",
   "/project/monitor/$project": "Monitor",
+  "/project/job_history/$project": "Job History",
   "/projects/$project/prjconf": "Project Config",
   "/projects/$project/layer": "Source",
   "/projects/$project/layer/snapshots": "Snapshots",
@@ -39,6 +40,7 @@ const sections: Record<string, string> = {
   "/projects/$project/meta": "Meta",
   "/projects/$project/packages/$package/meta": "Meta",
   "/package/revisions/$project/$package": "Revisions",
+  "/package/build_history/$project/$package": "Build History",
   "/package/live_build_log/$project/$package/$repository/$arch": "Build Log",
 };
 

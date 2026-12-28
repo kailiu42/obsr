@@ -23,6 +23,7 @@ const packageManagementTabs = [
 const projectTabs = [
   ["/project/show/$project", "Overview"],
   ["/project/monitor/$project", "Monitor"],
+  ["/project/job_history/$project", "Job History"],
   ["/repositories/$project", "Repositories & Flags"],
   projectRolesTab,
   ["/project/key/$project", "Signing Key"],
@@ -33,6 +34,7 @@ const packageTabs = [
   packageOverviewTab,
   ["/package/resources/$project/$package", "Resources"],
   ["/package/revisions/$project/$package", "Revisions"],
+  ["/package/build_history/$project/$package", "Build History"],
   ["/package/flags/$project/$package", "Flags"],
   ...packageManagementTabs,
 ] as const;
