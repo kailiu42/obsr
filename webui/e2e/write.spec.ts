@@ -277,7 +277,7 @@ test("a project rebuild defaults to all targets", async ({ page, writes }) => {
   await page.goto("/project/show/Factory");
   for (const arch of ["x86_64", "aarch64"]) {
     await expect(
-      page.getByRole("link", { name: `1 succeeded: standard ${arch}` }),
+      page.getByRole("link", { name: `Succeeded: 1, standard / ${arch}` }),
     ).toBeVisible();
   }
   await page.getByRole("button", { name: "Trigger Rebuild" }).click();
@@ -286,7 +286,7 @@ test("a project rebuild defaults to all targets", async ({ page, writes }) => {
   await expect(page.getByText("Rebuild accepted.")).toBeVisible();
   for (const arch of ["x86_64", "aarch64"]) {
     await expect(
-      page.getByRole("link", { name: `1 scheduled: standard ${arch}` }),
+      page.getByRole("link", { name: `Scheduled: 1, standard / ${arch}` }),
     ).toBeVisible();
   }
 });

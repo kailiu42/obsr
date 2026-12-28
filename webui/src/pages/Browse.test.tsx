@@ -540,6 +540,52 @@ test("keeps packages filterable while build results are delayed or failed, then 
   }
 });
 
+test("orders nonempty summaries per target and removes old targets on refresh", async () => {
+  const rows = [
+    { package: "z", codes: ["z-future", null], details: {} },
+    { package: "a", codes: ["a-future", null], details: {} },
+    { package: "failed", codes: ["failed", null], details: {} },
+    { package: "scheduled", codes: ["scheduled", null], details: {} },
+    { package: "building", codes: ["building", null], details: {} },
+    { package: "dispatching", codes: ["dispatching", null], details: {} },
+    ...Array.from({ length: 12 }, (_, index) => ({
+      package: `passed-${index}`,
+      codes: ["succeeded", null],
+      details: {},
+    })),
+  ];
+  let targets = matrix.targets.slice(0, 2);
+  server.use(
+    http.get(resultsPath, () =>
+      HttpResponse.json({
+        cursor: matrix.cursor,
+        targets,
+        rows: targets.length ? rows : [],
+      }),
+    ),
+  );
+  browse(overview);
+  const links = await screen.findAllByRole("link", {
+    name: /, standard \/ x86_64$/,
+  });
+  expect(links.map((link) => link.textContent)).toEqual([
+    "Succeeded: 12",
+    "Building: 1",
+    "Scheduled: 1",
+    "Failed: 1",
+    "Dispatching: 1",
+    "a-future: 1",
+    "z-future: 1",
+  ]);
+  expect(screen.getByText("No results", { exact: true })).toBeVisible();
+  targets = [];
+  await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("No build targets configured.")).toBeVisible();
+  expect(
+    screen.queryByRole("link", { name: /, standard \/ x86_64$/ }),
+  ).toBeNull();
+});
+
 test("updates package and project build results from one matrix and one live stream", async () => {
   const snapshots: string[] = [];
   const streams: string[] = [];
@@ -579,7 +625,7 @@ test("updates package and project build results from one matrix and one live str
     });
     expect(initial).toBeVisible();
     expect(
-      screen.getByRole("link", { name: "1 broken: standard x86_64" }),
+      screen.getByRole("link", { name: "Broken: 1, standard / x86_64" }),
     ).toBeVisible();
     await waitFor(() =>
       expect(streams).toEqual([`?since=${singleTargetMatrix.cursor}`]),
@@ -623,10 +669,10 @@ test("updates package and project build results from one matrix and one live str
       screen.queryByText("Build completed with reproducibility warnings"),
     ).toBeNull();
     expect(
-      screen.getByRole("link", { name: "1 succeeded: standard x86_64" }),
+      screen.getByRole("link", { name: "Succeeded: 1, standard / x86_64" }),
     ).toBeVisible();
     expect(
-      screen.queryByRole("link", { name: "1 broken: standard x86_64" }),
+      screen.queryByRole("link", { name: "Broken: 1, standard / x86_64" }),
     ).toBeNull();
     expect(snapshots).toEqual(["?view=matrix"]);
     expect(streams).toEqual([`?since=${singleTargetMatrix.cursor}`]);

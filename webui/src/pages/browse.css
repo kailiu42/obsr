@@ -8,10 +8,6 @@
   margin: 0;
 }
 
-.core-browse .browse-intro {
-  border-inline-start: 3px solid var(--primary);
-}
-
 .core-browse .browse-description {
   max-inline-size: 76ch;
   white-space: pre-wrap;
@@ -89,6 +85,10 @@
 @media (min-width: 62rem) {
   .core-browse .browse-overview {
     grid-template-columns: minmax(0, 2fr) minmax(18rem, 1fr);
+  }
+
+  .core-browse .project-overview {
+    grid-template-columns: minmax(0, 1fr) clamp(16rem, 24vw, 20rem);
   }
 
   .core-browse .browse-results {

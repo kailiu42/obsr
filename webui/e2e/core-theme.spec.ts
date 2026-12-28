@@ -247,6 +247,42 @@ for (const visual of visualCases) {
       await expect(
         page.getByRole("columnheader", { name: "Status", exact: true }),
       ).toBeVisible();
+      const counts = page
+        .getByRole("link", {
+          name: /^(Succeeded: 4999|Building: 1), standard \/ x86_64$/,
+        })
+        .locator(".build-summary-count");
+      await expect(counts).toHaveCount(2);
+      const [first, second] = await counts.evaluateAll((cells) =>
+        cells.map((cell) => cell.getBoundingClientRect().toJSON()),
+      );
+      expect(first.right).toBe(second.right);
+      expect(first.bottom).toBeLessThanOrEqual(second.top);
+      await expect(counts.first()).toHaveCSS(
+        "font-variant-numeric",
+        "tabular-nums",
+      );
+      const border = await computedColors(page, { panel: "--border" });
+      for (const panel of [
+        ".browse-intro",
+        ".browse-packages",
+        ".browse-results",
+      ]) {
+        const outer = page.locator(panel);
+        for (const side of ["top", "right", "bottom", "left"]) {
+          await expect(outer).toHaveCSS(`border-${side}-width`, "1px");
+          await expect(outer).toHaveCSS(`border-${side}-color`, border.panel);
+        }
+        await expect(outer).toHaveCSS("box-shadow", "none");
+      }
+      await expect(page.locator(".build-targets")).toHaveCSS(
+        "border-top-width",
+        "0px",
+      );
+      await expect(page.locator(".build-target").nth(1)).toHaveCSS(
+        "border-top-width",
+        "1px",
+      );
       await auditVisual(page, info, visual, "project-overview");
 
       await page.getByRole("button", { name: "Trigger Rebuild" }).click();
