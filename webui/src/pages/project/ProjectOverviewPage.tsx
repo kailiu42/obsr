@@ -410,7 +410,11 @@ export function ProjectOverviewPage() {
         targets={buildResults?.targets}
         rows={buildResults?.rows}
       >
-        <div className={layer ? "browse-stack" : "browse-overview"}>
+        <div
+          className={
+            layer ? "browse-stack" : "browse-overview project-overview"
+          }
+        >
           {!layer && (
             <Card className="core-panel browse-results" size="sm">
               <ProjectBuildResults project={project} stream={results} />

@@ -58,10 +58,13 @@
 .core-page .core-panel {
   box-sizing: border-box;
   min-inline-size: 0;
-  border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--card);
   color: var(--card-foreground);
+}
+
+.core-page .core-panel:not([data-slot="card"]) {
+  border: 1px solid var(--border);
 }
 
 .core-scroll,
@@ -188,7 +191,6 @@
 .core-dashboard-intro {
   padding: clamp(1.25rem, 4vw, 2.75rem);
   border: 1px solid var(--border);
-  border-inline-start: 4px solid var(--primary);
   border-radius: var(--radius);
   background: var(--card);
 }

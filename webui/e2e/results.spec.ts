@@ -267,7 +267,7 @@ for (const { surface, url, pkg } of [
         name: `${status}: hello standard x86_64 build status details`,
         exact: true,
       });
-    async function expectStatus(status: string) {
+    async function expectStatus(status: "building" | "unresolvable") {
       if (status === "building") {
         await expect(
           page.getByRole("link", {
@@ -280,7 +280,7 @@ for (const { surface, url, pkg } of [
       if (overview) {
         await expect(
           page.getByRole("link", {
-            name: `1 ${status}: standard x86_64`,
+            name: `${status === "building" ? "Building" : "Unresolvable"}: 1, standard / x86_64`,
           }),
         ).toBeVisible();
       }
@@ -551,7 +551,7 @@ test("opens package and target status on a narrow project page without changing 
   await expect(page.getByText(targetDetails, { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Close details" }).click();
   await page
-    .getByRole("link", { name: "1 unresolvable: standard x86_64" })
+    .getByRole("link", { name: "Unresolvable: 1, standard / x86_64" })
     .click();
   await expect(page.getByLabel("Status", { exact: true })).toHaveValue(
     "unresolvable",
@@ -833,11 +833,13 @@ test("keeps future codes visible and filterable and renders null cells without l
   });
   await page.goto("/project/show/Factory");
   const count = page.getByRole("link", {
-    name: `1 ${code}: standard x86_64`,
+    name: `${code}: 1, standard / x86_64`,
   });
-  const countChip = count.locator(".build-status-chip");
-  await expect(countChip).toHaveText(`1 ${code}`);
-  await expect(countChip).toHaveAttribute("data-tone", "neutral");
+  await expect(count).toHaveText(`${code}: 1`);
+  await expect(count.locator("[data-tone]")).toHaveAttribute(
+    "data-tone",
+    "neutral",
+  );
   await count.click();
   await expect(page).toHaveURL(new RegExp(`[?&]status=${code}`));
   await expect(page.getByText("1 of 2 packages")).toBeVisible();

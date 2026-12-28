@@ -195,6 +195,21 @@ for (const [path, heading] of [
     expect((await results.boundingBox())!.x).toBeGreaterThan(
       (await list.boundingBox())!.x,
     );
+    if (heading === "Packages") {
+      const status = page.getByRole("link", {
+        name: "Building: 1, standard / x86_64",
+      });
+      await status.focus();
+      await expect(status).toHaveCSS("outline-style", "solid");
+      await page.keyboard.press("Enter");
+      await expect(page.getByLabel("Repository", { exact: true })).toHaveValue(
+        "standard",
+      );
+      await expect(page.getByLabel("Architecture")).toHaveValue("x86_64");
+      await expect(page.getByLabel("Status", { exact: true })).toHaveValue(
+        "building",
+      );
+    }
   });
 }
 

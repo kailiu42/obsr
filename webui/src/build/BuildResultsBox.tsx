@@ -1,13 +1,8 @@
 import { Link } from "@tanstack/react-router";
 import type { ComponentProps, ReactNode } from "react";
 import type { Schema } from "../api/client";
-import { Card } from "../components/ui/card";
 import { BuildControls } from "./BuildControls";
-import {
-  BuildLogBadge,
-  BuildStatusBadge,
-  BuildTargetBadge,
-} from "./BuildStatusBadge";
+import { BuildLogBadge, BuildTargetBadge } from "./BuildStatusBadge";
 import {
   BuildStatusDetailsScope,
   targetDetailsKey,
@@ -19,6 +14,22 @@ import {
   type useProjectResultsStream,
   useResultsStream,
 } from "./useResultsStream";
+
+const summaryPriority: readonly (typeof buildCodes)[number][] = [
+  "succeeded",
+  "building",
+  "scheduled",
+  "failed",
+  "unresolvable",
+  "broken",
+  "blocked",
+  "disabled",
+  "excluded",
+];
+const summaryCodes = [
+  ...summaryPriority,
+  ...buildCodes.filter((code) => !summaryPriority.includes(code)),
+];
 
 function TargetSummary({
   project,
@@ -33,27 +44,45 @@ function TargetSummary({
 }) {
   const links = [];
   const codes = [
-    ...buildCodes,
-    ...Object.keys(counts).filter((code) => !isBuildCode(code)),
+    ...summaryCodes,
+    ...Object.keys(counts)
+      .filter((code) => !isBuildCode(code))
+      .sort(),
   ];
   for (const code of codes) {
-    const count = counts[code];
-    if (!count) continue;
+    const count = counts[code] ?? 0;
+    if (count <= 0) continue;
+    const { tone, description } = getBuildStatus(code);
+    const label = isBuildCode(code)
+      ? code.charAt(0).toUpperCase() + code.slice(1)
+      : code;
     links.push(
       <Link
         key={code}
-        className="build-status-link"
+        className="build-status-link build-summary-row"
         to="/project/monitor/$project"
         params={{ project }}
         search={{ repository, arch, status: code }}
-        aria-label={`${count} ${code}: ${repository} ${arch}`}
-        aria-description={getBuildStatus(code).description}
+        aria-label={`${label}: ${count}, ${repository} / ${arch}`}
+        aria-description={description}
       >
-        <BuildStatusBadge code={code} count={count} />
+        <span className="build-summary-label">
+          <span
+            className="build-status-tone"
+            data-tone={tone}
+            aria-hidden="true"
+          />
+          {label}:
+        </span>{" "}
+        <span className="build-summary-count">{count}</span>
       </Link>,
     );
   }
-  return links.length ? links : <span className="core-muted">No results</span>;
+  return links.length ? (
+    <div className="build-summary-rows">{links}</div>
+  ) : (
+    <span className="core-muted">No results</span>
+  );
 }
 
 function wrapTargetDetails(content: ReactNode, open: boolean) {
@@ -85,7 +114,7 @@ function ResultsPanel({
     <section className="core-build-results">
       <ResultsHeading title="Build Results" results={stream} />
       {targets && (
-        <Card className="core-panel build-targets" size="sm">
+        <div className="build-targets">
           {targets.length === 0 ? (
             <p className="core-muted">No build targets configured.</p>
           ) : (
@@ -114,7 +143,7 @@ function ResultsPanel({
               })}
             </dl>
           )}
-        </Card>
+        </div>
       )}
     </section>
   );
