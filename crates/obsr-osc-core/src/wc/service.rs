@@ -199,18 +199,23 @@ fn select<'a>(
 ) -> Result<Vec<(&'a ServiceStep, ServiceProgram)>, WcError> {
     let mut selected = Vec::new();
     for step in plan.steps() {
-        let program = step
-            .program()
-            .ok_or_else(|| invalid("unsupported source service"))?;
-        if disabled.contains(&program) {
+        // A single-service run does not bypass policy on the merged chain.
+        if disabled
+            .iter()
+            .any(|program| program.name() == step.name.as_str())
+        {
             return Err(invalid(format!(
-                "source service '{program}' is disabled by local policy"
+                "source service '{}' is disabled by local policy",
+                step.name
             )));
         }
         if single.map_or_else(
             || selection.includes(step.mode),
             |name| step.name.as_str() == name,
         ) {
+            let program = step
+                .program()
+                .ok_or_else(|| invalid("unsupported source service"))?;
             selected.push((step, program));
         }
     }
@@ -607,6 +612,7 @@ mod tests {
         let plan = definition(
             br#"<services>
 <service name="set_version"><param name="version">1</param></service>
+<service name="obs_scm" mode="manual"/>
 <service name="set_version"><param name="version">2</param></service>
 </services>"#,
         );
