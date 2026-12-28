@@ -3,7 +3,11 @@ import { expect, test } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
 import { projects } from "../src/test/fixtures/p1";
-import { admin, configuration } from "./support/adminFixtures";
+import {
+  admin,
+  architectureReadiness,
+  configuration,
+} from "./support/adminFixtures";
 import { checkA11y, mockProjects } from "./support/mockApi";
 import { computedColors, pinTheme } from "./support/visual";
 
@@ -116,9 +120,16 @@ test("opens public Components from the mobile menu and expands crates by keyboar
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  const workerStatusRequests: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/ui-api/v1/workerstatus") {
+      workerStatusRequests.push(request.url());
+    }
+  });
   await page.route("/ui-api/v1/components", (route) =>
     route.fulfill({
       json: {
+        architecture_readiness: architectureReadiness,
         components: [
           {
             id: "api",
@@ -147,6 +158,28 @@ test("opens public Components from the mobile menu and expands crates by keyboar
   await expect(page.getByRole("heading", { name: "Components" })).toBeVisible();
   await expect(page.getByText("Page loaded")).toBeVisible();
 
+  const readiness = page.getByRole("region", {
+    name: "Architecture readiness",
+    exact: true,
+  });
+  const table = readiness.getByRole("table", {
+    name: "Readiness by architecture",
+    exact: true,
+  });
+  const aarch64 = table.getByRole("row").filter({
+    has: page.getByRole("rowheader", { name: "aarch64", exact: true }),
+  });
+  await expect(aarch64.getByText("No workers", { exact: true })).toBeVisible();
+  await expect(aarch64.getByRole("cell")).toHaveCount(2);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const root = document.documentElement;
+        return root.scrollWidth - root.clientWidth;
+      }),
+    )
+    .toBeLessThanOrEqual(0);
+
   const inventory = page.getByRole("region", { name: "Component inventory" });
   expect(
     await inventory.evaluate((el) => el.scrollWidth > el.clientWidth),
@@ -160,6 +193,7 @@ test("opens public Components from the mobile menu and expands crates by keyboar
   await expect(crate).toBeVisible();
   await summary.press("Space");
   await expect(crate).toBeHidden();
+  expect(workerStatusRequests).toEqual([]);
 });
 
 for (const [link, path, heading] of [
