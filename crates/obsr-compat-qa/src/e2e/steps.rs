@@ -57,6 +57,9 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
         "p2.rpm" => build_timeout
             .saturating_mul(4)
             .saturating_add(Duration::from_secs(5400)),
+        "p2.leap" => build_timeout
+            .saturating_mul(3)
+            .saturating_add(Duration::from_secs(5400)),
         "p2.clients" => Duration::from_secs(1800),
         "base.upload" | "debian.seed" | "alpine.seed" => Duration::from_secs(1800),
         "arch.seed" => Duration::from_secs(7200),
@@ -166,6 +169,10 @@ impl Run {
             "p2.rpm" => {
                 self.login_admin().await?;
                 self.p2_rpm().await
+            }
+            "p2.leap" => {
+                self.login_admin().await?;
+                self.p2_leap().await
             }
             "debian.projects" => self.debian_projects().await,
             "debian.seed" => self.debian_seed().await,
