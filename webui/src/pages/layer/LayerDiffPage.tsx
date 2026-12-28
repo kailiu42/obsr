@@ -208,6 +208,7 @@ function ChangeSummary({
       <VirtualTable
         label="Changed paths"
         data={changes}
+        minWidth="20rem"
         columns={[
           {
             header: "Path",
@@ -223,7 +224,11 @@ function ChangeSummary({
               </Link>
             ),
           },
-          { header: "Change", cell: ({ kind }) => changeLabels[kind] ?? kind },
+          {
+            header: "Change",
+            width: "11rem",
+            cell: ({ kind }) => changeLabels[kind] ?? kind,
+          },
         ]}
       />
     </>

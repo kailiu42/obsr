@@ -1,5 +1,83 @@
 import { AxeBuilder } from "@axe-core/playwright";
-import { expect, type Page, type TestInfo } from "@playwright/test";
+import {
+  expect,
+  type Locator,
+  type Page,
+  type TestInfo,
+} from "@playwright/test";
+
+export function readColumnLayout(table: Locator) {
+  return table.evaluate(async (element: HTMLTableElement) => {
+    await document.fonts.ready;
+    const scroller = element.parentElement!;
+    const bounds = (cell: Element) => {
+      const { x, width } = cell.getBoundingClientRect();
+      return { x, width };
+    };
+    const head = element.tHead!;
+    const rows = Array.from(element.tBodies).flatMap((body) =>
+      Array.from(body.rows).filter((row) =>
+        row.cells[0]?.matches('th[scope="row"]'),
+      ),
+    );
+    const rowName = (row: HTMLTableRowElement) =>
+      row.cells[0]!.textContent!.trim();
+    const headerBottom = head.getBoundingClientRect().bottom;
+    const visible = rows.filter((row) => {
+      const { top, bottom } = row.getBoundingClientRect();
+      return bottom > Math.max(0, headerBottom) && top < window.innerHeight;
+    });
+    return {
+      table: bounds(element),
+      headers: Array.from(head.rows[0]!.cells, bounds),
+      renderedRows: rows.map(rowName),
+      visibleRowNames: visible.map(rowName),
+      visibleRows: visible.map((row) => Array.from(row.cells, bounds)),
+      scrollLeft: scroller.scrollLeft,
+      viewportWidth: document.documentElement.clientWidth,
+      documentWidth: document.documentElement.scrollWidth,
+    };
+  });
+}
+
+type ColumnLayout = Awaited<ReturnType<typeof readColumnLayout>>;
+
+export async function expectStableColumns(
+  table: Locator,
+  baseline?: ColumnLayout,
+) {
+  const layout = await readColumnLayout(table);
+  expect(layout.visibleRows.length).toBeGreaterThan(0);
+  expect(layout.documentWidth).toBeLessThanOrEqual(layout.viewportWidth);
+  function expectAligned(columns: ColumnLayout["headers"]) {
+    expect(columns).toHaveLength(layout.headers.length);
+    for (const [index, column] of columns.entries()) {
+      const header = layout.headers[index]!;
+      expect(Math.abs(column.x - header.x)).toBeLessThan(1);
+      expect(Math.abs(column.width - header.width)).toBeLessThan(1);
+    }
+  }
+
+  if (baseline) {
+    expect(layout.scrollLeft).toBe(baseline.scrollLeft);
+    expectAligned(baseline.headers);
+  }
+  for (const row of layout.visibleRows) expectAligned(row);
+  // At a nonzero offset the sticky first column intentionally covers some of
+  // the scrolled content. Check the underlying tracks at the unscrolled edge.
+  if (layout.scrollLeft === 0) {
+    for (const [index, header] of layout.headers.entries()) {
+      const previous = layout.headers[index - 1];
+      const edge = previous ? previous.x + previous.width : layout.table.x;
+      expect(Math.abs(header.x - edge)).toBeLessThan(1);
+    }
+    const last = layout.headers.at(-1)!;
+    expect(
+      Math.abs(last.x + last.width - layout.table.x - layout.table.width),
+    ).toBeLessThan(1);
+  }
+  return layout;
+}
 
 const themes = ["light", "dark"] as const;
 const viewports = [

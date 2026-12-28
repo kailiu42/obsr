@@ -1,7 +1,12 @@
+import type { Locator } from "@playwright/test";
 import type { Schema } from "../src/api/client";
-import { matrix } from "../src/test/fixtures/p1";
+import { matrix, packageList } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
-import { computedColors } from "./support/visual";
+import {
+  computedColors,
+  expectStableColumns,
+  readColumnLayout,
+} from "./support/visual";
 
 const monitor = "/project/monitor/Factory";
 const log = "/package/live_build_log/Factory/hello/standard/x86_64";
@@ -9,6 +14,189 @@ const refreshedDetails = "nothing provides pkgconfig(liburing) needed by hello";
 const liveDetails = "nothing provides pkgconfig(libseccomp) needed by hello";
 const additionalDetails = "nothing provides pkgconfig(libcap) needed by hello";
 const panelName = "Build status details";
+
+const layoutPackages = Array.from({ length: 100 }, (_, index) => ({
+  name: `pkg-${String(index).padStart(3, "0")}${
+    index >= 24 && index < 38 ? `-${"component".repeat(13)}` : ""
+  }`,
+  title: index >= 42 && index < 56 ? "Localization".repeat(22) : "Tools",
+}));
+const layoutTargets: Schema["TargetEvent"][] = matrix.targets.map(
+  (target: Schema["TargetEvent"], index: number) =>
+    index === 3 ? { ...target, repository: "compatibility".repeat(5) } : target,
+);
+const layoutRows = layoutPackages.map(
+  ({ name }, index): Schema["ResultRow"] => ({
+    package: name,
+    codes: layoutTargets.map((_, column) =>
+      index === 0 && column === 0
+        ? "failed"
+        : index === 6 || (index >= 64 && index < 79)
+          ? "building"
+          : null,
+    ),
+    details:
+      index === 0 ? { "0": "The build failed to generate artifacts" } : {},
+  }),
+);
+const packagesUrl = "/project/show/Factory?pageSize=100";
+
+function scrollResultsWindow(table: Locator, fraction = 0) {
+  return table.evaluate((element, position) => {
+    const { top, height } = element.getBoundingClientRect();
+    window.scrollTo(0, scrollY + top - 120 + height * position);
+  }, fraction);
+}
+
+async function expectResultWindows(
+  table: Locator,
+  baseline: Awaited<ReturnType<typeof readColumnLayout>>,
+) {
+  let previous = baseline;
+  for (const fraction of [0.26, 0.52, 0.78, 0.52, 0.26, 0]) {
+    await scrollResultsWindow(table, fraction);
+    await expect
+      .poll(async () => {
+        const { renderedRows, visibleRows } = await readColumnLayout(table);
+        return (
+          visibleRows.length > 0 && renderedRows[0] !== previous.renderedRows[0]
+        );
+      })
+      .toBe(true);
+    previous = await expectStableColumns(table, baseline);
+    if (fraction === 0.52) {
+      expect(previous.renderedRows).not.toContain(baseline.renderedRows[0]);
+    }
+  }
+  expect(previous.renderedRows[0]).toBe(baseline.renderedRows[0]);
+}
+
+for (const width of [1280, 390]) {
+  for (const [tableName, url] of [
+    ["Packages", packagesUrl],
+    ["Build results", monitor],
+  ] as const) {
+    test(`${tableName} keeps its columns stable with multiple targets at ${width}px`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      if (tableName === "Packages") {
+        await page.route("**/Factory/packages?*", (route) =>
+          route.fulfill({
+            json: packageList(
+              new URL(route.request().url()).searchParams,
+              layoutPackages,
+            ),
+          }),
+        );
+      }
+      await page.route("**/results?*", (route) =>
+        route.fulfill({
+          json: { ...matrix, targets: layoutTargets, rows: layoutRows },
+        }),
+      );
+      await page.goto(url);
+      const table = page.getByRole("table", { name: tableName, exact: true });
+      await expect(table).toHaveAttribute("aria-rowcount", "101");
+      await expect(table.getByRole("columnheader")).toHaveCount(
+        tableName === "Packages" ? 3 : layoutTargets.length + 1,
+      );
+      await scrollResultsWindow(table);
+      const building = table.getByRole("row").filter({
+        has: page.getByRole("rowheader", { name: "pkg-006", exact: true }),
+      });
+      await expect(
+        building.getByRole("link", { name: /^building.*build log$/ }),
+      ).toHaveCount(layoutTargets.length);
+      await expectStableColumns(table);
+
+      const scroller = page.getByRole("region", {
+        name: tableName,
+        exact: true,
+      });
+      const narrow = width === 390;
+      if (narrow) await expect(scroller).toHaveAttribute("tabindex", "0");
+      const setHorizontalOffset = () =>
+        scroller.evaluate(
+          (element, left) => {
+            element.scrollLeft = left;
+          },
+          narrow ? 24 : 0,
+        );
+      await setHorizontalOffset();
+      const baseline = await expectStableColumns(table);
+      expect(baseline.scrollLeft).toBe(narrow ? 24 : 0);
+
+      const status = table.getByRole("button", {
+        name: /failed.*pkg-000.*build status details$/,
+      });
+      await status.press("Enter");
+      const panel = table.getByRole("region", { name: panelName, exact: true });
+      await expect(panel).toBeVisible();
+      const cell = table.locator(".build-inline-details-row").getByRole("cell");
+      await expect(cell).toHaveAttribute(
+        "colspan",
+        String(baseline.headers.length),
+      );
+      await setHorizontalOffset();
+      const expanded = await expectStableColumns(table, baseline);
+      const span = await cell.boundingBox();
+      expect(Math.abs(span!.x - expanded.table.x)).toBeLessThan(1);
+      expect(Math.abs(span!.width - expanded.table.width)).toBeLessThan(1);
+      await panel.getByRole("button", { name: "Close details" }).press("Enter");
+      await expect(panel).toHaveCount(0);
+      await scrollResultsWindow(table);
+      await setHorizontalOffset();
+      await expectStableColumns(table, baseline);
+      await expectResultWindows(table, baseline);
+    });
+  }
+
+  test(`Packages uses the whole table without Status at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.route("**/Factory/packages?*", (route) =>
+      route.fulfill({
+        json: packageList(
+          new URL(route.request().url()).searchParams,
+          layoutPackages,
+        ),
+      }),
+    );
+    let targetsAvailable = false;
+    await page.route("**/results?*", (route) =>
+      route.fulfill({
+        json: {
+          ...matrix,
+          targets: targetsAvailable ? layoutTargets : [],
+          rows: targetsAvailable ? layoutRows : [],
+        },
+      }),
+    );
+    await page.goto(packagesUrl);
+    await expect(page.getByText("No build targets configured.")).toBeVisible();
+    const table = page.getByRole("table", { name: "Packages" });
+    await expect(table.getByRole("columnheader")).toHaveText([
+      "Package",
+      "Title",
+    ]);
+    await scrollResultsWindow(table);
+    const baseline = await expectStableColumns(table);
+    await expectResultWindows(table, baseline);
+
+    targetsAvailable = true;
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect(table.getByRole("columnheader")).toHaveText([
+      "Package",
+      "Title",
+      "Status",
+    ]);
+    await scrollResultsWindow(table);
+    await expectStableColumns(table);
+  });
+}
 
 for (const [surface, url] of [
   ["Overview Packages", "/project/show/Factory"],

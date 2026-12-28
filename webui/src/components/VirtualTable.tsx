@@ -21,8 +21,9 @@ type DetailsWrapper = (content: ReactNode, open: boolean) => ReactNode;
 
 interface VirtualTableProps<T> {
   data: T[];
-  columns: { header: string; cell: (item: T) => ReactNode }[];
+  columns: { header: string; width?: string; cell: (item: T) => ReactNode }[];
   label: string;
+  minWidth?: string;
   expandable?: {
     getKey: (item: T) => string;
     expandedKey: string | null;
@@ -30,7 +31,7 @@ interface VirtualTableProps<T> {
   };
 }
 
-function useTableLayout() {
+function useTableLayout(minWidth: string | undefined) {
   const ref = useRef<HTMLTableElement>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
   const [scrollable, setScrollable] = useState(false);
@@ -70,7 +71,7 @@ function useTableLayout() {
       observer?.disconnect();
       window.removeEventListener("scroll", positionHeader);
     };
-  }, []);
+  }, [minWidth]);
 
   return { ref, scrollMargin, scrollable };
 }
@@ -79,10 +80,11 @@ export function VirtualTable<T>({
   data,
   columns,
   label,
+  minWidth,
   expandable,
 }: VirtualTableProps<T>) {
   const caption = useId();
-  const { ref, scrollMargin, scrollable } = useTableLayout();
+  const { ref, scrollMargin, scrollable } = useTableLayout(minWidth);
   const getKey = expandable?.getKey;
   const expandedKey = expandable?.expandedKey;
   const getItemKey = useCallback(
@@ -258,11 +260,17 @@ export function VirtualTable<T>({
     >
       <table
         ref={ref}
+        style={minWidth ? { minInlineSize: minWidth } : undefined}
         aria-rowcount={data.length + 1 + Number(expandedIndex >= 0)}
       >
         <caption className="tw:sr-only" id={caption}>
           {label}
         </caption>
+        <colgroup>
+          {definitions.map(({ id }, index) => (
+            <col key={id} style={{ width: columns[index]!.width }} />
+          ))}
+        </colgroup>
         <thead>
           {table.getHeaderGroups().map((group) => (
             <tr key={group.id} aria-rowindex={1}>

@@ -47,6 +47,7 @@ type PackageItem = Schema["SourceSummary"];
 const overview = "/project/show/$project";
 const getPackageKey = ({ name }: PackageItem) => packageDetailsKey(name);
 const ownsPackageRow = (key: string) => key.startsWith('["package",');
+const statusWidth = "min(16rem, 55cqi)";
 
 function Packages({
   project,
@@ -120,6 +121,7 @@ function Packages({
   const pages = [...new Set([1, page - 1, page, page + 1, lastPage])].filter(
     (number) => number >= 1 && number <= lastPage,
   );
+  const hasStatus = !!results?.targets.length;
   const columns = useMemo(
     () => [
       {
@@ -139,6 +141,7 @@ function Packages({
         ? [
             {
               header: "Status",
+              width: statusWidth,
               cell: ({ name }: PackageItem) => {
                 const index = results.rowIndex.get(name);
                 return (
@@ -208,6 +211,11 @@ function Packages({
           label="Packages"
           data={items}
           columns={columns}
+          minWidth={
+            hasStatus
+              ? `calc(min(20rem, 42cqi) + 10rem + ${statusWidth})`
+              : "22rem"
+          }
           expandable={
             results
               ? {

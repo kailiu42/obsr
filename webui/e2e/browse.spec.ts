@@ -1,6 +1,115 @@
+import type { Locator } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { files, packageList } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
+import { expectStableColumns } from "./support/visual";
+
+async function scrollBrowseTable(
+  table: Locator,
+  row: Locator,
+  edge: "start" | "end",
+) {
+  await expect(async () => {
+    await table.evaluate((node, edge) => {
+      const { top, bottom } = node.getBoundingClientRect();
+      window.scrollBy(
+        0,
+        edge === "start" ? top - 80 : bottom - window.innerHeight + 40,
+      );
+    }, edge);
+    await expect(row).toBeInViewport({ timeout: 500 });
+  }).toPass({ timeout: 5000 });
+}
+
+for (const width of [390, 1365]) {
+  test(`keeps Public Projects columns stable across virtual row swaps at ${width}px`, async ({
+    page,
+  }) => {
+    const items = Array.from({ length: 100 }, (_, index) => ({
+      name: `project-${index}${index >= 95 ? "-namespace".repeat(12) : ""}`,
+      title:
+        index >= 95
+          ? "A project title describing its distribution and package collection. ".repeat(
+              3,
+            )
+          : "Utilities",
+    }));
+    await page.route(
+      (url) => url.pathname === "/ui-api/v1/projects",
+      (route) =>
+        route.fulfill({
+          json: { items, next_cursor: null } satisfies Schema["ProjectPage"],
+        }),
+    );
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto("/project");
+    const table = page.getByRole("table", { name: "Public Projects" });
+    const first = table.getByRole("rowheader", {
+      name: items[0]!.name,
+      exact: true,
+    });
+    const last = table.getByRole("rowheader", {
+      name: items.at(-1)!.name,
+      exact: true,
+    });
+    await expect(first).toBeVisible();
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    await scrollBrowseTable(table, first, "start");
+    await table.evaluate((node) => {
+      node.parentElement!.scrollLeft = 24;
+    });
+    await expect(last).toHaveCount(0);
+    const baseline = await expectStableColumns(table);
+
+    await scrollBrowseTable(table, last, "end");
+    await expect(first).toHaveCount(0);
+    await expectStableColumns(table, baseline);
+
+    await scrollBrowseTable(table, first, "start");
+    await expect(last).toHaveCount(0);
+    await expectStableColumns(table, baseline);
+  });
+
+  test(`keeps nonvirtual Binaries columns stable while scrolling at ${width}px`, async ({
+    page,
+  }) => {
+    const target = "Factory/hello/standard/x86_64";
+    const binaries = Array.from({ length: 60 }, (_, index) => ({
+      filename: `hello-${index}${index === 59 ? "-debuginfo".repeat(18) : ""}.x86_64.rpm`,
+      size: index === 59 ? 123_456_789 : 512,
+      mtime: 1_700_000_000,
+    }));
+    await page.route(
+      "/ui-api/v1/projects/Factory/packages/hello/repositories/standard/x86_64/binaries",
+      (route) =>
+        route.fulfill({ json: binaries satisfies Schema["BuildBinary"][] }),
+    );
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(`/package/binaries/${target}`);
+    const table = page.getByRole("table", { name: "Build artifacts" });
+    const files = table.getByRole("rowheader");
+    const first = files.first();
+    const last = files.last();
+    await expect(files).toHaveCount(binaries.length);
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    await scrollBrowseTable(table, first, "start");
+    await expect(last).not.toBeInViewport();
+    await table.evaluate((node) => {
+      node.parentElement!.scrollLeft = 24;
+    });
+    const baseline = await expectStableColumns(table);
+
+    await scrollBrowseTable(table, last, "end");
+    await expect(first).not.toBeInViewport();
+    await expect(files).toHaveCount(binaries.length);
+    await expect(last).toHaveText(binaries.at(-1)!.filename);
+    await expectStableColumns(table, baseline);
+
+    await scrollBrowseTable(table, first, "start");
+    await expect(last).not.toBeInViewport();
+    await expectStableColumns(table, baseline);
+  });
+}
 
 test("opens project creation by keyboard and restores the visibility override and trigger on Escape", async ({
   page,

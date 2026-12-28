@@ -194,6 +194,7 @@ function LayerTree({
           <VirtualTable
             label="Layer files"
             data={tree.data.entries}
+            minWidth="24rem"
             columns={[
               {
                 header: "Name",
@@ -216,9 +217,14 @@ function LayerTree({
                   );
                 },
               },
-              { header: "Type", cell: ({ kind }) => kinds[kind] },
+              {
+                header: "Type",
+                width: "8rem",
+                cell: ({ kind }) => kinds[kind],
+              },
               {
                 header: "Bytes",
+                width: "8rem",
                 cell: (item) =>
                   "size" in item ? bytes.format(item.size) : "—",
               },
