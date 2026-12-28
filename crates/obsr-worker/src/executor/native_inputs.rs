@@ -31,7 +31,12 @@ use super::{
 use crate::{
     cache::{digest_eq, digest_reader},
     inputs::{PreparedInputs, SOURCES},
-    project_certificate::{FILE_NAME as PROJECT_CERTIFICATE_NAME, source_name_conflicts},
+    project_certificate::{
+        FILE_NAME as PROJECT_CERTIFICATE_NAME, source_name_conflicts as certificate_name_conflicts,
+    },
+    project_public_key::{
+        FILE_NAME as PROJECT_PUBLIC_KEY_NAME, source_name_conflicts as public_key_name_conflicts,
+    },
 };
 
 const SECTOR: u64 = 512;
@@ -108,21 +113,44 @@ pub(crate) fn build(
         .config
         .as_deref()
         .context("missing expanded project configuration")?;
-    let certificate = if prepared.recipe.needs_project_certificate {
+    let mut project_sources = [None; 2];
+    for ((role, name, conflicts, needed, bytes), entry) in [
+        (
+            "project certificate",
+            PROJECT_CERTIFICATE_NAME,
+            certificate_name_conflicts as fn(&str) -> bool,
+            prepared.recipe.needs_project_certificate,
+            prepared
+                .project_certificate
+                .as_ref()
+                .map(|cert| cert.as_bytes()),
+        ),
+        (
+            "project public key",
+            PROJECT_PUBLIC_KEY_NAME,
+            public_key_name_conflicts,
+            prepared.recipe.needs_project_public_key,
+            prepared
+                .project_public_key
+                .as_ref()
+                .map(|key| key.as_bytes()),
+        ),
+    ]
+    .into_iter()
+    .zip(&mut project_sources)
+    {
+        if !needed {
+            continue;
+        }
         ensure!(
-            format == v1::RecipeFormat::Rpm,
-            "only native RPM supports project certificate requests"
+            format == v1::RecipeFormat::Rpm && profile.isolation == v1::IsolationClass::Kvm,
+            "native runner does not support {role} requests for this build"
         );
-        let certificate = prepared
-            .project_certificate
-            .as_ref()
-            .context("required native project certificate is missing")?;
-        check_certificate_name(root, prepared)?;
-        Some(certificate.as_bytes())
-    } else {
-        None
-    };
-    let source_count = prepared.sources.len() + usize::from(certificate.is_some());
+        let bytes = bytes.with_context(|| format!("required native {role} is missing"))?;
+        check_project_source_name(root, prepared, role, name, conflicts)?;
+        *entry = Some((name, bytes));
+    }
+    let source_count = prepared.sources.len() + project_sources.iter().flatten().count();
     let object_count = source_count
         .saturating_add(prepared.dependencies.len())
         .saturating_add(1);
@@ -150,7 +178,12 @@ pub(crate) fn build(
         .iter()
         .map(|source| source.size)
         .chain(prepared.package_pins.values().map(|(size, _)| *size))
-        .chain(certificate.map(|bytes| bytes.len() as u64))
+        .chain(
+            project_sources
+                .iter()
+                .flatten()
+                .map(|(_, bytes)| bytes.len() as u64),
+        )
         .try_fold(expanded_config.len() as u64, u64::checked_add)
         .context("native input size overflows")?;
     pack.check_size(input_size)?;
@@ -170,18 +203,17 @@ pub(crate) fn build(
     }
     let packed_recipe = packed_recipe.context("native recipe is missing")?;
     ensure!(
-        !packed_recipe.needs_project_certificate
-            || (format == v1::RecipeFormat::Rpm && profile.isolation == v1::IsolationClass::Kvm),
-        "native runner does not support project certificate requests for this build"
-    );
-    ensure!(
         packed_recipe.needs_project_certificate == prepared.recipe.needs_project_certificate,
         "native recipe project certificate requirement changed"
     );
-    if let Some(bytes) = certificate {
+    ensure!(
+        packed_recipe.needs_project_public_key == prepared.recipe.needs_project_public_key,
+        "native recipe project public key requirement changed"
+    );
+    for (name, bytes) in project_sources.into_iter().flatten() {
         sources.push(v1::Source {
             object_id: pack.bytes(bytes)?,
-            name: PROJECT_CERTIFICATE_NAME.to_owned(),
+            name: name.to_owned(),
             md5: Some(Md5::digest(bytes).to_vec()),
             // Distinguish the worker-supplied file from the pinned OBS source listing.
             origin: Some(v1::InputOrigin {
@@ -256,21 +288,25 @@ pub(crate) fn build(
     })
 }
 
-fn check_certificate_name(root: &Path, prepared: &PreparedInputs) -> Result<()> {
+fn check_project_source_name(
+    root: &Path,
+    prepared: &PreparedInputs,
+    role: &str,
+    name: &str,
+    conflicts: fn(&str) -> bool,
+) -> Result<()> {
     ensure!(
         !prepared
             .sources
             .iter()
-            .any(|source| source_name_conflicts(&source.name)),
-        "native source conflicts with reserved project certificate {PROJECT_CERTIFICATE_NAME}"
+            .any(|source| conflicts(&source.name)),
+        "native source conflicts with reserved {role} {name}"
     );
-    let path = root.join(SOURCES).join(PROJECT_CERTIFICATE_NAME);
+    let path = root.join(SOURCES).join(name);
     match fs::symlink_metadata(path) {
-        Ok(_) => bail!(
-            "native source conflicts with reserved project certificate {PROJECT_CERTIFICATE_NAME}"
-        ),
+        Ok(_) => bail!("native source conflicts with reserved {role} {name}"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("checking native project certificate source path"),
+        Err(error) => Err(error).with_context(|| format!("checking native {role} source path")),
     }
 }
 

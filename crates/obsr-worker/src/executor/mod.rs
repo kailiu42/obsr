@@ -145,6 +145,23 @@ impl Executor for ObsBuildExecutor {
                 Err(error) => return Err(error).context("writing _projectcert.crt"),
             }
         }
+        if let Some(key) = &inputs.project_public_key {
+            if *stop.borrow() != CancelMode::Unspecified {
+                return failed(
+                    root,
+                    &anyhow::anyhow!("job cancelled before public key injection"),
+                )
+                .await;
+            }
+            match key.write_new(&sources).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return failed(root, &anyhow::anyhow!("source file collides with _pubkey"))
+                        .await;
+                }
+                Err(error) => return Err(error).context("writing _pubkey"),
+            }
+        }
         if exposes_binary_archives {
             inputs::isolate_packages(&inputs.packages)
                 .await

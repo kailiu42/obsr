@@ -422,6 +422,12 @@ async fn worker_build_checks_project_certificate_from_tls_gateway() -> Result<()
 
 #[tokio::test]
 #[ignore = "requires obs-build KVM, a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
+async fn worker_build_checks_project_public_key_from_tls_gateway() -> Result<()> {
+    support::check_native_project_public_key(&host_boot_plan()?).await
+}
+
+#[tokio::test]
+#[ignore = "requires obs-build KVM, a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
 async fn worker_compare_rpm_publishes_only_obs_build() -> Result<()> {
     support::check_rpm_compare(&host_boot_plan()?).await
 }

@@ -28,12 +28,16 @@ const PROJECT_CERTIFICATE: &[u8] = include_bytes!("../fixtures/project-certifica
 const CERTIFICATE_SPEC: &str = include_str!("../fixtures/native-project-certificate.spec");
 const CERTIFICATE_PACKAGE: &str = "obsr-native-project-certificate";
 const CERTIFICATE_FILENAME: &str = "obsr-native-project-certificate.spec";
+const PUBLIC_KEY_SPEC: &str = include_str!("../fixtures/native-project-public-key.spec");
+const PUBLIC_KEY_PACKAGE: &str = "obsr-native-project-public-key";
+const PUBLIC_KEY_FILENAME: &str = "obsr-native-project-public-key.spec";
 const PATCH_PACKAGE: &str = "patch";
 const PATCH_SPEC: &str = "patch.spec";
 const PATCH_TESTS: &[&str] = &["# TOTAL: 45", "# FAIL:  0"];
 const PROJECT: &str = "openSUSE:Leap:16.0";
 const REPOSITORY: &str = "standard";
 const CERT_CHECKED: &str = "obsr-native-project-certificate-verified";
+const PUBLIC_KEY_CHECKED: &str = "obsr-native-project-public-key-verified";
 const OBS_BUILD: &str = "/usr/bin/build";
 const BUILD_CONFIG: &str = "Type: spec";
 const MIB: u64 = 1024 * 1024;
@@ -62,9 +66,32 @@ pub(super) async fn check_native_project_certificate(bundle: &BootPlan) -> Resul
             spec: CERTIFICATE_FILENAME,
             sources,
             certificate: Some(PROJECT_CERTIFICATE),
+            public_key: None,
             version_release: "1-1",
             baseline: &hex_sha256(sources[0].1),
             recipe_log: &[CERT_CHECKED],
+        },
+    )
+    .await
+}
+
+pub(super) async fn check_native_project_public_key(bundle: &BootPlan) -> Result<()> {
+    static RECIPE: OnceLock<String> = OnceLock::new();
+    static SOURCES: OnceLock<[SourceView; 1]> = OnceLock::new();
+    let key = project_public_key_armor();
+    let recipe = RECIPE.get_or_init(|| PUBLIC_KEY_SPEC.replace("@SHA256@", &hex_sha256(key)));
+    check_compare(
+        bundle,
+        CompareCase {
+            package: PUBLIC_KEY_PACKAGE,
+            job: 43,
+            spec: PUBLIC_KEY_FILENAME,
+            sources: SOURCES.get_or_init(|| [(PUBLIC_KEY_FILENAME, recipe.as_bytes())]),
+            certificate: None,
+            public_key: Some(key),
+            version_release: "1-1",
+            baseline: &hex_sha256(recipe.as_bytes()),
+            recipe_log: &[PUBLIC_KEY_CHECKED],
         },
     )
     .await
@@ -80,6 +107,7 @@ pub(super) async fn check_rpm_compare(bundle: &BootPlan) -> Result<()> {
             spec: PATCH_SPEC,
             sources,
             certificate: None,
+            public_key: None,
             version_release: &version_release,
             baseline,
             recipe_log: PATCH_TESTS,
@@ -96,6 +124,7 @@ struct CompareCase<'a> {
     spec: &'a str,
     sources: &'static [SourceView],
     certificate: Option<&'a [u8]>,
+    public_key: Option<&'a [u8]>,
     version_release: &'a str,
     baseline: &'a str,
     recipe_log: &'a [&'a str],
@@ -109,6 +138,7 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
         spec,
         sources,
         certificate,
+        public_key,
         version_release,
         baseline,
         recipe_log,
@@ -158,10 +188,19 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
         jobs: 1,
         cpu_limit_millis: 1_000,
     };
-    let (mut worker, group) =
-        native_worker(bundle, ReplayInputs { sources, binaries }, &grant, baseline).await?;
+    let (mut worker, group) = native_worker(
+        bundle,
+        ReplayInputs { sources, binaries },
+        &grant,
+        baseline,
+        public_key.is_some(),
+    )
+    .await?;
     if let Some(pem) = certificate {
         worker.gateway.project_certificate(pem.to_vec());
+    }
+    if let Some(key) = public_key {
+        worker.gateway.project_public_key(key.to_vec());
     }
     worker.storage.require_lease(LEASE);
     // The host-managed guest startup probe has its own 30-second deadline.
@@ -221,6 +260,18 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
         ensure!(
             requests.is_empty(),
             "unexpected certificate lookup: {requests:?}"
+        );
+    }
+    let requests = worker.gateway.public_key_requests();
+    if public_key.is_some() {
+        ensure!(
+            requests == [(job, 1, session.access_generation, LEASE)],
+            "expected one project public key lookup for both builds: {requests:?}"
+        );
+    } else {
+        ensure!(
+            requests.is_empty(),
+            "unexpected public key lookup: {requests:?}"
         );
     }
     let mut artifacts = vec![
@@ -538,6 +589,7 @@ async fn native_worker(
     replay: ReplayInputs,
     grant: &ResourceGrant,
     baseline: &str,
+    public_key_service: bool,
 ) -> Result<(Worker, String)> {
     ensure!(
         rustix::process::geteuid().is_root() && Path::new(OBS_BUILD).is_file(),
@@ -553,9 +605,16 @@ async fn native_worker(
     let pki = Pki::new();
     let storage = StoreServer::start(&pki, Some(replay)).await;
     let idp = Idp::start(&pki, 1_800).await;
-    let gateway =
-        GatewayServer::start_with_project_certificate(&pki, idp.credentials.clone(), &storage)
-            .await;
+    let gateway = GatewayServer::start_with_project_inputs(
+        &pki,
+        idp.credentials.clone(),
+        &storage,
+        ProjectServices {
+            certificate: true,
+            public_key: public_key_service,
+        },
+    )
+    .await;
     let root = tempfile::tempdir()?;
     let ca = root.path().join("ca.pem");
     let cert = root.path().join("client.pem");

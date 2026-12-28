@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use obsr_proto::{
-    MAX_PROJECT_CERTIFICATE_PEM_BYTES,
+    MAX_PROJECT_CERTIFICATE_PEM_BYTES, MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES,
     builder::{MAX_FRAME_BYTES, v1},
     dataplane::validate_result_name,
 };
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::{
     Bootstrap, Budget, ValidationError, checked_span,
     limits::validate_budget,
-    manifest::{is_project_certificate, verify_source_manifest},
+    manifest::{ProjectMaterial, has_project_material_origin, verify_source_manifest},
     order,
 };
 
@@ -282,8 +282,14 @@ fn validate_start(
         }
         (Vec::new(), None)
     } else {
-        let (sources, recipe_index) =
-            validate_sources(inputs, &spec.recipe, format, local, &objects)?;
+        let (sources, recipe_index) = validate_sources(
+            inputs,
+            &spec.recipe,
+            format,
+            profile.isolation,
+            local,
+            &objects,
+        )?;
         (sources, Some(recipe_index))
     };
     verify_source_manifest(inputs)?;
@@ -505,6 +511,7 @@ fn validate_sources(
     inputs: &v1::BuildInputs,
     recipe: &str,
     format: v1::RecipeFormat,
+    isolation: v1::IsolationClass,
     local: bool,
     objects: &HashMap<u64, &v1::Blob>,
 ) -> Result<(Vec<ValidatedSource>, usize), ValidationError> {
@@ -528,14 +535,36 @@ fn validate_sources(
             .map(<[u8; 16]>::try_from)
             .transpose()
             .map_err(|_| ValidationError::Invalid("source file MD5"))?;
-        if is_project_certificate(source) {
-            if format != v1::RecipeFormat::Rpm {
-                return Err(ValidationError::Unsupported("non-RPM project certificate"));
+        if let Some(material) = ProjectMaterial::for_name(name)
+            && has_project_material_origin(source)
+        {
+            if source.name != name {
+                return Err(ValidationError::Invalid("project material filename alias"));
             }
-            if md5.is_none()
-                || !(1..=MAX_PROJECT_CERTIFICATE_PEM_BYTES as u64).contains(&blob.size_bytes)
-            {
-                return Err(ValidationError::Invalid("project certificate object"));
+            let (max_bytes, invalid) = match material {
+                ProjectMaterial::Certificate => {
+                    if format != v1::RecipeFormat::Rpm {
+                        return Err(ValidationError::Unsupported("non-RPM project certificate"));
+                    }
+                    (
+                        MAX_PROJECT_CERTIFICATE_PEM_BYTES,
+                        "project certificate object",
+                    )
+                }
+                ProjectMaterial::PublicKey => {
+                    if format != v1::RecipeFormat::Rpm || isolation != v1::IsolationClass::Kvm {
+                        return Err(ValidationError::Unsupported(
+                            "non-KVM RPM project public key",
+                        ));
+                    }
+                    (
+                        MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES,
+                        "project public key object",
+                    )
+                }
+            };
+            if md5.is_none() || !(1..=max_bytes as u64).contains(&blob.size_bytes) {
+                return Err(ValidationError::Invalid(invalid));
             }
         }
         if source.name == recipe {

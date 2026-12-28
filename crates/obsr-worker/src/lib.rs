@@ -17,6 +17,7 @@ mod kube;
 mod logs;
 pub mod pod;
 mod project_certificate;
+mod project_public_key;
 mod resources;
 mod rollout;
 mod session;

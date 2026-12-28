@@ -6,14 +6,16 @@ use obsr_proto::capability::CAPABILITY_METADATA_KEY;
 use obsr_proto::worker::v1::project_certificate_server::{
     ProjectCertificate, ProjectCertificateServer,
 };
+use obsr_proto::worker::v1::project_public_key_server::{ProjectPublicKey, ProjectPublicKeyServer};
 use obsr_proto::worker::v1::session_request::Message as FromWorker;
 use obsr_proto::worker::v1::session_response::Message as ToWorker;
 use obsr_proto::worker::v1::worker_gateway_server::{WorkerGateway, WorkerGatewayServer};
 use obsr_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
     CommitResultStatus, Heartbeat, Hello, JobFinished, JobStarted, ProjectCertificateGetRequest,
-    ProjectCertificateGetResponse, Ready, ResolveInputsRequest, ResolveInputsResponse,
-    SessionRequest, SessionResponse, StreamLogRequest, StreamLogResponse, Welcome,
+    ProjectCertificateGetResponse, ProjectPublicKeyGetRequest, ProjectPublicKeyGetResponse, Ready,
+    ResolveInputsRequest, ResolveInputsResponse, SessionRequest, SessionResponse, StreamLogRequest,
+    StreamLogResponse, Welcome,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -171,14 +173,22 @@ pub(crate) enum CommitReply {
     },
 }
 
-type CertificateResult = Result<Vec<u8>, Status>;
+type ProjectInputResult = Result<Vec<u8>, Status>;
 
-pub(crate) enum CertificateReply {
-    Immediate(CertificateResult),
+pub(crate) enum ProjectInputReply {
+    Immediate(ProjectInputResult),
     Held {
         entered: oneshot::Sender<()>,
-        reply: oneshot::Receiver<CertificateResult>,
+        reply: oneshot::Receiver<ProjectInputResult>,
     },
+}
+
+pub(crate) use ProjectInputReply as CertificateReply;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ProjectServices {
+    pub(crate) certificate: bool,
+    pub(crate) public_key: bool,
 }
 
 pub(crate) enum ResolveReply {
@@ -203,10 +213,16 @@ enum Observation {
 }
 
 #[derive(Default)]
+struct ProjectInputJournal {
+    replies: VecDeque<ProjectInputReply>,
+    requests: Vec<(u64, u32, u64, u64)>,
+}
+
+#[derive(Default)]
 struct Journal {
     commits: VecDeque<CommitReply>,
-    certificate_replies: VecDeque<CertificateReply>,
-    certificate_requests: Vec<(u64, u32, u64, u64)>,
+    certificate: ProjectInputJournal,
+    public_key: ProjectInputJournal,
     resolve_replies: VecDeque<ResolveReply>,
     resolve_requests: Vec<(u64, u32, u64, u64)>,
     sequence: Vec<Observation>,
@@ -238,7 +254,7 @@ pub(crate) struct GatewayServer {
 
 impl GatewayServer {
     pub(super) async fn start(pki: &Pki, idp: Credentials, store: &StoreServer) -> Self {
-        Self::start_inner(pki, idp, store, false).await
+        Self::start_with_project_inputs(pki, idp, store, ProjectServices::default()).await
     }
 
     pub(super) async fn start_with_project_certificate(
@@ -246,14 +262,23 @@ impl GatewayServer {
         idp: Credentials,
         store: &StoreServer,
     ) -> Self {
-        Self::start_inner(pki, idp, store, true).await
+        Self::start_with_project_inputs(
+            pki,
+            idp,
+            store,
+            ProjectServices {
+                certificate: true,
+                public_key: false,
+            },
+        )
+        .await
     }
 
-    async fn start_inner(
+    pub(super) async fn start_with_project_inputs(
         pki: &Pki,
         idp: Credentials,
         store: &StoreServer,
-        project_certificate: bool,
+        services: ProjectServices,
     ) -> Self {
         let (listener, address) = tls::bind().await;
         let (sessions, rx) = mpsc::unbounded_channel();
@@ -273,7 +298,14 @@ impl GatewayServer {
                 .tls_config(tls)
                 .expect("configure gRPC mTLS")
                 .add_optional_service(
-                    project_certificate.then(|| ProjectCertificateServer::new(gateway.clone())),
+                    services
+                        .certificate
+                        .then(|| ProjectCertificateServer::new(gateway.clone())),
+                )
+                .add_optional_service(
+                    services
+                        .public_key
+                        .then(|| ProjectPublicKeyServer::new(gateway.clone())),
                 )
                 .add_service(WorkerGatewayServer::new(gateway))
                 .serve_with_incoming(TcpListenerStream::new(listener))
@@ -317,7 +349,8 @@ impl GatewayServer {
         self.journal
             .lock()
             .expect("gateway journal")
-            .certificate_replies
+            .certificate
+            .replies
             .extend(replies);
     }
 
@@ -325,7 +358,30 @@ impl GatewayServer {
         self.journal
             .lock()
             .expect("gateway journal")
-            .certificate_requests
+            .certificate
+            .requests
+            .clone()
+    }
+
+    pub(crate) fn project_public_key(&self, armor: Vec<u8>) {
+        self.script_public_key([ProjectInputReply::Immediate(Ok(armor))]);
+    }
+
+    pub(crate) fn script_public_key(&self, replies: impl IntoIterator<Item = ProjectInputReply>) {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .public_key
+            .replies
+            .extend(replies);
+    }
+
+    pub(crate) fn public_key_requests(&self) -> Vec<(u64, u32, u64, u64)> {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .public_key
+            .requests
             .clone()
     }
 
@@ -439,6 +495,32 @@ impl Gateway {
         (id.parse::<u64>().ok()? == job && cap == capability(job, generation))
             .then_some((access, generation))
     }
+
+    async fn project_input<T>(
+        &self,
+        request: &Request<T>,
+        job: u64,
+        attempt: u32,
+        select: fn(&mut Journal) -> &mut ProjectInputJournal,
+    ) -> ProjectInputResult {
+        let (access, capability) = self
+            .authorize_job(request, job)
+            .ok_or_else(|| Status::unauthenticated("invalid project input credentials"))?;
+        let reply = {
+            let mut journal = self.journal.lock().expect("gateway journal");
+            let input = select(&mut journal);
+            input.requests.push((job, attempt, access, capability));
+            input.replies.pop_front()
+        };
+        match reply {
+            Some(ProjectInputReply::Immediate(result)) => result,
+            Some(ProjectInputReply::Held { entered, reply }) => {
+                entered.send(()).expect("observe pending project input RPC");
+                reply.await.expect("release pending project input RPC")
+            }
+            None => Err(Status::internal("unscripted project input request")),
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -447,28 +529,30 @@ impl ProjectCertificate for Gateway {
         &self,
         request: Request<ProjectCertificateGetRequest>,
     ) -> Result<Response<ProjectCertificateGetResponse>, Status> {
-        let job = request.get_ref().job_id;
-        let attempt = request.get_ref().attempt;
-        let (access, capability) = self
-            .authorize_job(&request, job)
-            .ok_or_else(|| Status::unauthenticated("invalid project certificate credentials"))?;
-        let reply = {
-            let mut journal = self.journal.lock().expect("gateway journal");
-            journal
-                .certificate_requests
-                .push((job, attempt, access, capability));
-            journal.certificate_replies.pop_front()
-        };
-        let certificate_pem = match reply {
-            Some(CertificateReply::Immediate(result)) => result?,
-            Some(CertificateReply::Held { entered, reply }) => {
-                entered.send(()).expect("observe pending certificate RPC");
-                reply.await.expect("release pending certificate RPC")?
-            }
-            None => return Err(Status::internal("unscripted project certificate request")),
-        };
+        let input = request.get_ref();
+        let certificate_pem = self
+            .project_input(&request, input.job_id, input.attempt, |j| {
+                &mut j.certificate
+            })
+            .await?;
         Ok(Response::new(ProjectCertificateGetResponse {
             certificate_pem,
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl ProjectPublicKey for Gateway {
+    async fn get(
+        &self,
+        request: Request<ProjectPublicKeyGetRequest>,
+    ) -> Result<Response<ProjectPublicKeyGetResponse>, Status> {
+        let input = request.get_ref();
+        let public_key_armored = self
+            .project_input(&request, input.job_id, input.attempt, |j| &mut j.public_key)
+            .await?;
+        Ok(Response::new(ProjectPublicKeyGetResponse {
+            public_key_armored,
         }))
     }
 }

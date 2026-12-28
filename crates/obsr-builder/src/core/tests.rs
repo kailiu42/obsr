@@ -2,7 +2,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use obsr_proto::builder::{CodecError, MAX_CHUNK_BYTES, MAX_FRAME_BYTES, v1};
+use obsr_proto::{
+    MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES,
+    builder::{CodecError, MAX_CHUNK_BYTES, MAX_FRAME_BYTES, v1},
+};
 use proptest::prelude::*;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -241,43 +244,117 @@ fn local_build_cannot_claim_internal_provenance() {
     ));
 }
 
-#[test]
-fn worker_certificate_preserves_the_pinned_source_manifest() {
+fn project_material_spec(names: &[&str]) -> (v1::BuildSpec, TrustedProfile) {
     use md5::Md5;
 
     let mut spec = spec();
-    let inputs = spec.inputs.as_mut().unwrap();
-    let files = &mut inputs.sources.as_mut().unwrap().entries;
-    files[0].md5 = Some(vec![0; 16]);
-    let pin = hex::encode(Md5::digest(
-        b"00000000000000000000000000000000  demo.spec\n",
-    ));
-    inputs.verifymd5 = Some(pin);
-    files.push(v1::Source {
-        object_id: 2,
-        name: "_projectcert.crt".into(),
-        md5: Some(vec![1; 16]),
-        origin: Some(v1::InputOrigin {
-            kind: v1::InputOriginKind::InternalObs as i32,
-            ..Default::default()
-        }),
-    });
-    inputs.objects.push(object(2));
-    assert!(matches!(
-        validate_spec(&spec),
-        Err(ValidationError::Invalid(_))
-    ));
+    let mut profile = profile();
+    profile.isolation = v1::IsolationClass::Kvm;
+    spec.profile.as_mut().unwrap().isolation = profile.isolation.into();
     spec.identity = Some(v1::build_spec::Identity::Server(v1::ServerIdentity {
         job_id: 7,
         attempt: 1,
         lease_generation: 1,
         lane: v1::BuildLane::Primary as i32,
     }));
-    let validated = validate_spec(&spec).unwrap();
-    assert_eq!(validated.sources()[1].name, "_projectcert.crt");
-    assert_eq!(validated.sources()[1].md5, Some([1; 16]));
+    let inputs = spec.inputs.as_mut().unwrap();
+    let files = &mut inputs.sources.as_mut().unwrap().entries;
+    files[0].md5 = Some(vec![0; 16]);
+    inputs.verifymd5 = Some(hex::encode(Md5::digest(
+        b"00000000000000000000000000000000  demo.spec\n",
+    )));
+    for name in names {
+        let object_id = inputs.objects.len() as u64 + 1;
+        files.push(v1::Source {
+            object_id,
+            name: (*name).into(),
+            md5: Some(vec![1; 16]),
+            origin: Some(v1::InputOrigin {
+                kind: v1::InputOriginKind::InternalObs as i32,
+                ..Default::default()
+            }),
+        });
+        inputs.objects.push(object(object_id));
+    }
+    (spec, profile)
+}
 
-    let entries = &mut spec
+#[test]
+fn only_exact_worker_project_material_is_excluded_from_the_pinned_source_manifest() {
+    use md5::Md5;
+
+    let names = ["_projectcert.crt", "_pubkey"];
+    let (spec, profile) = project_material_spec(&names);
+    let validate_material =
+        |spec: &v1::BuildSpec| validate(&start(spec.encode_to_vec()), RUN, &profile, 32);
+    let validated = validate_material(&spec).unwrap();
+    for (source, name) in validated.sources()[1..].iter().zip(names) {
+        assert_eq!(source.name, name);
+        assert_eq!(source.md5, Some([1; 16]));
+    }
+
+    let mut local = spec.clone();
+    local.identity = Some(v1::build_spec::Identity::Local(v1::LocalIdentity {
+        local_id: "local-build-1".into(),
+    }));
+    assert!(matches!(
+        validate_material(&local),
+        Err(ValidationError::Invalid(
+            "local input claims internal OBS origin"
+        ))
+    ));
+
+    for (index, name) in names.into_iter().enumerate() {
+        for origin in [
+            None,
+            Some(v1::InputOrigin {
+                kind: v1::InputOriginKind::InternalObs.into(),
+                project: Some("tracked".into()),
+                ..Default::default()
+            }),
+        ] {
+            let mut tracked = spec.clone();
+            tracked
+                .inputs
+                .as_mut()
+                .unwrap()
+                .sources
+                .as_mut()
+                .unwrap()
+                .entries[index + 1]
+                .origin = origin;
+            assert!(matches!(
+                validate_material(&tracked),
+                Err(ValidationError::SourceManifest)
+            ));
+            let listing = format!(
+                "01010101010101010101010101010101  {name}\n00000000000000000000000000000000  demo.spec\n"
+            );
+            tracked.inputs.as_mut().unwrap().verifymd5 = Some(hex::encode(Md5::digest(listing)));
+            assert!(validate_material(&tracked).is_ok());
+        }
+    }
+}
+
+#[test]
+fn worker_key_requires_an_exact_noncolliding_name_and_a_pinned_bounded_kvm_rpm_object() {
+    let (mut spec, mut profile) = project_material_spec(&["_pubkey"]);
+    let validate_key = |spec: &v1::BuildSpec, profile: &TrustedProfile| {
+        validate(
+            &start(spec.encode_to_vec()),
+            RUN,
+            profile,
+            MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES as u64 + 2,
+        )
+    };
+    let inputs = spec.inputs.as_mut().unwrap();
+    let key = &mut inputs.sources.as_mut().unwrap().entries[1];
+    key.name = "_service:gen:_pubkey".into();
+    assert!(matches!(
+        validate_key(&spec, &profile),
+        Err(ValidationError::Invalid("project material filename alias"))
+    ));
+    let sources = &mut spec
         .inputs
         .as_mut()
         .unwrap()
@@ -285,10 +362,80 @@ fn worker_certificate_preserves_the_pinned_source_manifest() {
         .as_mut()
         .unwrap()
         .entries;
-    entries[1].origin = None;
+    sources[1].name = "_pubkey".into();
+    sources.push(v1::Source {
+        object_id: 3,
+        name: "_service:gen:_pubkey".into(),
+        ..Default::default()
+    });
+    spec.inputs.as_mut().unwrap().objects.push(object(3));
     assert!(matches!(
-        validate_spec(&spec),
-        Err(ValidationError::SourceManifest)
+        validate_key(&spec, &profile),
+        Err(ValidationError::Duplicate("materialized source name"))
+    ));
+    let inputs = spec.inputs.as_mut().unwrap();
+    inputs.sources.as_mut().unwrap().entries.pop();
+    inputs.objects.pop();
+    let key = &mut inputs.sources.as_mut().unwrap().entries[1];
+    key.md5 = None;
+    assert!(matches!(
+        validate_key(&spec, &profile),
+        Err(ValidationError::Invalid("project public key object"))
+    ));
+    let inputs = spec.inputs.as_mut().unwrap();
+    inputs.sources.as_mut().unwrap().entries[1].md5 = Some(vec![1; 16]);
+    inputs.objects.pop();
+    assert!(matches!(
+        validate_key(&spec, &profile),
+        Err(ValidationError::Reference("source"))
+    ));
+    spec.inputs.as_mut().unwrap().objects.push(object(2));
+    let max = MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES as u64;
+    for (size, accepted) in [(0, false), (max + 1, false), (max, true)] {
+        spec.inputs.as_mut().unwrap().objects[1].size_bytes = size;
+        let result = validate_key(&spec, &profile);
+        if accepted {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert!(matches!(
+                result,
+                Err(ValidationError::Invalid("project public key object"))
+            ));
+        }
+    }
+
+    spec.format = v1::RecipeFormat::Debian.into();
+    spec.recipe = "demo.dsc".into();
+    let inputs = spec.inputs.as_mut().unwrap();
+    inputs.verifymd5 = None;
+    inputs.sources.as_mut().unwrap().entries[0]
+        .name
+        .clone_from(&spec.recipe);
+    assert!(matches!(
+        validate_key(&spec, &profile),
+        Err(ValidationError::Unsupported(
+            "non-KVM RPM project public key"
+        ))
+    ));
+
+    spec.format = v1::RecipeFormat::Rpm.into();
+    spec.recipe = "demo.spec".into();
+    spec.inputs
+        .as_mut()
+        .unwrap()
+        .sources
+        .as_mut()
+        .unwrap()
+        .entries[0]
+        .name
+        .clone_from(&spec.recipe);
+    profile.isolation = v1::IsolationClass::Container;
+    spec.profile.as_mut().unwrap().isolation = profile.isolation.into();
+    assert!(matches!(
+        validate_key(&spec, &profile),
+        Err(ValidationError::Unsupported(
+            "non-KVM RPM project public key"
+        ))
     ));
 }
 

@@ -86,7 +86,7 @@ moka = { version = "0.12", features = ["future"] }
 # Offline OpenPGP import calculates CRT exponents before passing the key to AWS-LC.
 num-bigint-dig = { version = "0.9.1", default-features = false, features = ["zeroize"] }
 percent-encoding = "2"
-pgp = { version = "0.23.0", default-features = false }
+pgp = { version = "0.23.1", default-features = false }
 pretty_assertions = "1"
 proptest = "1.12"
 proptest-state-machine = "0.9"

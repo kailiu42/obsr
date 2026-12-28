@@ -4,10 +4,11 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_proto::{
-    MAX_PROJECT_CERTIFICATE_PEM_BYTES,
+    MAX_PROJECT_CERTIFICATE_PEM_BYTES, MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES,
     capability::{CAPABILITY_METADATA_KEY, CapabilityToken},
     worker::v1::{
         project_certificate_client::ProjectCertificateClient,
+        project_public_key_client::ProjectPublicKeyClient,
         worker_gateway_client::WorkerGatewayClient,
     },
 };
@@ -98,6 +99,17 @@ impl Gateway {
             ProjectCertificateClient::with_interceptor(self.channel.clone(), BearerAuth(token))
                 // The protobuf bytes field adds a tag and a length varint.
                 .max_decoding_message_size(MAX_PROJECT_CERTIFICATE_PEM_BYTES + 4),
+        )
+    }
+
+    pub(crate) async fn project_public_key_client(
+        &self,
+    ) -> Result<ProjectPublicKeyClient<InterceptedService<Channel, BearerAuth>>> {
+        let token = self.oidc.token().await?;
+        Ok(
+            ProjectPublicKeyClient::with_interceptor(self.channel.clone(), BearerAuth(token))
+                // The protobuf bytes field adds a tag and a length varint.
+                .max_decoding_message_size(MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES + 4),
         )
     }
 

@@ -79,6 +79,11 @@ case "$recipe" in
         else
             test ! -e "${recipe%/*}/_projectcert.crt"
         fi
+        if [ -f "$control/project-public-key.asc" ]; then
+            cmp -s "$control/project-public-key.asc" "${recipe%/*}/_pubkey"
+        else
+            test ! -e "${recipe%/*}/_pubkey"
+        fi
 
         read -r name archive <"$rpmlist"
         if [ "$name" != toolchain ] || [ "${archive##*/}" != toolchain.rpm ] || [ "$(cat "$archive")" != 'fixture build dependency' ]; then

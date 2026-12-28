@@ -24,7 +24,8 @@ use tokio::process::{Child, Command};
 use tokio::time::{interval, timeout};
 
 pub(crate) use self::gateway::{
-    CertificateReply, CommitReply, GatewayServer, Published, ResolveReply, Session,
+    CertificateReply, CommitReply, GatewayServer, ProjectInputReply, ProjectServices, Published,
+    ResolveReply, Session,
 };
 use self::idp::{CLIENT_ID, Idp, SECRET};
 use self::storage::ReplayInputs;
@@ -41,6 +42,14 @@ pub(crate) const LOG_END: &str = "fixture build is complete";
 const FIXTURE: &str = include_str!("../fixtures/fake-obs-build");
 const DEADLINE: Duration = Duration::from_secs(10);
 
+pub(crate) fn project_public_key_armor() -> &'static [u8] {
+    static ARMOR: OnceLock<String> = OnceLock::new();
+    // Valid, noncanonical wire bytes make accidental normalization observable.
+    ARMOR
+        .get_or_init(|| include_str!("../fixtures/project-public-key.asc").replace('\n', "\r\n"))
+        .as_bytes()
+}
+
 pub(crate) struct Worker {
     child: Child,
     root: TempDir,
@@ -52,9 +61,9 @@ pub(crate) struct Worker {
 
 enum BuildRunner {
     Fixture,
-    Certificate {
+    ProjectInputs {
         sources: &'static [(&'static str, &'static [u8])],
-        service: bool,
+        services: ProjectServices,
     },
     Resources {
         timeout: &'static str,
@@ -79,11 +88,25 @@ impl Worker {
         sources: &'static [(&'static str, &'static [u8])],
         service: bool,
     ) -> Self {
+        Self::with_project_inputs(
+            sources,
+            ProjectServices {
+                certificate: service,
+                public_key: false,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn with_project_inputs(
+        sources: &'static [(&'static str, &'static [u8])],
+        services: ProjectServices,
+    ) -> Self {
         Self::launch(
             1,
             120,
             "kvm",
-            BuildRunner::Certificate { sources, service },
+            BuildRunner::ProjectInputs { sources, services },
             None,
         )
         .await
@@ -97,6 +120,14 @@ impl Worker {
         .expect("write expected public certificate");
     }
 
+    pub(crate) fn expect_build_public_key(&self, armor: &[u8]) {
+        fs::write(
+            self.root.path().join("control/project-public-key.asc"),
+            armor,
+        )
+        .expect("write expected public key");
+    }
+
     async fn launch(
         slots: u32,
         token_ttl: u64,
@@ -105,17 +136,38 @@ impl Worker {
         replay: Option<ReplayInputs>,
     ) -> Self {
         let pki = Pki::new();
-        let storage = if let BuildRunner::Certificate { sources, .. } = runner {
+        let storage = if let BuildRunner::ProjectInputs { sources, .. } = runner {
             StoreServer::start_with_sources(&pki, replay, sources).await
         } else {
             StoreServer::start(&pki, replay).await
         };
         let idp = Idp::start(&pki, token_ttl).await;
-        let gateway = if matches!(runner, BuildRunner::Certificate { service: true, .. }) {
-            GatewayServer::start_with_project_certificate(&pki, idp.credentials.clone(), &storage)
+        let gateway = match runner {
+            BuildRunner::ProjectInputs {
+                services:
+                    ProjectServices {
+                        certificate: true,
+                        public_key: false,
+                    },
+                ..
+            } => {
+                GatewayServer::start_with_project_certificate(
+                    &pki,
+                    idp.credentials.clone(),
+                    &storage,
+                )
                 .await
-        } else {
-            GatewayServer::start(&pki, idp.credentials.clone(), &storage).await
+            }
+            BuildRunner::ProjectInputs { services, .. } => {
+                GatewayServer::start_with_project_inputs(
+                    &pki,
+                    idp.credentials.clone(),
+                    &storage,
+                    services,
+                )
+                .await
+            }
+            _ => GatewayServer::start(&pki, idp.credentials.clone(), &storage).await,
         };
         let root = tempfile::tempdir().expect("create worker test directory");
         let ca = root.path().join("ca.pem");
@@ -126,7 +178,7 @@ impl Worker {
         let (build, build_timeout, idle_timeout) = match runner {
             BuildRunner::ObsBuild => (PathBuf::from("/usr/bin/build"), "20m", "5m"),
             BuildRunner::Fixture
-            | BuildRunner::Certificate { .. }
+            | BuildRunner::ProjectInputs { .. }
             | BuildRunner::Resources { .. } => {
                 let build = root.path().join("fake-obs-build");
                 fs::create_dir(root.path().join("control")).expect("create build controls");
@@ -153,7 +205,7 @@ impl Worker {
                 "",
                 "  size: 1073741824",
             ),
-            BuildRunner::Fixture | BuildRunner::Certificate { .. } => ("", "", "", ""),
+            BuildRunner::Fixture | BuildRunner::ProjectInputs { .. } => ("", "", "", ""),
         };
         let roots = root.path().join("roots");
         let cache = root.path().join("cache");
