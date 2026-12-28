@@ -278,6 +278,7 @@
   },
   "web_queries": {
     "api/client.ts GET sessionPath": ["GET /ui-api/v1/session"],
+    "api/queries/assignments.ts GET flagBaselinePath": ["GET /ui-api/v1/projects/{project}/flag-baseline"],
     "api/queries/assignments.ts GET flagsPath": ["GET /ui-api/v1/projects/{project}/flags"],
     "api/queries/assignments.ts GET packageFlagsPath": ["GET /ui-api/v1/projects/{project}/packages/{package}/flags"],
     "api/queries/assignments.ts GET packageRolesPath": ["GET /ui-api/v1/projects/{project}/packages/{package}/roles"],
