@@ -238,6 +238,33 @@ bounded build volume: a package with a learned disk requirement above that
 volume stays scheduled while smaller RPMs build. Both phases write evidence under
 `target/compat/e2e/report/`; neither publishes the private login files.
 
+## P2 XML/Web search contract
+
+Use the [disposable kind setup](#kind) through `env.sh deploy`, with the
+`api`, `build` and `id` hosts reachable and the API image built from the
+revision under test. Do not run against a shared instance or concurrently
+with other fixtures: `p2.search` may temporarily enable anonymous reads.
+This step does not need the SPA, the source-service sandbox, upstream OBS
+or a build root.
+
+```sh
+work=$PWD/target/compat/e2e
+cargo run --locked -p obsr-compat-qa -- --report-dir "$work/p2-search" \
+  e2e run --scenario p2-search \
+  --api https://api.obsr.localhost:8443 \
+  --download-url https://download.obsr.localhost:8443/repositories \
+  --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
+  --secret-file "$work/private/client-secret" --ca deploy/kind/.state/ca.crt
+```
+
+Check the `p2.search` result and retain `p2-search-evidence.tsv`. It records
+HTTP status, count and comparison outcome by subject, object kind, query
+case and page, without credential material or raw responses. Alice and Bob
+are compared against independent expected identities as well as against the
+other endpoint; anonymous XML must return 401 while anonymous Web search
+must return only public results. A skipped step or offline parser test is
+not live acceptance. Run `env.sh down` when finished.
+
 ## P2 source differential and RPM acceptance
 
 Run after merge on a dedicated Linux runner with a **verified source-service
@@ -349,9 +376,11 @@ the repository root, after preparing the cluster:
 )
 ```
 
-Export the checked image digests and service versions along with the three
-reports, client comparisons, target snapshot digests, and native installation
-evidence. Do not export `private/`, session cookies, or raw token responses.
+The full P2 run also executes `p2.search`; retain its TSV separately from
+build evidence. Export the checked image digests and service versions along
+with the three reports, client comparisons, target snapshot digests, and
+native installation evidence. Do not export `private/`, session cookies, or
+raw token responses.
 Keep `p2-leap-evidence.tsv` and the `p2.leap` step log. For each of `zst`, `xz`,
 and `gz`, check the separate records for source submission, service/build
 completion, SRPM archive inspection and binary RPM payload inspection. A

@@ -94,6 +94,7 @@ impl Run {
             }
             Scenario::Sizing => sizing::STEPS,
             Scenario::P2Source => p2_source::STEPS,
+            Scenario::P2Search => p2_source::SEARCH_STEPS,
             Scenario::PodWorker | Scenario::PodWorkerLifecycle => pod_worker::STEPS,
         };
         let (extra, isolation) = pod_steps(scenario, &mut report);
@@ -133,7 +134,10 @@ impl Run {
                     self.diagnose(alpine::PROJECT, &["obsr-lib", "obsr-app"])
                         .await?
                 }
-                Scenario::P2Source | Scenario::PodWorker | Scenario::PodWorkerLifecycle => {}
+                Scenario::P2Source
+                | Scenario::P2Search
+                | Scenario::PodWorker
+                | Scenario::PodWorkerLifecycle => {}
                 Scenario::Sizing => self.diagnose(sizing::PROJECT, sizing::PACKAGES).await?,
             }
             return Ok(ExitCode::FAILURE);
@@ -149,6 +153,10 @@ impl Run {
         match self.step {
             "auth.token" => Ok(()),
             "osc.whois" => self.whois().await,
+            "p2.search" => {
+                self.login_admin().await?;
+                self.p2_search().await
+            }
             "p2.bff" => {
                 self.login_admin().await?;
                 self.p2_bff().await

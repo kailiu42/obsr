@@ -106,6 +106,8 @@ enum Scenario {
     PodWorkerLifecycle,
     #[value(skip)]
     P2Source,
+    /// Compare XML and Web search on disposable kind without running build scenarios.
+    P2Search,
 }
 
 #[derive(clap::Args)]
@@ -237,7 +239,8 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         | Scenario::Sizing
         | Scenario::PodWorker
         | Scenario::PodWorkerLifecycle
-        | Scenario::P2Source) => {
+        | Scenario::P2Source
+        | Scenario::P2Search) => {
             ensure!(
                 args.pending.is_none(),
                 "--pending is forbidden for {scenario:?}"
