@@ -49,6 +49,33 @@ selector.perl_packages = ["keep"]
 selector.rust_error = "rich dependency normalization limit exceeded for ((a0 or b0 or c0) and (a1 or b1 or c1) and (a2 or b2 or c2) and (a3 or b3 or c3) and (a4 or b4 or c4) and (a5 or b5 or c5) and (a6 or b6 or c6) and (a7 or b7 or c7) and (a8 or b8 or c8) and (a9 or b9 or c9))"
 
 [[difference]]
+id = "spec-tag-first-colon-inter"
+kind = "spec"
+reason = "Rust uses the first colon as the tag delimiter and retains the first dependency."
+upstream = "Build/Rpm.pm: the greedy tag pattern consumes colons in the first value token"
+selector.case = "tag-first-colon"
+selector.field = "/noarch/default/result/deps/5"
+selector.rust_spec_json = '[112,101,114,108,40,84,101,115,116,58,58,73,110,116,101,114,41]'
+
+[[difference]]
+id = "spec-tag-first-colon-makemaker"
+kind = "spec"
+reason = "Rust also retains the versioned dependency on the same line."
+upstream = "Build/Rpm.pm: the greedy tag pattern consumes colons in the first value token"
+selector.case = "tag-first-colon"
+selector.field = "/noarch/default/result/deps/6"
+selector.rust_spec_json = '[112,101,114,108,40,69,120,116,85,116,105,108,115,58,58,77,97,107,101,77,97,107,101,114,41,32,62,61,32,54,46,55,54]'
+
+[[difference]]
+id = "spec-tag-first-colon-more"
+kind = "spec"
+reason = "Rust also retains the trailing dependency on the same line."
+upstream = "Build/Rpm.pm: the greedy tag pattern consumes colons in the first value token"
+selector.case = "tag-first-colon"
+selector.field = "/noarch/default/result/deps/7"
+selector.rust_spec_json = '[112,101,114,108,40,84,101,115,116,58,58,77,111,114,101,41]'
+
+[[difference]]
 id = "spec-macro-expansion-budget"
 kind = "spec"
 reason = "Rust rejects a single expansion exceeding its byte budget rather than returning a partial recipe."

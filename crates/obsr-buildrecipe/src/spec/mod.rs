@@ -28,7 +28,7 @@ pub const MAX_INPUT_BYTES: usize = crate::preprocess::MAX_SPEC_BYTES;
 const MAX_SUBPACKAGE_BYTES: usize = 16 * 1024 * 1024;
 
 static TAG: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?-u)^([^\x09-\x0d ]+)[\x09-\x0d ]*:[\x09-\x0d ]*([^\x09-\x0d ].*)"));
+    LazyLock::new(|| regex(r"(?-u)^([^\x09-\x0d :]+)[\x09-\x0d ]*:[\x09-\x0d ]*([^\x09-\x0d ].*)"));
 static RESTRICTED_TAG: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
         r"(?i-u)^(Source[0-9]*|Patch[0-9]*|Url|Icon|BuildRequires|BuildPrereq|",

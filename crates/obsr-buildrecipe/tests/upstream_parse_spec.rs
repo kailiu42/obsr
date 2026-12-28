@@ -31,7 +31,7 @@ fn check_with(
     let config = read_config(b"x86_64", b"");
     let result = SpecParser::new(&config)
         .parse(input, context, options)
-        .expect("upstream spec fixture should parse");
+        .expect("spec fixture should parse");
     let mut expected = RecipeInfo::default();
     set_expected(&mut expected);
     assert_eq!(result, expected);
@@ -80,6 +80,50 @@ BuildRequires: bar > 1,baz
 ",
         |expected| expected.deps = strings(&["foo", "bar > 1", "baz"]),
     );
+}
+
+#[test]
+fn build_requires_with_colons_and_no_space() {
+    // Local regression: the pinned obs-build drops the last BuildRequires line.
+    let input = include_bytes!("../oracle/limits/spec/tag-first-colon/input.spec");
+    for options in [SpecOptions::obs_build(), SpecOptions::obs_backend()] {
+        check_with(input, &RecipeContext::default(), options, |expected| {
+            expected.name = Some("perl-Locale-Codes".into());
+            expected.subpacks = strings(&["perl-Locale-Codes"]);
+            expected.deps = strings(&[
+                "perl(Test::Harness)",
+                "coreutils",
+                "findutils",
+                "perl-generators",
+                "perl-interpreter",
+                "perl(Test::Inter)",
+                "perl(ExtUtils::MakeMaker) >= 6.76",
+                "perl(Test::More)",
+            ]);
+        });
+    }
+}
+
+#[test]
+fn colon_in_spec_tag_values() {
+    // Local regression: only the first colon is a separator; the preamble
+    // and nonempty-value rules are unchanged.
+    let input = b"BuildRequires:foo:bar\n\
+                  BuildRequires:\tperl(Test::Inter)\n\
+                  URL:https://example.org:8443/source\n\
+                  URL:\n\
+                  BuildRequires:\n\
+                  %build\n\
+                  BuildRequires:ignored:value\n";
+    for options in [SpecOptions::obs_build(), SpecOptions::obs_backend()] {
+        check_with(input, &RecipeContext::default(), options, |expected| {
+            expected.deps = strings(&["foo:bar", "perl(Test::Inter)"]);
+            expected.url = Some("https://example.org:8443/source".into());
+            expected.diagnostics = strings(&[
+                "warning: spec file parser line 7: ignoring BuildRequires used beyond the preamble",
+            ]);
+        });
+    }
 }
 
 #[test]
