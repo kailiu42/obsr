@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
-import type { PackageListSearch } from "../../pages/project/packageListSearch";
+import type { PackageListRequest } from "../../pages/project/packageListSearch";
 import { api, unwrap } from "../client";
 import { keys } from "../keys";
 
@@ -39,7 +39,7 @@ export function projectOptions(project: string) {
 
 export function packagesOptions(
   project: string,
-  { q, page, pageSize }: PackageListSearch,
+  { q, page, pageSize }: PackageListRequest,
 ) {
   return queryOptions({
     queryKey: keys.packagePage(project, q, page, pageSize),

@@ -34,8 +34,8 @@ Opening a shared link does not change the saved preference.
 
 On a project's **Overview**, use **Filter packages** to search by package
 name or title. Changing the filter or **Packages per page** takes you back
-to the first page. Share the page URL to preserve the filter, page, and page
-size.
+to the first page. The browser remembers **Packages per page** across
+projects. Shared URLs preserve the filter and page number, not the page size.
 
 **Refresh** requests a new snapshot in Build Results or Project Monitor.
 Live updates resume automatically. In a build log, jump to the previous or
