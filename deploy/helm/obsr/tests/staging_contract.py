@@ -900,7 +900,15 @@ def check_database_connections(chart, postgresql, keycloak):
 
 
 def check_bundle(chart, databases, keycloak, deployer, clean_deployer, *, pesign_disabled=False):
-    allowed_packages = [] if pesign_disabled else [{"project": "openSUSE:Leap:16.0", "package": "kernel"}]
+    allowed_packages = [] if pesign_disabled else [
+        {"project": "openSUSE:Leap:16.0", "package": "kernel"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "systemd"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source:kernel-default"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source:kernel-azure"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source:kernel-kvmsmall"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source:kernel-rt"},
+    ]
     dispatcher = find_object(chart, "ConfigMap", f"{RELEASE}-dispatcher-config")
     annotation = dispatcher["metadata"].get("annotations", {}).get(PESIGN_POLICY_ANNOTATION, "null")
     require(json.loads(annotation) == allowed_packages, "Staging pesign policy annotation disagrees with the expected allowlist")

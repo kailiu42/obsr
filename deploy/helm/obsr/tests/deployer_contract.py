@@ -29,6 +29,12 @@ MARKER = Path("deploy/staging/deployer-cronjob.yaml")
 SEED = Path("deploy/staging/seed/seed.sh")
 PESIGN_PREFLIGHT = SEED.with_name("pesign-preflight.sh")
 PESIGN_TARGET = {"project": "openSUSE:Leap:16.0", "package": "kernel"}
+VERIFY_PROJECT = "openSUSE:Leap:16.0:Verify"
+FULL_PESIGN_POLICY = [PESIGN_TARGET] + [
+    {"project": VERIFY_PROJECT, "package": package}
+    for package in ("systemd", "kernel-source", "kernel-source:kernel-default", "kernel-source:kernel-azure",
+                    "kernel-source:kernel-kvmsmall", "kernel-source:kernel-rt")
+]
 SEED_ASSETS = ("base.lock", "sources.lock", "slfo.xml", "backports.xml", "leap.xml",
                "home.xml", "slfo.prjconf", "backports.prjconf", "prjconf")
 LOCK = "obsr-staging-deploy-lock"
@@ -200,6 +206,9 @@ elif kind == "seed" and args in ([], ["--init-pesign", "--exclusive-write-window
 elif kind == "pesign-preflight":
     if args == ["--check-permissions"]:
         sys.exit(scenario.get("pesign_permissions_exit", 0))
+    verify = args[:1] == ["--verify"]
+    if verify:
+        args = args[1:]
     if args:
         deployment, config = (json.loads(Path(path).read_text()) for path in args)
         container, = deployment["spec"]["template"]["spec"]["containers"]
@@ -208,8 +217,9 @@ elif kind == "pesign-preflight":
                       if line.startswith("backend "))
         assert container["image"] == f"ghcr.io/kailiu42/obsr-backend:sha-{checkout}@{digest}"
         assert config["data"]["dispatcher.yaml"] == "candidate configuration"
-    print(json.dumps({"status": scenario.get("pesign_status", "ready")}))
-    sys.exit(scenario.get("pesign_exit", 0))
+    prefix = "verify" if verify else "pesign"
+    print(scenario.get(f"{prefix}_report", json.dumps({"status": scenario.get(f"{prefix}_status", "ready")})))
+    sys.exit(scenario.get(f"{prefix}_exit", 0))
 else:
     sys.exit(f"unexpected command: {kind} {args}")
 """
@@ -502,23 +512,33 @@ class DeployerContract(unittest.TestCase):
                         self.assertFalse(self.kube_calls("patch", "cronjob", NIGHTLY))
 
     def test_enabled_nightly_probes_candidate_before_upgrade(self):
-        self.deploy(images={self.head: TARGETS}, current=self.previous, seed_secret=False,
-                    pesign_policy=[PESIGN_TARGET])
-        self.assert_deployed(self.head)
-        probe, = (i for i, call in enumerate(self.calls) if call[0] == "pesign-preflight")
-        upgrade, = (i for i, call in enumerate(self.calls) if call[:2] == ["helm", "upgrade"])
-        self.assertLess(probe, upgrade)
+        for policy in ([PESIGN_TARGET], FULL_PESIGN_POLICY, FULL_PESIGN_POLICY[::-1]):
+            with self.subTest(policy=policy):
+                self.deploy(images={self.head: TARGETS}, current=self.previous, seed_secret=False,
+                            pesign_policy=policy)
+                self.assert_deployed(self.head)
+                relevant = [call for call in self.calls if call[0] == "pesign-preflight"
+                            or call[:2] == ["helm", "upgrade"]]
+                probes = ["pesign-preflight"] * (1 if policy == [PESIGN_TARGET] else 2)
+                self.assertEqual([call[0] for call in relevant], [*probes, "helm"])
+                self.assertEqual(len(relevant[0]), 4)
+                if len(probes) == 2:
+                    self.assertEqual(relevant[1][1:], ["--verify", *relevant[0][1:]])
 
     def test_nightly_rejects_unready_candidate_before_upgrade(self):
         for overrides, diagnostic in (
-            ({"pesign_status": "missing-own-key"}, "active project-owned key"),
+            ({"pesign_status": "missing-own-key"}, f"matching certificate for {PESIGN_TARGET['project']};"),
             ({"pesign_status": "missing-certificate"}, "active project-owned key"),
             ({"pesign_exit": 1}, "failed the read-only Staging pesign preflight"),
+            ({"verify_status": "missing-own-key"}, f"matching certificate for {VERIFY_PROJECT};"),
+            ({"verify_status": "missing-certificate"}, f"matching certificate for {VERIFY_PROJECT};"),
+            ({"verify_exit": 1}, f"failed the read-only Staging pesign preflight for {VERIFY_PROJECT}."),
+            ({"verify_report": '{"status":"ready"} {"status":"ready"}'}, f"matching certificate for {VERIFY_PROJECT};"),
             ({"dispatcher_image": "wrong:sha"}, "does not match the selected backend digest"),
         ):
             with self.subTest(overrides=overrides):
                 self.deploy(images={self.head: TARGETS}, current=self.previous,
-                            pesign_policy=[PESIGN_TARGET], **overrides)
+                            pesign_policy=FULL_PESIGN_POLICY, **overrides)
                 self.assert_rejected(diagnostic)
 
     def test_both_deployers_reject_unsafe_merged_pesign_policy(self):
@@ -527,6 +547,14 @@ class DeployerContract(unittest.TestCase):
                 ({"absent_policy": True}, "policy must be exactly"),
                 ({"pesign_policy": [PESIGN_TARGET, PESIGN_TARGET]}, "policy must be exactly"),
                 ({"pesign_policy": [PESIGN_TARGET | {"package": "kernel:other"}]}, "policy must be exactly"),
+                ({"pesign_policy": FULL_PESIGN_POLICY[:-1]}, "policy must be exactly"),
+                ({"pesign_policy": FULL_PESIGN_POLICY[:-1] + [FULL_PESIGN_POLICY[2]]}, "policy must be exactly"),
+                ({"pesign_policy": FULL_PESIGN_POLICY[:-1] +
+                  [FULL_PESIGN_POLICY[-1] | {"project": PESIGN_TARGET["project"]}]}, "policy must be exactly"),
+                ({"pesign_policy": FULL_PESIGN_POLICY[:-1] +
+                  [{"project": VERIFY_PROJECT, "package": "kernel-source:*"}]}, "policy must be exactly"),
+                ({"pesign_policy": FULL_PESIGN_POLICY +
+                  [{"project": VERIFY_PROJECT, "package": "kernel-source:kernel-obs-build"}]}, "policy must be exactly"),
                 ({"dispatcher_container": {"env": [{"name": "OBSR__Dispatcher__PESIGN"}]}},
                  "must not be overridden by the environment"),
                 ({"extra_resources": [{"kind": "ClusterRole", "apiVersion": "rbac.authorization.k8s.io/v1"}]},
@@ -537,13 +565,19 @@ class DeployerContract(unittest.TestCase):
                     self.assert_rejected(diagnostic)
                     self.assert_no_cleanup()
 
-    def test_clean_activation_requires_disabled_site_and_explicit_init_authorization(self):
-        self.deploy(clean=True, images={self.head: TARGETS}, pesign_policy=[PESIGN_TARGET],
-                    pesign_init="exclusive-write-window")
-        self.assert_rejected("Clean deploy requires pesign.allowedPackages: []")
-        self.assert_no_cleanup()
-        self.assert_restored_and_unlocked()
+    def test_initial_and_clean_installs_reject_enabled_policy(self):
+        for policy in ([PESIGN_TARGET], FULL_PESIGN_POLICY):
+            for clean, diagnostic in ((False, "First install"), (True, "Clean deploy")):
+                with self.subTest(clean=clean, policy=policy):
+                    self.deploy(clean=clean, images={self.head: TARGETS}, pesign_policy=policy,
+                                pesign_init="exclusive-write-window")
+                    self.assert_rejected(f"{diagnostic} requires pesign.allowedPackages: []")
+                    self.assertFalse(any(call[0] == "pesign-preflight" for call in self.calls))
+                    self.assert_no_cleanup()
+                    if clean:
+                        self.assert_restored_and_unlocked()
 
+    def test_clean_activation_requires_disabled_site_and_explicit_init_authorization(self):
         self.deploy(clean=True, images={self.head: TARGETS}, pesign_init="yes")
         self.assert_rejected("Invalid obsr.io/pesign-init annotation")
         self.assert_no_cleanup()

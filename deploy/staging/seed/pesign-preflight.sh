@@ -13,6 +13,10 @@ die() {
     exit 1
 }
 
+usage() {
+    die 'usage: pesign-preflight.sh [--verify] [<dispatcher-deployment.json> <dispatcher-configmap.json>] | pesign-preflight.sh --check-permissions'
+}
+
 kube() {
     kubectl -n "$namespace" "$@"
 }
@@ -32,11 +36,17 @@ if [[ $# == 1 && $1 == --check-permissions ]]; then
     exit 0
 fi
 
+if [[ ${1:-} == --verify ]]; then
+    project=openSUSE:Leap:16.0:Verify
+    shift
+fi
+
 case $# in
     0) deployment=$(kube get deployment "$dispatcher" -o json) ||
            die 'could not read the Staging dispatcher Deployment' ;;
-    2) deployment=$(<"$1") ;;
-    *) die 'usage: pesign-preflight.sh [<dispatcher-deployment.json> <dispatcher-configmap.json> | --check-permissions]' ;;
+    2) [[ $1 != -* && $2 != -* ]] || usage
+       deployment=$(<"$1") ;;
+    *) usage ;;
 esac
 
 # A different component label keeps the checker out of dispatcher Service

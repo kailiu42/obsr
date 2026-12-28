@@ -10,6 +10,18 @@ pesign:
   allowedPackages:
     - project: 'openSUSE:Leap:16.0'
       package: kernel
+    - project: 'openSUSE:Leap:16.0:Verify'
+      package: systemd
+    - project: 'openSUSE:Leap:16.0:Verify'
+      package: kernel-source
+    - project: 'openSUSE:Leap:16.0:Verify'
+      package: kernel-source:kernel-default
+    - project: 'openSUSE:Leap:16.0:Verify'
+      package: kernel-source:kernel-azure
+    - project: 'openSUSE:Leap:16.0:Verify'
+      package: kernel-source:kernel-kvmsmall
+    - project: 'openSUSE:Leap:16.0:Verify'
+      package: kernel-source:kernel-rt
 networkPolicy:
   enabled: false
 componentStatus:
