@@ -91,6 +91,11 @@ entries = [
 ]
 
 [[exclusions]]
+reason = "Project flag inheritance is a UI projection, not part of the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/flag-baseline"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/flag-baseline"]
+
+[[exclusions]]
 reason = "API rejects modification of the IdP-managed identity mirror."
 ref = "variants:DELETE /group/{title}"
 entries = [
