@@ -332,6 +332,10 @@ pub(crate) fn pod_build<'a>(
         !features.needs_project_certificate,
         "needssslcertforbuild is not supported by Kubernetes builds"
     );
+    ensure!(
+        !features.needs_project_public_key,
+        "needspubkeyforbuild is not supported by Kubernetes builds"
+    );
     render(
         &Settings {
             hostarch,
@@ -1093,43 +1097,46 @@ mod tests {
     }
 
     #[test]
-    fn project_certificate_does_not_add_obs_build_arguments() -> Result<()> {
+    fn project_signing_material_does_not_add_obs_build_arguments() -> Result<()> {
         let info = job();
         let settings = settings(VmType::Kvm);
         let root = Path::new("/jobs/1");
         let plain = invocation(&settings, root, &info, b"Name: demo")?;
-        let requesting = invocation(&settings, root, &info, b"# needssslcertforbuild")?;
+        let requesting = invocation(
+            &settings,
+            root,
+            &info,
+            b"# needssslcertforbuild\n# needspubkeyforbuild",
+        )?;
         assert_eq!(plain.argv, requesting.argv);
         Ok(())
     }
 
     #[test]
-    fn pod_build_rejects_project_certificate_requests() -> Result<()> {
+    fn pod_build_rejects_project_signing_material_requests() -> Result<()> {
         let info = job();
         let plan = BuildPlan::new(&info)?;
         let root = Path::new("/jobs/1");
         pod_build("x86_64", 1, root, &plan, b"Name: demo")?;
-        let error = pod_build("x86_64", 1, root, &plan, b"Obs: needssslcertforbuild").unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("not supported by Kubernetes builds"),
-            "{error}"
-        );
+        for (recipe, marker) in [
+            (&b"Obs: needssslcertforbuild"[..], "needssslcertforbuild"),
+            (b"# needspubkeyforbuild", "needspubkeyforbuild"),
+        ] {
+            let error = pod_build("x86_64", 1, root, &plan, recipe).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("{marker} is not supported by Kubernetes builds")
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn rejects_unsupported_certificate_and_key_requests() {
-        for (recipe, marker) in [
-            ("Name: pkg\n# needspubkeyforbuild\n", "needspubkeyforbuild"),
-            (
-                "Obs: needsappxsslcertforbuild\n",
-                "needsappxsslcertforbuild",
-            ),
-        ] {
-            let error = RecipeFeatures::inspect(recipe.as_bytes()).unwrap_err();
-            assert!(error.to_string().contains(marker), "{error}");
-        }
+    fn rejects_unsupported_appx_certificate_request() {
+        let error = RecipeFeatures::inspect(b"Obs: needsappxsslcertforbuild\n").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "needsappxsslcertforbuild is not supported"
+        );
     }
 }

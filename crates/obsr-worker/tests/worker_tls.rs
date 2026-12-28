@@ -27,8 +27,8 @@ use tonic::Status;
 use support::replay::{self, Scenario};
 use support::{
     BINARY, BINARY_MD5, Build, CertificateReply, CommitReply, LOG_END, LOG_START, PatchFault,
-    Published, RECIPE, RECIPE_NAME, ResolveReply, Session, Worker, assign, assign_sources, cancel,
-    renew, revision, within,
+    ProjectInputReply, ProjectServices, Published, RECIPE, RECIPE_NAME, ResolveReply, Session,
+    Worker, assign, assign_sources, cancel, project_public_key_armor, renew, revision, within,
 };
 
 const LEASE: u64 = 11;
@@ -39,6 +39,18 @@ const CERTIFICATE_RECIPE: &[(&str, &[u8])] = &[(
     RECIPE_NAME,
     b"Name: demo\n \t#\tneedssslcertforbuild \r\nObs: needssslcertforbuild\n",
 )];
+const PUBLIC_KEY_RECIPE: &[(&str, &[u8])] =
+    &[(RECIPE_NAME, b"Name: demo\n# needspubkeyforbuild\n")];
+const PUBLIC_KEY_SERVICE: ProjectServices = ProjectServices {
+    certificate: false,
+    public_key: true,
+};
+const PUBLIC_KEY_DETAIL: &str = "private-fixture-project-public-key-detail";
+
+fn public_key_assignment(job: u64) -> AssignJob {
+    assign_sources(job, LEASE, PUBLIC_KEY_RECIPE)
+}
+
 const PESIGN_CAPABILITY: &str = "pesign-followup-v1";
 const PESIGN_SOURCES: &[(&str, &[u8])] = &[
     (
@@ -368,6 +380,260 @@ async fn project_certificate_rpc_uses_the_current_lease_and_stops_on_fencing_or_
     let _ = reply.send(Ok(CERTIFICATE.to_vec()));
     worker.gateway.check_publication(3, 0, |_| {});
     assert!(!String::from_utf8_lossy(&worker.gateway.live_log(3)).contains(LOG_START));
+}
+
+#[tokio::test]
+async fn project_public_key_is_not_requested_without_a_standalone_directive() {
+    const SOURCES: &[(&str, &[u8])] = &[(
+        RECIPE_NAME,
+        b"Name: demo\n# needspubkeyforbuild extra\nObs: needspubkeyforbuild\n",
+    )];
+    for services in [ProjectServices::default(), PUBLIC_KEY_SERVICE] {
+        let mut worker = Worker::with_project_inputs(SOURCES, services).await;
+        let mut session = ready(&mut worker, 1).await;
+        session
+            .send(ToWorker::AssignJob(assign_sources(1, LEASE, SOURCES)))
+            .await;
+        let started = session.started(1).await;
+        worker.wait_build(started.slot).await.finish();
+        outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+        assert!(worker.gateway.public_key_requests().is_empty());
+        worker.gateway.check_publication(1, 1, |calls| {
+            manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+        });
+    }
+}
+
+#[tokio::test]
+async fn duplicate_project_public_key_directives_fetch_once_and_keep_both_inputs_byte_exact() {
+    const SOURCES: &[(&str, &[u8])] = &[(
+        RECIPE_NAME,
+        b"Name: demo\n \t#\tneedspubkeyforbuild \r\n# needssslcertforbuild\n# needspubkeyforbuild\n",
+    )];
+    let mut worker = Worker::with_project_inputs(
+        SOURCES,
+        ProjectServices {
+            certificate: true,
+            public_key: true,
+        },
+    )
+    .await;
+    let armor = project_public_key_armor();
+    worker.expect_build_public_key(armor);
+    worker.expect_build_certificate(CERTIFICATE);
+    worker.gateway.project_public_key(armor.to_vec());
+    worker.gateway.project_certificate(CERTIFICATE.to_vec());
+    let mut session = ready(&mut worker, 1).await;
+    let assignment = assign_sources(1, LEASE, SOURCES);
+    let dispatched = xml::from_str(std::str::from_utf8(&assignment.buildinfo).unwrap()).unwrap();
+    session.send(ToWorker::AssignJob(assignment)).await;
+    let started = session.started(1).await;
+    worker.wait_build(started.slot).await.finish();
+    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+    let expected = [(1, 1, session.access_generation, LEASE)];
+    assert_eq!(worker.gateway.public_key_requests(), expected);
+    assert_eq!(worker.gateway.certificate_requests(), expected);
+    worker.gateway.check_publication(1, 1, |calls| {
+        let (document, _) = replay::uploaded_xml(&worker, calls[0], "_buildenv");
+        buildenv(&document, &dispatched);
+        manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+    });
+    let log = worker.storage.staged(1, "logfile");
+    assert_input_details_hidden(
+        &worker,
+        1,
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+        Some(&log),
+    );
+}
+
+async fn check_public_key_failure(worker: &Worker, session: &mut Session, job: u64, reason: &str) {
+    session.started(job).await;
+    outcome(&session.finished(job).await, JobOutcome::Failed, true);
+    worker.gateway.check_publication(job, 1, |calls| {
+        manifest(calls[0], JobOutcome::Failed, &["logfile", "meta"]);
+    });
+    let bytes = worker.storage.staged(job, "logfile");
+    let log = std::str::from_utf8(&bytes).expect("UTF-8 failure log");
+    assert!(
+        log.contains(reason),
+        "missing fixed project public key diagnostic: {reason}"
+    );
+    assert!(
+        !log.contains(LOG_START),
+        "build ran without a valid public key"
+    );
+    assert_input_details_hidden(worker, job, PUBLIC_KEY_DETAIL, Some(&bytes));
+}
+
+#[tokio::test]
+async fn project_public_key_errors_fail_closed_without_remote_details() {
+    {
+        let mut worker =
+            Worker::with_project_inputs(PUBLIC_KEY_RECIPE, ProjectServices::default()).await;
+        let mut session = ready(&mut worker, 1).await;
+        session
+            .send(ToWorker::AssignJob(public_key_assignment(1)))
+            .await;
+        check_public_key_failure(
+            &worker,
+            &mut session,
+            1,
+            "dispatcher does not support project public keys",
+        )
+        .await;
+    }
+
+    let mut worker = Worker::with_project_inputs(PUBLIC_KEY_RECIPE, PUBLIC_KEY_SERVICE).await;
+    let mut session = ready(&mut worker, 1).await;
+    let mut oversized = PUBLIC_KEY_DETAIL.as_bytes().to_vec();
+    oversized.resize(obsr_proto::MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES + 1, b'X');
+    for (job, reply, reason) in [
+        (
+            1,
+            Err(Status::not_found(PUBLIC_KEY_DETAIL)),
+            "effective project signing key is missing",
+        ),
+        (
+            2,
+            Err(Status::internal(PUBLIC_KEY_DETAIL)),
+            "effective project signing key is expired or invalid",
+        ),
+        (
+            3,
+            Ok([project_public_key_armor(), PUBLIC_KEY_DETAIL.as_bytes()].concat()),
+            "invalid project OpenPGP public key",
+        ),
+        (
+            4,
+            Ok(oversized),
+            "project public key response exceeds its size limit",
+        ),
+        (5, Ok(Vec::new()), "invalid project OpenPGP public key"),
+    ] {
+        worker
+            .gateway
+            .script_public_key([ProjectInputReply::Immediate(reply)]);
+        session
+            .send(ToWorker::AssignJob(public_key_assignment(job)))
+            .await;
+        check_public_key_failure(&worker, &mut session, job, reason).await;
+    }
+    assert_eq!(
+        worker.gateway.public_key_requests(),
+        [1, 2, 3, 4, 5].map(|job| (job, 1, session.access_generation, LEASE))
+    );
+}
+
+#[tokio::test]
+async fn project_public_key_rejects_raw_and_service_qualified_source_collisions_before_rpc() {
+    const COLLISIONS: &[&[(&str, &[u8])]] = &[
+        &[PUBLIC_KEY_RECIPE[0], ("_pubkey", b"tracked source file")],
+        &[
+            PUBLIC_KEY_RECIPE[0],
+            ("_service:replay:_pubkey", b"tracked service source file"),
+        ],
+    ];
+    for &sources in COLLISIONS {
+        let mut worker = Worker::with_project_inputs(sources, PUBLIC_KEY_SERVICE).await;
+        let mut session = ready(&mut worker, 1).await;
+        session
+            .send(ToWorker::AssignJob(assign_sources(1, LEASE, sources)))
+            .await;
+        check_public_key_failure(
+            &worker,
+            &mut session,
+            1,
+            "source file collides with _pubkey",
+        )
+        .await;
+        assert!(worker.gateway.public_key_requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn project_public_key_rpc_uses_the_current_lease_and_stops_on_fencing_or_cancellation() {
+    let mut worker = Worker::with_project_inputs(PUBLIC_KEY_RECIPE, PUBLIC_KEY_SERVICE).await;
+    let mut session = ready(&mut worker, 1).await;
+    let armor = project_public_key_armor();
+    worker.expect_build_public_key(armor);
+    let (entered, pending) = oneshot::channel();
+    let (reply, held) = oneshot::channel();
+    worker.gateway.script_public_key([
+        ProjectInputReply::Held {
+            entered,
+            reply: held,
+        },
+        ProjectInputReply::Immediate(Ok(armor.to_vec())),
+        ProjectInputReply::Immediate(Err(Status::failed_precondition(PUBLIC_KEY_DETAIL))),
+    ]);
+    session
+        .send(ToWorker::AssignJob(public_key_assignment(1)))
+        .await;
+    let started = session.started(1).await;
+    within("project public key RPC on the original lease", pending)
+        .await
+        .expect("held public key RPC arrived");
+    session
+        .send(ToWorker::LeaseRenewed(renew(1, RENEWED)))
+        .await;
+    session.barrier().await;
+    // A stale successful RPC must not be parsed, whether it is dropped or received.
+    let _ = reply.send(Ok(PUBLIC_KEY_DETAIL.as_bytes().to_vec()));
+    worker.wait_build(started.slot).await.finish();
+    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+    worker.gateway.check_publication(1, 1, |calls| {
+        assert_eq!(calls[0].request.lease_id, RENEWED);
+        manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+    });
+    let log = worker.storage.staged(1, "logfile");
+    assert_input_details_hidden(&worker, 1, PUBLIC_KEY_DETAIL, Some(&log));
+
+    session
+        .send(ToWorker::AssignJob(public_key_assignment(2)))
+        .await;
+    session.started(2).await;
+    outcome(&session.finished(2).await, JobOutcome::Failed, false);
+    let event = input_warning(&worker, 2, "project_public_key", "fenced");
+    assert_eq!(event["reason"], "project public key request fenced");
+    assert_eq!(event["grpc_code"], "FailedPrecondition");
+
+    let (entered, pending) = oneshot::channel();
+    let (reply, held) = oneshot::channel();
+    worker.gateway.script_public_key([ProjectInputReply::Held {
+        entered,
+        reply: held,
+    }]);
+    session
+        .send(ToWorker::AssignJob(public_key_assignment(3)))
+        .await;
+    session.started(3).await;
+    within("project public key RPC before cancellation", pending)
+        .await
+        .expect("held public key RPC arrived");
+    session
+        .send(ToWorker::CancelJob(cancel(3, CancelMode::Discard)))
+        .await;
+    // Do not release the RPC until completion, even if the transport drops it.
+    outcome(&session.finished(3).await, JobOutcome::Failed, false);
+    let _ = reply.send(Ok(armor.to_vec()));
+
+    for job in [2, 3] {
+        assert!(worker.storage.staged_names(job).is_empty());
+        worker.gateway.check_publication(job, 0, |_| {});
+        assert!(!String::from_utf8_lossy(&worker.gateway.live_log(job)).contains(LOG_START));
+        assert_input_details_hidden(&worker, job, PUBLIC_KEY_DETAIL, None);
+    }
+    assert_eq!(worker.gateway.begin_count(), 1);
+    assert_eq!(
+        worker.gateway.public_key_requests(),
+        [
+            (1, 1, session.access_generation, LEASE),
+            (1, 1, session.access_generation, RENEWED),
+            (2, 1, session.access_generation, LEASE),
+            (3, 1, session.access_generation, LEASE),
+        ]
+    );
 }
 
 #[tokio::test]

@@ -8,8 +8,8 @@ use std::{
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::builder::v1::{BuildLane, ServerIdentity};
 use obsr_proto::worker::v1::{
-    CancelMode, JobFinished, JobOutcome, ProjectCertificateGetRequest, ResolveInputsRequest,
-    ResourceTelemetry, ResultFile, YoctoTask,
+    CancelMode, JobFinished, JobOutcome, ProjectCertificateGetRequest, ProjectPublicKeyGetRequest,
+    ResolveInputsRequest, ResourceTelemetry, ResultFile, YoctoTask,
 };
 use tokio::{
     fs,
@@ -30,6 +30,7 @@ use crate::{
     },
     inputs, kube, logs,
     project_certificate::ProjectCertificate,
+    project_public_key::ProjectPublicKey,
     resources::Execution,
     rollout::shadow,
     upload::{self, ResultKind},
@@ -699,6 +700,9 @@ impl Job {
             }
             prepared.project_certificate = Some(certificate);
         }
+        if prepared.recipe.needs_project_public_key {
+            prepared.project_public_key = Some(self.project_public_key(plan.mode).await?);
+        }
         if plan.mode.is_followup() {
             self.pesign_lease().await.map_err(|_| {
                 PrepareError::new(
@@ -770,6 +774,69 @@ impl Job {
                         Failure::Retry => "cannot fetch project certificate",
                         Failure::Fenced => "project certificate request fenced",
                         Failure::Outcome(_) => "dispatcher rejected project certificate request",
+                    };
+                    return Err(PrepareError::rpc(PHASE, reason, error, retries));
+                }
+            }
+        }
+    }
+
+    async fn project_public_key(&self, mode: Mode) -> Result<ProjectPublicKey, PrepareError> {
+        const PHASE: &str = "project_public_key";
+        let mut retries = 0;
+        loop {
+            match self
+                .rpc_with(
+                    self.runtime.gateway.project_public_key_client(),
+                    |connection| {
+                        connection.check_mode(mode)?;
+                        Ok(ProjectPublicKeyGetRequest {
+                            job_id: self.id,
+                            attempt: self.attempt,
+                        })
+                    },
+                    |mut client, request| async move { client.get(request).await },
+                    true,
+                )
+                .await
+            {
+                Ok((Ok(response), _)) => {
+                    return ProjectPublicKey::parse(response.public_key_armored).map_err(|error| {
+                        PrepareError {
+                            retries: Some(retries),
+                            ..PrepareError::new(
+                                "project_public_key_validation",
+                                error.reason(),
+                                Some(JobOutcome::Failed),
+                            )
+                        }
+                    });
+                }
+                Ok((Err(code), _)) => {
+                    let reason = match code {
+                        Code::Unimplemented => "dispatcher does not support project public keys",
+                        Code::NotFound => "effective project signing key is missing",
+                        Code::Internal => "effective project signing key is expired or invalid",
+                        Code::OutOfRange | Code::ResourceExhausted => {
+                            "project public key response exceeds its size limit"
+                        }
+                        _ => "dispatcher rejected project public key request",
+                    };
+                    return Err(PrepareError {
+                        grpc_code: Some(code),
+                        retries: Some(retries),
+                        ..PrepareError::new(PHASE, reason, Some(JobOutcome::Failed))
+                    });
+                }
+                Err(error) if error.failure == Failure::Retry && retries < PREPARE_RETRIES => {
+                    retries += 1;
+                    sleep(RETRY * retries).await;
+                }
+                Err(error) => {
+                    let reason = match error.failure {
+                        Failure::Retry => "cannot fetch project public key",
+                        Failure::Fenced => "project public key request fenced",
+                        Failure::Outcome(_) => "dispatcher rejected project public key request",
                     };
                     return Err(PrepareError::rpc(PHASE, reason, error, retries));
                 }

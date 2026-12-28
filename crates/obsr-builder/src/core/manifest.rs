@@ -7,15 +7,29 @@ use obsr_proto::{builder::v1, dataplane::validate_result_name};
 
 use super::{ValidationError, checked_span};
 
-pub(super) fn is_project_certificate(source: &v1::Source) -> bool {
-    source.name == "_projectcert.crt"
-        && source.origin.as_ref().is_some_and(|origin| {
-            *origin
-                == v1::InputOrigin {
-                    kind: v1::InputOriginKind::InternalObs as i32,
-                    ..Default::default()
-                }
-        })
+pub(super) enum ProjectMaterial {
+    Certificate,
+    PublicKey,
+}
+
+impl ProjectMaterial {
+    pub(super) fn for_name(name: &str) -> Option<Self> {
+        match name {
+            "_projectcert.crt" => Some(Self::Certificate),
+            "_pubkey" => Some(Self::PublicKey),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn has_project_material_origin(source: &v1::Source) -> bool {
+    source.origin.as_ref().is_some_and(|origin| {
+        *origin
+            == v1::InputOrigin {
+                kind: v1::InputOriginKind::InternalObs as i32,
+                ..Default::default()
+            }
+    })
 }
 
 pub(super) fn is_flat_basename(name: &[u8]) -> bool {
@@ -149,12 +163,15 @@ pub(super) fn verify_source_manifest(inputs: &v1::BuildInputs) -> Result<(), Val
         .sources
         .as_ref()
         .ok_or(ValidationError::Invalid("source manifest list"))?;
-    // The worker supplies this file separately from the published snapshot.
-    // Its object and per-file digests are still checked during materialization.
+    // The worker supplies this material separately from the published snapshot.
+    // Object and per-file digests are still checked during materialization.
     let mut sorted: Vec<_> = sources
         .entries
         .iter()
-        .filter(|source| !is_project_certificate(source))
+        .filter(|source| {
+            ProjectMaterial::for_name(&source.name).is_none()
+                || !has_project_material_origin(source)
+        })
         .collect();
     sorted.sort_unstable_by_key(|source| source.name.as_str());
     let mut digest = Md5::new();

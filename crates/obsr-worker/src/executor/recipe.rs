@@ -18,6 +18,7 @@ pub(crate) struct RecipeFeatures {
     pub(crate) needs_binaries: bool,
     pub(crate) needs_obspackage: bool,
     pub(crate) needs_project_certificate: bool,
+    pub(crate) needs_project_public_key: bool,
 }
 
 impl RecipeFeatures {
@@ -41,7 +42,7 @@ impl RecipeFeatures {
                     self.needs_binaries = true;
                 }
                 b"needspubkeyforbuild" if trimmed.starts_with(b"#") => {
-                    return Err(RecipeError("needspubkeyforbuild is not supported"));
+                    self.needs_project_public_key = true;
                 }
                 b"needssslcertforbuild" => self.needs_project_certificate = true,
                 b"needsappxsslcertforbuild" => {
@@ -62,6 +63,24 @@ impl RecipeFeatures {
 #[cfg(test)]
 mod tests {
     use super::RecipeFeatures;
+
+    #[test]
+    fn project_public_key_requires_a_whole_hash_directive_line() -> anyhow::Result<()> {
+        let mixed = RecipeFeatures::inspect(
+            b"Name: demo\n \t#\tneedspubkeyforbuild \r\n# needssslcertforbuild\n# needspubkeyforbuild",
+        )?;
+        assert!(mixed.needs_project_public_key);
+        assert!(mixed.needs_project_certificate);
+        for recipe in [
+            &b"Name: demo # needspubkeyforbuild\n"[..],
+            b"# needspubkeyforbuild extra",
+            b"Obs: needspubkeyforbuild",
+            b"## needspubkeyforbuild",
+        ] {
+            assert!(!RecipeFeatures::inspect(recipe)?.needs_project_public_key);
+        }
+        Ok(())
+    }
 
     #[test]
     fn project_certificate_requires_a_whole_directive_line() -> anyhow::Result<()> {

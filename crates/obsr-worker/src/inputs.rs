@@ -31,6 +31,7 @@ use crate::{
         recipe::{MAX_RECIPE_BYTES, RecipeError, RecipeFeatures},
     },
     project_certificate::{ProjectCertificate, source_name_conflicts},
+    project_public_key::{self, ProjectPublicKey},
     resources::MIB,
 };
 
@@ -171,6 +172,22 @@ pub(crate) async fn prepare(
     )
     .await?;
     prepared.recipe = inspect_recipe(&root.join(SOURCES).join(plan.name)).await?;
+    if prepared.recipe.needs_project_public_key {
+        if plan.mode.is_followup() {
+            return Err(InputError::Recipe(RecipeError(
+                "needspubkeyforbuild is not supported for pesign follow-up",
+            )));
+        }
+        if resolved
+            .sources
+            .iter()
+            .any(|source| project_public_key::source_name_conflicts(&source.name))
+        {
+            return Err(InputError::Recipe(RecipeError(
+                "source file collides with _pubkey",
+            )));
+        }
+    }
     if !plan.mode.is_followup()
         && prepared.recipe.needs_project_certificate
         && resolved
@@ -293,6 +310,7 @@ async fn stage_with_budget(
     let mut inputs = PreparedInputs {
         recipe: RecipeFeatures::default(),
         project_certificate: None,
+        project_public_key: None,
         packages: BTreeMap::new(),
         dependencies: Vec::with_capacity(binaries.len()),
         sources: prepared_sources,
@@ -462,6 +480,7 @@ fn require_disk_space(required: u64, available: u64) -> Result<(), InputError> {
 pub(crate) struct PreparedInputs {
     pub(crate) recipe: RecipeFeatures,
     pub(crate) project_certificate: Option<ProjectCertificate>,
+    pub(crate) project_public_key: Option<ProjectPublicKey>,
     pub(crate) packages: BTreeMap<String, PathBuf>,
     pub(crate) dependencies: Vec<BuildDependency>,
     pub(crate) sources: Vec<PreparedSource>,
