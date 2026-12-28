@@ -1,5 +1,6 @@
 export const places = {
   projects: { to: "/project", label: "Projects" },
+  search: { to: "/search", label: "Search" },
   monitor: { to: "/monitor", label: "Monitor" },
   components: { to: "/components", label: "Components" },
   homeProject: {

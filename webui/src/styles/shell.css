@@ -432,6 +432,83 @@ body {
   color: var(--foreground);
 }
 
+.search-page {
+  max-inline-size: 52rem;
+}
+
+.search-page search {
+  max-inline-size: 36rem;
+  margin-block: 1rem;
+}
+
+.search-page label {
+  display: block;
+  font-weight: 600;
+}
+
+.search-controls,
+.search-categories,
+.search-pagination {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.search-controls {
+  margin-block: 0.25rem;
+}
+
+.search-controls :is(input, button) {
+  min-block-size: 3rem;
+}
+
+.search-hint,
+.search-status,
+.search-results span {
+  color: var(--muted-text);
+  font-size: 0.875rem;
+}
+
+.search-categories {
+  border-block-end: 1px solid var(--border);
+}
+
+.search-categories a {
+  padding: 0.75rem;
+  border-block-end: 2px solid transparent;
+  color: var(--link-foreground);
+}
+
+.search-categories [aria-current="page"] {
+  border-block-end-color: currentColor;
+  font-weight: 700;
+}
+
+.search-status,
+.search-pagination {
+  margin-block: 1rem;
+}
+
+.search-results {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.search-results li {
+  display: grid;
+  gap: 0.25rem;
+  padding-block: 0.75rem;
+  border-block-start: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.search-results a {
+  justify-self: start;
+  color: var(--link-foreground);
+  font-weight: 600;
+}
+
 @media (width < 48rem) {
   .shell-global-toggle {
     display: inline-flex;

@@ -152,6 +152,23 @@ const routes = [
   createRoute({ getParentRoute, path: "/", component: HomePage }),
   createRoute({
     getParentRoute,
+    path: places.search.to,
+    validateSearch: (
+      s,
+    ): { q?: string; kind?: "project" | "package"; page?: number } => {
+      return {
+        q: sourcePath(s.q)?.trim() || undefined,
+        kind: s.kind === "package" ? "package" : undefined,
+        page: snapshotId(s.page),
+      };
+    },
+    component: lazyRouteComponent(
+      () => import("./pages/SearchPage"),
+      "SearchPage",
+    ),
+  }),
+  createRoute({
+    getParentRoute,
     path: "/monitor",
     component: lazyRouteComponent(
       () => import("./pages/MonitorPage"),
