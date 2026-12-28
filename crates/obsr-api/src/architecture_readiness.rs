@@ -2,12 +2,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    future::Future,
     time::Duration,
 };
 
 use obsr_backend::{WorkerComponent, WorkerComponentStatus};
 use obsr_db::{
-    build::workers::{PgWorkers, Worker, WorkerRepository},
+    build::workers::{PgWorkers, Worker, WorkerRepository, component_registrations},
     redis::{DaemonKind, DaemonState, DaemonStatus, RedisOp, best_effort},
 };
 use obsr_model::{types::Arch, xml::WorkerStatus};
@@ -21,10 +22,7 @@ pub(crate) fn status_deadline() -> Instant {
     Instant::now() + Duration::from_secs(2)
 }
 
-pub(crate) async fn worker_components(
-    state: &AppState,
-    deadline: Instant,
-) -> Option<Vec<WorkerComponent>> {
+async fn worker_components(state: &AppState, deadline: Instant) -> Option<Vec<WorkerComponent>> {
     let backend = state.worker_components.as_deref()?;
     timeout_at(deadline, backend.worker_components())
         .await
@@ -61,21 +59,93 @@ pub(crate) async fn scheduler_arches(state: &AppState) -> Vec<Arch> {
 
 pub(crate) struct Inventory {
     daemons: Option<Vec<DaemonStatus>>,
-    workers: Option<Vec<Worker>>,
+    workers: Option<Vec<RegisteredWorker>>,
 }
 
-pub(crate) async fn inventory(state: &AppState, deadline: Instant) -> Inventory {
-    let (daemons, workers) = tokio::join!(
-        timeout_at(deadline, daemon_snapshot(state)),
-        timeout_at(deadline, async {
-            let mut connection = state.pool.acquire().await.ok()?;
-            PgWorkers.list(&mut connection).await.ok()
-        }),
-    );
-    Inventory {
-        daemons: daemons.ok().flatten(),
-        workers: workers.ok().flatten(),
-    }
+struct RegisteredWorker {
+    worker: Worker,
+    fence: RegistrationFence,
+}
+
+enum RegistrationFence {
+    Uncertain,
+    Legacy,
+    Current,
+}
+
+type Generations = HashMap<String, Option<i64>>;
+
+async fn worker_generations(state: &AppState) -> Option<Generations> {
+    let mut connection = state.pool.acquire().await.ok()?;
+    Some(
+        component_registrations(&mut connection)
+            .await
+            .ok()?
+            .into_iter()
+            .map(|row| (row.worker_id, row.generation))
+            .collect(),
+    )
+}
+
+async fn registered_workers(
+    state: &AppState,
+    before: Option<&Generations>,
+) -> Option<Vec<RegisteredWorker>> {
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .ok()?;
+    // Both queries have the same worker rows in worker ID order.
+    let workers = PgWorkers.list(&mut tx).await.ok()?;
+    let registrations = component_registrations(&mut tx).await.ok()?;
+    tx.commit().await.ok()?;
+    Some(
+        workers
+            .into_iter()
+            .zip(registrations)
+            .map(|(worker, row)| {
+                let fence = match before.and_then(|before| before.get(&row.worker_id)) {
+                    Some(previous) if *previous == row.generation => match row.generation {
+                        Some(_) => RegistrationFence::Current,
+                        None => RegistrationFence::Legacy,
+                    },
+                    _ => RegistrationFence::Uncertain,
+                };
+                RegisteredWorker { worker, fence }
+            })
+            .collect(),
+    )
+}
+
+pub(crate) async fn observe<T>(
+    state: &AppState,
+    deadline: Instant,
+    activity: impl Future<Output = T>,
+) -> (Inventory, Option<Vec<WorkerComponent>>, T) {
+    let (daemons, (workers, components, activity)) =
+        tokio::join!(timeout_at(deadline, daemon_snapshot(state)), async {
+            // Bracket both status reads: neither exposes its registration
+            // generation. Never hold a database transaction across these reads.
+            let before = timeout_at(deadline, worker_generations(state))
+                .await
+                .ok()
+                .flatten();
+            let (components, activity) = tokio::join!(worker_components(state, deadline), activity);
+            let workers = timeout_at(deadline, registered_workers(state, before.as_ref()))
+                .await
+                .ok()
+                .flatten();
+            (workers, components, activity)
+        },);
+    (
+        Inventory {
+            daemons: daemons.ok().flatten(),
+            workers,
+        },
+        components,
+        activity,
+    )
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -213,11 +283,17 @@ struct Activity<'a> {
 }
 
 fn worker_online(
-    worker: &Worker,
+    registration: &RegisteredWorker,
     component: Option<&WorkerComponent>,
     components_known: bool,
     activity: &Activity<'_>,
 ) -> Option<bool> {
+    let legacy = match registration.fence {
+        RegistrationFence::Uncertain => return None,
+        RegistrationFence::Legacy => true,
+        RegistrationFence::Current => false,
+    };
+    let worker = &registration.worker;
     let hello = &worker.hello;
     if [activity.idle, activity.down, activity.away]
         .into_iter()
@@ -236,14 +312,14 @@ fn worker_online(
             match component.status {
                 WorkerComponentStatus::Online if activity.down.is_none() => Some(true),
                 WorkerComponentStatus::Offline if activity.idle.is_none() => Some(false),
-                WorkerComponentStatus::Unknown if activity.idle.is_some() => Some(true),
+                WorkerComponentStatus::Unknown if legacy && activity.idle.is_some() => Some(true),
                 _ => None,
             }
         }
-        // An accepted idle record is positive liveness evidence even when
-        // component reporting is not installed. Down alone is not evidence:
-        // the activity reader also reports down when its cache is unavailable.
-        None if !components_known && activity.idle.is_some() => Some(true),
+        // Only legacy workers can rely on an unversioned idle observation.
+        // Down alone is not evidence: the activity reader also reports down
+        // when its cache is unavailable.
+        None if legacy && !components_known && activity.idle.is_some() => Some(true),
         _ => None,
     }
 }
@@ -319,13 +395,14 @@ impl Inventory {
             .flatten()
             .map(|worker| (worker.worker_id.as_str(), worker))
             .collect();
-        for worker in self.workers.iter().flatten() {
+        for registration in self.workers.iter().flatten() {
+            let worker = &registration.worker;
             let hello = &worker.hello;
             let observed = activity
                 .remove(hello.worker_id.as_str())
                 .unwrap_or_default();
             let online = worker_online(
-                worker,
+                registration,
                 by_id.remove(hello.worker_id.as_str()),
                 components.is_some(),
                 &observed,

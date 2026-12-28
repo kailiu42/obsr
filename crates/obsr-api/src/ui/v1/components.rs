@@ -264,22 +264,20 @@ pub(in crate::ui) async fn get_components(
         .component_probes
         .as_deref()
         .filter(|probes| !probes.is_empty());
-    let (control_plane, workers, inventory, snapshot) = tokio::join!(
+    let (control_plane, (inventory, workers, snapshot)) = tokio::join!(
         async {
             match probes {
                 Some(probes) => probes.collect(deadline).await,
                 None => Vec::new(),
             }
         },
-        architecture_readiness::worker_components(&state, deadline),
-        architecture_readiness::inventory(&state, deadline),
-        async {
+        architecture_readiness::observe(&state, deadline, async {
             let backend = state.workers.as_deref()?;
             timeout_at(deadline, backend.worker_status())
                 .await
                 .ok()?
                 .ok()
-        },
+        }),
     );
     let architecture_readiness = inventory
         .summarize(

@@ -295,6 +295,31 @@ async fn worker_overview_combines_scheduler_and_worker_inventory() {
 }
 
 #[tokio::test]
+async fn worker_overview_ignores_idle_evidence_from_before_worker_reconnect() {
+    let (source_api, cache) = tokio::join!(SourceApi::start(), TestRedis::start());
+    let cookie = source_api.session(BOB).await;
+    let db = source_api.db();
+    let sources = Arc::new(
+        BackendSourceService::connect(db.clone(), source_api.store().token_path())
+            .expect("connect to the real source store"),
+    );
+    let api = Api::new(
+        &source_api.trigger_config(None),
+        db.pool().clone(),
+        Some(cache.redis().clone()),
+        sources,
+    )
+    .expect("assemble API with the cache");
+    let router = architecture_readiness::configure_reconnect(api, db, cache.redis())
+        .await
+        .router();
+    architecture_readiness::assert_reconnect_readiness(&worker_overview(&router, &cookie).await);
+    drop(router);
+    cache.close().await;
+    source_api.close().await;
+}
+
+#[tokio::test]
 async fn worker_overview_counts_workers_and_masks_inaccessible_jobs() {
     let api = SourceApi::configured(None, |api, _| {
         api.with_workers(Arc::new(Workers(snapshot())))

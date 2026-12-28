@@ -581,13 +581,13 @@ async fn get_worker_status(
 ) -> Result<Json<WorkerOverview>, UiError> {
     let subject = state.authz.subject(&principal).await?;
     let deadline = architecture_readiness::status_deadline();
-    let (snapshot, (inventory, components)) =
-        tokio::try_join!(worker::visible_snapshot(&state, &subject), async {
-            Ok::<_, ApiError>(tokio::join!(
-                architecture_readiness::inventory(&state, deadline),
-                architecture_readiness::worker_components(&state, deadline),
-            ))
-        },)?;
+    let (inventory, components, snapshot) = architecture_readiness::observe(
+        &state,
+        deadline,
+        worker::visible_snapshot(&state, &subject),
+    )
+    .await;
+    let snapshot = snapshot?;
     let readiness = inventory.summarize(
         &state.scheduler_arches,
         components.as_deref(),
