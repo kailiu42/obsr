@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT repository_name AS \"repository_name!\", arch AS \"arch!\",\n                  package_name AS \"package_name!\"\n           FROM build_job_history WHERE project_name = $1\n           UNION\n           SELECT r.name, h.arch, h.package_name\n           FROM build_history h\n           JOIN repositories r ON r.id = h.repository_id\n           JOIN projects p ON p.id = r.project_id\n           WHERE p.name = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repository_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "arch!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "package_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "71e4f0aaac209211dfc8be8c369b7a11e70c249a997956d443a71bbad2f82e0b"
+}

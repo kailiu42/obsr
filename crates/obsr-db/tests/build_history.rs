@@ -1,6 +1,10 @@
 #![cfg(feature = "testing")]
 
-use obsr_db::build::history::{self, JobHistoryFilter};
+use std::num::NonZeroU32;
+
+use obsr_db::build::history::{
+    self, HistoryFilter, HistoryKey, HistoryRow, HistoryView, JobHistoryFilter,
+};
 use obsr_db::build::jobs::{
     BuildJobRepository, BuildJobState, FailureStage, JobAttempt, PgBuildJobs,
 };
@@ -13,6 +17,639 @@ use obsr_model::events::BuildFinishedV1;
 use obsr_model::types::{Attempt, BuildOutcome, JobId, MultibuildName, Prpa};
 use serde_json::Value;
 use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
+
+#[tokio::test]
+async fn history_pages_preserve_exact_scope_and_microsecond_attempt_order() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let stamp = OffsetDateTime::UNIX_EPOCH + Duration::microseconds(123_456);
+    sqlx::query(
+        "INSERT INTO build_job_history (
+            project_name, repository_name, arch, package_name, job_id, attempt,
+            srcmd5, versrel, bcnt, ready_at, finished_at, code
+         ) SELECT project, repo, arch, package, job, attempt, $2, '1-1', 1,
+                  $1::timestamptz, $1::timestamptz + us * interval '1 microsecond', 'failed'
+           FROM (VALUES ('A', 'repo',  'x86_64',  'pkg:debug',  20, 2,  0),
+                        ('A', 'repo',  'x86_64',  'pkg:debug',  20, 1,  0),
+                        ('B', 'other', 'aarch64', 'pkg',        30, 1,  0),
+                        ('B', 'other', 'aarch64', 'pkg',        99, 1, -1),
+                        ('A', 'repo',  'x86_64',  'pkg',        51, 1,  1),
+                        ('B', 'other', 'aarch64', 'pkg:debug',  52, 1,  1),
+                        ('B', 'repo',  'x86_64',  'pkg:debug',  53, 1,  1),
+                        ('A', 'other', 'aarch64', 'pkg',        54, 1,  1)
+           ) AS fixtures(project, repo, arch, package, job, attempt, us)",
+    )
+    .bind(stamp)
+    .bind(SRCMD5)
+    .execute(pool)
+    .await
+    .expect("seed exact pairs and off-scope permutations");
+
+    let a = "A/repo/x86_64".parse().expect("valid target");
+    let b = "B/other/aarch64".parse().expect("valid target");
+    let base = "pkg".parse().expect("valid package");
+    let debug = "pkg:debug".parse().expect("valid flavor");
+    let scope = [(&a, &debug), (&b, &base), (&a, &debug)];
+    let limit = NonZeroU32::new(2).unwrap();
+    let mut conn = pool.acquire().await.expect("history reader");
+    let empty = history::history_page(
+        &mut conn,
+        &[],
+        HistoryView::Settled,
+        Default::default(),
+        None,
+        limit,
+    )
+    .await
+    .expect("read empty scope");
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.next_key, None);
+    let first = history::history_page(
+        &mut conn,
+        &scope,
+        HistoryView::Settled,
+        Default::default(),
+        None,
+        limit,
+    )
+    .await
+    .expect("read first page");
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .map(|row| (
+                row.project_name.as_str(),
+                row.package_name.as_str(),
+                row.key()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "B",
+                "pkg",
+                HistoryKey {
+                    finished_at: stamp,
+                    job_id: 30,
+                    attempt: 1,
+                },
+            ),
+            (
+                "A",
+                "pkg:debug",
+                HistoryKey {
+                    finished_at: stamp,
+                    job_id: 20,
+                    attempt: 2,
+                },
+            ),
+        ]
+    );
+    assert_eq!(first.next_key, Some(first.items[1].key()));
+
+    sqlx::query(
+        "INSERT INTO build_job_history (
+            project_name, repository_name, arch, package_name, job_id, attempt,
+            srcmd5, versrel, bcnt, ready_at, finished_at, code
+         ) VALUES ('A', 'repo', 'x86_64', 'pkg:debug', 10, 1, $1, '1-1', 1, $2, $2, 'failed')",
+    )
+    .bind(SRCMD5)
+    .bind(stamp + Duration::microseconds(1))
+    .execute(pool)
+    .await
+    .expect("settle a newer attempt between pages");
+    let second = history::history_page(
+        &mut conn,
+        &scope,
+        HistoryView::Settled,
+        Default::default(),
+        first.next_key,
+        limit,
+    )
+    .await
+    .expect("continue below the first page");
+    assert_eq!(
+        second.items.iter().map(|row| row.key()).collect::<Vec<_>>(),
+        [
+            HistoryKey {
+                finished_at: stamp,
+                job_id: 20,
+                attempt: 1,
+            },
+            HistoryKey {
+                finished_at: stamp - Duration::microseconds(1),
+                job_id: 99,
+                attempt: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        second.next_key, None,
+        "a full last page has no continuation"
+    );
+
+    for (authorized, target, package, id, attempt, expected) in [
+        (&scope[..], &a, &debug, 20, 1, true),
+        (&scope[..], &a, &debug, 20, 2, true),
+        (&scope[..], &a, &debug, 20, 3, false),
+        (&scope[..], &a, &debug, 30, 1, false),
+        (&scope[..], &a, &base, 51, 1, false),
+        (&scope[..], &b, &debug, 52, 1, false),
+        (&scope[..], &b, &base, 30, 1, true),
+        (&[][..], &b, &base, 30, 1, false),
+    ] {
+        let job = JobAttempt {
+            id: JobId::new(id),
+            attempt: Attempt::new(attempt),
+        };
+        assert_eq!(
+            history::history_attempt(&mut conn, authorized, target, package, job)
+                .await
+                .expect("check retained attempt ownership"),
+            expected,
+            "membership of {target}/{package} for {id}/{attempt}"
+        );
+    }
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn settled_history_combines_filters_with_exact_endpoints_and_literal_text() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let since = OffsetDateTime::UNIX_EPOCH + Duration::microseconds(123_456);
+    sqlx::query(
+        "INSERT INTO build_job_history (
+            project_name, repository_name, arch, package_name, job_id, attempt,
+            srcmd5, versrel, bcnt, ready_at, started_at, finished_at, code, worker_id, reason
+         ) SELECT 'A', repo, arch, package, job, 1, $2, '1-1', 1,
+                  $1::timestamptz, stamp - elapsed * interval '1 microsecond',
+                  stamp, code, worker, reason
+           FROM (VALUES
+               (1,  0,  2999999, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (2,  1,  4999999, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (3, -1,  3000000, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (4,  2,  3000000, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (5,  0,  1999999, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (6,  0,  5000000, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (7,  0,     NULL, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (8,  0,  3000000, 'repo',  'x86_64',  'pkg:debug', 'failed',    NULL,       'source %_ changed'),
+               (9,  0,  3000000, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', NULL),
+               (10, 0,  3000000, 'repo',  'x86_64',  'pkg:debug', 'failed',    'workerXY', 'source %_ changed'),
+               (11, 0,  3000000, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source xy changed'),
+               (12, 0,  3000000, 'other', 'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (13, 0,  3000000, 'repo',  'aarch64', 'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (14, 0,  3000000, 'repo',  'x86_64',  'pkg',       'failed',    'worker%_', 'source %_ changed'),
+               (15, 0,  3000000, 'repo',  'x86_64',  'pkg:debug', 'succeeded', 'worker%_', 'source %_ changed'),
+               (16, 0, -1500000, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_', 'source %_ changed'),
+               (17, 0,  3000000, 'repo',  'x86_64',  'pkg:debug', 'failed',    'worker%_2','source %_ changed')
+           ) AS fixtures(job, us, elapsed, repo, arch, package, code, worker, reason)
+           CROSS JOIN LATERAL (SELECT $1::timestamptz + us * interval '1 microsecond' AS stamp) t",
+    )
+    .bind(since)
+    .bind(SRCMD5)
+    .execute(pool)
+    .await
+    .expect("seed matching attempts and a near miss for each filter");
+
+    let target: Prpa = "A/repo/x86_64".parse().expect("valid target");
+    let other_repo = "A/other/x86_64".parse().expect("valid target");
+    let other_arch = "A/repo/aarch64".parse().expect("valid target");
+    let base = "pkg".parse().expect("valid package");
+    let debug = "pkg:debug".parse().expect("valid flavor");
+    let scope = [
+        (&target, &debug),
+        (&target, &base),
+        (&other_repo, &debug),
+        (&other_arch, &debug),
+    ];
+    let filters = HistoryFilter {
+        repository: Some(target.repository()),
+        arch: Some(target.arch()),
+        package: Some(&debug),
+        since: Some(since),
+        before: Some(since + Duration::microseconds(2)),
+        outcome: Some(&BuildOutcome::Failed),
+        min_duration_seconds: Some(2),
+        max_duration_seconds: Some(4),
+        worker: Some("worker%_"),
+        reason: Some("%_"),
+    };
+    let limit = NonZeroU32::new(20).unwrap();
+    let mut conn = pool.acquire().await.expect("history reader");
+    for (filter, expected) in [
+        (filters, &[(2, Some(4)), (1, Some(2))][..]),
+        (
+            HistoryFilter {
+                min_duration_seconds: Some(0),
+                max_duration_seconds: Some(0),
+                ..filters
+            },
+            &[(16, Some(0))],
+        ),
+        (
+            HistoryFilter {
+                min_duration_seconds: None,
+                max_duration_seconds: Some(0),
+                ..filters
+            },
+            &[(16, Some(0))],
+        ),
+        (
+            HistoryFilter {
+                min_duration_seconds: None,
+                max_duration_seconds: None,
+                ..filters
+            },
+            &[
+                (2, Some(4)),
+                (16, Some(0)),
+                (7, None),
+                (6, Some(5)),
+                (5, Some(1)),
+                (1, Some(2)),
+            ],
+        ),
+    ] {
+        let page =
+            history::history_page(&mut conn, &scope, HistoryView::Settled, filter, None, limit)
+                .await
+                .expect("read filtered attempts");
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|row| (row.job_id, row.duration_seconds))
+                .collect::<Vec<_>>(),
+            expected,
+            "{filter:?}"
+        );
+        assert_eq!(page.next_key, None);
+    }
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn settled_history_requires_terminal_proof_for_failure_diagnostics() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let (prpa, shard) = seed_target(pool).await;
+    let mut conn = pool.acquire().await.expect("history reader");
+    let target = resolve_target(&mut conn, &prpa)
+        .await
+        .expect("resolve target")
+        .expect("configured target");
+    let mut ids = Vec::new();
+    for detail in [
+        "import failure",
+        "worker failure",
+        "attempt",
+        "time",
+        "owner",
+        "code",
+        "result",
+    ] {
+        let job = seed_job(pool, &target, shard, &FAILED_JOB).await;
+        let mut tx = pool.begin().await.expect("begin settlement");
+        if matches!(detail, "worker failure" | "result") {
+            PgBuildJobs
+                .mark_imported(&mut tx, job)
+                .await
+                .expect("record finished build failure");
+            sqlx::query("UPDATE build_jobs SET failure_reason = $1 WHERE id = $2")
+                .bind(detail)
+                .bind(job.id.get())
+                .execute(&mut *tx)
+                .await
+                .expect("seed terminal worker diagnostics");
+        } else {
+            PgBuildJobs
+                .mark_failed(&mut tx, job, FailureStage::Import, detail)
+                .await
+                .expect("record import failure");
+        }
+        tx.commit().await.expect("commit settlement");
+        ids.push(job.id.get());
+    }
+    let [
+        import_failure,
+        worker_failure,
+        attempt,
+        time,
+        owner,
+        code,
+        result,
+    ]: [i64; 7] = ids.try_into().expect("one job per diagnostic proof case");
+
+    sqlx::query(
+        "UPDATE build_jobs
+         SET attempt = attempt + (id = $1)::int,
+             finished_at = finished_at + (id = $2)::int * interval '1 microsecond',
+             package_name = CASE WHEN id = $3 THEN 'pkg:other' ELSE package_name END,
+             result = CASE WHEN id = $4 THEN 'succeeded' ELSE result END
+         WHERE id IN ($1, $2, $3, $4)",
+    )
+    .bind(attempt)
+    .bind(time)
+    .bind(owner)
+    .bind(result)
+    .execute(pool)
+    .await
+    .expect("break one proof predicate per live job");
+    sqlx::query("UPDATE build_job_history SET code = 'unchanged' WHERE job_id = $1")
+        .bind(code)
+        .execute(pool)
+        .await
+        .expect("attach an unchanged snapshot to an otherwise matching job");
+
+    let package = FAILED_JOB.package_name.parse().expect("valid flavor");
+    let page = history::history_page(
+        &mut conn,
+        &[(&prpa, &package)],
+        HistoryView::Settled,
+        Default::default(),
+        None,
+        NonZeroU32::new(10).unwrap(),
+    )
+    .await
+    .expect("read settled diagnostic details");
+    let mut details = page
+        .items
+        .iter()
+        .map(|row| (row.job_id, row.code.as_str(), row.failure_reason.as_deref()))
+        .collect::<Vec<_>>();
+    details.sort_unstable_by_key(|detail| detail.0);
+    assert_eq!(
+        details,
+        [
+            (import_failure, "failed", Some("import failure")),
+            (worker_failure, "failed", Some("worker failure")),
+            (attempt, "failed", None),
+            (time, "failed", None),
+            (owner, "failed", None),
+            (code, "unchanged", None),
+            (result, "failed", None),
+        ]
+    );
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn successful_history_survives_retention_without_borrowing_unrelated_attempt_metadata() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let (prpa, shard) = seed_target(pool).await;
+    let mut conn = pool.acquire().await.expect("history reader");
+    let target = resolve_target(&mut conn, &prpa)
+        .await
+        .expect("resolve target")
+        .expect("configured target");
+    let success = seed_job(pool, &target, shard, &SUCCESSFUL_JOB).await;
+    let finished_at: OffsetDateTime = sqlx::query_scalar(
+        "UPDATE build_jobs
+         SET started_at = finished_at - interval '4.9 seconds',
+             worker_id = 'original-worker', reason = 'original reason', rev = 'source-rev'
+         WHERE id = $1 RETURNING finished_at",
+    )
+    .bind(success.id.get())
+    .fetch_one(pool)
+    .await
+    .expect("seed metadata for the original successful attempt");
+    let mut tx = pool.begin().await.expect("begin successful import");
+    PgBuildJobs
+        .mark_imported(&mut tx, success)
+        .await
+        .expect("record successful attempt and durable success");
+    tx.commit().await.expect("commit successful import");
+
+    for fixture in [
+        FinishedJob {
+            package_name: "pkg:historic",
+            ..FAILED_JOB
+        },
+        FinishedJob {
+            package_name: "pkg:historic",
+            outcome: "unchanged",
+            finished_ago: "1 hour",
+            ..FAILED_JOB
+        },
+    ] {
+        import_job(pool, &target, shard, &fixture).await;
+    }
+    sqlx::query(
+        "WITH foreign_project AS (
+            INSERT INTO projects (name, src_shard_id, repo_shard_id)
+            SELECT 'B', src_shard_id, repo_shard_id FROM projects WHERE name = 'A'
+            RETURNING id
+         ), foreign_repo AS (
+            INSERT INTO repositories (project_id, name)
+            SELECT id, 'repo' FROM foreign_project RETURNING id
+         )
+         INSERT INTO build_history (
+             repository_id, arch, package_name, job_id, attempt,
+             srcmd5, versrel, bcnt, finished_at
+         ) SELECT id, 'x86_64', 'pkg:historic', 100, 1, $1, '1-1', 1, now() FROM foreign_repo",
+    )
+    .bind(SRCMD5)
+    .execute(pool)
+    .await
+    .expect("seed success retained in a different project");
+
+    let package: MultibuildName = SUCCESSFUL_JOB.package_name.parse().expect("valid flavor");
+    let historic: MultibuildName = "pkg:historic".parse().expect("valid flavor");
+    let foreign: Prpa = "B/repo/x86_64".parse().expect("valid target");
+    let scope = [
+        (&prpa, &package),
+        (&prpa, &historic),
+        (&foreign, &package),
+        (&prpa, &package),
+    ];
+    let limit = NonZeroU32::new(10).unwrap();
+    let successful = history::history_page(
+        &mut conn,
+        &scope,
+        HistoryView::Successful,
+        Default::default(),
+        None,
+        limit,
+    )
+    .await
+    .expect("read success with exact settled metadata");
+    let [mut original]: [HistoryRow; 1] =
+        successful.items.try_into().expect("one authorized success");
+    assert_eq!(original.project_name, "A");
+    assert_eq!(original.repository_name, "repo");
+    assert_eq!(original.arch, "x86_64");
+    assert_eq!(original.package_name, package.as_str());
+    assert_eq!(original.job_id, success.id.get());
+    assert_eq!(u32::try_from(original.attempt), Ok(success.attempt.get()));
+    assert_eq!(original.rev.as_deref(), Some("source-rev"));
+    assert_eq!(original.srcmd5, SRCMD5);
+    assert_eq!(original.versrel, "1-1");
+    assert_eq!(original.bcnt, 4);
+    assert_eq!(original.finished_at, finished_at);
+    assert_eq!(
+        original.started_at,
+        Some(finished_at - Duration::milliseconds(4900))
+    );
+    assert_eq!(original.duration_seconds, Some(4));
+    assert_eq!(original.code, "succeeded");
+    assert_eq!(original.worker_id.as_deref(), Some("original-worker"));
+    assert_eq!(original.reason.as_deref(), Some("original reason"));
+    assert_eq!(original.failure_reason, None);
+    let empty = history::history_page(
+        &mut conn,
+        &[],
+        HistoryView::Successful,
+        Default::default(),
+        None,
+        limit,
+    )
+    .await
+    .expect("read successful history with no authorized pairs");
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.next_key, None);
+
+    let mut settled = history::history_page(
+        &mut conn,
+        &scope,
+        HistoryView::Settled,
+        Default::default(),
+        None,
+        limit,
+    )
+    .await
+    .expect("read all settled outcomes");
+    settled.items.sort_unstable_by_key(|row| row.job_id);
+    assert_eq!(
+        settled
+            .items
+            .iter()
+            .map(|row| (row.package_name.as_str(), row.code.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("pkg:flavor", "succeeded"),
+            ("pkg:historic", "failed"),
+            ("pkg:historic", "unchanged"),
+        ]
+    );
+
+    for retention in [None, Some(30)] {
+        history::maintain_partitions(pool, retention)
+            .await
+            .expect("maintain monthly history partitions");
+        let mut candidates = history::history_candidates(&mut conn, prpa.project())
+            .await
+            .expect("list distinct historical pairs in A");
+        candidates.sort_unstable();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|(target, name)| (target, name))
+                .collect::<Vec<_>>(),
+            [(&prpa, &package), (&prpa, &historic)]
+        );
+    }
+    let foreign_candidates = history::history_candidates(&mut conn, foreign.project())
+        .await
+        .expect("list only project B's pair");
+    assert_eq!(foreign_candidates, [(foreign.clone(), historic.clone())]);
+
+    sqlx::query("DELETE FROM build_jobs WHERE id = $1")
+        .bind(success.id.get())
+        .execute(pool)
+        .await
+        .expect("remove the original live job");
+    let settled = history::history_page(
+        &mut conn,
+        &[(&prpa, &package)],
+        HistoryView::Settled,
+        Default::default(),
+        None,
+        limit,
+    )
+    .await
+    .expect("read settled view after partition retention");
+    assert!(settled.items.is_empty());
+    for (target, name, expected) in [
+        (&prpa, &package, true),
+        (&prpa, &historic, false),
+        (&foreign, &package, false),
+    ] {
+        assert_eq!(
+            history::history_attempt(&mut conn, &scope, target, name, success)
+                .await
+                .expect("check ownership from successful history alone"),
+            expected,
+            "membership of {target}/{name}"
+        );
+    }
+
+    original.started_at = None;
+    original.worker_id = None;
+    original.reason = None;
+    for decoy in [
+        None,
+        Some("owner"),
+        Some("time"),
+        Some("attempt"),
+        Some("code"),
+    ] {
+        let mut tx = pool
+            .begin()
+            .await
+            .expect("begin isolated attempt collision");
+        if let Some(decoy) = decoy {
+            sqlx::query(
+                "INSERT INTO build_job_history (
+                    project_name, repository_name, arch, package_name, job_id, attempt,
+                    srcmd5, versrel, bcnt, ready_at, started_at, finished_at, code, worker_id, reason
+                 ) SELECT 'A', 'repo', arch,
+                          CASE WHEN $2 = 'owner' THEN 'pkg:historic' ELSE package_name END,
+                          job_id, attempt + ($2 = 'attempt')::int, srcmd5, versrel, bcnt, finished_at,
+                          finished_at - interval '60 seconds',
+                          finished_at + ($2 = 'time')::int * interval '1 microsecond',
+                          CASE WHEN $2 = 'code' THEN 'failed' ELSE 'succeeded' END,
+                          'unrelated worker', 'unrelated reason'
+                   FROM build_history WHERE job_id = $1",
+            )
+            .bind(success.id.get())
+            .bind(decoy)
+            .execute(&mut *tx)
+            .await
+            .expect("seed settled metadata that fails one join predicate");
+        }
+        let retained = history::history_page(
+            &mut tx,
+            &scope,
+            HistoryView::Successful,
+            HistoryFilter {
+                outcome: Some(&BuildOutcome::Succeeded),
+                min_duration_seconds: Some(4),
+                max_duration_seconds: Some(4),
+                ..Default::default()
+            },
+            None,
+            limit,
+        )
+        .await
+        .expect("read only durable success data without an exact settled match");
+        assert_eq!(
+            retained.items.as_slice(),
+            std::slice::from_ref(&original),
+            "decoy: {decoy:?}"
+        );
+        assert_eq!(retained.next_key, None);
+        tx.rollback()
+            .await
+            .expect("clear the isolated attempt collision");
+    }
+    drop(conn);
+    db.close().await;
+}
 
 #[tokio::test]
 async fn creates_months_moves_default_rows_and_applies_opt_in_retention() {

@@ -1,14 +1,348 @@
 //! Job history and successful builds for result views and release synchronization.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 
 use obsr_model::events::{BuildFinishedV1, EventPayload};
-use obsr_model::types::{Attempt, BuildOutcome, JobId, MultibuildName, Prpa};
+use obsr_model::types::{
+    Arch, Attempt, BuildOutcome, JobId, MultibuildName, ProjectName, Prpa, RepoName,
+};
 use sqlx::{PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
 
+use super::jobs::JobAttempt;
 use super::{BuildError, Target};
 use crate::events::{self, NewEvent};
+
+/// One authorized target and full package (including any flavor).
+pub type HistoryScopeEntry<'a> = (&'a Prpa, &'a MultibuildName);
+
+/// Which durable history to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryView {
+    /// Successful builds, including those whose attempt records were pruned.
+    Successful,
+    /// All retained settled attempts, including failed and unchanged builds.
+    Settled,
+}
+
+/// Optional restrictions within an already authorized scope.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HistoryFilter<'a> {
+    /// Exact repository name.
+    pub repository: Option<&'a RepoName>,
+    /// Exact target architecture.
+    pub arch: Option<&'a Arch>,
+    /// Exact package name including any flavor.
+    pub package: Option<&'a MultibuildName>,
+    /// Inclusive finish time.
+    pub since: Option<OffsetDateTime>,
+    /// Exclusive finish time.
+    pub before: Option<OffsetDateTime>,
+    /// Exact outcome.
+    pub outcome: Option<&'a BuildOutcome>,
+    /// Inclusive minimum duration in seconds.
+    pub min_duration_seconds: Option<i64>,
+    /// Inclusive maximum duration in seconds.
+    pub max_duration_seconds: Option<i64>,
+    /// Exact worker ID.
+    pub worker: Option<&'a str>,
+    /// Literal substring of the scheduling reason.
+    pub reason: Option<&'a str>,
+}
+
+/// Exclusive continuation key at PostgreSQL timestamp precision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryKey {
+    /// Completion time.
+    pub finished_at: OffsetDateTime,
+    /// Durable job ID, even after pruning.
+    pub job_id: i64,
+    /// Attempt that produced the row.
+    pub attempt: i32,
+}
+
+/// One page of history over the authorized target/package pairs.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct HistoryPage {
+    /// Rows in descending completion time, job ID, and attempt order.
+    pub items: Vec<HistoryRow>,
+    /// Last returned key, present only if another row matched.
+    pub next_key: Option<HistoryKey>,
+}
+
+/// A retained historical record with metadata from the exact attempt only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HistoryRow {
+    /// Project of the historical target.
+    pub project_name: String,
+    /// Repository of the historical target.
+    pub repository_name: String,
+    /// Architecture of the historical target.
+    pub arch: String,
+    /// Full package name, including any flavor.
+    pub package_name: String,
+    /// Durable job ID, even after pruning.
+    pub job_id: i64,
+    /// Attempt that produced the row.
+    pub attempt: i32,
+    /// Source revision selector.
+    pub rev: Option<String>,
+    /// Source revision checksum.
+    pub srcmd5: String,
+    /// Version and release.
+    pub versrel: String,
+    /// Build counter for the version and release.
+    pub bcnt: i32,
+    /// Start time, if reported and the attempt remains in history.
+    pub started_at: Option<OffsetDateTime>,
+    /// Completion time.
+    pub finished_at: OffsetDateTime,
+    /// Elapsed whole seconds, if known.
+    pub duration_seconds: Option<i64>,
+    /// Stable OBS wire spelling of the result.
+    pub code: String,
+    /// Worker ID, when retained.
+    pub worker_id: Option<String>,
+    /// Scheduling reason, when retained.
+    pub reason: Option<String>,
+    /// Failure detail from the terminal job for this exact attempt, when retained.
+    pub failure_reason: Option<String>,
+}
+
+impl HistoryRow {
+    /// Returns the row's position in the history order.
+    #[must_use]
+    pub fn key(&self) -> HistoryKey {
+        HistoryKey {
+            finished_at: self.finished_at,
+            job_id: self.job_id,
+            attempt: self.attempt,
+        }
+    }
+}
+
+/// Lists distinct retained target/package pairs in a project, including historical flavors.
+///
+/// These are retained names, not current source or target inventory. Callers must
+/// authorize the project before discovery and each pair before using it as a
+/// scope or exposing it.
+///
+/// # Errors
+///
+/// Returns an error if reading or decoding a pair fails.
+pub async fn history_candidates(
+    connection: &mut PgConnection,
+    project: &ProjectName,
+) -> Result<Vec<(Prpa, MultibuildName)>, BuildError> {
+    let candidates = sqlx::query!(
+        r#"SELECT repository_name AS "repository_name!", arch AS "arch!",
+                  package_name AS "package_name!"
+           FROM build_job_history WHERE project_name = $1
+           UNION
+           SELECT r.name, h.arch, h.package_name
+           FROM build_history h
+           JOIN repositories r ON r.id = h.repository_id
+           JOIN projects p ON p.id = r.project_id
+           WHERE p.name = $1"#,
+        project.as_str(),
+    )
+    .fetch_all(connection)
+    .await?;
+    candidates
+        .into_iter()
+        .map(|row| {
+            let target = Prpa::new(
+                project.clone(),
+                row.repository_name.parse()?,
+                row.arch.parse()?,
+            );
+            Ok((target, row.package_name.parse()?))
+        })
+        .collect()
+}
+
+/// Reads a history page after restricting both views to the authorized pairs.
+///
+/// Reauthorize pairs before fetching another page. The key excludes all rows at
+/// or above it; it does not freeze a snapshot across requests. An empty scope
+/// returns no rows and duplicate pairs do not duplicate rows.
+///
+/// # Errors
+///
+/// Returns a database error if reading history fails.
+pub async fn history_page(
+    connection: &mut PgConnection,
+    scope: &[HistoryScopeEntry<'_>],
+    view: HistoryView,
+    filter: HistoryFilter<'_>,
+    after: Option<HistoryKey>,
+    limit: NonZeroU32,
+) -> Result<HistoryPage, sqlx::Error> {
+    if scope.is_empty() {
+        return Ok(HistoryPage {
+            items: Vec::new(),
+            next_key: None,
+        });
+    }
+
+    // PostgreSQL zips these columns by position, so fill them in lockstep.
+    let mut projects = Vec::with_capacity(scope.len());
+    let mut repositories = Vec::with_capacity(scope.len());
+    let mut arches = Vec::with_capacity(scope.len());
+    let mut packages = Vec::with_capacity(scope.len());
+    for (target, package) in scope {
+        projects.push(target.project().as_str());
+        repositories.push(target.repository().as_str());
+        arches.push(target.arch().as_str());
+        packages.push(package.as_str());
+    }
+    let mut items = sqlx::query_as!(
+        HistoryRow,
+        r#"WITH allowed AS (
+               SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+                   AS a(project_name, repository_name, arch, package_name)
+           ), history AS (
+               SELECT p.name AS project_name, r.name AS repository_name,
+                      b.arch, b.package_name, b.job_id, b.attempt, b.rev, b.srcmd5,
+                      b.versrel, b.bcnt, h.started_at, b.finished_at, b.duration_seconds,
+                      'succeeded'::text AS code, h.worker_id, h.reason
+               FROM build_history b
+               JOIN repositories r ON r.id = b.repository_id
+               JOIN projects p ON p.id = r.project_id
+               LEFT JOIN build_job_history h
+                 ON (h.finished_at, h.job_id, h.attempt) = (b.finished_at, b.job_id, b.attempt)
+                AND (h.project_name, h.repository_name, h.arch, h.package_name) =
+                    (p.name, r.name, b.arch, b.package_name)
+                AND h.code = 'succeeded'
+               WHERE $5::boolean
+               UNION ALL
+               SELECT h.project_name, h.repository_name,
+                      h.arch, h.package_name, h.job_id, h.attempt, h.rev, h.srcmd5,
+                      h.versrel, h.bcnt, h.started_at, h.finished_at,
+                      CASE WHEN h.started_at IS NOT NULL THEN
+                          GREATEST(0, trunc(extract(epoch FROM h.finished_at - h.started_at)))::bigint
+                      END,
+                      h.code, h.worker_id, h.reason
+               FROM build_job_history h
+               WHERE NOT $5
+           ), page AS (
+               SELECT h.* FROM history h
+               WHERE EXISTS (
+                   SELECT FROM allowed a
+                   WHERE (a.project_name, a.repository_name, a.arch, a.package_name) =
+                         (h.project_name, h.repository_name, h.arch, h.package_name)
+               )
+                 AND ($6::text IS NULL OR h.repository_name = $6)
+                 AND ($7::text IS NULL OR h.arch = $7)
+                 AND ($8::text IS NULL OR h.package_name = $8)
+                 AND ($9::timestamptz IS NULL OR h.finished_at >= $9)
+                 AND ($10::timestamptz IS NULL OR h.finished_at < $10)
+                 AND ($11::text IS NULL OR h.code = $11)
+                 AND ($12::bigint IS NULL OR h.duration_seconds >= $12)
+                 AND ($13::bigint IS NULL OR h.duration_seconds <= $13)
+                 AND ($14::text IS NULL OR h.worker_id = $14)
+                 AND ($15::text IS NULL OR strpos(h.reason, $15) > 0)
+                 AND ($16::timestamptz IS NULL OR (h.finished_at, h.job_id, h.attempt) <
+                     ($16, $17::bigint, $18::integer))
+               ORDER BY h.finished_at DESC, h.job_id DESC, h.attempt DESC
+               LIMIT $19
+           )
+           SELECT h.project_name AS "project_name!", h.repository_name AS "repository_name!",
+                  h.arch AS "arch!", h.package_name AS "package_name!",
+                  h.job_id AS "job_id!", h.attempt AS "attempt!", h.rev,
+                  h.srcmd5 AS "srcmd5!", h.versrel AS "versrel!", h.bcnt AS "bcnt!",
+                  h.started_at, h.finished_at AS "finished_at!", h.duration_seconds,
+                  h.code AS "code!", h.worker_id, h.reason,
+                  CASE WHEN h.code = 'failed' THEN (
+                      SELECT j.failure_reason FROM build_jobs j
+                      JOIN repositories r ON r.id = j.repository_id
+                      JOIN projects p ON p.id = r.project_id
+                      WHERE (j.id, j.attempt, j.finished_at) = (h.job_id, h.attempt, h.finished_at)
+                        AND (p.name, r.name, j.arch, j.package_name) =
+                            (h.project_name, h.repository_name, h.arch, h.package_name)
+                        AND (j.state = 'failed' OR (j.state = 'done' AND j.result = 'failed'))
+                  ) END AS failure_reason
+           FROM page h
+           ORDER BY h.finished_at DESC, h.job_id DESC, h.attempt DESC"#,
+        &projects as _,
+        &repositories as _,
+        &arches as _,
+        &packages as _,
+        view == HistoryView::Successful,
+        filter.repository.map(RepoName::as_str),
+        filter.arch.map(Arch::as_str),
+        filter.package.map(MultibuildName::as_str),
+        filter.since,
+        filter.before,
+        filter.outcome.map(BuildOutcome::as_str),
+        filter.min_duration_seconds,
+        filter.max_duration_seconds,
+        filter.worker,
+        filter.reason,
+        after.map(|key| key.finished_at),
+        after.map(|key| key.job_id),
+        after.map(|key| key.attempt),
+        i64::from(limit.get()) + 1,
+    )
+    .fetch_all(connection)
+    .await?;
+
+    let next_key = if items.len() > limit.get() as usize {
+        items.pop();
+        items.last().map(HistoryRow::key)
+    } else {
+        None
+    };
+    Ok(HistoryPage { items, next_key })
+}
+
+/// Checks exact retained ownership in either history table.
+///
+/// A positive result does not prove that an archived log still exists. An
+/// unauthorized pair or one without surviving history returns `false`.
+///
+/// # Errors
+///
+/// Returns a database error if reading history fails.
+pub async fn history_attempt(
+    connection: &mut PgConnection,
+    scope: &[HistoryScopeEntry<'_>],
+    target: &Prpa,
+    package: &MultibuildName,
+    job: JobAttempt,
+) -> Result<bool, sqlx::Error> {
+    if !scope.contains(&(target, package)) {
+        return Ok(false);
+    }
+    let Ok(attempt) = i32::try_from(job.attempt.get()) else {
+        return Ok(false);
+    };
+
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT FROM build_job_history
+               WHERE project_name = $1 AND repository_name = $2 AND arch = $3
+                 AND package_name = $4 AND job_id = $5 AND attempt = $6
+               UNION ALL
+               SELECT FROM build_history h
+               JOIN repositories r ON r.id = h.repository_id
+               JOIN projects p ON p.id = r.project_id
+               WHERE p.name = $1 AND r.name = $2 AND h.arch = $3
+                 AND h.package_name = $4 AND h.job_id = $5 AND h.attempt = $6
+           ) AS "found!""#,
+        target.project().as_str(),
+        target.repository().as_str(),
+        target.arch().as_str(),
+        package.as_str(),
+        job.id.get(),
+        attempt,
+    )
+    .fetch_one(connection)
+    .await
+}
 
 /// Filters for a repository architecture's completed attempts.
 #[derive(Debug, Default, Clone, Copy)]
