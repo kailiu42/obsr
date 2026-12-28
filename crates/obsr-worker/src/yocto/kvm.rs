@@ -30,7 +30,7 @@ use tokio::{
 use crate::{cgroup::JobCgroup, resources::MIB};
 
 use super::{
-    Release, Run, RunResult,
+    Release, Run, RunResult, UnreapedProcess,
     podman::{End, cancelled, control_stat, finish, monitor_disk, open_log, stream_log},
     workspace,
 };
@@ -269,7 +269,10 @@ impl Kvm {
             result = result => result,
             result = monitor_disk(&spec, budget.disk_bytes, &mut stats) => result,
         };
-        spec.group.reap(spec.kill_grace).await?;
+        spec.group
+            .reap(spec.kill_grace)
+            .await
+            .context(UnreapedProcess)?;
         stats.main_wall_ms = u64::try_from(started.elapsed().as_millis()).ok();
         stats.main_cpu_ms =
             control_stat(spec.group, "cpu.stat", "usage_usec").map(|usec| usec / 1000);

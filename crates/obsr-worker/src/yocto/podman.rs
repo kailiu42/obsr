@@ -23,9 +23,12 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
-use crate::cgroup::{self, JobCgroup};
+use crate::{
+    cgroup::{self, JobCgroup},
+    slot::DrainCause,
+};
 
-use super::{Mount, Run, RunResult, valid_digest, workspace};
+use super::{BackendCleanup, Mount, Run, RunResult, valid_digest, workspace};
 
 const LOGFILE: &str = ".build.log";
 const MAX_STDOUT: usize = 8 * 1024 * 1024;
@@ -191,7 +194,7 @@ impl Podman {
             .and_then(|text| text.trim().parse().ok());
         stats.oom_kills = control_stat(spec.group, "memory.events", "oom_kill")
             .and_then(|count| count.try_into().ok());
-        cleanup?;
+        cleanup.context(BackendCleanup)?;
         let mut end = result?;
         if matches!(end, End::Exited(..))
             && let Some(mode) = cancel_mode(&stop)
@@ -695,27 +698,43 @@ pub(super) enum End {
 
 pub(super) fn finish(end: End, mut telemetry: ResourceTelemetry) -> RunResult {
     let cancelled = matches!(end, End::Cancelled(_));
-    let (outcome, stdout) = match end {
-        End::Exited(status, stdout) if status.success() => (JobOutcome::Succeeded, stdout),
-        End::Exited(status, _) if matches!(status.code(), Some(125..=127)) => {
-            (JobOutcome::Badhost, Vec::new())
-        }
-        End::Exited(_, stdout) => (JobOutcome::Failed, stdout),
-        End::Guest(0, stdout) => (JobOutcome::Succeeded, stdout),
-        End::Guest(_, stdout) => (JobOutcome::Failed, stdout),
+    let (outcome, stdout, drain) = match end {
+        End::Exited(status, stdout) if status.success() => (JobOutcome::Succeeded, stdout, None),
+        End::Exited(status, _) if matches!(status.code(), Some(125..=127)) => (
+            JobOutcome::Badhost,
+            Vec::new(),
+            Some(DrainCause::with_error(
+                "yocto_podman_exit",
+                anyhow::anyhow!("Yocto Podman exited with {status}"),
+            )),
+        ),
+        End::Exited(_, stdout) => (JobOutcome::Failed, stdout, None),
+        End::Guest(0, stdout) => (JobOutcome::Succeeded, stdout, None),
+        End::Guest(_, stdout) => (JobOutcome::Failed, stdout, None),
         End::Cancelled(CancelMode::Kill)
         | End::Timeout
         | End::StdoutLimit
         | End::InvalidGuestResult
-        | End::UnaccountableWorkspace => (JobOutcome::Failed, Vec::new()),
-        End::Cancelled(_) => (JobOutcome::Badhost, Vec::new()),
+        | End::UnaccountableWorkspace => (JobOutcome::Failed, Vec::new(), None),
+        End::Cancelled(mode) => (
+            JobOutcome::Badhost,
+            Vec::new(),
+            Some(DrainCause::with_error(
+                "yocto_cancelled",
+                anyhow::anyhow!("Yocto backend cancelled with {mode:?}"),
+            )),
+        ),
         End::DiskLimit => {
             telemetry.disk_evictions = Some(1);
-            (JobOutcome::Failed, Vec::new())
+            (JobOutcome::Failed, Vec::new(), None)
         }
         End::HostReserve => {
             telemetry.disk_evictions = Some(1);
-            (JobOutcome::Badhost, Vec::new())
+            (
+                JobOutcome::Badhost,
+                Vec::new(),
+                Some(DrainCause::new("yocto_host_reserve")),
+            )
         }
     };
     RunResult {
@@ -723,6 +742,7 @@ pub(super) fn finish(end: End, mut telemetry: ResourceTelemetry) -> RunResult {
         stdout,
         telemetry,
         cancelled,
+        drain,
     }
 }
 

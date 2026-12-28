@@ -237,7 +237,18 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
         .await?,
         Completion::Discard
     ));
-    assert!(matches!(event.try_recv(), Ok(slot::Event::Drain)));
+    let slot::Event::Drain(drain) = event.try_recv()? else {
+        bail!("incomplete Kubernetes cleanup did not request a host drain");
+    };
+    assert_eq!(
+        drain,
+        slot::HostDrain {
+            reason: "kube_cleanup",
+            slot: SLOT,
+            job_id: JOB_ID,
+            attempt: ATTEMPT,
+        }
+    );
     let recovered = scratch::Attempt::load(&path)?.context("lost reply erased intent")?;
     assert_eq!(recovered.request, intent.request);
     assert_eq!(recovered.id, Some(id));
@@ -310,23 +321,31 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
 
 #[tokio::test]
 async fn revoked_scratch_rejects_late_success_and_recovery_cannot_publish_it() -> Result<()> {
-    check_native_terminal(Scenario::ScratchLateSuccess, true).await
+    check_native_terminal(
+        Scenario::ScratchLateSuccess,
+        Some("kube_native_scratch_evidence"),
+    )
+    .await
 }
 
 #[tokio::test]
 async fn native_sandbox_rejection_quarantines_but_recipe_failure_does_not() -> Result<()> {
-    check_native_terminal(Scenario::NativeSandbox, true).await?;
-    check_native_terminal(Scenario::NativeRecipe, false).await
+    check_native_terminal(Scenario::NativeSandbox, Some("kube_native_preflight")).await?;
+    check_native_terminal(Scenario::NativeRecipe, None).await
 }
 
 #[tokio::test]
 async fn first_release_quarantines_only_confirmed_geometry_mismatch() -> Result<()> {
-    check_native_terminal(Scenario::ScratchGeometry, true).await?;
-    check_native_terminal(Scenario::ScratchUnavailable, false).await?;
-    check_native_terminal(Scenario::ScratchReleaseUnavailable, false).await
+    check_native_terminal(
+        Scenario::ScratchGeometry,
+        Some("kube_native_scratch_geometry"),
+    )
+    .await?;
+    check_native_terminal(Scenario::ScratchUnavailable, None).await?;
+    check_native_terminal(Scenario::ScratchReleaseUnavailable, None).await
 }
 
-async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<()> {
+async fn check_native_terminal(scenario: Scenario, drain_reason: Option<&str>) -> Result<()> {
     let api = Api::start().await?;
     let root = tempfile::tempdir()?;
     let mut config = api.config(root.path())?;
@@ -442,16 +461,24 @@ async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<(
     let (events, mut received) = mpsc::unbounded_channel();
     let run = || controller.execute_with_clock(&job, BUILDINFO, &events, || now, Duration::ZERO);
     let outcome = timeout(Duration::from_secs(3), run()).await?;
+    let quarantine = drain_reason.is_some();
     assert_eq!(
         controller.native_quarantined(),
         quarantine,
         "{}",
         String::from_utf8_lossy(&fs::read(path.join(".build.log"))?)
     );
-    assert_eq!(
-        matches!(received.try_recv(), Ok(slot::Event::Drain)),
-        quarantine
-    );
+    if let Some(reason) = drain_reason {
+        let slot::Event::Drain(drain) = received.try_recv()? else {
+            bail!("native quarantine did not request a host drain");
+        };
+        assert_eq!(
+            (drain.reason, drain.slot, drain.job_id, drain.attempt),
+            (reason, SLOT, JOB_ID, ATTEMPT)
+        );
+    } else {
+        assert!(!matches!(received.try_recv(), Ok(slot::Event::Drain(_))));
+    }
     assert!(state::read_optional(&path, state::NATIVE_RESULT)?.is_none());
     if before_first_release {
         assert_eq!(

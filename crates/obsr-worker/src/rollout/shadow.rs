@@ -39,7 +39,7 @@ use crate::{
     executor::{BuildClock, BuildPlan, native, native_inputs},
     inputs::PreparedInputs,
     resources::MIB,
-    slot::OWNER,
+    slot::{DrainCause, OWNER},
 };
 
 const LOG_PREFIX_BYTES: usize = 64 * 1024;
@@ -152,10 +152,12 @@ impl Drop for Evidence {
     }
 }
 
-/// Replay status and whether to retain its reservation and drain the worker.
-pub(crate) struct Completion {
-    pub(crate) evidence: Result<Evidence>,
-    pub(crate) drain: bool,
+type Completion = Result<Evidence, ReplayFailure>;
+
+/// Whether a failed replay was safely settled or requires host recovery.
+pub(crate) enum ReplayFailure {
+    Settled(anyhow::Error),
+    RetainRoot(DrainCause),
 }
 
 /// A replay supervised independently of the primary's result publication.
@@ -178,7 +180,10 @@ impl Shadow {
     pub(crate) async fn finish(mut self) -> Completion {
         match (&mut self.task).await {
             Ok(completion) => completion,
-            Err(error) => Completion::unreaped(error.into()),
+            Err(error) => Err(ReplayFailure::RetainRoot(DrainCause::with_error(
+                "worker_task",
+                error,
+            ))),
         }
     }
 }
@@ -187,15 +192,6 @@ impl Drop for Shadow {
     fn drop(&mut self) {
         // The detached supervisor still joins the blocking task and cleans up.
         self.cancellation.stop(StopReason::Canceled);
-    }
-}
-
-impl Completion {
-    fn unreaped(error: anyhow::Error) -> Self {
-        Self {
-            evidence: Err(error),
-            drain: true,
-        }
     }
 }
 
@@ -562,29 +558,43 @@ async fn cleanup(
     root: PathBuf,
 ) -> Completion {
     let mut evidence = match joined {
-        Ok(Err(error)) if error.is::<ReapError>() => return Completion::unreaped(error),
+        Ok(Err(error)) if error.is::<ReapError>() => {
+            return Err(ReplayFailure::RetainRoot(DrainCause::with_error(
+                "unreaped_process",
+                error,
+            )));
+        }
         Ok(result) => result,
-        Err(error) => return Completion::unreaped(error.into()),
+        Err(error) => {
+            return Err(ReplayFailure::RetainRoot(DrainCause::with_error(
+                "worker_task",
+                error,
+            )));
+        }
     };
     if let Err(error) = cgroups.cleanup(slot, grace).await {
-        return Completion::unreaped(error.context("cleaning up shadow cgroup"));
+        return Err(ReplayFailure::RetainRoot(DrainCause::with_error(
+            "cgroup_cleanup",
+            error.context("cleaning up shadow cgroup"),
+        )));
     }
     if let Ok(evidence) = &mut evidence
         && evidence.artifacts.is_some()
     {
         if let Err(error) = tokio::fs::remove_file(root.join(OBJECTS)).await {
-            return Completion::unreaped(
+            return Err(ReplayFailure::RetainRoot(DrainCause::with_error(
+                "shadow_cleanup",
                 anyhow::Error::new(error).context("removing shadow object disk"),
-            );
+            )));
         }
         evidence.retained_root = Some(root);
     } else if let Err(error) = tokio::fs::remove_dir_all(root).await {
-        return Completion::unreaped(error.into());
+        return Err(ReplayFailure::RetainRoot(DrainCause::with_error(
+            "shadow_cleanup",
+            error,
+        )));
     }
-    Completion {
-        evidence,
-        drain: false,
-    }
+    evidence.map_err(ReplayFailure::Settled)
 }
 
 #[cfg(test)]

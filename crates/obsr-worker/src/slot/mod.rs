@@ -25,7 +25,58 @@ pub(crate) enum Event {
     Finished(u32, JobFinished),
     Started(u32, u64, u32),
     Unschedulable(u32, u64, u32),
-    Drain,
+    Drain(HostDrain),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostDrain {
+    pub(crate) reason: &'static str,
+    pub(crate) slot: u32,
+    pub(crate) job_id: u64,
+    pub(crate) attempt: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct DrainCause {
+    pub(crate) reason: &'static str,
+    error: Option<anyhow::Error>,
+}
+
+impl DrainCause {
+    pub(crate) const fn new(reason: &'static str) -> Self {
+        Self {
+            reason,
+            error: None,
+        }
+    }
+
+    pub(crate) fn with_error(reason: &'static str, error: impl Into<anyhow::Error>) -> Self {
+        Self {
+            reason,
+            error: Some(error.into()),
+        }
+    }
+
+    fn emit(self, events: &mpsc::UnboundedSender<Event>, slot: u32, job_id: u64, attempt: u32) {
+        let Self { reason, error } = self;
+        let error = error.as_ref().map(|error| {
+            tracing::field::display(std::fmt::from_fn(move |f| write!(f, "{error:#}")))
+        });
+        tracing::warn!(
+            reason,
+            slot,
+            job_id,
+            attempt,
+            error,
+            "worker requested host drain"
+        );
+        let _ = events.send(Event::Drain(HostDrain {
+            reason,
+            slot,
+            job_id,
+            attempt,
+        }));
+    }
 }
 
 pub(super) struct ProgressUpdate {
@@ -230,8 +281,10 @@ fn start(
     updates: Option<mpsc::Sender<ProgressUpdate>>,
 ) -> Handle {
     let kube = runtime.kube.as_ref();
-    let initialized =
-        accepted.is_none() || kube.is_none_or(|kube| kube.initialize(slot, &assign).is_ok());
+    let initialize = match kube {
+        Some(kube) if accepted.is_some() => kube.initialize(slot, &assign),
+        _ => Ok(()),
+    };
     let (cap, lease, execution, shadow, pesign_admitted) = match accepted {
         Some((token, launch)) => (
             token,
@@ -287,13 +340,12 @@ fn start(
     let notifications = events.clone();
     // Keep the two executors in separate task types. Otherwise the larger
     // combined future can exhaust Tokio's stack when polled in debug builds.
-    let worker = if !initialized {
+    let worker = if let Err(error) = initialize {
         tokio::spawn(async move {
-            tracing::error!(
-                slot,
-                "could not persist Kubernetes assignment; draining worker"
+            job.drain_host(
+                &notifications,
+                DrainCause::with_error("assignment_persistence", error),
             );
-            let _ = notifications.send(Event::Drain);
             runner::Disposition::not_committed(JobOutcome::Badhost, "assignment_persistence")
         })
     } else if let Some(task) = assign.yocto_task {
@@ -326,9 +378,13 @@ fn start(
                 let _ = events.send(Event::Unschedulable(slot, report.job_id, report.attempt));
                 return;
             }
-            Err(_) => {
-                tracing::error!(slot, "worker task stopped unexpectedly; quarantining host");
-                let _ = events.send(Event::Drain);
+            Err(error) => {
+                DrainCause::with_error("worker_task", error).emit(
+                    &events,
+                    slot,
+                    report.job_id,
+                    report.attempt,
+                );
                 Some(runner::Uncommitted::local("worker_task"))
             }
         };
@@ -361,6 +417,12 @@ pub(crate) struct Job {
     pub cap: watch::Receiver<CapabilityToken>,
     lease: watch::Receiver<Option<LeaseConnection>>,
     pub cancel: watch::Receiver<CancelMode>,
+}
+
+impl Job {
+    pub(crate) fn drain_host(&self, events: &mpsc::UnboundedSender<Event>, cause: DrainCause) {
+        cause.emit(events, self.slot, self.id, self.attempt);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

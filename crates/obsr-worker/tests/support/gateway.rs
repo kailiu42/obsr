@@ -31,7 +31,7 @@ pub(crate) struct Session {
     pub(crate) hello: Hello,
     pub(crate) access_generation: u64,
     tx: mpsc::Sender<Result<SessionResponse, Status>>,
-    rx: mpsc::UnboundedReceiver<FromWorker>,
+    rx: mpsc::UnboundedReceiver<Result<FromWorker, Status>>,
     barrier: u64,
 }
 
@@ -67,9 +67,16 @@ impl Session {
     }
 
     pub(crate) async fn next(&mut self) -> FromWorker {
-        within("worker session frame", self.rx.recv())
+        self.next_or_eof()
             .await
             .expect("worker closed session unexpectedly")
+    }
+
+    pub(crate) async fn next_or_eof(&mut self) -> Option<FromWorker> {
+        within("worker session frame", self.rx.recv())
+            .await
+            .transpose()
+            .expect("worker request stream failed instead of reaching EOF")
     }
 
     pub(crate) async fn ready(&mut self) -> Ready {
@@ -495,7 +502,15 @@ impl WorkerGateway for Gateway {
             .map_err(|_| Status::unavailable("test no longer accepts sessions"))?;
         let journal = Arc::clone(&self.journal);
         tokio::spawn(async move {
-            while let Ok(Some(request)) = inbound.message().await {
+            loop {
+                let request = match inbound.message().await {
+                    Ok(Some(request)) => request,
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = frames.send(Err(error));
+                        break;
+                    }
+                };
                 if let Some(message) = request.message {
                     match &message {
                         FromWorker::JobFinished(finished) => journal
@@ -509,7 +524,7 @@ impl WorkerGateway for Gateway {
                         }
                         _ => {}
                     }
-                    if frames.send(message).is_err() {
+                    if frames.send(Ok(message)).is_err() {
                         break;
                     }
                 }

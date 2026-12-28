@@ -48,6 +48,7 @@ const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MIN_REPORT_GRACE: Duration = Duration::from_secs(1);
 const MINIMUM_VERSION_LOG_LIMIT: usize = 80;
+const DRAIN_REASON_LOG_LIMIT: usize = 80;
 const UNSCHEDULABLE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const OUTBOX_UNAVAILABLE: &str = "worker session outbound stream is blocked or closed";
 const PROGRESS_BUFFER: usize = 32;
@@ -57,7 +58,8 @@ const PROGRESS_BUFFER: usize = 32;
 /// # Errors
 ///
 /// Returns an error if the SIGTERM listener cannot be installed, the gateway
-/// version is incompatible, or Kubernetes session state cannot be recovered or saved.
+/// version is incompatible, a host fault forces a drain, or Kubernetes session
+/// state cannot be recovered or saved.
 pub(crate) async fn run(runtime: Arc<Runtime>, hello: Hello) -> Result<()> {
     let mut terminate = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
     let mut supervisor = Supervisor::new(runtime, hello.slots);
@@ -173,6 +175,16 @@ struct SessionSink<'a> {
 impl SessionSink<'_> {
     fn sends_resources(self) -> bool {
         self.revision >= RESOURCE_PROTOCOL_REVISION
+    }
+
+    fn withdraw_capacity(self) -> Result<()> {
+        send(
+            self.outbox,
+            Outgoing::Ready(Ready {
+                free_slots: 0,
+                free: self.sends_resources().then(ResourceVector::default),
+            }),
+        )
     }
 
     fn admits_pesign(self) -> bool {
@@ -437,6 +449,12 @@ enum Mode {
     Preserving,
 }
 
+#[derive(Clone, Copy)]
+enum DrainSource {
+    Server,
+    Host,
+}
+
 struct Supervisor {
     runtime: Arc<Runtime>,
     slots: Slots,
@@ -446,6 +464,7 @@ struct Supervisor {
     progress_tx: mpsc::Sender<slot::ProgressUpdate>,
     progress: mpsc::Receiver<slot::ProgressUpdate>,
     mode: Mode,
+    drain_source: Option<DrainSource>,
     upgrading: bool,
     signalled: bool,
 }
@@ -475,6 +494,7 @@ impl Supervisor {
             progress_tx,
             progress,
             mode: Mode::Accepting,
+            drain_source: None,
             upgrading: false,
             signalled: false,
         }
@@ -601,9 +621,9 @@ impl Supervisor {
                 _ = self.disk_ticks.tick(), if self.slots.disk.is_some() => {
                     self.sample_disk();
                 }
-                result = &mut connecting => return Some(result),
                 Some(event) = self.events.recv() => { self.event(event); }
                 _ = terminate.recv() => self.terminate(),
+                result = &mut connecting => return Some(result),
             }
         }
     }
@@ -641,10 +661,15 @@ impl Supervisor {
         self.slots.refresh_pool(&runtime.resources);
         self.sample_disk();
         let mut advertise = true;
+        let mut withdrawn = false;
         loop {
             self.advance_shutdown();
             if self.mode == Mode::Preserving {
                 return Ok(());
+            }
+            if !withdrawn && self.drain_source.is_some() {
+                sink.withdraw_capacity()?;
+                withdrawn = true;
             }
             let now = Instant::now();
             self.slots.expire(Some(resume_deadline), now);
@@ -655,7 +680,8 @@ impl Supervisor {
                 self.slots.update_metrics(&self.runtime.resources);
                 advertise = true;
             }
-            if advertise
+            if !withdrawn
+                && advertise
                 && self
                     .slots
                     .advertise(sink, &self.runtime.resources, self.mode)?
@@ -759,7 +785,12 @@ impl Supervisor {
                     tracing::debug!("worker slot could not queue Sysrq");
                 }
             }
-            Incoming::Drain(_) => self.drain(),
+            Incoming::Drain(drain) => {
+                if self.drain(DrainSource::Server) {
+                    let reason = printable_drain_reason(&drain.reason);
+                    tracing::warn!(source = "server", %reason, "worker entered drain");
+                }
+            }
             Incoming::UpgradeRequired(required) => self.upgrade(&required.minimum_worker_version),
             Incoming::Welcome(_) => tracing::debug!("ignoring duplicate Welcome"),
         }
@@ -777,20 +808,33 @@ impl Supervisor {
                 self.slots
                     .unschedulable(index, job_id, attempt, Instant::now())
             }
-            slot::Event::Drain => {
-                self.drain();
-                self.runtime
-                    .kube
-                    .as_ref()
-                    .is_some_and(crate::kube::Controller::native_quarantined)
+            slot::Event::Drain(drain) => {
+                if self.drain(DrainSource::Host) {
+                    tracing::warn!(
+                        source = "host",
+                        reason = drain.reason,
+                        slot = drain.slot,
+                        job_id = drain.job_id,
+                        attempt = drain.attempt,
+                        "worker entered drain"
+                    );
+                }
+                false
             }
         }
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self, source: DrainSource) -> bool {
+        // A server request must never downgrade a fault into a clean exit.
+        if self.drain_source.is_none() || matches!(source, DrainSource::Host) {
+            self.drain_source = Some(source);
+        }
         if self.mode == Mode::Accepting {
             self.mode = Mode::Draining;
             self.runtime.ready.send_replace(false);
+            true
+        } else {
+            false
         }
     }
 
@@ -815,14 +859,17 @@ impl Supervisor {
         if self.upgrading {
             bail!("worker upgrade required");
         }
+        if matches!(self.drain_source, Some(DrainSource::Host)) {
+            bail!("worker drained after a host fault");
+        }
         Ok(())
     }
 
     fn shutdown(&mut self) {
-        self.drain();
+        self.runtime.ready.send_replace(false);
         if self.slots.deferred_start {
             self.mode = Mode::Preserving;
-        } else if self.mode == Mode::Draining {
+        } else if matches!(self.mode, Mode::Accepting | Mode::Draining) {
             self.mode = Mode::Grace(Instant::now() + self.runtime.config.worker.shutdown_grace);
         }
     }
@@ -864,7 +911,9 @@ impl Supervisor {
 
     fn exit(&self) -> bool {
         match self.mode {
-            Mode::Grace(_) | Mode::Reporting(_) => self.slots.entries.iter().all(Option::is_none),
+            Mode::Draining | Mode::Grace(_) | Mode::Reporting(_) => {
+                self.slots.entries.iter().all(Option::is_none)
+            }
             Mode::Discarding => self
                 .slots
                 .entries
@@ -888,6 +937,14 @@ fn printable_version(version: &str) -> String {
         .chars()
         .filter(char::is_ascii_graphic)
         .take(MINIMUM_VERSION_LOG_LIMIT)
+        .collect()
+}
+
+fn printable_drain_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(DRAIN_REASON_LOG_LIMIT)
         .collect()
 }
 
@@ -1048,10 +1105,19 @@ impl Slots {
             attempt: assign.attempt,
             lease_id: assign.lease_id,
         };
+        let mode = if sink.native_quarantined() {
+            Mode::Draining
+        } else {
+            mode
+        };
+        let existing = self.find(id.job_id, id.attempt).is_some();
+        if mode != Mode::Accepting && !existing {
+            return self.refuse(sink, resources, mode, id);
+        }
         let yocto = match assignment_kind(&assign, sink.yocto.is_some(), sink.admits_yocto()) {
             Ok(yocto) => yocto,
             Err(reason) if sink.sends_resources() => {
-                return self.reject(sink, resources, id, reason);
+                return self.reject(sink, resources, mode, id, reason);
             }
             Err(_) => return self.refuse(sink, resources, mode, id),
         };
@@ -1060,13 +1126,13 @@ impl Slots {
             expires_at: assign.lease_expires_at,
             token: mem::take(&mut assign.capability_token),
         };
-        if self.find(id.job_id, id.attempt).is_some() {
+        if existing {
             // A duplicate is not a second assignment, even while draining.
             // Only a newer generation can confirm resume via AssignJob.
             if let Some(task) = &assign.yocto_task
                 && obsr_proto::yocto::validate_task(task).is_err()
             {
-                return self.reject(sink, resources, id, RejectReason::InvalidGrant);
+                return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
             }
             return self
                 .with_pool_fence(resources, |slots| {
@@ -1081,15 +1147,7 @@ impl Slots {
         }
 
         let idle = self.entries.iter().position(Option::is_none);
-        let mode = if sink.native_quarantined() {
-            Mode::Draining
-        } else {
-            mode
-        };
-        if mode != Mode::Accepting
-            || assign.job_id == 0
-            || assign.attempt == 0
-            || (!sink.sends_resources() && idle.is_none())
+        if assign.job_id == 0 || assign.attempt == 0 || (!sink.sends_resources() && idle.is_none())
         {
             return self.refuse(sink, resources, mode, id);
         }
@@ -1100,10 +1158,16 @@ impl Slots {
             return self.refuse(sink, resources, mode, id);
         }
         if self.disk_paused() || self.cooldown_until.is_some() {
-            return self.reject(sink, resources, id, RejectReason::InsufficientResources);
+            return self.reject(
+                sink,
+                resources,
+                mode,
+                id,
+                RejectReason::InsufficientResources,
+            );
         }
         if self.deferred_start && assign.grant.is_none() {
-            return self.reject(sink, resources, id, RejectReason::InvalidGrant);
+            return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
         }
         if !sink.sends_resources() {
             assign.grant = None;
@@ -1112,7 +1176,7 @@ impl Slots {
             && let Err(reason) =
                 resources.check_assignment(&assign, &runtime.config.worker.hostarch)
         {
-            return self.reject(sink, resources, id, reason);
+            return self.reject(sink, resources, mode, id, reason);
         }
         let admission = match resources.admit(assign, |mut assign, route, stop_epoch, accept| {
             let stopped = route == Route::Stopped;
@@ -1250,7 +1314,7 @@ impl Slots {
                 Ok(())
             }
             Admission::Refused(mode) => self.refuse(sink, resources, mode, id),
-            Admission::Rejected(reason) => self.reject(sink, resources, id, reason),
+            Admission::Rejected(reason) => self.reject(sink, resources, mode, id, reason),
             Admission::OutboxUnavailable => bail!(OUTBOX_UNAVAILABLE),
         }
     }
@@ -1282,6 +1346,7 @@ impl Slots {
         &self,
         sink: SessionSink<'_>,
         resources: &Resources,
+        mode: Mode,
         id: AssignmentId,
         reason: RejectReason,
     ) -> Result<()> {
@@ -1296,7 +1361,9 @@ impl Slots {
                 reason: reason.into(),
             }),
         )?;
-        self.advertise(sink, resources, Mode::Accepting)?;
+        if mode == Mode::Accepting {
+            self.advertise(sink, resources, mode)?;
+        }
         Ok(())
     }
 
@@ -1307,13 +1374,7 @@ impl Slots {
             || self.disk_paused()
             || resources.stopped()
         {
-            send(
-                sink.outbox,
-                Outgoing::Ready(Ready {
-                    free_slots: 0,
-                    free: sink.sends_resources().then(ResourceVector::default),
-                }),
-            )?;
+            sink.withdraw_capacity()?;
             return Ok(true);
         }
         if mode != Mode::Accepting {
@@ -2802,17 +2863,22 @@ mod tests {
         let (mut slots, observed) = fixture()?;
         let (send, mut receive) = mpsc::channel(2);
         let resources = resource_fixture();
-        slots.advertise(legacy(&send), &resources, Mode::Draining)?;
+        let sink = rev2(&send);
+        sink.withdraw_capacity()?;
         slots.finished(0, finished(true));
         slots.report(&send)?;
 
+        assert_eq!(
+            receive.try_recv()?.body,
+            ready(0, ResourceVector::default())
+        );
         let frame = receive.try_recv()?;
         assert_eq!(frame.body, request(Outgoing::JobFinished(finished(true))));
         assert!(slots.reported(
             frame.receipt.context("completion frame lacks receipt")?,
             None,
         )?);
-        slots.advertise(legacy(&send), &resources, Mode::Draining)?;
+        slots.advertise(sink, &resources, Mode::Draining)?;
         assert!(receive.try_recv().is_err());
         assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
         Ok(())
@@ -3015,5 +3081,14 @@ mod tests {
     fn upgrade_version_cannot_inject_control_sequences() {
         assert_eq!(printable_version("12.\n3\u{1b}\u{202e}.4"), "12.3.4");
         assert_eq!(printable_version(&"v".repeat(81)), "v".repeat(80));
+    }
+
+    #[test]
+    fn drain_reason_preserves_spaces_but_rejects_control_sequences() {
+        assert_eq!(
+            printable_drain_reason("no\n new\u{1b}\u{202e} jobs"),
+            "no new jobs"
+        );
+        assert_eq!(printable_drain_reason(&"r".repeat(81)), "r".repeat(80));
     }
 }

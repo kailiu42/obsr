@@ -26,6 +26,7 @@ use super::VmType;
 use super::args;
 use super::telemetry::{SAMPLE_INTERVAL, Samples};
 use super::vm::{self, PodmanRecipe};
+use crate::slot::DrainCause;
 
 const LOGFILE: &str = ".build.log";
 const LOG_POLL: Duration = Duration::from_millis(250);
@@ -37,15 +38,16 @@ pub(super) enum End {
     Exited {
         code: Option<i32>,
         package_error: bool,
+        setup_failed: bool,
     },
     Stopped(JobOutcome),
-    Unreaped,
+    Unreaped(DrainCause),
 }
 
 enum Completion {
     Exited,
     Stopped(JobOutcome),
-    Unreaped,
+    Unreaped(anyhow::Error),
 }
 
 pub(super) struct Launch<'a> {
@@ -92,7 +94,7 @@ pub(super) async fn run(
             };
             // On failed teardown leave the cgroup directory for startup to
             // retry backend cleanup with the persisted namespace handles.
-            if backend.is_err() || matches!(end, Ok(End::Unreaped)) {
+            if backend.is_err() || matches!(end, Ok(End::Unreaped(_))) {
                 group.reap(cfg.build.kill_grace).await?;
                 backend
             } else {
@@ -105,7 +107,10 @@ pub(super) async fn run(
             {
                 tracing::warn!(%log_error, "could not write cgroup cleanup diagnostic");
             }
-            return Ok(End::Unreaped);
+            return Ok(End::Unreaped(DrainCause::with_error(
+                "cgroup_cleanup",
+                error,
+            )));
         }
     }
     end
@@ -193,7 +198,12 @@ async fn run_inner(
         };
         match completion {
             Completion::Stopped(outcome) => return Ok(End::Stopped(outcome)),
-            Completion::Unreaped => return Ok(End::Unreaped),
+            Completion::Unreaped(error) => {
+                return Ok(End::Unreaped(DrainCause::with_error(
+                    "unreaped_process",
+                    error,
+                )));
+            }
             Completion::Exited => {}
         }
         monitor
@@ -211,8 +221,11 @@ async fn run_inner(
     let mut code = match child.kill_and_wait().await {
         Ok(status) => status.code(),
         Err(error) => {
-            note(root, &format!("could not reap obs-build: {error:#}")).await?;
-            return Ok(End::Unreaped);
+            let _ = note(root, &format!("could not reap obs-build: {error:#}")).await;
+            return Ok(End::Unreaped(DrainCause::with_error(
+                "unreaped_process",
+                error,
+            )));
         }
     };
     let setup_failed = monitor
@@ -264,7 +277,7 @@ async fn run_inner(
         }
     }
     if setup_failed {
-        note(root, "could not enter the Podman build cgroup namespace").await?;
+        let _ = note(root, "could not enter the Podman build cgroup namespace").await;
     }
     if pipes_open {
         note(root, "obs-build exited but left its output pipes open").await?;
@@ -272,6 +285,7 @@ async fn run_inner(
     Ok(End::Exited {
         code,
         package_error,
+        setup_failed,
     })
 }
 
@@ -357,8 +371,8 @@ async fn supervise(
     drop(sysrq_child);
 
     if let Err(error) = stop_build(cfg, root, &monitor.launch, child).await {
-        note(root, &format!("could not reap obs-build: {error:#}")).await?;
-        return Ok(Completion::Unreaped);
+        let _ = note(root, &format!("could not reap obs-build: {error:#}")).await;
+        return Ok(Completion::Unreaped(error));
     }
     let mode = *stop.borrow();
     let outcome = match reason {
