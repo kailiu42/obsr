@@ -585,7 +585,7 @@ for version in 1.33.0 1.34.0 1.37.0; do
     extract_config_map_file "$nightly_manifest" obsr-staging-deployer common.sh > "$common_script"
     extract_config_map_file "$clean_manifest" obsr-staging-clean-deploy clean-deploy.sh > "$clean_script"
     "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$deploy_script" "$common_script" "$clean_script"
-    python3 "$chart_dir/tests/deployer_contract.py" "$deploy_script" "$clean_script"
+    python3 "$chart_dir/tests/deployer_contract.py" "$deploy_script" "$clean_script" "$helm"
     python3 "$chart_dir/tests/seed_contract.py"
   fi
 

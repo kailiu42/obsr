@@ -88,6 +88,9 @@ elif kind == "helm" and args[0] == "template":
     values = Path(args[max(i for i, arg in enumerate(args) if arg == "-f") + 1])
     if values.read_text() != "fixture site values\\n":
         sys.exit("Staging site values were not carried to the Helm render")
+    if scenario.get("template_exit"):
+        print(scenario["template_stderr"], file=sys.stderr)
+        sys.exit(scenario["template_exit"])
     assignments = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--set-string")
     image = (f"{assignments['global.image.registry']}/obsr-{assignments['dispatcher.image.name']}:"
              f"{assignments['dispatcher.image.tag']}@{assignments['dispatcher.image.digest']}")
@@ -109,7 +112,6 @@ elif kind == "helm" and args[0] == "template":
         }]}}},
     }
     print(json.dumps([config, deployment, *scenario.get("extra_resources", [])]))
-    sys.exit(scenario.get("template_exit", 0))
 elif kind == "helm" and args[:3] == ["get", "manifest", "obsr"]:
     print("installed")
 elif kind == "helm" and args[:2] == ["uninstall", "obsr"]:
@@ -144,7 +146,12 @@ elif kind == "kubectl" and args[:2] == ["-n", "obsr-staging"]:
     elif args == ["version", "-o", "json"]:
         print(json.dumps({"serverVersion": {"gitVersion": "v1.33.0"}}))
     elif args[:2] == ["create", "--dry-run=client"]:
-        source = sys.stdin.read().strip() if args[args.index("-f") + 1] == "-" else "staging"
+        source = "staging"
+        if args[args.index("-f") + 1] == "-":
+            source = sys.stdin.read().strip()
+            if scenario.get("converter_exit"):
+                print(scenario["converter_stderr"], file=sys.stderr)
+                sys.exit(scenario["converter_exit"])
         candidate = json.loads(source) if source.startswith("[") else []
         if candidate:
             source = "selected"
@@ -377,12 +384,11 @@ class DeployerContract(unittest.TestCase):
         }
         expected = ["global.image.registry=ghcr.io/kailiu42"]
         for role, target in roles.items():
-            expected.extend([
-                f"{role}.image.name={target}",
-                f"{role}.image.tag=sha-{commit}",
-                f"{role}.image.digest={TARGETS[target]}",
-            ])
-        self.assertCountEqual(pins, expected)
+            expected.append(f"{role}.image.name={target}")
+            if role != "planner":
+                expected.append(f"{role}.image.tag=sha-{commit}")
+            expected.append(f"{role}.image.digest={TARGETS[target]}")
+        self.assertEqual(pins, expected)
 
     def assert_no_cleanup(self):
         self.assertFalse(any(call[:2] == ["helm", "uninstall"] for call in self.calls))
@@ -425,6 +431,75 @@ class DeployerContract(unittest.TestCase):
         self.assert_deployed(self.head)
         self.assert_checked(self.head)
         self.assertFalse(any(call[0] == "pesign-preflight" for call in self.calls))
+
+    def test_both_deployer_template_argv_render_with_real_helm(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            site = Path(scratch) / "site-values.yaml"
+            site.write_text("{}\n", encoding="utf-8")
+            for clean in (False, True):
+                with self.subTest(clean=clean):
+                    self.deploy(clean=clean, images={self.head: TARGETS}, current=self.previous)
+                    self.assert_deployed(self.head, clean=clean)
+                    argv, = (call[1:] for call in self.calls if call[:2] == ["helm", "template"])
+                    _, site_index = (i + 1 for i, arg in enumerate(argv) if arg == "-f")
+                    # The actual site snapshot lived in the deployer's temporary checkout.
+                    argv[site_index] = site
+                    command = [self.real_helm, *argv]
+                    rendered = subprocess.run(
+                        command, cwd=REPO_ROOT, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE, text=True, timeout=10,
+                    )
+                    self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+                    rejected = subprocess.run(
+                        [*command, "--set-string", f"planner.image.tag=sha-{self.head}"],
+                        cwd=REPO_ROOT, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE, text=True, timeout=10,
+                    )
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("values don't meet the specifications of the schema", rejected.stderr)
+                    self.assertIn("/planner/image", rejected.stderr)
+
+    def test_both_deployers_report_render_failures_without_leaking_stderr(self):
+        sensitive = ("PRIVATE_SITE_PASSWORD=fixture-secret", "PRIVATE_SITE_TOKEN=fixture-token")
+        secret_lines = "\n".join(sensitive)
+        render_error = r"Could not render the selected Helm chart and site values \(Helm exit"
+        cases = (
+            ("planner-schema", {
+                "template_exit": 29,
+                "template_stderr": (
+                    "Error: values don't meet the specifications of the schema(s) in the following chart(s):\n"
+                    "obsr:\n- at '/planner/image': 'not' failed\n" + secret_lines
+                ),
+            }, rf"{render_error} 29\)[^\n]*/planner/image[^\n]*'not' failed[^\n]*tag is forbidden"),
+            ("unknown-helm", {
+                "template_exit": 31,
+                "template_stderr": "Unexpected render failure\n" + secret_lines,
+            }, rf"(?m){render_error} 31\)\.?$"),
+            ("conversion-only", {
+                "converter_exit": 37,
+                "converter_stderr": "Could not read manifest\n" + secret_lines,
+            }, r"Could not convert the selected Helm manifest to JSON \(exit 37\)"),
+        )
+        for clean, suspend in ((False, False), (True, False), (True, True)):
+            for failure, overrides, diagnostic in cases:
+                with self.subTest(clean=clean, suspend=suspend, failure=failure):
+                    self.deploy(clean=clean, images={self.head: TARGETS}, current=self.previous,
+                                suspend=suspend, **overrides)
+                    self.assertNotEqual(self.result.returncode, 0, self.result.stdout)
+                    self.assertRegex(self.result.stderr, diagnostic)
+                    for line in sensitive:
+                        self.assertNotIn(line, self.result.stdout)
+                        self.assertNotIn(line, self.result.stderr)
+                    self.assertFalse(any(call[:2] == ["helm", "upgrade"] for call in self.calls))
+                    self.assert_no_cleanup()
+                    self.assertFalse(self.kube_calls("apply"))
+                    self.assertFalse(any(call[0] == "seed" for call in self.calls))
+                    self.assertEqual(len(self.kube_calls("delete", "configmap", LOCK)), 1)
+                    if clean:
+                        self.assert_restored_and_unlocked(original=suspend)
+                    else:
+                        self.assertFalse(self.kube_calls("patch", "cronjob", NIGHTLY))
 
     def test_enabled_nightly_probes_candidate_before_upgrade(self):
         self.deploy(images={self.head: TARGETS}, current=self.previous, seed_secret=False,
@@ -721,7 +796,6 @@ class DeployerContract(unittest.TestCase):
             {"images": {}},
             {"images": {self.feature: TARGETS}},
             {"seed_secret": False},
-            {"template_exit": 29},
             {"missing_secret": "test-secret"},
             {"status": "api-error"},
             {"current": self.previous, "protected_resources": {
@@ -799,8 +873,12 @@ class DeployerContract(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit(f"usage: {sys.argv[0]} EXTRACTED_DEPLOY_SH EXTRACTED_CLEAN_DEPLOY_SH")
+    if len(sys.argv) != 4:
+        sys.exit(f"usage: {sys.argv[0]} EXTRACTED_DEPLOY_SH EXTRACTED_CLEAN_DEPLOY_SH ABSOLUTE_HELM")
+    DeployerContract.real_helm = Path(sys.argv.pop())
+    if (not DeployerContract.real_helm.is_absolute() or not DeployerContract.real_helm.is_file()
+            or not os.access(DeployerContract.real_helm, os.X_OK)):
+        sys.exit("ABSOLUTE_HELM must point to an executable Helm file")
     DeployerContract.clean_script = Path(sys.argv.pop()).resolve(strict=True)
     DeployerContract.script = Path(sys.argv.pop()).resolve(strict=True)
     unittest.main(verbosity=2)
