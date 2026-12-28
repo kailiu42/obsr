@@ -151,6 +151,11 @@ ref = "openapi:GET /ui-api/v1/projects/{project}/packages/{package}/linkdiff"
 entries = ["openapi:GET /ui-api/v1/projects/{project}/packages/{package}/linkdiff"]
 
 [[exclusions]]
+reason = "Browser JSON view; obsr_search_read already exposes project_id and package_id."
+ref = "openapi:GET /ui-api/v1/search"
+entries = ["openapi:GET /ui-api/v1/search"]
+
+[[exclusions]]
 reason = "Yocto build progress and cache statistics are part of the HTTP API, not the v1 MCP tool contract."
 ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}"
 entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}"]
