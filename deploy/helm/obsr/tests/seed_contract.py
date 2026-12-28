@@ -22,6 +22,7 @@ SEED = Path(__file__).resolve().parents[3] / "staging" / "seed"
 SLFO_NAME = "SUSE:SLFO:1.2"
 BACKPORTS_NAME = "openSUSE:Backports:SLE-16.0"
 LEAP_NAME = "openSUSE:Leap:16.0"
+VERIFY_NAME = "openSUSE:Leap:16.0:Verify"
 HOME_NAME = "home:admin"
 SLFO = f"/source/{SLFO_NAME}"
 BACKPORTS = f"/source/{BACKPORTS_NAME}"
@@ -882,6 +883,43 @@ curl() {
         self.assertEqual(container["args"][-2:], ["--pesign-preflight", LEAP_NAME])
         self.assertEqual({mount["name"] for mount in container["volumeMounts"]}, {"config", "database"})
 
+    def test_verify_probe_uses_verify_project_in_live_and_candidate_jobs(self):
+        candidate = (str(self.root / "dispatcher.json"), str(self.root / "dispatcher-config.json"))
+        for paths, kinds in (((), ["Job"]), (candidate, ["Job", "ConfigMap"])):
+            with self.subTest(candidate=bool(paths)):
+                self.preflight_fixtures([READY])
+                probe = self.run_preflight("--verify", *paths)
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+                self.assertEqual(json.loads(probe.stdout), READY)
+                created = self.probe_objects()
+                self.assertEqual([obj["kind"] for obj in created], kinds)
+                container, = created[0]["spec"]["template"]["spec"]["containers"]
+                self.assertEqual(container["command"], ["obsr-backend"])
+                self.assertEqual(container["args"], [
+                    "dispatcher", "--config", "/etc/obsr/dispatcher.yaml", "--pesign-preflight", VERIFY_NAME,
+                ])
+
+    def test_probe_rejects_unsupported_selection_without_creating_a_job(self):
+        self.preflight_fixtures([READY])
+        deployment = str(self.root / "dispatcher.json")
+        config = str(self.root / "dispatcher-config.json")
+        for options in (
+            ("--unknown", deployment, config),
+            (VERIFY_NAME, deployment, config),
+            (deployment, "--verify"),
+            (deployment, config, "--verify"),
+            ("--verify", "--verify"),
+            ("--verify", deployment),
+            ("--verify", "--check-permissions"),
+            ("--check-permissions", deployment),
+        ):
+            with self.subTest(options=options):
+                probe = self.run_preflight(*options)
+                self.assertNotEqual(probe.returncode, 0)
+                self.assertEqual(probe.stdout, "")
+                self.assertIn("usage:", probe.stderr)
+                self.assertEqual(self.probe_objects(), [])
+
     def test_probe_hides_failed_or_malformed_report_and_checks_permissions_read_only(self):
         self.preflight_fixtures([READY, json.dumps(READY) + " " + json.dumps(MISSING_KEY), CLIENT_SECRET])
         unavailable = self.run_preflight(FAIL_JOB="true")
@@ -895,6 +933,9 @@ curl() {
             self.assertNotIn(CLIENT_SECRET, malformed.stderr)
         created = self.probe_objects()
         self.assertTrue(all(obj["kind"] == "Job" for obj in created))
+        for job in created:
+            container, = job["spec"]["template"]["spec"]["containers"]
+            self.assertEqual(container["args"][-2:], ["--pesign-preflight", LEAP_NAME])
         allowed = self.run_preflight("--check-permissions")
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         denied = self.run_preflight("--check-permissions", DENIED_PERMISSION="--subresource=log")

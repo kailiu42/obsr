@@ -14,15 +14,16 @@ data:
     acquire_deploy_lock
     status=$(release_status)
     deployed=
+    mode=nightly
     case "$status" in
-      absent|uninstalled) ;;
+      absent|uninstalled) mode=first-install ;;
       deployed|failed) deployed=$(deployment_floor) ;;
       *) fail "The obsr Helm release is $status; see deploy/staging/README.md for recovery." ;;
     esac
 
     select_revision "$deployed"
     render_selected_chart
-    preflight_pesign nightly
+    preflight_pesign "$mode"
     install_obsr
   common.sh: |
     # shellcheck shell=bash
@@ -273,7 +274,9 @@ data:
     }
 
     preflight_pesign() {
-      local mode=$1 config=$scratch/dispatcher-config.json deployment=$scratch/dispatcher.json policy report
+      local mode=$1 config=$scratch/dispatcher-config.json deployment=$scratch/dispatcher.json policy project report
+      local leap=openSUSE:Leap:16.0 verify=openSUSE:Leap:16.0:Verify
+      local -a projects probe_args
       jq -es '
         def resources: if .kind == "List" then .items[] | resources else . end;
         [ .[] | resources ] | all(.[];
@@ -283,13 +286,21 @@ data:
         fail "Staging requires externally managed RBAC and NetworkPolicies."
       rendered_object ConfigMap obsr-dispatcher-config > "$config" ||
         fail "The selected Staging release must render ConfigMap obsr-dispatcher-config."
-      policy=$(jq -er '
+      policy=$(jq -er --arg leap "$leap" --arg verify "$verify" '
+        [{project: $leap, package: "kernel"}] as $legacy
+        | ($legacy + [
+            ("systemd", "kernel-source", "kernel-source:kernel-default",
+             "kernel-source:kernel-azure", "kernel-source:kernel-kvmsmall", "kernel-source:kernel-rt")
+            | {project: $verify, package: .}
+          ] | sort) as $full
+        |
         .metadata.annotations["obsr.io/pesign-allowed-packages"] | fromjson
         | if . == [] then "disabled"
-          elif . == [{"project":"openSUSE:Leap:16.0","package":"kernel"}] then "enabled"
+          elif . == $legacy then "legacy"
+          elif type == "array" and sort == $full then "full"
           else error("invalid Staging pesign allowlist") end
       ' "$config" 2>/dev/null) ||
-        fail "Staging pesign policy must be exactly [] or openSUSE:Leap:16.0/kernel."
+        fail "Staging pesign policy must be exactly [], Leap kernel only, or the full seven-package allowlist; see deploy/staging/README.md."
 
       jq -es '
         def resources: if .kind == "List" then .items[] | resources else . end;
@@ -300,10 +311,13 @@ data:
             and all(.env[]?; .name | startswith("OBSR__") | not))
       ' "$chart_json" > /dev/null ||
         fail "Staging pesign service policy and database settings must not be overridden by the environment."
-      if [[ "$mode" != nightly && "$policy" != disabled ]]; then
-        fail "Clean deploy requires pesign.allowedPackages: []; enable pesign separately after bootstrap."
+      if [[ "$policy" != disabled ]]; then
+        case "$mode" in
+          first-install) fail "First install requires pesign.allowedPackages: []; enable pesign separately after bootstrap." ;;
+          clean|clean-init) fail "Clean deploy requires pesign.allowedPackages: []; enable pesign separately after bootstrap." ;;
+        esac
       fi
-      [[ "$policy" == enabled || "$mode" == clean-init ]] || return 0
+      [[ "$policy" != disabled || "$mode" == clean-init ]] || return 0
       [[ -s "$pesign_preflight" ]] || fail "The selected revision lacks the Staging pesign preflight."
       rendered_object Deployment obsr-dispatcher > "$deployment" ||
         fail "The selected Staging release must render Deployment obsr-dispatcher."
@@ -316,10 +330,20 @@ data:
           fail "Staging pesign preflight permissions are unavailable; refusing to reset Staging."
         return 0
       fi
-      report=$(bash "$pesign_preflight" "$deployment" "$config") ||
-        fail "The selected dispatcher failed the read-only Staging pesign preflight."
-      jq -e '.status == "ready"' <<< "$report" > /dev/null ||
-        fail "Staging pesign requires an active project-owned key with a matching certificate; see deploy/staging/README.md."
+      projects=("$leap")
+      if [[ "$policy" == full ]]; then
+        projects+=("$verify")
+      fi
+      for project in "${projects[@]}"; do
+        probe_args=("$deployment" "$config")
+        if [[ "$project" == "$verify" ]]; then
+          probe_args=(--verify "${probe_args[@]}")
+        fi
+        report=$(bash "$pesign_preflight" "${probe_args[@]}") ||
+          fail "The selected dispatcher failed the read-only Staging pesign preflight for $project."
+        jq -es 'length == 1 and .[0].status == "ready"' <<< "$report" > /dev/null ||
+          fail "Staging pesign requires an active project-owned key with a matching certificate for $project; see deploy/staging/README.md."
+      done
     }
 
     install_obsr() {

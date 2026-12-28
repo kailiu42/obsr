@@ -738,10 +738,18 @@ edit the recorded SHA to bypass the guard.
 
 ### Staging pesign
 
-The only supported values after merging the entire site overlay are an
-empty allowlist and the single exact package `openSUSE:Leap:16.0/kernel`.
-Do not configure a glob, another package (including a flavored identity),
-or direct component configuration or environment overrides.
+Staging accepts exactly three effective `pesign.allowedPackages` policies:
+
+- Disabled: `[]`. This is required on fresh installs and clean resets.
+- Leap only: the single entry `openSUSE:Leap:16.0/kernel`.
+- Leap and Verify: the full seven entries shown below.
+
+The site overlay replaces the whole list; it does not append to the
+chart's list. Set the desired list explicitly in `staging-site.yaml`.
+Package identities match exactly, including the project and any
+`:flavor` suffix. `kernel-source` does not authorize its flavors on its
+own. Do not configure globs, partial Verify lists, or direct component
+configuration or environment overrides.
 
 1. **Keep the site allowlist empty.** On a new install or reset, provision
    Staging and use the clean workflow above. If initializing the Leap key
@@ -770,19 +778,29 @@ or direct component configuration or environment overrides.
    `http://obsr-api.obsr-staging.svc:8080` endpoint. Do not override the
    API or send it through a proxy: the write must reach the same Staging
    instance that the read-only Job checked. This runs the target-only
-   operation without reinstalling OBSR or importing packages.
-2. **Verify the key and certificate read-only.** From an approved Staging
-   context, run `bash deploy/staging/seed/pesign-preflight.sh` at the
-   deployed revision. It uses a short-lived Job with the dispatcher image
-   and database configuration; it does not need seed credentials,
-   the signer KEK, dispatcher private keys, or an API token in the Pod.
-   Require `ready` and record the public key fingerprint and certificate
-   SHA-256. `missing-own-key` means there is no active project-owned
-   key; a parent, global or retired key never satisfies the gate. Do
-   not create a key just because `_pubkey` is missing or resolves to
-   a parent. Only explicitly authorized initialization under the
-   exclusive window can create a missing project key. It leaves key
-   history untouched. `missing-certificate` requires the signer's
+   operation without reinstalling OBSR or importing packages. Neither
+   seed entry point initializes or modifies a Verify key; Verify key
+   provisioning, if needed, is a separate authorized operation.
+2. **Verify the keys and certificates read-only.** From an approved
+   Staging context, use the updated probe script. Run the first command
+   for Leap-only operation and both commands for Leap and Verify:
+
+   ```sh
+   bash deploy/staging/seed/pesign-preflight.sh
+   bash deploy/staging/seed/pesign-preflight.sh --verify
+   ```
+
+   Each standalone probe uses a short-lived Job with the deployed
+   dispatcher image and database configuration; it does not need seed
+   credentials, the signer KEK, dispatcher private keys, or an API
+   token in the Pod. Require `ready` for each enabled project and
+   record its public key fingerprint and certificate SHA-256.
+   `missing-own-key` means there is no active project-owned key; a
+   parent, global or retired key never satisfies the gate. Do not
+   create a key just because `_pubkey` is missing or resolves to a
+   parent. Only explicitly authorized initialization under an
+   exclusive key-write window can create a missing project key; leave
+   key history untouched. `missing-certificate` requires the signer's
    certificate backfill for the existing key, not rotation. A probe
    error or ambiguous state blocks activation.
 3. **Confirm external prerequisites.** Verify the cluster supplies
@@ -803,8 +821,17 @@ or direct component configuration or environment overrides.
    KVM Worker advertises the pesign capability from its supported RPM
    execution path. A generic runner or a manually asserted capability
    is not evidence of support.
-4. **Activate through an ordinary release.** Once the checks pass,
-   update the managed site ConfigMap from `staging-site.yaml` with:
+4. **Activate through an ordinary release, not clean.** Follow
+   [deployment coordination](#coordinate-deployments) to suspend and
+   drain the deployer. Before enabling Verify, apply the updated
+   `deploy/staging/deployer-cronjob.yaml` with nightly still suspended,
+   as described under [Install the Job templates](#install-the-job-templates).
+   This updates the common script the Job actually runs. Use a release
+   candidate from `main` with the matching probe script and a complete
+   image set. Avoid concurrent key rotation during activation. Once
+   the checks pass, update the managed site ConfigMap from
+   `staging-site.yaml` with the full policy (for Leap only, include
+   just the first entry):
 
    ```yaml
    pesign:
@@ -812,17 +839,39 @@ or direct component configuration or environment overrides.
      allowedPackages:
        - project: "openSUSE:Leap:16.0"
          package: kernel
+       - project: "openSUSE:Leap:16.0:Verify"
+         package: systemd
+       - project: "openSUSE:Leap:16.0:Verify"
+         package: kernel-source
+       - project: "openSUSE:Leap:16.0:Verify"
+         package: "kernel-source:kernel-default"
+       - project: "openSUSE:Leap:16.0:Verify"
+         package: "kernel-source:kernel-azure"
+       - project: "openSUSE:Leap:16.0:Verify"
+         package: "kernel-source:kernel-kvmsmall"
+       - project: "openSUSE:Leap:16.0:Verify"
+         package: "kernel-source:kernel-rt"
    ```
 
    Launch the ordinary Job using the on-demand procedure below. It
-   renders and checks the effective values with the pinned candidate
-   image, then runs the read-only probe against that candidate
-   configuration before Helm may change the workloads. If the candidate
-   is not ready, the release is unchanged. Verify the three deployed
-   service configs have that exact allowlist, then verify a rebuilt
-   `kernel` publishes its expected signed PE artifacts and check their
-   signatures against the same project certificate. Confirm another
-   package still uses its normal build path.
+   checks the rendered policy, then probes Leap and, in seven-entry
+   mode, Verify with `--verify`, using the same pinned candidate
+   dispatcher image and rendered configuration for both. Any failed
+   or non-ready probe stops the upgrade before Helm changes workloads.
+5. **Confirm the live policy and builds.** Check the dispatcher
+   ConfigMap's `obsr.io/pesign-allowed-packages` annotation and the
+   dispatcher, repostore and signer configs for the exact chosen list.
+   Verify a rebuilt Leap `kernel` publishes the expected PE artifacts
+   signed by the Leap certificate. In seven-entry mode, rebuild Verify's
+   `systemd`, `kernel-source:kernel-default`, `kernel-source:kernel-azure`,
+   `kernel-source:kernel-kvmsmall` and `kernel-source:kernel-rt`.
+   Confirm all five publish their expected signed PE artifacts and
+   verify the signatures against the Verify certificate recorded above.
+   Check that `kernel-source:kernel-obs-build`, `kmod:kmod-testsuite`
+   and `leancrypto:kmp` are no longer blocked on the kernel outputs;
+   do not add signing permissions for these downstream targets.
+   Confirm an unlisted package still uses its normal build path and
+   does not enter pesign.
 
 The read-only probe uses existing namespace permissions to create, get,
 list and watch Jobs, list Pods and read `pods/log`. The standalone probe
@@ -833,48 +882,63 @@ context to check the live probe permissions. Ensure the externally
 managed network policy permits DNS and PostgreSQL from the probe Pod
 (`app.kubernetes.io/component: pesign-preflight`), without enrolling it
 in dispatcher Service endpoints. If these permissions or connectivity
-are unavailable, leave pesign disabled and consult the namespace owner;
-do not broaden RBAC or bypass a failed probe.
+are unavailable, leave the current policy unchanged and consult the
+namespace owner; do not broaden RBAC or bypass a failed probe.
 
 **Rollback:**
 
-1. Keep the pesign allowlist and key unchanged. Stop automated rebuilds
-   and coordinate with other operators so no one re-enables or rebuilds
-   the target during rollback. With an authorized Staging `osc` profile,
-   edit only the Leap `kernel` package:
+1. Keep the allowlist and keys unchanged while draining. Stop automated
+   rebuilds and coordinate with other operators so no one re-enables
+   or rebuilds the affected packages during rollback. For Verify,
+   use an authorized Staging `osc` profile to edit the two source
+   packages and check their build results:
 
    ```sh
-   osc -A https://obsr-stag.jcsmt.com meta pkg -e openSUSE:Leap:16.0 kernel
-   osc -A https://obsr-stag.jcsmt.com api '/build/openSUSE:Leap:16.0/_result?package=kernel'
+   for package in systemd kernel-source; do
+     osc -A https://obsr-stag.jcsmt.com meta pkg -e openSUSE:Leap:16.0:Verify "$package"
+     osc -A https://obsr-stag.jcsmt.com api "/build/openSUSE:Leap:16.0:Verify/_result?package=$package"
+   done
    ```
 
-   Save the original package `<build>` flags and replace them with
-   `<build><disable/></build>` for all repositories and architectures.
-   This is the cancellation path: the scheduler may cancel already
-   admitted attempts when it processes the flag. To let an existing
-   build publish instead, wait for it to finish while the allowlist is
-   still active, then disable the package. Confirm the scheduler reports
-   `disabled` on every Staging target that builds this package. A paused
-   deployment CronJob does not stop or drain build work.
-2. With the package still disabled, run the following read-only check
+   If also retiring Leap pesign, do the same for `kernel` in
+   `openSUSE:Leap:16.0`. Save the original package `<build>` flags and
+   replace them with `<build><disable/></build>` for all repositories
+   and architectures. This is the cancellation path: the scheduler
+   may cancel already admitted attempts when it processes the flag.
+   To let an existing build publish instead, wait for it to finish
+   while the allowlist is still active, then disable the package.
+   Confirm the scheduler reports `disabled` on every Staging target
+   for the affected packages, including the affected kernel flavors.
+   A paused deployment CronJob does not stop or drain build work.
+2. With the affected packages still disabled, run the following read-only check
    from the Staging Kubernetes context. Repeat until it succeeds and
-   returns **zero rows**. It checks all repositories and architectures
-   for the exact project/package, including the gap between first-round
-   signing and KVM dispatch and any signing task that has not settled.
-   If the command fails or work remains, keep the old policy; do not
-   delete or edit database rows to clear the check.
+   returns **zero rows**. Use the listed exact identities for Verify;
+   add `('openSUSE:Leap:16.0', 'kernel')` to `affected` if retiring Leap
+   too, or use that row alone if disabling a Leap-only policy. The
+   query checks all repositories and architectures, including the gap
+   between first-round signing and KVM dispatch and any signing task
+   that has not settled. If the command fails or work remains, keep
+   the current policy; do not delete or edit database rows to clear
+   the check.
 
    ```sh
    kubectl -n obsr-staging exec -i obsr-postgresql-0 -- sh -c \
      'PGPASSWORD="$(cat /run/secrets/obsr-database/password)" exec psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U obsr -d obsr' <<'SQL'
    BEGIN READ ONLY;
-   WITH target_jobs AS (
+   WITH affected(project, package) AS (
+       VALUES ('openSUSE:Leap:16.0:Verify', 'systemd'),
+              ('openSUSE:Leap:16.0:Verify', 'kernel-source'),
+              ('openSUSE:Leap:16.0:Verify', 'kernel-source:kernel-default'),
+              ('openSUSE:Leap:16.0:Verify', 'kernel-source:kernel-azure'),
+              ('openSUSE:Leap:16.0:Verify', 'kernel-source:kernel-kvmsmall'),
+              ('openSUSE:Leap:16.0:Verify', 'kernel-source:kernel-rt')
+   ), target_jobs AS (
        SELECT j.id, r.name AS repository, j.arch, j.state
        FROM build_jobs j
        JOIN repositories r ON r.id = j.repository_id
        JOIN projects p ON p.id = r.project_id
-       WHERE p.name = 'openSUSE:Leap:16.0' AND p.deleted_at IS NULL
-         AND j.package_name = 'kernel'
+       JOIN affected a ON a.project = p.name AND a.package = j.package_name
+       WHERE p.deleted_at IS NULL
    )
    SELECT id AS job_id, repository, arch, 'build' AS work, state
    FROM target_jobs WHERE state NOT IN ('done', 'cancelled', 'failed')
@@ -891,17 +955,21 @@ do not broaden RBAC or bypass a failed probe.
    SQL
    ```
 
-3. Only after that check, persist `pesign.allowedPackages: []` in the
-   site overlay and run the ordinary release. Wait for
+3. Only after that check, restore the Leap-only list in the site
+   overlay: `openSUSE:Leap:16.0/kernel` with
+   `pesign.externalTokenReview: true`. Use `pesign.allowedPackages: []`
+   if retiring Leap too. Run the ordinary release and wait for
    `deployment/obsr-dispatcher`, `statefulset/obsr-repostore-main` and
    `deployment/obsr-signer` to roll out. Inspect the mounted configs'
    ConfigMaps (`obsr-dispatcher-config`, `obsr-repostore-main-config`,
-   `obsr-signer-config`): none should contain a pesign policy, and the
-   signer should no longer have a `pesign_service_account`. Leave the
-   package disabled until the operator deliberately restores its
-   original build flags. Preserve keys, certificates, signing history,
-   existing artifacts and external TokenReview grants. Do not run clean
-   or roll back the database migration.
+   `obsr-signer-config`) and the dispatcher annotation: verify only
+   Leap remains authorized, or, for an empty list, that no runtime
+   config contains a pesign policy and the signer no longer has a
+   `pesign_service_account`. Leave the affected packages disabled
+   until the operator deliberately restores their original build
+   flags. Preserve keys, certificates, signing history, existing
+   artifacts and external TokenReview grants. Do not run clean or roll
+   back the database migration.
 
 ### Coordinate deployments
 

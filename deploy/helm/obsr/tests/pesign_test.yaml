@@ -69,7 +69,7 @@ tests:
           path: kind
           value: ClusterRoleBinding
 
-  - it: uses the staging grant without creating RBAC and permits only the exact staged kernel
+  - it: uses the staging grant without creating RBAC and permits only the exact Leap and Verify packages
     values: [../values-staging.yaml]
     release:
       name: obsr
@@ -82,13 +82,20 @@ tests:
           path: data["dispatcher.yaml"]
           parse: yaml
           innerPath: dispatcher.pesign.allowed_packages
-          value: [{project: 'openSUSE:Leap:16.0', package: kernel}]
+          value: &stagingPesignPackages
+            - {project: 'openSUSE:Leap:16.0', package: kernel}
+            - {project: 'openSUSE:Leap:16.0:Verify', package: systemd}
+            - {project: 'openSUSE:Leap:16.0:Verify', package: kernel-source}
+            - {project: 'openSUSE:Leap:16.0:Verify', package: 'kernel-source:kernel-default'}
+            - {project: 'openSUSE:Leap:16.0:Verify', package: 'kernel-source:kernel-azure'}
+            - {project: 'openSUSE:Leap:16.0:Verify', package: 'kernel-source:kernel-kvmsmall'}
+            - {project: 'openSUSE:Leap:16.0:Verify', package: 'kernel-source:kernel-rt'}
         template: templates/dispatcher/configmap.yaml
       - equal:
           path: data["repostore.yaml"]
           parse: yaml
           innerPath: pesign.allowed_packages
-          value: [{project: 'openSUSE:Leap:16.0', package: kernel}]
+          value: *stagingPesignPackages
         template: templates/storage/shards.yaml
         documentSelector:
           path: metadata.name
@@ -109,7 +116,7 @@ tests:
           path: data["signer.yaml"]
           parse: yaml
           innerPath: signer.pesign.allowed_packages
-          value: [{project: 'openSUSE:Leap:16.0', package: kernel}]
+          value: *stagingPesignPackages
         template: templates/signer/configmap.yaml
       - equal:
           path: data["signer.yaml"]
