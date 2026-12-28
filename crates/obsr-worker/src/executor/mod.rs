@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, watch};
 use crate::cgroup::Cgroups;
 use crate::config::WorkerConfig;
 use crate::inputs;
+use crate::slot::DrainCause;
 
 pub(crate) use args::{BuildPlan, validate};
 pub(crate) use process::{LOG_TAIL, note, package_fault};
@@ -37,9 +38,15 @@ pub(crate) use vm::{VmType, clear_root};
 pub(crate) struct BuildResult {
     pub(crate) outcome: JobOutcome,
     pub(crate) files: BTreeMap<String, PathBuf>,
-    pub(crate) drain: bool,
+    pub(crate) drain: Option<BuildDrain>,
     pub(crate) telemetry: Option<ResourceTelemetry>,
     pub(crate) boot_failure: Option<BootFailure>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BuildDrain {
+    ClearRoot(DrainCause),
+    RetainRoot(DrainCause),
 }
 
 impl BuildResult {
@@ -47,9 +54,16 @@ impl BuildResult {
         Self {
             outcome,
             files: BTreeMap::new(),
-            drain: false,
+            drain: None,
             telemetry: None,
             boot_failure: None,
+        }
+    }
+
+    fn retain_root(cause: DrainCause) -> Self {
+        Self {
+            drain: Some(BuildDrain::RetainRoot(cause)),
+            ..Self::empty(JobOutcome::Badhost)
         }
     }
 }
@@ -191,11 +205,11 @@ impl Executor for ObsBuildExecutor {
             match cgroups.create(slot, cpu, memory) {
                 Ok(group) => Some(group),
                 Err(error) => {
-                    note(root, &format!("could not create build cgroup: {error:#}")).await?;
-                    return Ok(BuildResult {
-                        drain: true,
-                        ..BuildResult::empty(JobOutcome::Badhost)
-                    });
+                    let _ = note(root, &format!("could not create build cgroup: {error:#}")).await;
+                    return Ok(BuildResult::retain_root(DrainCause::with_error(
+                        "cgroup_setup",
+                        error,
+                    )));
                 }
             }
         } else {
@@ -218,19 +232,20 @@ impl Executor for ObsBuildExecutor {
         .await;
         // Retain Podman's namespace handles together with an unreaped root:
         // the next worker must be able to remove the container in that namespace.
-        if !matches!(report, Ok(process::End::Unreaped))
+        if !matches!(report, Ok(process::End::Unreaped(_)))
             && let Err(error) = vm::detach_mounts(root).await
         {
-            note(root, &format!("could not release build mounts: {error:#}")).await?;
-            return Ok(BuildResult {
-                drain: true,
-                ..BuildResult::empty(JobOutcome::Badhost)
-            });
+            let _ = note(root, &format!("could not release build mounts: {error:#}")).await;
+            return Ok(BuildResult::retain_root(DrainCause::with_error(
+                "mount_unmount",
+                error,
+            )));
         }
         match report? {
             process::End::Exited {
                 code,
                 package_error,
+                setup_failed,
             } => {
                 let metadata = result_metadata::Metadata {
                     info,
@@ -242,7 +257,7 @@ impl Executor for ObsBuildExecutor {
                     recipe,
                     clock,
                 };
-                if let Some(expected) = inputs.pesign_rpms {
+                let mut result = if let Some(expected) = inputs.pesign_rpms {
                     results::collect_pesign(
                         root,
                         vm_type,
@@ -264,13 +279,14 @@ impl Executor for ObsBuildExecutor {
                         samples,
                     )
                     .await
+                }?;
+                if setup_failed {
+                    result.drain = Some(BuildDrain::RetainRoot(DrainCause::new("cgroup_setup")));
                 }
+                Ok(result)
             }
             process::End::Stopped(outcome) => Ok(BuildResult::empty(outcome)),
-            process::End::Unreaped => Ok(BuildResult {
-                drain: true,
-                ..BuildResult::empty(JobOutcome::Badhost)
-            }),
+            process::End::Unreaped(cause) => Ok(BuildResult::retain_root(cause)),
         }
     }
 }

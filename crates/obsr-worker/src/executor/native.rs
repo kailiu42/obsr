@@ -26,7 +26,7 @@ use obsr_proto::{
 use tokio::sync::watch;
 
 use super::{
-    BuildClock, BuildPlan, BuildResult, args, native_inputs, process,
+    BuildClock, BuildDrain, BuildPlan, BuildResult, args, native_inputs, process,
     result_metadata::{Metadata, ObsStatistics},
 };
 use crate::{
@@ -34,6 +34,7 @@ use crate::{
     config::{NativeBootPolicy, NativeKvm, WorkerConfig},
     inputs::PreparedInputs,
     resources::MIB,
+    slot::DrainCause,
 };
 
 pub(crate) const CAPABILITY: &str = "native-kvm-rpm-v1";
@@ -41,6 +42,10 @@ const GENERATED: &str = "_generated_buildreqs";
 const GENERATED_MAX_BYTES: usize = 100_000;
 const HANDSHAKE_MS: u64 = 30_000;
 const HEARTBEAT_MS: u64 = 15_000;
+
+#[derive(Debug, thiserror::Error)]
+#[error("creating native KVM job cgroup")]
+struct CgroupSetup;
 
 pub(crate) fn load(config: &WorkerConfig) -> Result<Option<BootPlan>> {
     let Some(native) = &config.build.native_kvm else {
@@ -156,7 +161,7 @@ pub(crate) async fn execute(
                         let outcome = Outcome::try_from(report.report.outcome);
                         failure(
                             &root,
-                            &anyhow::anyhow!("native KVM report: {outcome:?}"),
+                            anyhow::anyhow!("native KVM report: {outcome:?}"),
                             settlement,
                         )
                         .await
@@ -169,7 +174,8 @@ pub(crate) async fn execute(
                         match collect(attempt, report, stats).await {
                             Ok(result) => result,
                             Err(error) => {
-                                failure(&root, &error, boot::classify(&error, false)).await
+                                let settlement = boot::classify(&error, false);
+                                failure(&root, error, settlement).await
                             }
                         }
                     }
@@ -183,7 +189,7 @@ pub(crate) async fn execute(
                         settlement.outcome = JobOutcome::Badhost;
                         settlement.stage = None;
                     }
-                    failure(&root, &error, settlement).await
+                    failure(&root, error, settlement).await
                 }
             };
             if result.boot_failure.is_none() {
@@ -194,29 +200,33 @@ pub(crate) async fn execute(
         Err(error) => {
             failure(
                 &root,
-                &error.into(),
+                error.into(),
                 boot::Settlement {
-                    drain: true,
+                    retain_reason: Some("worker_task"),
                     ..boot::Settlement::plain(JobOutcome::Badhost)
                 },
             )
             .await
         }
     };
-    if !result.drain
+    if !matches!(result.drain, Some(BuildDrain::RetainRoot(_)))
         && let Some(groups) = &runtime.cgroups
         && let Err(error) = groups.cleanup(slot, runtime.config.build.kill_grace).await
     {
-        tracing::error!(slot, %error, "native KVM cgroup cleanup failed");
         if result.outcome == JobOutcome::Succeeded {
             // A success cannot survive unconfirmed destruction of the VM.
             result = BuildResult::empty(JobOutcome::Badhost);
         }
-        result.drain = true;
+        result.drain = Some(BuildDrain::RetainRoot(DrainCause::with_error(
+            "cgroup_cleanup",
+            error,
+        )));
     }
     if *stop.borrow() != CancelMode::Unspecified || stop.has_changed().is_err() {
         return BuildResult {
-            drain: result.drain,
+            drain: result
+                .drain
+                .filter(|drain| matches!(drain, BuildDrain::RetainRoot(_))),
             ..BuildResult::empty(JobOutcome::Failed)
         };
     }
@@ -231,16 +241,35 @@ pub(crate) fn stop_reason(mode: CancelMode) -> Option<StopReason> {
     }
 }
 
-async fn failure(root: &Path, error: &anyhow::Error, settlement: boot::Settlement) -> BuildResult {
+async fn failure(root: &Path, error: anyhow::Error, settlement: boot::Settlement) -> BuildResult {
     let stage = settlement.stage;
     let diagnostic = format!("native KVM {stage:?}: {error:#}");
     let end = diagnostic.floor_char_boundary(8192);
-    tracing::warn!(?stage, outcome = ?settlement.outcome, drain = settlement.drain, "native KVM attempt failed");
+    tracing::warn!(
+        ?stage,
+        outcome = ?settlement.outcome,
+        drain = settlement.retain_reason.is_some(),
+        "native KVM attempt failed"
+    );
     if let Err(log_error) = process::note(root, &diagnostic[..end]).await {
         tracing::warn!(%log_error, "could not write native KVM diagnostic");
     }
+    let drain = match settlement.retain_reason {
+        Some(reason) => Some(BuildDrain::RetainRoot(DrainCause::with_error(
+            reason, error,
+        ))),
+        None if settlement.outcome == JobOutcome::Badhost => {
+            let reason = if error.is::<CgroupSetup>() {
+                "cgroup_setup"
+            } else {
+                "native_badhost"
+            };
+            Some(BuildDrain::ClearRoot(DrainCause::with_error(reason, error)))
+        }
+        None => None,
+    };
     BuildResult {
-        drain: settlement.drain,
+        drain,
         boot_failure: stage,
         ..BuildResult::empty(settlement.outcome)
     }
@@ -324,7 +353,8 @@ fn build(
                 groups.has_memory().then_some(host_memory),
             )
         })
-        .transpose()?;
+        .transpose()
+        .context(CgroupSetup)?;
     let mut log = OpenOptions::new()
         .append(true)
         .open(attempt.root.join(".build.log"))?;

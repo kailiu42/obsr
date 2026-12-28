@@ -47,7 +47,7 @@ use crate::{
     cgroup::JobCgroup,
     config::WorkerConfig,
     executor::{self, VmType},
-    slot::{Job, Progress, SstateCounts},
+    slot::{DrainCause, Job, Progress, SstateCounts},
 };
 pub(crate) use kvm::MEMORY_OVERHEAD as KVM_MEMORY_OVERHEAD;
 use kvm::{Channels, Kvm};
@@ -281,6 +281,7 @@ pub(crate) struct RunResult {
     pub outcome: JobOutcome,
     pub telemetry: ResourceTelemetry,
     pub cancelled: bool,
+    drain: Option<DrainCause>,
 }
 
 enum Backend {
@@ -514,7 +515,7 @@ impl Host {
             .map_err(|error| match error {
                 LayerCacheError::Io(_)
                 | LayerCacheError::CrossDevice
-                | LayerCacheError::LinkLimit => PreparationFailure::Host,
+                | LayerCacheError::LinkLimit => PreparationFailure::Host(error.into()),
                 _ => PreparationFailure::Input,
             })
     }
@@ -695,7 +696,7 @@ pub(crate) struct Completion {
     pub(crate) output: Option<YoctoBuildOutput>,
     pub(crate) files: BTreeMap<String, PathBuf>,
     pub(crate) telemetry: Option<ResourceTelemetry>,
-    pub(crate) drain: bool,
+    pub(crate) drain: Option<DrainCause>,
 }
 
 impl Completion {
@@ -705,30 +706,69 @@ impl Completion {
             output: None,
             files: BTreeMap::new(),
             telemetry: None,
-            drain: outcome == JobOutcome::Badhost,
+            drain: None,
         }
     }
 }
 
 fn backend_completion(finish: &mut RunResult, cleanup: Result<()>) -> Completion {
-    Completion {
+    let mut completion = Completion {
         telemetry: Some(std::mem::take(&mut finish.telemetry)),
-        ..Completion::failure(if cleanup.is_ok() {
-            finish.outcome
-        } else {
-            JobOutcome::Badhost
-        })
+        drain: finish.drain.take(),
+        ..Completion::failure(finish.outcome)
+    };
+    if let Err(error) = cleanup {
+        completion.outcome = JobOutcome::Badhost;
+        completion.drain = Some(DrainCause::with_error("cgroup_cleanup", error));
     }
+    completion
 }
 
 pub(crate) async fn execute(job: &Job, task: YoctoTask, progress: Option<Progress>) -> Completion {
-    let result = execute_job(job, &task, progress).await;
-    if let Err(reason) = &result {
-        let _ = executor::note(&job.root, reason).await;
-    }
-    match result {
+    match execute_job(job, &task, progress).await {
         Ok(result) => result,
-        Err(_) => Completion::failure(JobOutcome::Badhost),
+        Err(failure) => {
+            let _ = executor::note(&job.root, failure.message).await;
+            Completion {
+                drain: Some(failure.cause),
+                ..Completion::failure(JobOutcome::Badhost)
+            }
+        }
+    }
+}
+
+struct ExecuteFailure {
+    message: &'static str,
+    cause: DrainCause,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("reaping Yocto VM processes")]
+struct UnreapedProcess;
+
+#[derive(Debug, thiserror::Error)]
+#[error("removing the Yocto container")]
+struct BackendCleanup;
+
+impl ExecuteFailure {
+    fn with_error(
+        reason: &'static str,
+        message: &'static str,
+        error: impl Into<anyhow::Error>,
+    ) -> Self {
+        Self {
+            message,
+            cause: DrainCause::with_error(reason, error),
+        }
+    }
+}
+
+impl From<&'static str> for ExecuteFailure {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message,
+            cause: DrainCause::with_error("yocto_setup", anyhow::anyhow!(message)),
+        }
     }
 }
 
@@ -736,7 +776,7 @@ async fn execute_job(
     job: &Job,
     task: &YoctoTask,
     progress: Option<Progress>,
-) -> std::result::Result<Completion, &'static str> {
+) -> Result<Completion, ExecuteFailure> {
     let runtime = &job.runtime;
     let host = runtime
         .yocto
@@ -746,10 +786,10 @@ async fn execute_job(
     let settings = config.yocto.as_ref().ok_or("missing Yocto settings")?;
     let context = task.execution.as_ref().ok_or("missing Yocto execution")?;
     let backend = host.executor(context).ok_or("missing Yocto executor")?;
-    let groups = runtime
-        .cgroups
-        .as_ref()
-        .ok_or("missing Yocto cgroup delegation")?;
+    let groups = runtime.cgroups.as_ref().ok_or(ExecuteFailure {
+        message: "missing Yocto cgroup delegation",
+        cause: DrainCause::new("cgroup_setup"),
+    })?;
     let fallback;
     let grant = match &job.grant {
         Some(grant) => grant,
@@ -763,7 +803,9 @@ async fn execute_job(
         .as_ref()
         .ok_or("missing Yocto resource limits")?;
     let directory = host.workspaces.join(job.slot.to_string());
-    workspace::create(&directory).map_err(|_| "could not create Yocto workspace")?;
+    workspace::create(&directory).map_err(|error| {
+        ExecuteFailure::with_error("yocto_workspace", "could not create Yocto workspace", error)
+    })?;
     let work = directory.join("work");
     let result = async {
         let mut stop = job.cancel.clone();
@@ -777,16 +819,24 @@ async fn execute_job(
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(failure) => {
-                let (outcome, reason) = failure.settlement();
+                let (completion, reason) = failure.settlement();
                 let _ = executor::note(&job.root, reason).await;
-                return Ok(Completion::failure(outcome));
+                return Ok(completion);
             }
         };
         let sockets = directory.join("sockets");
         let spool = directory.join("spool");
-        let relays = cache::relays(host.cache.clone(), job.cap.clone(), task, &sockets, &spool,
-            settings.cache_object_bytes.min(charged.disk_bytes))
-            .map_err(|_| "could not open Yocto cache relays")?;
+        let relays = cache::relays(
+            host.cache.clone(),
+            job.cap.clone(),
+            task,
+            &sockets,
+            &spool,
+            settings.cache_object_bytes.min(charged.disk_bytes),
+        )
+        .map_err(|error| {
+            ExecuteFailure::with_error("yocto_setup", "could not open Yocto cache relays", error)
+        })?;
         let progress = progress.and_then(|progress| match cache::bind(&sockets, "progress") {
             Ok(listener) => Some((listener, progress)),
             Err(error) => {
@@ -800,14 +850,20 @@ async fn execute_job(
             }
             std::future::pending::<()>().await;
         };
-        let channels = backend.channels().map_err(|_| "could not open Yocto guest channels")?;
+        let channels = backend.channels().map_err(|error| {
+            ExecuteFailure::with_error("yocto_setup", "could not open Yocto guest channels", error)
+        })?;
         let request = request(task, context, grant.jobs, channels.as_ref().map(Channels::cache_ports))
-            .map_err(|_| "could not encode Yocto request")?;
+            .map_err(|error| {
+                ExecuteFailure::with_error("yocto_setup", "could not encode Yocto request", error)
+            })?;
         let memory_limit = charged.memory_bytes.checked_add(
             if matches!(backend, Backend::Kvm(_)) { kvm::MEMORY_OVERHEAD } else { 0 }
         ).ok_or("Yocto memory grant exceeds accounting")?;
         let group = groups.create_yocto(job.slot, grant.cpu_limit_millis, memory_limit)
-            .map_err(|_| "could not set up Yocto job cgroup")?;
+            .map_err(|error| {
+                ExecuteFailure::with_error("cgroup_setup", "could not set up Yocto job cgroup", error)
+            })?;
         let run = backend.run(Run {
             worker: &config.worker.id,
             slot: job.slot,
@@ -845,12 +901,26 @@ async fn execute_job(
         if cleanup.is_err() {
             let _ = executor::note(&job.root, "Yocto cgroup cleanup failed; draining").await;
         }
-        let mut finish = finished.map_err(|error| {
-            tracing::warn!(%error, "Yocto execution or teardown failed");
-            "Yocto execution or teardown failed"
-        })?;
+        let mut finish = match finished {
+            Ok(finish) => finish,
+            Err(error) => {
+                let cause = if let Err(cleanup) = cleanup {
+                    DrainCause::with_error("cgroup_cleanup", cleanup.context(error))
+                } else if error.is::<UnreapedProcess>() {
+                    DrainCause::with_error("unreaped_process", error)
+                } else if error.is::<BackendCleanup>() {
+                    DrainCause::with_error("yocto_backend_cleanup", error)
+                } else {
+                    DrainCause::with_error("yocto_execution", error)
+                };
+                return Err(ExecuteFailure {
+                    message: "Yocto execution or teardown failed",
+                    cause,
+                });
+            }
+        };
         let mut completion = backend_completion(&mut finish, cleanup);
-        if completion.drain || finish.cancelled {
+        if completion.drain.is_some() || finish.cancelled {
             return Ok(completion);
         }
         let mut cancelled = job.cancel.clone();
@@ -880,10 +950,11 @@ async fn execute_job(
         let _ = results::logs(task, &work, &job.root, settings.unit_log_bytes, config.build.logsizelimit).await;
         Ok(completion)
     }.await;
-    if workspace::cleanup(&directory).is_err() {
+    if let Err(error) = workspace::cleanup(&directory) {
         let _ = executor::note(&job.root, "Yocto workspace cleanup failed; draining").await;
+        let cause = DrainCause::with_error("yocto_workspace_cleanup", error);
         return result.map(|mut completion| {
-            completion.drain = true;
+            completion.drain.get_or_insert(cause);
             completion
         });
     }
@@ -897,40 +968,46 @@ struct Prepared {
 
 #[derive(Debug)]
 enum PreparationFailure {
-    Host,
+    Host(anyhow::Error),
     Input,
 }
 
 impl PreparationFailure {
-    fn settlement(self) -> (JobOutcome, &'static str) {
+    fn settlement(self) -> (Completion, &'static str) {
         match self {
-            Self::Host => (
-                JobOutcome::Badhost,
+            Self::Host(error) => (
+                Completion {
+                    drain: Some(DrainCause::with_error("yocto_input_storage", error)),
+                    ..Completion::failure(JobOutcome::Badhost)
+                },
                 "Yocto worker could not prepare local storage",
             ),
-            Self::Input => (JobOutcome::Failed, "Yocto input preparation failed"),
+            Self::Input => (
+                Completion::failure(JobOutcome::Failed),
+                "Yocto input preparation failed",
+            ),
         }
     }
 
     fn download(error: anyhow::Error) -> Self {
-        if let Some(CacheError::Transfer(DataPlaneError::Io(error))) =
+        if let Some(CacheError::Transfer(DataPlaneError::Io(io_error))) =
             error.downcast_ref::<CacheError>()
         {
             // Crossing the grant is an input failure, not a worker fault.
-            return if error
+            return if io_error
                 .get_ref()
                 .is_some_and(|source| source.is::<cache::TransferLimit>())
             {
                 Self::Input
             } else {
-                Self::Host
+                Self::Host(error)
             };
         }
         if error.is::<io::Error>()
             || error.is::<rustix::io::Errno>()
             || error.is::<tempfile::PersistError>()
         {
-            Self::Host
+            Self::Host(error)
         } else {
             Self::Input
         }
@@ -953,11 +1030,11 @@ async fn prepare_workspace(
     ] {
         tokio::fs::create_dir(path)
             .await
-            .map_err(|_| PreparationFailure::Host)?;
+            .map_err(|error| PreparationFailure::Host(error.into()))?;
     }
     tokio::fs::write(bitbake.join("commit"), commit)
         .await
-        .map_err(|_| PreparationFailure::Host)
+        .map_err(|error| PreparationFailure::Host(error.into()))
 }
 
 impl Prepared {
@@ -1309,13 +1386,18 @@ mod tests {
                 ..Default::default()
             },
             cancelled: false,
+            drain: None,
         };
         let result = backend_completion(
             &mut finish,
             Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
         );
         assert_eq!(result.outcome, JobOutcome::Badhost);
-        assert!(result.drain && result.output.is_none() && result.files.is_empty());
+        assert_eq!(
+            result.drain.as_ref().map(|cause| cause.reason),
+            Some("cgroup_cleanup")
+        );
+        assert!(result.output.is_none() && result.files.is_empty());
         assert_eq!(
             result.telemetry.and_then(|sample| sample.main_wall_ms),
             Some(15)
@@ -1330,9 +1412,12 @@ mod tests {
         let failure = prepare_workspace(directory.path(), &work, "commit")
             .await
             .expect_err("directory creation must fail");
-        let host_failure = Completion::failure(failure.settlement().0);
+        let (host_failure, _) = failure.settlement();
         assert_eq!(host_failure.outcome, JobOutcome::Badhost);
-        assert!(host_failure.drain);
+        assert_eq!(
+            host_failure.drain.as_ref().map(|cause| cause.reason),
+            Some("yocto_input_storage")
+        );
 
         let mut task = task();
         for path in ["source", "source/object.tar"] {
@@ -1350,9 +1435,9 @@ mod tests {
         let error = cache::downloads(&client, &cap, &task, directory.path(), &work, 1024)
             .await
             .expect_err("invalid cache input must be rejected before I/O");
-        let input_failure = Completion::failure(PreparationFailure::download(error).settlement().0);
+        let (input_failure, _) = PreparationFailure::download(error).settlement();
         assert_eq!(input_failure.outcome, JobOutcome::Failed);
-        assert!(!input_failure.drain);
+        assert!(input_failure.drain.is_none());
         Ok(())
     }
 

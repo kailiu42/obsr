@@ -307,6 +307,21 @@ telemetry:
         .await
     }
 
+    pub(crate) fn block_slot_initialization(&self, slot: u32) {
+        fs::write(self.root.path().join("roots").join(slot.to_string()), [])
+            .expect("block creation of private job directory");
+    }
+
+    pub(crate) fn block_slot_cleanup(&self, slot: u32) {
+        let root = self.root.path();
+        fs::rename(
+            root.join("roots").join(slot.to_string()),
+            root.join(format!("saved-slot-{slot}")),
+        )
+        .expect("move staged slot root");
+        self.block_slot_initialization(slot);
+    }
+
     pub(crate) fn hold_kills(&self) {
         fs::write(self.root.path().join("control/hold-kills"), []).expect("hold fake build kills");
     }

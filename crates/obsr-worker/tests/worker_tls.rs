@@ -1059,6 +1059,63 @@ async fn assert_rejected(session: &mut Session, job_id: u64, reason: RejectReaso
     );
 }
 
+async fn assert_completion(
+    session: &mut Session,
+    job_id: u64,
+    result: JobOutcome,
+    committed: bool,
+) {
+    assert_eq!(
+        control_frame(session).await,
+        FromWorker::JobFinished(JobFinished {
+            job_id,
+            attempt: 1,
+            outcome: result.into(),
+            committed,
+        })
+    );
+}
+
+async fn assert_rev1_withdrawal(session: &mut Session) {
+    assert_eq!(
+        control_frame(session).await,
+        FromWorker::Ready(Ready {
+            free_slots: 0,
+            free: None,
+        })
+    );
+}
+
+async fn send_drain(session: &Session, reason: &str) {
+    session
+        .send(ToWorker::Drain(Drain {
+            reason: reason.into(),
+        }))
+        .await;
+}
+
+async fn assert_drain_exit(worker: &mut Worker, session: &mut Session, success: bool) {
+    within("worker request EOF after draining", async {
+        while let Some(frame) = session.next_or_eof().await {
+            assert!(
+                matches!(frame, FromWorker::Heartbeat(_)),
+                "unexpected frame after drain completion: {frame:?}"
+            );
+        }
+    })
+    .await;
+    let exit = worker.exited().await;
+    assert_eq!(exit.signal(), None, "drain should be an orderly exit");
+    assert_eq!(exit.success(), success, "{exit}: {}", worker.output());
+    if !success {
+        assert!(
+            worker
+                .stderr()
+                .contains("worker drained after a host fault")
+        );
+    }
+}
+
 #[tokio::test]
 async fn rev2_advertises_capacity_after_each_start_until_draining() {
     let mut worker = Worker::with_resources(2, "30s").await;
@@ -1083,52 +1140,30 @@ async fn rev2_advertises_capacity_after_each_start_until_draining() {
     let first = worker.wait_build(first_slot).await;
     let second = worker.wait_build(second_slot).await;
 
-    session
-        .send(ToWorker::Drain(Drain {
-            reason: "fixture drain".into(),
-        }))
-        .await;
+    send_drain(&session, "fixture drain").await;
+    assert_free(&mut session, 0, vector(0, 0, 0)).await;
     session
         .send(ToWorker::AssignJob(sized_assignment(3, LEASE, charge)))
         .await;
-    assert_eq!(
-        control_frame(&mut session).await,
-        FromWorker::JobFinished(JobFinished {
-            job_id: 3,
-            attempt: 1,
-            outcome: JobOutcome::Badhost.into(),
-            committed: false,
-        })
-    );
-    for (job, build) in [(1, first), (2, second)] {
-        build.finish();
-        assert_eq!(
-            control_frame(&mut session).await,
-            FromWorker::JobFinished(JobFinished {
-                job_id: job,
-                attempt: 1,
-                outcome: JobOutcome::Succeeded.into(),
-                committed: true,
-            })
-        );
+    assert_completion(&mut session, 3, JobOutcome::Badhost, false).await;
+    first.finish();
+    assert_completion(&mut session, 1, JobOutcome::Succeeded, true).await;
+    // A slot and enough resources are now free, but withdrawal is permanent.
+    session
+        .send(ToWorker::AssignJob(sized_assignment(4, LEASE, charge)))
+        .await;
+    assert_completion(&mut session, 4, JobOutcome::Badhost, false).await;
+    second.finish();
+    assert_completion(&mut session, 2, JobOutcome::Succeeded, true).await;
+    assert_drain_exit(&mut worker, &mut session, true).await;
+    for job in [1, 2] {
+        worker.gateway.check_publication(job, 1, |calls| {
+            manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+        });
     }
-    within("idle heartbeat after draining", async {
-        loop {
-            match session.next().await {
-                FromWorker::Heartbeat(heartbeat) => {
-                    if heartbeat
-                        .slots
-                        .iter()
-                        .all(|slot| slot.state() == SlotState::Idle)
-                    {
-                        break;
-                    }
-                }
-                frame => panic!("unexpected control frame after draining: {frame:?}"),
-            }
-        }
-    })
-    .await;
+    for job in [3, 4] {
+        worker.gateway.check_publication(job, 0, |_| {});
+    }
 }
 
 #[tokio::test]
@@ -2296,39 +2331,204 @@ async fn oidc_refresh_reads_rotated_secret_and_resumes_active_build() {
     }
 }
 
-/// W9: draining rejects assignments, withholds Ready, and allows active results to finish.
+const ENTERED_DRAIN: &str = "worker entered drain";
+const REQUESTED_HOST_DRAIN: &str = "worker requested host drain";
+
+fn assert_drain_events(worker: &Worker, expected: &[Value]) {
+    let fields: Vec<_> = worker_events(worker, ENTERED_DRAIN)
+        .into_iter()
+        .map(|mut event| {
+            assert_eq!(event["level"], "WARN", "{event}");
+            event["fields"].take()
+        })
+        .collect();
+    assert_eq!(fields.as_slice(), expected);
+}
+
+fn server_drain_event(reason: &str) -> Value {
+    json!({"message": ENTERED_DRAIN, "source": "server", "reason": reason})
+}
+
+fn host_drain_event(reason: &str, slot: u32, job_id: u64) -> Value {
+    json!({
+        "message": ENTERED_DRAIN,
+        "source": "host",
+        "reason": reason,
+        "slot": slot,
+        "job_id": job_id,
+        "attempt": 1,
+    })
+}
+
+fn assert_host_drain_request(worker: &Worker, reason: &str, slot: u32, job_id: u64) {
+    let fields = job_event(worker, REQUESTED_HOST_DRAIN, job_id, "WARN");
+    assert_eq!(fields["reason"], reason);
+    assert_eq!(fields["slot"], slot);
+    assert_eq!(fields["attempt"], 1);
+}
+
+struct HeldCommit {
+    entered: oneshot::Receiver<()>,
+    reply: oneshot::Sender<Result<CommitResultStatus, Status>>,
+}
+
+impl HeldCommit {
+    fn arm(worker: &Worker) -> Self {
+        let (enter, entered) = oneshot::channel();
+        let (reply, receive) = oneshot::channel();
+        worker.gateway.script([CommitReply::Held {
+            entered: enter,
+            reply: receive,
+        }]);
+        Self { entered, reply }
+    }
+
+    async fn wait(&mut self) {
+        within("draining job to start publication", &mut self.entered)
+            .await
+            .expect("held commit arrived");
+    }
+
+    fn accept(self) {
+        self.reply
+            .send(Ok(CommitResultStatus::Accepted))
+            .expect("accept held publication");
+    }
+}
+
+/// W9: draining withdraws capacity, rejects assignments and waits for publication.
 #[tokio::test]
-async fn drain_withholds_capacity_but_allows_active_publication() {
+async fn rev1_drain_withdraws_capacity_and_waits_for_active_publication() {
+    let mut worker = Worker::start(2, 120).await;
+    let mut session = ready(&mut worker, 2).await;
+    let build = begin(&worker, &mut session, 1).await;
+    send_drain(&session, "fixture drain").await;
+    assert_rev1_withdrawal(&mut session).await;
+    let mut commit = HeldCommit::arm(&worker);
+    build.finish();
+    commit.wait().await;
+
+    // The first reason wins among planned requests. A rejection while CommitResult
+    // is blocked also proves the worker has neither exited nor reported completion.
+    send_drain(&session, "duplicate server drain").await;
+    session.send(ToWorker::AssignJob(assign(2, LEASE))).await;
+    assert_completion(&mut session, 2, JobOutcome::Badhost, false).await;
+    commit.accept();
+    assert_completion(&mut session, 1, JobOutcome::Succeeded, true).await;
+    assert_drain_exit(&mut worker, &mut session, true).await;
+    worker.gateway.check_publication(1, 1, |calls| {
+        manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+    });
+    worker.gateway.check_publication(2, 0, |_| {});
+    assert_drain_events(&worker, &[server_drain_event("fixture drain")]);
+}
+
+#[tokio::test]
+async fn idle_server_drain_withdraws_capacity_before_request_eof() {
     let mut worker = Worker::start(1, 120).await;
     let mut session = ready(&mut worker, 1).await;
+    send_drain(&session, "fixture\n idle \u{1b}drain").await;
+    assert_rev1_withdrawal(&mut session).await;
+    assert_drain_exit(&mut worker, &mut session, true).await;
+    assert_drain_events(&worker, &[server_drain_event("fixture idle drain")]);
+}
+
+#[tokio::test]
+async fn reconnect_preserves_drain_and_allows_active_publication() {
+    let mut worker = Worker::start(2, 120).await;
+    let mut session = ready(&mut worker, 2).await;
     let build = begin(&worker, &mut session, 1).await;
+    send_drain(&session, "fixture drain").await;
+    assert_rev1_withdrawal(&mut session).await;
+    session.cut().await;
+
+    let mut session = worker.connect().await;
+    assert_eq!(
+        session.hello.resume,
+        [ResumeJob {
+            job_id: 1,
+            attempt: 1,
+            lease_id: LEASE,
+        }]
+    );
+    session.welcome().await;
+    assert_rev1_withdrawal(&mut session).await;
     session
-        .send(ToWorker::Drain(Drain {
-            reason: "fixture drain".into(),
-        }))
+        .send(ToWorker::LeaseRenewed(renew(1, RENEWED)))
         .await;
     session.send(ToWorker::AssignJob(assign(2, LEASE))).await;
-    outcome(&session.finished(2).await, JobOutcome::Badhost, false);
+    assert_completion(&mut session, 2, JobOutcome::Badhost, false).await;
     build.finish();
-    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
-    within("idle heartbeat after draining", async {
-        loop {
-            match session.next().await {
-                FromWorker::Ready(_) => panic!("draining reported available build capacity"),
-                FromWorker::Heartbeat(heartbeat)
-                    if heartbeat
-                        .slots
-                        .iter()
-                        .all(|slot| slot.state() == SlotState::Idle) =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-        }
-    })
-    .await;
+    assert_completion(&mut session, 1, JobOutcome::Succeeded, true).await;
+    assert_drain_exit(&mut worker, &mut session, true).await;
+    worker.gateway.check_publication(1, 1, |calls| {
+        assert_eq!(calls[0].request.lease_id, RENEWED);
+        manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+    });
+    worker.gateway.check_publication(2, 0, |_| {});
+    assert_eq!(worker.gateway.starts(1), 1);
+    assert_drain_events(&worker, &[server_drain_event("fixture drain")]);
+}
+
+#[tokio::test]
+async fn host_drain_withdraws_capacity_and_a_later_server_drain_cannot_override_it() {
+    let mut worker = Worker::start(2, 120).await;
+    let mut session = ready(&mut worker, 2).await;
+    let (active_slot, build) = start_drain_job(&worker, &mut session, 1).await;
+    let blocked_slot = 1 - active_slot;
+    worker.block_slot_initialization(blocked_slot);
+    session.send(ToWorker::AssignJob(assign(2, LEASE))).await;
+    assert_eq!(assert_started(&mut session, 2).await, blocked_slot);
+    assert_rev1_withdrawal(&mut session).await;
+    assert_completion(&mut session, 2, JobOutcome::Badhost, false).await;
+
+    send_drain(&session, "late server drain").await;
+    session.send(ToWorker::AssignJob(assign(3, LEASE))).await;
+    assert_completion(&mut session, 3, JobOutcome::Badhost, false).await;
+    build.finish();
+    assert_completion(&mut session, 1, JobOutcome::Succeeded, true).await;
+    assert_drain_exit(&mut worker, &mut session, false).await;
     worker.gateway.check_publication(1, 1, |_| {});
+    worker.gateway.check_publication(2, 0, |_| {});
+    worker.gateway.check_publication(3, 0, |_| {});
+    assert_host_drain_request(&worker, "job_directory", blocked_slot, 2);
+    assert_drain_events(
+        &worker,
+        &[host_drain_event("job_directory", blocked_slot, 2)],
+    );
+}
+
+async fn start_drain_job(worker: &Worker, session: &mut Session, job: u64) -> (u32, Build) {
+    session.send(ToWorker::AssignJob(assign(job, LEASE))).await;
+    let slot = assert_started(session, job).await;
+    (slot, worker.wait_build(slot).await)
+}
+
+#[tokio::test]
+async fn first_host_fault_escalates_server_drain_and_duplicate_fault_preserves_it() {
+    let mut worker = Worker::start(2, 120).await;
+    let mut session = ready(&mut worker, 2).await;
+    let (first_slot, first) = start_drain_job(&worker, &mut session, 1).await;
+    let (second_slot, second) = start_drain_job(&worker, &mut session, 2).await;
+    send_drain(&session, "fixture drain").await;
+    assert_rev1_withdrawal(&mut session).await;
+
+    for (job, slot, build) in [(1, first_slot, first), (2, second_slot, second)] {
+        let mut commit = HeldCommit::arm(&worker);
+        build.finish();
+        commit.wait().await;
+        // The manifest has already been staged. Only the subsequent removal
+        // of the disposable directory should fail.
+        worker.block_slot_cleanup(slot);
+        commit.accept();
+        assert_completion(&mut session, job, JobOutcome::Succeeded, true).await;
+        worker.gateway.check_publication(job, 1, |calls| {
+            manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+        });
+        assert_host_drain_request(&worker, "slot_cleanup", slot, job);
+    }
+    assert_drain_exit(&mut worker, &mut session, false).await;
+    assert_drain_events(&worker, &[server_drain_event("fixture drain")]);
 }
 
 #[tokio::test]

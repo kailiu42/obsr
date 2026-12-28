@@ -22,14 +22,15 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
-use super::{BuildResult, VmType};
 use super::{
+    BuildDrain, BuildResult, VmType,
     pesign::non_rpm_package,
     process,
     result_metadata::{Metadata, ObsStatistics},
     telemetry::Samples,
     vm,
 };
+use crate::slot::DrainCause;
 
 const RESULT_DIR: &str = ".build.packages";
 pub(crate) const STAGED_RESULTS: &str = ".results";
@@ -225,7 +226,8 @@ fn exit_result(code: Option<i32>, package_error: bool) -> BuildResult {
         _ => JobOutcome::Failed,
     };
     BuildResult {
-        drain: code == Some(4),
+        drain: (code == Some(4))
+            .then(|| BuildDrain::RetainRoot(DrainCause::new("obs_build_exit_4"))),
         ..BuildResult::empty(outcome)
     }
 }
@@ -1243,7 +1245,11 @@ mod tests {
             (None, false, JobOutcome::Failed, false),
         ] {
             let result = exit_result(code, package_error);
-            assert_eq!((result.outcome, result.drain), (outcome, drain), "{code:?}");
+            assert_eq!(
+                (result.outcome, result.drain.is_some()),
+                (outcome, drain),
+                "{code:?}"
+            );
         }
     }
 

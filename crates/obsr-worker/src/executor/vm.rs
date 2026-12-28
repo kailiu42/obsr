@@ -120,11 +120,15 @@ pub(super) async fn detach_mounts(root: &Path) -> Result<()> {
     tokio::task::spawn_blocking(move || detach_mounts_sync(&root)).await?
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("detaching slot mounts")]
+pub(crate) struct MountDetach;
+
 /// Remove a slot only after obs-build has stopped and no mount remains below it.
 pub(crate) async fn clear_root(root: &Path) -> Result<()> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
-        detach_mounts_sync(&root)?;
+        detach_mounts_sync(&root).context(MountDetach)?;
         match fs::remove_dir_all(&root) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),

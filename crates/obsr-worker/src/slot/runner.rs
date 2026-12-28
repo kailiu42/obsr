@@ -20,13 +20,13 @@ use tonic::Code;
 use tracing::field::{self, Value};
 
 use super::{
-    Failure, Job, Progress, RpcFailure,
+    DrainCause, Failure, Job, Progress, RpcFailure,
     state::{Effect, Event, Publication},
 };
 use crate::{
     executor::{
-        self, BuildAttempt, BuildClock, BuildPlan, BuildResult, Executor, ObsBuildExecutor, native,
-        pesign::Mode,
+        self, BuildAttempt, BuildClock, BuildDrain, BuildPlan, BuildResult, Executor,
+        ObsBuildExecutor, native, pesign::Mode,
     },
     inputs, kube, logs,
     project_certificate::ProjectCertificate,
@@ -228,9 +228,8 @@ impl Job {
                 kube::Completion::Report(report) => self.publish_kube(report).await,
             };
         }
-        if self.initialize().await.is_err() {
-            tracing::error!(job_id = self.id, "could not create private job directory");
-            let _ = events.send(super::Event::Drain);
+        if let Err(error) = self.initialize().await {
+            self.drain_host(&events, DrainCause::with_error("job_directory", error));
             return Disposition::not_committed(JobOutcome::Badhost, "job_directory");
         }
         let mut mode = Mode::Normal;
@@ -239,22 +238,29 @@ impl Job {
             .follow_build(xml, &stop, sysrq, &mut mode, &mut replay)
             .await;
         let report = match result {
-            Ok(result) => {
+            Ok(mut result) => {
                 if self.execution == Execution::NativeKvm
-                    && (result.drain || result.outcome == JobOutcome::Badhost)
+                    && (result.drain.is_some() || result.outcome == JobOutcome::Badhost)
                 {
                     if let Err(error) = self.runtime.resources.stop_rollout() {
                         tracing::error!(%error, "cannot fence rollout after native failure");
                     }
-                    let _ = events.send(super::Event::Drain);
+                    if result.drain.is_none() {
+                        result.drain =
+                            Some(BuildDrain::ClearRoot(DrainCause::new("native_badhost")));
+                    }
                 }
-                if result.drain {
-                    let _ = events.send(super::Event::Drain);
-                    // The tool may have left a VM running. Retain its control
-                    // files for startup cleanup instead of deleting a live root.
-                    let report = self.publish_result(result, &[], mode).await;
-                    self.finish_shadow(replay, &events).await;
-                    return report;
+                match result.drain.take() {
+                    Some(BuildDrain::RetainRoot(cause)) => {
+                        self.drain_host(&events, cause);
+                        // The tool may have left a VM running. Retain its control
+                        // files for startup cleanup instead of deleting a live root.
+                        let report = self.publish_result(result, &[], mode).await;
+                        self.finish_shadow(replay, &events).await;
+                        return report;
+                    }
+                    Some(BuildDrain::ClearRoot(cause)) => self.drain_host(&events, cause),
+                    None => {}
                 }
                 self.publish_result(result, &[], mode).await
             }
@@ -275,9 +281,8 @@ impl Job {
         events: mpsc::UnboundedSender<super::Event>,
         progress: Option<Progress>,
     ) -> Disposition {
-        if self.initialize().await.is_err() {
-            tracing::error!(job_id = self.id, "could not create private job directory");
-            let _ = events.send(super::Event::Drain);
+        if let Err(error) = self.initialize().await {
+            self.drain_host(&events, DrainCause::with_error("job_directory", error));
             return Disposition::not_committed(JobOutcome::Badhost, "job_directory");
         }
         let (done, finished) = watch::channel(false);
@@ -300,8 +305,8 @@ impl Job {
             },
             () = &mut follow => build.await,
         };
-        if drain {
-            let _ = events.send(super::Event::Drain);
+        if let Some(cause) = drain {
+            self.drain_host(&events, cause);
         }
         let report = self
             .publish(
@@ -320,9 +325,13 @@ impl Job {
     }
 
     async fn clear_slot_root(&self, events: &mpsc::UnboundedSender<super::Event>) {
-        if executor::clear_root(&self.root).await.is_err() {
-            tracing::error!(job_id = self.id, "slot cleanup failed; draining host");
-            let _ = events.send(super::Event::Drain);
+        if let Err(error) = executor::clear_root(&self.root).await {
+            let reason = if error.is::<executor::vm::MountDetach>() {
+                "mount_unmount"
+            } else {
+                "slot_cleanup"
+            };
+            self.drain_host(events, DrainCause::with_error(reason, error));
         }
     }
 
@@ -362,8 +371,14 @@ impl Job {
 
     async fn failed(&self, outcome: JobOutcome, reason: &str) -> BuildResult {
         let mut result = BuildResult::empty(outcome);
-        if executor::note(&self.root, reason).await.is_err() {
+        if let Err(error) = executor::note(&self.root, reason).await {
             result.outcome = JobOutcome::Badhost;
+            if self.execution == Execution::NativeKvm {
+                result.drain = Some(BuildDrain::ClearRoot(DrainCause::with_error(
+                    "build_log_persistence",
+                    error,
+                )));
+            }
         }
         result
     }
@@ -405,13 +420,17 @@ impl Job {
             Ok(meta) => meta,
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
         };
-        if fs::write(self.root.join(".build.meta"), meta)
-            .await
-            .is_err()
-        {
-            return Ok(self
+        if let Err(error) = fs::write(self.root.join(".build.meta"), meta).await {
+            let mut result = self
                 .failed(JobOutcome::Badhost, "cannot write build metadata")
-                .await);
+                .await;
+            if self.execution == Execution::NativeKvm {
+                result.drain = Some(BuildDrain::ClearRoot(DrainCause::with_error(
+                    "build_metadata_persistence",
+                    error,
+                )));
+            }
+            return Ok(result);
         }
         let mut cancel = self.cancel.clone();
         let inputs = tokio::select! {
@@ -558,14 +577,7 @@ impl Job {
         let Some(replay) = replay else {
             return;
         };
-        let completion = replay.finish().await;
-        if completion.drain {
-            if let Err(error) = self.runtime.resources.stop_rollout() {
-                tracing::error!(%error, "cannot fence rollout after shadow cleanup failure");
-            }
-            let _ = events.send(super::Event::Drain);
-        }
-        match completion.evidence {
+        match replay.finish().await {
             Ok(evidence) => {
                 if let Some(comparison) = &self.shadow
                     && let Err(error) = self.runtime.resources.capture(
@@ -577,19 +589,24 @@ impl Job {
                     tracing::warn!(job_id = self.id, attempt = self.attempt, %error, "shadow replay not covered: capture failed");
                 }
                 if let Err(error) = evidence.close().await {
-                    tracing::error!(%error, "cannot clean up shadow evidence");
-                    if let Err(error) = self.runtime.resources.stop_rollout() {
-                        tracing::error!(%error, "cannot fence rollout after shadow evidence cleanup failure");
+                    if let Err(fence_error) = self.runtime.resources.stop_rollout() {
+                        tracing::error!(%fence_error, "cannot fence rollout after shadow evidence cleanup failure");
                     }
-                    let _ = events.send(super::Event::Drain);
+                    self.drain_host(events, DrainCause::with_error("shadow_cleanup", error));
                 }
             }
-            Err(error) => tracing::warn!(
+            Err(shadow::ReplayFailure::Settled(error)) => tracing::warn!(
                 job_id = self.id,
                 attempt = self.attempt,
                 error = %format_args!("{error:#}"),
                 "shadow replay did not produce evidence"
             ),
+            Err(shadow::ReplayFailure::RetainRoot(cause)) => {
+                if let Err(error) = self.runtime.resources.stop_rollout() {
+                    tracing::error!(%error, "cannot fence rollout after shadow cleanup failure");
+                }
+                self.drain_host(events, cause);
+            }
         }
     }
 

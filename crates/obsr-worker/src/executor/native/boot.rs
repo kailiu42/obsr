@@ -107,7 +107,7 @@ pub(super) fn record(run: &str, policy: NativeBootPolicy, plan: &BootPlan) {
 pub(super) struct Settlement {
     pub(super) outcome: JobOutcome,
     pub(super) stage: Option<BootFailure>,
-    pub(super) drain: bool,
+    pub(super) retain_reason: Option<&'static str>,
 }
 
 impl Settlement {
@@ -115,7 +115,7 @@ impl Settlement {
         Self {
             outcome: JobOutcome::Failed,
             stage: Some(stage),
-            drain: false,
+            retain_reason: None,
         }
     }
 
@@ -123,7 +123,7 @@ impl Settlement {
         Self {
             outcome,
             stage: None,
-            drain: false,
+            retain_reason: None,
         }
     }
 }
@@ -136,7 +136,7 @@ fn selection_failure(error: &SelectionError) -> Settlement {
         SelectionError::Canceled => Settlement::plain(JobOutcome::Failed),
         SelectionError::ExitUnconfirmed { selection, .. } => {
             let mut result = selection_failure(selection);
-            result.drain = true;
+            result.retain_reason = Some("unreaped_process");
             result
         }
     }
@@ -173,7 +173,9 @@ pub(super) fn classify(error: &anyhow::Error, project: bool) -> Settlement {
     } else {
         Settlement::plain(JobOutcome::Failed)
     };
-    result.drain |= error.is::<ReapError>();
+    if error.is::<ReapError>() {
+        result.retain_reason = Some("unreaped_process");
+    }
     result
 }
 
@@ -217,7 +219,7 @@ mod tests {
             let result = classify(&error, true);
             assert_eq!(result.outcome, JobOutcome::Failed);
             assert_eq!(result.stage, Some(expected));
-            assert!(result.drain);
+            assert_eq!(result.retain_reason, Some("unreaped_process"));
             assert_eq!(classify(&error, false).stage, None);
         }
         let error = SelectionError::ExitUnconfirmed {
@@ -227,7 +229,7 @@ mod tests {
         .into();
         let result = classify(&error, false);
         assert_eq!(result.stage, Some(BootFailure::Input));
-        assert!(result.drain);
+        assert_eq!(result.retain_reason, Some("unreaped_process"));
     }
 
     #[test]
@@ -252,7 +254,7 @@ mod tests {
             let result = classify(&error, false);
             assert_eq!(result.outcome, outcome);
             assert_eq!(result.stage, stage);
-            assert!(!result.drain);
+            assert_eq!(result.retain_reason, None);
         }
     }
 }

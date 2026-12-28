@@ -30,7 +30,7 @@ use tokio::{
 use crate::{
     pod,
     resources::MIB,
-    slot::{Event, Failure, Job},
+    slot::{DrainCause, Event, Failure, Job},
 };
 
 use super::{
@@ -152,8 +152,15 @@ impl Controller {
                 if self.scratch.is_some() {
                     let current = job_name(job.id, job.attempt, 0);
                     if let Err(error) = self.retire_scratch(&job.root, &current).await {
-                        tracing::warn!(job_id = job.id, %error, "native scratch cleanup requires recovery");
-                        let _ = events.send(Event::Drain);
+                        job.drain_host(
+                            events,
+                            DrainCause::with_error(
+                                "kube_cleanup",
+                                error.context(
+                                    "retiring native scratch after failing to load progress",
+                                ),
+                            ),
+                        );
                     }
                 }
                 return Completion::Report(Report::failure(JobOutcome::Badhost));
@@ -226,8 +233,7 @@ impl Controller {
             Ok(())
         };
         if let Err(error) = cleanup {
-            tracing::warn!(job_id = job.id, %error, "Kubernetes execution cleanup incomplete; retaining durable state");
-            let _ = events.send(Event::Drain);
+            job.drain_host(events, DrainCause::with_error("kube_cleanup", error));
             if native_success {
                 completed = Completion::Discard;
             }
@@ -238,8 +244,11 @@ impl Controller {
             }
             durable = persist_completion(&job.root, &completed, true);
         }
-        if durable.is_err() {
-            let _ = events.send(Event::Drain);
+        if let Err(error) = durable {
+            job.drain_host(
+                events,
+                DrainCause::with_error("completion_persistence", error),
+            );
             return Completion::Report(Report::failure(JobOutcome::Badhost));
         }
         completed
@@ -448,7 +457,11 @@ impl Controller {
                 }
                 if attempt.release.is_some() {
                     if !attempt.owns_job(&object)? {
-                        self.quarantine_native(events);
+                        self.quarantine_native(
+                            job,
+                            events,
+                            DrainCause::new("kube_native_job_ownership"),
+                        );
                         return Ok(Completion::Discard);
                     }
                 } else {
@@ -588,7 +601,7 @@ impl Controller {
                 let pod_name = name(&pod_object)?;
                 let status = monitor::classify(&pod_object);
                 if scratch.is_some() && status.outcome == Outcome::NativePreflightFailed {
-                    self.quarantine_native(events);
+                    self.quarantine_native(job, events, DrainCause::new("kube_native_preflight"));
                 }
                 if let Some(attempt) = &mut scratch {
                     if status.outcome == Outcome::Succeeded
@@ -612,28 +625,44 @@ impl Controller {
                         let gated = self
                             .scratch_gate(&job.root, attempt, &pod_object, now, Some(job))
                             .await;
-                        let geometry_mismatch = gated
-                            .as_ref()
-                            .is_err_and(|error| error.is::<scratch::GeometryMismatch>());
-                        if geometry_mismatch {
-                            self.quarantine_native(events);
-                        }
+                        let gated = match gated {
+                            Err(error) if error.is::<scratch::GeometryMismatch>() => {
+                                self.quarantine_native(
+                                    job,
+                                    events,
+                                    DrainCause::with_error("kube_native_scratch_geometry", error),
+                                );
+                                if job.current_lease().is_none() || attempt.release.is_some() {
+                                    return Ok(Completion::Discard);
+                                }
+                                return report_note(
+                                    job,
+                                    JobOutcome::Badhost,
+                                    "native RPM scratch geometry verification failed; profile quarantined",
+                                )
+                                .await;
+                            }
+                            result => result,
+                        };
                         if job.current_lease().is_none() {
                             return Ok(Completion::Discard);
                         }
                         consumed = match gated {
                             Ok(consumed) => consumed,
                             Err(error) if attempt.release.is_some() => {
-                                tracing::warn!(job_id = job.id, %error, "native scratch release could not be recovered");
                                 if progress.started {
-                                    self.quarantine_native(events);
+                                    self.quarantine_native(
+                                        job,
+                                        events,
+                                        DrainCause::with_error(
+                                            "kube_native_scratch_release",
+                                            error,
+                                        ),
+                                    );
+                                } else {
+                                    tracing::warn!(job_id = job.id, %error, "native scratch release could not be recovered");
                                 }
                                 return Ok(Completion::Discard);
-                            }
-                            Err(error) if geometry_mismatch => {
-                                tracing::warn!(job_id = job.id, %error, "native scratch geometry mismatch");
-                                return report_note(job, JobOutcome::Badhost,
-                                    "native RPM scratch geometry verification failed; profile quarantined").await;
                             }
                             Err(error) => return Err(error),
                         };
@@ -842,8 +871,11 @@ impl Controller {
         match time::timeout_at(lease.deadline, verified).await {
             Ok(Ok(())) => job.current_lease().is_some(),
             Ok(Err(error)) => {
-                tracing::warn!(job_id = job.id, %error, "native scratch evidence no longer valid");
-                self.quarantine_native(events);
+                self.quarantine_native(
+                    job,
+                    events,
+                    DrainCause::with_error("kube_native_scratch_evidence", error),
+                );
                 false
             }
             Err(_) => false,
