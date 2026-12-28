@@ -382,6 +382,7 @@
     "log/useLiveLog.ts logUrl target": ["GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/events"],
     "log/useLiveLog.ts subscribe `${logUrl(target)}/events?${search}`": ["GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/events"],
     "pages/package/LiveBuildLogPage.tsx logUrl target": ["GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log"],
+    "pages/SearchPage.tsx GET \"/ui-api/v1/search\"": ["GET /ui-api/v1/search"],
     "pages/package/useServiceStream.ts subscribe serviceEventsHref(project, pkg)": ["GET /ui-api/v1/projects/{project}/packages/{package}/services/events"],
     "pages/yocto/CompositionPage.tsx GET \"/ui-api/v1/projects/{project}\"": ["GET /ui-api/v1/projects/{project}"],
     "pages/yocto/CompositionPage.tsx POST \"/ui-api/v1/projects/{project}/packages/{package}/abortbuild\"": ["POST /ui-api/v1/projects/{project}/packages/{package}/abortbuild"],
