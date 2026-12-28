@@ -200,6 +200,18 @@ pub(crate) struct NativeKvm {
     #[serde(default = "default_native_max_output_files")]
     #[schemars(range(min = 1))]
     pub(crate) max_output_files: u32,
+    /// Divisor for the native root disk's host admission charge; does not change guest disk size.
+    #[serde(default = "default_native_root_overcommit_ratio")]
+    #[schemars(range(min = 1, max = 4))]
+    pub(crate) root_overcommit_ratio: u8,
+    /// Pause new builds at or above this percentage of host filesystem usage.
+    #[serde(default = "default_native_disk_high_percent")]
+    #[schemars(range(min = 2, max = 99))]
+    pub(crate) disk_high_percent: u8,
+    /// Resume new builds at or below this percentage; must be below `disk_high_percent`.
+    #[serde(default = "default_native_disk_low_percent")]
+    #[schemars(range(min = 1, max = 98))]
+    pub(crate) disk_low_percent: u8,
 }
 
 /// Native KVM boot routing for a validated worker configuration.
@@ -286,6 +298,18 @@ const fn default_native_guest_reserved_mib() -> u32 {
 
 const fn default_native_max_output_files() -> u32 {
     4096
+}
+
+const fn default_native_root_overcommit_ratio() -> u8 {
+    1
+}
+
+const fn default_native_disk_high_percent() -> u8 {
+    85
+}
+
+const fn default_native_disk_low_percent() -> u8 {
+    75
 }
 
 impl Default for Retry {
@@ -563,6 +587,16 @@ impl WorkerConfig {
             ensure!(
                 native::fs_allowance(native, self.build.logsizelimit).is_some(),
                 "native KVM filesystem allowance does not cover log and staging metadata"
+            );
+            ensure!(
+                (1..=4).contains(&native.root_overcommit_ratio),
+                "build.native_kvm.root_overcommit_ratio must be between 1 and 4"
+            );
+            ensure!(
+                native.disk_low_percent > 0
+                    && native.disk_low_percent < native.disk_high_percent
+                    && native.disk_high_percent < 100,
+                "build.native_kvm requires 0 < disk_low_percent < disk_high_percent < 100"
             );
         }
         if let Some(rollout) = &self.rollout {
@@ -1085,6 +1119,9 @@ cache: {dir: /var/cache/obsr-worker}
                     assert_eq!(native.filesystem_mib, 1024);
                     assert_eq!(native.guest_reserved_mib, 512);
                     assert_eq!(native.max_output_files, 4096);
+                    assert_eq!(native.root_overcommit_ratio, 1);
+                    assert_eq!(native.disk_high_percent, 85);
+                    assert_eq!(native.disk_low_percent, 75);
                 }
                 Err(message) => {
                     let error = config.validate().unwrap_err().to_string();
@@ -1128,7 +1165,7 @@ cache: {dir: /var/cache/obsr-worker}
                 .contains("build.vm_type: kvm")
         );
 
-        // Half-pairs and relative fallback paths are rejected.
+        // Invalid boot paths, budgets, and disk pressure settings are rejected.
         for bad in [
             "policy: pinned-only, fallback_kernel: /boot/vmlinuz",
             "policy: pinned-only, fallback_initrd: /boot/initrd",
@@ -1140,6 +1177,13 @@ cache: {dir: /var/cache/obsr-worker}
             "policy: pinned-only, guest_reserved_mib: 0",
             "policy: pinned-only, max_output_files: 0",
             "policy: pinned-only, max_output_files: 4294967295",
+            "policy: pinned-only, root_overcommit_ratio: 0",
+            "policy: pinned-only, root_overcommit_ratio: 5",
+            "policy: pinned-only, disk_low_percent: 0",
+            "policy: pinned-only, disk_high_percent: 0, disk_low_percent: 1",
+            "policy: pinned-only, disk_high_percent: 100",
+            "policy: pinned-only, disk_high_percent: 75",
+            "policy: pinned-only, disk_high_percent: 74",
         ] {
             let yaml = YAML.replace(
                 "vm_type: podman}",
@@ -1158,6 +1202,7 @@ cache: {dir: /var/cache/obsr-worker}
             &format!(
                 "vm_type: kvm, logsizelimit: {exact_log}, native_kvm: {{policy: pinned-only, \
                  fallback_kernel: /boot/vmlinuz, fallback_initrd: /boot/initrd, \
+                 root_overcommit_ratio: 4, disk_low_percent: 98, disk_high_percent: 99, \
                  filesystem_mib: {fs_mib}, max_output_files: {max_files}}}}}"
             ),
         );

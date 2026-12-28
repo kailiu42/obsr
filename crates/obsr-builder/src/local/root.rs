@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 use obsr_proto::builder::v1::IsolationClass;
-use rustix::fs::{FallocateFlags, OFlags, fallocate, fcntl_getfl};
+use rustix::fs::{OFlags, fcntl_getfl};
 
 use super::{LocalBudget, LocalProfile};
 
@@ -95,7 +95,8 @@ impl<'a> FreshRoot<'a> {
         Self(Target::Directory(path))
     }
 
-    /// Use a new zero-length read-write file. The builder reserves the raw disk.
+    /// Use a new zero-length read-write file. The builder sets its exact logical
+    /// size without reserving host blocks.
     #[must_use]
     pub const fn raw(file: &'a File) -> Self {
         Self(Target::Raw(file))
@@ -119,7 +120,7 @@ impl<'a> FreshRoot<'a> {
                     budget.root_bytes.is_multiple_of(512),
                     "installation disk size must be sector aligned"
                 );
-                fallocate(file, FallocateFlags::empty(), 0, budget.root_bytes)?;
+                file.set_len(budget.root_bytes)?;
             }
         }
         Ok(RootIdentity {

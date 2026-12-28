@@ -197,6 +197,7 @@ pub async fn run(path: &Path) -> Result<()> {
         }
         if vm != executor::VmType::Podman || cgroups.is_some() {
             hello.protocol_revision = RESOURCE_PROTOCOL_REVISION;
+            // Hello describes nominal capacity; live disk pressure gates Ready.
             hello.capacity = Some(resources.advertised(resources.remaining([])));
             hello.execution_class = match vm {
                 executor::VmType::Kvm => ExecutionClass::Kvm,

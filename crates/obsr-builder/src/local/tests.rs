@@ -3,6 +3,7 @@
 use std::{
     cell::Cell,
     fs::{self, File},
+    os::unix::fs::{FileExt as _, MetadataExt as _},
     path::Path,
     rc::Rc,
     time::Duration,
@@ -199,6 +200,74 @@ fn build_rejects_mutated_input_before_launch_without_modifying_the_work_root() -
     assert!(error.to_string().contains("SHA-256 changed"));
     assert_eq!(fs::read(work.join("marker"))?, b"unchanged");
     assert_eq!(fs::read_dir(work)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn fresh_raw_root_is_sparse_and_rejects_reinitialization() -> Result<()> {
+    let mut profile = profile(1);
+    profile.trusted.isolation = v1::IsolationClass::Kvm;
+    let budget = LocalBudget {
+        root_bytes: budget().root_bytes + 512,
+        ..budget()
+    };
+    let root = tempfile::NamedTempFile::new()?;
+    let file = root.as_file();
+    let target = FreshRoot::raw(file);
+    let identity = target.prepare(&profile, budget, [0; 32])?;
+    let initial = file.metadata()?;
+    assert_eq!(initial.len(), budget.root_bytes);
+    assert_eq!(initial.blocks(), 0);
+    for offset in [0, budget.root_bytes - 512] {
+        let mut sector = [0xff; 512];
+        file.read_exact_at(&mut sector, offset)?;
+        assert_eq!(sector, [0; 512]);
+    }
+
+    let reopened = root.reopen()?;
+    assert!(
+        WorkRoot::raw(&reopened, identity)
+            .check(&profile, budget)
+            .expect_err("the prepared inode must retain its baseline identity")
+            .to_string()
+            .contains("clean baseline")
+    );
+
+    let data = [0xab; 4096];
+    file.write_all_at(&data, 1 << 20)?;
+    file.sync_all()?;
+    assert!(file.metadata()?.blocks() > initial.blocks());
+    assert!(
+        target
+            .prepare(&profile, budget, [0; 32])
+            .expect_err("preparing a nonempty raw file must fail")
+            .to_string()
+            .contains("installation disk is not empty")
+    );
+    assert_eq!(file.metadata()?.len(), budget.root_bytes);
+    let mut saved = [0; 4096];
+    file.read_exact_at(&mut saved, 1 << 20)?;
+    assert_eq!(saved, data);
+    Ok(())
+}
+
+#[test]
+fn fresh_raw_root_rejects_unaligned_capacity_before_resizing() -> Result<()> {
+    let mut profile = profile(1);
+    profile.trusted.isolation = v1::IsolationClass::Kvm;
+    let budget = LocalBudget {
+        root_bytes: budget().root_bytes + 1,
+        ..budget()
+    };
+    let file = tempfile::tempfile()?;
+    assert!(
+        FreshRoot::raw(&file)
+            .prepare(&profile, budget, [0; 32])
+            .expect_err("preparing an unaligned raw disk must fail")
+            .to_string()
+            .contains("sector aligned")
+    );
+    assert_eq!(file.metadata()?.len(), 0);
     Ok(())
 }
 

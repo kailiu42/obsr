@@ -115,7 +115,7 @@ pub struct LocalBudget {
     pub memory_bytes: u64,
     /// Usable root filesystem bytes.
     pub disk_bytes: u64,
-    /// Physical size of the raw image; equals `disk_bytes` for containers.
+    /// Logical size of the raw disk; equals `disk_bytes` for containers.
     pub root_bytes: u64,
     /// Maximum concurrent build jobs.
     pub jobs: u32,

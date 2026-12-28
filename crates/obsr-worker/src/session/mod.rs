@@ -35,6 +35,7 @@ use tonic::Streaming;
 use crate::config::NativeBootPolicy;
 use crate::executor::pesign;
 use crate::gateway;
+use crate::resources::disk::DiskPressure;
 use crate::resources::{self, Execution, Resources};
 use crate::rollout::Route;
 use crate::{Runtime, slot};
@@ -43,6 +44,7 @@ const RETRY_MIN: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCONNECTED_FENCE_INTERVAL: Duration = Duration::from_secs(1);
+const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MIN_REPORT_GRACE: Duration = Duration::from_secs(1);
 const MINIMUM_VERSION_LOG_LIMIT: usize = 80;
@@ -438,6 +440,7 @@ enum Mode {
 struct Supervisor {
     runtime: Arc<Runtime>,
     slots: Slots,
+    disk_ticks: time::Interval,
     events_tx: mpsc::UnboundedSender<slot::Event>,
     events: mpsc::UnboundedReceiver<slot::Event>,
     progress_tx: mpsc::Sender<slot::ProgressUpdate>,
@@ -453,10 +456,20 @@ impl Supervisor {
         let (progress_tx, progress) = mpsc::channel(PROGRESS_BUFFER);
         let mut slots = Slots::new(slots);
         slots.deferred_start = runtime.kube.is_some();
+        slots.disk = runtime
+            .config
+            .build
+            .native_kvm
+            .as_ref()
+            .map(|native| DiskPressure::new(native.disk_low_percent, native.disk_high_percent));
         slots.update_metrics(&runtime.resources);
+        let mut disk_ticks =
+            time::interval_at(Instant::now() + DISK_SAMPLE_INTERVAL, DISK_SAMPLE_INTERVAL);
+        disk_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Self {
             runtime,
             slots,
+            disk_ticks,
             events_tx,
             events,
             progress_tx,
@@ -465,6 +478,13 @@ impl Supervisor {
             upgrading: false,
             signalled: false,
         }
+    }
+
+    fn sample_disk(&mut self) -> bool {
+        self.slots
+            .disk
+            .as_mut()
+            .is_some_and(|disk| disk.sample(&self.runtime.config.build.root_dir))
     }
 
     async fn recover(&mut self) -> Result<()> {
@@ -528,6 +548,7 @@ impl Supervisor {
             Ok(false) => {}
             Err(error) => tracing::error!(%error, "cannot advertise native rollout capability"),
         }
+        self.sample_disk();
         let opening = match self.slots.queue_hello(&self.runtime.resources, hello) {
             Ok(opening) => opening,
             Err(error) => return Some(Err(error.into())),
@@ -577,6 +598,9 @@ impl Supervisor {
                 _ = fence.tick() => {
                     self.slots.refresh_pool(&self.runtime.resources);
                 }
+                _ = self.disk_ticks.tick(), if self.slots.disk.is_some() => {
+                    self.sample_disk();
+                }
                 result = &mut connecting => return Some(result),
                 Some(event) = self.events.recv() => { self.event(event); }
                 _ = terminate.recv() => self.terminate(),
@@ -615,6 +639,7 @@ impl Supervisor {
         let mut ticks = time::interval_at(now + heartbeat, heartbeat);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         self.slots.refresh_pool(&runtime.resources);
+        self.sample_disk();
         let mut advertise = true;
         loop {
             self.advance_shutdown();
@@ -641,6 +666,7 @@ impl Supervisor {
                         && !sink.native_quarantined()
                         && !sink.yocto_unavailable()
                         && !self.slots.paused
+                        && !self.slots.disk_paused()
                         && !runtime.resources.stopped(),
                 );
             }
@@ -668,6 +694,9 @@ impl Supervisor {
                     }
                 }
                 Some(event) = self.events.recv() => advertise |= self.event(event),
+                _ = self.disk_ticks.tick(), if self.slots.disk.is_some() => {
+                    advertise |= self.sample_disk();
+                }
                 _ = ticks.tick() => {
                     let was_paused = self.slots.paused;
                     self.slots.send_heartbeat(sink.outbox, &runtime.resources)?;
@@ -676,8 +705,10 @@ impl Supervisor {
                 message = receive_message(stream) => {
                     let message = message?.context("worker session stream ended")?;
                     let was_paused = self.slots.paused;
+                    let disk_was_paused = self.slots.disk_paused();
                     self.control(sink, message)?;
-                    advertise |= self.slots.paused != was_paused;
+                    advertise |= self.slots.paused != was_paused
+                        || self.slots.disk_paused() != disk_was_paused;
                 }
                 Some(update) = self.progress.recv() => self.slots.progress(sink, update),
             }
@@ -687,6 +718,12 @@ impl Supervisor {
     fn control(&mut self, sink: SessionSink<'_>, message: Incoming) -> Result<()> {
         match message {
             Incoming::AssignJob(assign) => {
+                if self.mode == Mode::Accepting
+                    && self.slots.disk.is_some()
+                    && self.slots.find(assign.job_id, assign.attempt).is_none()
+                {
+                    self.sample_disk();
+                }
                 self.slots.assign(
                     sink,
                     &self.runtime.resources,
@@ -878,6 +915,7 @@ enum Admission {
 struct Slots {
     entries: Vec<Option<Assignment>>,
     paused: bool,
+    disk: Option<DiskPressure>,
     stop_epoch: usize,
     deferred_start: bool,
     cooldown_until: Option<Instant>,
@@ -888,6 +926,7 @@ impl Slots {
         Self {
             entries: (0..count).map(|_| None).collect(),
             paused: false,
+            disk: None,
             stop_epoch: 0,
             deferred_start: false,
             cooldown_until: None,
@@ -928,6 +967,10 @@ impl Slots {
 
     fn free(&self) -> u32 {
         self.entries.iter().filter(|slot| slot.is_none()).count() as u32
+    }
+
+    fn disk_paused(&self) -> bool {
+        self.disk.as_ref().is_some_and(DiskPressure::paused)
     }
 
     fn remaining(&self, resources: &Resources) -> ResourceVector {
@@ -1053,7 +1096,10 @@ impl Slots {
         let Some((expiry, token)) = lease.validate() else {
             return self.refuse(sink, resources, mode, id);
         };
-        if self.cooldown_until.is_some() {
+        if self.disk_paused() && !sink.sends_resources() {
+            return self.refuse(sink, resources, mode, id);
+        }
+        if self.disk_paused() || self.cooldown_until.is_some() {
             return self.reject(sink, resources, id, RejectReason::InsufficientResources);
         }
         if self.deferred_start && assign.grant.is_none() {
@@ -1090,10 +1136,11 @@ impl Slots {
             }
             let charge = match &assign.grant {
                 Some(grant) => resources.charge(grant, execution),
-                None => Ok(resources.static_charge(execution)),
+                None => resources.static_charge(execution),
             };
             let charge = match charge {
                 Ok(charge) => charge,
+                Err(_) if !sink.sends_resources() => return Ok(Admission::Refused(mode)),
                 Err(RejectReason::InvalidGrant) if implicit_yocto_grant => {
                     return Ok(Admission::Rejected(RejectReason::ExceedsCapacity));
                 }
@@ -1257,6 +1304,7 @@ impl Slots {
         if sink.native_quarantined()
             || sink.yocto_unavailable()
             || self.paused
+            || self.disk_paused()
             || resources.stopped()
         {
             send(
@@ -1993,6 +2041,139 @@ mod tests {
 
     fn unexpected_start(_: u32, _: AssignJob, _: CapabilityToken, _: slot::Launch) -> slot::Handle {
         panic!("an assignment that wasn't accepted tried to start a slot")
+    }
+
+    fn sample_disk_use(slots: &mut Slots, percent: u64) -> bool {
+        slots
+            .disk
+            .as_mut()
+            .expect("fixture has disk watermarks")
+            .sample_with(std::path::Path::new("."), |_| {
+                Ok((100, 100 - percent, 4096))
+            })
+    }
+
+    #[test]
+    fn disk_pressure_rejects_late_assignments_without_fencing_work() -> Result<()> {
+        let (mut slots, observe) = fixture()?;
+        slots.entries.push(None);
+        slots.disk = Some(DiskPressure::new(75, 85));
+        let (outbox, mut rx) = mpsc::channel(8);
+        let sink = rev2(&outbox);
+        let resources = resource_fixture();
+
+        assert!(!sample_disk_use(&mut slots, 84));
+        slots.advertise(sink, &resources, Mode::Accepting)?;
+        assert_eq!(rx.try_recv()?.body, ready(1, vector(1)));
+        assert!(sample_disk_use(&mut slots, 85));
+        slots.advertise(sink, &resources, Mode::Accepting)?;
+        let zero = ready(0, ResourceVector::default());
+        assert_eq!(rx.try_recv()?.body, zero);
+
+        let late_job = JOB + 1;
+        slots.assign(
+            sink,
+            &resources,
+            Mode::Accepting,
+            assign(late_job, GENERATION, TOKEN),
+            unexpected_start,
+        )?;
+        assert_eq!(
+            rx.try_recv()?.body,
+            request(Outgoing::RejectJob(RejectJob {
+                job_id: late_job,
+                attempt: ATTEMPT,
+                lease_id: GENERATION,
+                reason: RejectReason::InsufficientResources.into(),
+            })),
+        );
+        assert_eq!(rx.try_recv()?.body, zero);
+        slots.assign(
+            legacy(&outbox),
+            &resources,
+            Mode::Accepting,
+            assign(late_job, GENERATION, TOKEN),
+            unexpected_start,
+        )?;
+        assert!(matches!(
+            rx.try_recv()?.body.message,
+            Some(Outgoing::JobFinished(result))
+                if result.job_id == late_job && result.outcome == i32::from(JobOutcome::Badhost)
+        ));
+        assert_eq!(
+            rx.try_recv()?.body,
+            request(Outgoing::Ready(Ready {
+                free_slots: 0,
+                free: None
+            })),
+        );
+
+        slots.send_heartbeat(&outbox, &resources)?;
+        let Some(Outgoing::Heartbeat(heartbeat)) = rx.try_recv()?.body.message else {
+            bail!("expected a heartbeat during disk pressure");
+        };
+        assert_eq!(heartbeat.slots[0].job_id, JOB);
+        assert_eq!(heartbeat.slots[0].state, i32::from(SlotState::Busy));
+        slots.disconnected();
+        assert_eq!(slots.resume()[0].job_id, JOB);
+        assert!(!sample_disk_use(&mut slots, 80));
+        slots.advertise(sink, &resources, Mode::Accepting)?;
+        assert_eq!(rx.try_recv()?.body, zero);
+        slots.assign(
+            sink,
+            &resources,
+            Mode::Accepting,
+            assign(JOB, GENERATION + 1, RENEWED),
+            unexpected_start,
+        )?;
+        assert_eq!(
+            observe.lease.borrow().as_ref().map(|lease| lease.id),
+            Some(GENERATION + 1)
+        );
+        assert_eq!(*observe.cancel.borrow(), CancelMode::Unspecified);
+        slots.finished(0, finished(true));
+        slots.report(&outbox)?;
+        let terminal = rx.try_recv()?;
+        assert_eq!(
+            terminal.body,
+            request(Outgoing::JobFinished(finished(true)))
+        );
+        slots.reported(terminal.receipt.context("missing terminal receipt")?, None)?;
+        assert_eq!(slots.free(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_disk_recovery_advertises_capacity_without_bypassing_cooldown() -> Result<()> {
+        let (outbox, mut rx) = mpsc::channel(4);
+        let mut slots = Slots::new(1);
+        slots.disk = Some(DiskPressure::new(75, 85));
+        let sink = rev2(&outbox);
+        let resources = resource_fixture();
+        assert!(sample_disk_use(&mut slots, 85));
+        slots.advertise(sink, &resources, Mode::Accepting)?;
+        assert_eq!(rx.try_recv()?.body, ready(0, ResourceVector::default()));
+        assert!(!sample_disk_use(&mut slots, 80));
+
+        let now = Instant::now();
+        slots.cooldown_until = Some(now);
+        assert!(sample_disk_use(&mut slots, 75));
+        slots.advertise(sink, &resources, Mode::Accepting)?;
+        assert_eq!(rx.try_recv()?.body, ready(0, ResourceVector::default()));
+        assert!(slots.clear_elapsed_cooldown(now));
+        slots.advertise(sink, &resources, Mode::Accepting)?;
+        assert_eq!(rx.try_recv()?.body, ready(1, vector(2)));
+        let handle = take_handle(&mut fixture()?.0)?;
+        slots.assign(
+            sink,
+            &resources,
+            Mode::Accepting,
+            assign(JOB, GENERATION, TOKEN),
+            |_, _, _, _| handle,
+        )?;
+        assert_eq!(rx.try_recv()?.body, started());
+        assert_eq!(rx.try_recv()?.body, ready(0, vector(1)));
+        Ok(())
     }
 
     #[test]
