@@ -2,21 +2,35 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::pin::pin;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, HDR, binary};
 use obsr_buildrecipe::prjconf::RepositoryFormat;
-use obsr_db::build::{
-    binaries::{BinaryRepository, PgBinaries},
-    diagnostics::{DecisionInput, SchedulerReason, read_decision},
-    meta::{BuildMetaRepository, PgBuildMeta},
-    prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate},
+use obsr_db::{
+    build::{
+        ReaperEpoch,
+        binaries::{BinaryRepository, PgBinaries},
+        diagnostics::{DecisionInput, SchedulerReason, read_decision},
+        jobs::{
+            BuildJobRepository, BuildJobSelector, JobLease, MatchCursor, PgBuildJobQueue,
+            PgBuildJobs,
+        },
+        meta::{BuildMetaRepository, PgBuildMeta},
+        prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate},
+    },
+    leader::LeaderElector,
+    source::prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository},
+    testing::expire_build_job_lease,
 };
 use obsr_model::{
-    types::{BuildOutcome, MultibuildName, PackageCode, RepoStateCode},
+    types::{Arch, BuildOutcome, JobId, MultibuildName, PackageCode, RepoStateCode},
     xml::{self, BuildInfo},
 };
 use obsr_scheduler::conflict::{CheckConflict, ConflictCause};
+use sqlx::PgPool;
+use tokio::time::{sleep, timeout};
 
 const CHANGED_HDR: &str = "fedcba9876543210fedcba9876543210";
 const CONSUMER: &str = "consumer";
@@ -29,6 +43,10 @@ const PROVIDERS: [&str; 5] = [
     "provider-e",
 ];
 const WORK: &str = "work";
+const STARTER: &str = "Starter";
+const APP: &str = "app";
+const RACE_WORKER: &str = "refresh-race-worker";
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn local_import_during_check_defers_completion_until_a_clean_check() -> Result<()> {
@@ -154,6 +172,297 @@ async fn a_superseded_snapshot_rolls_back_enqueued_jobs_and_is_retried() -> Resu
     drop(conn);
     f.close().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn claim_wins_scheduled_refresh_and_requeued_job_is_refreshed() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    let checkpoint = f.check(STARTER).await?.state;
+    let old = scheduled_app_id(&f).await?;
+    change_preinstall(&f).await?;
+
+    let pool = f.pool().clone();
+    sqlx::query(
+        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches,
+                              sandbox, host_labels, worker_version, protocol_revision, slots)
+         VALUES ($1, $1, 'test', $2, ARRAY[$2], 'test', '{}', 'test', 1, 1)",
+    )
+    .bind(RACE_WORKER)
+    .bind(ARCH)
+    .execute(&pool)
+    .await?;
+    let mut worker = pool.begin().await?;
+    let worker_pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM workers WHERE worker_id = $1 FOR UPDATE")
+            .bind(RACE_WORKER)
+            .fetch_one(&mut *worker)
+            .await?;
+
+    let queue = PgBuildJobQueue::new(f.db.db());
+    let arch = f.epoch.arch.clone();
+    let (lease, error) = {
+        let mut claim = pin!(claim_job(&queue, &arch, old));
+        // The dispatcher locks the candidate before locking the worker's
+        // generation. Its new dispatch state is not yet visible to the checker.
+        let claim_pid = tokio::select! {
+            result = &mut claim => anyhow::bail!("claim did not wait on the worker: {result:?}"),
+            pid = timeout(LOCK_TIMEOUT, blocked_backend(&pool, worker_pid)) => pid??,
+        };
+        let mut refresh = pin!(f.check(STARTER));
+        tokio::select! {
+            result = &mut refresh => anyhow::bail!("refresh did not wait on the job: {:?}", result.err()),
+            pid = timeout(LOCK_TIMEOUT, blocked_backend(&pool, claim_pid)) => { pid??; }
+        }
+
+        // Both scans saw Scheduled. Once the claim commits, the checker's
+        // waiting cancellation can only request a live cancellation, not retire it.
+        worker.commit().await?;
+        let (claim, refresh) =
+            timeout(LOCK_TIMEOUT, async { tokio::join!(claim, refresh) }).await?;
+        (
+            claim?.context("dispatcher must win the old job")?,
+            refresh.err().context("refresh must retry after a claim")?,
+        )
+    };
+    assert_eq!(lease.job.id, old);
+    assert_eq!(
+        error
+            .downcast_ref::<CheckConflict>()
+            .map(|error| error.cause),
+        Some(ConflictCause::Jobs),
+    );
+    assert_eq!(
+        cancellation(&pool, old).await?,
+        ("dispatched".into(), None, false)
+    );
+    assert_eq!(f.job_count(STARTER).await?, 1);
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        PgPrpaState
+            .load(&mut conn, &f.target(STARTER).target)
+            .await?
+            .context("checkpoint before recheck")?
+            .content,
+        checkpoint,
+    );
+    drop(conn);
+
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_started(&mut tx, lease).await?;
+    tx.commit().await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    assert_eq!(
+        cancellation(&pool, old).await?,
+        ("building".into(), None, false)
+    );
+
+    assert!(expire_build_job_lease(&pool, old).await?);
+    let reaper = LeaderElector::new(f.db.db())
+        .acquire(ReaperEpoch::ELECTION_NAME, "refresh-race")
+        .await?
+        .context("test reaper leadership")?;
+    let recovered = queue
+        .reap(
+            &ReaperEpoch {
+                epoch: reaper.epoch(),
+            },
+            &[lease],
+        )
+        .await?;
+    assert_eq!(recovered.len(), 1);
+    drop(reaper);
+    assert_eq!(scheduled_app_id(&f).await?, old);
+
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    let replacement = scheduled_app_id(&f).await?;
+    assert_ne!(replacement, old);
+    assert_eq!(f.job_count(STARTER).await?, 2);
+    assert!(claim_job(&queue, &arch, old).await?.is_none());
+    assert_eq!(f.claim(STARTER, APP).await?.job.id, replacement);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_refresh_wins_before_dispatch_can_claim_old_job() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    let old = scheduled_app_id(&f).await?;
+    change_preinstall(&f).await?;
+
+    let pool = f.pool().clone();
+    let mut checkpoint = pool.begin().await?;
+    let checkpoint_pid = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM prpa_state WHERE repository_id = $1 AND arch = $2 FOR UPDATE",
+    )
+    .bind(f.target(STARTER).target.repository_id)
+    .bind(ARCH)
+    .fetch_one(&mut *checkpoint)
+    .await?;
+    let queue = PgBuildJobQueue::new(f.db.db());
+    let arch = f.epoch.arch.clone();
+    {
+        let mut refresh = pin!(f.check(STARTER));
+        // The check reaches snapshot commit after taking the old job's row lock.
+        tokio::select! {
+            result = &mut refresh => anyhow::bail!("refresh did not wait on the checkpoint: {:?}", result.err()),
+            pid = timeout(LOCK_TIMEOUT, blocked_backend(&pool, checkpoint_pid)) => { pid??; }
+        }
+        assert!(
+            timeout(LOCK_TIMEOUT, claim_job(&queue, &arch, old))
+                .await??
+                .is_none()
+        );
+        checkpoint.commit().await?;
+        assert_eq!(timeout(LOCK_TIMEOUT, refresh).await??.created, 1);
+    }
+
+    assert_eq!(
+        cancellation(&pool, old).await?,
+        ("cancelled".into(), Some("discard".into()), true),
+    );
+    assert!(claim_job(&queue, &arch, old).await?.is_none());
+    let replacement = scheduled_app_id(&f).await?;
+    assert_ne!(replacement, old);
+    assert_eq!(f.job_count(STARTER).await?, 2);
+    assert_eq!(f.claim(STARTER, APP).await?.job.id, replacement);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refreshing_queued_successor_preserves_same_source_signing_predecessor() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    let mut checkpoint = f.check(STARTER).await?.state;
+    let predecessor = scheduled_app_id(&f).await?;
+    sqlx::query("UPDATE build_jobs SET sign = true WHERE id = $1")
+        .bind(predecessor.get())
+        .execute(f.pool())
+        .await?;
+    let lease = f.claim(STARTER, APP).await?;
+    assert_eq!(lease.job.id, predecessor);
+
+    let mut tx = f.pool().begin().await?;
+    PgBuildJobs
+        .commit_result(&mut tx, lease, &BuildOutcome::Succeeded, &[])
+        .await?;
+    // The runnable uniqueness constraint lets a successor coexist with this
+    // signing job. Seed it with the very same inputs to isolate refresh policy.
+    let old = JobId::new(
+        sqlx::query_scalar(
+            "INSERT INTO build_jobs
+                (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, verifymd5,
+                 rev, versrel, bcnt, reason, buildinfo, sign, epoch, meta, meta_md5, recipe_type)
+             SELECT repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, verifymd5,
+                 rev, versrel, bcnt, reason, buildinfo, sign, epoch, meta, meta_md5, recipe_type
+             FROM build_jobs WHERE id = $1 RETURNING id",
+        )
+        .bind(predecessor.get())
+        .fetch_one(&mut *tx)
+        .await?,
+    );
+    checkpoint.lastcheck.as_mut().context("queued checkpoint")?["queued_inputs"][APP]["job_id"] =
+        serde_json::to_value(old)?;
+    PgPrpaState
+        .store_if_changed(&mut tx, &f.epoch, &f.target(STARTER).target, &checkpoint)
+        .await?;
+    tx.commit().await?;
+
+    change_preinstall(&f).await?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    assert_eq!(
+        cancellation(f.pool(), predecessor).await?,
+        ("signing".into(), None, false),
+    );
+    let task_state: String = sqlx::query_scalar("SELECT state FROM sign_tasks WHERE job_id = $1")
+        .bind(predecessor.get())
+        .fetch_one(f.pool())
+        .await?;
+    assert_eq!(task_state, "pending");
+    assert_eq!(
+        cancellation(f.pool(), old).await?,
+        ("cancelled".into(), Some("discard".into()), true),
+    );
+    let replacement = scheduled_app_id(&f).await?;
+    assert_ne!(replacement, old);
+    assert_eq!(f.job_count(STARTER).await?, 3);
+    assert_eq!(f.claim(STARTER, APP).await?.job.id, replacement);
+    f.close().await;
+    Ok(())
+}
+
+async fn change_preinstall(f: &Fixture) -> Result<()> {
+    let mut tx = f.pool().begin().await?;
+    PgProjectConfigs
+        .commit(
+            &mut tx,
+            f.target(STARTER).project_id,
+            NewProjectConfig {
+                content: "Preinstall: bootstrap vm\nVMinstall: bootstrap vm\nRunscripts: bootstrap",
+                user_login: &"scenario".parse()?,
+                comment: None,
+                request_id: None,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn scheduled_app_id(f: &Fixture) -> Result<JobId> {
+    let id = sqlx::query_scalar(
+        "SELECT id FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND package_name = $3 AND state = 'scheduled'",
+    )
+    .bind(f.target(STARTER).target.repository_id)
+    .bind(ARCH)
+    .bind(APP)
+    .fetch_one(f.pool())
+    .await?;
+    Ok(JobId::new(id))
+}
+
+async fn cancellation(pool: &PgPool, job: JobId) -> Result<(String, Option<String>, bool)> {
+    Ok(sqlx::query_as(
+        "SELECT state, cancel_mode, cancel_requested_at IS NOT NULL FROM build_jobs WHERE id = $1",
+    )
+    .bind(job.get())
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn claim_job(queue: &PgBuildJobQueue, arch: &Arch, job: JobId) -> Result<Option<JobLease>> {
+    let claims = queue
+        .claim_matching(
+            &BuildJobSelector {
+                worker_incarnation: None,
+                arch: arch.clone(),
+                host_arch: arch.clone(),
+                session_id: "refresh-race".into(),
+            },
+            1,
+            Duration::from_secs(60),
+            RACE_WORKER,
+            &mut MatchCursor::default(),
+            |candidate| candidate.id == job,
+        )
+        .await?;
+    Ok(claims.into_iter().next().map(|claim| claim.item.lease))
+}
+
+async fn blocked_backend(pool: &PgPool, blocker: i32) -> Result<i32> {
+    loop {
+        if let Some(pid) = sqlx::query_scalar(
+            "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(blocker)
+        .fetch_optional(pool)
+        .await?
+        {
+            return Ok(pid);
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]

@@ -106,6 +106,8 @@ pub struct MetaRequest<'a> {
     pub subpackages: &'a [String],
     /// Generate job metadata even if the ordinary metadata decision would not schedule.
     pub force_generate: bool,
+    /// Treat previous package metadata as missing, without discarding dependency metadata.
+    pub ignore_previous: bool,
 }
 
 /// Owned metadata comparison evidence for the scheduling kernel.
@@ -308,12 +310,19 @@ impl Metadata {
         let mut work = Vec::new();
         let mut local = BTreeSet::new();
         for (package, request) in batch.requests {
-            let summary = batch.summaries.get(package);
-            let binary = batch
-                .formats
-                .get(package)
-                .and_then(|imported| imported.binary.as_deref());
-            let comparison = classify(request.source, summary, binary, batch.format);
+            let (summary, comparison) = if request.ignore_previous {
+                (None, Comparison::Missing)
+            } else {
+                let summary = batch.summaries.get(package);
+                let binary = batch
+                    .formats
+                    .get(package)
+                    .and_then(|imported| imported.binary.as_deref());
+                (
+                    summary,
+                    classify(request.source, summary, binary, batch.format),
+                )
+            };
             let check_dependencies =
                 comparison == Comparison::Unchanged && mode != RebuildMode::Local;
             let generate = request.force_generate

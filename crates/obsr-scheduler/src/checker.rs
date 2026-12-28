@@ -51,7 +51,7 @@ use obsr_db::{
 use obsr_model::{
     events::{EventPayload, RepoFinishedV2, RepoScanV1},
     types::{
-        Arch, Attempt, BlockMode, FlagKind, FlagState, LinkedBuildMode, MultibuildName,
+        Arch, Attempt, BlockMode, FlagKind, FlagState, JobId, LinkedBuildMode, MultibuildName,
         PackageCode, PackageName, ProjectName, Prp, Prpa, RebuildMode, RepoStateCode,
     },
     xml::{BuildInfo, buildinfo::BuildDependency},
@@ -61,6 +61,7 @@ use obsr_storage_client::StorageClient;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     time::Duration,
@@ -356,6 +357,29 @@ fn exhaustion<'a>(previous: &'a Value, name: &MultibuildName, binary: &str) -> O
     (exhausted["binary"].as_str() == Some(binary)).then_some(exhausted)
 }
 
+struct Refresh {
+    job: JobAttempt,
+    fingerprint: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct QueuedInput<'a> {
+    job_id: JobId,
+    fingerprint: Cow<'a, str>,
+}
+
+fn queued_fingerprint<'a>(
+    previous: &'a Value,
+    name: &MultibuildName,
+    id: JobId,
+) -> Option<&'a str> {
+    let input = &previous["queued_inputs"][name.as_str()];
+    if input["job_id"].as_i64() != Some(id.get()) {
+        return None;
+    }
+    input["fingerprint"].as_str()
+}
+
 struct Evaluation<'a, 'imports> {
     target: &'a SchedulingTarget,
     prepared: &'a Prepared,
@@ -363,6 +387,7 @@ struct Evaluation<'a, 'imports> {
     previous: &'a Value,
     metadata: &'a MetaSnapshot,
     current_jobs: &'a BTreeMap<&'a MultibuildName, JobAttempt>,
+    refresh: &'a BTreeMap<&'a MultibuildName, Refresh>,
     deps: BTreeMap<MultibuildName, Vec<Dependency<'a>>>,
     imports: &'imports BTreeMap<MultibuildName, PackageStatus>,
 }
@@ -401,7 +426,9 @@ impl Evaluation<'_, '_> {
                     Recipe::Missing
                 };
                 let meta = compared.get(name);
-                let exhausted_at = exhaustion(self.previous, name, expanded.format.binary())
+                let exhausted_at = (!self.refresh.contains_key(name))
+                    .then(|| exhaustion(self.previous, name, expanded.format.binary()))
+                    .flatten()
                     .and_then(|exhausted| {
                         exhausted["at"].as_i64().filter(|_| {
                             package.srcmd5.as_ref().is_some_and(|src| {
@@ -474,14 +501,16 @@ impl Evaluation<'_, '_> {
                     .as_ref()
                     .or(info.srcmd5.as_ref())
                     .context("missing build source")?;
+                let ignore_previous = self.refresh.contains_key(name);
                 requests.insert(
                     name.clone(),
                     MetaRequest {
                         source,
                         dependencies: &info.build_dependencies,
                         subpackages: &info.subpackages,
-                        force_generate: exhaustion(self.previous, name, expanded.format.binary())
-                            .is_some(),
+                        force_generate: !ignore_previous
+                            && exhaustion(self.previous, name, expanded.format.binary()).is_some(),
+                        ignore_previous,
                     },
                 );
             }
@@ -813,19 +842,62 @@ impl Checker {
             .await?;
         let mut current_jobs = BTreeMap::new();
         let mut other_formats = BTreeSet::new();
+        let signing = policy::package_signing(expanded.format, key.as_ref());
+        let mut expected_config = None;
+        let mut refresh = BTreeMap::new();
         for job in &jobs {
+            let name = &job.package_name;
             if self.metadata.job_format(&mut conn, job.job.id).await? != Some(expanded.format) {
                 other_formats.insert(job.job.id);
-            } else if job.cancel_mode != Some(CancelMode::Discard)
-                // A queued buildtime job cannot survive losing its locked inputs.
-                && !expanded.invalid_buildtime_inputs(&job.package_name)
-                && prepared
-                    .packages
-                    .get(&job.package_name)
-                    .is_some_and(|p| p.srcmd5.as_ref() == Some(&job.srcmd5))
-            {
-                current_jobs.insert(&job.package_name, job.job);
+                continue;
             }
+            let Some(package) = prepared.packages.get(name).filter(|package| {
+                job.cancel_mode != Some(CancelMode::Discard)
+                    && package.srcmd5.as_ref() == Some(&job.srcmd5)
+            }) else {
+                continue;
+            };
+            if job.state == BuildJobState::Scheduled
+                && expanded.packages.contains_key(name)
+                && !package.is_aggregate()
+            {
+                let config = match expected_config {
+                    Some(ref config) => config,
+                    None => expected_config.insert(
+                        job_config(&mut conn, target, &path, &prepared, key.as_ref()).await?,
+                    ),
+                };
+                let previous_fingerprint = queued_fingerprint(previous, name, job.job.id);
+                let fingerprint = match (previous_fingerprint, build_info(&expanded, name)) {
+                    (Some(_), Some(info)) if !expanded.build_errors.contains_key(name) => {
+                        Some(config.fingerprint(
+                            info,
+                            package,
+                            expanded.format,
+                            signing == PackageSigning::Required,
+                        )?)
+                    }
+                    _ => None,
+                };
+                if fingerprint.is_none() || fingerprint.as_deref() != previous_fingerprint {
+                    refresh.insert(
+                        name,
+                        Refresh {
+                            job: job.job,
+                            fingerprint,
+                        },
+                    );
+                    continue;
+                }
+            }
+            // A queued buildtime job cannot survive losing its locked inputs.
+            if !expanded.invalid_buildtime_inputs(name) {
+                current_jobs.insert(name, job.job);
+            }
+        }
+        // A signing predecessor must not hide its stale runnable successor.
+        for &name in refresh.keys() {
+            current_jobs.remove(name);
         }
         let metadata = self.metadata.snapshot(&mut conn, target, previous).await?;
         let now = crate::clock(&mut conn).await?;
@@ -841,6 +913,7 @@ impl Checker {
             previous,
             metadata: &metadata,
             current_jobs: &current_jobs,
+            refresh: &refresh,
             deps: dependencies(&expanded, &path, states),
             imports: &imports.statuses,
         };
@@ -861,7 +934,8 @@ impl Checker {
                             code: PackageCode::Scheduled,
                             ..
                         })
-                ) || previous["release_transfers"].get(name.as_str()).is_some())
+                ) || refresh.contains_key(name)
+                    || previous["release_transfers"].get(name.as_str()).is_some())
                 || prepared.packages[name].origin != crate::core::LinkOrigin::Own
             {
                 continue;
@@ -906,6 +980,7 @@ impl Checker {
                 previous,
                 metadata: &metadata,
                 current_jobs: &current_jobs,
+                refresh: &refresh,
                 deps,
                 imports: &imports.statuses,
             };
@@ -934,7 +1009,9 @@ impl Checker {
                 result
                     .decisions
                     .iter()
-                    .filter(|(_, decision)| matches!(decision, Decision::Build(_)))
+                    .filter(|(name, decision)| {
+                        matches!(decision, Decision::Build(_)) || refresh.contains_key(*name)
+                    })
                     .map(|(name, _)| (name, &prepared.packages[name]))
                     .chain(
                         imports
@@ -1001,35 +1078,38 @@ impl Checker {
         }) {
             return Err(CheckConflict::new(ConflictCause::Jobs).into());
         }
-        if !imports.work.is_empty()
+        let needs_build = result
+            .decisions
+            .values()
+            .any(|decision| matches!(decision, Decision::Build(_)));
+        if (needs_build || expected_config.is_some() || !imports.work.is_empty())
             && policy::live_inputs(&mut tx, &path, &prepared)
                 .await?
                 .is_none()
         {
             return Err(CheckConflict::new(ConflictCause::Policy).into());
         }
-        let (sign, config) = if result
-            .decisions
-            .values()
-            .any(|d| matches!(d, Decision::Build(_)))
-        {
-            if policy::live_inputs(&mut tx, &path, &prepared)
-                .await?
-                .is_none()
-            {
-                return Err(CheckConflict::new(ConflictCause::Policy).into());
-            }
+        let (sign, config) = if needs_build || expected_config.is_some() {
             let live_key = ResolvedKey::read(&mut tx, &target.project).await?;
-            let signing = policy::package_signing(expanded.format, live_key.as_ref());
-            if let PackageSigning::MissingKey(details) = signing {
-                block_unsigned_jobs(&mut result, details);
-                (false, QueuedConfig::default())
+            let live_signing = policy::package_signing(expanded.format, live_key.as_ref());
+            let config = if let Some(expected) = expected_config {
+                if live_key != key
+                    || live_signing != signing
+                    || job_config(&mut tx, target, &path, &prepared, live_key.as_ref()).await?
+                        != expected
+                {
+                    return Err(CheckConflict::new(ConflictCause::Policy).into());
+                }
+                expected
+            } else if matches!(live_signing, PackageSigning::MissingKey(_)) {
+                QueuedConfig::default()
             } else {
-                (
-                    signing == PackageSigning::Required,
-                    job_config(&mut tx, target, &path, &prepared, live_key.as_ref()).await?,
-                )
+                job_config(&mut tx, target, &path, &prepared, live_key.as_ref()).await?
+            };
+            if let PackageSigning::MissingKey(details) = live_signing {
+                block_unsigned_jobs(&mut result, details);
             }
+            (live_signing == PackageSigning::Required, config)
         } else {
             (false, QueuedConfig::default())
         };
@@ -1044,8 +1124,41 @@ impl Checker {
         let mut reserved = BTreeMap::new();
         let mut job_tails = Vec::new();
         let mut observed_jobs = BTreeMap::new();
+        let mut queued_inputs = BTreeMap::new();
+        let refresh_only = |name: &MultibuildName| {
+            !released.contains_key(name) && !expanded.invalid_buildtime_inputs(name)
+        };
+        // Ordinary cancellations can follow a job into a live attempt. A
+        // refresh may only discard the exact Scheduled attempt we evaluated.
+        let mut pending_refreshes = refresh.keys().filter(|name| refresh_only(name)).count();
         for job in &current {
             let name = &job.package_name;
+            let refreshing = refresh.get(name);
+            if let Some(entry) =
+                refreshing.filter(|entry| entry.job.id == job.job.id && refresh_only(name))
+            {
+                if entry.job != job.job || job.state != BuildJobState::Scheduled {
+                    return Err(CheckConflict::new(ConflictCause::Jobs).into());
+                }
+                // cancel_package rechecks the runnable row under its lock. A
+                // racing dispatch must not leave a cancellation request behind.
+                let cancelled = PgBuildJobs
+                    .cancel_package(&mut tx, epoch, &target.target, name, CancelMode::Discard)
+                    .await?;
+                if !cancelled.is_some_and(|result| {
+                    result.job == job.job && result.outcome == CancelOutcome::Cancelled
+                }) {
+                    return Err(CheckConflict::new(ConflictCause::Jobs).into());
+                }
+                pending_refreshes -= 1;
+                continue;
+            }
+            let source_changed = || {
+                prepared
+                    .packages
+                    .get(name)
+                    .is_some_and(|package| package.srcmd5.as_ref() != Some(&job.srcmd5))
+            };
             let cancel = prepared
                 .packages
                 .get(name)
@@ -1055,7 +1168,10 @@ impl Checker {
                 || (job.state == BuildJobState::Scheduled
                     && expanded.invalid_buildtime_inputs(name))
                 || match result.decisions.get(name) {
-                    None | Some(Decision::Build(_)) => true,
+                    None => true,
+                    // A refresh-driven Build replaces the runnable attempt,
+                    // not a same-source signing predecessor.
+                    Some(Decision::Build(_)) => refreshing.is_none() || source_changed(),
                     Some(Decision::Status(status)) => match status.code {
                         PackageCode::Disabled | PackageCode::Excluded | PackageCode::Locked => true,
                         PackageCode::Blocked | PackageCode::Broken | PackageCode::Unresolvable => {
@@ -1064,11 +1180,9 @@ impl Checker {
                                     .packages
                                     .get(name)
                                     .is_some_and(|package| package.service_unavailable())
+                                || (refreshing.is_some() && source_changed())
                         }
-                        _ => prepared
-                            .packages
-                            .get(name)
-                            .is_some_and(|p| p.srcmd5.as_ref() != Some(&job.srcmd5)),
+                        _ => source_changed(),
                     },
                     Some(Decision::NeedsMeta) => bail!("unresolved decision"),
                 };
@@ -1088,31 +1202,50 @@ impl Checker {
                 {
                     job_tails.push((job.job, Some(tail)));
                 }
-                continue;
-            }
-            let outcome = match job.state {
-                BuildJobState::Signing | BuildJobState::Finished => PgBuildJobs
-                    .cancel(&mut tx, epoch, job.job, CancelMode::Discard)
-                    .await
-                    .map_err(|error| match error {
-                        BuildError::InvalidTransition => {
-                            anyhow!(CheckConflict::new(ConflictCause::Jobs))
-                        }
-                        _ => error.into(),
-                    })?,
-                _ => {
-                    PgBuildJobs
-                        .cancel_package(&mut tx, epoch, &target.target, name, CancelMode::Discard)
-                        .await?
-                        .ok_or_else(|| CheckConflict::new(ConflictCause::Jobs))?
-                        .outcome
+            } else {
+                let outcome = match job.state {
+                    BuildJobState::Signing | BuildJobState::Finished => PgBuildJobs
+                        .cancel(&mut tx, epoch, job.job, CancelMode::Discard)
+                        .await
+                        .map_err(|error| match error {
+                            BuildError::InvalidTransition => {
+                                anyhow!(CheckConflict::new(ConflictCause::Jobs))
+                            }
+                            _ => error.into(),
+                        })?,
+                    _ => {
+                        PgBuildJobs
+                            .cancel_package(
+                                &mut tx,
+                                epoch,
+                                &target.target,
+                                name,
+                                CancelMode::Discard,
+                            )
+                            .await?
+                            .ok_or_else(|| CheckConflict::new(ConflictCause::Jobs))?
+                            .outcome
+                    }
+                };
+                if !matches!(outcome, CancelOutcome::Requested { .. }) {
+                    continue;
                 }
-            };
-            if matches!(outcome, CancelOutcome::Requested { .. })
-                && matches!(result.decisions.get(name), Some(Decision::Build(_)))
-            {
-                reserved.insert(name.clone(), prepared.packages[name].srcmd5.as_ref());
+                if matches!(result.decisions.get(name), Some(Decision::Build(_))) {
+                    reserved.insert(name.clone(), prepared.packages[name].srcmd5.as_ref());
+                }
             }
+            if let Some(fingerprint) = queued_fingerprint(previous, name, job.job.id) {
+                queued_inputs.insert(
+                    name,
+                    QueuedInput {
+                        job_id: job.job.id,
+                        fingerprint: Cow::Borrowed(fingerprint),
+                    },
+                );
+            }
+        }
+        if pending_refreshes != 0 {
+            return Err(CheckConflict::new(ConflictCause::Jobs).into());
         }
         let mut statuses = BTreeMap::new();
         let mut changes = BTreeMap::new();
@@ -1172,6 +1305,15 @@ impl Checker {
                             .job_meta
                             .as_ref()
                             .context("job meta missing")?;
+                        let fingerprint = match refresh.remove(&name).and_then(|r| r.fingerprint) {
+                            Some(fingerprint) => fingerprint,
+                            None => config.fingerprint(
+                                info,
+                                &prepared.packages[&name],
+                                expanded.format,
+                                sign,
+                            )?,
+                        };
                         let reason = request.reason.as_str();
                         let id = writer.enqueue(&mut tx, &name, info, meta, reason).await?;
                         let job = JobAttempt {
@@ -1183,6 +1325,13 @@ impl Checker {
                             .get_key_value(&name)
                             .expect("enqueued package was prepared");
                         observed_jobs.insert(prepared_name, job);
+                        queued_inputs.insert(
+                            prepared_name,
+                            QueuedInput {
+                                job_id: id,
+                                fingerprint: Cow::Owned(fingerprint),
+                            },
+                        );
                         job_tails.push((job, Some(tails[&name])));
                         reasons.push(reason);
                         digests.insert(name.clone(), meta.md5.as_str());
@@ -1282,6 +1431,9 @@ impl Checker {
             .collect();
         release_rebuild.retain(|name, _| prepared.packages.contains_key(name));
         let mut lastcheck = json!({"notready":result.notready,"quick":quick,"import_formats":metadata.formats,"published_generation":published,"reserved":reserved,"jobs":digests,"exhausted":exhausted,"packagechange":changes});
+        if !queued_inputs.is_empty() {
+            lastcheck["queued_inputs"] = json!(queued_inputs);
+        }
         if !imports.definitions.is_empty() {
             lastcheck["aggregate_definitions"] = json!(imports.definitions);
         }
