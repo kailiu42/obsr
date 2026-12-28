@@ -54,6 +54,7 @@ function MonitorMatrix({
         label="Build results"
         data={data}
         columns={columns}
+        minWidth={`calc(min(20rem, 42cqi) + ${visible.length * 12}rem)`}
         expandable={{
           getKey: getPackageKey,
           expandedKey: activeRow,

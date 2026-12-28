@@ -48,6 +48,7 @@
   display: inline-flex;
   flex-wrap: wrap;
   gap: 0.25rem;
+  max-inline-size: 100%;
 }
 
 .build-status-trigger {
@@ -353,6 +354,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 0.625rem;
+  max-inline-size: 100%;
 }
 
 .core-rebuild-dialog [data-slot="button"],

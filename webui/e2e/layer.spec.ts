@@ -2,7 +2,12 @@ import type { Page } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { pkg, project } from "../src/test/fixtures/p1";
 import { expect, test } from "./support/mockApi";
-import { auditVisual, pinTheme, visualCases } from "./support/visual";
+import {
+  auditVisual,
+  expectStableColumns,
+  pinTheme,
+  visualCases,
+} from "./support/visual";
 
 const api = `/ui-api/v1/projects/${project.name}`;
 const layer = `/projects/${project.name}/layer`;
@@ -195,6 +200,88 @@ function comparison(path?: string) {
   const search = new URLSearchParams({ from: "11", to: "12" });
   if (path !== undefined) search.set("path", path);
   return `${layer}/diff?${search}`;
+}
+
+for (const width of [390, 1365]) {
+  for (const [caption, path, resource] of [
+    ["Layer files", `${layer}?snapshot=11`, "snapshots/11/tree"],
+    ["Changed paths", comparison(), "diff"],
+  ] as const) {
+    test(`keeps ${caption} columns stable across virtual row swaps at ${width}px`, async ({
+      page,
+    }) => {
+      const names = Array.from(
+        { length: 100 },
+        (_, index) =>
+          `recipe-${index}${index >= 95 ? "-distribution".repeat(12) : ""}.bb`,
+      );
+      await mockLayer(page);
+      await page.route(
+        (url) => url.pathname === `${api}/layer/${resource}`,
+        (route) =>
+          route.fulfill({
+            json:
+              resource === "diff"
+                ? {
+                    changes: names.map((path, index) => ({
+                      path,
+                      kind: index >= 95 ? "mode_changed" : "added",
+                    })),
+                    truncated: false,
+                  }
+                : {
+                    entries: names.map((path, index) =>
+                      index >= 95 && index < 99
+                        ? { path, kind: "symlink", target: "target.bb" }
+                        : regular(path, index === 99 ? 123_456_789_012 : 50),
+                    ),
+                    truncated: false,
+                  },
+          }),
+      );
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto(path);
+      const table = page.getByRole("table", { name: caption });
+      const first = table.getByRole("rowheader", {
+        name: names[0]!,
+        exact: true,
+      });
+      const last = table.getByRole("rowheader", {
+        name: names.at(-1)!,
+        exact: true,
+      });
+      await expect(first).toBeVisible();
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const scrollToRow = async (edge: "start" | "end") => {
+        await expect(async () => {
+          await table.evaluate((node, edge) => {
+            const { top, bottom } = node.getBoundingClientRect();
+            window.scrollBy(
+              0,
+              edge === "start" ? top - 80 : bottom - window.innerHeight + 40,
+            );
+          }, edge);
+          await expect(edge === "start" ? first : last).toBeInViewport({
+            timeout: 500,
+          });
+        }).toPass({ timeout: 5000 });
+      };
+      await scrollToRow("start");
+      await table.evaluate((node) => {
+        node.parentElement!.scrollLeft = 24;
+      });
+      await expect(last).toHaveCount(0);
+      const baseline = await expectStableColumns(table);
+
+      await scrollToRow("end");
+      await expect(first).toHaveCount(0);
+      await expectStableColumns(table, baseline);
+
+      await scrollToRow("start");
+      await expect(last).toHaveCount(0);
+      await expectStableColumns(table, baseline);
+    });
+  }
 }
 
 test("uses the loaded current snapshot or pins the newest fallback and keeps Git text literal", async ({

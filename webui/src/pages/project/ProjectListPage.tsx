@@ -134,7 +134,12 @@ export function ProjectListPage() {
           </p>
         </search>
         {rows.length > 0 && (
-          <VirtualTable label="Public Projects" data={rows} columns={columns} />
+          <VirtualTable
+            label="Public Projects"
+            data={rows}
+            columns={columns}
+            minWidth="22rem"
+          />
         )}
         {(projects.isFetchNextPageError || projects.hasNextPage) && (
           <div className="core-toolbar browse-pager">
