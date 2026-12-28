@@ -197,6 +197,7 @@ impl<'input> Check<'input, '_, '_> {
         }
         match package.recipe {
             Recipe::Missing => return Some(status_with(PackageCode::Broken, "no recipe file")),
+            Recipe::MissingBaseSpec => return Some(status(PackageCode::Excluded)),
             Recipe::Broken(error) => return Some(status_with(PackageCode::Broken, error)),
             Recipe::Import(status) => return Some(Decision::Status(status.clone())),
             Recipe::Excluded | Recipe::Rpm => {}
@@ -471,6 +472,102 @@ mod tests {
 
     use super::*;
     use crate::core::Dependency;
+
+    #[test]
+    fn missing_multibuild_base_spec_preserves_gate_precedence() -> anyhow::Result<()> {
+        let name = "container".parse::<MultibuildName>()?;
+        let arch = "x86_64".parse()?;
+        let repository = "standard".parse()?;
+        let lock = [FlagSpec {
+            kind: FlagKind::Lock,
+            state: FlagState::Enable,
+            arch: None,
+            repository: None,
+        }];
+        let no_build = [FlagSpec {
+            kind: FlagKind::Build,
+            state: FlagState::Disable,
+            arch: None,
+            repository: None,
+        }];
+        let mut input = PrpaInput {
+            arch: &arch,
+            repository: &repository,
+            project_kind: ProjectKind::Standard,
+            flags: &[],
+            block: BlockMode::All,
+            rebuild: RebuildMode::Transitive,
+            linked_build: LinkedBuildMode::Off,
+            now: 0,
+            packages: BTreeMap::new(),
+            order: std::slice::from_ref(&name),
+            cycles: &[],
+            excludebuild: &BTreeSet::new(),
+            onlybuild: None,
+        };
+        for (flags, source_error, recipe, expected) in [
+            (
+                &[][..],
+                None,
+                Recipe::MissingBaseSpec,
+                status(PackageCode::Excluded),
+            ),
+            (
+                &lock,
+                None,
+                Recipe::MissingBaseSpec,
+                status(PackageCode::Locked),
+            ),
+            (
+                &no_build,
+                None,
+                Recipe::MissingBaseSpec,
+                status(PackageCode::Disabled),
+            ),
+            (
+                &[],
+                Some("broken link"),
+                Recipe::MissingBaseSpec,
+                status_with(PackageCode::Broken, "broken link"),
+            ),
+            (
+                &[],
+                Some("source update running"),
+                Recipe::MissingBaseSpec,
+                status_with(PackageCode::Blocked, "source update running"),
+            ),
+            (
+                &[],
+                Some("source update failed"),
+                Recipe::MissingBaseSpec,
+                status_with(PackageCode::Broken, "source update failed"),
+            ),
+            (
+                &[],
+                Some("excluded"),
+                Recipe::Missing,
+                status(PackageCode::Excluded),
+            ),
+            (
+                &[],
+                None,
+                Recipe::Missing,
+                status_with(PackageCode::Broken, "no recipe file"),
+            ),
+        ] {
+            input.packages.insert(
+                name.clone(),
+                PackageInput {
+                    flags,
+                    source_error,
+                    recipe,
+                    ..PackageInput::default()
+                },
+            );
+            assert_eq!(checkpkgs(&input).decisions[&name], expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn cycles_advance_at_the_first_metadata_depth_before_propagating_to_consumers() {

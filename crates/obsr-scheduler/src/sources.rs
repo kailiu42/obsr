@@ -112,6 +112,7 @@ pub struct PreparedPackage {
     source_ids: Option<SourceIds>,
     expansion: Option<Arc<ExpandResponse>>,
     source_error: Option<SourceError>,
+    pub(crate) missing_base_spec: bool,
     /// Recipe failure, evaluated after the build flag.
     pub error: Option<String>,
 }
@@ -812,6 +813,7 @@ impl Sources {
                 source_ids: None,
                 expansion: None,
                 source_error: None,
+                missing_base_spec: false,
                 error: None,
             };
             Ok((config, package, prepared, deps))
@@ -935,16 +937,25 @@ impl Sources {
                 {
                     return Err(error.into());
                 }
+                let mut multibuild_base = false;
                 if name.as_str() != base.as_str() {
                     if !flavors.is_some_and(|flavors| flavors.names.contains(&name)) {
                         return Err(Status::invalid_argument("no such package").into());
                     }
                 } else if let Some(flavors) = flavors {
+                    multibuild_base = !flavors.names.is_empty();
                     if requested.is_none() {
                         for flavor in flavors.names {
                             let mut variant = prepared.clone();
-                            self.select_recipe(&context, &base, &flavor, &tree, &mut variant)
-                                .await;
+                            self.select_recipe(
+                                &context,
+                                &base,
+                                &flavor,
+                                &tree,
+                                &mut variant,
+                                false,
+                            )
+                            .await;
                             packages.insert(flavor, variant);
                         }
                     }
@@ -957,8 +968,15 @@ impl Sources {
                 {
                     return Err(error.into());
                 }
-                self.select_recipe(&context, &base, &name, &tree, &mut prepared)
-                    .await;
+                self.select_recipe(
+                    &context,
+                    &base,
+                    &name,
+                    &tree,
+                    &mut prepared,
+                    multibuild_base,
+                )
+                .await;
                 packages.insert(name, prepared);
             }
         }
@@ -1021,6 +1039,7 @@ impl Sources {
                 }),
                 expansion: None,
                 source_error,
+                missing_base_spec: false,
                 error: None,
             },
         };
@@ -1227,6 +1246,7 @@ impl Sources {
         name: &MultibuildName,
         tree: &Arc<Vec<TreeEntry>>,
         output: &mut PreparedPackage,
+        multibuild_base: bool,
     ) {
         if output.srcmd5.is_none() || output.source_error.is_some() {
             return;
@@ -1259,6 +1279,7 @@ impl Sources {
             output.has_expanded_service(),
         )
         else {
+            output.missing_base_spec = multibuild_base && kind == RecipeType::Spec;
             return;
         };
         output.selected_file = Some(file.clone());
@@ -1819,6 +1840,154 @@ mod tests {
                 .expect("fixture sha256"),
             size: 10,
         }
+    }
+
+    #[tokio::test]
+    async fn multibuild_base_is_missing_only_when_no_spec_can_be_selected() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let sources = Sources::new(
+            crate::runtime::fixtures::empty_storage(temp.path())?,
+            temp.path().to_path_buf(),
+        );
+        let base: PackageName = "000release-packages".parse()?;
+        let name = base.as_str().parse()?;
+        let target = Prpa::new("Example".parse()?, "standard".parse()?, "x86_64".parse()?);
+        let pool = PgPool::connect_lazy("postgresql://localhost/unused")?;
+        let mut context = TargetContext {
+            pool: &pool,
+            target: &target,
+            config: Arc::new(read_obsr_config(b"x86_64", b"")),
+            config_sha256: [0; 32],
+            format: RepositoryFormat::Rpm,
+            leap_buildtime: false,
+        };
+        let package = PreparedPackage {
+            origin_project: target.project().clone(),
+            origin: LinkOrigin::Own,
+            flags: Vec::new(),
+            revision: None,
+            srcmd5: Some("00000000000000000000000000000000".parse()?),
+            verifymd5: None,
+            vrev: None,
+            selected_file: None,
+            recipe: None,
+            aggregate: None,
+            source_ids: None,
+            expansion: None,
+            source_error: None,
+            missing_base_spec: false,
+            error: None,
+        };
+        let tree = Arc::new(vec![
+            file("Leap-Addon-NonOss-release.spec"),
+            file("Leap-release.spec"),
+        ]);
+        for (manifest, add_stub, expected) in [
+            (
+                Some(
+                    "<multibuild><package>Leap-Addon-NonOss-release</package><package>Leap-release</package></multibuild>",
+                ),
+                true,
+                true,
+            ),
+            (
+                Some(
+                    "<multibuild><package>Leap-Addon-NonOss-release</package><package>Leap-release</package></multibuild>",
+                ),
+                false,
+                true,
+            ),
+            (
+                Some(
+                    "<multibuild><flavor>Leap-Addon-NonOss-release</flavor><flavor>Leap-release</flavor></multibuild>",
+                ),
+                true,
+                true,
+            ),
+            (None, true, false),
+            (Some("<multibuild/>"), true, false),
+            (
+                Some("<multibuild><flavor>bad:name</flavor></multibuild>"),
+                true,
+                false,
+            ),
+        ] {
+            let mut tree = Arc::clone(&tree);
+            if add_stub {
+                Arc::make_mut(&mut tree).push(file("stub.spec"));
+            }
+            let multibuild_base = manifest
+                .and_then(|manifest| multibuild::parse(&base, manifest.as_bytes()))
+                .is_some_and(|flavors| !flavors.names.is_empty());
+            let mut output = package.clone();
+            sources
+                .select_recipe(&context, &base, &name, &tree, &mut output, multibuild_base)
+                .await;
+            assert_eq!(
+                output.missing_base_spec, expected,
+                "{manifest:?}; stub={add_stub}"
+            );
+            assert!(output.selected_file.is_none());
+        }
+
+        let mut output = package.clone();
+        sources
+            .select_recipe(
+                &context,
+                &base,
+                &"000release-packages:missing".parse()?,
+                &tree,
+                &mut output,
+                false,
+            )
+            .await;
+        assert!(!output.missing_base_spec);
+        assert!(output.selected_file.is_none());
+
+        context.format = RepositoryFormat::Debian;
+        let mut output = package.clone();
+        sources
+            .select_recipe(&context, &base, &name, &tree, &mut output, true)
+            .await;
+        assert!(!output.missing_base_spec);
+        assert!(output.selected_file.is_none());
+
+        // All matching files below use the same cached content. A selected
+        // file with no Name must surface the parse failure, not be excluded.
+        context.format = RepositoryFormat::Rpm;
+        for (filename, extras) in [
+            ("000release-packages.spec", tree.as_slice()),
+            ("000release-packages-standard.spec", tree.as_slice()),
+            ("fallback.spec", &[]),
+        ] {
+            let candidate = file(filename);
+            if let TreeEntry::File { md5, sha256, .. } = &candidate {
+                sources
+                    .inner
+                    .blobs
+                    .insert(
+                        (md5.clone(), sha256.clone()),
+                        Arc::new(b"# no Name\n".to_vec()),
+                    )
+                    .await;
+            }
+            let mut tree = extras.to_vec();
+            tree.push(candidate);
+            let mut output = package.clone();
+            sources
+                .select_recipe(&context, &base, &name, &Arc::new(tree), &mut output, true)
+                .await;
+            assert_eq!(
+                output.selected_file.as_ref().map(FileName::as_str),
+                Some(filename)
+            );
+            assert_eq!(
+                output.error,
+                Some(format!("can not parse name from {filename}"))
+            );
+            assert!(!output.missing_base_spec);
+        }
+        Ok(())
     }
 
     #[test]

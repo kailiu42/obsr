@@ -397,6 +397,8 @@ impl Evaluation<'_, '_> {
                     Recipe::Import(status)
                 } else if package.recipe.is_some() {
                     Recipe::Rpm
+                } else if package.missing_base_spec {
+                    Recipe::MissingBaseSpec
                 } else {
                     Recipe::Missing
                 };
