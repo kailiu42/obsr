@@ -1,5 +1,7 @@
 //! Host capacity and resource accounting for worker slot assignments.
 
+pub(crate) mod disk;
+
 use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -44,7 +46,38 @@ pub(crate) struct Resources {
 struct NativeCharge {
     disk_overhead: u64,
     memory_overhead: u64,
-    static_charge: ResourceVector,
+    root_overcommit_ratio: u8,
+    static_budget: ResourceVector,
+}
+
+impl NativeCharge {
+    fn disk_charge(&self, root: u64, capacity: u64) -> Option<u64> {
+        let full = root.checked_add(self.disk_overhead)?;
+        if full > capacity {
+            return None;
+        }
+        disk::disk_cost(full, root, self.root_overcommit_ratio)
+    }
+
+    fn static_charge(&self, capacity: u64) -> Result<ResourceVector, RejectReason> {
+        let disk_bytes = self
+            .disk_charge(self.static_budget.disk_bytes, capacity)
+            .ok_or(RejectReason::ExceedsCapacity)?;
+        Ok(ResourceVector {
+            disk_bytes,
+            ..self.static_budget
+        })
+    }
+
+    fn advertised_disk(&self, remaining: u64, capacity: u64) -> u64 {
+        // The next root must fit at full size on an idle host, and its charge
+        // (including real input, output and filesystem space) must fit now.
+        capacity.saturating_sub(self.disk_overhead).min(
+            remaining
+                .saturating_sub(self.disk_overhead)
+                .saturating_mul(u64::from(self.root_overcommit_ratio)),
+        )
+    }
 }
 
 impl Resources {
@@ -173,8 +206,9 @@ impl Resources {
                 Ok(NativeCharge {
                     disk_overhead,
                     memory_overhead,
-                    static_charge: ResourceVector {
-                        disk_bytes: u64::from(build.vm.disk) * MIB + disk_overhead,
+                    root_overcommit_ratio: profile.root_overcommit_ratio,
+                    static_budget: ResourceVector {
+                        disk_bytes: u64::from(build.vm.disk) * MIB,
                         memory_bytes: (u64::from(build.vm.memory) * MIB)
                             .checked_add(memory_overhead)
                             .context("native static KVM memory exceeds accounting")?,
@@ -184,21 +218,19 @@ impl Resources {
             })
             .transpose()?;
         let slots = u128::from(config.worker.slots);
-        let worst = native
+        let native_static = native
             .as_ref()
+            .map(|native| native.static_charge(capacity.disk_bytes));
+        let worst = native_static
+            .and_then(Result::ok)
             .map_or(static_charge, |native| ResourceVector {
-                disk_bytes: native
-                    .static_charge
-                    .disk_bytes
-                    .max(static_charge.disk_bytes),
-                memory_bytes: native
-                    .static_charge
-                    .memory_bytes
-                    .max(static_charge.memory_bytes),
+                disk_bytes: native.disk_bytes.max(static_charge.disk_bytes),
+                memory_bytes: native.memory_bytes.max(static_charge.memory_bytes),
                 ..static_charge
             });
         if config.yocto.is_none()
-            && (slots * u128::from(static_charge.cpu_millis) > u128::from(capacity.cpu_millis)
+            && (native_static.is_some_and(|charge| charge.is_err())
+                || slots * u128::from(static_charge.cpu_millis) > u128::from(capacity.cpu_millis)
                 || slots * u128::from(worst.memory_bytes) > u128::from(capacity.memory_bytes)
                 || slots * u128::from(worst.disk_bytes) > u128::from(capacity.disk_bytes))
         {
@@ -351,15 +383,17 @@ impl Resources {
         }
     }
 
-    pub(crate) fn static_charge(&self, execution: Execution) -> ResourceVector {
+    pub(crate) fn static_charge(
+        &self,
+        execution: Execution,
+    ) -> Result<ResourceVector, RejectReason> {
         match execution {
-            Execution::Legacy => self.static_charge,
-            Execution::NativeKvm => {
-                self.native
-                    .as_ref()
-                    .expect("native execution was selected only for a configured native pool")
-                    .static_charge
-            }
+            Execution::Legacy => Ok(self.static_charge),
+            Execution::NativeKvm => self
+                .native
+                .as_ref()
+                .ok_or(RejectReason::ExceedsCapacity)?
+                .static_charge(self.capacity.disk_bytes),
             Execution::Yocto => unreachable!("Yocto uses an explicit or generated grant"),
         }
     }
@@ -411,8 +445,11 @@ impl Resources {
             },
             Execution::NativeKvm => {
                 let native = self.native.as_ref().ok_or(RejectReason::ExceedsCapacity)?;
+                charge.disk_bytes = native
+                    .disk_charge(charge.disk_bytes, self.capacity.disk_bytes)
+                    .ok_or(RejectReason::ExceedsCapacity)?;
                 ResourceVector {
-                    disk_bytes: native.disk_overhead,
+                    disk_bytes: 0,
                     memory_bytes: native.memory_overhead,
                     ..self.overhead
                 }
@@ -444,16 +481,16 @@ impl Resources {
 
     pub(crate) fn advertised(&self, remaining: ResourceVector) -> ResourceVector {
         // Wire quantities are the largest grant we can still accept, excluding
-        // the overhead that would be added when accepting that next grant.
-        let worst = self
-            .native
-            .as_ref()
-            .map_or(self.overhead, |native| ResourceVector {
-                disk_bytes: native.disk_overhead.max(self.overhead.disk_bytes),
-                memory_bytes: native.memory_overhead.max(self.overhead.memory_bytes),
-                ..self.overhead
-            });
-        let mut available = subtract(remaining, worst);
+        // overhead. The next assignment may still route to legacy.
+        let mut available = subtract(remaining, self.overhead);
+        if let Some(native) = &self.native {
+            available.memory_bytes = remaining
+                .memory_bytes
+                .saturating_sub(native.memory_overhead.max(self.overhead.memory_bytes));
+            available.disk_bytes = available
+                .disk_bytes
+                .min(native.advertised_disk(remaining.disk_bytes, self.capacity.disk_bytes));
+        }
         if let Some(native) = &self.native_pod {
             available.disk_bytes = native.advertised_disk(available.disk_bytes);
         }
@@ -619,6 +656,28 @@ mod tests {
         }
     }
 
+    fn native_resources(capacity: ResourceVector) -> Resources {
+        Resources {
+            vm: VmType::Kvm,
+            overhead: vector(0, MIB, 4 * MIB),
+            native: Some(NativeCharge {
+                disk_overhead: 7 * MIB,
+                memory_overhead: MIB,
+                root_overcommit_ratio: 2,
+                static_budget: vector(1000, 2 * MIB, 12 * MIB),
+            }),
+            ..Resources::fixture(capacity, vector(1000, 2 * MIB, 16 * MIB))
+        }
+    }
+
+    fn root_grant(root: u64) -> ResourceGrant {
+        ResourceGrant {
+            charged: Some(vector(1000, MIB, root)),
+            jobs: 1,
+            cpu_limit_millis: 1000,
+        }
+    }
+
     #[test]
     fn yocto_static_grants_fit_the_slot_share_including_executor_overhead() {
         let capacity = vector(3500, 4096 * MIB, 8192 * MIB);
@@ -723,7 +782,8 @@ mod tests {
             native: Some(NativeCharge {
                 disk_overhead: 7 * MIB,
                 memory_overhead: 768 * MIB,
-                static_charge: static_native,
+                root_overcommit_ratio: 1,
+                static_budget: vector(1000, 2304 * MIB, 12 * MIB),
             }),
             ..Resources::fixture(capacity, vector(1000, 2048 * MIB, 22 * MIB))
         };
@@ -734,6 +794,10 @@ mod tests {
         };
         assert_eq!(
             resources.charge(&grant, Execution::NativeKvm),
+            Ok(static_native)
+        );
+        assert_eq!(
+            resources.static_charge(Execution::NativeKvm),
             Ok(static_native)
         );
         let legacy = resources
@@ -752,6 +816,131 @@ mod tests {
             Err(RejectReason::ExceedsCapacity)
         );
         assert_eq!(resources.remaining([]), capacity);
+    }
+
+    #[test]
+    fn native_overcommit_allows_the_last_of_24_slots_and_releases_the_same_charge() {
+        let capacity = vector(24_000, 48 * MIB, 315 * MIB);
+        let resources = native_resources(capacity);
+        let static_charge = resources.static_charge(Execution::NativeKvm).unwrap();
+        let grant = root_grant(12 * MIB);
+        assert_eq!(static_charge, vector(1000, 2 * MIB, 13 * MIB));
+        assert_eq!(
+            resources.charge(&grant, Execution::NativeKvm),
+            Ok(static_charge)
+        );
+        let remaining = resources.remaining([static_charge; 23]);
+        assert_eq!(resources.advertised(remaining).disk_bytes, 12 * MIB);
+        assert!(fits(static_charge, remaining));
+        assert_eq!(
+            resources.remaining([static_charge; 24]),
+            vector(0, 0, 3 * MIB)
+        );
+        assert!(!fits(
+            static_charge,
+            resources.remaining([static_charge; 24])
+        ));
+        let mut live = [Some(static_charge); 24];
+        live[7] = None;
+        assert_eq!(resources.remaining(live.into_iter().flatten()), remaining);
+    }
+
+    #[test]
+    fn native_grants_round_up_only_the_root_and_check_the_full_per_job_requirement() {
+        let mut resources = native_resources(vector(2000, 4 * MIB, 19 * MIB));
+        let grant = root_grant(12 * MIB);
+        assert_eq!(
+            resources.charge(&grant, Execution::NativeKvm),
+            Ok(vector(1000, 2 * MIB, 13 * MIB))
+        );
+        assert_eq!(
+            resources.charge(&root_grant(MIB + 1), Execution::NativeKvm),
+            Ok(vector(1000, 2 * MIB, 7 * MIB + MIB / 2 + 1))
+        );
+        resources.capacity.disk_bytes -= 1;
+        assert_eq!(
+            resources.charge(&grant, Execution::NativeKvm),
+            Err(RejectReason::ExceedsCapacity)
+        );
+        assert_eq!(
+            resources.static_charge(Execution::NativeKvm),
+            Err(RejectReason::ExceedsCapacity)
+        );
+        assert_eq!(
+            resources.charge(&grant, Execution::Legacy),
+            Ok(vector(1000, 2 * MIB, 16 * MIB))
+        );
+    }
+
+    #[test]
+    fn shadow_replay_reserves_the_native_charge_alongside_undiscounted_legacy() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let capacity = vector(2500, 4 * MIB, 29 * MIB);
+        let mut rollout = Rollout::fixture(&state.path().join("pool"))?;
+        let expected = vector(1500, 2 * MIB, 13 * MIB);
+        rollout.shadow_budget = expected;
+        let resources = Resources {
+            rollout: Some(rollout),
+            ..native_resources(capacity)
+        };
+        let grant = ResourceGrant {
+            cpu_limit_millis: 1500,
+            ..root_grant(12 * MIB)
+        };
+        let primary = resources.charge(&grant, Execution::Legacy).unwrap();
+        assert_eq!(primary.disk_bytes, 16 * MIB);
+        assert_eq!(
+            resources.shadow_charge(&grant, primary, capacity),
+            Some(expected)
+        );
+        let remaining = resources.remaining([vector(0, 0, 1)]);
+        assert_eq!(resources.shadow_charge(&grant, primary, remaining), None);
+        assert_eq!(resources.remaining([primary, expected]), vector(0, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_advertising_accepts_the_same_full_grant_on_either_route() {
+        let resources = native_resources(vector(8000, 16 * MIB, 100 * MIB));
+        for (disk_left, advertised_disk, limiting_route) in
+            [(20, 16, Execution::Legacy), (8, 2, Execution::NativeKvm)]
+        {
+            let remaining = resources.remaining([vector(0, 0, (100 - disk_left) * MIB)]);
+            assert_eq!(
+                resources.advertised(remaining).disk_bytes,
+                advertised_disk * MIB
+            );
+            for route in [Execution::Legacy, Execution::NativeKvm] {
+                let charge = resources
+                    .charge(&root_grant(advertised_disk * MIB), route)
+                    .unwrap();
+                assert!(fits(charge, remaining));
+            }
+            let too_large = resources
+                .charge(&root_grant(advertised_disk * MIB + 1), limiting_route)
+                .unwrap();
+            assert!(!fits(too_large, remaining));
+        }
+    }
+
+    #[test]
+    fn native_full_disk_overflow_is_rejected_without_inflating_advertised_capacity() {
+        let capacity = vector(2000, 4 * MIB, u64::MAX);
+        let resources = native_resources(capacity);
+        let advertised = resources.advertised(capacity);
+        assert_eq!(advertised.disk_bytes, u64::MAX - 7 * MIB);
+        assert_eq!(
+            resources.charge(&root_grant(u64::MAX), Execution::NativeKvm),
+            Err(RejectReason::ExceedsCapacity)
+        );
+        assert_eq!(
+            resources.charge(&root_grant(advertised.disk_bytes), Execution::NativeKvm),
+            Ok(vector(
+                1000,
+                2 * MIB,
+                7 * MIB + advertised.disk_bytes.div_ceil(2)
+            ))
+        );
     }
 
     #[test]

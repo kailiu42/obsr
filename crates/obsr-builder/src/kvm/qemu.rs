@@ -19,10 +19,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use obsr_proto::builder::v1::{Envelope, Outcome, StopReason, envelope::Body};
-use rustix::fs::{
-    FallocateFlags, MemfdFlags, OFlags, SealFlags, fallocate, fcntl_add_seals, fcntl_getfl,
-    memfd_create,
-};
+use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_getfl, memfd_create};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -119,7 +116,7 @@ pub struct HostBootError;
 pub struct VmBudget {
     /// Guest RAM including the signed boot environment, rounded down to whole MiB.
     pub memory_bytes: u64,
-    /// Physical root size, including any charged filesystem overhead.
+    /// Logical root disk size, including any charged filesystem overhead.
     pub root_bytes: u64,
     /// Maximum number of guest logical CPUs before the project cap.
     pub jobs: u32,
@@ -302,10 +299,8 @@ fn launch<'a>(
         Duration::from_millis(limits.wall_timeout_ms),
         Duration::from_millis(limits.handshake_timeout_ms),
     )?;
-    let (directory, scratch) = scratch_disk(Some(run_dir)).context(HostBootError)?;
-    fallocate(&scratch, FallocateFlags::empty(), 0, budget.root_bytes)
-        .context("reserve the entire writable KVM disk")
-        .context(HostBootError)?;
+    let (directory, scratch) =
+        scratch_disk(Some(run_dir), budget.root_bytes).context(HostBootError)?;
     launch_vm(
         plan,
         budget,
@@ -323,8 +318,9 @@ fn launch<'a>(
 
 /// Boot an authenticated local VM over the caller's already prepared root inode.
 ///
-/// The caller reserves and locks the exact root capacity before launching. For
-/// Install, the inode must be new and zeroed; other modes preserve its contents.
+/// The caller locks the root and supplies an inode of the exact disk capacity.
+/// For Install, the inode must be new and read as zeroes; other modes preserve
+/// its contents.
 /// The launcher never assumes ownership of the root path.
 #[expect(
     clippy::too_many_arguments,
@@ -388,7 +384,7 @@ pub(crate) fn launch_local<'a>(
     })
 }
 
-fn scratch_disk(parent: Option<&Path>) -> Result<(TempDir, File)> {
+fn scratch_disk(parent: Option<&Path>, root_bytes: u64) -> Result<(TempDir, File)> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("native-kvm-");
     let directory = match parent {
@@ -401,6 +397,9 @@ fn scratch_disk(parent: Option<&Path>) -> Result<(TempDir, File)> {
         .create_new(true)
         .mode(0o600)
         .open(directory.path().join("scratch.raw"))?;
+    scratch
+        .set_len(root_bytes)
+        .context("size the sparse writable KVM disk")?;
     Ok((directory, scratch))
 }
 
@@ -835,8 +834,7 @@ pub(super) fn probe(plan: &BootPlan, cancellation: &Cancellation) -> Result<()> 
         let mut nonce = [0; 16];
         vsock::random(&mut nonce)?;
         let run_id = format!("probe-{}", hex::encode(nonce));
-        let (directory, root) = scratch_disk(None)?;
-        root.set_len(PROBE_BUDGET.root_bytes)?;
+        let (directory, root) = scratch_disk(None, PROBE_BUDGET.root_bytes)?;
         Ok((run_id, directory, root))
     })();
     let (run_id, directory, root) = BootError::at(setup, BootStage::Launch)?;
@@ -1115,6 +1113,8 @@ impl Drop for Process {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt as _;
+
     use socket2::{SockAddr, Socket, Type};
 
     use super::*;
@@ -1389,6 +1389,41 @@ mod tests {
         assert!(verify_cpu_quota(group.path(), 1499).is_err());
         fs::write(control, "max 100000\n")?;
         assert!(verify_cpu_quota(group.path(), 1500).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_service_scratch_disks_stay_sparse() -> Result<()> {
+        const ROOTS: usize = 24;
+        const BYTES: u64 = 60 * 1024 * MIB;
+        let run_dir = tempfile::tempdir()?;
+        let mut roots = Vec::with_capacity(ROOTS);
+        for _ in 0..ROOTS {
+            let (directory, root) = scratch_disk(Some(run_dir.path()), BYTES)?;
+            let initial = root.metadata()?;
+            assert_eq!(initial.len(), BYTES);
+            assert_eq!(initial.blocks(), 0);
+            let mut sector = [0xff; SECTOR as usize];
+            root.read_exact_at(&mut sector, 0)?;
+            assert_eq!(sector, [0; SECTOR as usize]);
+            roots.push((directory, root));
+        }
+
+        let data = [0xab; 4096];
+        let mut allocated_blocks = 0;
+        for (_, root) in &roots {
+            root.write_all_at(&data, MIB)?;
+            root.write_all_at(&data, BYTES / 2)?;
+            root.sync_all()?;
+            let written = root.metadata()?;
+            assert_eq!(written.len(), BYTES);
+            assert!(written.blocks() > 0);
+            allocated_blocks += written.blocks();
+            let mut sector = [0xff; SECTOR as usize];
+            root.read_exact_at(&mut sector, BYTES - SECTOR)?;
+            assert_eq!(sector, [0; SECTOR as usize]);
+        }
+        assert!(allocated_blocks * SECTOR < ROOTS as u64 * MIB);
         Ok(())
     }
 

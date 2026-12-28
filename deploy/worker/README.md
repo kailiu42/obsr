@@ -322,6 +322,49 @@ Podman builds in delegated cgroups are subject to the worker's service
 limits, including `MemoryMax`. Check the limits before upgrading if past
 builds relied on running outside them.
 
+### Native KVM sparse root disks
+
+Native KVM creates sparse root images. The guest still sees its full
+logical device size; the filesystem inside it also uses some space for
+metadata. To opt in to charging less than the full root disk for admission,
+set `build.native_kvm.root_overcommit_ratio` to an integer from 2 to 4.
+The default is 1 (charge the full root disk). No other disk charge is
+discounted: staging, output and filesystem reservations still count in
+full, and builds routed to legacy obs-build receive no discount.
+
+Let `B` be the worker's `capacity.disk` budget after accounting for host
+headroom and other startup reservations, `D` the per-build logical disk
+grant, `R` the root overcommit ratio, and `I`, `O`, and `F` the per-build
+`input_mib`, `output_mib`, and `filesystem_mib` reservations, all expressed
+in the same units. Each full build must fit: `D + I + O + F ≤ B`.
+For 24 concurrent equal-sized native builds, also check
+`24 × (ceil(D/R) + I + O + F) ≤ B`; the worker rounds up in bytes.
+For example, with `B = 880 GiB`, `D = 60 GiB`, and the default reservations
+of 4, 2, and 1 GiB, a ratio of 2 charges 888 GiB across 24 builds and
+does not fit. A ratio of 3 charges 648 GiB and fits the disk budget.
+Check CPU, memory, and `worker.slots` separately; the ratio does not
+increase `capacity.disk` or the guest disk size.
+
+On workers configured with `build.native_kvm`, the worker pauses new
+builds when host usage on the `build.root_dir` filesystem reaches
+`disk_high_percent` (default 85), or when it cannot get a valid reading.
+Admission resumes only at or below `disk_low_percent` (default 75). Set
+both under `build.native_kvm`; they must satisfy
+`0 < disk_low_percent < disk_high_percent < 100`. The worker uses space
+available to ordinary users, so filesystem-reserved blocks count toward
+usage. It continues sampling while idle and does not interrupt builds
+already running.
+
+Monitor `obsr_worker_disk_available_bytes` (last valid reading),
+`obsr_worker_disk_pressure_paused` (1 while paused), and
+`obsr_worker_disk_sample_errors_total` on `/metrics`. The worker logs
+pause and resume transitions. Start with a conservative ratio on a
+dedicated filesystem and monitor actual write peaks. Watermarks protect
+admission, not existing writers: a burst from running guests or other
+processes can still exhaust space. To roll back overcommit, drain the
+worker, set `root_overcommit_ratio: 1`, and restart. Root images remain
+sparse and watermark protection remains active.
+
 ## Single worker
 
 The legacy `obsr-worker.service` continues to use `/etc/obsr/worker.yaml`.
