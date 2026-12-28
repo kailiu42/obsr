@@ -17,9 +17,12 @@ import { yoctoRoleOptions } from "../../api/queries/yocto";
 import { useSession } from "../../auth";
 import { ProjectBuildResults } from "../../build/BuildResultsBox";
 import {
-  BuildStatusDetails,
   BuildStatusDetailsScope,
+  packageDetailsKey,
+  useActiveBuildDetailsRow,
+  useValidateBuildDetailsRow,
 } from "../../build/BuildStatusDetails";
+import { InlineBuildDetails } from "../../build/InlineBuildDetails";
 import { RebuildButton } from "../../build/RebuildButton";
 import { useProjectResultsStream } from "../../build/useResultsStream";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
@@ -41,6 +44,8 @@ import { isKirkstone, kirkstoneAdvisory } from "./yoctoRelease";
 
 type PackageItem = Schema["SourceSummary"];
 const overview = "/project/show/$project";
+const getPackageKey = ({ name }: PackageItem) => packageDetailsKey(name);
+const ownsPackageRow = (key: string) => key.startsWith('["package",');
 
 function Packages({
   project,
@@ -58,6 +63,11 @@ function Packages({
   const {
     data: { items, total, projectTotal },
   } = useSuspenseQuery(packagesOptions(project, search));
+  const activeRow = useActiveBuildDetailsRow();
+  useValidateBuildDetailsRow(
+    (key) => items.some((item) => getPackageKey(item) === key),
+    ownsPackageRow,
+  );
   const intended = readPackageListSearch(location.search);
   const [draft, setDraft] = useState({ location, value: q });
   if (draft.location !== location) {
@@ -197,6 +207,20 @@ function Packages({
           label="Packages"
           data={items}
           columns={columns}
+          expandable={
+            results
+              ? {
+                  getKey: getPackageKey,
+                  expandedKey: activeRow,
+                  renderDetails: (item, wrap) => (
+                    <InlineBuildDetails
+                      rowKey={getPackageKey(item)}
+                      wrap={wrap}
+                    />
+                  ),
+                }
+              : undefined
+          }
         />
       )}
       {projectTotal > 0 && page <= lastPage && (
@@ -386,7 +410,6 @@ export function ProjectOverviewPage() {
         targets={buildResults?.targets}
         rows={buildResults?.rows}
       >
-        <BuildStatusDetails />
         <div className={layer ? "browse-stack" : "browse-overview"}>
           {!layer && (
             <Card className="core-panel browse-results" size="sm">

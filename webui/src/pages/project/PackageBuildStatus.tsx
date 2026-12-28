@@ -6,6 +6,7 @@ import {
   BuildStatusBadge,
   BuildStatusTrigger,
 } from "../../build/BuildStatusBadge";
+import { packageDetailsKey } from "../../build/BuildStatusDetails";
 
 const priority = new Map(
   [
@@ -86,6 +87,7 @@ export const PackageBuildStatus = memo(function PackageBuildStatus({
               count={count}
               details={summary}
               label={`${label}: ${row.package} build status details`}
+              rowKey={packageDetailsKey(row.package)}
               selection={{ package: row.package }}
             />
           ) : (

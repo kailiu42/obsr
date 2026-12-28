@@ -8,6 +8,7 @@ const log = "/package/live_build_log/Factory/hello/standard/x86_64";
 const refreshedDetails = "nothing provides pkgconfig(liburing) needed by hello";
 const liveDetails = "nothing provides pkgconfig(libseccomp) needed by hello";
 const additionalDetails = "nothing provides pkgconfig(libcap) needed by hello";
+const panelName = "Build status details";
 
 function statusMatrix(
   code: Schema["ResultEvent"]["code"],
@@ -450,6 +451,17 @@ test("opens package and target status on a narrow project page without changing 
   await expect(page.getByRole("tooltip")).toContainText(liveDetails);
   await page.keyboard.press("Enter");
   const panel = page.getByRole("region", { name: "Build status details" });
+  const detailsRow = packages.locator("tr.build-inline-details-row");
+  const columnCount = await packages.getByRole("columnheader").count();
+  await expect(detailsRow.getByRole("cell")).toHaveAttribute(
+    "colspan",
+    String(columnCount),
+  );
+  expect(
+    await detailsRow.evaluate(
+      (row) => row.previousElementSibling?.querySelector("th")?.textContent,
+    ),
+  ).toBe("hello");
   await expect(
     panel.getByRole("heading", { name: "Build status details" }),
   ).toBeFocused();
@@ -470,11 +482,20 @@ test("opens package and target status on a narrow project page without changing 
     page.getByRole("link", { name: "Live Build Log" }),
   ).toHaveAttribute("href", log);
   await checkA11y(page);
-  await page.getByRole("button", { name: "Close details" }).press("Enter");
-  await expect(status).toBeFocused();
-  await page
-    .getByRole("button", { name: /standard x86_64 target status details$/ })
-    .click();
+  const target = page.getByRole("button", {
+    name: /standard x86_64 target status details$/,
+  });
+  await target.click();
+  await expect(status).toHaveAttribute("aria-expanded", "false");
+  await expect(detailsRow).toHaveCount(0);
+  await expect(target).toHaveAttribute("aria-expanded", "true");
+  await expect(
+    page
+      .locator(".build-target")
+      .filter({ has: target })
+      .locator("dd.build-target-details")
+      .getByRole("region", { name: panelName }),
+  ).toBeVisible();
   await expect(page.getByText(targetDetails, { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Close details" }).click();
   await page
@@ -487,6 +508,234 @@ test("opens package and target status on a narrow project page without changing 
     "standard",
   );
   await expect(page.getByLabel("Architecture")).toHaveValue("x86_64");
+});
+
+for (const reducedMotion of ["reduce", "no-preference"] as const) {
+  test(`Package Build Results switches same-target diagnostics by keyboard (${reducedMotion})`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion });
+    const targetDetails = "Repository metadata is being republished";
+    const pkgDetails = `${refreshedDetails}\n${liveDetails}\n${additionalDetails}`;
+    const fixture = statusMatrix("unresolvable", pkgDetails);
+    await page.route("**/results?*", (route) =>
+      route.fulfill({
+        json: {
+          ...fixture,
+          targets: [{ ...fixture.targets[0]!, details: targetDetails }],
+        } satisfies Schema["ResultMatrix"],
+      }),
+    );
+    await page.goto("/package/show/Factory/hello");
+    const target = page.getByRole("button", {
+      name: /standard x86_64 target status details$/,
+    });
+    const pkg = page.getByRole("button", {
+      name: "unresolvable: hello standard x86_64 build status details",
+      exact: true,
+    });
+    const wrapper = page.locator(".build-target").filter({ has: target });
+    const details = wrapper.locator("dd.build-target-details");
+    const panel = details.getByRole("region", { name: panelName });
+    const heading = panel.getByRole("heading", { name: panelName });
+    await expect(pkg).toHaveAttribute("aria-expanded", "false");
+    await pkg.press("Space");
+    await expect(pkg).toHaveAttribute("aria-expanded", "true");
+    await expect(heading).toBeFocused();
+    await expect(panel.getByRole("listitem")).toHaveCount(3);
+    const panelId = await pkg.getAttribute("aria-controls");
+    expect(panelId).toBeTruthy();
+    await expect(panel).toHaveAttribute("id", panelId!);
+    const mounted = await panel.elementHandle();
+    await target.press("Enter");
+    await expect(pkg).toHaveAttribute("aria-expanded", "false");
+    await expect(target).toHaveAttribute("aria-expanded", "true");
+    await expect(target).toHaveAttribute("aria-controls", panelId!);
+    await expect(panel.getByText(targetDetails, { exact: true })).toBeVisible();
+    await expect(panel.getByRole("listitem")).toHaveCount(0);
+    expect(await mounted?.evaluate((element) => element.isConnected)).toBe(
+      true,
+    );
+    await expect(heading).toBeFocused();
+    await checkA11y(page);
+
+    await page.keyboard.press("Escape");
+    await expect(target).toBeFocused();
+    await expect(target).toHaveAttribute("aria-expanded", "false");
+    await expect(panel).toHaveCount(0);
+    await expect(details).toHaveCount(0);
+
+    await target.press("Space");
+    await expect(heading).toBeFocused();
+    await target.press("Space");
+    await expect(target).toBeFocused();
+    await expect(panel).toHaveCount(0);
+    await pkg.press("Enter");
+    await panel.getByRole("button", { name: "Close details" }).press("Enter");
+    await expect(pkg).toBeFocused();
+    await expect(panel).toHaveCount(0);
+  });
+}
+
+test("anchors the newly opened Monitor row while an earlier row collapses", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.setViewportSize({ width: 1280, height: 1050 });
+  // Reuse the Monitor matrix with diagnostics around the middle of the window.
+  const rows = matrix.rows
+    .slice(0, 240)
+    .map((row: Schema["ResultRow"], index: number) =>
+      index >= 110 && index <= 112
+        ? {
+            ...row,
+            codes: ["unresolvable", "broken"],
+            details: {
+              "0": `${refreshedDetails}\n${liveDetails}\n${additionalDetails}`,
+              "1": `${row.package}.spec could not be parsed`,
+            },
+          }
+        : { ...row, codes: row.codes.slice(0, 2) },
+    );
+  await page.route("**/results?*", (route) =>
+    route.fulfill({
+      json: { ...matrix, targets: matrix.targets.slice(0, 2), rows },
+    }),
+  );
+  await page.goto(monitor);
+  const table = page.getByRole("table", { name: "Build results" });
+  await expect(
+    table.getByRole("rowheader", { name: "hello", exact: true }),
+  ).toBeVisible();
+  await table.evaluate((element) =>
+    window.scrollTo(
+      0,
+      element.getBoundingClientRect().top +
+        scrollY +
+        element.clientHeight * 0.44,
+    ),
+  );
+  const row = (pkg: string) =>
+    table.getByRole("row").filter({
+      has: page.getByRole("rowheader", { name: pkg, exact: true }),
+    });
+  const previous = row("pkg-110");
+  const next = row("pkg-111");
+  const first = previous.getByRole("button", { name: /^unresolvable:/ });
+  const sameRow = previous.getByRole("button", { name: /^broken:/ });
+  const second = next.getByRole("button", { name: /^broken:/ });
+  const last = row("pkg-112").getByRole("button", { name: /^broken:/ });
+  const panel = table.getByRole("region", { name: panelName });
+  const detailRows = table.locator("tr.build-inline-details-row");
+  const settledHeightGap = () =>
+    detailRows.evaluate((element) => {
+      const animated = element.querySelector(".build-inline-details")!;
+      return Math.abs(
+        animated.getBoundingClientRect().height -
+          animated.firstElementChild!.getBoundingClientRect().height,
+      );
+    });
+  await first.click();
+  await expect(panel.getByRole("listitem")).toHaveCount(3);
+  await expect.poll(settledHeightGap).toBeLessThanOrEqual(1);
+  const longHeight = await detailRows.evaluate(
+    (element) => element.getBoundingClientRect().height,
+  );
+  await sameRow.press("Enter");
+  await expect(
+    panel.getByText("pkg-110.spec could not be parsed", { exact: true }),
+  ).toBeVisible();
+  await expect(first).toHaveAttribute("aria-expanded", "false");
+  await expect(sameRow).toHaveAttribute("aria-expanded", "true");
+  await expect
+    .poll(() =>
+      detailRows.evaluate((element) => element.getBoundingClientRect().height),
+    )
+    .toBeLessThan(longHeight - 20);
+  await expect.poll(settledHeightGap).toBeLessThanOrEqual(1);
+
+  // Activate two different rows in one frame. Only the last owns an
+  // accessible panel, even if the earlier row is still animating out.
+  const intermediate = await second.elementHandle();
+  const { original, exitSamples } = await last.evaluate(
+    async (trigger, other) => {
+      const host = trigger.closest("tr")!;
+      host.scrollIntoView({ block: "center" });
+      await new Promise(requestAnimationFrame);
+      const original = host.getBoundingClientRect().top;
+      const exiting = document.querySelector("tr.build-inline-details-row")!;
+      const initialHeight = exiting.getBoundingClientRect().height;
+      (other as HTMLButtonElement).click();
+      (trigger as HTMLButtonElement).click();
+      const exitSamples = [];
+      const deadline = performance.now() + 800;
+      while (exiting.isConnected && performance.now() < deadline) {
+        await new Promise(requestAnimationFrame);
+        if (!exiting.isConnected) break;
+        const detail = exiting.getBoundingClientRect();
+        if (detail.height <= 1 || detail.height >= initialHeight - 1) continue;
+        const before = exiting.previousElementSibling!.getBoundingClientRect();
+        const after =
+          exiting.parentElement!.nextElementSibling!.getBoundingClientRect();
+        exitSamples.push(
+          Math.max(
+            Math.abs(detail.top - before.bottom),
+            Math.abs(after.top - detail.bottom),
+          ),
+        );
+      }
+      return { original, exitSamples };
+    },
+    intermediate!,
+  );
+  expect(exitSamples.length).toBeGreaterThan(0);
+  expect(Math.max(...exitSamples)).toBeLessThanOrEqual(1);
+  await expect(last).toHaveAttribute("aria-expanded", "true");
+  await expect(second).toHaveAttribute("aria-expanded", "false");
+  await expect(panel.getByRole("heading", { name: panelName })).toBeFocused();
+  await expect(
+    panel.getByText("pkg-112.spec could not be parsed", { exact: true }),
+  ).toBeVisible();
+  await expect(detailRows).toHaveCount(1);
+  const bounds = await detailRows.evaluate((element) => {
+    const host = element.previousElementSibling!.getBoundingClientRect();
+    const details = element.getBoundingClientRect();
+    const following =
+      element.parentElement!.nextElementSibling!.getBoundingClientRect();
+    return {
+      top: host.top,
+      startGap: details.top - host.bottom,
+      endGap: following.top - details.bottom,
+    };
+  });
+  expect(Math.abs(bounds.top - original)).toBeLessThanOrEqual(4);
+  expect(Math.abs(bounds.startGap)).toBeLessThanOrEqual(1);
+  expect(Math.abs(bounds.endGap)).toBeLessThanOrEqual(1);
+
+  const scrollPosition = await page.evaluate(() => scrollY);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await expect(last).toHaveCount(0);
+  await page.evaluate(
+    (position) => window.scrollTo(0, position),
+    scrollPosition,
+  );
+  await expect(last).toHaveAttribute("aria-expanded", "true");
+  await expect(
+    panel.getByText("pkg-112.spec could not be parsed", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    panel.getByRole("heading", { name: panelName }),
+  ).not.toBeFocused();
+  await page.getByLabel("Package name").fill("hello");
+  await expect(panel).toHaveCount(0);
+  await expect(page.getByLabel("Package name")).toBeFocused();
+  await page.getByLabel("Package name").clear();
+  await expect(page.getByText("240 of 240 packages")).toBeVisible();
+  await page.evaluate(
+    (position) => window.scrollTo(0, position),
+    scrollPosition,
+  );
+  await expect(last).toHaveAttribute("aria-expanded", "false");
 });
 
 test("keeps future codes visible and filterable and renders null cells without links", async ({

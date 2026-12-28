@@ -4,9 +4,10 @@ import { expect, test } from "vitest";
 import type { Schema } from "../api/client";
 import { BuildLogBadge, BuildTargetBadge } from "./BuildStatusBadge";
 import {
-  BuildStatusDetails,
   BuildStatusDetailsScope,
+  targetDetailsKey,
 } from "./BuildStatusDetails";
+import { InlineBuildDetails } from "./InlineBuildDetails";
 
 const original = "nothing provides <libfoo>\nnothing provides libbar";
 const target: Schema["TargetEvent"] = {
@@ -56,9 +57,14 @@ function results(targets: Schema["TargetEvent"][]) {
       targets={targets}
       rows={undefined}
     >
-      <BuildStatusDetails />
       {targets.map((target) => (
-        <BuildTargetBadge project="Factory" key={target.arch} target={target} />
+        <div key={target.arch} data-testid={`target-${target.arch}`}>
+          <BuildTargetBadge project="Factory" target={target} />
+          <InlineBuildDetails
+            rowKey={targetDetailsKey(target)}
+            wrap={(content) => content}
+          />
+        </div>
       ))}
     </BuildStatusDetailsScope>
   );
@@ -75,14 +81,23 @@ test("opens target diagnostics with the keyboard and copies the exact original",
   await user.keyboard("[Space]");
   const heading = screen.getByRole("heading", { name: "Build status details" });
   expect(heading).toHaveFocus();
-  const panel = within(
-    screen.getByRole("region", { name: heading.textContent! }),
+  const region = within(screen.getByTestId("target-x86_64")).getByRole(
+    "region",
+    {
+      name: heading.textContent!,
+    },
   );
+  expect(trigger).toHaveAttribute("aria-expanded", "true");
+  expect(trigger).toHaveAttribute("aria-controls", region.id);
+  const panel = within(region);
   const copy = panel.getByRole("button", { name: "Copy original details" });
   await user.click(copy);
   expect(await navigator.clipboard.readText()).toBe(original);
   await user.keyboard("{Escape}");
-  expect(heading).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("region", { name: "Build status details" }),
+  ).toBeNull();
+  expect(trigger).toHaveAttribute("aria-expanded", "false");
   expect(trigger).toHaveFocus();
 });
 
@@ -110,7 +125,33 @@ test("keeps the selected target after reordering and drops cleared details", asy
     screen.queryByRole("button", { name: /x86_64 target status details/ }),
   ).toBeNull();
   expect(
-    screen.getByRole("button", { name: /aarch64 target status details/ })
-      .parentElement,
+    screen
+      .getByRole("button", { name: /aarch64 target status details/ })
+      .closest(".build-details-scope"),
   ).toHaveFocus();
+});
+
+test("switches rows and supports closing with the same badge or the close button", async () => {
+  const user = userEvent.setup();
+  render(results([target, other]));
+  const first = screen.getByRole("button", {
+    name: /x86_64 target status details/,
+  });
+  const second = screen.getByRole("button", {
+    name: /aarch64 target status details/,
+  });
+  await user.click(first);
+  await user.click(second);
+  expect(first).toHaveAttribute("aria-expanded", "false");
+  const panel = screen.getByRole("region", { name: "Build status details" });
+  expect(panel).toHaveTextContent(other.details);
+  expect(screen.getByTestId("target-aarch64")).toContainElement(panel);
+  await user.click(second);
+  expect(
+    screen.queryByRole("region", { name: "Build status details" }),
+  ).toBeNull();
+  await user.click(second);
+  await user.click(screen.getByRole("button", { name: "Close details" }));
+  expect(second).toHaveFocus();
+  expect(second).toHaveAttribute("aria-expanded", "false");
 });
