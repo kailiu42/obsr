@@ -13,7 +13,7 @@ import {
   type StatusSelection,
   useBuildDetailsTrigger,
 } from "./BuildStatusDetails";
-import { getBuildStatus } from "./status";
+import { buildDiagnostic, getBuildStatus } from "./status";
 import "./build-workflow.css";
 
 interface BadgeProps {
@@ -40,6 +40,7 @@ interface BuildLogProps {
   target: Schema["TargetEvent"];
   column: number;
   rowKey?: string;
+  showTarget?: boolean;
 }
 
 export function BuildStatusTrigger({
@@ -99,16 +100,32 @@ export function BuildStatusTrigger({
 }
 
 export function BuildTargetBadge({
+  project,
+  pkg,
   target,
 }: {
   project: string;
+  pkg?: string;
   target: Schema["TargetEvent"];
 }) {
   const { details, state, repository, arch } = target;
-  return details?.trim() ? (
+  if (state === "building" && pkg !== undefined) {
+    return (
+      <Link
+        className="build-status-link"
+        to="/package/live_build_log/$project/$package/$repository/$arch"
+        params={{ project, package: pkg, repository, arch }}
+        aria-label={`building: ${repository} ${arch} target — ${pkg} build log`}
+      >
+        <BuildStatusBadge code={state} />
+      </Link>
+    );
+  }
+  const diagnostic = buildDiagnostic(state, details);
+  return diagnostic ? (
     <BuildStatusTrigger
       code={state}
-      details={details}
+      details={diagnostic}
       label={`${state}: ${repository} ${arch} target status details`}
       rowKey={targetDetailsKey(target)}
       selection={{ repository, arch }}
@@ -124,13 +141,14 @@ export function BuildLogBadge({
   target,
   column,
   rowKey,
+  showTarget,
 }: BuildLogProps) {
   const code = row?.codes[column];
   if (!row || code === null || code === undefined)
     return <span className="core-muted">No result</span>;
   const { repository, arch } = target;
-  const details = row.details[column];
-  if (details?.trim()) {
+  const details = buildDiagnostic(code, row.details[column]);
+  if (details) {
     return (
       <BuildStatusTrigger
         code={code}
@@ -150,6 +168,7 @@ export function BuildLogBadge({
       aria-description={getBuildStatus(code).description}
     >
       <BuildStatusBadge code={code} />
+      {showTarget && ` ${repository} / ${arch}`}
     </Link>
   );
 }

@@ -10,6 +10,50 @@ const liveDetails = "nothing provides pkgconfig(libseccomp) needed by hello";
 const additionalDetails = "nothing provides pkgconfig(libcap) needed by hello";
 const panelName = "Build status details";
 
+for (const [surface, url] of [
+  ["Overview Packages", "/project/show/Factory"],
+  ["Monitor", monitor],
+  ["Package Build Results", "/package/show/Factory/hello"],
+] as const) {
+  test(`${surface} opens the selected building target log instead of details`, async ({
+    page,
+  }) => {
+    await page.route("**/results?*", (route) =>
+      route.fulfill({
+        json: {
+          ...matrix,
+          targets: matrix.targets.slice(0, 2),
+          rows: [
+            {
+              package: "hello",
+              codes: ["building", "building"],
+              details: { "0": "Building hello.spec", "1": "Building for ARM" },
+            },
+          ],
+        } satisfies Schema["ResultMatrix"],
+      }),
+    );
+    await page.goto(url);
+    const linux = page.getByRole("link", {
+      name: "building: hello standard x86_64 build log",
+      exact: true,
+    });
+    const arm = page.getByRole("link", {
+      name: "building: hello standard aarch64 build log",
+      exact: true,
+    });
+    const armLog = "/package/live_build_log/Factory/hello/standard/aarch64";
+    await expect(linux).toHaveAttribute("href", log);
+    await expect(arm).toHaveAttribute("href", armLog);
+    await expect(
+      page.getByRole("button", { name: /^building:.*status details/ }),
+    ).toHaveCount(0);
+    await arm.press("Enter");
+    await expect(page).toHaveURL(armLog);
+    await expect(page.getByRole("region", { name: panelName })).toHaveCount(0);
+  });
+}
+
 function statusMatrix(
   code: Schema["ResultEvent"]["code"],
   details: string,
@@ -221,7 +265,15 @@ for (const { surface, url, pkg } of [
         exact: true,
       });
     async function expectStatus(status: string) {
-      await expect(badge(status)).toBeVisible();
+      if (status === "building") {
+        await expect(
+          page.getByRole("link", {
+            name: "building: hello standard x86_64 build log",
+          }),
+        ).toHaveAttribute("href", log);
+      } else {
+        await expect(badge(status)).toBeVisible();
+      }
       if (overview) {
         await expect(
           page.getByRole("link", {
@@ -242,13 +294,7 @@ for (const { surface, url, pkg } of [
       await expect(button).toHaveCSS("border-top-style", "solid");
       await expect(button).toHaveCSS("height", "36px");
       await expectStatus("building");
-      await badge("building").click();
-      await expect(
-        page.getByRole("heading", { name: "Build status details" }),
-      ).toBeVisible();
-      await expect(
-        page.getByText("Building hello.spec", { exact: true }),
-      ).toBeVisible();
+      await expect(badge("building")).toHaveCount(0);
       await button.click();
       await expect(button).toBeDisabled();
       await expect(
@@ -257,6 +303,7 @@ for (const { surface, url, pkg } of [
       await expectStatus("building");
       finishRefresh();
       await expectStatus("unresolvable");
+      await badge("unresolvable").click();
       const panel = page.getByRole("region", { name: "Build status details" });
       await expect(panel.getByRole("listitem")).toContainText(
         "pkgconfig(liburing)",
@@ -425,7 +472,9 @@ test("opens package and target status on a narrow project page without changing 
     route.fulfill({
       json: {
         ...matrix,
-        targets: [{ ...matrix.targets[0]!, details: targetDetails }],
+        targets: [
+          { ...matrix.targets[0]!, state: "broken", details: targetDetails },
+        ],
         rows: [
           {
             package: "hello",
@@ -522,7 +571,9 @@ for (const reducedMotion of ["reduce", "no-preference"] as const) {
       route.fulfill({
         json: {
           ...fixture,
-          targets: [{ ...fixture.targets[0]!, details: targetDetails }],
+          targets: [
+            { ...fixture.targets[0]!, state: "broken", details: targetDetails },
+          ],
         } satisfies Schema["ResultMatrix"],
       }),
     );

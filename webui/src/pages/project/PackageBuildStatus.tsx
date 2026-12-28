@@ -7,13 +7,13 @@ import {
   BuildStatusTrigger,
 } from "../../build/BuildStatusBadge";
 import { packageDetailsKey } from "../../build/BuildStatusDetails";
+import { buildDiagnostic } from "../../build/status";
 
 const priority = new Map(
   [
     "failed",
     "broken",
     "unresolvable",
-    "building",
     "dispatching",
     "signing",
     "finished",
@@ -32,7 +32,7 @@ function summarize(codes: Schema["ResultRow"]["codes"]) {
   let rank = Infinity;
   let count = 0;
   for (const code of codes) {
-    if (!code) continue;
+    if (!code || code === "building") continue;
     if (code === worst) {
       count++;
       continue;
@@ -70,23 +70,37 @@ export const PackageBuildStatus = memo(function PackageBuildStatus({
     );
   if (!row) return <span className="core-muted">No result</span>;
   const { worst, count } = summarize(row.codes);
-  const summary = targets
-    .flatMap(({ repository, arch }, column) => {
-      const details = row.details[column]?.trim();
-      return details ? [`${repository} / ${arch}: ${details}`] : [];
-    })
-    .join("\n");
-  const label = worst ? `${count} ${worst} / ${targets.length}` : "No result";
+  const building = [];
+  const diagnostics = [];
+  for (const [column, target] of targets.entries()) {
+    const { repository, arch } = target;
+    const code = row.codes[column];
+    if (code === "building") {
+      building.push(
+        <BuildLogBadge
+          key={JSON.stringify([repository, arch])}
+          project={project}
+          row={row}
+          target={target}
+          column={column}
+          showTarget
+        />,
+      );
+    } else {
+      const details = buildDiagnostic(code, row.details[column]);
+      if (details) diagnostics.push(`${repository} / ${arch}: ${details}`);
+    }
+  }
   return (
     <>
       {worst ? (
         <>
-          {summary ? (
+          {diagnostics.length ? (
             <BuildStatusTrigger
               code={worst}
               count={count}
-              details={summary}
-              label={`${label}: ${row.package} build status details`}
+              details={diagnostics.join("\n")}
+              label={`${count} ${worst} / ${targets.length}: ${row.package} build status details`}
               rowKey={packageDetailsKey(row.package)}
               selection={{ package: row.package }}
             />
@@ -95,8 +109,11 @@ export const PackageBuildStatus = memo(function PackageBuildStatus({
           )}
           <span className="core-muted"> / {targets.length}</span>
         </>
-      ) : (
-        <span className="core-muted">{label}</span>
+      ) : building.length === 0 ? (
+        <span className="core-muted">No result</span>
+      ) : null}{" "}
+      {building.length > 0 && (
+        <span className="build-inline-log-links">{building}</span>
       )}{" "}
       <Link
         className="body-link"

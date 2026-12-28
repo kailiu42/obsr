@@ -90,3 +90,10 @@ export function isBuildCode(code: string): code is BuildCode {
 export function getBuildStatus(code: string): BuildStatus {
   return isBuildCode(code) ? buildStatuses[code] : unrecognized;
 }
+
+export function buildDiagnostic(
+  code: string | null | undefined,
+  details: string | null | undefined,
+) {
+  return code && code !== "building" ? details?.trim() : undefined;
+}
