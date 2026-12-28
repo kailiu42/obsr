@@ -49,6 +49,7 @@ mod alpine;
 mod arch;
 #[doc(hidden)]
 pub mod archive;
+mod buildtime;
 mod debian;
 mod guest;
 mod isolation;
@@ -57,6 +58,7 @@ mod pod;
 mod pty;
 mod rpm;
 
+pub use buildtime::prepare_obs_build_services;
 pub use guest::run_guest;
 pub use outputs::verify_artifacts;
 pub use pod::{POD_PREFLIGHT_EXIT_CODE, PodPreflightError, PodRuntime, run_pod, run_pod_preflight};

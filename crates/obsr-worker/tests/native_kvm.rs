@@ -28,7 +28,15 @@
 //!   printf '%s  %s\n' "$digest" "/tmp/obsr-leap-patch/$file" | sha256sum -c - || exit 1
 //! done < crates/obsr-worker/tests/fixtures/legacy-kvm-rpms.lock
 //! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch \
-//!   cargo test --locked -p obsr-worker --test native_kvm -- --ignored --nocapture --test-threads=1
+//!   cargo test --locked -p obsr-worker --test native_kvm -- --ignored --nocapture --test-threads=1 --skip buildtime_services
+//! ```
+//! For `buildtime_services_replay`, also prepare the independent service
+//! fixture and set `OBSR_BUILDTIME_FIXTURE`. Only that test requires host
+//! GNU tar with gzip, xz and zstd to inspect the generated source archives.
+//! ```text
+//! bash crates/obsr-builder/tests/fixtures/buildtime/prepare.sh /tmp/obsr-buildtime
+//! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch OBSR_BUILDTIME_FIXTURE=/tmp/obsr-buildtime \
+//!   cargo test -p obsr-worker --test native_kvm buildtime_services -- --ignored
 //! ```
 //! Docker is used only to inspect RPM headers and inspect/install the resulting
 //! RPMs in the pinned offline Leap image, never to run the build under test.
@@ -38,6 +46,8 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+#[path = "../../obsr-builder/tests/fixtures/buildtime/support.rs"]
+mod buildtime;
 #[path = "../../obsr-builder/tests/fixtures/leap_patch/support.rs"]
 mod fixture;
 #[expect(
@@ -120,6 +130,7 @@ enum Scenario {
     Disconnect,
     LowMemory,
     InsufficientAllocation,
+    Buildtime(buildtime::Case, buildtime::Tools),
 }
 
 impl Scenario {
@@ -132,6 +143,7 @@ impl Scenario {
             Self::Disconnect => "native-kvm-disconnect",
             Self::LowMemory => "native-kvm-low-memory",
             Self::InsufficientAllocation => "native-kvm-insufficient-allocation",
+            Self::Buildtime(..) => "native-kvm-buildtime-services",
         }
     }
 
@@ -237,15 +249,14 @@ fn run(bundle: &BootPlan, fixture: &mut Fixture, scenario: Scenario) -> Result<A
     let slot = tempdir()?;
     let staging = tempdir()?;
     let run_id = scenario.run_id();
-    let mut spec = fixture.spec(
-        run_id,
-        ExecutionProfile {
-            profile_id: bundle.profile().id.clone(),
-            isolation: IsolationClass::Kvm.into(),
-        },
-        true,
-        |recipe| scenario.recipe(recipe),
-    )?;
+    let profile = ExecutionProfile {
+        profile_id: bundle.profile().id.clone(),
+        isolation: IsolationClass::Kvm.into(),
+    };
+    let mut spec = match scenario {
+        Scenario::Buildtime(case, tools) => case.spec(fixture, run_id, profile, tools)?,
+        _ => fixture.spec(run_id, profile, true, |recipe| scenario.recipe(recipe))?,
+    };
     let limits = spec.limits.as_mut().context("fixture limits")?;
     limits.handshake_timeout_ms = 60_000;
     if matches!(scenario, Scenario::FileLimit) {
@@ -430,6 +441,39 @@ async fn worker_build_checks_project_public_key_from_tls_gateway() -> Result<()>
 #[ignore = "requires obs-build KVM, a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
 async fn worker_compare_rpm_publishes_only_obs_build() -> Result<()> {
     support::check_rpm_compare(&host_boot_plan()?).await
+}
+
+#[test]
+#[ignore = "requires a signed native KVM bundle and pinned Leap build-time service fixtures"]
+fn buildtime_services_replay() -> Result<()> {
+    let bundle = host_boot_plan()?;
+    let mut fixture = Fixture::prepare(true)?;
+    buildtime::verify_replay(|case| {
+        let built = run(
+            &bundle,
+            &mut fixture,
+            Scenario::Buildtime(case, buildtime::Tools::Installed),
+        )?;
+        let result = built.expect(Outcome::Success)?;
+        case.verify(
+            &artifact(result, buildtime::BINARY, FileRole::MainPackage)?,
+            &artifact(result, buildtime::SOURCE_RPM, FileRole::SourcePackage)?,
+        )
+    })?;
+
+    let missing = run(
+        &bundle,
+        &mut fixture,
+        Scenario::Buildtime(buildtime::Case::Zstd, buildtime::Tools::Absent),
+    )?;
+    let result = missing.expect(Outcome::InfrastructureFailure)?;
+    ensure!(
+        result.report.failure_stage == Some(Phase::Build.into())
+            && log_tail(&missing.log).contains(buildtime::MISSING_TAR),
+        "expected missing tar service in the build phase:\n{}",
+        log_tail(&missing.log)
+    );
+    Ok(())
 }
 
 #[test]

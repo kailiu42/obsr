@@ -1,0 +1,20 @@
+Name: obsr-buildtime-fixture
+Version: 1.2
+Release: 1
+Summary: OBSR buildtime service test
+License: MIT
+BuildArch: noarch
+Source0: @TOP@.tar.@FORMAT@
+
+%description
+Exercises the generated archive as an RPM source.
+
+%prep
+test ! -e "%{_sourcedir}/@TOP@.tar"
+%setup -q -n @TOP@
+
+%install
+install -Dm0755 @MEMBER@ %{buildroot}%{_datadir}/obsr-buildtime-fixture/payload
+
+%files
+%{_datadir}/obsr-buildtime-fixture/payload

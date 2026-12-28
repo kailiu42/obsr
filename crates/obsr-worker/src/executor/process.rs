@@ -409,7 +409,7 @@ async fn supervise(
     }))
 }
 
-fn cancelled(mode: CancelMode) -> JobOutcome {
+pub(super) fn cancelled(mode: CancelMode) -> JobOutcome {
     match mode {
         CancelMode::Kill => JobOutcome::Failed,
         _ => JobOutcome::Badhost,

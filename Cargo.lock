@@ -3841,6 +3841,7 @@ dependencies = [
  "libc",
  "lzma-rust2",
  "md-5",
+ "obsr-model",
  "obsr-proto",
  "proptest",
  "prost",

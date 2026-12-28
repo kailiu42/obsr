@@ -32,6 +32,7 @@ use crate::{
 };
 
 const LOG: &str = ".build.log";
+const BUILDTIME_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 pub(super) async fn run() -> Result<()> {
     let work = Path::new(WORK);
@@ -45,9 +46,20 @@ pub(super) async fn run() -> Result<()> {
     let hostarch = local_arch()?;
     let info = parse_buildinfo(&input.buildinfo)?;
     let plan = args::validate_for_arch(&hostarch, &info)?;
-    let recipe = std_fs::File::open(work.join(SOURCES).join(plan.name))?;
-    let invocation = bounded(recipe, MAX_RECIPE_BYTES as usize)
-        .and_then(|recipe| args::pod_build(&hostarch, input.jobs, work, &plan, &recipe));
+    let sources = work.join(SOURCES);
+    let recipe = std_fs::File::open(sources.join(plan.name))?;
+    let invocation = bounded(recipe, MAX_RECIPE_BYTES as usize).and_then(|recipe| {
+        let invocation = args::pod_build(&hostarch, input.jobs, work, &plan, &recipe)?;
+        if plan.dependencies == obsr_buildrecipe::recipe::RecipeType::Spec {
+            obsr_builder::runtime::prepare_obs_build_services(
+                &sources,
+                BUILDTIME_ARCHIVE_BYTES,
+                || true,
+            )
+            .context("RPM buildtime source preflight")?;
+        }
+        Ok(invocation)
+    });
     let invocation = match invocation {
         Ok(invocation) => invocation,
         Err(error) => {
