@@ -1,7 +1,9 @@
 use std::process::Output;
 
 use obsr_model::service::MAX_SERVICE_BYTES;
+use obsr_model::xml::directory::DirectoryRevision;
 use obsr_osc_core::testing::{ScriptedServer, ScriptedStep};
+use obsr_osc_core::wc::PackageWc;
 use obsr_osc_core::wc::checkout::{CheckoutOptions, init_package};
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -13,6 +15,11 @@ const MERGE: &str = "/source/P/K?cmd=mergeservice";
 const PROJECT_SERVICES: &str = "/source/P/K?cmd=getprojectservices";
 const FALLBACK: &str = "/source/P/_project?cmd=getprojectservices";
 const OK: &str = "<status code=\"ok\" />\n";
+const BASE_MANIFEST: &str = concat!(
+    r#"<directory name="K" rev="1" srcmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">"#,
+    r#"<entry name="_service" md5="53b4f5c97c7a2122b964e5182c8325a2" size="11" mtime="1234567890"/>"#,
+    "</directory>",
+);
 
 fn osc(api: &str) -> (TempDir, Command) {
     let dir = tempfile::tempdir().expect("temporary working directory");
@@ -48,6 +55,96 @@ fn checkout(dir: &TempDir, api: &str) {
 
 fn post(path: &str, status: u16, body: impl AsRef<[u8]>) -> ScriptedStep {
     ScriptedStep::new("POST", path, status, body)
+}
+
+fn tracked_service(dir: &TempDir, api: &str, xml: &str) -> PackageWc {
+    checkout(dir, api);
+    let package = PackageWc::open(dir.path()).expect("open package checkout");
+    package
+        .store
+        .set_files_raw(BASE_MANIFEST.as_bytes())
+        .expect("track _service at revision 1");
+    let pristine = package
+        .store
+        .sources_get_path("_service")
+        .expect("pristine _service path");
+    std::fs::write(pristine, "<services/>").expect("write pristine _service");
+    std::fs::write(dir.path().join("_service"), xml).expect("modify tracked _service");
+    package
+}
+
+fn latest_revision() -> ScriptedStep {
+    ScriptedStep::new("GET", "/source/P/K?rev=latest", 200, BASE_MANIFEST)
+}
+
+async fn commit(osc: &mut Command, args: &[&str]) -> Output {
+    osc.env(
+        "OSC_ACCESS_TOKEN",
+        "e30.eyJwcmVmZXJyZWRfdXNlcm5hbWUiOiJhbGljZSJ9.signature",
+    )
+    .args(["commit", "-m", "Update service"])
+    .args(args)
+    .output()
+    .await
+    .expect("run osc commit")
+}
+
+fn assert_revision(package: &PackageWc, expected: &str) {
+    let manifest = package.store.files().expect("working copy manifest");
+    assert_eq!(
+        manifest.rev,
+        Some(DirectoryRevision::Revision(
+            expected.to_owned().try_into().expect("fixture revision"),
+        )),
+    );
+}
+
+async fn commit_service_xml(xml: &str, md5: &str, args: &[&str], project_lookup: bool) {
+    let filelist = format!(r#"<directory><entry name="_service" md5="{md5}" /></directory>"#);
+    let committed = format!(
+        r#"<directory name="K" rev="2" srcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"><entry name="_service" md5="{md5}" size="{}" mtime="1234567890"/></directory>"#,
+        xml.len(),
+    );
+    let server = ScriptedServer::start(
+        [latest_revision()]
+            .into_iter()
+            .chain(project_lookup.then(|| post(PROJECT_SERVICES, 200, "<services/>")))
+            .chain([
+                post(
+                    "/source/P/K?withvalidate=1&cmd=commitfilelist&user=alice&comment=Update+service",
+                    200,
+                    r#"<directory error="missing"><entry name="_service"/></directory>"#,
+                )
+                .with_body(&filelist, true),
+                ScriptedStep::new("PUT", "/source/P/K/_service?rev=repository", 200, OK)
+                    .with_body(xml, false),
+                post(
+                    "/source/P/K?cmd=commitfilelist&user=alice&comment=Update+service",
+                    200,
+                    committed,
+                )
+                .with_body(&filelist, true),
+                ScriptedStep::new(
+                    "GET",
+                    "/source/P/K/_meta",
+                    200,
+                    r#"<package name="K" project="P"><title/><description/></package>"#,
+                ),
+            ]),
+    )
+    .await;
+    let (dir, mut cli) = osc(&server.uri());
+    let package = tracked_service(&dir, &server.uri(), xml);
+
+    let output = commit(&mut cli, args).await;
+    server.verify().expect("ordered commit protocol");
+    check(
+        output,
+        0,
+        "Sending    _service\nTransmitting file data .\nCommitted revision 2.\n",
+        "",
+    );
+    assert_revision(&package, "2");
 }
 
 async fn command(osc: &mut Command, args: &[&str]) -> Output {
@@ -226,6 +323,50 @@ async fn merge_does_not_retry_a_conflict_or_a_transient_write_failure() {
         );
         server.verify().expect("only one merge POST");
     }
+}
+
+#[tokio::test]
+async fn commit_skips_manual_disabled_and_buildtime_services() {
+    let xml = concat!(
+        "<services>",
+        "<service name='unknown-manual' mode='manual'/>",
+        "<service name='unknown-disabled' mode='disabled'/>",
+        "<service name='tar' mode='buildtime'/>",
+        "<service name='recompress' mode='buildtime'>",
+        "<param name='compression'>zst</param><param name='file'>*.tar</param>",
+        "</service>",
+        "</services>",
+    );
+    commit_service_xml(xml, "867586e4b02e807fa546d78fb26ab169", &[], true).await;
+}
+
+#[tokio::test]
+async fn commit_rejects_unknown_localonly_service_unless_local_services_are_skipped() {
+    let xml = "<services><service name='unknown-local' mode='localonly'/></services>";
+    let server = ScriptedServer::start([
+        latest_revision(),
+        post(PROJECT_SERVICES, 200, "<services/>"),
+    ])
+    .await;
+    let (dir, mut cli) = osc(&server.uri());
+    let package = tracked_service(&dir, &server.uri(), xml);
+
+    check(
+        commit(&mut cli, &[]).await,
+        1,
+        "",
+        "unsupported source service\n",
+    );
+    server.verify().expect("no commit negotiation or upload");
+    assert_revision(&package, "1");
+
+    commit_service_xml(
+        xml,
+        "a58952c55234271f50b95e466ea8cb2b",
+        &["--noservice"],
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
