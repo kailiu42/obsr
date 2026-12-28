@@ -21,7 +21,7 @@ hyper-util = { workspace = true, features = ["service", "tokio"] }
 obsr-db.workspace = true
 obsr-kube.workspace = true
 obsr-model.workspace = true
-obsr-storage-client = { workspace = true, features = ["layer-tree"] }
+obsr-storage-client = { workspace = true, features = ["attribution", "layer-tree"] }
 obsr-telemetry.workspace = true
 obsr-yocto.workspace = true
 percent-encoding.workspace = true
