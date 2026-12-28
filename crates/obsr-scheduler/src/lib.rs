@@ -7,6 +7,7 @@
 
 mod aggregate;
 pub mod buildinfo;
+mod buildtime;
 pub mod checker;
 pub mod conflict;
 pub mod core;

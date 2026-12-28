@@ -22,8 +22,8 @@ use obsr_db::{
             FullChange, FullEntry, PgBinaries,
         },
         jobs::{
-            BuildJobRepository, BuildJobSelector, JobLease, MatchCursor, PgBuildJobQueue,
-            PgBuildJobs, ResultFile,
+            BuildAssignment, BuildJobRepository, BuildJobSelector, JobLease, MatchCursor,
+            PgBuildJobQueue, PgBuildJobs, ResultFile,
         },
         meta::{BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5},
         prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate},
@@ -37,7 +37,7 @@ use obsr_db::{
 use obsr_model::{
     types::{
         Arch, Attempt, BuildOutcome, FileName, JobId, Md5, MultibuildName, PackageName, Producer,
-        ProjectName, Prpa, SrcMd5,
+        ProjectName, Prpa, Sha256, SrcMd5,
     },
     xml::{self, BuildInfo, buildinfo::BuildDependency},
 };
@@ -105,6 +105,7 @@ struct Package {
 struct Binary {
     source: Option<String>,
     hdrmd5: Option<String>,
+    sha256: Option<Sha256>,
     arch: Option<String>,
     epoch: Option<String>,
     version: Option<String>,
@@ -628,9 +629,26 @@ impl Fixture {
     }
 
     pub async fn claim(&self, project: &str, package: &str) -> Result<JobLease> {
+        self.try_claim(project, package)
+            .await?
+            .with_context(|| format!("claim {project}/{package}"))
+    }
+
+    pub async fn try_claim(&self, project: &str, package: &str) -> Result<Option<JobLease>> {
+        Ok(self
+            .claim_assignment(project, package)
+            .await?
+            .map(|assignment| assignment.lease))
+    }
+
+    pub async fn claim_assignment(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Option<BuildAssignment>> {
         let id = self.target(project).target.repository_id;
         let queue = PgBuildJobQueue::new(self.db.db());
-        let claims = queue
+        let mut claims = queue
             .claim_matching(
                 &BuildJobSelector {
                     worker_incarnation: None,
@@ -647,15 +665,13 @@ impl Fixture {
                 },
             )
             .await?;
-        let lease = claims
-            .first()
-            .with_context(|| format!("claim {project}/{package}"))?
-            .item
-            .lease;
+        let Some(claim) = claims.pop() else {
+            return Ok(None);
+        };
         let mut tx = self.pool().begin().await?;
-        PgBuildJobs.mark_started(&mut tx, lease).await?;
+        PgBuildJobs.mark_started(&mut tx, claim.item.lease).await?;
         tx.commit().await?;
-        Ok(lease)
+        Ok(Some(claim.item))
     }
 
     pub async fn import(&self, lease: JobLease, outcome: BuildOutcome) -> Result<()> {
@@ -879,10 +895,14 @@ impl Fixture {
     }
 
     pub fn race_replace_solv(&self, project: &str, binary: BinaryInfo) {
+        self.race_rpm_selection(project, vec![(binary, None)]);
+    }
+
+    pub fn race_rpm_selection(&self, project: &str, binaries: Vec<(BinaryInfo, Option<Sha256>)>) {
         self.after_solv_read(
             project,
             Box::new(move |tx, target| {
-                Box::pin(set_binaries(tx, target, [binary], RepositoryFormat::Rpm))
+                Box::pin(set_binaries(tx, target, binaries, RepositoryFormat::Rpm))
             }),
         );
     }
@@ -926,6 +946,29 @@ impl Fixture {
         &self,
         project: &str,
         binaries: impl IntoIterator<Item = BinaryInfo>,
+        format: RepositoryFormat,
+    ) -> Result<()> {
+        self.update_selection(
+            project,
+            binaries.into_iter().map(|binary| (binary, None)),
+            format,
+        )
+        .await
+    }
+
+    pub async fn update_rpm_selection(
+        &self,
+        project: &str,
+        binaries: impl IntoIterator<Item = (BinaryInfo, Option<Sha256>)>,
+    ) -> Result<()> {
+        self.update_selection(project, binaries, RepositoryFormat::Rpm)
+            .await
+    }
+
+    async fn update_selection(
+        &self,
+        project: &str,
+        binaries: impl IntoIterator<Item = (BinaryInfo, Option<Sha256>)>,
         format: RepositoryFormat,
     ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
@@ -1213,7 +1256,7 @@ async fn replace_results(
 async fn set_binaries(
     tx: &mut Transaction<'_, Postgres>,
     target: &Target,
-    binaries: impl IntoIterator<Item = BinaryInfo>,
+    binaries: impl IntoIterator<Item = (BinaryInfo, Option<Sha256>)>,
     format: RepositoryFormat,
 ) -> Result<()> {
     // The schema keeps binary provenance even after a job has been purged.
@@ -1222,16 +1265,17 @@ async fn set_binaries(
         attempt: Attempt::new(1),
     };
     let mut packages = BTreeMap::<MultibuildName, Vec<BinaryFile>>::new();
-    for binary in binaries {
+    for (binary, sha256) in binaries {
         let producer = binary
             .source
             .as_deref()
             .context("fixture binary source")?
             .parse()?;
-        packages
-            .entry(producer)
-            .or_default()
-            .push(binary_file(binary, seed_origin, format)?);
+        let mut file = binary_file(binary, seed_origin, format)?;
+        if let Some(sha256) = sha256 {
+            file.sha256 = sha256;
+        }
+        packages.entry(producer).or_default().push(file);
     }
     let mut generation = PgBinaries.full_generation(tx, target).await?;
     let mut entries = Vec::new();
@@ -1433,7 +1477,7 @@ async fn seed(
                 }
                 binary.provides.extend(data.provides.iter().cloned());
                 binary.requires.clone_from(&data.requires);
-                binary
+                (binary, data.sha256.clone())
             });
             set_binaries(tx, &target, binaries, format).await?;
             format

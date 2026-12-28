@@ -517,6 +517,7 @@ mod tests {
             file: "pkg.spec".parse().expect("recipe filename"),
             kind: RecipeType::Spec,
             info: Arc::new(parsed),
+            buildtime: Default::default(),
         };
         let mut info = BuildInfo::default();
         info.subpackages.push("previous".into());

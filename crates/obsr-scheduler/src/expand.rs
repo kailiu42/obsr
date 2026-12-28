@@ -21,7 +21,9 @@ use obsr_db::build::binaries::BinaryKind;
 use obsr_db::build::diagnostics::SchedulerReason;
 use obsr_db::build::scheduling::SchedulingTarget;
 use obsr_model::{
-    types::{FileName, FlagKind, FlagState, LinkedBuildMode, MultibuildName, Producer, Prpa},
+    types::{
+        FileName, FlagKind, FlagState, LinkedBuildMode, MultibuildName, Producer, Prpa, Sha256,
+    },
     xml::BuildInfo,
 };
 use obsr_solv::{
@@ -34,6 +36,7 @@ use crate::{
     buildinfo::{
         BinaryInputs, BuildInfoView, IndexedBinaries, InstallLists, JobInfo, LOCAL_DEPS_REPO, fixup,
     },
+    buildtime,
     conflict::{CheckConflict, ConflictCause},
     core::{LinkOrigin, check::REASON_PREFIX_LIMIT, flags},
     solv::pool_for,
@@ -44,6 +47,7 @@ use crate::{
 #[derive(Debug)]
 pub struct Expanded {
     indexed_binaries: BTreeMap<Prpa, IndexedBinaries>,
+    buildtime: BTreeMap<MultibuildName, buildtime::Selected>,
     pub(crate) format: RepositoryFormat,
     /// Package names with known dependencies before their consumers.
     pub order: Vec<MultibuildName>,
@@ -71,6 +75,12 @@ pub struct Expanded {
 }
 
 impl Expanded {
+    pub(crate) fn invalid_buildtime_inputs(&self, package: &MultibuildName) -> bool {
+        self.buildtime.contains_key(package)
+            && (self.packages.get(package).is_some_and(Result::is_err)
+                || self.build_errors.contains_key(package))
+    }
+
     /// Resolve ownership against the immutable binary row IDs from the solver snapshots.
     pub(crate) async fn resolve_producers(
         &mut self,
@@ -126,13 +136,14 @@ impl Expanded {
                     binary.as_str(),
                     BinaryOrigin {
                         file: matched.then_some(stored.file.filename),
+                        sha256: stored.file.sha256,
                         producer: stored.package,
                         local,
                     },
                 );
             }
         }
-        if origins.is_empty() {
+        if origins.is_empty() && self.buildtime.is_empty() {
             return Ok(replaced);
         }
         for info in self.packages.values_mut().filter_map(|r| r.as_mut().ok()) {
@@ -163,12 +174,27 @@ impl Expanded {
                 }
             }
         }
+        for (package, selected) in &self.buildtime {
+            if self.build_errors.contains_key(package) {
+                continue;
+            }
+            let Some(result) = self.packages.get_mut(package) else {
+                continue;
+            };
+            if let Ok(info) = result
+                && let Err(error) =
+                    selected.check_assignment(info, |name| origins.get(name).map(|row| &row.sha256))
+            {
+                *result = Err(error);
+            }
+        }
         Ok(replaced)
     }
 }
 
 struct BinaryOrigin {
     file: Option<FileName>,
+    sha256: Sha256,
     producer: Producer,
     local: bool,
 }
@@ -332,6 +358,15 @@ fn expand_package(
         .map(|name| BString::from(name.as_str()))
         .collect();
     let mut request = ExpandRequest::from_args(&recipe.info.deps);
+    for root in recipe.buildtime.roots() {
+        if !request
+            .direct
+            .iter()
+            .any(|dep| dep.as_slice() == root.as_bytes())
+        {
+            request.direct.push(root.into());
+        }
+    }
     let tracked = env
         .get_deps(&subpacks, &request)
         .map_err(|error| details(&error))?
@@ -501,6 +536,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
     let empty_installs = InstallLists::default();
     let project_debug = project_debuginfo(input);
     let mut build_errors = BTreeMap::new();
+    let mut buildtime = BTreeMap::new();
     let packages = pending
         .into_iter()
         .map(|(name, result)| {
@@ -509,6 +545,9 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
                 .recipe
                 .as_ref()
                 .expect("expanded packages have recipes");
+            if !recipe.buildtime.is_empty() {
+                buildtime.insert(name.clone(), recipe.buildtime);
+            }
             let result = result.and_then(|pending| {
                 let installs = &state
                     .installs
@@ -544,6 +583,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
 
     Ok(Expanded {
         format,
+        buildtime,
         indexed_binaries: binaries
             .indexed_binaries
             .into_iter()
@@ -1205,6 +1245,7 @@ mod tests {
             file: "pkg.spec".parse().expect("recipe filename"),
             kind: RecipeType::Spec,
             info: Arc::new(info),
+            buildtime: Default::default(),
         };
         let pending = expand_package(
             &mut env,
@@ -1243,6 +1284,7 @@ mod tests {
             file: file.parse().expect("recipe filename"),
             kind: RecipeType::Spec,
             info: Arc::new(info),
+            buildtime: Default::default(),
         };
 
         let binaries: Vec<_> = providers
@@ -1462,6 +1504,7 @@ mod tests {
                 file: "APKBUILD".parse()?,
                 kind: RecipeType::Apk,
                 info: Arc::new(recipe),
+                buildtime: Default::default(),
             };
             let adapter = SolvExpander {
                 pool: &mut pool,
