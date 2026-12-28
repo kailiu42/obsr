@@ -67,7 +67,7 @@ async fn registration_and_idle_heartbeat_publish_status_without_requiring_valid_
         name: "obsr-proto".into(),
         version: "1.2.3".into(),
     });
-    let (worker, welcome) = a.connect(WORKER_BEARER, reported.clone()).await;
+    let (mut worker, welcome) = a.connect(WORKER_BEARER, reported.clone()).await;
     let registered = build_snapshot(cache, WORKER, |_| true).await;
     let metadata = registered.metadata.expect("valid Hello was published");
     assert_eq!(metadata.git_commit, COMMIT);
@@ -106,9 +106,8 @@ async fn registration_and_idle_heartbeat_publish_status_without_requiring_valid_
         json!({"session": welcome.session_id, "accepting": true})
     );
 
-    // A newer session can report bad data but still dispatch work. It must not
-    // inherit the previous session's build metadata, heartbeat or readiness.
-    drop(worker);
+    // Supersede a session that never sent Ready(0). The successor can still
+    // dispatch work without inheriting the old session's build status.
     reported.crates[0].name = "obsr-not-in-workspace".into();
     let (mut replacement, successor) = b.connect(WORKER_BEARER, reported).await;
     let replaced = build_snapshot(cache, WORKER, |snapshot| {
@@ -122,9 +121,14 @@ async fn registration_and_idle_heartbeat_publish_status_without_requiring_valid_
         availability_hint(cache, WORKER, replaced.generation).await,
         json!({"session": successor.session_id, "accepting": false})
     );
+    let superseded = timeout(DEADLINE, worker.recv())
+        .await
+        .expect("the old session terminates after supersession")
+        .expect_err("the old session receives a terminal status");
+    assert_eq!(superseded.code(), Code::Unavailable);
     assert_eq!(
         availability_hint(cache, WORKER, seen.generation).await,
-        json!({"session": welcome.session_id, "accepting": true})
+        json!({"session": welcome.session_id, "accepting": false})
     );
     let id = fixture.enqueue("invalid-build-metadata").await;
     assert_eq!(
@@ -148,7 +152,7 @@ async fn registration_and_idle_heartbeat_publish_status_without_requiring_valid_
     assert_eq!(legacy_status.metadata, None);
     assert!(legacy_status.online);
 
-    drop((replacement, legacy, a, b));
+    drop((worker, replacement, legacy, a, b));
     redis.close().await;
     fixture.close().await;
 }
@@ -185,20 +189,20 @@ async fn live_heartbeat_delays_reaping_then_the_new_leader_fences_the_old_attemp
     assert_eq!(document["session"], welcome.session_id);
     assert_eq!(document["accepting"], true);
 
-    // Ready(0) is the last worker message: no subsequent heartbeat should be
-    // needed to see the withdrawal, or to keep the busy assignment live.
+    // The transport can close before the gateway handles the final Ready(0).
+    // Readiness still needs to be withdrawn without changing liveness.
     crashed
         .send(WorkerMessage::Ready(Ready::default()))
         .await
         .expect("withdraw before disconnecting");
+    drop(crashed);
     timeout(DEADLINE, async {
         while availability_hint(cache, WORKER, generation).await["accepting"] != false {
-            tokio::task::yield_now().await;
+            sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("observe withdrawal without a follow-up heartbeat");
-    drop(crashed);
+    .expect("observe withdrawal after disconnect without a follow-up heartbeat");
     assert_eq!(
         cache.heartbeat(WORKER).await.expect("read heartbeat"),
         Some(last_heartbeat),
