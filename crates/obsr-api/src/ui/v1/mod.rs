@@ -22,6 +22,7 @@ pub(super) mod resource_statistics;
 pub(super) mod resources;
 pub(super) mod results;
 pub(super) mod scmsync;
+pub(super) mod search;
 pub(super) mod services;
 pub(super) mod sources;
 pub(super) mod yocto;

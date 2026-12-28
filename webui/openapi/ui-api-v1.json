@@ -7909,6 +7909,98 @@
         ]
       }
     },
+    "/ui-api/v1/search": {
+      "get": {
+        "summary": "Find visible projects or packages by name.",
+        "description": "Projects are ordered by name; packages by project name, then package name.",
+        "operationId": "searchByName",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": ["project", "package"]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive literal name substring. After trimming, 1–256 UTF-8 bytes and no NUL.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 0,
+              "maximum": 9007199254740991,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of visible name matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid search query",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required when anonymous reads are disabled",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/session": {
       "get": {
         "summary": "Read the current browser session or the anonymous session state.",
@@ -10868,6 +10960,36 @@
           }
         },
         "additionalProperties": false
+      },
+      "SearchItem": {
+        "type": "object",
+        "required": ["name", "project"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "project": {
+            "type": ["string", "null"],
+            "description": "Owning project for a package; null for a project result."
+          }
+        }
+      },
+      "SearchResult": {
+        "type": "object",
+        "required": ["items", "total"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchItem"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of visible matches before pagination."
+          }
+        }
       },
       "Session": {
         "type": "object",

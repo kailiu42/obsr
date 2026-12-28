@@ -45,6 +45,7 @@ pub(super) const LOGOUT_PATH: &str = "/ui-api/v1/auth/logout";
 pub(super) const LOGOUT_REDIRECT_PATH: &str = "/ui-api/v1/auth/logout/redirect";
 pub(super) const SESSION_PATH: &str = "/ui-api/v1/session";
 const COMPONENTS_PATH: &str = "/ui-api/v1/components";
+const SEARCH_PATH: &str = "/ui-api/v1/search";
 
 pub(crate) struct Bff {
     rp: RelyingParty,
@@ -165,6 +166,7 @@ pub(crate) fn documented_business() -> OpenApiRouter<AppState> {
         .merge(v1::instance::router())
         .merge(v1::sources::router())
         .merge(v1::package_diff::router())
+        .merge(v1::search::router())
         .merge(v1::delete::router())
         .merge(v1::keys::router())
         .merge(v1::binaries::router())
