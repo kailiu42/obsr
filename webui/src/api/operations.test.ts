@@ -33,6 +33,8 @@ it.each([
   ["getPackageRolePrincipals", `${pkg}/roles/principals`, "get"],
   ["listFiles", `${pkg}/files`, "get"],
   ["listRevisions", `${pkg}/revisions`, "get"],
+  ["getPackageDiff", `${pkg}/diff`, "get"],
+  ["getPackageLinkDiff", `${pkg}/linkdiff`, "get"],
   ["getSourceServices", `${pkg}/services`, "get"],
   ["runSourceServices", `${pkg}/services/runs`, "post"],
   ["mergeSourceServices", `${pkg}/services/merge`, "post"],

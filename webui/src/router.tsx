@@ -457,7 +457,22 @@ const routes = [
     getParentRoute,
     path: "/package/revisions/$project/$package",
     component: withTabs(PackageRevisionsPage),
-    loader: async ({ params }) => {
+    validateSearch: (
+      search,
+    ): {
+      rev?: number;
+      orev?: number;
+      mode?: "diff" | "linkdiff";
+    } => {
+      const rev = snapshotId(search.rev);
+      if (rev === undefined) return {};
+      if (search.mode === "linkdiff") return { rev, mode: "linkdiff" };
+      const orev =
+        search.orev === 0 || search.orev === "0" ? 0 : snapshotId(search.orev);
+      return { rev, orev };
+    },
+    loaderDeps: ({ search }) => ({ comparing: search.rev !== undefined }),
+    loader: async ({ params, deps }) => {
       const { project, package: pkg } = params;
       const { data, role } = await loadPackage(params);
       if (isLayerProject(role)) {
@@ -466,7 +481,7 @@ const routes = [
           params: { project },
         });
       }
-      if (data.permissions.source_access)
+      if (data.permissions.source_access && !deps.comparing)
         await queryClient.ensureInfiniteQueryData(
           revisionsOptions(project, pkg),
         );

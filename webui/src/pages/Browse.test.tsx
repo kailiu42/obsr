@@ -1003,6 +1003,8 @@ test("reopens revision zero when the files response has no resolved revision", a
 test.each([
   "/package/show/Factory/hello?rev=1",
   "/package/revisions/Factory/hello",
+  "/package/revisions/Factory/hello?rev=1",
+  "/package/revisions/Factory/hello?rev=1&mode=linkdiff",
 ])("shows restricted source without requesting it at %s", async (url) => {
   let sourceReads = 0;
   const denied = () => {
@@ -1025,6 +1027,8 @@ test.each([
     ),
     http.get(`${packagePath}/files`, denied),
     http.get(`${packagePath}/revisions`, denied),
+    http.get(`${packagePath}/diff`, denied),
+    http.get(`${packagePath}/linkdiff`, denied),
   );
   browse(url);
   expect(
@@ -1051,6 +1055,9 @@ test("loads older revisions with the numeric before cursor, preserving newest fi
   await screen.findByText("Update hello");
   const newest = screen.getByRole("link", { name: "Revision 2" });
   expect(newest).toHaveAttribute("href", "/package/show/Factory/hello?rev=2");
+  expect(
+    screen.getByRole("link", { name: "Compare revision 2" }),
+  ).toHaveAttribute("href", "/package/revisions/Factory/hello?rev=2");
   expect(newest.closest("li")?.querySelector("time")).toHaveAttribute(
     "datetime",
     "1969-12-31T23:59:59.000Z",
@@ -1058,6 +1065,9 @@ test("loads older revisions with the numeric before cursor, preserving newest fi
   expect(screen.queryByText("Initial package")).toBeNull();
   await user.click(screen.getByRole("button", { name: "Load more" }));
   await screen.findByText("Initial package");
+  expect(
+    screen.getByRole("link", { name: "Compare revision 1" }),
+  ).toHaveAttribute("href", "/package/revisions/Factory/hello?rev=1");
   expect(
     screen
       .getAllByRole("link", { name: /^Revision \d+$/ })
