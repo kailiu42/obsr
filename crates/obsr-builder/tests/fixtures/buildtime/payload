@@ -1,0 +1,2 @@
+#!/bin/sh
+printf "OBSR-629 payload\n"

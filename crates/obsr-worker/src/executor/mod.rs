@@ -162,6 +162,27 @@ impl Executor for ObsBuildExecutor {
                 Err(error) => return Err(error).context("writing _pubkey"),
             }
         }
+        if plan.dependencies == obsr_buildrecipe::recipe::RecipeType::Spec {
+            let disk_bytes = args::vm_disk_mib(cfg.build.vm.disk, grant)? * 1024 * 1024;
+            let sources = sources.clone();
+            let cancel = stop.clone();
+            let timeout = cfg.build.timeout;
+            let result = tokio::task::spawn_blocking(move || {
+                let started = std::time::Instant::now();
+                obsr_builder::runtime::prepare_obs_build_services(&sources, disk_bytes, || {
+                    *cancel.borrow() == CancelMode::Unspecified && started.elapsed() < timeout
+                })
+            })
+            .await
+            .context("joining RPM buildtime source preflight")?;
+            if let Err(error) = result {
+                let mode = *stop.borrow();
+                if mode != CancelMode::Unspecified {
+                    return Ok(BuildResult::empty(process::cancelled(mode)));
+                }
+                return failed(root, &error.context("RPM buildtime source preflight")).await;
+            }
+        }
         if exposes_binary_archives {
             inputs::isolate_packages(&inputs.packages)
                 .await

@@ -25,6 +25,7 @@ const MAX_COMPONENT: usize = 255;
 const MAX_SYMLINKS: usize = 40;
 const MAX_PAX: u64 = 64 * 1024;
 const MAX_TAIL: usize = 64 * 1024;
+const CPIO_BLOCK_SIZE: u64 = 512;
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
@@ -77,13 +78,77 @@ pub fn extract_cpio_with_quota(
 }
 
 pub(super) fn extract_cpio_preserving_mounts(
-    mut input: impl Read,
+    input: impl Read,
     root: &File,
     remaining: &mut ArchiveLimits,
     mount_dirs: &[&str],
 ) -> io::Result<()> {
-    let mut tree = Tree::new(root, remaining, &[]);
+    extract_cpio_payload(input, root, remaining, mount_dirs, CpioMode::Package)
+}
+
+/// Extracts an OBS source archive, permitting GNU cpio's optional block count.
+/// As with package extraction, discard the private tree on failure.
+pub(super) fn extract_obscpio(
+    input: impl Read,
+    root: &File,
+    quota: &mut ArchiveLimits,
+) -> io::Result<()> {
+    extract_cpio_payload(input, root, quota, &[], CpioMode::Obs)
+}
+
+/// Checks an OBS source archive, recording only filesystem topology in a private staging tree.
+/// Reuse the tree across archives to detect path collisions; discard it on failure.
+pub(super) fn validate_obscpio(
+    input: impl Read,
+    root: &File,
+    quota: &mut ArchiveLimits,
+) -> io::Result<()> {
+    extract_cpio_payload(input, root, quota, &[], CpioMode::ObsPreflight)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpioMode {
+    Package,
+    Obs,
+    ObsPreflight,
+}
+
+impl CpioMode {
+    fn layout(self) -> ArchiveLayout {
+        match self {
+            Self::Package => ArchiveLayout::Package,
+            Self::Obs | Self::ObsPreflight => ArchiveLayout::ObsSource,
+        }
+    }
+
+    fn file(
+        self,
+        parent: &OwnedFd,
+        name: &OsStr,
+        mode: u32,
+        size: u64,
+        input: &mut impl Read,
+    ) -> io::Result<()> {
+        if self == Self::ObsPreflight {
+            file(parent, name, mode, 0, &mut io::empty(), self.layout())?;
+            copy_member(input, &mut io::sink(), size)
+        } else {
+            file(parent, name, mode, size, input, self.layout())
+        }
+    }
+}
+
+fn extract_cpio_payload(
+    mut input: impl Read,
+    root: &File,
+    remaining: &mut ArchiveLimits,
+    mount_dirs: &[&str],
+    mode: CpioMode,
+) -> io::Result<()> {
+    let layout = mode.layout();
+    let mut tree = Tree::new(root, remaining, &[], layout);
     let mut groups = HashMap::<[u32; 3], CpioGroup>::new();
+    let mut wire_size = (mode != CpioMode::Package).then_some(0_u64);
     loop {
         let header = CpioHeader::read(&mut input)?;
         let mut name = [0; MAX_PATH + 1];
@@ -92,7 +157,13 @@ pub(super) fn extract_cpio_preserving_mounts(
         let name = name
             .strip_suffix(b"\0")
             .ok_or_else(|| invalid("unterminated newc name"))?;
-        padding(&mut input, (110 + header.name_size) as u64, 4)?;
+        let header_size = (110 + header.name_size) as u64;
+        padding(&mut input, header_size, 4)?;
+        if let Some(size) = &mut wire_size {
+            *size = size
+                .checked_add(header_size.next_multiple_of(4) + header.size.next_multiple_of(4))
+                .ok_or_else(|| invalid("oversized newc archive"))?;
+        }
         if name == b"TRAILER!!!" {
             if header.size != 0 || header.checksum.unwrap_or(0) != 0 {
                 return Err(invalid("invalid newc trailer"));
@@ -127,7 +198,7 @@ pub(super) fn extract_cpio_preserving_mounts(
         };
         match header.mode & 0o170000 {
             0o100000 if header.links == 1 => {
-                file(&parent, leaf(&path)?, header.mode, header.size, &mut data)?;
+                mode.file(&parent, leaf(&path)?, header.mode, header.size, &mut data)?;
             }
             0o100000 => {
                 let group = groups.entry(header.identity).or_insert_with(|| CpioGroup {
@@ -149,7 +220,7 @@ pub(super) fn extract_cpio_preserving_mounts(
                     if group.body.is_some() {
                         return Err(invalid("multiple bodies in newc hardlink group"));
                     }
-                    file(&parent, leaf(&path)?, header.mode, header.size, &mut data)?;
+                    mode.file(&parent, leaf(&path)?, header.mode, header.size, &mut data)?;
                     group.body = Some(path);
                 }
             }
@@ -157,7 +228,7 @@ pub(super) fn extract_cpio_preserving_mounts(
                 let mut target = [0; MAX_PATH];
                 let size = bounded_size(header.size, MAX_PATH as u64)?;
                 data.read_exact(&mut target[..size])?;
-                symlink(&parent, &path, &target[..size])?;
+                symlink(&parent, &path, &target[..size], layout)?;
             }
             _ => return Err(invalid("unsupported newc member type")),
         }
@@ -166,19 +237,19 @@ pub(super) fn extract_cpio_preserving_mounts(
         }
         padding(&mut input, header.size, 4)?;
     }
-    tail(&mut input)?;
+    archive_tail(&mut input, wire_size)?;
     for mut group in groups.into_values() {
         let source = if let Some(source) = group.body {
             source
         } else if let Some(source) = group.empty.pop() {
             let (parent, name) = open_parent(root, &source)?;
-            file(&parent, name, group.mode, 0, &mut io::empty())?;
+            file(&parent, name, group.mode, 0, &mut io::empty(), layout)?;
             source
         } else {
             continue;
         };
         for destination in group.empty {
-            hardlink(root, &source, &destination)?;
+            hardlink(root, &source, &destination, layout)?;
         }
     }
     Ok(())
@@ -233,7 +304,8 @@ fn extract_tar_payload(
     mount_dirs: &[&str],
     arch: bool,
 ) -> io::Result<()> {
-    let mut tree = Tree::new(root, remaining, mount_dirs);
+    let layout = ArchiveLayout::Package;
+    let mut tree = Tree::new(root, remaining, mount_dirs, layout);
     let mut tar = TarReader::new(input, TarFormat::Standard);
     let mut links = Vec::new();
     while let Some(member) = tar.next(tree.remaining)? {
@@ -263,7 +335,7 @@ fn extract_tar_payload(
                 }
                 EntryType::Regular | EntryType::Continuous => {
                     let (parent, path) = tree.reserve(&path)?;
-                    file(&parent, leaf(&path)?, mode?, size, &mut tar.input)?;
+                    file(&parent, leaf(&path)?, mode?, size, &mut tar.input, layout)?;
                 }
                 EntryType::Symlink | EntryType::Link => {
                     empty_body(size)?;
@@ -272,7 +344,7 @@ fn extract_tar_payload(
                         .ok_or_else(|| invalid("missing tar link target"))?;
                     let (parent, path) = tree.reserve(&path)?;
                     if kind.is_symlink() {
-                        symlink(&parent, &path, target)?;
+                        symlink(&parent, &path, target, layout)?;
                     } else {
                         let target = member_path(target)?;
                         if under_mount(&target, mount_dirs) || (arch && arch_metadata(&target)) {
@@ -495,7 +567,7 @@ pub(super) fn validate_apk_tar(
             EntryType::Symlink => {
                 leaf(path)?;
                 empty_body(member.size)?;
-                symlink_target(path, member.link()?)?;
+                symlink_target(path, member.link()?, ArchiveLayout::Package)?;
             }
             EntryType::Link => {
                 leaf(path)?;
@@ -579,19 +651,57 @@ fn padding(input: &mut impl Read, size: u64, alignment: u64) -> io::Result<()> {
 }
 
 fn tail(input: &mut impl Read) -> io::Result<usize> {
+    archive_tail(input, None)
+}
+
+fn archive_tail(input: &mut impl Read, obs_wire_size: Option<u64>) -> io::Result<usize> {
     // Reach EOF (also forcing a decoder to verify its footer), but cap record padding.
-    let mut remaining = MAX_TAIL;
+    let mut zeros = 0;
     let mut buffer = [0; 4096];
     loop {
-        let len = buffer.len().min(remaining + 1);
-        match input.read(&mut buffer[..len]) {
-            Ok(0) => return Ok(MAX_TAIL - remaining),
-            Ok(n) if n <= remaining && buffer[..n].iter().all(|&b| b == 0) => remaining -= n,
-            Ok(_) => return Err(invalid("unexpected data after archive end")),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+        let len = buffer.len().min(MAX_TAIL - zeros + 1);
+        let n = read_retry(input, &mut buffer[..len])?;
+        if n == 0 {
+            return Ok(zeros);
+        }
+        let prefix = buffer[..n].iter().position(|&b| b != 0).unwrap_or(n);
+        zeros += prefix;
+        if zeros > MAX_TAIL {
+            return Err(invalid("unexpected data after archive end"));
+        }
+        if prefix != n {
+            let size = obs_wire_size
+                .filter(|&size| (size.wrapping_neg() & (CPIO_BLOCK_SIZE - 1)) == zeros as u64)
+                .ok_or_else(|| invalid("unexpected data after archive end"))?;
+            // GNU cpio writes its status immediately after the final padded 512-byte block.
+            check_cpio_status(input, &buffer[prefix..n], size.div_ceil(CPIO_BLOCK_SIZE))?;
+            return Ok(zeros);
         }
     }
+}
+
+fn read_retry(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match input.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+fn check_cpio_status(input: &mut impl Read, prefix: &[u8], blocks: u64) -> io::Result<()> {
+    let unit = if blocks == 1 { "block" } else { "blocks" };
+    let expected = format!("{blocks} {unit}\n");
+    let suffix = expected
+        .as_bytes()
+        .strip_prefix(prefix)
+        .ok_or_else(|| invalid("invalid OBS cpio block count"))?;
+    let mut buffer = [0; 32]; // At most 20 decimal digits plus " blocks\n".
+    input.read_exact(&mut buffer[..suffix.len()])?;
+    if &buffer[..suffix.len()] != suffix || read_retry(input, &mut buffer[..1])? != 0 {
+        return Err(invalid("invalid OBS cpio block count"));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -813,15 +923,38 @@ struct Tree<'a> {
     root: &'a File,
     remaining: &'a mut ArchiveLimits,
     protected: &'a [&'a str],
+    layout: ArchiveLayout,
     seen: HashSet<PathBuf>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveLayout {
+    Package,
+    ObsSource,
+}
+
+impl ArchiveLayout {
+    fn prepare_leaf(self, parent: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        match self {
+            Self::Package => replace_leaf(parent, name),
+            // Creation syscalls below all fail if the leaf already exists.
+            Self::ObsSource => Ok(()),
+        }
+    }
+}
+
 impl<'a> Tree<'a> {
-    fn new(root: &'a File, remaining: &'a mut ArchiveLimits, protected: &'a [&'a str]) -> Self {
+    fn new(
+        root: &'a File,
+        remaining: &'a mut ArchiveLimits,
+        protected: &'a [&'a str],
+        layout: ArchiveLayout,
+    ) -> Self {
         Self {
             root,
             remaining,
             protected,
+            layout,
             seen: HashSet::new(),
         }
     }
@@ -948,6 +1081,9 @@ impl<'a> Tree<'a> {
                     fd = next;
                 }
                 FileType::Symlink => {
+                    if self.layout == ArchiveLayout::ObsSource {
+                        return Err(invalid("OBS cpio member has a symlink ancestor"));
+                    }
                     followed += 1;
                     if followed > MAX_SYMLINKS {
                         return Err(invalid("too many archive directory aliases"));
@@ -1010,7 +1146,7 @@ impl<'a> Tree<'a> {
             }
             while let Some(index) = chain.pop() {
                 let (destination, source) = &links[index];
-                hardlink(self.root, source, destination)?;
+                hardlink(self.root, source, destination, self.layout)?;
                 states[index] = LinkState::Linked;
             }
         }
@@ -1055,33 +1191,48 @@ fn file(
     mode: u32,
     size: u64,
     input: &mut impl Read,
+    layout: ArchiveLayout,
 ) -> io::Result<()> {
-    replace_leaf(parent, name)?;
+    layout.prepare_leaf(parent, name)?;
     let mut file = File::from(open(
         parent,
         name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
         Mode::from_bits_truncate(0o600),
     )?);
-    if io::copy(&mut input.take(size), &mut file)? != size {
+    copy_member(input, &mut file, size)?;
+    fs::fchmod(file, Mode::from_bits_truncate(mode & 0o777))?;
+    Ok(())
+}
+
+fn copy_member(input: &mut impl Read, output: &mut impl io::Write, size: u64) -> io::Result<()> {
+    if io::copy(&mut input.take(size), output)? != size {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "truncated archive member",
         ));
     }
-    fs::fchmod(file, Mode::from_bits_truncate(mode & 0o777))?;
     Ok(())
 }
 
-fn symlink_target<'a>(path: &Path, target: &'a [u8]) -> io::Result<(&'a Path, usize)> {
+fn symlink_target<'a>(
+    path: &Path,
+    target: &'a [u8],
+    layout: ArchiveLayout,
+) -> io::Result<(&'a Path, usize)> {
     let input = raw_path(target)?;
     let depth = path.components().count() - 1;
+    let parent_limit = match layout {
+        ArchiveLayout::Package => depth,
+        ArchiveLayout::ObsSource if depth > 0 && input.is_relative() => depth - 1,
+        ArchiveLayout::ObsSource => return Err(invalid("OBS cpio symlink leaves its source tree")),
+    };
     let mut parents = 0;
     let mut normal = false;
     for component in input.components() {
         match component {
             Component::CurDir | Component::RootDir => {}
-            Component::ParentDir if !normal && !input.is_absolute() && parents < depth => {
+            Component::ParentDir if !normal && !input.is_absolute() && parents < parent_limit => {
                 parents += 1;
             }
             Component::Normal(name) if name.len() <= MAX_COMPONENT => {
@@ -1095,8 +1246,8 @@ fn symlink_target<'a>(path: &Path, target: &'a [u8]) -> io::Result<(&'a Path, us
     Ok((input, depth))
 }
 
-fn symlink(parent: &OwnedFd, path: &Path, target: &[u8]) -> io::Result<()> {
-    let (input, depth) = symlink_target(path, target)?;
+fn symlink(parent: &OwnedFd, path: &Path, target: &[u8], layout: ArchiveLayout) -> io::Result<()> {
+    let (input, depth) = symlink_target(path, target, layout)?;
     let rewritten;
     let target = if input.is_absolute() {
         // Preserve package-root semantics even when the tree is inspected outside the sandbox.
@@ -1116,12 +1267,17 @@ fn symlink(parent: &OwnedFd, path: &Path, target: &[u8]) -> io::Result<()> {
         return Err(invalid("expanded archive symlink target is too long"));
     }
     let name = leaf(path)?;
-    replace_leaf(parent, name)?;
+    layout.prepare_leaf(parent, name)?;
     fs::symlinkat(target, parent, name)?;
     Ok(())
 }
 
-fn hardlink(root: &File, source: &Path, destination: &Path) -> io::Result<()> {
+fn hardlink(
+    root: &File,
+    source: &Path,
+    destination: &Path,
+    layout: ArchiveLayout,
+) -> io::Result<()> {
     let (src_dir, source) = open_parent(root, source)?;
     let src = open(&src_dir, source, OFlags::PATH, Mode::empty())?;
     let mode = fs::fstat(src)?.st_mode;
@@ -1131,7 +1287,7 @@ fn hardlink(root: &File, source: &Path, destination: &Path) -> io::Result<()> {
         ));
     }
     let (dst_dir, destination) = open_parent(root, destination)?;
-    replace_leaf(&dst_dir, destination)?;
+    layout.prepare_leaf(&dst_dir, destination)?;
     fs::linkat(&src_dir, source, &dst_dir, destination, AtFlags::empty())?;
     Ok(())
 }
@@ -1139,11 +1295,12 @@ fn hardlink(root: &File, source: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ArchiveLimits, EntryType, Header, extract_arch_tar, extract_cpio, extract_cpio_with_quota,
-        extract_tar, extract_tar_with_quota,
+        ArchiveLimits, EntryType, Header, MAX_TAIL, extract_arch_tar, extract_cpio,
+        extract_cpio_with_quota, extract_obscpio, extract_tar, extract_tar_with_quota,
+        validate_obscpio,
     };
     use std::fs::{self, File};
-    use std::io;
+    use std::io::{self, Read};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use tempfile::{TempDir, tempdir};
@@ -1217,6 +1374,189 @@ mod tests {
 
     fn cpio_end(archive: &mut Vec<u8>) {
         cpio_entry(archive, (0, 1), 0, "TRAILER!!!", b"", false);
+    }
+
+    #[test]
+    fn obs_cpio_accepts_gnu_block_status_without_relaxing_package_extraction() -> io::Result<()> {
+        struct Fragmented<'a>(&'a [u8]);
+
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let len = buffer.len().min(1);
+                self.0.read(&mut buffer[..len])
+            }
+        }
+
+        let body = [b'x'; 512];
+        let mut archive = Vec::new();
+        cpio_entry(&mut archive, (1, 1), 0o100644, "dir/input", &body, true);
+        cpio_end(&mut archive);
+        let (dir, root) = sandbox();
+        let mut validation_quota = LIMITS;
+        let mut extraction_quota = LIMITS;
+        let end = archive.len();
+        archive.resize(1024, 0);
+        for input in [&archive[..end], &archive[..end + 1], &archive[..]] {
+            let (_dir, root) = sandbox();
+            let mut quota = LIMITS;
+            validate_obscpio(input, &root, &mut quota)?;
+            assert_eq!(
+                quota,
+                ArchiveLimits {
+                    bytes: 3584,
+                    files: 30
+                }
+            );
+        }
+        archive.extend_from_slice(b"2 blocks\n");
+        let (_validation_dir, validation_root) = sandbox();
+        validate_obscpio(
+            Fragmented(&archive),
+            &validation_root,
+            &mut validation_quota,
+        )?;
+        extract_obscpio(archive.as_slice(), &root, &mut extraction_quota)?;
+        assert_eq!(fs::read(dir.path().join("dir/input"))?, body);
+        assert_eq!(
+            extraction_quota,
+            ArchiveLimits {
+                bytes: 3584,
+                files: 30
+            }
+        );
+        assert_eq!(validation_quota, extraction_quota);
+        let (_dir, root) = sandbox();
+        assert!(extract_cpio(archive.as_slice(), &root, LIMITS).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn obs_cpio_requires_exact_aligned_status_and_eof() -> io::Result<()> {
+        let mut archive = Vec::new();
+        cpio_end(&mut archive);
+        for (status_offset, status) in [
+            (511, &b"1 block\n"[..]),
+            (512, &b"2 blocks\n"[..]),
+            (512, &b"01 block\n"[..]),
+            (512, &b"1 blocks\n"[..]),
+            (512, &b"1 block"[..]),
+            (512, &b"1 block\n\0"[..]),
+            (512, &b"1 block\n1 block\n"[..]),
+            (513, &b"1 block\n"[..]),
+            (1024, &b"2 blocks\n"[..]),
+        ] {
+            let mut fixture = archive.clone();
+            fixture.resize(status_offset, 0);
+            fixture.extend_from_slice(status);
+            let (_dir, root) = sandbox();
+            let mut quota = LIMITS;
+            assert!(
+                validate_obscpio(fixture.as_slice(), &root, &mut quota).is_err(),
+                "accepted status {status:?} at {status_offset}",
+            );
+        }
+        let mut fixture = archive.clone();
+        fixture.resize(512, 0);
+        fixture.extend_from_slice(b"1 block\n");
+        let (_dir, root) = sandbox();
+        let mut quota = LIMITS;
+        validate_obscpio(fixture.as_slice(), &root, &mut quota)?;
+
+        archive.resize(archive.len() + MAX_TAIL + 1, 0);
+        assert!(validate_obscpio(archive.as_slice(), &root, &mut quota).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn obs_cpio_preflight_checks_members_and_expansion_limits() {
+        for entries in [
+            &[(0o120777, "out", &b"../outside"[..])][..],
+            &[(0o120777, "out", &b"other"[..])],
+            &[(0o120777, "tree/out", &b"../outside"[..])],
+            &[(0o120777, "tree/out", &b"/outside"[..])],
+            &[(0o100644, "../outside", &b""[..])],
+            &[(0o100644, "file", &b""[..]), (0o100644, "./file", &b""[..])],
+            &[(0o020644, "device", &b""[..])],
+            &[
+                (0o120777, "tree/alias", &b"dir"[..]),
+                (0o100644, "tree/alias/file", &b""[..]),
+            ],
+        ] {
+            let mut archive = Vec::new();
+            for &(mode, name, body) in entries {
+                cpio_entry(&mut archive, (1, 1), mode, name, body, false);
+            }
+            cpio_end(&mut archive);
+            let (_dir, root) = sandbox();
+            let mut quota = LIMITS;
+            assert!(
+                validate_obscpio(archive.as_slice(), &root, &mut quota).is_err(),
+                "accepted invalid members {entries:?}",
+            );
+        }
+
+        let mut archive = Vec::new();
+        cpio_entry(&mut archive, (1, 1), 0o100644, "a/b", b"data", true);
+        let body_end = archive.len();
+        cpio_end(&mut archive);
+        for (input, mut quota) in [
+            (&archive[..body_end - 1], LIMITS),
+            (&archive[..], ArchiveLimits { bytes: 3, files: 2 }),
+            (&archive[..], ArchiveLimits { bytes: 4, files: 1 }),
+        ] {
+            let (_dir, root) = sandbox();
+            assert!(validate_obscpio(input, &root, &mut quota).is_err());
+        }
+        archive[body_end - 1] ^= 1;
+        let (_dir, root) = sandbox();
+        let mut quota = LIMITS;
+        assert!(validate_obscpio(archive.as_slice(), &root, &mut quota).is_err());
+    }
+
+    #[test]
+    fn obs_cpio_preflight_preserves_topology_and_rejects_overwrites() -> io::Result<()> {
+        let mut archive = Vec::new();
+        cpio_entry(&mut archive, (1, 2), 0o100644, "tree/sub/hard", b"", false);
+        cpio_entry(&mut archive, (1, 2), 0o100644, "tree/file", b"data", true);
+        cpio_entry(
+            &mut archive,
+            (2, 1),
+            0o120777,
+            "tree/sub/link",
+            b"../file",
+            false,
+        );
+        cpio_end(&mut archive);
+
+        let mut duplicate = Vec::new();
+        cpio_entry(
+            &mut duplicate,
+            (1, 1),
+            0o100644,
+            "tree/file",
+            b"replacement",
+            false,
+        );
+        cpio_end(&mut duplicate);
+
+        let (dir, root) = sandbox();
+        let mut quota = LIMITS;
+        validate_obscpio(archive.as_slice(), &root, &mut quota)?;
+        assert_eq!(
+            fs::read_link(dir.path().join("tree/sub/link"))?,
+            Path::new("../file")
+        );
+        assert_eq!(fs::metadata(dir.path().join("tree/file"))?.len(), 0);
+        assert!(validate_obscpio(duplicate.as_slice(), &root, &mut quota).is_err());
+        assert_same_inode(dir.path(), "tree/file", "tree/sub/hard");
+
+        let (dir, root) = sandbox();
+        let mut quota = LIMITS;
+        extract_obscpio(archive.as_slice(), &root, &mut quota)?;
+        assert!(extract_obscpio(duplicate.as_slice(), &root, &mut quota).is_err());
+        assert_eq!(fs::read(dir.path().join("tree/sub/link"))?, b"data");
+        assert_same_inode(dir.path(), "tree/file", "tree/sub/hard");
+        Ok(())
     }
 
     fn assert_same_inode(dir: &Path, a: &str, b: &str) {

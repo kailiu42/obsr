@@ -5,7 +5,7 @@
 //! ```text
 //! bash crates/obsr-builder/tests/fixtures/leap_patch/prepare.sh /tmp/obsr-leap-patch
 //! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch \
-//!   cargo test -p obsr-builder --test leap_patch -- --ignored --test-threads=1
+//!   cargo test -p obsr-builder --test leap_patch -- --ignored --test-threads=1 --skip buildtime_services
 //! ```
 //! The lock records `sha256 name epoch version release arch`. The source row
 //! is the signed Leap 16 GNU patch SRPM. The remaining rows are the clean
@@ -14,9 +14,19 @@
 //! (`--no-recommends --download-only`). Replay does not run a resolver.
 //! The separate inspection lock supplies `getcap` for offline installation
 //! verification; it is not part of the build transaction.
+//!
+//! The build-time service replay also requires host RPM, GNU tar/cpio, gzip,
+//! xz and zstd. Prepare its additional pinned Leap 16 RPMs and inputs:
+//! ```text
+//! bash crates/obsr-builder/tests/fixtures/buildtime/prepare.sh /tmp/obsr-buildtime
+//! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch OBSR_BUILDTIME_FIXTURE=/tmp/obsr-buildtime \
+//!   cargo test -p obsr-builder --test leap_patch buildtime_services -- --ignored
+//! ```
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+#[path = "fixtures/buildtime/support.rs"]
+mod buildtime;
 #[path = "fixtures/leap_patch/support.rs"]
 mod fixture;
 
@@ -66,12 +76,15 @@ enum Variant {
     DynamicRequirement,
     Cancel,
     Timeout,
+    Buildtime(buildtime::Case, buildtime::Tools),
 }
 
 impl Variant {
     fn recipe(self, input: &str) -> Cow<'_, str> {
         let variant = match self {
-            Self::Official | Self::Capacity | Self::FileAttributes => return Cow::Borrowed(input),
+            Self::Official | Self::Capacity | Self::FileAttributes | Self::Buildtime(..) => {
+                return Cow::Borrowed(input);
+            }
             Self::InvalidFileOwner => {
                 input.replace("%attr(0751,root,root)", "%attr(0751,root,obsrbuild)")
             }
@@ -212,15 +225,19 @@ fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
         .context("temporary directory name")?
         .to_string_lossy();
     let run_id = format!("obsr-leap-{}", suffix.trim_start_matches('.'));
-    let mut spec = fixture.spec(
-        &run_id,
-        ExecutionProfile {
-            profile_id: PROFILE.into(),
-            isolation: IsolationClass::Container.into(),
-        },
-        matches!(variant, Variant::Official),
-        |recipe| variant.recipe(recipe),
-    )?;
+    let profile = ExecutionProfile {
+        profile_id: PROFILE.into(),
+        isolation: IsolationClass::Container.into(),
+    };
+    let mut spec = match variant {
+        Variant::Buildtime(case, tools) => case.spec(fixture, &run_id, profile, tools)?,
+        _ => fixture.spec(
+            &run_id,
+            profile,
+            matches!(variant, Variant::Official),
+            |recipe| variant.recipe(recipe),
+        )?,
+    };
     let limits = spec.limits.as_mut().context("missing fixture limits")?;
     match variant {
         Variant::Capacity => {
@@ -502,6 +519,79 @@ fn artifact(run: &Run, filename: &str, role: FileRole) -> Result<PathBuf> {
         "invalid artifact entry: {entry:?}"
     );
     Ok(run.output.path().join(&entry.relative_name))
+}
+
+#[test]
+#[ignore = "requires the prepared build-time fixtures, Docker and bubblewrap"]
+fn buildtime_obs_build_preflight_replay() -> Result<()> {
+    use obsr_builder::runtime::prepare_obs_build_services;
+
+    let cache = PathBuf::from(
+        std::env::var_os("OBSR_BUILDTIME_FIXTURE").context("set OBSR_BUILDTIME_FIXTURE")?,
+    );
+    let replay = tempdir()?;
+    for entry in fs::read_dir(&cache)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b"obs-service-")
+            && name.as_encoded_bytes().ends_with(b".rpm")
+        {
+            fs::copy(entry.path(), replay.path().join(name))?;
+        }
+    }
+    for compression in ["zst", "xz", "gz"] {
+        let sources = replay.path().join(compression);
+        fs::create_dir(&sources)?;
+        for name in [
+            "_service",
+            "fixture.obsinfo",
+            "fixture-1.2.obscpio",
+            "fixture.spec",
+        ] {
+            fs::copy(cache.join(compression).join(name), sources.join(name))?;
+        }
+        prepare_obs_build_services(&sources, 1024 * 1024, || true)?;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buildtime/replay.sh");
+    let status = Command::new("bash")
+        .arg(script)
+        .arg(replay.path())
+        .status()?;
+    ensure!(
+        status.success(),
+        "obs-build service hook replay failed: {status}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned Leap and build-time service fixtures, Docker, and cgroup v2"]
+fn buildtime_services_offline_replay() -> Result<()> {
+    let mut fixture = Fixture::prepare(true)?;
+    buildtime::verify_replay(|case| {
+        let built = run(
+            &mut fixture,
+            Variant::Buildtime(case, buildtime::Tools::Installed),
+        )?;
+        expect_outcome(&built, Outcome::Success)?;
+        case.verify(
+            &artifact(&built, buildtime::BINARY, FileRole::MainPackage)?,
+            &artifact(&built, buildtime::SOURCE_RPM, FileRole::SourcePackage)?,
+        )
+    })?;
+
+    let missing = run(
+        &mut fixture,
+        Variant::Buildtime(buildtime::Case::Zstd, buildtime::Tools::Absent),
+    )?;
+    expect_outcome(&missing, Outcome::InfrastructureFailure)?;
+    ensure!(
+        missing.report.failure_stage == Some(Phase::Build.into())
+            && log_tail(&missing.log).contains(buildtime::MISSING_TAR),
+        "expected missing tar service in the build phase:\n{}",
+        log_tail(&missing.log)
+    );
+    Ok(())
 }
 
 #[test]

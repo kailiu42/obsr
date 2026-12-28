@@ -24,6 +24,7 @@ flate2.workspace = true
 hmac.workspace = true
 libc.workspace = true
 lzma-rust2.workspace = true
+obsr-model.workspace = true
 prost.workspace = true
 rpm.workspace = true
 rpm-version.workspace = true
