@@ -220,11 +220,13 @@ data:
           api|mcp|webui|publisher|planner) target=$role ;;
           *) target=backend ;;
         esac
-        chart_args+=(
-          --set-string "$role.image.name=$target"
-          --set-string "$role.image.tag=sha-$selected"
-          --set-string "$role.image.digest=${digests[$target]}"
-        )
+        chart_args+=(--set-string "$role.image.name=$target")
+        # The chart schema forbids a tag for digest-only images.
+        case "$role" in
+          planner|serviceRunner) ;;
+          *) chart_args+=(--set-string "$role.image.tag=sha-$selected") ;;
+        esac
+        chart_args+=(--set-string "$role.image.digest=${digests[$target]}")
       done
       dispatcher_image="ghcr.io/$repository_owner/obsr-backend:sha-$selected@${digests[backend]}"
     }
@@ -234,12 +236,30 @@ data:
     }
 
     render_selected_chart() {
-      local kube_version
+      local kube_version helm_error=$scratch/helm-template.stderr
+      local -a statuses
       kube_version=$(kube version -o json | jq -er '.serverVersion.gitVersion | strings') ||
         fail "Could not determine the Staging Kubernetes version."
       chart_json=$scratch/selected-chart.json
-      helm template obsr "$chart" "${chart_args[@]}" --kube-version "$kube_version" 2>/dev/null |
-        manifest_json -f - > "$chart_json" || fail "Could not render the selected Helm chart and site values."
+      helm template obsr "$chart" "${chart_args[@]}" --kube-version "$kube_version" 2> "$helm_error" |
+        manifest_json -f - > "$chart_json" || {
+          statuses=("${PIPESTATUS[@]}")
+          if (( statuses[0] != 0 )); then
+            # Helm errors may contain site values. Log only fixed diagnoses.
+            local message="Could not render the selected Helm chart and site values (Helm exit ${statuses[0]})"
+            if grep -Fq "Error: values don't meet the specifications of the schema" "$helm_error"; then
+              if grep -Fxq -- "- at '/planner/image': 'not' failed" "$helm_error"; then
+                fail "$message: /planner/image: 'not' failed (tag is forbidden)."
+              fi
+              fail "$message: Helm values schema validation failed."
+            fi
+            if grep -Eq '^Error: (execution error at |template: )' "$helm_error"; then
+              fail "$message: Helm template evaluation failed."
+            fi
+            fail "$message."
+          fi
+          fail "Could not convert the selected Helm manifest to JSON (exit ${statuses[1]})."
+        }
     }
 
     rendered_object() {
