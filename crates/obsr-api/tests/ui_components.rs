@@ -494,6 +494,27 @@ async fn public_readiness_combines_scheduler_and_worker_inventory() {
 }
 
 #[tokio::test]
+async fn public_readiness_ignores_idle_evidence_from_before_worker_reconnect() {
+    let (db, cache) = tokio::join!(TestDb::start(), TestRedis::start());
+    let api = Api::new(
+        &ui_session::config(),
+        db.db().pool().clone(),
+        Some(cache.redis().clone()),
+        backend::sources(&db),
+    )
+    .expect("assemble API with the cache");
+    let router = architecture_readiness::configure_reconnect(api, db.db(), cache.redis())
+        .await
+        .router();
+    architecture_readiness::assert_reconnect_readiness(
+        &inventory(&router, Request::get(COMPONENTS)).await,
+    );
+    drop(router);
+    cache.close().await;
+    db.close().await;
+}
+
+#[tokio::test]
 async fn worker_inventory_uses_registration_order_and_handles_cache_or_registry_loss() {
     let (db, cache) = tokio::join!(TestDb::start(), TestRedis::start());
     let signer = status_server(ResponseTemplate::new(200).set_body_json(json!({
