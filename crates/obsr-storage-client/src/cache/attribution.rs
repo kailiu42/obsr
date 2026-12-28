@@ -1,8 +1,10 @@
-//! Streaming validation of the Yocto planner's diff archive format.
+//! Streaming validation and write-side sizing of Yocto attribution archives.
 
 use std::io::{self, ErrorKind, Read};
 
 use tar::{EntryType, Header};
+
+use super::AttributionKind;
 
 const BLOCK: usize = 512;
 const TERMINATOR_BYTES: usize = 2 * BLOCK;
@@ -12,12 +14,132 @@ const LONG_NAME_FILE: &[u8] = b"sigdata-file";
 /// Limits on the uncompressed archive and the regular files it contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffArchiveLimits {
-    /// Maximum number of diff files (not counting GNU name records).
+    /// Maximum number of files (not counting GNU name records).
     pub max_entries: usize,
-    /// Maximum size of an individual diff, excluding tar padding.
+    /// Maximum size of an individual file, excluding tar padding.
     pub max_file_bytes: usize,
     /// Maximum size of the archive, including headers, padding and terminators.
     pub max_archive_bytes: usize,
+}
+
+/// Why an attribution archive could not be read or sized.
+#[derive(Debug, thiserror::Error)]
+pub enum ArchiveError {
+    /// The regular-file count has reached the configured limit.
+    #[error("too many attribution files")]
+    TooManyEntries,
+    /// A single file exceeds the configured limit.
+    #[error("attribution file exceeds size limit")]
+    FileTooLarge,
+    /// The archive, including tar overhead, exceeds the configured limit.
+    #[error("attribution archive exceeds size limit")]
+    ArchiveTooLarge,
+    /// Invalid archive structure, metadata, or path.
+    #[error("{0}")]
+    Format(#[source] io::Error),
+    /// An error reading the input or returned by the visitor, including EOF
+    /// before the announced data or required tar blocks are complete.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Canonical tar encoding of a validated attribution path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathEncoding {
+    /// One regular USTAR header.
+    Ustar,
+    /// A GNU long-name record and its data block before the USTAR header.
+    GnuLongName,
+}
+
+/// Uncompressed tar byte and entry budget for one attribution archive.
+///
+/// This accounts for bytes and validates individual paths; the writer is
+/// responsible for ordering entries and emitting the selected encoding.
+#[derive(Debug)]
+pub struct ArchiveBudget {
+    kind: AttributionKind,
+    limits: DiffArchiveLimits,
+    bytes: usize,
+    count: usize,
+}
+
+impl ArchiveBudget {
+    /// Reserve space for the two terminating zero blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchiveError::ArchiveTooLarge`] if the end blocks do not fit.
+    pub fn new(kind: AttributionKind, limits: DiffArchiveLimits) -> Result<Self, ArchiveError> {
+        if limits.max_archive_bytes < TERMINATOR_BYTES {
+            return Err(ArchiveError::ArchiveTooLarge);
+        }
+        Ok(Self {
+            kind,
+            limits,
+            bytes: TERMINATOR_BYTES,
+            count: 0,
+        })
+    }
+
+    /// Validate the path and reserve one entry before reading or writing its body.
+    ///
+    /// # Errors
+    ///
+    /// An invalid path or any exceeded limit leaves the budget unchanged.
+    pub fn reserve_entry(
+        &mut self,
+        unit: &str,
+        filename: &str,
+        size: u64,
+    ) -> Result<PathEncoding, ArchiveError> {
+        validate_path(self.kind, unit, filename)?;
+        let encoding = if ustar_path(unit, filename) {
+            PathEncoding::Ustar
+        } else {
+            PathEncoding::GnuLongName
+        };
+        let with_metadata = self.check_metadata(encoding)?;
+        self.reserve_body(with_metadata, size)?;
+        Ok(encoding)
+    }
+
+    /// Total reserved bytes, including the two terminating zero blocks.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn check_metadata(&self, encoding: PathEncoding) -> Result<usize, ArchiveError> {
+        if self.count == self.limits.max_entries {
+            return Err(ArchiveError::TooManyEntries);
+        }
+        let overhead = match encoding {
+            PathEncoding::Ustar => BLOCK,
+            PathEncoding::GnuLongName => 3 * BLOCK,
+        };
+        self.add_bytes(self.bytes, overhead)
+    }
+
+    fn reserve_body(&mut self, with_metadata: usize, size: u64) -> Result<usize, ArchiveError> {
+        let file_bytes = usize::try_from(size)
+            .ok()
+            .filter(|&bytes| bytes <= self.limits.max_file_bytes)
+            .ok_or(ArchiveError::FileTooLarge)?;
+        let padded_bytes = file_bytes
+            .checked_next_multiple_of(BLOCK)
+            .ok_or(ArchiveError::ArchiveTooLarge)?;
+        self.bytes = self.add_bytes(with_metadata, padded_bytes)?;
+        self.count += 1;
+        Ok(padded_bytes - file_bytes)
+    }
+
+    fn add_bytes(&self, total: usize, bytes: usize) -> Result<usize, ArchiveError> {
+        total
+            .checked_add(bytes)
+            .filter(|&total| total <= self.limits.max_archive_bytes)
+            .ok_or(ArchiveError::ArchiveTooLarge)
+    }
 }
 
 /// Read a nonempty planner diff archive, visiting each regular file in order.
@@ -32,33 +154,54 @@ pub struct DiffArchiveLimits {
 /// Returns an error for invalid format, exceeded limits, premature EOF, or an
 /// error from the input or visitor.
 pub fn read_diff_archive(
+    reader: impl Read,
+    limits: DiffArchiveLimits,
+    visit: impl FnMut(&str, &str, u64, &mut dyn Read) -> io::Result<()>,
+) -> io::Result<()> {
+    read_archive(reader, AttributionKind::Diff, limits, visit).map_err(|error| match error {
+        ArchiveError::TooManyEntries => invalid("too many diff files"),
+        ArchiveError::FileTooLarge => invalid("diff file exceeds size limit"),
+        ArchiveError::ArchiveTooLarge => invalid("diff archive exceeds size limit"),
+        ArchiveError::Format(error) | ArchiveError::Io(error) => error,
+    })
+}
+
+/// Read a planner attribution archive in strict `(unit, filename)` order.
+///
+/// A sigdata archive may be empty; a diff archive must contain at least one
+/// file. Each visitor call receives the unit, task (with `do_` and without the
+/// suffix), original byte count, and a reader bounded to that file. Unread
+/// data is drained without buffering the file. Treat the result as validated
+/// only after this function returns successfully, including verification of EOF.
+///
+/// # Errors
+///
+/// Returns a typed limit error, a format error, or an error from reading the
+/// input or calling the visitor.
+pub fn read_archive(
     mut reader: impl Read,
+    kind: AttributionKind,
     limits: DiffArchiveLimits,
     mut visit: impl FnMut(&str, &str, u64, &mut dyn Read) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut remaining = limits.max_archive_bytes;
-    charge(&mut remaining, TERMINATOR_BYTES)?;
-    let mut count = 0;
+) -> Result<(), ArchiveError> {
+    let mut budget = ArchiveBudget::new(kind, limits)?;
     let mut previous = String::new();
     let mut block = [0; BLOCK];
     loop {
         reader.read_exact(&mut block)?;
         if all_zero(&block) {
-            if count == 0 {
-                return Err(invalid("empty diff archive"));
+            if kind == AttributionKind::Diff && budget.count == 0 {
+                return Err(format_error("empty diff archive"));
             }
             return finish(&mut reader, &mut block);
         }
-        if count == limits.max_entries {
-            return Err(invalid("too many diff files"));
-        }
-        charge(&mut remaining, BLOCK)?;
+        let mut with_metadata = budget.check_metadata(PathEncoding::Ustar)?;
 
         let mut header = checked_header(&block)?;
         let mut name_block = [0; BLOCK];
         let long_name = if header.entry_type() == EntryType::new(b'L') {
             // The marker and its one padded data block precede the file header.
-            charge(&mut remaining, 2 * BLOCK)?;
+            with_metadata = budget.check_metadata(PathEncoding::GnuLongName)?;
             let name = read_long_name(&mut reader, header, &mut name_block)?;
             reader.read_exact(&mut block)?;
             header = checked_header(&block)?;
@@ -69,7 +212,9 @@ pub fn read_diff_archive(
         let Some(ustar) = header.as_ustar().filter(|_| {
             header.entry_type() == EntryType::Regular && header.link_name_bytes().is_none()
         }) else {
-            return Err(invalid("diff archive requires regular USTAR files"));
+            return Err(format_error(
+                "attribution archive requires regular USTAR files",
+            ));
         };
 
         // Borrow the two fields separately to avoid joining the USTAR path.
@@ -77,36 +222,25 @@ pub fn read_diff_archive(
         let name = tar_field(&ustar.name);
         let (unit, filename) = match long_name {
             Some(path) if prefix.is_empty() && name == LONG_NAME_FILE => split_path(path)?,
-            Some(_) => return Err(invalid("invalid diff long-name file")),
+            Some(_) => return Err(format_error("invalid attribution long-name file")),
             None if prefix.is_empty() => split_path(name)?,
             None => (path_str(prefix)?, path_str(name)?),
         };
-        if !unit_name(unit) {
-            return Err(invalid("invalid diff unit"));
-        }
-        let task = task_name(filename).ok_or_else(|| invalid("invalid diff task"))?;
-        if long_name.is_some() == (unit.len() <= 155 && filename.len() <= 100) {
-            return Err(invalid("noncanonical diff path encoding"));
+        let task = validate_path(kind, unit, filename)?;
+        if long_name.is_some() == ustar_path(unit, filename) {
+            return Err(format_error("noncanonical attribution path encoding"));
         }
         // The writer sorts directories and then files, not joined paths.
         if previous.split_once('/') >= Some((unit, filename)) {
-            return Err(invalid("duplicate or unordered diff file"));
+            return Err(format_error("duplicate or unordered attribution file"));
         }
         previous.clear();
         previous.push_str(unit);
         previous.push('/');
         previous.push_str(filename);
 
-        let size = header.size()?;
-        let file_bytes = usize::try_from(size)
-            .ok()
-            .filter(|&bytes| bytes <= limits.max_file_bytes)
-            .ok_or_else(|| invalid("diff file exceeds size limit"))?;
-        let padded_bytes = file_bytes
-            .checked_next_multiple_of(BLOCK)
-            .ok_or_else(|| invalid("diff archive exceeds size limit"))?;
-        charge(&mut remaining, padded_bytes)?;
-        count += 1;
+        let size = header.size().map_err(ArchiveError::Format)?;
+        let padding_bytes = budget.reserve_body(with_metadata, size)?;
 
         let mut data = (&mut reader).take(size);
         visit(unit, task, size, &mut data)?;
@@ -114,18 +248,22 @@ pub fn read_diff_archive(
         if data.limit() != 0 {
             return Err(io::Error::new(
                 ErrorKind::UnexpectedEof,
-                "truncated diff file",
-            ));
+                match kind {
+                    AttributionKind::Diff => "truncated diff file",
+                    AttributionKind::Sigdata => "truncated sigdata file",
+                },
+            )
+            .into());
         }
-        let padding = &mut block[..padded_bytes - file_bytes];
+        let padding = &mut block[..padding_bytes];
         reader.read_exact(padding)?;
         if !all_zero(padding) {
-            return Err(invalid("nonzero diff file padding"));
+            return Err(format_error("nonzero attribution file padding"));
         }
     }
 }
 
-fn checked_header(block: &[u8; BLOCK]) -> io::Result<&Header> {
+fn checked_header(block: &[u8; BLOCK]) -> Result<&Header, ArchiveError> {
     let header = Header::from_byte_slice(block);
     let checksum = block[..148]
         .iter()
@@ -133,8 +271,8 @@ fn checked_header(block: &[u8; BLOCK]) -> io::Result<&Header> {
         .map(|&byte| u32::from(byte))
         .sum::<u32>()
         + 8 * u32::from(b' ');
-    if header.cksum()? != checksum {
-        return Err(invalid("invalid diff header checksum"));
+    if header.cksum().map_err(ArchiveError::Format)? != checksum {
+        return Err(format_error("invalid attribution header checksum"));
     }
     Ok(header)
 }
@@ -143,18 +281,20 @@ fn read_long_name<'a>(
     reader: &mut impl Read,
     header: &Header,
     block: &'a mut [u8; BLOCK],
-) -> io::Result<&'a [u8]> {
+) -> Result<&'a [u8], ArchiveError> {
     if header.as_gnu().is_none() || header.path_bytes().as_ref() != LONG_NAME_RECORD {
-        return Err(invalid("invalid diff long-name marker"));
+        return Err(format_error("invalid attribution long-name marker"));
     }
-    let size = header.size()?;
+    let size = header.size().map_err(ArchiveError::Format)?;
     if !(2..=BLOCK as u64).contains(&size) {
-        return Err(invalid("invalid diff long-name size"));
+        return Err(format_error("invalid attribution long-name size"));
     }
     reader.read_exact(block)?;
     let (name, padding) = block.split_at(size as usize - 1);
     if !all_zero(padding) {
-        return Err(invalid("invalid diff long-name terminator or padding"));
+        return Err(format_error(
+            "invalid attribution long-name terminator or padding",
+        ));
     }
     Ok(name)
 }
@@ -163,17 +303,30 @@ fn tar_field(bytes: &[u8]) -> &[u8] {
     &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
 }
 
-fn path_str(bytes: &[u8]) -> io::Result<&str> {
-    std::str::from_utf8(bytes).map_err(|_| invalid("diff path is not UTF-8"))
+fn path_str(bytes: &[u8]) -> Result<&str, ArchiveError> {
+    std::str::from_utf8(bytes).map_err(|_| format_error("attribution path is not UTF-8"))
 }
 
-fn split_path(bytes: &[u8]) -> io::Result<(&str, &str)> {
+fn split_path(bytes: &[u8]) -> Result<(&str, &str), ArchiveError> {
     path_str(bytes)?
         .split_once('/')
-        .ok_or_else(|| invalid("diff path has no unit directory"))
+        .ok_or_else(|| format_error("attribution path has no unit directory"))
 }
 
-fn unit_name(name: &str) -> bool {
+fn validate_path<'a>(
+    kind: AttributionKind,
+    unit: &str,
+    filename: &'a str,
+) -> Result<&'a str, ArchiveError> {
+    if !unit_name(unit) {
+        return Err(format_error("invalid attribution unit"));
+    }
+    task_name(kind, filename).ok_or_else(|| format_error("invalid attribution task"))
+}
+
+/// Whether a directory name is a valid attribution unit (with optional flavor).
+#[must_use]
+pub fn unit_name(name: &str) -> bool {
     let token = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-');
     let (base, flavor) = name.split_once(':').unwrap_or((name, ""));
     name.len() <= 200
@@ -185,8 +338,13 @@ fn unit_name(name: &str) -> bool {
         && (!name.contains(':') || (!flavor.is_empty() && flavor.bytes().all(token)))
 }
 
-fn task_name(filename: &str) -> Option<&str> {
-    let task = filename.strip_suffix(".diff")?;
+/// Validate the filename and return the task, including `do_` but not the suffix.
+#[must_use]
+pub fn task_name(kind: AttributionKind, filename: &str) -> Option<&str> {
+    let task = filename.strip_suffix(match kind {
+        AttributionKind::Sigdata => ".sigdata",
+        AttributionKind::Diff => ".diff",
+    })?;
     let token = task.strip_prefix("do_")?;
     (filename.len() <= 255
         && !token.is_empty()
@@ -196,17 +354,23 @@ fn task_name(filename: &str) -> Option<&str> {
     .then_some(task)
 }
 
-fn finish(reader: &mut impl Read, block: &mut [u8; BLOCK]) -> io::Result<()> {
+/// Whether a validated unit and filename fit the canonical USTAR path fields.
+#[must_use]
+pub fn ustar_path(unit: &str, filename: &str) -> bool {
+    unit.len() <= 155 && filename.len() <= 100
+}
+
+fn finish(reader: &mut impl Read, block: &mut [u8; BLOCK]) -> Result<(), ArchiveError> {
     reader.read_exact(block)?;
     if !all_zero(block) {
-        return Err(invalid("invalid diff archive terminator"));
+        return Err(format_error("invalid attribution archive terminator"));
     }
     loop {
         match reader.read(&mut block[..1]) {
             Ok(0) => return Ok(()),
-            Ok(_) => return Err(invalid("trailing diff archive bytes")),
+            Ok(_) => return Err(format_error("trailing attribution archive bytes")),
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
 }
@@ -215,11 +379,8 @@ fn all_zero(block: &[u8]) -> bool {
     block.iter().all(|&byte| byte == 0)
 }
 
-fn charge(remaining: &mut usize, bytes: usize) -> io::Result<()> {
-    *remaining = remaining
-        .checked_sub(bytes)
-        .ok_or_else(|| invalid("diff archive exceeds size limit"))?;
-    Ok(())
+fn format_error(message: &'static str) -> ArchiveError {
+    ArchiveError::Format(invalid(message))
 }
 
 fn invalid(message: &'static str) -> io::Error {
