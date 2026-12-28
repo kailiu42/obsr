@@ -1,5 +1,6 @@
 //! Import settlement in PostgreSQL followed by replayable publication on the volume.
 
+pub(crate) mod attempt_logs;
 mod extract;
 pub(crate) mod journal;
 pub(crate) mod recovery;

@@ -8,8 +8,9 @@ use obsr_backend::{
     Backend, BackendErrorKind, BuildResults, ByteRange, ContentRange, Download, LogSelect,
     LogService, RepositoryBinaries, RepositoryUploadOptions, RepositoryVersion, UploadStream,
 };
+use obsr_db::build::jobs::JobAttempt;
 use obsr_db::testing::{TestDb, TestRedis};
-use obsr_model::types::FileName;
+use obsr_model::types::{Attempt, FileName, JobId};
 use obsr_storage_client::ClientError;
 use obsr_storage_client::v1::CpioQuery;
 use reqwest::StatusCode;
@@ -38,6 +39,77 @@ async fn assert_download(download: Download, expected: &[u8], range: Option<Cont
     assert_eq!(download.len, expected.len() as u64);
     assert_eq!(download.content_range, range);
     assert_eq!(body(download).await, expected);
+}
+
+#[tokio::test]
+async fn reads_exact_attempt_log_without_staged_or_latest_fallback() {
+    let (fixture, repo) = start().await;
+    let backend = &fixture.backend;
+    let prpa = &fixture.prpa;
+    let package = &fixture.package;
+    let job = JobAttempt {
+        id: JobId::new(42),
+        attempt: Attempt::new(1),
+    };
+    let staged = JobAttempt {
+        attempt: Attempt::new(2),
+        ..job
+    };
+    let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    repo.put_attempt_log(prpa, package, job, ARCHIVE, modified);
+    repo.put_job_log(staged, b"staged".as_slice(), modified);
+    repo.put_package_log(
+        prpa,
+        package,
+        LogSelect::Last,
+        b"latest".as_slice(),
+        modified,
+    );
+
+    let entry = backend
+        .attempt_log_entry(prpa, package, job)
+        .await
+        .expect("read exact attempt metadata");
+    assert_eq!(entry.len, ARCHIVE.len() as u64);
+    assert_eq!(entry.last_modified, Some(modified));
+
+    let download = backend
+        .attempt_log(prpa, package, job, 1, 3)
+        .await
+        .expect("read exact attempt bytes");
+    assert_download(
+        download,
+        b"rch",
+        Some(ContentRange {
+            start: 1,
+            end: 3,
+            complete_length: entry.len,
+        }),
+    )
+    .await;
+
+    let err = backend
+        .attempt_log(prpa, package, job, 1, entry.len)
+        .await
+        .expect_err("do not clip the requested range");
+    assert_eq!(
+        err.kind(),
+        BackendErrorKind::RangeNotSatisfiable {
+            complete_length: Some(entry.len),
+        }
+    );
+
+    let head_err = backend
+        .attempt_log_entry(prpa, package, staged)
+        .await
+        .expect_err("do not use alternate metadata for an unarchived attempt");
+    let get_err = backend
+        .attempt_log(prpa, package, staged, 1, 3)
+        .await
+        .expect_err("do not serve staged or latest bytes for an unarchived attempt");
+    assert_eq!(head_err.kind(), BackendErrorKind::NotFound);
+    assert_eq!(get_err.kind(), BackendErrorKind::NotFound);
+    fixture.db.close().await;
 }
 
 #[tokio::test]

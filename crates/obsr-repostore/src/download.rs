@@ -1,3 +1,4 @@
+mod attempt_log;
 mod followup;
 mod yocto;
 
@@ -52,6 +53,7 @@ type JobRoute = std::result::Result<Path<(JobId, Attempt)>, PathRejection>;
 
 pub(crate) fn routes() -> Router<RepostoreHandle> {
     Router::new()
+        .merge(attempt_log::routes())
         .merge(yocto::routes())
         .route(REPO_BINARY_PATH, get(package_binary).head(package_binary))
         .route(REPOSITORY_BINARY_PATH, get(full_binary).head(full_binary))

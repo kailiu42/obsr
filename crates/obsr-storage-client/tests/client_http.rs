@@ -45,6 +45,7 @@ const EXPAND_PATH: &str = "/v1/package/home:alice/pkg/expand";
 const TREE_MTIMES_PATH: &str =
     "/v1/package/home:alice/pkg/trees/5d41402abc4b2a76b9719d911017c592/mtimes";
 const BUILD_META_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_meta/pkg:flavor";
+const ATTEMPT_LOG_PATH: &str = "/v1/repo/home:alice/standard/x86_64/pkg:flavor/_log/45/2";
 const WIPE_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_wipe";
 const REPOSITORY_UPLOADS_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_repository-uploads";
 const REPOSITORY_TEST_ETAG: &str =
@@ -730,6 +731,125 @@ async fn conditional_solver_read_uses_repository_placement_and_returns_not_modif
         .expect("conditional repository read");
     assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(response.headers()[OBSR_FULL_GENERATION], "17");
+}
+
+#[tokio::test]
+async fn attempt_log_uses_repository_placement_with_exact_range() {
+    let source = MockServer::start().await;
+    let repository = MockServer::start().await;
+    let fixture = Fixture::new([vec![
+        endpoint(1, &source.uri()),
+        repository_endpoint(&format!("{}/storage/", repository.uri())),
+    ]]);
+    let target = "home:alice/standard/x86_64".parse().expect("build target");
+    let package = "pkg:flavor".parse().expect("multibuild package");
+    let job = JobId::new(45);
+    let attempt = Attempt::new(2);
+    Mock::given(method("HEAD"))
+        .and(path(format!("/storage{ATTEMPT_LOG_PATH}")))
+        .and(header("authorization", "Bearer first-token"))
+        .and(|request: &wiremock::Request| !request.headers.contains_key("range"))
+        .respond_with(ResponseTemplate::new(200).insert_header("content-length", "5"))
+        .expect(1)
+        .mount(&repository)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/storage{ATTEMPT_LOG_PATH}")))
+        .and(header("authorization", "Bearer first-token"))
+        .and(header("range", "bytes=1-2"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 1-2/5")
+                .set_body_bytes(b"el".to_vec()),
+        )
+        .expect(1)
+        .mount(&repository)
+        .await;
+
+    let metadata = fixture
+        .client
+        .head_attempt_log(&target, &package, job, attempt)
+        .await
+        .expect("read exact attempt metadata");
+    assert_eq!(metadata.headers()["content-length"], "5");
+    let log = fixture
+        .client
+        .get_attempt_log(&target, &package, job, attempt, 1, 2)
+        .await
+        .expect("open exact attempt range");
+    assert_eq!(log.bytes().await.expect("read selected bytes"), b"el"[..]);
+}
+
+#[tokio::test]
+async fn attempt_log_rejects_ignored_or_inexact_partial_responses() {
+    let repository = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&repository.uri())]]);
+    let target = "home:alice/standard/x86_64".parse().expect("build target");
+    let package = "pkg:flavor".parse().expect("multibuild package");
+    let job = JobId::new(45);
+    let attempt = Attempt::new(2);
+    for (status, content_range, body) in [
+        (200, None, b"hello".as_slice()),
+        (206, None, b"el"),
+        (206, Some("bytes 1-1/2"), b"e"),
+        (206, Some("bytes 2-3/5"), b"ll"),
+        (206, Some("bytes 1-2/5"), b"e"),
+    ] {
+        let mut response = ResponseTemplate::new(status).set_body_bytes(body.to_vec());
+        if let Some(value) = content_range {
+            response = response.insert_header("content-range", value);
+        }
+        Mock::given(method("GET"))
+            .and(path(ATTEMPT_LOG_PATH))
+            .and(header("range", "bytes=1-2"))
+            .respond_with(response)
+            .mount(&repository)
+            .await;
+        let error = fixture
+            .client
+            .get_attempt_log(&target, &package, job, attempt, 1, 2)
+            .await
+            .expect_err("reject a response that does not provide the exact range");
+        if status == 200 {
+            assert!(
+                matches!(error, ClientError::Http(ref http) if http.status() == StatusCode::OK),
+                "{error:?}"
+            );
+        } else {
+            assert!(matches!(error, ClientError::InvalidAttemptLogResponse));
+        }
+        repository.reset().await;
+    }
+}
+
+#[tokio::test]
+async fn attempt_log_rejects_invalid_bounds_before_sending() {
+    let repository = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&repository.uri())]]);
+    let target = "home:alice/standard/x86_64".parse().expect("build target");
+    let package = "pkg:flavor".parse().expect("multibuild package");
+    for (start, end) in [(2, 1), (0, u64::MAX)] {
+        let error = fixture
+            .client
+            .get_attempt_log(
+                &target,
+                &package,
+                JobId::new(45),
+                Attempt::new(2),
+                start,
+                end,
+            )
+            .await
+            .expect_err("reject invalid bounds locally");
+        assert!(matches!(error, ClientError::InvalidAttemptLogRange));
+    }
+    assert!(
+        repository
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

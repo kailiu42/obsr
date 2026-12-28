@@ -24,8 +24,8 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt as _;
 
 use super::super::{
-    ARCH, LeaderElector, PROJECT, PgProjects, ProjectMetaChildren, ProjectMetaSpec, REPO,
-    RepositorySpec, capability, resolve_target,
+    ARCH, JobAttempt, LeaderElector, PROJECT, PgProjects, ProjectMetaChildren, ProjectMetaSpec,
+    REPO, RepositorySpec, attempt_logs, capability, resolve_target,
 };
 use super::{
     A, ARTIFACT, Arc, Attempt, B, BuildOutcome, Composition, Duration, FOO_META, Fixture, JobLease,
@@ -117,6 +117,19 @@ fn unit_route(key: &YoctoDownloadKey) -> String {
 
 fn route(key: &YoctoDownloadKey, resource: &str) -> String {
     format!("{}/{}/{}/{resource}", unit_route(key), key.job, key.attempt,)
+}
+
+fn historical_log_route(key: &YoctoDownloadKey) -> String {
+    attempt_logs::route(
+        key.prpa.project().as_str(),
+        key.prpa.repository().as_str(),
+        key.prpa.arch().as_str(),
+        key.unit.as_str(),
+        JobAttempt {
+            id: key.job,
+            attempt: key.attempt,
+        },
+    )
 }
 
 fn sha(body: &[u8]) -> Sha256 {
@@ -352,6 +365,7 @@ async fn downloads_bind_the_target_full_unit_attempt_and_artifact() -> anyhow::R
         "same repository on another architecture",
     )
     .await;
+    attempt_logs::assert_absent(&fixture.repo, &historical_log_route(&other_arch)).await;
     assert_artifact(client, &foo, &path, b"main output").await?;
     assert_artifact(client, &native, &native_path, b"native output").await?;
     assert_artifact(client, &alternate, &path, b"main output").await?;
@@ -362,8 +376,11 @@ async fn downloads_bind_the_target_full_unit_attempt_and_artifact() -> anyhow::R
     ] {
         assert_log(client, selected, LogSelect::Last, log).await?;
         assert_log(client, selected, LogSelect::LastSucceeded, log).await?;
+        attempt_logs::assert_log(&fixture.repo, &historical_log_route(selected), log).await;
     }
     assert_log(client, &failed, LogSelect::Last, b"bad").await?;
+    // Foo and failed share the same job attempt but have different archived bytes.
+    attempt_logs::assert_log(&fixture.repo, &historical_log_route(&failed), b"bad").await;
     http_error(
         client
             .head_yocto_log(&failed, LogSelect::LastSucceeded)
@@ -381,6 +398,7 @@ async fn downloads_bind_the_target_full_unit_attempt_and_artifact() -> anyhow::R
         key(PROJECT, "foo", native_lease)?,
         wrong_attempt,
     ] {
+        attempt_logs::assert_absent(&fixture.repo, &historical_log_route(&mismatched)).await;
         http_error(
             client
                 .get_yocto_artifact(&mismatched, &path, &sha(b"main output"), None)

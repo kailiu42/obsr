@@ -1,3 +1,4 @@
+mod attempt_logs;
 mod cpio_view;
 mod followup;
 mod full_formats;

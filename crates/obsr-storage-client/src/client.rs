@@ -20,6 +20,7 @@ use sha2::{Digest as _, Sha256 as Sha256Hasher};
 use thiserror::Error;
 use url::Url;
 
+use crate::cache::single_header;
 use crate::routes::{self, RouteError};
 use crate::v1::{
     BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
@@ -90,6 +91,12 @@ pub enum ClientError {
     /// A conditional repository mutation returned no unique, valid version ETag.
     #[error("missing or invalid repository upload version ETag")]
     InvalidRepositoryVersion,
+    /// An exact attempt log range is reversed or its inclusive length overflows.
+    #[error("invalid attempt log range")]
+    InvalidAttemptLogRange,
+    /// An exact attempt log response does not describe the requested byte range.
+    #[error("attempt log response does not match the requested byte range")]
+    InvalidAttemptLogResponse,
     /// A JSON request exceeded its protocol limit.
     #[error("storage metadata request is too large")]
     RequestTooLarge,
@@ -935,6 +942,78 @@ impl StorageClient {
             None,
         )
         .await
+    }
+
+    /// Reads metadata for the logfile of one exact imported package attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the exact attempt's log cannot be located or read.
+    pub async fn head_attempt_log(
+        &self,
+        target: &Prpa,
+        package: &MultibuildName,
+        job: JobId,
+        attempt: Attempt,
+    ) -> Result<Response, ClientError> {
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Project(target.project(), ShardKind::Repository),
+                Method::HEAD,
+                |base| routes::attempt_log_url(base, target, package, job, attempt),
+                None,
+                None,
+            )
+            .await?;
+        expect_status(response, &[StatusCode::OK]).await
+    }
+
+    /// Opens exactly the requested inclusive byte range of an imported attempt's logfile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the bounds are invalid or the shard cannot serve the exact range.
+    pub async fn get_attempt_log(
+        &self,
+        target: &Prpa,
+        package: &MultibuildName,
+        job: JobId,
+        attempt: Attempt,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Response, ClientError> {
+        let length = end_inclusive
+            .checked_sub(start)
+            .and_then(|span| span.checked_add(1))
+            .ok_or(ClientError::InvalidAttemptLogRange)?;
+        let range = ByteRange::Inclusive {
+            start,
+            end: end_inclusive,
+        };
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Project(target.project(), ShardKind::Repository),
+                Method::GET,
+                |base| routes::attempt_log_url(base, target, package, job, attempt),
+                Some(range),
+                None,
+            )
+            .await?;
+        let response = expect_status(response, &[StatusCode::PARTIAL_CONTENT]).await?;
+        let headers = response.headers();
+        let range = single_header(headers, header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<ContentRange>().ok());
+        let content_length = single_header(headers, header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        if !matches!(range, Some(ContentRange::Satisfied { start: first, end, .. })
+            if first == start && end == end_inclusive)
+            || content_length != Some(length)
+        {
+            return Err(ClientError::InvalidAttemptLogResponse);
+        }
+        Ok(response)
     }
 
     /// Opens the sealed logfile for an attempt still awaiting signing or import.
