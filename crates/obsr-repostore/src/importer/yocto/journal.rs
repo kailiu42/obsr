@@ -10,6 +10,7 @@ use obsr_model::types::{LeaseId, MultibuildName};
 use obsr_model::yocto::LayerPath;
 use serde::{Deserialize, Serialize};
 
+use crate::importer::attempt_logs;
 use crate::importer::journal::{read_prefix, read_small, write};
 use crate::importer::recovery::job_attempt;
 use crate::state::RepostoreState;
@@ -156,6 +157,11 @@ impl Journal {
             let name = &package.name;
             let staged_log = self.log(name)?;
             let view = RepoLayout::package(id, arch, name)?;
+            // Failure and retention replace the current log without exchanging
+            // its package tree, which can still contain an ordinary attempt.
+            if matches!(package.action, Action::Failure | Action::Retain) {
+                attempt_logs::clear_current(volume, &view).await?;
+            }
             match package.action {
                 Action::Success => {
                     self.install_view(volume, name, &view, &marker).await?;

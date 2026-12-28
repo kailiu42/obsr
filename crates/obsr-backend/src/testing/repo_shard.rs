@@ -25,16 +25,16 @@ use obsr_model::types::{
     Arch, Attempt, FileName, JobId, MultibuildName, ProjectName, Prp, Prpa, RepoName, Sha256,
 };
 use obsr_storage_client::routes::{
-    JOB_LOG_PATH, PACKAGE_CPIO_PATH, PACKAGE_LOG_PATH, PUBLISHED_PATH, PUBLISHED_ROOT,
-    REPO_BINARY_PATH, REPOSITORY_BINARY_PATH, REPOSITORY_CPIO_PATH, REPOSITORY_UPLOAD_PATH,
-    REPOSITORY_UPLOADS_PATH,
+    ATTEMPT_LOG_PATH, JOB_LOG_PATH, PACKAGE_CPIO_PATH, PACKAGE_LOG_PATH, PUBLISHED_PATH,
+    PUBLISHED_ROOT, REPO_BINARY_PATH, REPOSITORY_BINARY_PATH, REPOSITORY_CPIO_PATH,
+    REPOSITORY_UPLOAD_PATH, REPOSITORY_UPLOADS_PATH,
 };
 use obsr_storage_client::server::auth::AuthError;
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
 use obsr_storage_client::v1::{
-    CpioQuery, LogSelect as StorageLogSelect, OBSR_BINARY_NAME, PublishedListEntry,
-    RepositoryChange, RepositoryUpload, RepositoryUploadSet, RepositoryVersion, encode_binary_name,
-    repository_upload_fingerprint,
+    ByteRange, ContentRange, CpioQuery, LogSelect as StorageLogSelect, OBSR_BINARY_NAME,
+    PublishedListEntry, RepositoryChange, RepositoryUpload, RepositoryUploadSet, RepositoryVersion,
+    encode_binary_name, repository_upload_fingerprint,
 };
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -172,6 +172,7 @@ impl TestRepoShard {
         });
         let app = Router::new()
             .route(PACKAGE_LOG_PATH, get(package_log).head(package_log))
+            .route(ATTEMPT_LOG_PATH, get(attempt_log).head(attempt_log))
             .route(JOB_LOG_PATH, get(job_log).head(job_log))
             .route(PUBLISHED_ROOT, get(published))
             .route(PUBLISHED_PATH, get(published))
@@ -239,6 +240,25 @@ impl TestRepoShard {
     /// Removes one selected package log so subsequent requests for it return 404.
     pub fn remove_package_log(&self, prpa: &Prpa, package: &MultibuildName, which: LogSelect) {
         self.remove(&Key::package_log(prpa.clone(), package.clone(), which));
+    }
+
+    /// Sets the archived log for an exact package attempt, separately from staged and latest logs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `modified` cannot be represented as an HTTP date.
+    pub fn put_attempt_log(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        job: JobAttempt,
+        bytes: impl Into<Bytes>,
+        modified: SystemTime,
+    ) {
+        self.put(
+            Key::AttemptLog(prpa.clone(), package.clone(), job),
+            Blob::new(bytes.into(), Some(modified)),
+        );
     }
 
     /// Sets or replaces a staged log for a job attempt.
@@ -376,6 +396,7 @@ impl Drop for TestRepoShard {
 enum Key {
     PackageLog(Prpa, MultibuildName),
     SuccessfulPackageLog(Prpa, MultibuildName),
+    AttemptLog(Prpa, MultibuildName, JobAttempt),
     JobLog(JobAttempt),
     PackageBinary(Prpa, MultibuildName, FileName),
     RepositoryBinary(Prpa, FileName),
@@ -454,6 +475,7 @@ async fn authorize(request: Request, next: Next) -> Result<Response, AuthError> 
 
 type CheckedPath<T> = Result<Path<T>, PathRejection>;
 type PackagePath = (ProjectName, RepoName, Arch, MultibuildName);
+type AttemptLogPath = (ProjectName, RepoName, Arch, MultibuildName, JobId, Attempt);
 type BinaryPath = (ProjectName, RepoName, Arch, MultibuildName, FileName);
 type RepositoryPath = (ProjectName, RepoName, Arch);
 type RepositoryBinaryPath = (ProjectName, RepoName, Arch, FileName);
@@ -484,6 +506,25 @@ async fn package_log(
         StorageLogSelect::LastSucceeded => LogSelect::LastSucceeded,
     };
     let key = Key::package_log(Prpa::new(project, repo, arch), package, which);
+    read(&data, &key, method, &headers)
+}
+
+async fn attempt_log(
+    State(data): State<Arc<ShardData>>,
+    path: CheckedPath<AttemptLogPath>,
+    method: Method,
+    mut headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let Path((project, repo, arch, package, id, attempt)) = path.map_err(invalid_path)?;
+    let key = Key::AttemptLog(
+        Prpa::new(project, repo, arch),
+        package,
+        JobAttempt { id, attempt },
+    );
+    headers.remove(header::IF_RANGE);
+    if method == Method::HEAD {
+        headers.remove(header::RANGE);
+    }
     read(&data, &key, method, &headers)
 }
 
@@ -803,6 +844,9 @@ fn read(
             .lock()
             .expect("repository fixture files lock poisoned");
         if let Some(blob) = files.get(key) {
+            if matches!(key, Key::AttemptLog(..)) && matches!(method, ReadMethod::Get) {
+                return read_attempt_blob(blob, headers);
+            }
             if matches!(key, Key::Published(..))
                 && headers.get(header::IF_NONE_MATCH) == Some(&blob.etag)
             {
@@ -834,6 +878,39 @@ fn read(
         "not_found",
         "repository download not found",
     ))
+}
+
+fn read_attempt_blob(blob: &Blob, headers: &HeaderMap) -> Result<Response, ApiError> {
+    let mut ranges = headers.get_all(header::RANGE).iter();
+    let range = ranges
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<ByteRange>().ok());
+    let Some(ByteRange::Inclusive { start, end }) = range else {
+        return Err(invalid_attempt_range());
+    };
+    if ranges.next().is_some() || end - start == u64::MAX {
+        return Err(invalid_attempt_range());
+    }
+    let complete_length = blob.bytes.len() as u64;
+    if end >= complete_length {
+        let error = ApiError::new(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "range_not_satisfiable",
+            "requested byte range is not satisfiable",
+        );
+        let range = ContentRange::Unsatisfied { complete_length };
+        return Ok(([(header::CONTENT_RANGE, range.to_string())], error).into_response());
+    }
+    read_blob(blob, ReadMethod::Get, headers)
+}
+
+fn invalid_attempt_range() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_range",
+        "expected one inclusive byte range",
+    )
 }
 
 fn read_blob(blob: &Blob, method: ReadMethod, headers: &HeaderMap) -> Result<Response, ApiError> {

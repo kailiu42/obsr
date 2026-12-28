@@ -21,6 +21,7 @@ use crate::headers::lower_hex;
 use crate::signing::{pesign_marker, verify_bound_key};
 use crate::state::RepostoreState;
 
+use super::attempt_logs::{self, Slot};
 use super::extract::{self, GENERATED, InvalidResult, LOG, META, stage_file};
 
 const JOB_MARKER: &str = ".job";
@@ -216,6 +217,7 @@ impl Journal {
         } else {
             match volume.snapshot_tree(&existing, &view).await {
                 Ok(()) => {
+                    attempt_logs::clear_current(volume, &view).await?;
                     inherit_success_marker(volume, tx, target, package, &success_marker).await?;
                 }
                 Err(StoreError::NotFound) => volume.ensure_tree(&view).await?,
@@ -243,6 +245,13 @@ impl Journal {
             stage_file(volume, self.job, &name.name, &logfile).await?;
         } else {
             write(volume, &logfile, b"").await?;
+        }
+        if let Some(log) = names.get(LOG) {
+            let slot = match archive {
+                Archive::Success => Slot::Success,
+                Archive::Failure | Archive::Unchanged => Slot::Current,
+            };
+            attempt_logs::record(volume, &view, slot, self.job, &log.name).await?;
         }
         write(volume, &view.join(JOB_MARKER)?, marker.as_bytes()).await?;
 

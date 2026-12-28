@@ -141,6 +141,9 @@ pub const WIPE_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_wipe";
 pub const CONDITIONAL_WIPE_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_wipe-guarded";
 /// Service-facing archived package logfile.
 pub const PACKAGE_LOG_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/_log";
+/// Service-facing logfile archived from one exact imported package attempt.
+pub const ATTEMPT_LOG_PATH: &str =
+    "/v1/repo/{project}/{repo}/{arch}/{package}/_log/{job}/{attempt}";
 /// Service-facing logfile staged by a committed job attempt.
 pub const JOB_LOG_PATH: &str = "/v1/jobs/{job}/{attempt}/_log";
 /// Service-facing identity of a Yocto unit's currently published success.
@@ -880,6 +883,30 @@ pub fn package_log_url(
     url.query_pairs_mut()
         .append_pair("which", log_select_value(which));
     Ok(url)
+}
+
+/// Builds the service URL for a package logfile from the exact imported attempt.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn attempt_log_url(
+    base: &Url,
+    target: &Prpa,
+    package: &MultibuildName,
+    job: JobId,
+    attempt: Attempt,
+) -> Result<Url, RouteError> {
+    repo_url(
+        base,
+        target,
+        [
+            package.as_str(),
+            "_log",
+            &job.to_string(),
+            &attempt.to_string(),
+        ],
+    )
 }
 
 /// Builds the service URL for one committed job attempt's staged logfile.

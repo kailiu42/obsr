@@ -103,6 +103,32 @@ pub trait LogService: Send + Sync {
         package: &MultibuildName,
         which: LogSelect,
     ) -> impl Future<Output = Result<LogEntry, BackendError>> + Send;
+
+    /// Reads imported log metadata for exactly the requested attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the exact attempt's archived log is missing or storage fails.
+    fn attempt_log_entry(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        job: JobAttempt,
+    ) -> impl Future<Output = Result<LogEntry, BackendError>> + Send;
+
+    /// Opens exactly the selected inclusive byte range of an imported attempt's log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the exact attempt or range is unavailable, or storage fails.
+    fn attempt_log(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        job: JobAttempt,
+        start: u64,
+        end_inclusive: u64,
+    ) -> impl Future<Output = Result<Download, BackendError>> + Send;
 }
 
 impl LogService for Backend {
@@ -153,11 +179,45 @@ impl LogService for Backend {
         which: LogSelect,
     ) -> Result<LogEntry, BackendError> {
         let response = self.read_log(prpa, package, which, ReadLog::Head).await?;
-        Ok(LogEntry {
-            len: content_length(&response)?,
-            last_modified: last_modified(&response)?,
-        })
+        log_entry(&response)
     }
+
+    async fn attempt_log_entry(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        job: JobAttempt,
+    ) -> Result<LogEntry, BackendError> {
+        let response = self
+            .storage
+            .head_attempt_log(prpa, package, job.id, job.attempt)
+            .await
+            .map_err(BackendError::storage)?;
+        log_entry(&response)
+    }
+
+    async fn attempt_log(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        job: JobAttempt,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Download, BackendError> {
+        let response = self
+            .storage
+            .get_attempt_log(prpa, package, job.id, job.attempt, start, end_inclusive)
+            .await
+            .map_err(BackendError::storage)?;
+        Download::from_response(response)
+    }
+}
+
+fn log_entry(response: &Response) -> Result<LogEntry, BackendError> {
+    Ok(LogEntry {
+        len: content_length(response)?,
+        last_modified: last_modified(response)?,
+    })
 }
 
 enum ReadLog {
