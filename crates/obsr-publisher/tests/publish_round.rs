@@ -17,7 +17,7 @@ mod yocto_feed;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use obsr_db::advisory;
 use obsr_db::publish::{PgPublishWithdrawals, PublishState, PublishWithdrawalRepository as _};
 use obsr_db::source::meta::FlagSpec;
@@ -26,7 +26,7 @@ use obsr_model::types::{FlagKind, FlagState, RepoStateCode};
 use obsr_publisher::Publisher;
 use obsr_storage_client::sign::testing::Fault;
 
-use common::{ARM, FIRST, Fixture, RPM1, RPM2, SECOND, X86, verify_metadata};
+use common::{ARM, FIRST, Fixture, PACKAGE, RPM1, RPM2, SECOND, X86, verify_metadata};
 
 #[tokio::test]
 async fn served_empty_tracks_artifacts_without_changing_the_published_state() -> Result<()> {
@@ -177,6 +177,106 @@ async fn different_content_at_the_same_target_keeps_the_served_snapshot() -> Res
     assert_eq!(f.current()?, previous);
     assert_eq!(fs::read(previous.join("tree/noarch").join(FIRST))?, RPM1);
     verify_metadata(&previous.join("tree"))?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn multibuild_source_rpms_publish_main_then_fall_back_on_withdrawal() -> Result<()> {
+    const FLAVOR: &str = "obsr-repostore-fixture:contrib";
+    const NAME: &str = "obsr-repostore-fixture-1-1.src.rpm";
+    const MAIN: &[u8] = include_bytes!("data/main.src.rpm");
+    const CONTRIB: &[u8] = include_bytes!("data/contrib.src.rpm");
+    match std::process::Command::new("createrepo_c")
+        .arg("--version")
+        .output()
+    {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("OBSR_REQUIRE_CREATEREPO_C").is_none() =>
+        {
+            eprintln!("skipping: createrepo_c not found (OBSR_REQUIRE_CREATEREPO_C is unset)");
+            return Ok(());
+        }
+        result => ensure!(
+            result.context("starting createrepo_c")?.status.success(),
+            "createrepo_c --version failed"
+        ),
+    }
+
+    let f = Fixture::start().await?;
+    let publisher = f.with_tool("createrepo_c");
+    let packages: &[common::PackageResults<'_>] =
+        &[(FLAVOR, &[(NAME, CONTRIB)]), (PACKAGE, &[(NAME, MAIN)])];
+    let assert_source = |producer: &str, expected: &[u8]| -> Result<()> {
+        use flate2::read::GzDecoder;
+        use roxmltree::Document;
+        use sha2::{Digest, Sha256};
+        use std::io::Read as _;
+
+        let snapshot = f.current()?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(snapshot.join("manifest.json"))?)?;
+        let groups = manifest["groups"].as_array().context("sealed groups")?;
+        assert_eq!(groups.len(), 1);
+        let path = format!("src/{NAME}");
+        let digest = hex::encode(Sha256::digest(expected));
+        assert_eq!(groups[0]["package"], producer);
+        assert_eq!(groups[0]["primary"]["target"], path);
+        assert_eq!(groups[0]["primary"]["sha256"], digest);
+        let tree = snapshot.join("tree");
+        assert_eq!(fs::read(tree.join(&path))?, expected);
+        verify_metadata(&tree)?;
+
+        let repomd = fs::read_to_string(tree.join("repodata/repomd.xml"))?;
+        let repomd = Document::parse(&repomd)?;
+        let href = repomd
+            .descendants()
+            .find(|n| n.has_tag_name("data") && n.attribute("type") == Some("primary"))
+            .and_then(|n| n.children().find(|n| n.has_tag_name("location")))
+            .and_then(|n| n.attribute("href"))
+            .context("primary metadata location")?;
+        let mut primary = String::new();
+        GzDecoder::new(fs::File::open(tree.join(href))?).read_to_string(&mut primary)?;
+        let primary = Document::parse(&primary)?;
+        let mut entries = primary.descendants().filter(|n| n.has_tag_name("package"));
+        let rpm = entries.next().context("indexed source RPM")?;
+        assert!(
+            entries.next().is_none(),
+            "source RPM was indexed more than once"
+        );
+        let href = rpm
+            .children()
+            .find(|n| n.has_tag_name("location"))
+            .and_then(|n| n.attribute("href"));
+        let checksum = rpm
+            .children()
+            .find(|n| n.has_tag_name("checksum") && n.attribute("type") == Some("sha256"))
+            .and_then(|n| n.text());
+        assert_eq!(href, Some(path.as_str()));
+        assert_eq!(checksum, Some(digest.as_str()));
+        Ok(())
+    };
+    for revision in [1, 2] {
+        f.replace_packages(X86, revision, packages, RepoStateCode::Finished)
+            .await?;
+        publisher.publish(f.id, None).await?;
+        assert_eq!(f.status().await?.state, PublishState::Published);
+        assert_source(PACKAGE, MAIN)?;
+    }
+
+    let before = f.status().await?;
+    let mut tx = f.db().pool().begin().await?;
+    advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
+    PgPublishWithdrawals
+        .withdraw(&mut tx, &f.target(X86)?, Some(&[PACKAGE.parse()?]))
+        .await?;
+    tx.commit().await?;
+    publisher.publish(f.id, Some(before.generation)).await?;
+    let after = f.status().await?;
+    assert_eq!(after.state, PublishState::Published);
+    assert_eq!(after.inputs, before.inputs);
+    assert_source(FLAVOR, CONTRIB)?;
     f.close().await;
     Ok(())
 }
