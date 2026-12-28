@@ -32,7 +32,7 @@ use obsr_db::{
     testing::TestDb,
 };
 use obsr_model::{
-    service::ServiceRunId,
+    service::{ServiceRunId, ServiceSelection},
     types::{Rev, SrcMd5},
     xml::{
         self, ApiStatus, Directory, RevisionList,
@@ -60,6 +60,19 @@ const ACTIVE: &str = r#"<services>
     <param name="file">private-runner-input.txt</param>
     <param name="checksum">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</param>
   </service>
+</services>
+"#;
+const NON_SERVER: &str = r#"<services>
+  <service name="obs_scm" mode="manual">
+    <param name="versionrewrite-pattern">(.*)\+0</param>
+  </service>
+  <service name="tar" mode="buildtime"/>
+  <service name="recompress" mode="buildtime">
+    <param name="file">*.tar</param>
+    <param name="compression">zst</param>
+  </service>
+  <service name="cargo_vendor" mode="disabled"/>
+  <service name="format_spec_file" mode="localonly"/>
 </services>
 "#;
 const PRODUCT: &str = "generated.txt";
@@ -240,6 +253,13 @@ async fn project_service_definition_preserves_bytes_history_and_project_policy()
     put(&api, PROJECT_DEFINITION, ACTIVE)
         .await
         .assert_backend_ok();
+    put(
+        &api,
+        PROJECT_DEFINITION,
+        r#"<services><service name="obs_scm" mode="manual"/></services>"#,
+    )
+    .await
+    .assert_error(StatusCode::BAD_REQUEST, "unsupported");
     let current = get(&api, PROJECT_DEFINITION).await;
     current.assert_status(StatusCode::OK);
     assert_eq!(current.text(), ACTIVE);
@@ -290,6 +310,61 @@ async fn project_service_definition_preserves_bytes_history_and_project_policy()
 }
 
 #[tokio::test]
+async fn non_server_services_and_spec_survive_direct_put_and_commitfilelist() {
+    const SPEC: &str = "Name: demo\nVersion: 1\nRelease: 0\n";
+    let api = fixture().await;
+    let spec_path = format!("{PACKAGE}/demo.spec");
+    put(&api, &spec_path, SPEC)
+        .await
+        .assert_backend_wire_xml(StatusCode::OK);
+    put(&api, DEFINITION, NON_SERVER)
+        .await
+        .assert_backend_wire_xml(StatusCode::OK);
+    let committed = get(&api, DEFINITION).await;
+    committed.assert_status(StatusCode::OK);
+    assert_eq!(committed.text(), NON_SERVER);
+    no_tasks(&api).await;
+
+    let command = format!("{PACKAGE}?cmd=commitfilelist");
+    for selector in ["upload", "repository"] {
+        let xml = format!("{NON_SERVER}<!-- staged via {selector} -->\n");
+        let list = format!(
+            r#"<directory><entry name="_service" md5="{}"/><entry name="demo.spec" md5="{}"/></directory>"#,
+            md5(&xml),
+            md5(SPEC),
+        );
+        let before = history(&api).await;
+        let missing = directory(&post(&api, &command, ALICE, list.clone()).await);
+        assert_eq!(missing.error.as_deref(), Some("missing"));
+        assert!(matches!(
+            missing.items.as_slice(),
+            [DirectoryItem::Entry(entry)] if entry.name.as_deref() == Some("_service")
+        ));
+        put(&api, &format!("{DEFINITION}?rev={selector}"), xml.clone())
+            .await
+            .assert_backend_wire_xml(StatusCode::OK);
+        assert_eq!(history(&api).await, before);
+        no_tasks(&api).await;
+
+        let committed = directory(&post(&api, &command, ALICE, list).await);
+        assert_eq!(committed.error, None);
+        let stored = get(&api, DEFINITION).await;
+        stored.assert_status(StatusCode::OK);
+        assert_eq!(stored.text(), xml);
+        let spec = get(&api, &spec_path).await;
+        spec.assert_status(StatusCode::OK);
+        assert_eq!(spec.text(), SPEC);
+        post(&api, RUN, ALICE, "").await.assert_error_summary(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no source service defined!",
+        );
+        no_tasks(&api).await;
+    }
+    api.close().await;
+}
+
+#[tokio::test]
 async fn xml_uploads_validate_before_staging_and_missing_negotiation_does_not_queue() {
     let api = fixture().await;
     post(&api, WAIT, BOB, "").await.assert_backend_ok();
@@ -307,13 +382,25 @@ async fn xml_uploads_validate_before_staging_and_missing_negotiation_does_not_qu
         )
         .await
         .assert_error(StatusCode::BAD_REQUEST, "validation_failed");
-        put(
-            &api,
-            &path,
-            r#"<services><service name="obs_scm"/></services>"#,
-        )
-        .await
-        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+        put(&api, &path, "<services><service")
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "validation_failed");
+        for mode in ["", r#" mode="trylocal""#, r#" mode="serveronly""#] {
+            put(
+                &api,
+                &path,
+                format!(r#"<services><service name="obs_scm"{mode}/></services>"#),
+            )
+            .await
+            .assert_error_summary(
+                StatusCode::BAD_REQUEST,
+                "unsupported",
+                "Unsupported source service program",
+            );
+        }
+        api.call(Method::PUT, &path, Some(BOB), NON_SERVER)
+            .await
+            .assert_error(StatusCode::FORBIDDEN, "put_file_no_permission");
     }
     for path in [DEFINITION, PROJECT_DEFINITION] {
         put(&api, path, Bytes::from(vec![b' '; XML_BODY_LIMIT + 1]))
@@ -321,7 +408,15 @@ async fn xml_uploads_validate_before_staging_and_missing_negotiation_does_not_qu
             .assert_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
     }
 
-    let list = file_list("_service", ACTIVE);
+    let active = ACTIVE.trim_start_matches("<services>\n");
+    let mixed = NON_SERVER.replace(
+        "</services>",
+        &format!(
+            r#"  <service name="set_version" mode="trylocal"><param name="version">1</param></service>
+{active}"#,
+        ),
+    );
+    let list = file_list("_service", &mixed);
     let command = format!("{PACKAGE}?cmd=commitfilelist");
     let missing = directory(&post(&api, &command, ALICE, list.clone()).await);
     assert_eq!(missing.error.as_deref(), Some("missing"));
@@ -332,7 +427,7 @@ async fn xml_uploads_validate_before_staging_and_missing_negotiation_does_not_qu
     no_tasks(&api).await;
     assert!(history(&api).await.revisions.is_empty());
 
-    put(&api, &format!("{DEFINITION}?rev=repository"), ACTIVE)
+    put(&api, &format!("{DEFINITION}?rev=repository"), mixed.clone())
         .await
         .assert_backend_wire_xml(StatusCode::OK);
     no_tasks(&api).await;
@@ -340,7 +435,7 @@ async fn xml_uploads_validate_before_staging_and_missing_negotiation_does_not_qu
     assert_eq!(staged.srcmd5, Some(DirectorySource::Upload));
     let uploaded = get(&api, &format!("{DEFINITION}?rev=upload")).await;
     uploaded.assert_status(StatusCode::OK);
-    assert_eq!(uploaded.text(), ACTIVE);
+    assert_eq!(uploaded.text(), mixed);
     assert!(history(&api).await.revisions.is_empty());
     no_tasks(&api).await;
 
@@ -350,7 +445,12 @@ async fn xml_uploads_validate_before_staging_and_missing_negotiation_does_not_qu
     let (_, run) = claim(&api).await;
     assert_eq!(run.rev.get(), 1);
     assert_eq!(run.actor.as_str(), "alice");
-    assert_eq!(run.plan.steps()[0].name.as_str(), "verify_file");
+    assert!(
+        run.plan
+            .selected(ServiceSelection::Server)
+            .map(|step| step.name.as_str())
+            .eq(["set_version", "verify_file"])
+    );
     api.close().await;
 }
 
