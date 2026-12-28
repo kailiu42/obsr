@@ -14,9 +14,12 @@ const MODE_XML: &str = include_str!("../../../tests/fixtures/p2-source/modes-osc
 const MODE_BASELINE: &str = include_str!("../../../tests/fixtures/p2-source/modes-osc.json");
 const ARCHIVE: &[u8] =
     include_bytes!("../../../scenarios/p2-source/data/services/service-input.tar");
+const ARCHIVE_NAME: &str = "service-input.tar";
 const PAYLOAD: &[u8] = b"The source-service chain preserves these bytes.\n";
 const GENERATED: &str = "_service:extract_file:payload.txt";
 const SPEC: &str = "probe.spec";
+const UNKNOWN_LOCAL: &str = "obsr_compat_missing_localonly";
+const EMPTY_DEFINITION: &str = "<services/>\n";
 const PROBE: &str = "#!/bin/sh\nset -eu\ntest \"$#\" -eq 2 && test \"$1\" = '--outdir' || exit 1\n\
      name=${0##*/}\nprintf '%s\\n' \"$name\" > \"$2/$name.txt\"\n";
 const EXTRACT: &str =
@@ -54,6 +57,25 @@ fn set_version(file: &str, mode: Option<&str>) -> String {
     step("set_version", mode, &params)
 }
 
+fn mixed_definition(active: &str) -> String {
+    let mut definition = format!("<services>\n  {active}\n");
+    for (name, mode) in [
+        ("obsr_compat_missing_manual", "manual"),
+        ("obsr_compat_missing_disabled", "disabled"),
+        ("obsr_compat_missing_buildtime", "buildtime"),
+    ] {
+        definition.push_str("  ");
+        definition.push_str(&step(
+            name,
+            Some(mode),
+            r#"<param name="fixture">keep &amp; preserve</param>"#,
+        ));
+        definition.push('\n');
+    }
+    definition.push_str("</services>\n");
+    definition
+}
+
 fn files(wc: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut files = BTreeMap::new();
     for entry in fs::read_dir(wc)? {
@@ -71,6 +93,62 @@ fn files(wc: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         }
     }
     Ok(files)
+}
+
+fn source_files<'a>(definition: &'a str, spec: &'a str) -> [(&'static str, &'a [u8]); 3] {
+    [
+        ("_service", definition.as_bytes()),
+        (SPEC, spec.as_bytes()),
+        (ARCHIVE_NAME, ARCHIVE),
+    ]
+}
+
+fn check_working_files(wc: &Path, expected: &[(&str, &[u8])]) -> Result<()> {
+    let actual = files(wc)?;
+    ensure!(
+        actual.len() == expected.len(),
+        "working copy file set differs"
+    );
+    for &(name, bytes) in expected {
+        ensure!(
+            actual.get(name).map(Vec::as_slice) == Some(bytes),
+            "working copy file {name} is missing or has different bytes"
+        );
+    }
+    Ok(())
+}
+
+async fn check_remote_files(
+    checks: &Checks<'_>,
+    path: &str,
+    query: &str,
+    expected: &[(&str, &[u8])],
+) -> Result<()> {
+    let lane = checks.lane;
+    let raw = lane.get(checks.run, &format!("{path}?{query}")).await?;
+    let doc = document(&raw)?;
+    let entries: Vec<_> = doc
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("entry"))
+        .map(|node| node.attribute("name"))
+        .collect();
+    ensure!(
+        entries.len() == expected.len()
+            && expected
+                .iter()
+                .all(|(name, _)| entries.contains(&Some(*name))),
+        "remote file set differs at {query}"
+    );
+    for &(name, bytes) in expected {
+        ensure!(
+            lane.get(checks.run, &format!("{path}/{name}?{query}"))
+                .await?
+                == bytes,
+            "remote file {name} has different bytes at {query}"
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn matrix(checks: &mut Checks<'_>) -> Result<()> {
@@ -291,28 +369,40 @@ async fn wait_generated(checks: &Checks<'_>, path: &str) -> Result<()> {
     Ok(())
 }
 
+async fn rerun(
+    checks: &mut Checks<'_>,
+    package: &str,
+    path: &str,
+    [rr, wait]: [&str; 2],
+) -> Result<String> {
+    let lane = checks.lane;
+    let before = lane.revision(checks.run, path).await?;
+    checks
+        .command(rr, &lane.home, &["service", "rr", &lane.origin, package])
+        .await?;
+    checks
+        .command(
+            wait,
+            &lane.home,
+            &["service", "wait", &lane.origin, package],
+        )
+        .await?;
+    wait_generated(checks, path).await?;
+    let rerun = lane.revision(checks.run, path).await?;
+    ensure!(
+        next_revision(&before, &rerun)?,
+        "remote rerun did not create the next source revision"
+    );
+    Ok(rerun)
+}
+
 pub(super) async fn remote(checks: &mut Checks<'_>) -> Result<()> {
     let lane = checks.lane;
     let package = "remote-service";
     let (path, _) = fixture(checks, package, false).await?;
     wait_generated(checks, &path).await?;
-    let before = lane.revision(checks.run, &path).await?;
-    checks
-        .command("rr", &lane.home, &["service", "rr", &lane.origin, package])
-        .await?;
-    checks
-        .command(
-            "wait",
-            &lane.home,
-            &["service", "wait", &lane.origin, package],
-        )
-        .await?;
-    wait_generated(checks, &path).await?;
-    let rerun = lane.revision(checks.run, &path).await?;
-    ensure!(
-        next_revision(&before, &rerun)?,
-        "remote rerun did not create the next source revision"
-    );
+
+    let rerun = rerun(checks, package, &path, ["rr", "wait"]).await?;
     checks
         .command(
             "merge",
@@ -363,6 +453,37 @@ pub(super) async fn remote(checks: &mut Checks<'_>) -> Result<()> {
         "merge modified the tracked input archive"
     );
     Ok(())
+}
+
+pub(super) async fn remote_mixed(checks: &mut Checks<'_>) -> Result<()> {
+    let lane = checks.lane;
+    let package = "remote-service-mixed";
+    let path = lane.package(checks.run, package).await?;
+    lane.seed(checks.run, &format!("{path}/{ARCHIVE_NAME}"), ARCHIVE)
+        .await?;
+    let input = spec("1.0", "1");
+    lane.seed(checks.run, &format!("{path}/{SPEC}"), input.clone())
+        .await?;
+    let active = step("extract_file", Some("serveronly"), EXTRACT);
+    let local = step(UNKNOWN_LOCAL, Some("localonly"), "");
+    let definition = mixed_definition(&format!("{active}\n  {local}"));
+    let initial = lane
+        .seed(checks.run, &format!("{path}/_service"), definition.clone())
+        .await?;
+    wait_generated(checks, &path).await?;
+    let rev = rerun(checks, package, &path, ["rr-mixed", "wait-mixed"]).await?;
+
+    let [service, spec, archive] = source_files(&definition, &input);
+    let raw = [service, spec, archive];
+    check_remote_files(checks, &path, &format!("rev={initial}"), &raw).await?;
+    check_remote_files(checks, &path, &format!("rev={rev}"), &raw).await?;
+    check_remote_files(
+        checks,
+        &path,
+        &format!("rev={rev}&expand=1"),
+        &[service, spec, archive, (GENERATED, PAYLOAD)],
+    )
+    .await
 }
 
 pub(super) async fn checkout_update(checks: &mut Checks<'_>) -> Result<()> {
@@ -449,61 +570,89 @@ pub(super) async fn checkout_update(checks: &mut Checks<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn commit(checks: &mut Checks<'_>) -> Result<()> {
+async fn commit_case(
+    checks: &mut Checks<'_>,
+    label: &str,
+    definition: &str,
+    skip_local: bool,
+    unknown_local: bool,
+) -> Result<()> {
     let lane = checks.lane;
-    let package = "commit-service";
-    let path = lane.package(checks.run, package).await?;
-    lane.seed(checks.run, &format!("{path}/{SPEC}"), spec("1.0", "1"))
+    let path = lane.package(checks.run, label).await?;
+    lane.seed(checks.run, &format!("{path}/{ARCHIVE_NAME}"), ARCHIVE)
+        .await?;
+    let original = spec("1.0", "1");
+    lane.seed(checks.run, &format!("{path}/{SPEC}"), original.clone())
         .await?;
     let initial = lane
-        .seed(
-            checks.run,
-            &format!("{path}/_service"),
-            format!(
-                "<services>{}</services>",
-                set_version(SPEC, Some("localonly"))
-            ),
-        )
+        .seed(checks.run, &format!("{path}/_service"), EMPTY_DEFINITION)
         .await?;
-    let wc = checks.checkout("commit-co", package, &[]).await?;
-    fs::write(wc.join(SPEC), spec("1.1", "1"))?;
-    checks
-        .command(
-            "ci-noservice",
-            &wc,
-            &["ci", "--noservice", "-m", "Skip local service"],
-        )
-        .await?;
-    let skipped = lane.revision(checks.run, &path).await?;
+    let wc = checks.checkout(&format!("{label}-co"), label, &[]).await?;
     ensure!(
-        next_revision(&initial, &skipped)? && wc_revision(&wc)? == skipped,
-        "--noservice did not commit to the next revision"
+        wc_revision(&wc)? == initial,
+        "checkout did not start at the seeded revision"
     );
-    ensure!(
-        lane.get(checks.run, &format!("{path}/{SPEC}?rev={skipped}"))
-            .await?
-            == spec("1.1", "1").as_bytes(),
-        "--noservice unexpectedly ran local service"
-    );
-    fs::write(wc.join(SPEC), spec("1.2", "1"))?;
+    let original_files = source_files(EMPTY_DEFINITION, &original);
+    check_working_files(&wc, &original_files)?;
+
+    let edited = spec("1.1", "1");
+    fs::write(wc.join(SPEC), &edited)?;
+    fs::write(wc.join("_service"), definition)?;
+    let args: &[_] = if skip_local {
+        &["ci", "--noservice", "-m", "Skip local service"]
+    } else {
+        &["ci", "-m", "Run local service"]
+    };
+    let reject = unknown_local && !skip_local;
+    let expected = if reject {
+        Expected::UnknownLocalService(UNKNOWN_LOCAL)
+    } else {
+        Expected::Success
+    };
+    let history_path = format!("{path}/_history");
+    let history = if reject {
+        Some(lane.get(checks.run, &history_path).await?)
+    } else {
+        None
+    };
     checks
-        .command("ci-ordinary", &wc, &["ci", "-m", "Run local service"])
+        .invoke(label, &wc, args, View::Exact, expected, None)
         .await?;
+
     let committed = lane.revision(checks.run, &path).await?;
+    if let Some(history) = history {
+        ensure!(
+            initial == committed && wc_revision(&wc)? == initial,
+            "rejected local service changed the working or remote revision"
+        );
+        ensure!(
+            lane.get(checks.run, &history_path).await? == history,
+            "rejected local service changed remote history"
+        );
+        check_working_files(&wc, &source_files(definition, &edited))?;
+        return check_remote_files(checks, &path, &format!("rev={initial}"), &original_files).await;
+    }
+
     ensure!(
-        next_revision(&skipped, &committed)? && wc_revision(&wc)? == committed,
-        "ordinary commit did not advance to the next revision"
+        next_revision(&initial, &committed)? && wc_revision(&wc)? == committed,
+        "commit did not advance working and remote revisions exactly once"
     );
-    let expected = spec("2.0", "0");
-    ensure!(
-        lane.get(checks.run, &format!("{path}/{SPEC}?rev={committed}"))
-            .await?
-            == expected.as_bytes(),
-        "ordinary commit did not publish local service output"
-    );
-    ensure!(
-        fs::read(wc.join(SPEC))? == expected.as_bytes(),
-        "ordinary commit left different local and remote source bytes"
-    );
-    Ok(())
+    let expected_spec = if skip_local { edited } else { spec("2.0", "0") };
+    let expected_files = source_files(definition, &expected_spec);
+    check_working_files(&wc, &expected_files)?;
+    check_remote_files(checks, &path, &format!("rev={committed}"), &expected_files).await
+}
+
+pub(super) async fn commit(checks: &mut Checks<'_>) {
+    let known = mixed_definition(&set_version(SPEC, Some("localonly")));
+    let unknown = mixed_definition(&step(UNKNOWN_LOCAL, Some("localonly"), ""));
+    for (label, definition, skip_local, unknown_local) in [
+        ("ci-ordinary", &known, false, false),
+        ("ci-noservice", &known, true, false),
+        ("ci-unknown-local", &unknown, false, true),
+        ("ci-unknown-local-noservice", &unknown, true, true),
+    ] {
+        let result = commit_case(checks, label, definition, skip_local, unknown_local).await;
+        checks.record(label, result);
+    }
 }

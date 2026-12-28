@@ -428,6 +428,16 @@ impl Checks<'_> {
             Expected::Conflict => {
                 exit.is_some_and(|code| code != 0) && check_conflict(&result.stderr)
             }
+            Expected::UnknownLocalService(name) => {
+                let message = if self.lane.client.is_python() {
+                    format!(
+                        "*** Error: Package obs-service-{name} is required for this operation\n"
+                    )
+                } else {
+                    "unsupported source service\n".to_owned()
+                };
+                exit == Some(1) && result.stdout.is_empty() && result.stderr == message.as_bytes()
+            }
         };
         let cause = diagnostic(&result.stdout, &result.stderr);
         let stdout = if result.status.success() {
@@ -435,13 +445,20 @@ impl Checks<'_> {
         } else {
             result.stdout
         };
+        let stderr = if correct && matches!(expected, Expected::UnknownLocalService(_)) {
+            // The pinned clients report different diagnostics for the same
+            // rejection. Compare the outcome only after checking the exact one.
+            b"unknown local source service\n".to_vec()
+        } else {
+            scope(result.stderr, self.lane)
+        };
         let slot = self
             .observed
             .entry(label.to_owned())
             .or_insert_with(|| Observation {
                 exit,
                 stdout: scope(stdout, self.lane),
-                stderr: scope(result.stderr, self.lane),
+                stderr,
             });
         ensure!(correct, "{label}: unexpected exit {exit:?}{cause}");
         Ok(&slot.stdout)
@@ -472,6 +489,7 @@ impl Checks<'_> {
 enum Expected {
     Success,
     Conflict,
+    UnknownLocalService(&'static str),
 }
 
 fn diagnostic(stdout: &[u8], stderr: &[u8]) -> &'static str {
@@ -645,10 +663,11 @@ async fn exercise(
         checks.record("local service mode matrix", result);
         let result = services::remote(&mut checks).await;
         checks.record("service rr/wait/merge", result);
+        let result = services::remote_mixed(&mut checks).await;
+        checks.record("mixed service rr/wait", result);
         let result = services::checkout_update(&mut checks).await;
         checks.record("checkout/update service flags", result);
-        let result = services::commit(&mut checks).await;
-        checks.record("commit service flags", result);
+        services::commit(&mut checks).await;
         collaboration::exercise(&mut checks).await;
     } else {
         checks.record("project setup", setup);

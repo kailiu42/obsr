@@ -1,0 +1,22 @@
+# SUSE:SLFO:1.2 provides the Leap 16.0 base packages. The public OBS
+# openSUSE:Leap:16.0/dracut source path does not serve this package.
+# Sample also used by obsr-builder's buildtime_accepts_real_slfo_obscpio_block_count.
+# https://api.opensuse.org/public/source/SUSE:SLFO:1.2/dracut?rev=62a46db073eac8b08c3bcdf0dd965e13
+# Each file below is fetched from the same package path with ?rev=<srcmd5>.
+srcmd5 62a46db073eac8b08c3bcdf0dd965e13
+upstream_commit 39fc900f56fd112ea05617c87700c05bf12221fa
+sha256 35ab643de0788084bf934c87218482dbf75f6807730ef1911ec9bbc9c6094c75 _service
+sha256 488dab64bc03cc26a7186d87919e511ad56f5a420a173dcff67b81a2ff6100c4 dracut.obsinfo
+sha256 9616c4b31e6d844d4aab8a70336100a064335d441d980a4bd80f97efd75fe89a dracut-059+suse.732.g39fc900f5.obscpio
+sha256 a1480df32a92c6ef0c9cbfacecf365a5e6a83dc07ee285ce9523c126380e6a55 dracut-059+suse.732.g39fc900f5/docs/README.generic
+reduced_sha256 c52ff64d107842c0ac0fb945ae0fd45b49fa8605f2e0cbbd129fb8cdb65a0622 dracut-059+suse.732.g39fc900f5.obscpio
+# The reduced cpio keeps just docs/README.generic, byte for byte, in the
+# original directory layout. Its directories and file use obsinfo's mtime.
+# README.generic is from the dracut contributors. The source archive
+# includes GPL version 2 as COPYING; see also the repository's LICENSE.
+# https://github.com/opensuse/dracut/blob/39fc900f56fd112ea05617c87700c05bf12221fa/COPYING
+# The spec deliberately builds no dracut programs: it consumes Source0
+# and installs that one file. The original compression is xz; QA also
+# exercises zst and gz with no other change to the buildtime sequence.
+# set_version, cargo_audit, and unused obs_scm params are omitted. Pin
+# manual obs_scm to the commit actually recorded in dracut.obsinfo.

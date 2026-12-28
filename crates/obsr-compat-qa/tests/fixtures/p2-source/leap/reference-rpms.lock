@@ -1,0 +1,4 @@
+# Same three service RPMs as obsr-builder/tests/fixtures/buildtime/rpms.lock.
+16ddb03dbf589cf9724ac3d5fdd81dee40887da2b474625e9ed6ddb51840746e obs-service-obs_scm-common-0.10.46-160000.2.2.noarch.rpm
+04b62c66e57cda798a9e1f0f3fa044fb88804f1cd87a6cb7670aae7322e7e6df obs-service-recompress-0.5.2-160000.3.2.noarch.rpm
+81fdb17cc4a3140f1f5bb48df9729ea036b90b008dafddf4d3b4aeee90bdc8e1 obs-service-tar-0.10.46-160000.2.2.noarch.rpm

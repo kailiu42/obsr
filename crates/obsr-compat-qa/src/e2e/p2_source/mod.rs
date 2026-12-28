@@ -14,4 +14,5 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("base.upload", &["p2.base-project"]),
     ("base.ready", &["base.upload"]),
     ("p2.rpm", &["base.ready"]),
+    ("p2.leap", &["base.ready"]),
 ];

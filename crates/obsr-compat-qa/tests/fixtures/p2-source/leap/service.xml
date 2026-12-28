@@ -1,0 +1,12 @@
+<services>
+  <service name="obs_scm" mode="manual">
+    <param name="scm">git</param>
+    <param name="url">https://github.com/opensuse/dracut.git</param>
+    <param name="revision">39fc900f56fd112ea05617c87700c05bf12221fa</param>
+  </service>
+  <service name="tar" mode="buildtime"/>
+  <service name="recompress" mode="buildtime">
+    <param name="file">*.tar</param>
+    <param name="compression">@FORMAT@</param>
+  </service>
+</services>

@@ -258,9 +258,52 @@ The scheduled Compatibility job's stock kind replay accepts missing
 differential below still require both to be running. Stock kind is not
 evidence of source-service sandbox behavior.
 
-Set those two paths before the default preparation above (`tools`, `images`,
-`up`, `deploy`). The P2 overlay also enables the Web UI and projects a separate
-throwaway Token key into the API. The proxy permits the commit-pinned
+### Prepare the Leap build inputs
+
+The `p2.leap` step also requires an isolated OBSR RPM worker and the pinned
+Leap 16.0 buildtime RPM closure. On the disposable deployment, import the
+SLFO/Backports repositories from the [staging seed](../../../deploy/staging/README.md)
+and supplement them with the scheduler's pinned RPMs. The scheduler checks
+the original repository and digest of each dependency; a copy in
+`obsr-e2e:base` does not satisfy those pins. Do not write to shared staging.
+Prepare and verify the supplement from the repository root:
+
+```bash
+work=$PWD/target/compat/e2e
+scheduler_fixture=crates/obsr-scheduler/tests/data/buildtime_rpms
+bash "$scheduler_fixture/prepare.sh" "$work/leap-assignment"
+bash "$scheduler_fixture/verify-offline.sh" \
+  "$work/leap-assignment/assignment" "$work/leap-assignment/bootstrap"
+```
+
+On that disposable instance only, upload each resulting
+`"$work/leap-assignment/staging/<project>/base.cpio"` to
+`PUT /build/<project>/standard/x86_64/_repository/base.cpio` as an authenticated
+administrator. Wait for the repositories to settle before starting P2.
+
+Prepare the upstream reference on the same runner. Preload both pinned images
+and cache the signature-checked Leap service RPMs. No image pulls or network
+access are allowed in the reference build itself.
+
+```bash
+docker pull registry.opensuse.org/opensuse/leap@sha256:613e8f412410c9e4ea2b11da08ecb27d8e87a05d7fb5d3805ba1366a469075f3
+docker pull registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend@sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7
+export OBSR_P2_LEAP_RPM_CACHE="$work/leap-reference"
+bash crates/obsr-builder/tests/fixtures/buildtime/prepare.sh "$OBSR_P2_LEAP_RPM_CACHE"
+```
+
+Install `rpm`, `rpm2cpio`, GNU `cpio` and `tar`, `gzip`, `xz`, and `zstd`
+to inspect artifacts. The reference runs the services in the pinned
+container and `rpmbuild` inside bubblewrap; the runner needs `rpmbuild` and
+unprivileged user namespaces. The reference and OBSR use the same reduced
+source fixture, with no pre-generated tar archive.
+
+### Run the differential and RPM acceptance
+
+Set `OBSR_E2E_P2_KIND_CONFIG` and `OBSR_E2E_P2_RUNNER_VALUES` before the
+default preparation above (`tools`, `images`, `up`, `deploy`). The P2 overlay
+also enables the Web UI and projects a separate throwaway Token key into
+the API. The proxy permits the commit-pinned
 `service-input.tar` printed by `env.sh p2-source-url`. Both servers download the
 same bytes. Do not edit the fixture URL independently for either side of the
 differential.
@@ -309,14 +352,33 @@ the repository root, after preparing the cluster:
 Export the checked image digests and service versions along with the three
 reports, client comparisons, target snapshot digests, and native installation
 evidence. Do not export `private/`, session cookies, or raw token responses.
+Keep `p2-leap-evidence.tsv` and the `p2.leap` step log. For each of `zst`, `xz`,
+and `gz`, check the separate records for source submission, service/build
+completion, SRPM archive inspection and binary RPM payload inspection. A
+successful commit is not a successful build. The two builds must agree on the
+archive format, root and member bytes and the installed payload; the RPM files
+themselves need not have identical digests.
 The P2 command has no `--pending` mode. Passing `check-recordings` is not live
 acceptance: a missing sandbox, incomplete upstream/OBSR comparison, or missing
 verified RPM in the destination is a failure to verify. Debian and Arch
 coverage does not replace the RPM acceptance.
 
-The policy step checks that unsupported and SCM service definitions and an
-over-quota execution plan are rejected before the committed source changes.
-These API checks do not attest to job-level isolation. Collect separate
+The client report covers Python osc and Rust osc against each server. Each
+commit variant uses a separate package and checkout. Compare default commit
+with `--noservice`: manual, disabled and buildtime steps must not run locally;
+a known localonly step must run with default commit, while a missing localonly
+program must fail before it changes the remote revision. Both variants check
+the committed `_service` bytes.
+
+The HTTP checks cover direct PUT, `commitfilelist` missing-file negotiation,
+staging without a revision, and reading back the committed inputs at that
+revision. The no-op and mixed `runservice` cases distinguish the response
+from what was actually generated. OBSR's `400 unsupported` and execution
+step limit must leave committed source unchanged. The report separately
+checks whether upstream OBS commits the source before reporting a service
+execution failure; it does not apply the OBSR allowlist to upstream.
+
+The API checks do not attest to job-level isolation. Collect separate
 evidence for denied egress, redirect policy, rejected output, runtime quotas,
 and deadlines from the prepared sandbox. A generic failed service or a
 client-side timeout is not sufficient evidence.

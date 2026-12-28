@@ -1,0 +1,20 @@
+Name: @PACKAGE@
+Version: 1.0
+Release: 1
+Summary: Leap source archive compatibility probe
+License: GPL-2.0-only
+BuildArch: noarch
+Source0: @TOP@.tar.@FORMAT@
+
+%description
+Installs a single documentation file from the buildtime source archive.
+
+%prep
+test ! -e "%{_sourcedir}/@TOP@.tar"
+%setup -q -n @TOP@
+
+%install
+install -Dm0644 docs/README.generic %{buildroot}%{_datadir}/obsr-p2-leap/README.generic
+
+%files
+%{_datadir}/obsr-p2-leap/README.generic

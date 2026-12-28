@@ -1,6 +1,10 @@
+#[path = "leap.rs"]
+mod leap;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -10,6 +14,7 @@ use md5::{Digest, Md5};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use roxmltree::Document;
+use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
@@ -70,6 +75,15 @@ const REQUEST: Duration = Duration::from_secs(30);
 const TRANSFER: Duration = Duration::from_secs(120);
 const SERVICE: Duration = Duration::from_secs(360);
 const PUBLISH: Duration = Duration::from_secs(600);
+const BASE: &str = "obsr-e2e:base";
+const SLFO: &str = "SUSE:SLFO:1.2";
+const LEAP_BACKEND: &str = "registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend@sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7";
+const LEAP_REFERENCE_RPMS: &str =
+    include_str!("../../../tests/fixtures/p2-source/leap/reference-rpms.lock");
+const LEAP_REFERENCE_SERVICES: &str =
+    include_str!("../../../tests/fixtures/p2-source/leap/reference-services.sh");
+const LEAP_ASSIGNMENT_RPMS: &str =
+    include_str!("../../../../obsr-scheduler/tests/data/buildtime_rpms/rpms.lock");
 
 struct Projects {
     source: String,
@@ -128,6 +142,628 @@ impl Evidence {
 }
 
 impl Run {
+    /// Compare Leap buildtime source services on the upstream reference and OBSR.
+    pub(in crate::e2e) async fn p2_leap(&mut self) -> Result<()> {
+        let run = tempfile::Builder::new()
+            .prefix("p2-leap-")
+            .tempdir_in(&self.private)?;
+        let scope = run
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("missing Leap run name")?;
+        let mut evidence = Evidence(BufWriter::new(File::create(
+            self.artifacts.join("p2-leap-evidence.tsv"),
+        )?));
+        evidence.record("target\tformat\tphase\tresult\tdetails")?;
+        let mut failures = Vec::new();
+        let obsr = self.p2_leap_obsr(run.path(), scope, &mut evidence).await;
+        self.leap_outcome(&mut evidence, "obsr", "-", "target", obsr, &mut failures)?;
+        let upstream = self.p2_leap_upstream(run.path(), &mut evidence).await;
+        self.leap_outcome(
+            &mut evidence,
+            "upstream",
+            "-",
+            "target",
+            upstream,
+            &mut failures,
+        )?;
+        ensure!(
+            failures.is_empty(),
+            "Leap comparison failed: {}",
+            failures.join("; ")
+        );
+        evidence.record("comparison\tall\tarchive-and-installed-payload\tok\t")
+    }
+
+    async fn p2_leap_obsr(
+        &mut self,
+        work: &Path,
+        scope: &str,
+        evidence: &mut Evidence,
+    ) -> Result<()> {
+        let project = format!("obsr-e2e:{scope}");
+        self.login_admin().await?;
+        let status = self
+            .admin_request(Method::GET, &format!("/source/{project}/_meta"))
+            .timeout(REQUEST)
+            .send()
+            .await?
+            .status();
+        ensure!(
+            status == StatusCode::NOT_FOUND,
+            "refusing to use {project}: preflight returned {status}"
+        );
+        // The scheduler checks both the service closure's digests and its
+        // origin. An arbitrary base project with the same binaries cannot replace SLFO.
+        let result = async {
+            self.p2_project(&project, OWNER, true, &[SLFO, BASE], &[])
+                .await
+                .context("creating Leap project; the isolated OBSR must have the seeded SLFO buildtime repository")?;
+            self.allow_containers(&[&project]).await?;
+            self.p2_leap_obsr_packages(work, &project, evidence).await
+        }
+        .await;
+        let cleanup = self.p2_delete_projects(&[&project]).await;
+        match (result, cleanup) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("Leap cleanup also failed: {cleanup:#}")))
+            }
+        }
+    }
+
+    async fn p2_leap_obsr_packages(
+        &mut self,
+        work: &Path,
+        project: &str,
+        evidence: &mut Evidence,
+    ) -> Result<()> {
+        let mut submitted = Vec::new();
+        let mut failures = Vec::new();
+        for format in leap::Format::ALL {
+            match self.p2_leap_submit(project, format, evidence).await {
+                Ok(revision) => submitted.push((format, revision)),
+                Err(error) => self.leap_outcome(
+                    evidence,
+                    "obsr",
+                    format.suffix(),
+                    "submit-and-readback",
+                    Err(error),
+                    &mut failures,
+                )?,
+            }
+        }
+        if !submitted.is_empty() {
+            self.p2_leap_check_repository().await?;
+        }
+        let mut enabled = Vec::new();
+        for (format, revision) in submitted {
+            let result = self.p2_package(project, &leap::package(format), true).await;
+            if result.is_ok() {
+                enabled.push((format, revision));
+            }
+            self.leap_outcome(
+                evidence,
+                "obsr",
+                format.suffix(),
+                "enable-build",
+                result,
+                &mut failures,
+            )?;
+        }
+        for (format, revision) in enabled {
+            let result = self
+                .p2_leap_build(work, project, format, &revision, evidence)
+                .await;
+            self.leap_outcome(
+                evidence,
+                "obsr",
+                format.suffix(),
+                "build-and-products",
+                result,
+                &mut failures,
+            )?;
+        }
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
+    }
+
+    async fn p2_leap_check_repository(&self) -> Result<()> {
+        let path = format!("/build/{SLFO}/{REPO}/{ARCH}/_repository");
+        let xml = self
+            .p2_get(&path)
+            .await
+            .context("reading the seeded Leap buildtime RPM repository")?;
+        let doc = Document::parse(&xml)?;
+        let root = doc.root_element();
+        ensure!(
+            root.has_tag_name("binarylist"),
+            "{path} did not return a binary list"
+        );
+        let filenames: std::collections::HashSet<_> = root
+            .children()
+            .filter(|node| node.has_tag_name("binary"))
+            .filter_map(|node| node.attribute("filename"))
+            .collect();
+        let mut missing = Vec::new();
+        for line in LEAP_ASSIGNMENT_RPMS
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+        {
+            let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            let [project, _, _, _, name, _, version, release, arch, _] = fields.as_slice() else {
+                bail!("invalid Leap buildtime assignment lock row");
+            };
+            ensure!(
+                *project == SLFO,
+                "Leap buildtime assignment requires an additional origin: {project}"
+            );
+            let nevra = format!("{name}-{version}-{release}.{arch}.rpm");
+            let alias = format!("{name}.rpm");
+            if !filenames.contains(nevra.as_str()) && !filenames.contains(alias.as_str()) {
+                missing.push(*name);
+            }
+        }
+        ensure!(
+            missing.is_empty(),
+            "seed and supplement {path} before enabling builds; missing {}",
+            missing.join(", ")
+        );
+        Ok(())
+    }
+
+    async fn p2_leap_submit(
+        &mut self,
+        project: &str,
+        format: leap::Format,
+        evidence: &mut Evidence,
+    ) -> Result<LeapRevision> {
+        let package = leap::package(format);
+        let inputs = leap::inputs(format)?;
+        let path = format!("/source/{project}/{package}");
+        self.p2_package(project, &package, false).await?;
+        for (name, data) in &inputs {
+            self.p2_put(&format!("{path}/{name}?rev=upload"), false, data.clone())
+                .await?;
+        }
+        let endpoint = format!("{path}?cmd=commit&comment=P2%20Leap%20fixture");
+        let response = self
+            .request(Method::POST, &endpoint)
+            .timeout(REQUEST)
+            .send()
+            .await?;
+        let committed = checked_bytes(response, &endpoint).await?;
+        let document = Document::parse(std::str::from_utf8(&committed)?)?;
+        let root = document.root_element();
+        ensure!(
+            root.has_tag_name("revision"),
+            "commit did not return a source revision"
+        );
+        let rev = root
+            .attribute("rev")
+            .context("commit returned no revision number")?;
+        ensure!(
+            rev.parse::<u64>()? > 0,
+            "commit returned a nonpositive revision"
+        );
+        evidence.record(&format!(
+            "obsr\t{}\tsubmit\tok\t{project}/{package} rev={rev}",
+            format.suffix()
+        ))?;
+
+        let xml = self.p2_get(&format!("{path}?rev={rev}&expand=1")).await?;
+        let doc = Document::parse(&xml)?;
+        let dir = doc.root_element();
+        ensure!(
+            dir.has_tag_name("directory") && dir.attribute("rev") == Some(rev),
+            "expanded source list does not identify committed revision {rev}"
+        );
+        let names = dir
+            .children()
+            .filter(|node| node.has_tag_name("entry"))
+            .map(|node| node.attribute("name"))
+            .collect::<Vec<_>>();
+        ensure!(
+            names.len() == inputs.len()
+                && inputs
+                    .iter()
+                    .all(|(name, _)| names.contains(&Some(name.as_str()))),
+            "expanded source has missing or unexpected inputs: {names:?}"
+        );
+        for (name, data) in &inputs {
+            ensure!(
+                self.p2_bytes(&format!("{path}/{name}?rev={rev}")).await? == *data,
+                "committed {name} bytes differ at rev {rev}"
+            );
+        }
+        let md5 = dir
+            .attribute("srcmd5")
+            .context("no expanded build source srcmd5")?;
+        evidence.record(&format!(
+            "obsr\t{}\tsource-readback\tok\trev={rev} srcmd5={md5} service-sha256={} obscpio-sha256={}",
+            format.suffix(), leap_digest(&inputs[0].1), leap_digest(&inputs[2].1)
+        ))?;
+        Ok(LeapRevision {
+            rev: rev.into(),
+            md5: md5.into(),
+        })
+    }
+
+    async fn p2_leap_build(
+        &mut self,
+        work: &Path,
+        project: &str,
+        format: leap::Format,
+        revision: &LeapRevision,
+        evidence: &mut Evidence,
+    ) -> Result<()> {
+        let package = leap::package(format);
+        let target = format!("/build/{project}/{REPO}/{ARCH}");
+        let jobs = format!("{target}/_jobhistory?package={package}&limit=1");
+        let result =
+            format!("/build/{project}/_result?repository={REPO}&arch={ARCH}&package={package}");
+        let job = timeout(self.build_timeout, async {
+            loop {
+                self.refresh().await?;
+                if let Some(job) = leap::revision_job(
+                    &self.p2_get(&jobs).await?,
+                    &package,
+                    &revision.rev,
+                    &revision.md5,
+                )? {
+                    return Ok::<_, anyhow::Error>(job);
+                }
+                sleep(self.p2_poll()).await;
+            }
+        })
+        .await;
+        let (count, code) = match job {
+            Ok(job) => job?,
+            Err(error) => {
+                let result = self
+                    .p2_get(&result)
+                    .await
+                    .unwrap_or_else(|error| format!("unavailable ({error:#})"));
+                return Err(error).with_context(|| {
+                    format!(
+                        "waiting for {package} rev={} at {}; last _result: {}",
+                        revision.rev,
+                        revision.md5,
+                        self.scrub(&result)
+                    )
+                });
+            }
+        };
+        evidence.record(&format!(
+            "obsr\t{}\tterminal-build\t{code}\trev={} srcmd5={} bcnt={count}",
+            format.suffix(),
+            revision.rev,
+            revision.md5
+        ))?;
+        ensure!(code == "succeeded", "{package} build finished with {code}");
+
+        let path = format!("{target}/{package}");
+        let xml = self.p2_get(&path).await?;
+        let doc = Document::parse(&xml)?;
+        let root = doc.root_element();
+        ensure!(
+            root.has_tag_name("binarylist"),
+            "{path} did not return a binary list"
+        );
+        let names = leap::rpm_names(
+            format,
+            root.children()
+                .filter(|node| node.has_tag_name("binary"))
+                .filter_map(|node| node.attribute("filename")),
+        )?;
+        let outputs = work.join(format!("obsr-{}", format.suffix()));
+        fs::create_dir(&outputs)?;
+        for name in [names.source, names.binary] {
+            fs::write(
+                outputs.join(name),
+                self.p2_bytes(&format!("{path}/{name}")).await?,
+            )?;
+        }
+        self.p2_leap_verify("obsr", format, &outputs, &names, evidence)
+            .await
+    }
+
+    async fn p2_leap_upstream(&self, work: &Path, evidence: &mut Evidence) -> Result<()> {
+        let cache = std::env::var_os("OBSR_P2_LEAP_RPM_CACHE").context(
+            "set OBSR_P2_LEAP_RPM_CACHE to the prepared builder buildtime fixture cache",
+        )?;
+        let rpms = work.join("reference-rpms");
+        fs::create_dir(&rpms)?;
+        for line in LEAP_REFERENCE_RPMS
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            let (digest, name) = line.split_once(' ').context("invalid reference RPM lock")?;
+            let bytes = fs::read(Path::new(&cache).join(name))
+                .with_context(|| format!("reading pinned service RPM {name}"))?;
+            ensure!(leap_digest(&bytes) == digest, "wrong SHA-256 for {name}");
+            fs::write(rpms.join(name), bytes)?;
+        }
+
+        let metadata = fs::metadata(work)?;
+        let ids = [
+            format!("RUN_UID={}", metadata.uid()),
+            format!("RUN_GID={}", metadata.gid()),
+        ];
+        let status = fs::read_to_string("/proc/self/status")?;
+        let cpu = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+            .and_then(|list| list.trim().split([',', '-']).next())
+            .context("could not select an allowed CPU for the upstream reference")?;
+        let mut failures = Vec::new();
+        for format in leap::Format::ALL {
+            let attempt = work.join(format!("upstream-{}", format.suffix()));
+            let result = self
+                .p2_leap_reference(format, &attempt, &rpms, cpu, &ids, evidence)
+                .await;
+            self.leap_outcome(
+                evidence,
+                "upstream",
+                format.suffix(),
+                "build-and-products",
+                result,
+                &mut failures,
+            )?;
+        }
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
+    }
+
+    async fn p2_leap_reference(
+        &self,
+        format: leap::Format,
+        attempt: &Path,
+        rpms: &Path,
+        cpu: &str,
+        ids: &[String; 2],
+        evidence: &mut Evidence,
+    ) -> Result<()> {
+        let sources = attempt.join("SOURCES");
+        fs::create_dir_all(&sources)?;
+        fs::create_dir(attempt.join("home"))?;
+        fs::write(
+            attempt.join("reference-services.sh"),
+            LEAP_REFERENCE_SERVICES,
+        )?;
+        for (name, bytes) in leap::inputs(format)? {
+            fs::write(sources.join(name), bytes)?;
+        }
+        let mut services = Command::new(&self.engine);
+        services
+            .args([
+                "run",
+                "--rm",
+                "--pull=never",
+                "--network",
+                "none",
+                "--cpuset-cpus",
+                cpu,
+            ])
+            .arg("--env")
+            .arg(&ids[0])
+            .arg("--env")
+            .arg(&ids[1])
+            .args(["--entrypoint", "/bin/bash", "--volume"])
+            .arg(format!(
+                "{}:/replay/attempt:rw,Z",
+                attempt.canonicalize()?.display()
+            ))
+            .arg("--volume")
+            .arg(format!(
+                "{}:/replay/rpms:ro,Z",
+                rpms.canonicalize()?.display()
+            ))
+            .args([LEAP_BACKEND, "/replay/attempt/reference-services.sh"]);
+        self.exec(&mut services)
+            .await
+            .context("upstream runservices")?;
+        evidence.record(&format!(
+            "upstream\t{}\tbuildtime-services\tok\t{LEAP_BACKEND}",
+            format.suffix()
+        ))?;
+
+        let package = leap::package(format);
+        let mut build = Command::new("bwrap");
+        build
+            .args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--clearenv",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--tmpfs",
+                "/var/tmp",
+                "--dir",
+                "/etc",
+                "--proc",
+                "/proc",
+                "--bind",
+            ])
+            .arg(attempt)
+            .args([
+                "/work",
+                "--chdir",
+                "/work",
+                "--setenv",
+                "HOME",
+                "/work/home",
+                "--setenv",
+                "LC_ALL",
+                "C",
+                "--setenv",
+                "PATH",
+                "/usr/bin:/bin",
+                "/usr/bin/rpmbuild",
+                "-ba",
+                "--define",
+                "_topdir /work",
+            ])
+            .arg(format!("/work/SOURCES/{package}.spec"));
+        self.exec(&mut build)
+            .await
+            .context("isolated upstream rpmbuild")?;
+        evidence.record(&format!(
+            "upstream\t{}\tterminal-build\tsucceeded\t",
+            format.suffix()
+        ))?;
+
+        let binary = format!("{package}-1.0-1.noarch.rpm");
+        let source = format!("{package}-1.0-1.src.rpm");
+        let outputs = attempt.join("products");
+        fs::create_dir(&outputs)?;
+        for (from, name) in [("RPMS/noarch", &binary), ("SRPMS", &source)] {
+            fs::rename(attempt.join(from).join(name), outputs.join(name))
+                .with_context(|| format!("missing upstream RPM {name}"))?;
+        }
+        let names = leap::rpm_names(format, [binary.as_str(), source.as_str()])?;
+        self.p2_leap_verify("upstream", format, &outputs, &names, evidence)
+            .await
+    }
+
+    async fn p2_leap_verify(
+        &self,
+        target: &str,
+        format: leap::Format,
+        work: &Path,
+        names: &leap::RpmNames<'_>,
+        evidence: &mut Evidence,
+    ) -> Result<()> {
+        let expected = leap::package(format);
+        let source = work.join(names.source);
+        let binary = work.join(names.binary);
+        let kind = self
+            .exec(
+                Command::new("rpm")
+                    .args(["-qp", "--qf", "%{NAME}:%{SOURCEPACKAGE}"])
+                    .arg(&source),
+            )
+            .await?;
+        ensure!(
+            kind == format!("{expected}:1"),
+            "{} is not the expected source RPM",
+            names.source
+        );
+        let archive_name = format.archive();
+        let spec = format!("{expected}.spec");
+        let cpio = self.leap_rpm_cpio(&source).await?;
+        let mut archive = None;
+        let mut seen_spec = false;
+        crate::cpio::for_each_member(&cpio, |name, bytes| {
+            let name = name.strip_prefix("./").unwrap_or(name);
+            if name == archive_name {
+                ensure!(
+                    archive.replace(bytes).is_none(),
+                    "duplicate SRPM source archive"
+                );
+            } else {
+                ensure!(name == spec && !seen_spec, "unexpected SRPM member {name}");
+                seen_spec = true;
+            }
+            Ok(())
+        })?;
+        ensure!(seen_spec, "missing SRPM spec {spec}");
+        let archive = archive.context("missing generated source archive in SRPM")?;
+        let path = work.join(&archive_name);
+        fs::write(&path, archive)?;
+        format.verify_archive(&path).await?;
+        evidence.record(&format!(
+            "{target}\t{}\tsrpm-archive\tok\t{archive_name} sha256={} srpm-sha256={}",
+            format.suffix(),
+            leap_digest(archive),
+            leap_digest(&fs::read(source)?)
+        ))?;
+        if target == "obsr" {
+            evidence.record(&format!("obsr\t{}\tbuildtime-services\tok\tverified generated Source0 in the revision's SRPM", format.suffix()))?;
+        }
+
+        let metadata = self
+            .exec(
+                Command::new("rpm")
+                    .args([
+                        "-qp",
+                        "--qf",
+                        "%{NAME}:%{ARCH}\n[%{FILENAMES} %{FILEMODES:perms}\n]",
+                    ])
+                    .arg(&binary),
+            )
+            .await?;
+        ensure!(
+            metadata == format!("{expected}:noarch\n{} -rw-r--r--\n", leap::INSTALLED),
+            "wrong binary RPM metadata"
+        );
+        let cpio = self.leap_rpm_cpio(&binary).await?;
+        let mut found = false;
+        crate::cpio::for_each_member(&cpio, |name, bytes| {
+            ensure!(!found, "duplicate binary RPM member {name}");
+            leap::verify_installed(name, bytes)?;
+            found = true;
+            Ok(())
+        })?;
+        ensure!(found, "binary RPM has no installed payload");
+        evidence.record(&format!(
+            "{target}\t{}\tbinary-rpm\tok\t{} payload-sha256={} rpm-sha256={}",
+            format.suffix(),
+            leap::INSTALLED,
+            leap_digest(leap::PAYLOAD),
+            leap_digest(&fs::read(binary)?)
+        ))
+    }
+
+    async fn leap_rpm_cpio(&self, path: &Path) -> Result<Vec<u8>> {
+        let out = capture(Command::new("rpm2cpio").arg(path), &self.private).await?;
+        ensure!(
+            out.status.success(),
+            "rpm2cpio {}: {}",
+            path.display(),
+            self.scrub(&String::from_utf8_lossy(&out.stderr))
+        );
+        Ok(out.stdout)
+    }
+
+    fn leap_outcome(
+        &self,
+        evidence: &mut Evidence,
+        target: &str,
+        format: &str,
+        phase: &str,
+        result: Result<()>,
+        failures: &mut Vec<String>,
+    ) -> Result<()> {
+        match result {
+            Ok(()) => evidence.record(&format!("{target}\t{format}\t{phase}\tok\t")),
+            Err(error) => {
+                let error = self.scrub(&format!("{error:#}"));
+                evidence.record(&format!(
+                    "{target}\t{format}\t{phase}\tfailed\t{}",
+                    error.replace(['\t', '\n', '\r'], " ")
+                ))?;
+                failures.push(format!("{target}/{format}/{phase}: {error}"));
+                Ok(())
+            }
+        }
+    }
+
     /// Exercise source services, operation tokens and RPM transfers against the disposable API.
     ///
     /// # Errors
@@ -226,7 +862,8 @@ impl Run {
             // Check ownership before writing; still clean up a project if the
             // server created it but the PUT response was interrupted.
             owned.push(project);
-            self.p2_project(project, OWNER, enabled, is_source, targets)
+            let bases = if is_source { &[BASE][..] } else { &[] };
+            self.p2_project(project, OWNER, enabled, bases, targets)
                 .await?;
         }
         self.allow_containers(&[&names.source, &names.aggregate])
@@ -334,7 +971,7 @@ impl Run {
         // Keep both release edges configured and both snapshots present, but
         // remove the token owner's write role on exactly one destination.
         self.login_admin().await?;
-        self.p2_project(&names.denied, "bob", false, false, &[])
+        self.p2_project(&names.denied, "bob", false, &[], &[])
             .await?;
         self.p2_wait_publish(&[&names.denied], FIRST).await?;
         snapshots[1] = self.p2_rpm_snapshot(&names.denied, FIRST, false).await?;
@@ -900,7 +1537,7 @@ impl Run {
         name: &str,
         maintainer: &str,
         enabled: bool,
-        base: bool,
+        bases: &[&str],
         targets: &[&str],
     ) -> Result<()> {
         let build = if enabled {
@@ -908,11 +1545,10 @@ impl Run {
         } else {
             "<build><disable/></build>"
         };
-        let path = if base {
-            r#"<path project="obsr-e2e:base" repository="standard"/>"#
-        } else {
-            ""
-        };
+        let path: String = bases
+            .iter()
+            .map(|project| format!(r#"<path project="{project}" repository="{REPO}"/>"#))
+            .collect();
         let releases: String = targets
             .iter()
             .map(|project| {
@@ -1188,6 +1824,11 @@ impl Run {
             Ok::<_, anyhow::Error>(())
         }
         .await;
+        self.p2_delete_projects(projects).await?;
+        tokens
+    }
+
+    async fn p2_delete_projects(&mut self, projects: &[&str]) -> Result<()> {
         if !projects.is_empty() {
             self.login_admin()
                 .await
@@ -1209,12 +1850,21 @@ impl Run {
         if !failed.is_empty() {
             bail!("could not delete {}", failed.join(", "));
         }
-        tokens
+        Ok(())
     }
 
     fn p2_poll(&self) -> Duration {
         self.poll.max(Duration::from_millis(250))
     }
+}
+
+struct LeapRevision {
+    rev: String,
+    md5: String,
+}
+
+fn leap_digest(data: &[u8]) -> String {
+    lowercase_hex(&Sha256::digest(data))
 }
 
 fn source(project: &str) -> String {
