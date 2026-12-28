@@ -154,22 +154,47 @@ async fn project_history_filters_and_continues_below_the_full_attempt_key() {
         .append_pair("cursor", cursor)
         .finish();
 
+    let all_jobs = format!("{JOBS}?limit=10");
+    let first_all = page(get(&api, &all_jobs, &bob).await);
+    assert_eq!(
+        attempts(&first_all),
+        [
+            (91, 1),
+            (97, 1),
+            (96, 1),
+            (95, 1),
+            (94, 1),
+            (93, 1),
+            (92, 1),
+            (30, 1),
+            (20, 2),
+            (20, 1)
+        ]
+    );
+    let all_cursor = first_all["next_cursor"].as_str().expect("all-jobs cursor");
+
     sqlx::query(
         "INSERT INTO build_job_history (
             project_name, repository_name, arch, package_name, job_id, attempt,
             srcmd5, versrel, bcnt, ready_at, started_at, finished_at, code, worker_id, reason
          )
-         SELECT project_name, repository_name, arch, package_name, 10, 1,
-                srcmd5, versrel, bcnt, ready_at, started_at, finished_at + interval '1 microsecond',
+         SELECT project_name, repository_name, arch, inserted.package, inserted.job, 1,
+                srcmd5, versrel, bcnt, ready_at, started_at,
+                finished_at + inserted.us * interval '1 microsecond',
                 code, worker_id, reason
-         FROM build_job_history WHERE job_id = 20 AND attempt = 2",
+         FROM build_job_history
+         CROSS JOIN (VALUES ('app:debug', 10, 1), ('other', 40, 3)) AS inserted(package, job, us)
+         WHERE job_id = 20 AND attempt = 2",
     )
     .execute(pool)
     .await
-    .expect("insert a newer qualifying row between requests");
+    .expect("insert newer rows, including the first job for an authorized package");
     let second = page(get(&api, &format!("{query}&{continuation}"), &bob).await);
     assert_eq!(attempts(&second), [(20, 1), (99, 1)]);
     assert_eq!(second["next_cursor"], Value::Null);
+    let second_all = page(get(&api, &format!("{all_jobs}&cursor={all_cursor}"), &bob).await);
+    assert_eq!(attempts(&second_all), [(99, 1), (90, 1)]);
+    assert_eq!(second_all["next_cursor"], Value::Null);
     assert_eq!(
         attempts(&page(get(&api, &query, &bob).await)),
         [(10, 1), (30, 1)]

@@ -334,6 +334,10 @@ async fn read(
     } else {
         HistoryView::Settled
     };
+    // Bind to the reader and project, not to which authorized pairs happen
+    // to have history today. Every page resolves and authorizes pairs anew.
+    let bind_cursor =
+        || cursor_binding(view, project, project_scope.id(), subject.user_id(), filter);
     // The composition ledger is not the distribution ledger. Batch jobs must not
     // be presented as an individual unit's history.
     let pairs = if composition {
@@ -342,10 +346,9 @@ async fn read(
         authorized_pairs(state, &subject, project, &project_scope, package, filter).await?
     };
     let scope: Vec<_> = pairs.iter().map(AuthorizedPair::key).collect();
-    // On a single-page read, the scope does not need to be hashed.
     let mut binding = None;
     let after = if let Some(cursor) = query.cursor.as_deref() {
-        let expected = cursor_binding(view, project, filter, &scope)?;
+        let expected = bind_cursor()?;
         let key = decode_cursor(cursor, &expected)?;
         binding = Some(expected);
         Some(key)
@@ -369,7 +372,7 @@ async fn read(
         .map(|key| {
             let binding = match binding {
                 Some(binding) => binding,
-                None => cursor_binding(view, project, filter, &scope)?,
+                None => bind_cursor()?,
             };
             encode_cursor(key, &binding)
         })
@@ -492,12 +495,15 @@ fn valid_attempt(job_id: i64, attempt: i32) -> bool {
 fn cursor_binding(
     view: HistoryView,
     project: &ProjectName,
+    project_id: i64,
+    user_id: Option<i64>,
     filter: HistoryFilter<'_>,
-    scope: &[HistoryScopeEntry<'_>],
 ) -> Result<String, ApiError> {
     let context = (
         view == HistoryView::Successful,
         project,
+        project_id,
+        user_id,
         filter.repository,
         filter.arch,
         filter.package,
@@ -509,20 +515,8 @@ fn cursor_binding(
         filter.worker,
         filter.reason,
     );
-    let mut hash = Sha256::new();
-    hash.update(serde_json::to_vec(&context).map_err(ApiError::internal)?);
-    for (target, package) in scope {
-        // Scope is sorted; the validated name components cannot contain NUL.
-        for name in [
-            target.repository().as_str(),
-            target.arch().as_str(),
-            package.as_str(),
-        ] {
-            hash.update([0]);
-            hash.update(name.as_bytes());
-        }
-    }
-    Ok(URL_SAFE_NO_PAD.encode(hash.finalize()))
+    let bytes = serde_json::to_vec(&context).map_err(ApiError::internal)?;
+    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)))
 }
 
 fn encode_cursor(key: HistoryKey, binding: &str) -> Result<String, ApiError> {
@@ -578,13 +572,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_preserves_subsecond_boundary_and_rejects_a_different_filter() {
+    fn cursor_preserves_precision_and_is_bound_to_filters_project_and_reader() {
         let project = "Core".parse().expect("project");
         let binding = cursor_binding(
             HistoryView::Settled,
             &project,
+            1,
+            Some(2),
             HistoryFilter::default(),
-            &[],
         )
         .expect("binding");
         let key = HistoryKey {
@@ -605,8 +600,16 @@ mod tests {
             reason: Some("_%"),
             ..HistoryFilter::default()
         };
-        let other = cursor_binding(HistoryView::Settled, &project, filter, &[]).expect("binding");
-        assert!(decode_cursor(&cursor, &other).is_err());
+        for (project_id, user_id, filter) in [
+            (1, Some(2), filter),
+            (3, Some(2), HistoryFilter::default()),
+            (1, Some(3), HistoryFilter::default()),
+            (1, None, HistoryFilter::default()),
+        ] {
+            let other = cursor_binding(HistoryView::Settled, &project, project_id, user_id, filter)
+                .expect("binding");
+            assert!(decode_cursor(&cursor, &other).is_err());
+        }
     }
 
     #[test]
