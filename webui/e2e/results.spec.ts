@@ -39,7 +39,7 @@ const layoutRows = layoutPackages.map(
       index === 0 ? { "0": "The build failed to generate artifacts" } : {},
   }),
 );
-const packagesUrl = "/project/show/Factory?pageSize=100";
+const packagesUrl = "/project/show/Factory";
 
 function scrollResultsWindow(table: Locator, fraction = 0) {
   return table.evaluate((element, position) => {
@@ -97,6 +97,9 @@ for (const width of [1280, 390]) {
         }),
       );
       await page.goto(url);
+      if (tableName === "Packages") {
+        await page.getByLabel("Packages per page").selectOption("100");
+      }
       const table = page.getByRole("table", { name: tableName, exact: true });
       await expect(table).toHaveAttribute("aria-rowcount", "101");
       await expect(table.getByRole("columnheader")).toHaveCount(
