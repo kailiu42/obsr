@@ -81,3 +81,42 @@ export function revisionsOptions(project: string, pkg: string) {
     retry: false,
   });
 }
+
+export function packageDiffOptions(
+  project: string,
+  packageName: string,
+  mode: "diff" | "linkdiff",
+  rev: number,
+  orev?: number,
+) {
+  return queryOptions({
+    queryKey: keys.packageDiff(
+      project,
+      packageName,
+      mode,
+      rev,
+      mode === "diff" ? orev : undefined,
+    ),
+    async queryFn({ signal }) {
+      const path = { project, package: packageName };
+      return unwrap(
+        mode === "diff"
+          ? await api.GET(
+              "/ui-api/v1/projects/{project}/packages/{package}/diff",
+              { params: { path, query: { rev, orev } }, signal },
+            )
+          : await api.GET(
+              "/ui-api/v1/projects/{project}/packages/{package}/linkdiff",
+              {
+                params: { path, query: { rev } },
+                signal,
+                cache: "no-store",
+              },
+            ),
+      );
+    },
+    // A committed link can still point at a moving upstream revision.
+    staleTime: mode === "linkdiff" ? 0 : 30_000,
+    retry: false,
+  });
+}

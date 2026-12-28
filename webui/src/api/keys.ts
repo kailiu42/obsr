@@ -46,6 +46,13 @@ export const keys = {
     ["project", project, "package", pkg, "files", rev] as const,
   revisions: (project: string, pkg: string) =>
     ["project", project, "package", pkg, "revisions"] as const,
+  packageDiff: (
+    project: string,
+    pkg: string,
+    mode: "diff" | "linkdiff",
+    rev: number,
+    orev?: number,
+  ) => ["project", project, "package", pkg, mode, rev, orev] as const,
   serviceStatus: (project: string, pkg: string) =>
     ["project", project, "package", pkg, "services"] as const,
   services: (project: string, pkg: string, login: string | null) =>
