@@ -33,7 +33,17 @@ uuid = { workspace = true, features = ["serde"] }
 [dev-dependencies]
 axum.workspace = true
 flate2.workspace = true
+prost.workspace = true
+sqlx.workspace = true
 tar.workspace = true
+tokio = { workspace = true, features = ["fs", "sync"] }
+tokio-stream.workspace = true
+tonic = { workspace = true, features = ["transport"] }
+tonic-prost.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
 
 [lints]
 workspace = true

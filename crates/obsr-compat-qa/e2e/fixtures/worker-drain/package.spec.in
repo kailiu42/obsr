@@ -1,0 +1,35 @@
+Name: @PACKAGE@
+Version: 1
+Release: 0
+Summary: Disposable worker drain fixture
+License: MIT
+BuildArch: noarch
+
+%description
+Local package for observing work across a worker drain.
+
+%prep
+
+%build
+if [ "@GATE@" = held ]; then
+    gate=/tmp/obsr-drain-@PACKAGE@
+    mkdir "$gate"
+    trap 'rm -rf -- "$gate"' EXIT
+    touch "$gate/ready"
+    remaining=420
+    until [ -f "$gate/release" ]; do
+        if [ "$remaining" -eq 0 ]; then
+            echo 'OBSR drain release gate timed out' >&2
+            exit 1
+        fi
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+fi
+
+%install
+install -d %{buildroot}%{_datadir}/@PACKAGE@
+printf '%s\n' '@PACKAGE@' > %{buildroot}%{_datadir}/@PACKAGE@/payload
+
+%files
+%{_datadir}/@PACKAGE@/
