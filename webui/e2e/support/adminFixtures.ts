@@ -1,4 +1,3 @@
-import type { Page } from "@playwright/test";
 import type { Schema, Session } from "../../src/api/client";
 import { authenticated } from "../../src/test/fixtures";
 
@@ -28,44 +27,36 @@ export const configuration = {
   schedulers: ["x86_64"],
 } satisfies Schema["InstanceConfiguration"];
 
-export const architecturesPath = "/ui-api/v1/architectures";
-
-export const architectures = [
-  "aarch64",
-  "aarch64_ilp32",
-  "armv5el",
-  "armv6l",
-  "armv7hl",
-  "armv7l",
-  "hppa",
-  "i586",
-  "ia64",
-  "loongarch64",
-  "m68k",
-  "mips64",
-  "ppc",
-  "ppc64le",
-  "riscv64",
-  "s390x",
-  "sparc64",
-  "x86_64",
-].map((name) => ({
-  name,
-  available: ["armv7l", "i586", "x86_64"].includes(name),
-})) satisfies Schema["Architecture"][];
-
-export function mockArchitectures(page: Page) {
-  return page.route(architecturesPath, (route) =>
-    route.fulfill({ json: architectures }),
-  );
-}
+// Staging has an aarch64 scheduler but no aarch64 workers.
+export const architectureReadiness = [
+  {
+    arch: "aarch64",
+    scheduler_state: "running",
+    readiness: "no_workers",
+    workers: { online: 0, available: 0, building: 0, offline: 0 },
+  },
+  {
+    arch: "x86_64",
+    scheduler_state: "running",
+    readiness: "ready",
+    workers: { online: 3, available: 2, building: 2, offline: 2 },
+  },
+] satisfies Schema["ArchitectureReadiness"][];
 
 export const workers = {
   workers: { online: 3, building: 2, available: 2, down: 1, dead: 1, away: 0 },
+  architecture_readiness: architectureReadiness,
   building_job_count: 4,
   waiting: [{ arch: "x86_64", jobs: 4 }],
   blocked: [{ arch: "aarch64", jobs: 2 }],
   schedulers: [
+    {
+      arch: "aarch64",
+      partition: "home",
+      start_time: 1_790_000_000,
+      state: "running",
+      queue: { high: 0, medium: 0, low: 0, next: null },
+    },
     {
       arch: "x86_64",
       partition: "home",
@@ -95,8 +86,8 @@ export const workers = {
     },
     {
       worker_id: "builder-2",
-      host_arch: "aarch64",
-      arch: "aarch64",
+      host_arch: "x86_64",
+      arch: "x86_64",
       start_time: 1_790_000_002,
       target: null,
     },

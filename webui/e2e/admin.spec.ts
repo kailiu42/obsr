@@ -2,16 +2,11 @@ import { AxeBuilder } from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 import type { Schema, Session } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
-import {
-  admin,
-  architecturesPath,
-  configuration,
-  mockArchitectures,
-  workers,
-} from "./support/adminFixtures";
+import { admin, configuration, workers } from "./support/adminFixtures";
 
 const sessionPath = "/ui-api/v1/session";
 const configurationPath = "/ui-api/v1/configuration";
+const architecturesPath = "/ui-api/v1/architectures";
 const workersPath = "/ui-api/v1/workerstatus";
 
 function mockSession(page: Page, session: Session) {
@@ -28,10 +23,6 @@ async function expectAccessibleMain(page: Page) {
     ),
   ).toEqual([]);
 }
-
-test.beforeEach(async ({ page }) => {
-  await mockArchitectures(page);
-});
 
 for (const [visitor, session, message] of [
   ["anonymous", anonymous, "Sign in as a site administrator to continue."],
@@ -254,114 +245,44 @@ test("configuration keeps edits across tabs and retries a failed refresh after s
   expect(await page.evaluate(() => window.cspViolations)).toEqual([]);
 });
 
-test("scheduler architecture edits survive tab switches and backend validation", async ({
+test("scheduler architectures are not editable and other configuration changes still save", async ({
   page,
 }) => {
-  const missing = "sparcv9v";
-  let stored = { ...configuration, schedulers: ["x86_64", missing] };
-  const updates: { schedulers?: string[]; title?: string }[] = [];
+  let stored = { ...configuration, schedulers: ["x86_64", "sparcv9v"] };
+  const updates: unknown[] = [];
   await mockSession(page, admin);
   await page.route(configurationPath, (route) => {
     const request = route.request();
     if (request.method() === "GET") return route.fulfill({ json: stored });
 
     expect(request.method()).toBe("PUT");
-    const patch: (typeof updates)[number] = request.postDataJSON();
+    const patch: Pick<Schema["InstanceConfiguration"], "title"> =
+      request.postDataJSON();
     updates.push(patch);
-    if (patch.schedulers?.includes(missing)) {
-      return route.fulfill({
-        status: 400,
-        contentType: "application/problem+json",
-        json: {
-          type: "about:blank",
-          title: "Bad Request",
-          code: "unknown_architecture",
-          detail: "Architecture does not exist",
-          status: 400,
-        },
-      });
-    }
-
-    stored = { ...stored, ...patch };
+    stored = { ...stored, title: patch.title };
     return route.fulfill({ status: 204 });
   });
 
   await page.goto("/admin/configuration");
-  const build = page.getByRole("tab", { name: "Build & cleanup" });
-  const identity = page.getByRole("tab", { name: "Site identity" });
-  const group = page.getByRole("group", {
-    name: "Enabled scheduler architectures",
-  });
-  const checkbox = (name: string) =>
-    group.getByRole("checkbox", { name, exact: true });
-  const aarch64 = checkbox("aarch64");
-  const aarch64Label = group.getByText("aarch64", { exact: true });
-  const x86 = checkbox("x86_64");
-  const title = page.getByRole("textbox", { name: "Site title" });
-  const save = page.getByRole("button", { name: "Save changes" });
-  const status = page
-    .getByRole("form", { name: "Instance settings" })
-    .getByRole("status");
+  await page.getByRole("tab", { name: "Build & cleanup" }).click();
+  const build = page.getByRole("tabpanel", { name: "Build & cleanup" });
+  await expect(
+    build.getByRole("spinbutton", { name: "Cleanup after (days)" }),
+  ).toBeVisible();
+  await expect(
+    build.getByRole("group", { name: "Enabled scheduler architectures" }),
+  ).toHaveCount(0);
+  for (const name of ["aarch64", "x86_64", "sparcv9v"]) {
+    await expect(
+      build.getByRole("checkbox", { name, exact: true }),
+    ).toHaveCount(0);
+  }
 
-  await build.click();
-  await expect(x86).toBeChecked();
-  await expect(checkbox(missing)).toBeChecked();
-  await expect(checkbox("i586")).not.toBeChecked();
-  await expect(aarch64).not.toBeChecked();
-
-  await aarch64Label.click();
-  await expect(aarch64).toBeChecked();
-  await aarch64Label.click();
-  await expect(aarch64).not.toBeChecked();
-  await x86.press("Space");
-  await expect(x86).not.toBeChecked();
-  await x86.press("Space");
-  await expect(x86).toBeChecked();
-  await identity.click();
-  await save.press("Enter");
-  await expect(status).toHaveText("No changes to save.");
-  expect(updates).toEqual([]);
-
-  await build.click();
-  await aarch64Label.click();
-  await x86.press("Space");
-  await identity.click();
-  await expect(group).toBeHidden();
-  await title.fill("Updated scheduler configuration");
-  await save.press("Enter");
-
-  const error = page.getByRole("alert").filter({
-    hasText: "Configuration was not saved.",
-  });
-  await expect(error).toContainText("Architecture does not exist");
-  await expect(error).toBeFocused();
-  expect(updates).toHaveLength(1);
-  expect(updates[0]?.schedulers).toHaveLength(2);
-  expect(updates[0]).toEqual({
-    title: "Updated scheduler configuration",
-    schedulers: expect.arrayContaining(["aarch64", missing]),
-  });
-  await expect(title).toHaveValue("Updated scheduler configuration");
-  await page.getByRole("button", { name: "Review Build & cleanup" }).click();
-  await expect(aarch64).toBeChecked();
-  await expect(x86).not.toBeChecked();
-  await expect(checkbox(missing)).toBeChecked();
-
-  await checkbox(missing).press("Space");
-  await identity.click();
-  await save.press("Enter");
-  await expect(status).toHaveText("Changes saved.");
-  expect(updates[1]).toEqual({
-    title: "Updated scheduler configuration",
-    schedulers: ["aarch64"],
-  });
-
-  await build.click();
-  await aarch64Label.click();
-  await identity.click();
-  await save.press("Enter");
-  await expect(status).toHaveText("Changes saved.");
-  expect(updates[2]).toEqual({ schedulers: [] });
+  await page.getByRole("tab", { name: "Site identity" }).click();
+  await page.getByRole("textbox", { name: "Site title" }).fill("Updated title");
+  await page.getByRole("button", { name: "Save changes" }).press("Enter");
+  await expect(page.getByText("Changes saved.")).toBeVisible();
+  expect(updates).toEqual([{ title: "Updated title" }]);
 });
 
 test("configuration tabs are keyboard reachable at 320px and account policy is read-only", async ({
@@ -511,7 +432,25 @@ test("worker monitor compares architectures and refreshes without exposing maske
       "A worker with spare slots can count as both building and available.",
     ),
   ).toBeVisible();
-  const queues = page.getByRole("table", { name: "Jobs by architecture" });
+  const readiness = page.getByRole("region", {
+    name: "Architecture readiness",
+    exact: true,
+  });
+  const readinessScroll = readiness.getByRole("region", {
+    name: "Readiness by architecture",
+    exact: true,
+  });
+  const aarch64 = readinessScroll.getByRole("row").filter({
+    has: page.getByRole("rowheader", { name: "aarch64", exact: true }),
+  });
+  await expect(aarch64.getByText("No workers", { exact: true })).toBeVisible();
+  await expect(
+    aarch64.getByRole("cell", { name: "0", exact: true }),
+  ).toHaveCount(4);
+  const queues = page.getByRole("table", {
+    name: "Jobs by architecture",
+    exact: true,
+  });
   const waiting = queues.getByRole("row", { name: /x86_64/ });
   const blocked = queues.getByRole("row", { name: /aarch64/ });
   await expect(waiting.getByRole("cell")).toHaveText(["4", "0"]);
@@ -529,23 +468,25 @@ test("worker monitor compares architectures and refreshes without exposing maske
   await expect.poll(() => fillRatio("2")).toBe(0.5);
   const refresh = page.getByRole("button", { name: "Refresh", exact: true });
   await refresh.press("Tab");
+  await expect(readinessScroll).toBeFocused();
+  await page.keyboard.press("Tab");
   await expect(
     page.getByRole("region", { name: "Jobs by architecture" }),
   ).toBeFocused();
   const scheduler = page.getByRole("table", {
     name: "Scheduler queues by architecture",
+    exact: true,
   });
-  await expect(scheduler.getByRole("row", { name: /x86_64/ })).toContainText(
-    "running",
-  );
+  const x86Scheduler = scheduler.getByRole("row", { name: /x86_64/ });
+  await expect(x86Scheduler).toContainText("running");
   await expect(
-    scheduler.getByRole("cell", { name: "7", exact: true }),
+    x86Scheduler.getByRole("cell", { name: "7", exact: true }),
   ).toBeVisible();
   await expect(
-    scheduler.getByRole("cell", { name: "0", exact: true }),
+    x86Scheduler.getByRole("cell", { name: "0", exact: true }),
   ).toBeVisible();
   await expect(
-    scheduler.getByRole("cell", { name: "Not reported", exact: true }),
+    x86Scheduler.getByRole("cell", { name: "Not reported", exact: true }),
   ).toBeVisible();
   const current = page.getByRole("table", { name: "Current build jobs" });
   await expect(

@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useId } from "react";
 import type { Schema } from "../api/client";
 import { componentsOptions } from "../api/queries/instance";
+import { ArchitectureReadiness } from "../components/ArchitectureReadiness";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import {
@@ -131,6 +132,11 @@ export function ComponentsPage() {
           </TableBody>
         </table>
       </div>
+      {(data || query.isError) && (
+        <ArchitectureReadiness
+          architectureReadiness={data?.snapshot.architecture_readiness}
+        />
+      )}
     </div>
   );
 }

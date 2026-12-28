@@ -4,6 +4,7 @@ import { useId, type ReactNode } from "react";
 import type { Schema } from "../../api/client";
 import { workerStatusOptions } from "../../api/queries/instance";
 import { sourcePackageName } from "../../build/sourcePackage";
+import { ArchitectureReadiness } from "../../components/ArchitectureReadiness";
 import { SlidingNumber } from "../../components/motion-primitives/sliding-number";
 import { Spotlight } from "../../components/motion-primitives/spotlight";
 import { Badge } from "../../components/ui/badge";
@@ -127,6 +128,10 @@ function WorkerMonitor() {
               ))}
             </ul>
           </section>
+          <ArchitectureReadiness
+            architectureReadiness={snapshot.architecture_readiness}
+            detailed
+          />
           <section aria-labelledby="job-queues">
             <h2 id="job-queues">Job queues</h2>
             <JobQueues waiting={snapshot.waiting} blocked={snapshot.blocked} />

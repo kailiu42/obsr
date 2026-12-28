@@ -2,13 +2,7 @@ import type { Locator, Page } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { authenticated } from "../src/test/fixtures";
 import { matrix, project } from "../src/test/fixtures/p1";
-import {
-  admin,
-  architectures,
-  configuration,
-  mockArchitectures,
-  workers,
-} from "./support/adminFixtures";
+import { admin, configuration, workers } from "./support/adminFixtures";
 import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
 import {
@@ -48,7 +42,6 @@ async function mockManagement(page: Page) {
   await page.route("/ui-api/v1/configuration", (route) =>
     route.fulfill({ json: configuration }),
   );
-  await mockArchitectures(page);
   await page.route("/ui-api/v1/workerstatus", (route) =>
     route.fulfill({ json: workers }),
   );
@@ -341,17 +334,6 @@ for (const visual of visualCases) {
         await expect(tab).toHaveAttribute("aria-selected", "true");
         const panel = page.getByRole("tabpanel", { name, exact: true });
         await expect(panel.getByText(content)).toBeVisible();
-        if (name === "Build & cleanup") {
-          const schedulers = panel.getByRole("group", {
-            name: "Enabled scheduler architectures",
-          });
-          await expect(schedulers.getByRole("checkbox")).toHaveCount(
-            architectures.length,
-          );
-          await expect(
-            schedulers.getByRole("checkbox", { name: "x86_64", exact: true }),
-          ).toBeChecked();
-        }
         await auditVisual(page, info, visual, surface);
       });
     }
@@ -395,9 +377,28 @@ for (const visual of visualCases) {
         page.getByRole("link", { name: "Factory / widgets:debug" }),
       ).toBeVisible();
       await expect(
-        page.getByRole("table", { name: "Scheduler queues by architecture" }),
+        page.getByRole("table", {
+          name: "Scheduler queues by architecture",
+          exact: true,
+        }),
+      ).toBeVisible();
+      const readiness = page
+        .getByRole("region", { name: "Architecture readiness", exact: true })
+        .getByRole("region", {
+          name: "Readiness by architecture",
+          exact: true,
+        });
+      await expect(
+        readiness.getByText("No workers", { exact: true }),
       ).toBeVisible();
       await auditVisual(page, info, visual, "worker-monitor");
+      if (visual.options.viewport.width === 390) {
+        await readiness.press("ArrowRight");
+        await expect(readiness).toBeFocused();
+        await expect
+          .poll(() => readiness.evaluate((el) => el.scrollLeft))
+          .toBeGreaterThan(0);
+      }
     });
 
     test("package resources with an editable policy", async ({

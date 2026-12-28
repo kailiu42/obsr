@@ -19,7 +19,6 @@ export type ConfigurationField = { label: string } & (
     }
   | { name: NullableText; kind: "text" | "textarea"; nullable: true }
   | { name: "cleanup_after_days"; kind: "number"; help: string }
-  | { name: "schedulers"; kind: "schedulers"; help: string }
 );
 
 export const configurationGroups: readonly {
@@ -108,12 +107,6 @@ export const configurationGroups: readonly {
     title: "Builds and cleanup",
     fields: [
       {
-        name: "schedulers",
-        label: "Enabled scheduler architectures",
-        kind: "schedulers",
-        help: "Select the architectures to enable for scheduling. Uncheck all to disable all schedulers.",
-      },
-      {
         name: "enforce_project_keys",
         label: "Enforce project signing keys",
         kind: "checkbox",
@@ -191,7 +184,6 @@ export const configurationGroups: readonly {
 export function configurationPatch(
   original: Configuration,
   form: FormData,
-  canEditSchedulers: boolean,
 ): Edit {
   const patch: Edit = {};
   for (const { fields } of configurationGroups) {
@@ -207,17 +199,6 @@ export function configurationPatch(
           const text = form.get(name);
           const value = text === "" ? null : Number(text);
           if ((original[name] ?? null) !== value) patch[name] = value;
-          break;
-        }
-        case "schedulers": {
-          if (!canEditSchedulers) break;
-          const value = new Set(form.getAll(name).map(String));
-          if (
-            value.size !== original.schedulers.length ||
-            original.schedulers.some((arch) => !value.has(arch))
-          ) {
-            patch[name] = [...value];
-          }
           break;
         }
         default: {

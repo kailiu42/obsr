@@ -1,6 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test } from "vitest";
@@ -10,7 +10,8 @@ import { authenticated } from "../../test/fixtures";
 import { problemResponse, server } from "../../test/server";
 
 test("keeps stale worker data only until the API denies access", async () => {
-  let snapshot = {
+  const noWorkers = { online: 0, available: 0, building: 0, offline: 0 };
+  let snapshot: Schema["WorkerOverview"] = {
     workers: {
       online: 2,
       building: 1,
@@ -22,6 +23,38 @@ test("keeps stale worker data only until the API denies access", async () => {
     waiting: [{ arch: "x86_64", jobs: 7 }],
     blocked: [],
     schedulers: [],
+    architecture_readiness: [
+      {
+        arch: "aarch64",
+        readiness: "no_workers",
+        scheduler_state: "running",
+        workers: noWorkers,
+      },
+      {
+        arch: "x86_64",
+        readiness: "ready",
+        scheduler_state: "running",
+        workers: { online: 2, available: 2, building: 1, offline: 0 },
+      },
+      {
+        arch: "ppc64le",
+        readiness: "no_scheduler",
+        scheduler_state: "missing",
+        workers: noWorkers,
+      },
+      {
+        arch: "s390x",
+        readiness: "offline",
+        scheduler_state: "dead",
+        workers: { ...noWorkers, offline: 1 },
+      },
+      {
+        arch: "riscv64",
+        readiness: "unknown",
+        scheduler_state: "unknown",
+        workers: { online: null, available: null, building: 0, offline: null },
+      },
+    ],
     building_job_count: 1,
     building_jobs: [
       {
@@ -32,7 +65,7 @@ test("keeps stale worker data only until the API denies access", async () => {
         target: null,
       },
     ],
-  } satisfies Schema["WorkerOverview"];
+  };
   let problem: 503 | 403 | undefined;
   server.use(
     http.get(sessionPath, () =>
@@ -65,6 +98,54 @@ test("keeps stale worker data only until the API denies access", async () => {
   const queues = await screen.findByRole("table", {
     name: "Jobs by architecture",
   });
+  const readiness = screen.getByRole("region", {
+    name: "Architecture readiness",
+  });
+  const table = within(readiness).getByRole("table", {
+    name: "Readiness by architecture",
+  });
+  expect(
+    within(table)
+      .getAllByRole("columnheader")
+      .map((cell) => cell.textContent),
+  ).toEqual([
+    "Architecture",
+    "Readiness",
+    "Reason",
+    "Scheduler",
+    "Online",
+    "Available",
+    "Building",
+    "Offline",
+  ]);
+  const cellsFor = (arch: string) =>
+    within(table)
+      .getAllByRole("row")
+      .filter((row) => within(row).queryByRole("rowheader", { name: arch }))
+      .flatMap((row) => within(row).getAllByRole("cell"))
+      .map((cell) => cell.textContent);
+  // Staging has a running aarch64 scheduler but only x86_64 workers.
+  expect(cellsFor("aarch64")).toEqual([
+    "No workers",
+    "The scheduler can calculate dependencies, but no eligible workers are online to run builds.",
+    "Running",
+    "0",
+    "0",
+    "0",
+    "0",
+  ]);
+  expect(cellsFor("x86_64")[0]).toBe("Ready");
+  expect(cellsFor("ppc64le")[0]).toBe("No scheduler");
+  expect(cellsFor("s390x")[0]).toBe("Offline / Degraded");
+  expect(cellsFor("riscv64")).toEqual([
+    "Unknown",
+    "Scheduler or worker status could not be established.",
+    "Unknown",
+    "Unknown",
+    "Unknown",
+    "0",
+    "Unknown",
+  ]);
   expect(screen.getByText("old-worker")).toBeVisible();
   const updated = screen.getByText(/Last updated:/).textContent;
   const refresh = screen.getByRole("button", { name: "Refresh" });
@@ -74,6 +155,7 @@ test("keeps stale worker data only until the API denies access", async () => {
     "Showing a stale snapshot.",
   );
   expect(queues).toBeVisible();
+  expect(readiness).toBeVisible();
   expect(screen.getByText("old-worker")).toBeVisible();
   expect(screen.getByText(/Last updated:/).textContent).toBe(updated);
 
@@ -83,6 +165,7 @@ test("keeps stale worker data only until the API denies access", async () => {
     await screen.findByText(/Only site administrators can access this page/),
   ).toBeVisible();
   expect(queues).not.toBeInTheDocument();
+  expect(readiness).not.toBeInTheDocument();
   expect(
     screen.queryByRole("region", { name: "Worker counts" }),
   ).not.toBeInTheDocument();
@@ -106,11 +189,15 @@ test("keeps stale worker data only until the API denies access", async () => {
     screen.queryByRole("heading", { name: /Current jobs/ }),
   ).not.toBeInTheDocument();
   expect(screen.queryByText("old-worker")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("region", { name: "Architecture readiness" }),
+  ).not.toBeInTheDocument();
   expect(screen.queryByText(/Last updated:/)).not.toBeInTheDocument();
 
   problem = undefined;
   snapshot = {
     ...snapshot,
+    architecture_readiness: null,
     waiting: [{ arch: "aarch64", jobs: 3 }],
     building_jobs: snapshot.building_jobs.map((job) => ({
       ...job,
@@ -123,6 +210,31 @@ test("keeps stale worker data only until the API denies access", async () => {
   expect(await screen.findByText("new-worker")).toBeVisible();
   expect(screen.queryByText("old-worker")).not.toBeInTheDocument();
   expect(screen.queryByText("x86_64")).not.toBeInTheDocument();
+  const refreshedReadiness = screen.getByRole("region", {
+    name: "Architecture readiness",
+  });
+  expect(
+    within(refreshedReadiness).getByText(
+      "Architecture readiness is unavailable.",
+    ),
+  ).toBeVisible();
   expect(screen.getByText(/Last updated:/)).toBeVisible();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  snapshot = { ...snapshot, architecture_readiness: [] };
+  await user.click(refresh);
+  expect(
+    await within(refreshedReadiness).findByText("No architectures were found."),
+  ).toBeVisible();
+  expect(
+    within(refreshedReadiness).queryByRole("table"),
+  ).not.toBeInTheDocument();
+
+  delete snapshot.architecture_readiness;
+  await user.click(refresh);
+  expect(
+    await within(refreshedReadiness).findByText(
+      "Architecture readiness is unavailable.",
+    ),
+  ).toBeVisible();
 });

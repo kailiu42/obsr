@@ -41,10 +41,12 @@ const worker: Schema["Component"] = {
 function snapshot(
   components: Schema["Component"][],
   errors: Schema["ComponentGroupError"][] = [],
+  architecture_readiness?: Schema["ComponentStatusResponse"]["architecture_readiness"],
 ) {
   return HttpResponse.json({
     components,
     errors,
+    architecture_readiness,
   } satisfies Schema["ComponentStatusResponse"]);
 }
 
@@ -72,6 +74,57 @@ function frontendRow() {
 }
 
 const refreshButton = () => screen.getByRole("button", { name: "Refresh" });
+
+test("shows readiness from the public snapshot even when component collection is incomplete", async () => {
+  const cases = [
+    ["x86_64", "running", "ready", "Ready"],
+    ["aarch64", "running", "no_workers", "No workers"],
+    ["ppc64le", "missing", "no_scheduler", "No scheduler"],
+    ["s390x", "dead", "offline", "Offline / Degraded"],
+    ["riscv64", "unknown", "unknown", "Unknown"],
+  ] as const;
+  let architectures: Schema["ComponentStatusResponse"]["architecture_readiness"] =
+    cases.map(([arch, scheduler_state, readiness]) => {
+      const online =
+        readiness === "unknown" ? null : readiness === "no_workers" ? 0 : 1;
+      return {
+        arch,
+        scheduler_state,
+        readiness,
+        workers: {
+          online,
+          available: online,
+          building: online === null ? null : 0,
+          offline: online === null ? null : 0,
+        },
+      };
+    });
+  server.use(
+    http.get(componentsPath, () =>
+      snapshot([api], ["control_plane_unconfigured"], architectures),
+    ),
+  );
+  openComponents();
+  const user = userEvent.setup();
+  const summary = within(
+    await screen.findByRole("region", { name: "Architecture readiness" }),
+  );
+  for (const [arch, , , label] of cases) {
+    const row = summary.getByRole("row", { name: new RegExp(arch) });
+    expect(within(row).getByText(label)).toBeVisible();
+  }
+  expect(summary.queryByRole("columnheader", { name: "Online" })).toBeNull();
+  expect(componentRow("api").getByText("Running")).toBeVisible();
+
+  architectures = [];
+  await user.click(refreshButton());
+  expect(await summary.findByText(/no architectures/i)).toBeVisible();
+  expect(summary.queryByRole("rowheader", { name: "aarch64" })).toBeNull();
+
+  architectures = null;
+  await user.click(refreshButton());
+  expect(await summary.findByText(/readiness is unavailable/i)).toBeVisible();
+});
 
 const failures = [
   ["timeout", "Timed out"],
