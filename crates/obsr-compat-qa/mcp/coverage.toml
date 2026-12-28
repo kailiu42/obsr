@@ -136,6 +136,16 @@ ref = "openapi:GET /ui-api/v1/projects/{layer}/packages/{package}/yocto/composit
 entries = ["openapi:GET /ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions"]
 
 [[exclusions]]
+reason = "Browser JSON view; MCP already exposes source diff."
+ref = "openapi:GET /ui-api/v1/projects/{project}/packages/{package}/diff"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/packages/{package}/diff"]
+
+[[exclusions]]
+reason = "Browser JSON view; MCP already exposes source linkdiff."
+ref = "openapi:GET /ui-api/v1/projects/{project}/packages/{package}/linkdiff"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/packages/{package}/linkdiff"]
+
+[[exclusions]]
 reason = "Yocto build progress and cache statistics are part of the HTTP API, not the v1 MCP tool contract."
 ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}"
 entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/builds/{repo}/{arch}"]
