@@ -157,15 +157,38 @@ the same origin; `obsr-webui` only serves static content.
   `obs_scm_bridge`, and Git LFS from this image.
   The image smoke test uses local HTTPS fixtures and requires `openssl` on the
   build host.
-- Dependabot groups `bci-base` and `bci-micro` digest updates for the
-  current tag in one PR. Review both pins; if only one index was rebuilt,
-  the other digest stays unchanged. The image build rejects different
-  glibc versions in the builder and runtime rootfs. The Docker update job
-  declares `registry.suse.com` and its anonymous token issuer `scc.suse.com`
-  in `.github/dependabot.yml` so the Dependabot proxy allows both hosts.
-  Update those declarations if the registry or token issuer changes.
 - CI adds the OCI `org.opencontainers.image.base.name` and `base.digest`
   labels from the `bci-micro` pin. Plain local builds omit these labels.
+
+## Refreshing SUSE BCI pins
+
+**Refresh BCI pins** runs every Monday at 03:00 Asia/Shanghai. It reads both
+SUSE indexes anonymously, keeps the current tag, and opens or updates one PR
+when a digest changes. If only one index was rebuilt, the other pin stays
+unchanged. Review both pins and the image smoke checks before merging. The
+image build rejects different glibc versions in the builder and runtime rootfs.
+Dependabot still updates npm and GitHub Actions; its hosted proxy blocks the
+SUSE Docker registry.
+
+Repository owner setup:
+
+1. In [GitHub App settings](https://github.com/settings/apps), create a private
+   App with webhooks disabled. Grant repository permissions **Contents: Read and
+   write** and **Pull requests: Read and write**. Install it on only
+   `kailiu42/obsr`; do not give it a ruleset bypass or enable the repository's
+   **Allow GitHub Actions to create and approve pull requests** setting.
+2. Copy the App's **Client ID** and generate a private key from the App's
+   settings. Under the repository's **Settings → Secrets and variables →
+   Actions**, add repository secrets `BCI_REFRESH_APP_CLIENT_ID` (Client ID) and
+   `BCI_REFRESH_APP_PRIVATE_KEY` (the complete PEM). Do not commit the key.
+3. In **Actions → Refresh BCI pins**, run on `main` with **check-only** selected
+   to verify registry reads and see the diff without App credentials. Clear
+   **check-only** to allow PR creation when a pin actually changes.
+
+The workflow reserves `automation/bci-pins` as an App-only branch and replaces
+its commit when the proposed pins change. Do not put manual commits there.
+Generated commits carry the App bot's matching sign-off, and App-created PRs
+run the normal CI and review checks.
 
 The weekly Base images workflow flags a pin only if it differs from the
 registry's current index and more than 14 days have passed since the first
@@ -173,15 +196,12 @@ newer Linux amd64 version was built. Later rebuilds do not restart the
 window, and other architectures do not affect it. The check fails if it
 cannot determine a trustworthy build time from the SUSE BCI image labels.
 Running `freshness` locally also requires `skopeo` to list the upstream
-version tags. If a refresh PR is missing, first check the Dependabot job
-log for `egress not allowlisted`. To refresh the pins manually, look up
-both current indexes and update the two `FROM` pins in
-`deploy/container/Containerfile` in the same PR:
+version tags. If an expected PR is missing, check the **Refresh BCI pins** run
+for registry or App authentication errors. To refresh manually, run the same
+index lookup and submit any changes in one PR:
 
 ```sh
-for name in bci-base bci-micro; do
-  docker buildx imagetools inspect "registry.suse.com/bci/$name:16.1"
-done
+bash deploy/container/bci-pins.sh refresh
 bash deploy/container/bci-pins.sh labels
 bash deploy/container/bci-pins.sh freshness 14
 ```

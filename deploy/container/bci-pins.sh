@@ -9,17 +9,19 @@ fail() {
 containerfile="${BASH_SOURCE[0]%/*}/Containerfile"
 mode=${1:-}
 case "$mode:$#" in
-  labels:1) ;;
+  labels:1|refresh:1) ;;
   freshness:2)
     [[ $2 =~ ^[1-9][0-9]{0,5}$ ]] || fail 'Expected a positive number of days.'
     ;;
-  *) fail 'Usage: bci-pins.sh labels | freshness <days>' ;;
+  *) fail 'Usage: bci-pins.sh labels | freshness <days> | refresh' ;;
 esac
 
 from='^[[:blank:]]*[Ff][Rr][Oo][Mm][[:blank:]]+'
 pin='^FROM (registry\.suse\.com/bci/bci-(base|micro):([[:alnum:]_][[:alnum:]_.-]{0,127}))@(sha256:[0-9a-f]{64}) AS (bci-base|micro)$'
-declare -A refs digests tags
+declare -A refs digests tags pin_lines
+line_number=0
 while IFS= read -r line || [[ -n $line ]]; do
+  line_number=$((line_number + 1))
   [[ $line =~ $from && ${line,,} == *registry.suse.com/* ]] || continue
   [[ $line =~ $pin ]] || fail 'Expected a literal SUSE BCI FROM pin with a SHA-256 digest.'
   kind=${BASH_REMATCH[2]}
@@ -31,6 +33,7 @@ while IFS= read -r line || [[ -n $line ]]; do
   refs[$kind]=${BASH_REMATCH[1]}
   tags[$kind]=${BASH_REMATCH[3]}
   digests[$kind]=${BASH_REMATCH[4]}
+  pin_lines[$kind]=$line_number
 done < "$containerfile"
 
 [[ ${refs[base]+present} && ${refs[micro]+present} ]] ||
@@ -40,6 +43,30 @@ done < "$containerfile"
 if [[ $mode == labels ]]; then
   printf 'org.opencontainers.image.base.name=%s\norg.opencontainers.image.base.digest=%s\n' \
     "${refs[micro]}" "${digests[micro]}"
+  exit 0
+fi
+
+current_index_digest() {
+  local ref=$1 manifest
+  manifest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$ref") ||
+    fail "Could not inspect $ref."
+  jq -ser 'select(length == 1) | .[0] | select(.manifests | type == "array") |
+    .digest | strings | select(test("\\Asha256:[a-f0-9]{64}\\z"))' <<< "$manifest" ||
+    fail "Expected an image index for $ref."
+}
+
+if [[ $mode == refresh ]]; then
+  edits=()
+  for kind in base micro; do
+    current=$(current_index_digest "${refs[$kind]}") || exit 1
+    pinned=${digests[$kind]}
+    if [[ $current != "$pinned" ]]; then
+      edits+=(-e "${pin_lines[$kind]}s/@$pinned /@$current /")
+    fi
+  done
+  if ((${#edits[@]})); then
+    sed -i "${edits[@]}" -- "$containerfile" || fail "Could not update $containerfile."
+  fi
   exit 0
 fi
 
@@ -77,11 +104,7 @@ status=0
 for kind in base micro; do
   ref=${refs[$kind]}
   pinned=${digests[$kind]}
-  manifest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$ref") ||
-    fail "Could not inspect $ref."
-  current=$(jq -er 'select(.manifests | type == "array") |
-    .digest | select(test("^sha256:[a-f0-9]{64}$"))' <<< "$manifest") ||
-    fail "Expected an image index for $ref."
+  current=$(current_index_digest "$ref") || exit 1
   printf '%s: pinned=%s current=%s\n' "$ref" "$pinned" "$current"
   [[ $current != "$pinned" ]] || continue
 

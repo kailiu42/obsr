@@ -250,3 +250,40 @@ base_tags='not JSON' assert_freshness 'malformed tag list JSON' 'Could not parse
 base_tags='{"Tags":"16.1-19.9"}' assert_freshness 'tag list is not an array' 'Could not parse version tags' "$base_repo"
 
 printf 'BCI freshness fixtures: %s passed.\n' "$freshness_count"
+
+refresh_count=0
+assert_refresh() {
+  local name=$1 expected_error=$2 status=0 error
+  shift 2
+  bash "$fixture/bci-pins.sh" refresh 2>"$fixture/error" || status=$?
+  error=$(<"$fixture/error")
+  if [[ -z $expected_error && $status == 0 && -z $error ||
+    -n $expected_error && $status == 1 && $error == *"::error::$expected_error"* ]] &&
+    diff -u <(printf '%s\n' "$@") "$fixture/Containerfile"; then
+    refresh_count=$((refresh_count + 1))
+    return
+  fi
+  printf 'Unexpected refresh result: %s (exit %s)\n%s\n' "$name" "$status" "$error" >&2
+  exit 1
+}
+
+updated_base=${base/"$base_digest"/"$registry_base_digest"}
+updated_micro=${micro/"$micro_digest"/"$micro_current_digest"}
+unchanged="# $base"
+builder='FROM bci-base AS builder'
+write_fixture "$micro" "$unchanged" "$base" "$builder"
+registry_micro_digest=$micro_current_digest assert_refresh 'both pins changed' '' \
+  "$updated_micro" "$unchanged" "$updated_base" "$builder"
+registry_micro_digest=$micro_current_digest assert_refresh 'current pins are unchanged on rerun' '' \
+  "$updated_micro" "$unchanged" "$updated_base" "$builder"
+
+write_fixture "$base" "$builder" "$micro" "$unchanged"
+assert_refresh 'only the base pin changed' '' "$updated_base" "$builder" "$micro" "$unchanged"
+
+write_fixture "$base" "$micro"
+docker_failure=$micro_ref assert_refresh 'second inspection failed' \
+  "Could not inspect $micro_ref." "$base" "$micro"
+registry_micro_digest=invalid assert_refresh 'second index has an invalid digest' \
+  "Expected an image index for $micro_ref." "$base" "$micro"
+
+printf 'BCI refresh fixtures: %s passed.\n' "$refresh_count"
