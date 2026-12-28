@@ -141,13 +141,6 @@ fn validates_the_upstream_program_contract_even_for_unselected_modes() {
     );
 
     for (name, params, reason) in [
-        ("obs_scm", vec![], ServiceParameterError::UnsupportedProgram),
-        ("tar_scm", vec![], ServiceParameterError::UnsupportedProgram),
-        (
-            "obs_scm_bridge",
-            vec![],
-            ServiceParameterError::UnsupportedProgram,
-        ),
         (
             "verify_file",
             vec![("file", "example")],
@@ -232,6 +225,178 @@ fn read_frozen_steps(steps: &[ServiceStep]) -> Result<ServicePlan, serde_json::E
     serde_json::from_str(&json)
 }
 
+#[test]
+fn mixed_package_plan_survives_merge_and_queue_round_trips() {
+    // Build-time sequence from SUSE:SLFO:1.2/glib2, with opaque values
+    // exercising references, duplicate parameters, and XML newline handling.
+    let xml = br#"<services>
+      <service name="obs_scm" mode="manual">
+        <param name="versionrewrite-pattern">(.*)\+0</param>
+        <param name="versionrewrite-replacement">\1</param>
+        <param name="exclude">a &amp; &lt;b&gt;&#13;&#10;&#9;&quot;&apos;</param>
+        <param name="exclude"/>
+      </service>
+      <service name="tar" mode="buildtime"/>
+      <service name="recompress" mode="buildtime">
+        <param name="file">*.tar</param>
+        <param name="compression">zst</param>
+      </service>
+      <service name="cargo_vendor" mode="disabled"/>
+      <service name="format_spec_file" mode="localonly"/>
+    </services>"#;
+    let parsed = Services::parse(xml).expect("valid package definition");
+    assert_eq!(parsed.raw(), xml);
+    let package = parsed.into_plan();
+    assert_eq!(package.steps()[0].params[2].value, "a & <b>\r\n\t\"'");
+    assert_eq!(package.steps()[0].params[3].value, "");
+    assert!(package.steps()[1].program().is_none());
+    assert!(package.steps()[1].validate_program().is_err());
+    assert!(package.steps()[2].validate_program().is_err());
+
+    let mut combined = vec![step("set_version", ServiceMode::Default, &[])];
+    combined.extend(package.into_steps());
+    let combined = ServicePlan::try_from(combined).expect("valid merged plan");
+    let stored = serde_json::to_string(&combined).expect("serializable plan");
+    let restored: ServicePlan = serde_json::from_str(&stored).expect("readable queue plan");
+    assert_eq!(restored, combined);
+    let encoded = to_xml(&restored).expect("representable plan");
+    assert_eq!(
+        Services::parse(encoded.as_bytes())
+            .expect("valid emitted XML")
+            .plan(),
+        &combined,
+    );
+    assert!(
+        combined
+            .selected(ServiceSelection::Server)
+            .map(|step| step.name.as_str())
+            .eq(["set_version"])
+    );
+}
+
+#[test]
+fn old_queue_array_with_default_and_explicit_modes_is_unchanged() {
+    let json = r#"[{"name":"set_version","params":[]},{"name":"download_files","mode":"disabled","params":[]}]"#;
+    let plan: ServicePlan = serde_json::from_str(json).expect("existing queue format");
+    assert_eq!(plan.steps()[0].mode, ServiceMode::Default);
+    assert_eq!(plan.steps()[1].mode, ServiceMode::Disabled);
+    assert_eq!(
+        serde_json::to_string(&plan).expect("serialize queue plan"),
+        json
+    );
+}
+
+#[test]
+fn buildtime_archive_definitions_have_bounded_parameter_contracts() {
+    for compression in ["gz", "xz", "zstd", "zst"] {
+        let xml = format!(
+            "<services><service name='tar' mode='buildtime'>\
+             <param name='obsinfo'>source.obsinfo</param><param name='subdir'>src/lib</param>\
+             <param name='filename'>custom</param><param name='version'>_none_</param>\
+             </service><service name='recompress' mode='buildtime'>\
+             <param name='file'>*.tar</param><param name='compression'>{compression}</param>\
+             </service></services>"
+        );
+        let parsed = Services::parse(xml.as_bytes()).expect("build-time archive definition");
+        assert_eq!(parsed.plan().steps()[1].params[1].value, compression);
+        assert_eq!(parsed.plan().selected(ServiceSelection::Server).count(), 0);
+    }
+    for (mode, name, params) in [
+        ("", "tar", ""),
+        (" mode='trylocal'", "tar_scm", ""),
+        (" mode='serveronly'", "obs_scm", ""),
+        (" mode='buildtime'", "tar_scm", ""),
+        (
+            " mode='buildtime'",
+            "tar",
+            "<param name='outdir'>private</param>",
+        ),
+        (
+            " mode='buildtime'",
+            "tar",
+            "<param name='subdir'>src/../private</param>",
+        ),
+        (
+            " mode='buildtime'",
+            "tar",
+            "<param name='obsinfo'>/private.obsinfo</param>",
+        ),
+        (
+            " mode='buildtime'",
+            "tar",
+            "<param name='filename'>--private</param>",
+        ),
+        (
+            " mode='buildtime'",
+            "tar",
+            "<param name='filename'>one</param><param name='filename'>two</param>",
+        ),
+        (
+            " mode='buildtime'",
+            "recompress",
+            "<param name='compression'>zst</param>",
+        ),
+        (
+            "",
+            "recompress",
+            "<param name='file'>*.tar</param><param name='compression'>zst</param>",
+        ),
+    ] {
+        let xml = format!("<services><service name='{name}'{mode}>{params}</service></services>");
+        assert!(
+            matches!(Services::parse(xml.as_bytes()), Err(ServicesError::Plan(_))),
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn opaque_parameters_reject_unsafe_names_and_invalid_xml_characters() {
+    for name in ["", "--flag", "bad=name", "bad name", "bad\"name", "outdir"] {
+        let steps = [step("custom", ServiceMode::Manual, &[(name, "private")])];
+        let name = name.replace('"', "&quot;");
+        let xml = format!(
+            "<services><service name='custom' mode='manual'><param name='{name}'>private</param></service></services>"
+        );
+        let error = ServicePlanError::Step {
+            position: 1,
+            service: steps[0].name.clone(),
+            source: ServiceParameterError::UnknownParameter { position: 1 },
+        };
+        assert_plan_readers(&xml, Vec::from(steps), Err(error));
+    }
+    for (value, reference) in [("\0", "&#0;"), ("\u{b}", "&#11;"), ("\u{ffff}", "&#xffff;")] {
+        let steps = vec![step("custom", ServiceMode::LocalOnly, &[("key", value)])];
+        assert!(read_frozen_steps(&steps).is_err());
+        assert!(matches!(
+            ServicePlan::new(steps),
+            Err(ServicePlanError::Step {
+                source: ServiceParameterError::InvalidXmlValue { position: 1 },
+                ..
+            })
+        ));
+        let xml = format!(
+            "<services><service name='custom' mode='localonly'><param name='key'>{reference}</param></service></services>"
+        );
+        assert!(matches!(
+            Services::parse(xml.as_bytes()),
+            Err(ServicesError::Malformed { .. })
+        ));
+    }
+}
+
+#[test]
+fn escaped_opaque_parameter_cannot_exceed_xml_byte_limit() {
+    let text = "&".repeat(MAX_SERVICE_BYTES / 5);
+    let plan = ServicePlan::new(vec![step(
+        "custom",
+        ServiceMode::Disabled,
+        &[("key", &text)],
+    )])
+    .expect("decoded plan fits");
+    assert_eq!(to_xml(&plan), Err(ServicesError::DocumentTooLarge));
+}
+
 fn assert_plan_readers(
     document: &str,
     steps: Vec<ServiceStep>,
@@ -284,10 +449,10 @@ fn assert_service_count_limit(split: usize) {
         let document = format!(
             "<services>{}{}</services>",
             EMPTY_DOWNLOAD.repeat(split),
-            "<service name='set_version' mode='manual'/>".repeat(count - split)
+            "<service name='custom' mode='manual'/>".repeat(count - split)
         );
         let mut steps = vec![step("download_files", ServiceMode::Default, &[]); split];
-        steps.resize(count, step("set_version", ServiceMode::Manual, &[]));
+        steps.resize(count, step("custom", ServiceMode::Manual, &[]));
         assert_plan_readers(&document, steps, expected);
     }
 }
@@ -361,7 +526,8 @@ fn enforces_combined_plan_text_byte_limit() {
 fn json_deserialization_cannot_bypass_plan_validation() {
     for input in [
         r#"[{"name":"download_files","mode":"default"}]"#,
-        r#"[{"name":"tar_scm","mode":"disabled"}]"#,
+        r#"[{"name":"tar_scm","mode":"serveronly"}]"#,
+        r#"[{"name":"tar","mode":"buildtime","params":[{"name":"outdir","value":"hidden"}]}]"#,
         r#"[{"name":"download_files","extra":"hidden"}]"#,
         r#"[{"name":"download_files","params":[{"name":"outdir","value":"hidden"}]}]"#,
         r#"[{"name":"verify_file","mode":"buildtime","params":[{"name":"verifier","value":"hidden"}]}]"#,
@@ -443,7 +609,7 @@ proptest! {
     ) {
         let mut steps = vec![step("download_files", ServiceMode::Default, &[]); before + after + 1];
         steps[before] = if mutation == 0 {
-            step("download_files", ServiceMode::Disabled, &[])
+            step("download_files", ServiceMode::ServerOnly, &[])
         } else {
             step(
                 "extract_file",
@@ -486,9 +652,10 @@ proptest! {
 
         // Encode the mutated invocation directly: to_xml only accepts validated plans.
         let mut document = format!(
-            "<services>{}<service name='{}' mode='disabled'>",
+            "<services>{}<service name='{}' mode='{}'>",
             EMPTY_DOWNLOAD.repeat(before),
-            target.name
+            target.name,
+            target.mode.as_attribute().expect("explicit test mode"),
         );
         for param in &target.params {
             write!(document, "<param name='{}'>{}</param>", param.name, param.value)

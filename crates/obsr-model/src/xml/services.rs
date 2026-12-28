@@ -13,7 +13,7 @@ use crate::service::{
 };
 use crate::types::ProjectName;
 
-use super::strict::is_xml_character;
+use super::is_xml_character;
 
 /// A validated service definition and its original `_service` XML bytes.
 #[derive(Clone, PartialEq, Eq)]
@@ -100,7 +100,8 @@ impl<'xml> ProjectServices<'xml> {
     /// Reads project definitions, allowing up to 64 links in addition to local steps.
     ///
     /// # Errors
-    /// Rejects invalid package service syntax, malformed links and oversized documents.
+    /// Rejects steps outside the approved program contracts, malformed links, and
+    /// oversized documents.
     pub fn parse(raw: &'xml [u8]) -> Result<Self, ServicesError> {
         let mut links = Vec::new();
         let local = Services::parse_definition(raw, Some(&mut links))?;
@@ -154,10 +155,20 @@ pub fn to_xml(plan: &ServicePlan) -> Result<String, ServicesError> {
         xml.push_str(">\n");
         for param in &step.params {
             xml.push_str("    <param name=\"");
-            // A validated plan contains only the fixed program parameter names.
-            xml.push_str(&param.name);
+            xml.push_str(&escape::escape(&param.name));
             xml.push_str("\">");
-            xml.push_str(&escape::escape(&param.value));
+            // Literal CR would be normalized to LF when read back as XML text.
+            for text in param.value.split_inclusive('\r') {
+                if let Some(text) = text.strip_suffix('\r') {
+                    xml.push_str(&escape::escape(text));
+                    xml.push_str("&#13;");
+                } else {
+                    xml.push_str(&escape::escape(text));
+                }
+                if xml.len() > MAX_SERVICE_BYTES {
+                    return Err(ServicesError::DocumentTooLarge);
+                }
+            }
             xml.push_str("</param>\n");
             if xml.len() > MAX_SERVICE_BYTES {
                 return Err(ServicesError::DocumentTooLarge);
@@ -273,7 +284,11 @@ impl<'xml> Parser<'xml> {
         if !matches!(self.structural_event()?, Event::Eof) {
             return Err(self.malformed());
         }
-        Ok(ServicePlan::new(steps)?)
+        if links.is_some() {
+            Ok(ServicePlan::from_project_steps(steps)?)
+        } else {
+            Ok(ServicePlan::new(steps)?)
+        }
     }
 
     fn step(
