@@ -182,6 +182,7 @@ pub(crate) fn documented_business() -> OpenApiRouter<AppState> {
         .merge(v1::resource_statistics::router())
         .merge(v1::resources::router())
         .merge(v1::results::router())
+        .merge(v1::history::router())
         .merge(v1::logs::router())
         .merge(v1::services::router())
         .merge(v1::scmsync::router())

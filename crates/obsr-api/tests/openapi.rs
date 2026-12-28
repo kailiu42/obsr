@@ -52,6 +52,140 @@ fn build_log_download_documents_current_and_snapshot_errors() {
 }
 
 #[test]
+fn history_operations_document_filters_pages_and_exact_archives() {
+    let api = contract();
+    let paths = &api["paths"];
+    for (path, operation_id, package_location) in [
+        (
+            "/ui-api/v1/projects/{project}/job-history",
+            "listJobHistory",
+            "query",
+        ),
+        (
+            "/ui-api/v1/projects/{project}/packages/{package}/build-history",
+            "listBuildHistory",
+            "path",
+        ),
+    ] {
+        let operation = &paths[path]["get"];
+        assert_eq!(operation["operationId"], operation_id);
+        assert_eq!(operation["security"], json!([{}, {"sessionCookie": []}]));
+        let parameters = operation["parameters"]
+            .as_array()
+            .expect("history parameters");
+        for name in [
+            "repository",
+            "arch",
+            "since",
+            "before",
+            "code",
+            "min_duration",
+            "max_duration",
+            "worker",
+            "reason",
+            "cursor",
+            "limit",
+        ] {
+            let parameter = parameters
+                .iter()
+                .find(|parameter| parameter["in"] == "query" && parameter["name"] == name)
+                .unwrap_or_else(|| panic!("missing {operation_id} query parameter {name}"));
+            assert_eq!(parameter["required"], false, "{name}");
+        }
+        let package_parameters = parameters
+            .iter()
+            .filter(|parameter| parameter["name"] == "package")
+            .collect::<Vec<_>>();
+        let [package] = package_parameters.as_slice() else {
+            panic!("expected exactly one package parameter for {operation_id}");
+        };
+        assert_eq!(package["in"], package_location);
+        assert_eq!(package["required"], package_location == "path");
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/BuildHistoryPage"
+        );
+    }
+
+    let page = &api["components"]["schemas"]["BuildHistoryPage"];
+    assert_eq!(page["properties"]["items"]["type"], "array");
+    assert_eq!(
+        page["properties"]["next_cursor"]["type"],
+        json!(["string", "null"])
+    );
+    let item = resolve_schema(&api, &page["properties"]["items"]["items"]);
+    let required = item["required"].as_array().expect("history item fields");
+    for field in [
+        "target",
+        "package",
+        "base_package",
+        "flavor",
+        "job_id",
+        "attempt",
+        "versrel",
+        "bcnt",
+        "rev",
+        "srcmd5",
+        "started_at",
+        "finished_at",
+        "duration_seconds",
+        "code",
+        "worker",
+        "reason",
+        "failure_reason",
+        "log",
+    ] {
+        assert!(
+            required.contains(&json!(field)),
+            "missing history item field {field}"
+        );
+    }
+
+    let log = &paths["/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/jobs/{job_id}/attempts/{attempt}/log"]
+        ["get"];
+    assert_eq!(log["operationId"], "getBuildAttemptLog");
+    assert_eq!(log["security"], json!([{}, {"sessionCookie": []}]));
+    let parameters = log["parameters"]
+        .as_array()
+        .expect("attempt log parameters");
+    for (location, names) in [
+        (
+            "path",
+            &[
+                "project",
+                "package",
+                "repository",
+                "arch",
+                "job_id",
+                "attempt",
+            ][..],
+        ),
+        ("query", &["offset", "tail_bytes"][..]),
+    ] {
+        for name in names {
+            assert!(
+                parameters
+                    .iter()
+                    .any(|parameter| parameter["in"] == location
+                        && parameter["name"] == *name
+                        && parameter["required"] == (location == "path")),
+                "missing {location} parameter {name}"
+            );
+        }
+    }
+    assert_eq!(
+        log["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/BuildLog"
+    );
+    for status in ["404", "503"] {
+        assert_eq!(
+            log["responses"][status]["content"]["application/problem+json"]["schema"]["$ref"],
+            "#/components/schemas/Problem"
+        );
+    }
+}
+
+#[test]
 fn component_inventory_is_a_public_get_operation() {
     let api = contract();
     let paths = &api["paths"];

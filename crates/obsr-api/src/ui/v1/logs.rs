@@ -10,9 +10,9 @@ use axum::{
     response::{Response, sse::Event},
 };
 use futures_util::{StreamExt, stream};
-use obsr_backend::{BackendErrorKind, ByteRange, LogSelect, ResultQuery};
-use obsr_db::build::jobs::JobAttempt;
-use obsr_model::types::{Arch, MultibuildName, ProjectName, Prpa, RepoName};
+use obsr_backend::{BackendErrorKind, ByteRange, LogSelect, LogService, ResultQuery};
+use obsr_db::build::{history::history_attempt, jobs::JobAttempt};
+use obsr_model::types::{Arch, Attempt, JobId, MultibuildName, ProjectName, Prpa, RepoName};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep_until, timeout};
 use utoipa::{IntoParams, ToSchema};
@@ -27,7 +27,7 @@ use crate::{
         yocto,
     },
     error::ApiError,
-    source::invalid,
+    source::{invalid, yocto_plan},
     ui::{
         UiError,
         problem::Problem,
@@ -50,6 +50,7 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(log))
+        .routes(routes!(attempt_log))
         .routes(routes!(events))
         .routes(routes!(download))
 }
@@ -65,6 +66,23 @@ struct LogPath {
     repository: RepoName,
     #[param(value_type = String)]
     arch: Arch,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Path)]
+struct AttemptLogPath {
+    #[param(value_type = String)]
+    project: ProjectName,
+    #[param(value_type = String)]
+    package: MultibuildName,
+    #[param(value_type = String)]
+    repository: RepoName,
+    #[param(value_type = String)]
+    arch: Arch,
+    #[param(minimum = 1)]
+    job_id: i64,
+    #[param(maximum = 2147483647)]
+    attempt: u32,
 }
 
 struct Target {
@@ -147,7 +165,7 @@ enum LogState {
 #[derive(Serialize, ToSchema)]
 struct BuildLog {
     state: LogState,
-    /// Only live logs have an active attempt.
+    /// The active live attempt or the explicitly requested historical attempt.
     #[schema(required)]
     attempt: Option<u32>,
     start_offset: u64,
@@ -189,6 +207,16 @@ struct LogQuery {
 }
 
 impl LogQuery {
+    fn limit(&self) -> Result<usize, ApiError> {
+        if self.offset.is_some() && self.tail_bytes.is_some() {
+            return Err(invalid("offset and tail_bytes are mutually exclusive"));
+        }
+        if self.tail_bytes.is_some_and(|tail| tail > MAX_TAIL_BYTES) {
+            return Err(invalid("tail_bytes must not exceed 1048576"));
+        }
+        Ok(self.tail_bytes.map_or(PAGE_BYTES, |tail| tail as usize))
+    }
+
     fn start(&self, end: u64) -> u64 {
         match self.tail_bytes {
             Some(tail) => end.saturating_sub(tail),
@@ -218,13 +246,7 @@ async fn log(
     if composition.is_none() {
         target.check(&state, &principal).await?;
     }
-    if query.offset.is_some() && query.tail_bytes.is_some() {
-        return Err(invalid("offset and tail_bytes are mutually exclusive").into());
-    }
-    if query.tail_bytes.is_some_and(|tail| tail > MAX_TAIL_BYTES) {
-        return Err(invalid("tail_bytes must not exceed 1048576").into());
-    }
-    let limit = query.tail_bytes.map_or(PAGE_BYTES, |tail| tail as usize);
+    let limit = query.limit()?;
     if let Some(selection) = composition {
         if let Some(job) = selection.pending {
             return Ok(Json(BuildLog::page(
@@ -306,6 +328,98 @@ async fn log(
     Ok(Json(archive(&log, query, limit, job).await?))
 }
 
+/// Authorize distribution log policy or the exact historical Yocto unit.
+/// Returns true if Yocto history itself proved ownership of the attempt.
+async fn authorize_attempt_log(
+    state: &AppState,
+    principal: &Principal,
+    prpa: &Prpa,
+    package: &MultibuildName,
+    job: JobAttempt,
+) -> Result<bool, ApiError> {
+    if yocto_plan::authorize_unit_attempt_log(state, principal, prpa, package, job).await? {
+        return Ok(true);
+    }
+    let subject = state.authz.subject(principal).await?;
+    let source = build::access::source_package(package)?;
+    let scope = state
+        .authz
+        .package(&subject, prpa.project(), &source)
+        .await?;
+    scope.source_access()?;
+    scope.download_binaries(Some(prpa.repository()), Some(prpa.arch()))?;
+    Ok(false)
+}
+
+/// Read one archived attempt. Never substitutes staged, live or latest output.
+#[utoipa::path(
+    get, operation_id = "getBuildAttemptLog",
+    path = "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/jobs/{job_id}/attempts/{attempt}/log",
+    params(AttemptLogPath, LogQuery),
+    responses(
+        (status = 200, body = BuildLog),
+        (status = 400, body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 401, description = "Session required when anonymous reads are disabled", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 404, description = "Attempt or exact archive unavailable", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 416, body = Problem<'_>, content_type = "application/problem+json", headers(("Content-Range" = String))),
+        (status = 503, body = Problem<'_>, content_type = "application/problem+json")
+    ),
+    security((), ("sessionCookie" = []))
+)]
+async fn attempt_log(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<AttemptLogPath>,
+    Query(query): Query<LogQuery>,
+) -> Result<Json<BuildLog>, UiError> {
+    let prpa = Prpa::new(path.project, path.repository, path.arch);
+    let package = path.package;
+    let job = JobAttempt {
+        id: JobId::new(path.job_id),
+        attempt: Attempt::new(path.attempt),
+    };
+    if path.job_id <= 0 || path.attempt > i32::MAX as u32 {
+        return Err(invalid("job_id or attempt").into());
+    }
+    if !authorize_attempt_log(&state, &principal, &prpa, &package, job).await? {
+        let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+        if obsr_db::build::resolve_target(&mut conn, &prpa)
+            .await
+            .map_err(ApiError::internal)?
+            .is_none()
+            || !history_attempt(&mut conn, &[(&prpa, &package)], &prpa, &package, job)
+                .await
+                .map_err(ApiError::internal)?
+        {
+            return Err(ApiError::missing().into());
+        }
+    }
+    let limit = query.limit()?;
+    let backend = build::access::yocto_backend(&state)?;
+    let _permit = state.sse.log_permit().await;
+    let entry = backend.attempt_log_entry(&prpa, &package, job).await?;
+    let start = query.start(entry.len);
+    let len = (entry.len - start).min(limit as u64);
+    let bytes = if len == 0 {
+        Bytes::new()
+    } else {
+        let log = backend
+            .attempt_log(&prpa, &package, job, start, start + len - 1)
+            .await?;
+        to_bytes(Body::from_stream(log.body), len as usize)
+            .await
+            .map_err(ApiError::internal)?
+    };
+    Ok(Json(archived_page(
+        Some(path.attempt),
+        start,
+        entry.len,
+        &bytes,
+        LogStatus::default(),
+    )))
+}
+
 async fn archive(
     archive: &LogArchive<'_>,
     query: LogQuery,
@@ -335,13 +449,23 @@ async fn archive(
     let bytes = to_bytes(Body::from_stream(log.body), len as usize)
         .await
         .map_err(ApiError::internal)?;
+    Ok(archived_page(None, start, source_len, &bytes, job))
+}
+
+fn archived_page(
+    attempt: Option<u32>,
+    start: u64,
+    source_len: u64,
+    bytes: &[u8],
+    job: LogStatus,
+) -> BuildLog {
     // A partial trailing sequence at EOF cannot be completed by a later page.
     let text = if start + (bytes.len() as u64) < source_len {
-        utf8::complete(&bytes)
+        utf8::complete(bytes)
     } else {
-        &bytes
+        bytes
     };
-    Ok(BuildLog::page(LogState::Archived, None, start, text, job))
+    BuildLog::page(LogState::Archived, attempt, start, text, job)
 }
 
 #[derive(Deserialize, ToSchema)]
