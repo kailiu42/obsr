@@ -96,7 +96,7 @@ impl FromStr for ServiceMark {
     }
 }
 
-/// A syntactically valid service executable name. A plan also checks the approved list.
+/// A syntactically valid service name, not an authorization to execute it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ServiceName(String);
@@ -290,7 +290,7 @@ pub struct ServiceStep {
     pub params: Vec<ServiceParam>,
 }
 
-/// An immutable, bounded plan validated against the fixed service program contracts.
+/// An immutable, bounded plan validated against the source service definition contracts.
 ///
 /// Its JSON representation is an array in execution order, not a map keyed by service
 /// names. All steps are checked, even when not selected by a particular command.
@@ -306,6 +306,17 @@ impl ServicePlan {
     /// Rejects plans exceeding the structural bounds or containing unsupported services
     /// or invalid parameters.
     pub fn new(steps: Vec<ServiceStep>) -> Result<Self, ServicePlanError> {
+        Self::validate(steps, ServiceStep::validate_definition)
+    }
+
+    pub(crate) fn from_project_steps(steps: Vec<ServiceStep>) -> Result<Self, ServicePlanError> {
+        Self::validate(steps, |step| step.validate_program().map(|_| ()))
+    }
+
+    fn validate(
+        steps: Vec<ServiceStep>,
+        validate_step: impl Fn(&ServiceStep) -> Result<(), ServiceParameterError>,
+    ) -> Result<Self, ServicePlanError> {
         if steps.len() > MAX_SERVICE_STEPS {
             return Err(ServicePlanError::TooManySteps);
         }
@@ -326,7 +337,7 @@ impl ServicePlan {
             if text_bytes > MAX_SERVICE_BYTES {
                 return Err(ServicePlanError::TooMuchText);
             }
-            if let Err(source) = step.validate_program() {
+            if let Err(source) = validate_step(step) {
                 return Err(ServicePlanError::Step {
                     position: index + 1,
                     service: step.name.clone(),
@@ -387,7 +398,7 @@ pub enum ServicePlanError {
     /// The combined decoded text exceeds the plan byte limit.
     #[error("source service plan text exceeds {MAX_SERVICE_BYTES} bytes")]
     TooMuchText,
-    /// One step violated its execution contract.
+    /// One step violated its definition contract.
     #[error("source service {position} ({service}): {source}")]
     Step {
         /// One-based position of the step.

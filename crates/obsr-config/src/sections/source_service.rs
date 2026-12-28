@@ -1,6 +1,8 @@
 use std::{fmt, net::IpAddr};
 
-use obsr_model::service::{ServicePlan, ServiceProgram, ServiceSelection, ServiceStep};
+use obsr_model::service::{
+    ServiceParameterError, ServicePlan, ServiceProgram, ServiceSelection, ServiceStep,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -223,36 +225,57 @@ impl SourceServicePolicy {
 
     /// Check every step against the installation policy before selecting server steps in order.
     ///
-    /// The model checks program and parameter contracts when constructing the plan. Policy
-    /// disables apply even to steps not selected. Egress approval is required only for steps
+    /// Policy disables apply to known programs even when not selected. Selected steps must
+    /// satisfy the fixed execution contracts. Egress approval is required only for steps
     /// that would actually start a server-side download.
     ///
     /// # Errors
     ///
-    /// Rejects disabled programs, selected downloads without proxy policy, and oversized runs.
+    /// Rejects disabled programs, invalid selected steps, selected downloads without proxy
+    /// policy, and oversized runs.
     pub fn select_server_steps<'a>(
         &'a self,
         plan: &'a ServicePlan,
     ) -> Result<impl Iterator<Item = ApprovedSourceServiceStep<'a>> + 'a, SourceServicePolicyError>
     {
         let selection = ServiceSelection::Server;
-        let mut selected = 0;
+        let mut approved = Vec::new();
         let mut unauthorized_download = None;
         for (index, step) in plan.steps().iter().enumerate() {
             let position = index + 1;
-            let program = program(step);
+            let selected = selection.includes(step.mode);
+            let program = if selected {
+                Some(step.validate_program().map_err(|source| {
+                    SourceServicePolicyError::InvalidSelectedStep { position, source }
+                })?)
+            } else {
+                step.program()
+            };
+            let Some(program) = program else {
+                // Only unselected definitions can lack a fixed program.
+                continue;
+            };
             if self.disabled_programs.contains(&program) {
                 return Err(SourceServicePolicyError::DisabledProgram { position, program });
             }
-            if selection.includes(step.mode) {
-                selected += 1;
-                if program == ServiceProgram::DownloadFiles && self.download_egress.is_none() {
-                    unauthorized_download.get_or_insert(position);
-                }
+            if selected {
+                let download_egress = if program == ServiceProgram::DownloadFiles {
+                    if self.download_egress.is_none() {
+                        unauthorized_download.get_or_insert(position);
+                    }
+                    self.download_egress.as_ref()
+                } else {
+                    None
+                };
+                approved.push(ApprovedSourceServiceStep {
+                    step,
+                    program,
+                    download_egress,
+                });
             }
         }
 
-        if selected > usize::from(self.limits.max_steps) {
+        if approved.len() > usize::from(self.limits.max_steps) {
             return Err(SourceServicePolicyError::StepLimit {
                 limit: self.limits.max_steps,
             });
@@ -260,24 +283,8 @@ impl SourceServicePolicy {
         if let Some(position) = unauthorized_download {
             return Err(SourceServicePolicyError::DownloadEgressRequired { position });
         }
-        Ok(plan.selected(selection).map(move |step| {
-            let program = program(step);
-            ApprovedSourceServiceStep {
-                step,
-                program,
-                download_egress: if program == ServiceProgram::DownloadFiles {
-                    self.download_egress.as_ref()
-                } else {
-                    None
-                },
-            }
-        }))
+        Ok(approved.into_iter())
     }
-}
-
-fn program(step: &ServiceStep) -> ServiceProgram {
-    step.program()
-        .expect("a validated ServicePlan only contains known programs")
 }
 
 /// One approved step, bound to a fixed program and its own capabilities.
@@ -334,6 +341,13 @@ pub enum SourceServicePolicyError {
         /// Fixed program name.
         program: ServiceProgram,
     },
+    /// A selected step does not meet a fixed execution contract.
+    InvalidSelectedStep {
+        /// One-based position in the original plan.
+        position: usize,
+        /// Redacted reason the step cannot run.
+        source: ServiceParameterError,
+    },
     /// A selected `download_files` step has no proxy policy.
     DownloadEgressRequired {
         /// One-based position in the original plan.
@@ -352,6 +366,9 @@ impl fmt::Display for SourceServicePolicyError {
             Self::DisabledProgram { position, program } => {
                 write!(f, "service {position} ({program}) is disabled by policy")
             }
+            Self::InvalidSelectedStep { position, source } => {
+                write!(f, "service {position} cannot run: {source}")
+            }
             Self::DownloadEgressRequired { position } => {
                 write!(
                     f,
@@ -365,4 +382,11 @@ impl fmt::Display for SourceServicePolicyError {
     }
 }
 
-impl std::error::Error for SourceServicePolicyError {}
+impl std::error::Error for SourceServicePolicyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidSelectedStep { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

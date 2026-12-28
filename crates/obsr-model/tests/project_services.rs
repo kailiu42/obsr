@@ -58,3 +58,27 @@ fn project_links_are_bounded_empty_elements_with_one_project_name() {
         Err(ServicesError::TooManyLinks)
     );
 }
+
+#[test]
+fn project_definitions_reject_package_only_steps_with_or_without_links() {
+    for step in [
+        "<service name='obs_scm' mode='manual'/>",
+        "<service name='custom' mode='disabled'/>",
+        "<service name='custom' mode='localonly'/>",
+        "<service name='tar' mode='buildtime'/>",
+        "<service name='recompress' mode='buildtime'><param name='file'>*.tar</param><param name='compression'>zst</param></service>",
+    ] {
+        let plain = format!("<services>{step}</services>");
+        assert!(Services::parse(plain.as_bytes()).is_ok(), "{plain}");
+        for link in ["", "<link project='Base'/>"] {
+            let xml = format!("<services>{link}{step}</services>");
+            assert!(
+                matches!(
+                    ProjectServices::parse(xml.as_bytes()),
+                    Err(ServicesError::Plan(_))
+                ),
+                "{xml}"
+            );
+        }
+    }
+}

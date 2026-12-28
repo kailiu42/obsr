@@ -4,7 +4,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::ServiceStep;
+use super::{ServiceMode, ServiceStep};
+use crate::xml::is_xml_character;
 
 /// An executable in the approved OBS source service image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -205,13 +206,38 @@ const VERIFY_FILE: &[ServiceParameterSpec] = &[
     required("file", FileName),
 ];
 
+const RECOMPRESS_FILE: ServiceParameterSpec = ServiceParameterSpec {
+    repeatable: true,
+    ..required("file", FilePattern)
+};
+const RECOMPRESS_KEEP: ServiceParameterSpec = optional("keep", Choice(&["enable"]));
 const RECOMPRESS: &[ServiceParameterSpec] = &[
     required("compression", Choice(&["none", "gz", "bz2", "xz", "zstd"])),
-    ServiceParameterSpec {
-        repeatable: true,
-        ..required("file", FilePattern)
-    },
-    optional("keep", Choice(&["enable"])),
+    RECOMPRESS_FILE,
+    RECOMPRESS_KEEP,
+];
+
+// Leap/SLFO sources (e.g. glib2) use `zst` in their build-time definitions.
+const BUILDTIME_RECOMPRESS: &[ServiceParameterSpec] = &[
+    required(
+        "compression",
+        Choice(&["none", "gz", "bz2", "xz", "zstd", "zst"]),
+    ),
+    RECOMPRESS_FILE,
+    RECOMPRESS_KEEP,
+];
+
+// The upstream tar.service descriptor is a build-environment contract, not a
+// ServiceProgram. Omitted arguments let tar discover the submitted .obsinfo files.
+const BUILDTIME_TAR: &[ServiceParameterSpec] = &[
+    optional("obsinfo", FileName),
+    optional("subdir", ArchiveMember),
+    // A filename component also permits tar's special `_none_` version.
+    optional("version", FileName),
+    optional("versionprefix", Version),
+    optional("filename", FileName),
+    optional("extension", FileName),
+    optional("package-meta", YES),
 ];
 
 const SET_VERSION: &[ServiceParameterSpec] = &[
@@ -235,6 +261,46 @@ const EXTRACT_FILE: &[ServiceParameterSpec] = &[
 ];
 
 impl ServiceStep {
+    pub(super) fn validate_definition(&self) -> Result<(), ServiceParameterError> {
+        match (self.program(), self.mode, self.name.as_str()) {
+            (Some(ServiceProgram::Recompress), ServiceMode::BuildTime, _) => {
+                self.validate_parameters(BUILDTIME_RECOMPRESS, 0)
+            }
+            (Some(program), _, _) => self.validate_known_program(program),
+            (None, ServiceMode::BuildTime, "tar") => self.validate_parameters(BUILDTIME_TAR, 0),
+            (None, ServiceMode::Manual | ServiceMode::Disabled | ServiceMode::LocalOnly, _) => {
+                self.validate_opaque_parameters()
+            }
+            (None, _, _) => Err(ServiceParameterError::UnsupportedProgram),
+        }
+    }
+
+    fn validate_opaque_parameters(&self) -> Result<(), ServiceParameterError> {
+        for (index, param) in self.params.iter().enumerate() {
+            if param.name == "outdir"
+                || !param
+                    .name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                || !param
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(ServiceParameterError::UnknownParameter {
+                    position: index + 1,
+                });
+            }
+            if !param.value.chars().all(is_xml_character) {
+                return Err(ServiceParameterError::InvalidXmlValue {
+                    position: index + 1,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Identifies the fixed executable, without revalidating any parameters.
     #[must_use]
     pub fn program(&self) -> Option<ServiceProgram> {
@@ -248,9 +314,11 @@ impl ServiceStep {
     /// Rejects unsupported programs, unknown parameters, invalid values and invalid cardinality.
     pub fn validate_program(&self) -> Result<ServiceProgram, ServiceParameterError> {
         let program: ServiceProgram = self.name.as_str().parse()?;
-        let specs = program.parameters();
-        // The largest contract (download_files) has eight distinct parameters.
-        let mut seen = [false; DOWNLOAD_FILES.len()];
+        self.validate_known_program(program)?;
+        Ok(program)
+    }
+
+    fn validate_known_program(&self, program: ServiceProgram) -> Result<(), ServiceParameterError> {
         let checksum_len = if program == ServiceProgram::VerifyFile {
             // Verification arguments may occur in any order; omission means SHA-256.
             match self
@@ -266,7 +334,16 @@ impl ServiceStep {
         } else {
             0
         };
+        self.validate_parameters(program.parameters(), checksum_len)
+    }
 
+    fn validate_parameters(
+        &self,
+        specs: &[ServiceParameterSpec],
+        checksum_len: usize,
+    ) -> Result<(), ServiceParameterError> {
+        // The largest contract (download_files) has eight distinct parameters.
+        let mut seen = [false; DOWNLOAD_FILES.len()];
         for (index, param) in self.params.iter().enumerate() {
             let position = index + 1;
             let Some(spec_index) = specs.iter().position(|spec| spec.name == param.name) else {
@@ -292,7 +369,7 @@ impl ServiceStep {
                 return Err(ServiceParameterError::Missing { name: spec.name });
             }
         }
-        Ok(program)
+        Ok(())
     }
 }
 
@@ -306,6 +383,12 @@ pub enum ServiceParameterError {
     /// The parameter is not approved, including platform-owned `outdir`.
     #[error("unsupported parameter at position {position}")]
     UnknownParameter {
+        /// One-based parameter position.
+        position: usize,
+    },
+    /// An opaque parameter contains a character that XML 1.0 cannot represent.
+    #[error("invalid XML value for parameter at position {position}")]
+    InvalidXmlValue {
         /// One-based parameter position.
         position: usize,
     },

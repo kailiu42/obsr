@@ -40,8 +40,12 @@ fn invalid_config(yaml: &str, path: &str) -> ConfigError {
 }
 
 fn step(program: ServiceProgram, mode: ServiceMode, args: &[(&str, &str)]) -> ServiceStep {
+    named_step(program.name(), mode, args)
+}
+
+fn named_step(name: &str, mode: ServiceMode, args: &[(&str, &str)]) -> ServiceStep {
     ServiceStep {
-        name: program.name().parse().expect("known service name"),
+        name: name.parse().expect("valid service name"),
         mode,
         params: args
             .iter()
@@ -77,22 +81,50 @@ fn existing_srcstore_configuration_grants_no_download_egress() {
     );
 
     let plan = ServicePlan::new(vec![
+        named_step("vendor_fetch", ServiceMode::Manual, &[]),
         local_only,
         step(ServiceProgram::DownloadFiles, ServiceMode::ServerOnly, &[]),
+        step(ServiceProgram::DownloadFiles, ServiceMode::TryLocal, &[]),
     ])
     .expect("valid download arguments");
     assert_eq!(
         policy.select_server_steps(&plan).err(),
-        Some(SourceServicePolicyError::DownloadEgressRequired { position: 2 }),
+        Some(SourceServicePolicyError::DownloadEgressRequired { position: 3 }),
+    );
+}
+
+#[test]
+fn inactive_unknown_services_need_no_server_approval() {
+    let plan = ServicePlan::new(vec![
+        named_step(
+            "vendor_fetch",
+            ServiceMode::Manual,
+            &[("profile", "release")],
+        ),
+        named_step("vendor_prepare", ServiceMode::LocalOnly, &[]),
+        named_step("vendor_cleanup", ServiceMode::Disabled, &[]),
+        named_step("tar", ServiceMode::BuildTime, &[]),
+    ])
+    .expect("valid inactive definitions");
+
+    assert_eq!(
+        SourceServicePolicy::default()
+            .select_server_steps(&plan)
+            .expect("inactive definitions do not require server approval")
+            .count(),
+        0,
     );
 }
 
 #[test]
 fn policy_disables_even_an_unselected_step_before_exposing_any_step() {
-    let policy = load_policy("source_service: {disabled_programs: [set_version]}\n")
-        .expect("valid restrictive policy");
+    let policy =
+        load_policy("source_service: {disabled_programs: [set_version], limits: {max_steps: 1}}\n")
+            .expect("valid restrictive policy");
     let plan = ServicePlan::new(vec![
+        named_step("vendor_fetch", ServiceMode::LocalOnly, &[]),
         step(ServiceProgram::DownloadFiles, ServiceMode::Default, &[]),
+        step(ServiceProgram::DownloadFiles, ServiceMode::ServerOnly, &[]),
         step(
             ServiceProgram::SetVersion,
             ServiceMode::Disabled,
@@ -107,7 +139,7 @@ fn policy_disables_even_an_unselected_step_before_exposing_any_step() {
     assert_eq!(
         error,
         SourceServicePolicyError::DisabledProgram {
-            position: 2,
+            position: 4,
             program: ServiceProgram::SetVersion,
         },
     );
@@ -127,8 +159,9 @@ source_service:
     )
     .expect("explicit proxy and exact HTTPS origins");
     let plan = ServicePlan::new(vec![
+        named_step("vendor_fetch", ServiceMode::Manual, &[]),
         step(ServiceProgram::DownloadFiles, ServiceMode::Default, &[]),
-        step(ServiceProgram::SetVersion, ServiceMode::BuildTime, &[]),
+        named_step("tar", ServiceMode::BuildTime, &[]),
         step(
             ServiceProgram::VerifyFile,
             ServiceMode::TryLocal,
@@ -145,6 +178,7 @@ source_service:
             ServiceMode::ServerOnly,
             &[("file", "*.tar.gz"), ("compression", "xz")],
         ),
+        named_step("vendor_cleanup", ServiceMode::Disabled, &[]),
         step(
             ServiceProgram::ExtractFile,
             ServiceMode::Default,
@@ -156,6 +190,7 @@ source_service:
 
     let mut selected = policy.select_server_steps(&plan).expect("approved run");
     let download = selected.next().expect("first step downloads");
+    assert!(std::ptr::eq(download.step(), &plan.steps()[1]));
     assert_eq!(download.executable(), "/usr/lib/obs/service/download_files");
     let proxy = download
         .download_egress()
@@ -171,24 +206,22 @@ source_service:
             "https://archive.example.test:444/",
         ],
     );
-    assert_eq!(
-        selected
-            .map(|step| {
-                assert!(
-                    step.download_egress().is_none(),
-                    "{} must not inherit download egress",
-                    step.step().name,
-                );
-                step.executable()
-            })
-            .collect::<Vec<_>>(),
-        [
-            "/usr/lib/obs/service/verify_file",
-            "/usr/lib/obs/service/recompress",
-            "/usr/lib/obs/service/extract_file",
-            "/usr/lib/obs/service/set_version",
-        ],
-    );
+    for (index, executable) in [
+        (3, "/usr/lib/obs/service/verify_file"),
+        (4, "/usr/lib/obs/service/recompress"),
+        (6, "/usr/lib/obs/service/extract_file"),
+        (7, "/usr/lib/obs/service/set_version"),
+    ] {
+        let approved = selected.next().expect("selected step");
+        assert!(std::ptr::eq(approved.step(), &plan.steps()[index]));
+        assert_eq!(approved.executable(), executable);
+        assert!(
+            approved.download_egress().is_none(),
+            "{} must not inherit download egress",
+            approved.step().name,
+        );
+    }
+    assert!(selected.next().is_none());
 }
 
 #[test]
@@ -198,8 +231,9 @@ fn step_limit_counts_only_selected_steps_at_default_and_reduced_caps() {
         load_policy("source_service: {limits: {max_steps: 1}}\n").expect("can reduce step limit");
 
     for (policy, limit) in [(&default, 16_u8), (&tighter, 1)] {
-        let selected = step(ServiceProgram::SetVersion, ServiceMode::Default, &[]);
-        let mut steps = vec![selected.clone(); usize::from(limit)];
+        let mut steps =
+            vec![step(ServiceProgram::SetVersion, ServiceMode::Default, &[]); usize::from(limit)];
+        steps.insert(0, named_step("vendor_fetch", ServiceMode::Manual, &[]));
         steps.push(step(
             ServiceProgram::SetVersion,
             ServiceMode::BuildTime,
@@ -213,7 +247,11 @@ fn step_limit_counts_only_selected_steps_at_default_and_reduced_caps() {
                 .count(),
             usize::from(limit),
         );
-        steps.push(selected);
+        steps.push(step(
+            ServiceProgram::DownloadFiles,
+            ServiceMode::Default,
+            &[],
+        ));
         let over_limit = ServicePlan::new(steps).expect("execution limit is separate from parsing");
         assert_eq!(
             policy.select_server_steps(&over_limit).err(),

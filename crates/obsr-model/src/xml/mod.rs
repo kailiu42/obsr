@@ -32,6 +32,8 @@ pub mod serde_helpers;
 mod strict;
 mod wire_value;
 
+pub(crate) use strict::is_xml_character;
+
 pub use about::About;
 pub use architecture::Architecture;
 pub use binary::BinaryList;
