@@ -721,6 +721,77 @@ fn role_principal_search_documents_session_authentication_and_query_contract() {
 }
 
 #[test]
+fn name_search_documents_query_bounds_and_result_shape() {
+    let api = contract();
+    let operation = &api["paths"]["/ui-api/v1/search"]["get"];
+    assert_eq!(operation["operationId"], "searchByName");
+    assert_eq!(operation["security"], json!([{}, {"sessionCookie": []}]));
+
+    let parameters = operation["parameters"]
+        .as_array()
+        .expect("search query parameters");
+    assert_eq!(parameters.len(), 4);
+    let query_schema = |name: &str, required: bool| {
+        let parameter = parameters
+            .iter()
+            .find(|p| p["in"] == "query" && p["name"] == name)
+            .unwrap_or_else(|| panic!("missing query parameter {name}"));
+        assert_eq!(parameter["required"], required, "{name}");
+        resolve_schema(&api, &parameter["schema"])
+    };
+
+    let kind = query_schema("kind", true);
+    assert_eq!(kind["type"], "string");
+    let kinds = kind["enum"].as_array().expect("search kind enum");
+    assert_eq!(kinds.len(), 2);
+    for kind in ["project", "package"] {
+        assert!(kinds.iter().any(|value| value == kind), "{kind}");
+    }
+    assert_eq!(query_schema("q", true)["type"], "string");
+
+    for (name, min, max, default) in [
+        ("limit", 1.0, 100.0, 50),
+        ("offset", 0.0, 9_007_199_254_740_991.0, 0),
+    ] {
+        let schema = query_schema(name, false);
+        assert_eq!(schema["type"], "integer", "{name}");
+        assert_eq!(schema["minimum"].as_f64(), Some(min), "{name}");
+        assert_eq!(schema["maximum"].as_f64(), Some(max), "{name}");
+        assert_eq!(schema["default"].as_i64(), Some(default), "{name}");
+    }
+
+    let responses = &operation["responses"];
+    for status in ["400", "401"] {
+        let problem = &responses[status]["content"]["application/problem+json"]["schema"];
+        assert_eq!(problem["$ref"], "#/components/schemas/Problem");
+    }
+
+    let result = resolve_schema(
+        &api,
+        &responses["200"]["content"]["application/json"]["schema"],
+    );
+    assert_eq!(result["type"], "object");
+    let items = &result["properties"]["items"];
+    assert_eq!(items["type"], "array");
+    assert_eq!(result["properties"]["total"]["type"], "integer");
+
+    let item = resolve_schema(&api, &items["items"]);
+    assert_eq!(item["type"], "object");
+    assert_eq!(item["properties"]["name"]["type"], "string");
+    assert_eq!(
+        item["properties"]["project"]["type"],
+        json!(["string", "null"])
+    );
+
+    for (schema, fields) in [(result, ["items", "total"]), (item, ["name", "project"])] {
+        let required = schema["required"].as_array().expect("required fields");
+        for field in fields {
+            assert!(required.iter().any(|value| value == field), "{field}");
+        }
+    }
+}
+
+#[test]
 fn yocto_plans_document_browser_guards_and_pagination() {
     let api = contract();
     let root = "/ui-api/v1/projects/{project}/yocto/plans";
