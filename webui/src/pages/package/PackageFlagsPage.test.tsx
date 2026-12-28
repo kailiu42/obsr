@@ -1,0 +1,225 @@
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
+import { expect, test } from "vitest";
+import { queryClient, sessionPath, type Schema } from "../../api/client";
+import { keys } from "../../api/keys";
+import {
+  flagsOptions,
+  packageFlagsOptions,
+} from "../../api/queries/assignments";
+import { createAppRouter } from "../../router";
+import { authenticated } from "../../test/fixtures";
+import { matrix, meta, pkg, project } from "../../test/fixtures/p1";
+import { server } from "../../test/server";
+
+const path = "/package/flags/Factory/hello";
+const projectPath = "/ui-api/v1/projects/Factory";
+const packagePath = `${projectPath}/packages/hello`;
+const flagsPath = `${packagePath}/flags`;
+const releaseRules = {
+  flags: [{ kind: "build", state: "enable", repository: null, arch: null }],
+} satisfies Schema["BuildRules"];
+const packageRules = {
+  flags: [
+    {
+      kind: "build",
+      state: "disable",
+      repository: "standard",
+      arch: "aarch64",
+    },
+  ],
+} satisfies Schema["BuildRules"];
+
+function open() {
+  server.use(http.get(sessionPath, () => HttpResponse.json(authenticated)));
+  const router = createAppRouter(
+    createMemoryHistory({ initialEntries: [path] }),
+  );
+  render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  return { router, user: userEvent.setup() };
+}
+
+test("writes only package rules with the package ETag and falls back to the project", async () => {
+  const projectKey = flagsOptions(project.name).queryKey;
+  const packageKey = packageFlagsOptions(project.name, pkg.name).queryKey;
+  const siblingKey = packageFlagsOptions(project.name, "sibling").queryKey;
+  const sibling = { body: { flags: [] }, etag: '"sibling-v1"' };
+  const rolesKey = keys.roles(project.name, pkg.name);
+  const metaKey = keys.document(project.name, pkg.name, "meta");
+  const resultsKey = keys.results(project.name);
+  queryClient.setQueryData(siblingKey, sibling);
+  queryClient.setQueryData(rolesKey, {
+    body: { users: [], groups: [] },
+    etag: '"pkg-v1"',
+  });
+  queryClient.setQueryData(metaKey, { ...meta, etag: '"pkg-v1"' });
+  queryClient.setQueryData([...resultsKey, "matrix"], matrix);
+
+  const writes: {
+    ifMatch: string | null;
+    csrf: string | null;
+    body: unknown;
+  }[] = [];
+  let reads = 0;
+  let permissionReads = 0;
+  let projectWrites = 0;
+  const explicitRule = {
+    kind: "build",
+    state: "disable",
+    repository: "standard",
+    arch: null,
+  };
+  const withOverride = { flags: [...packageRules.flags, explicitRule] };
+  server.use(
+    http.get(projectPath, () =>
+      HttpResponse.json({
+        ...project,
+        permissions: { ...project.permissions, edit_meta: false },
+      }),
+    ),
+    http.get(`${projectPath}/flags`, () =>
+      HttpResponse.json(releaseRules, { headers: { ETag: project.meta_etag } }),
+    ),
+    http.put(`${projectPath}/flags`, () => {
+      projectWrites++;
+      return new HttpResponse(null, { status: 500 });
+    }),
+    http.get(packagePath, () => {
+      permissionReads++;
+      return HttpResponse.json(pkg);
+    }),
+    http.get(flagsPath, () => {
+      reads++;
+      return HttpResponse.json(packageRules, { headers: { ETag: '"pkg-v1"' } });
+    }),
+    http.put(flagsPath, async ({ request }) => {
+      writes.push({
+        ifMatch: request.headers.get("If-Match"),
+        csrf: request.headers.get("X-CSRF-Token"),
+        body: await request.json(),
+      });
+      return writes.length === 1
+        ? HttpResponse.json(withOverride, { headers: { ETag: '"pkg-v2"' } })
+        : HttpResponse.json(packageRules, { headers: { ETag: '"pkg-v3"' } });
+    }),
+  );
+  const { user } = open();
+  expect(
+    await screen.findByRole("heading", { name: "Package Flags" }),
+  ).toBeVisible();
+  expect(
+    within(screen.getByRole("navigation", { name: "Package" })).getByRole(
+      "link",
+      { name: "Flags", current: "page" },
+    ),
+  ).toHaveAttribute("href", path);
+  expect(
+    within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByText(
+      "Flags",
+    ),
+  ).toHaveAttribute("aria-current", "page");
+  await screen.findAllByText("Effective: Enabled (Project · All)");
+  const projectSnapshot = queryClient.getQueryData(projectKey);
+
+  const edit = () =>
+    screen
+      .findByRole("button", { name: "Edit flags" })
+      .then((button) => user.click(button));
+  const build = () =>
+    screen.getByRole("combobox", { name: "Build for Repository standard" });
+  const save = () =>
+    user.click(screen.getByRole("button", { name: "Save flags" }));
+  await edit();
+  expect(build()).toHaveValue("inherit");
+  await user.selectOptions(build(), "disable");
+  expect(
+    within(screen.getByRole("row", { name: /^standard \/ x86_64/ })).getByText(
+      "Effective: Disabled (Package · Repository standard)",
+    ),
+  ).toBeVisible();
+  await save();
+  expect(await screen.findByText("Flags saved")).toBeVisible();
+  expect(queryClient.getQueryData(packageKey)).toEqual({
+    body: withOverride,
+    etag: '"pkg-v2"',
+  });
+  expect(queryClient.getQueryState(metaKey)?.isInvalidated).toBe(true);
+  expect(queryClient.getQueryState(rolesKey)?.isInvalidated).toBe(true);
+  expect(
+    queryClient.getQueryState([...resultsKey, "matrix"])?.isInvalidated,
+  ).toBe(true);
+  expect(permissionReads).toBeGreaterThan(1);
+
+  await edit();
+  expect(build()).toHaveValue("disable");
+  await user.selectOptions(build(), "inherit");
+  await save();
+  expect(await screen.findByText("Flags saved")).toBeVisible();
+  await screen.findAllByText("Effective: Enabled (Project · All)");
+  expect(writes).toEqual([
+    { ifMatch: '"pkg-v1"', csrf: authenticated.csrf_token, body: withOverride },
+    { ifMatch: '"pkg-v2"', csrf: authenticated.csrf_token, body: packageRules },
+  ]);
+  expect(reads).toBe(1);
+  expect(projectWrites).toBe(0);
+  expect(queryClient.getQueryData(packageKey)).toEqual({
+    body: packageRules,
+    etag: '"pkg-v3"',
+  });
+  expect(queryClient.getQueryData(projectKey)).toBe(projectSnapshot);
+  expect(queryClient.getQueryState(projectKey)?.isInvalidated).toBe(false);
+  expect(queryClient.getQueryData(siblingKey)).toBe(sibling);
+  expect(queryClient.getQueryState(siblingKey)?.isInvalidated).toBe(false);
+
+  queryClient.setQueryData(projectKey, (current) =>
+    current
+      ? {
+          etag: '"project-v2"',
+          body: {
+            ...current.body,
+            flags: [
+              { kind: "build", state: "disable" },
+            ] satisfies Schema["BuildRule"][],
+          },
+        }
+      : undefined,
+  );
+  const target = screen.getByRole("row", { name: /^standard \/ x86_64/ });
+  expect(
+    await within(target).findByText("Effective: Disabled (Project · All)"),
+  ).toBeVisible();
+});
+
+test.each(["layer", "bitbake"])(
+  "redirects a %s package to its overview without loading flags",
+  async (role) => {
+    let reads = 0;
+    server.use(
+      http.get(`${projectPath}/yocto`, () => HttpResponse.json({ role })),
+      http.get(flagsPath, () => {
+        reads++;
+        return HttpResponse.json(packageRules, {
+          headers: { ETag: '"pkg-v1"' },
+        });
+      }),
+    );
+    const { router } = open();
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(
+        "/package/show/Factory/hello",
+      ),
+    );
+    const tabs = await screen.findByRole("navigation", { name: "Package" });
+    expect(
+      within(tabs).queryByRole("link", { name: "Flags" }),
+    ).not.toBeInTheDocument();
+    expect(reads).toBe(0);
+  },
+);

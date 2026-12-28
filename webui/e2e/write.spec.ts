@@ -89,7 +89,9 @@ test("creates a project and package, checks in source changes and rebuilds the p
   await expect(
     page.getByRole("heading", { name: "Alice Builds" }),
   ).toBeVisible();
-  await page.getByRole("link", { name: "Repositories", exact: true }).click();
+  await page
+    .getByRole("link", { name: "Repositories & Flags", exact: true })
+    .click();
   const configured = page
     .getByRole("table", { name: `Repositories for ${home}` })
     .getByRole("row")
@@ -389,7 +391,9 @@ for (const visitor of ["anonymous", "read-only"] as const) {
     await expect(
       page.getByRole("button", { name: "Trigger Rebuild" }),
     ).toHaveCount(0);
-    await page.getByRole("link", { name: "Repositories", exact: true }).click();
+    await page
+      .getByRole("link", { name: "Repositories & Flags", exact: true })
+      .click();
     await expect(
       page.getByRole("table", { name: "Repositories for Factory" }),
     ).toBeVisible();

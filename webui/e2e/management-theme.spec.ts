@@ -1,7 +1,7 @@
 import type { Locator, Page } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { authenticated } from "../src/test/fixtures";
-import { matrix, project } from "../src/test/fixtures/p1";
+import { matrix, meta, project } from "../src/test/fixtures/p1";
 import { admin, configuration, workers } from "./support/adminFixtures";
 import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
@@ -62,6 +62,9 @@ async function mockManagement(page: Page) {
       headers: { ETag: '"v1"' },
     }),
   );
+  await page.route(`${projectApi}/meta`, (route) =>
+    route.fulfill({ json: meta, headers: { ETag: project.meta_etag } }),
+  );
   await page.route(`${projectApi}/flags`, (route) =>
     route.fulfill({
       json: {
@@ -84,6 +87,12 @@ async function mockManagement(page: Page) {
         groups: [{ title: "release-team", role: "downloader" }],
       } satisfies Schema["RoleBindings"],
       headers: { ETag: '"v1"' },
+    }),
+  );
+  await page.route(`${packageApi}/flags`, (route) =>
+    route.fulfill({
+      json: { flags: [] } satisfies Schema["BuildRules"],
+      headers: { ETag: '"package-v1"' },
     }),
   );
   await page.route(`${projectApi}/key`, (route) =>
@@ -240,7 +249,7 @@ for (const visual of visualCases) {
       });
     }
 
-    test("flags", async ({ page }, info) => {
+    test("project flags", async ({ page }, info) => {
       await page.goto("/repositories/Factory");
       await page.getByRole("button", { name: "Edit flags" }).click();
       await expect(
@@ -254,6 +263,57 @@ for (const visual of visualCases) {
       ).toHaveValue("disable");
       await auditVisual(page, info, visual, "flags");
     });
+
+    test("package flags", async ({ page }, info) => {
+      await page.goto("/package/flags/Factory/hello");
+      await expect(
+        page.getByRole("heading", { name: "Package Flags", exact: true }),
+      ).toBeVisible();
+      const build = page
+        .getByRole("row", { name: /^standard \/ x86_64/ })
+        .getByRole("cell")
+        .first();
+      await expect(build).toContainText(/Effective: Disabled \(Project/);
+      await auditVisual(page, info, visual, "package-flags");
+    });
+
+    for (const [entrance, path] of [
+      ["project-overview", "/project/show/Factory"],
+      ["project-config", "/projects/Factory/prjconf"],
+    ] as const) {
+      test(`${entrance} links to anchored Project Flags`, async ({
+        page,
+      }, info) => {
+        await page.goto(path);
+        const link = page.getByRole("link", {
+          name: "Project Flags",
+          exact: true,
+        });
+        await expect(link).toHaveAttribute(
+          "href",
+          "/repositories/Factory#flags",
+        );
+        if (entrance === "project-config") {
+          await expect(
+            page.getByRole("textbox", { name: "Project configuration" }),
+          ).toHaveText(/Prefer: hello/);
+        }
+        await auditVisual(page, info, visual, `${entrance}-flags-entrance`);
+        await link.press("Enter");
+        await expect(page).toHaveURL("/repositories/Factory#flags");
+        const heading = page.getByRole("heading", {
+          name: "Project Flags",
+          exact: true,
+        });
+        await expect(heading).toBeInViewport();
+        await expect(heading).toBeFocused();
+        await expect(
+          page
+            .getByRole("navigation", { name: "Project", exact: true })
+            .getByRole("link", { name: "Repositories & Flags" }),
+        ).toHaveAttribute("aria-current", "page");
+      });
+    }
 
     test("roles", async ({ page }, info) => {
       await page.goto("/project/roles/Factory");

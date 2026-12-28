@@ -378,6 +378,23 @@ export function ProjectOverviewPage() {
         </p>
       )}
       <ScmsyncStatus key={project} project={project} />
+      {!layer && (
+        <div className="tw:grid tw:justify-items-start tw:gap-1">
+          <p className="tw:m-0">
+            <Link
+              className="body-link"
+              to="/repositories/$project"
+              params={{ project }}
+              hash="flags"
+            >
+              Project Flags
+            </Link>
+          </p>
+          <p className="core-muted tw:m-0">
+            Manage Build, Publish, Use for build, and Debuginfo rules.
+          </p>
+        </div>
+      )}
       <div className="core-toolbar">
         <ProjectFavorite key={project} project={project} />
         {composition && (

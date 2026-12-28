@@ -67,6 +67,32 @@ for (const role of ["layer", "bitbake"] as const) {
       page.getByRole("textbox", { name: "Package metadata" }),
     ).toBeEditable();
   });
+
+  test(`${role} hides package flags and guards the direct route`, async ({
+    page,
+  }) => {
+    await page.route(`${factory}/yocto`, (route) =>
+      route.fulfill({ json: { role } }),
+    );
+    let flagRequests = 0;
+    await page.route(`${factory}/packages/hello/flags`, (route) => {
+      flagRequests++;
+      return route.fulfill({ json: { flags: [] } });
+    });
+    await page.goto("/package/flags/Factory/hello");
+    await expect(page).toHaveURL("/package/show/Factory/hello");
+    const tabs = page.getByRole("navigation", {
+      name: "Package",
+      exact: true,
+    });
+    await expect(
+      tabs.getByRole("link", { name: "Users & Roles" }),
+    ).toBeVisible();
+    await expect(
+      tabs.getByRole("link", { name: "Flags", exact: true }),
+    ).toHaveCount(0);
+    expect(flagRequests).toBe(0);
+  });
 }
 
 test("installing a Layer refreshes its metadata and saves using the new ETag", async ({

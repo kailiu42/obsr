@@ -94,7 +94,9 @@ test("searches public projects, browses packages and reopens a historical revisi
   ).toBeVisible();
   await expect(page.getByText("Development packages")).toBeVisible();
   await checkA11y(page);
-  await page.getByRole("link", { name: "Repositories" }).click();
+  await page
+    .getByRole("link", { name: "Repositories & Flags", exact: true })
+    .click();
   const repositories = page.getByRole("table", {
     name: "Repositories for Factory",
   });
