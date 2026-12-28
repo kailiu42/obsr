@@ -23,7 +23,9 @@ use obsr_model::events::{
     RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChangedV1, SourceServiceChangedV1,
     YoctoConfigChangedV1, YoctoPlanRequestedV1,
 };
-use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
+use obsr_model::types::{
+    Arch, MultibuildName, PackageCode, PackageName, ProjectName, Prpa, RepoName,
+};
 use obsr_model::yocto::{YoctoConfig, YoctoRole};
 use sqlx::{Connection as _, PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
@@ -572,14 +574,15 @@ async fn apply(
                 }
                 queue.push(id, Priority::High);
                 dirty.insert(id);
-                let cleared = state.update_state(id, |previous| {
-                    let cleared =
-                        clear_exhaustion(previous, &event) | rebuild_release(previous, &event);
-                    previous.dirty |= cleared;
-                    cleared
+                let changed = state.update_state(id, |previous| {
+                    let changed = clear_exhaustion(previous, &event)
+                        | rebuild_release(previous, &event)
+                        | clear_queued_inputs(previous, &event);
+                    previous.dirty |= changed;
+                    changed
                 });
-                if cleared == Some(true) {
-                    let previous = state.state(id).expect("state with cleared exhaustion");
+                if changed == Some(true) {
+                    let previous = state.state(id).expect("changed rebuild state");
                     PgPrpaState
                         .store_if_changed(tx, epoch, &state.targets[&id].target, previous)
                         .await?;
@@ -759,6 +762,34 @@ fn clear_exhaustion(state: &mut PrpaStateUpdate, scope: &RepoRebuildV1) -> bool 
                 .iter()
                 .any(|(package, status)| package.as_str() == name && &status.code == code)
         })
+    });
+    records.len() != prior
+}
+
+fn clear_queued_inputs(state: &mut PrpaStateUpdate, scope: &RepoRebuildV1) -> bool {
+    let Some(records) = state
+        .lastcheck
+        .as_mut()
+        .and_then(|lastcheck| lastcheck.get_mut("queued_inputs"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    let prior = records.len();
+    records.retain(|name, _| {
+        scope
+            .package
+            .as_ref()
+            .is_some_and(|package| name != package.as_str())
+            || scope.code.as_ref().is_some_and(|code| {
+                // Match the backend's reported code when the snapshot has no entry.
+                state
+                    .packstatus
+                    .packages
+                    .get(name.as_str())
+                    .map_or(&PackageCode::Unknown, |status| &status.code)
+                    != code
+            })
     });
     records.len() != prior
 }
@@ -2542,6 +2573,119 @@ mod tests {
             }
         }
         tx.commit().await?;
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rebuild_invalidates_only_matching_queued_inputs_durably() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let id = fixture.target.repository_id;
+        let mut queued = json!({
+            "selected": {"job_id": 1, "fingerprint": "v1:01"},
+            "selected:flavor": {"job_id": 2, "fingerprint": "v1:02"},
+            "unreported": {"job_id": 3, "fingerprint": "v1:03"},
+        });
+        let scheduled = PackageStatus {
+            code: PackageCode::Scheduled,
+            details: None,
+        };
+        let mut tx = pool.begin().await?;
+        PgPrpaState
+            .store_if_changed(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                &PrpaStateUpdate {
+                    state: RepoStateCode::Building,
+                    details: None,
+                    dirty: false,
+                    packstatus: PackStatusSnapshot {
+                        format: 1,
+                        packages: BTreeMap::from([
+                            ("selected".parse()?, scheduled.clone()),
+                            ("selected:flavor".parse()?, scheduled),
+                        ]),
+                    },
+                    lastcheck: Some(json!({"queued_inputs": queued, "notready": ["other"]})),
+                },
+            )
+            .await?;
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        tx.commit().await?;
+
+        let temp = tempfile::tempdir()?;
+        let checker = Checker::new(
+            pool.clone(),
+            empty_storage(temp.path())?,
+            temp.path().into(),
+        );
+        let consumer = consumer(pool, &fixture.epoch.arch).await?;
+        let mut queue = Lookat::default();
+        let mut average = BuildAverage::default();
+        let project = RepoRebuildV1::new("Project".parse()?);
+        let target = ("x86_64", "standard", id);
+        let flavor = "selected:flavor";
+        let selector = (flavor, PackageCode::Scheduled);
+        for (target, selector, remove) in [
+            (
+                Some(("aarch64", "standard", id)),
+                Some(selector.clone()),
+                None,
+            ),
+            (Some(("x86_64", "other", id)), Some(selector.clone()), None),
+            (
+                Some(("x86_64", "standard", id + 1)),
+                Some(selector.clone()),
+                None,
+            ),
+            (Some(target), Some((flavor, PackageCode::Failed)), None),
+            (Some(target), Some(selector), Some(flavor)),
+            (
+                Some(target),
+                Some(("unreported", PackageCode::Unknown)),
+                Some("unreported"),
+            ),
+            (None, None, Some("selected")),
+        ] {
+            let mut rebuild = project.clone();
+            if let Some((arch, repository, repository_id)) = target {
+                rebuild.arch = Some(arch.parse()?);
+                rebuild.repository = Some(repository.parse()?);
+                rebuild.repository_id = Some(repository_id);
+            }
+            if let Some((package, code)) = selector {
+                rebuild.package = Some(package.parse()?);
+                rebuild.code = Some(code);
+            }
+            append_event(pool, &consumer, &rebuild).await?;
+            process_batch(
+                &consumer,
+                &fixture.epoch,
+                &mut state,
+                &mut queue,
+                &checker,
+                &mut average,
+            )
+            .await?;
+
+            if let Some(name) = remove {
+                queued.as_object_mut().expect("queued inputs").remove(name);
+            }
+            let mut conn = pool.acquire().await?;
+            let mut reloaded = ArchState::default();
+            reloaded.reload(&mut conn, &fixture.epoch.arch).await?;
+            let lastcheck = reloaded
+                .state(id)
+                .and_then(|state| state.lastcheck.as_ref())
+                .context("reloaded lastcheck after rebuild")?;
+            assert_eq!(lastcheck["queued_inputs"], queued, "{rebuild:?}");
+            assert_eq!(lastcheck["notready"], json!(["other"]));
+        }
         drop(fixture);
         test.close().await;
         Ok(())

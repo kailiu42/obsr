@@ -4,16 +4,24 @@
 )]
 mod common;
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
-use common::{ARCH, Fixture, REPO};
+use common::{ARCH, Fixture, HDR, OLD_SOURCE, REPO, binary};
 use obsr_buildrecipe::prjconf;
 use obsr_db::{
-    build::jobs::{BuildJobRepository, PgBuildJobs},
+    build::{
+        jobs::{BuildJobRepository, BuildJobSelector, MatchCursor, PgBuildJobQueue, PgBuildJobs},
+        prpa_state::{PgPrpaState, PrpaStateRepository},
+    },
     config::{ConfigurationRepository, PgConfiguration},
     sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret},
-    source::prjconf::{PgProjectConfigs, ProjectConfigRepository},
+    source::prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository},
 };
-use obsr_model::xml::{self, BuildInfo};
+use obsr_model::{
+    types::{JobId, MultibuildName, PackageCode},
+    xml::{self, BuildInfo},
+};
 
 const REQUESTED: &str = "Factory:Branch";
 
@@ -257,6 +265,301 @@ projects:
             .map(|project| (Some(project), Some(REPO))),
         "keep the empty layer without following Side's path or Tail's hostsystem"
     );
+    fixture.close().await;
+    Ok(())
+}
+
+const PROVIDER_SCENARIO: &str = r#"
+projects:
+  Inputs:
+    config: "Type: spec"
+    binaries:
+      compiler: { source: compiler-source }
+  Branch:
+    paths: [Inputs]
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            BuildRequires: compiler
+"#;
+
+async fn only_scheduled_app(fixture: &Fixture) -> Result<JobId> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, srcmd5 FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND state = 'scheduled'",
+    )
+    .bind(fixture.target("Branch").target.repository_id)
+    .bind(ARCH)
+    .fetch_all(fixture.pool())
+    .await?;
+    let [(id, srcmd5)] = rows.as_slice() else {
+        anyhow::bail!("expected one scheduled job for Branch, found {rows:?}");
+    };
+    assert_eq!(srcmd5, OLD_SOURCE, "the source revision must stay fixed");
+    Ok(JobId::new(*id))
+}
+
+async fn assert_unclaimable(fixture: &Fixture, job: JobId) -> Result<()> {
+    let arch = fixture.epoch.arch.clone();
+    let claimed = PgBuildJobQueue::new(fixture.db.db())
+        .claim_matching(
+            &BuildJobSelector {
+                worker_incarnation: None,
+                arch: arch.clone(),
+                host_arch: arch,
+                session_id: "stale-job-session".into(),
+            },
+            1,
+            Duration::from_secs(60),
+            "stale-job-worker",
+            &mut MatchCursor::default(),
+            |candidate| candidate.id == job,
+        )
+        .await?;
+    assert!(claimed.is_empty(), "old job {job} must be unclaimable");
+    Ok(())
+}
+
+async fn assert_unchanged_check(fixture: &mut Fixture, expected: JobId) -> Result<()> {
+    assert_eq!(fixture.check("Branch").await?.created, 0);
+    assert_eq!(only_scheduled_app(fixture).await?, expected);
+    Ok(())
+}
+
+async fn claim_replacement(fixture: &Fixture, expected: JobId) -> Result<BuildInfo> {
+    let claimed = fixture
+        .claim_assignment("Branch", "app")
+        .await?
+        .context("claim replacement")?;
+    assert_eq!(claimed.lease.job.id, expected);
+    assert!(fixture.try_claim("Branch", "app").await?.is_none());
+    let info: BuildInfo = xml::from_str(&claimed.buildinfo)?;
+    assert_eq!(info.srcmd5, Some(OLD_SOURCE.parse()?));
+    Ok(info)
+}
+
+#[tokio::test]
+async fn scheduled_job_refreshes_for_each_config_edit_without_a_source_change() -> Result<()> {
+    let mut fixture = Fixture::start_inline(
+        r#"
+projects:
+  Inputs:
+    config: |
+      Type: spec
+      Prefer: provider-a
+      Substitute: legacy-tool replacement-a
+    binaries:
+      bootstrap: {}
+      vm: {}
+      provider-a: { provides: ["virtual-tool = 1-2"] }
+      provider-b: { provides: ["virtual-tool = 1-2"] }
+      replacement-a: {}
+      replacement-b: {}
+  Branch:
+    paths: [Inputs]
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            BuildRequires: virtual-tool, legacy-tool
+"#,
+    )
+    .await?;
+    let first = fixture.check("Branch").await?;
+    assert_eq!(first.created, 1, "{:?}", first.state);
+    let mut previous = only_scheduled_app(&fixture).await?;
+    let mut config =
+        "Type: spec\nPrefer: provider-a\nSubstitute: legacy-tool replacement-a\n".to_owned();
+    for (edit, old, new) in [
+        ("Preinstall", "", "Preinstall: bootstrap\n"),
+        ("VMinstall", "", "VMinstall: bootstrap vm\n"),
+        ("Prefer", "Prefer: provider-a\n", "Prefer: provider-b\n"),
+        (
+            "Substitute",
+            "Substitute: legacy-tool replacement-a\n",
+            "Substitute: legacy-tool replacement-b\n",
+        ),
+        ("inherited macro", "", "Macros:\n%fixture_macro enabled\n"),
+    ] {
+        if old.is_empty() {
+            config.push_str(new);
+        } else {
+            config = config.replace(old, new);
+        }
+        let mut tx = fixture.pool().begin().await?;
+        PgProjectConfigs
+            .commit(
+                &mut tx,
+                fixture.target("Inputs").project_id,
+                NewProjectConfig {
+                    content: &config,
+                    user_login: &"fixture".parse()?,
+                    comment: None,
+                    request_id: None,
+                },
+            )
+            .await?;
+        tx.commit().await?;
+        let checked = fixture.check("Branch").await?;
+        assert_eq!(checked.created, 1, "{edit}: {:?}", checked.state);
+        let replacement = only_scheduled_app(&fixture).await?;
+        assert_ne!(replacement, previous, "{edit}");
+        assert_unclaimable(&fixture, previous).await?;
+        assert_unchanged_check(&mut fixture, replacement).await?;
+        previous = replacement;
+    }
+    assert_eq!(fixture.job_count("Branch").await?, 6);
+    let info = claim_replacement(&fixture, previous).await?;
+    let text = info.config.as_deref().context("claimed worker config")?;
+    for directive in [
+        "Preinstall: bootstrap",
+        "VMinstall: bootstrap vm",
+        "Prefer: provider-b",
+        "Substitute: legacy-tool replacement-b",
+        "%fixture_macro enabled",
+    ] {
+        assert!(text.lines().any(|line| line == directive), "{text}");
+    }
+    let mut deps: Vec<_> = info
+        .build_dependencies
+        .iter()
+        .map(|dep| {
+            (
+                dep.name.as_deref(),
+                dep.preinstall,
+                dep.vminstall,
+                dep.notmeta,
+            )
+        })
+        .collect();
+    deps.sort_unstable();
+    assert_eq!(
+        deps,
+        [
+            (Some("bootstrap"), Some(true), Some(true), Some(true)),
+            (Some("provider-b"), None, None, None),
+            (Some("replacement-b"), None, None, None),
+            (Some("vm"), None, Some(true), Some(true)),
+        ],
+    );
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_job_refreshes_when_only_the_provider_binary_changes() -> Result<()> {
+    let mut fixture = Fixture::start_inline(PROVIDER_SCENARIO).await?;
+    assert_eq!(fixture.check("Branch").await?.created, 1);
+    let old = only_scheduled_app(&fixture).await?;
+
+    let changed = "fedcba9876543210fedcba9876543210";
+    fixture
+        .update_solv("Inputs", [binary("compiler", "compiler-source", changed)])
+        .await?;
+    assert_eq!(fixture.check("Branch").await?.created, 1);
+    let replacement = only_scheduled_app(&fixture).await?;
+    assert_ne!(replacement, old);
+    assert_unclaimable(&fixture, old).await?;
+    assert_unchanged_check(&mut fixture, replacement).await?;
+    assert_eq!(fixture.job_count("Branch").await?, 2);
+
+    let info = claim_replacement(&fixture, replacement).await?;
+    let [compiler] = info.build_dependencies.as_slice() else {
+        anyhow::bail!("expected only compiler: {:?}", info.build_dependencies);
+    };
+    assert_eq!(compiler.name.as_deref(), Some("compiler"));
+    assert_eq!(
+        compiler.hdrmd5.as_ref().map(|md5| md5.as_str()),
+        Some(changed)
+    );
+    assert_eq!(compiler.notmeta, None);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_job_without_a_lastcheck_fingerprint_is_replaced_once() -> Result<()> {
+    let mut fixture = Fixture::start_inline(PROVIDER_SCENARIO).await?;
+    let mut initial = fixture.check("Branch").await?;
+    assert_eq!(initial.created, 1);
+    let old = only_scheduled_app(&fixture).await?;
+    let checkpoint = initial
+        .state
+        .lastcheck
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+        .context("lastcheck object")?;
+    checkpoint
+        .remove("queued_inputs")
+        .context("initial queued inputs")?;
+    let target = &fixture.target("Branch").target;
+    let repository_id = target.repository_id;
+    let mut tx = fixture.pool().begin().await?;
+    PgPrpaState
+        .store_if_changed(&mut tx, &fixture.epoch, target, &initial.state)
+        .await?;
+    tx.commit().await?;
+    fixture.states.insert(repository_id, initial.state);
+
+    assert_eq!(fixture.check("Branch").await?.created, 1);
+    let replacement = only_scheduled_app(&fixture).await?;
+    assert_ne!(replacement, old);
+    assert_unclaimable(&fixture, old).await?;
+    assert_unchanged_check(&mut fixture, replacement).await?;
+    assert_eq!(fixture.job_count("Branch").await?, 2);
+    claim_replacement(&fixture, replacement).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_expansion_cancels_the_queued_job_until_the_provider_recovers() -> Result<()> {
+    let mut fixture = Fixture::start_inline(PROVIDER_SCENARIO).await?;
+    assert_eq!(fixture.check("Branch").await?.created, 1);
+    let old = only_scheduled_app(&fixture).await?;
+    fixture.update_solv("Inputs", []).await?;
+
+    let app: MultibuildName = "app".parse()?;
+    let broken = fixture.check("Branch").await?;
+    assert_eq!(broken.created, 0);
+    let status = &broken.state.packstatus.packages[&app];
+    assert_eq!(status.code, PackageCode::Unresolvable);
+    assert!(
+        status
+            .details
+            .as_deref()
+            .is_some_and(|details| details.contains("nothing provides compiler"))
+    );
+    assert_unclaimable(&fixture, old).await?;
+    assert!(fixture.try_claim("Branch", "app").await?.is_none());
+    assert_eq!(fixture.check("Branch").await?.created, 0);
+    assert_eq!(fixture.job_count("Branch").await?, 1);
+
+    fixture
+        .update_solv("Inputs", [binary("compiler", "compiler-source", HDR)])
+        .await?;
+    let recovered = fixture.check("Branch").await?;
+    assert_eq!(recovered.created, 1);
+    assert_eq!(
+        recovered.state.packstatus.packages[&app].code,
+        PackageCode::Scheduled,
+    );
+    let replacement = only_scheduled_app(&fixture).await?;
+    assert_ne!(replacement, old);
+    assert_unchanged_check(&mut fixture, replacement).await?;
+    assert_eq!(fixture.job_count("Branch").await?, 2);
+
+    let info = claim_replacement(&fixture, replacement).await?;
+    let [compiler] = info.build_dependencies.as_slice() else {
+        anyhow::bail!("expected only compiler: {:?}", info.build_dependencies);
+    };
+    assert_eq!(compiler.name.as_deref(), Some("compiler"));
+    assert_eq!(compiler.hdrmd5.as_ref().map(|md5| md5.as_str()), Some(HDR));
     fixture.close().await;
     Ok(())
 }

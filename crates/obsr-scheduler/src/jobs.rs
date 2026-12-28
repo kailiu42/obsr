@@ -1,11 +1,11 @@
 //! Materialize scheduling requests inside the fenced target transaction.
-use std::num::NonZeroU32;
+use std::{fmt::Write as _, io, num::NonZeroU32};
 
 use crate::{
     buildinfo,
     core::score::dispatch_score,
     meta::JobMeta,
-    sources::{Prepared, recipe_format},
+    sources::{Prepared, PreparedPackage, recipe_format},
 };
 use anyhow::{Context, Result, anyhow};
 use md5::{Digest, Md5};
@@ -16,9 +16,14 @@ use obsr_db::build::{
     jobs::{NewBuildJob, PgBuildJobs},
 };
 use obsr_model::{
-    types::{JobId, MultibuildName, Prp, SrcMd5},
-    xml::{self, BuildInfo},
+    types::{JobId, MultibuildName, ProjectName, Prp, RevSpec, SrcMd5},
+    xml::{
+        self, BuildInfo,
+        buildinfo::{BuildDependency, BuildPath},
+    },
 };
+use serde::Serialize;
+use sha2::Sha256;
 use sqlx::PgTransaction;
 
 // BSSched/BuildJob.pm:1341. The source suffix does not count towards the limit.
@@ -41,8 +46,9 @@ fn job_name(prp: &Prp, package: &MultibuildName, source: &SrcMd5) -> String {
     format!("{stem}-{source}")
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct QueuedConfig {
+    digest: [u8; 32],
     text: String,
     max_jobs: Option<NonZeroU32>,
 }
@@ -54,7 +60,88 @@ impl QueuedConfig {
         let max_jobs = parsed
             .buildflag(b"maxjobs")
             .and_then(|flag| std::str::from_utf8(flag.as_bytes()).ok()?.parse().ok());
-        Self { text, max_jobs }
+        Self {
+            digest: Sha256::digest(text.as_bytes()).into(),
+            text,
+            max_jobs,
+        }
+    }
+
+    pub(super) fn fingerprint(
+        &self,
+        info: &BuildInfo,
+        package: &PreparedPackage,
+        format: RepositoryFormat,
+        sign: bool,
+    ) -> Result<String> {
+        self.input_fingerprint(info, &package.origin_project, format, sign)
+    }
+
+    fn input_fingerprint(
+        &self,
+        info: &BuildInfo,
+        source_project: &ProjectName,
+        format: RepositoryFormat,
+        sign: bool,
+    ) -> Result<String> {
+        // Hash only worker/build inputs. Keep out enqueue-time fields and
+        // observations such as the last build's subpackages or queue fanout.
+        let inputs = QueuedInputs {
+            source_project,
+            srcmd5: info.srcmd5.as_ref(),
+            verifymd5: info.verifymd5.as_ref(),
+            revision: info.rev.as_ref(),
+            recipe_format: format.recipe(),
+            recipe_file: info.file.as_deref(),
+            versrel: info.versrel.as_deref(),
+            constraints: &info.recipe_constraints,
+            debuginfo: info.debuginfo,
+            nouseforbuild: info.nouseforbuild,
+            paths: &info.paths,
+            // The full ordered records include install flags, binary identity
+            // and any verified buildtime RPM SHA-256 pin in the annotation.
+            dependencies: &info.build_dependencies,
+            sign,
+        };
+        let mut writer = HashWriter(Sha256::new());
+        writer.0.update(self.digest);
+        serde_json::to_writer(&mut writer, &inputs)?;
+        let mut fingerprint = String::with_capacity(67);
+        fingerprint.push_str("v1:");
+        for byte in writer.0.finalize() {
+            write!(fingerprint, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        Ok(fingerprint)
+    }
+}
+
+#[derive(Serialize)]
+struct QueuedInputs<'a> {
+    source_project: &'a ProjectName,
+    srcmd5: Option<&'a SrcMd5>,
+    verifymd5: Option<&'a SrcMd5>,
+    revision: Option<&'a RevSpec>,
+    recipe_format: &'a str,
+    recipe_file: Option<&'a str>,
+    versrel: Option<&'a str>,
+    constraints: &'a [String],
+    debuginfo: Option<bool>,
+    nouseforbuild: Option<bool>,
+    paths: &'a [BuildPath],
+    dependencies: &'a [BuildDependency],
+    sign: bool,
+}
+
+struct HashWriter(Sha256);
+
+impl io::Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -147,6 +234,59 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_tracks_worker_inputs_not_queue_metadata() -> Result<()> {
+        fn config(text: &str) -> QueuedConfig {
+            let parsed = obsr_buildrecipe::prjconf::read_config(b"x86_64", text.as_bytes());
+            QueuedConfig::new(text.to_owned(), &parsed)
+        }
+
+        let old = config("Type: spec\nPreinstall: base\n");
+        let new = config("Type: spec\nPreinstall: base other\n");
+        let project = "Base".parse()?;
+        let format = RepositoryFormat::Rpm;
+        let mut info = BuildInfo::default();
+        info.srcmd5 = Some("0123456789abcdef0123456789abcdef".parse()?);
+        let mut dep = BuildDependency::default();
+        dep.name = Some("base".to_owned());
+        dep.preinstall = Some(true);
+        let mut other = BuildDependency::default();
+        other.name = Some("other".to_owned());
+        info.build_dependencies = vec![dep, other];
+
+        let before = old.input_fingerprint(&info, &project, format, false)?;
+        info.bcnt = Some(3);
+        info.needed = Some(30);
+        info.readytime = Some(100);
+        info.release = Some("1.3".to_owned());
+        info.job = Some("Base::standard::pkg".to_owned());
+        info.reason = Some("rebuild".to_owned());
+        assert_eq!(
+            old.input_fingerprint(&info, &project, format, false)?,
+            before
+        );
+        assert_ne!(
+            new.input_fingerprint(&info, &project, format, false)?,
+            before
+        );
+        assert_ne!(
+            old.input_fingerprint(&info, &project, format, true)?,
+            before
+        );
+        info.build_dependencies.swap(0, 1);
+        assert_ne!(
+            old.input_fingerprint(&info, &project, format, false)?,
+            before
+        );
+        info.build_dependencies.swap(0, 1);
+        info.build_dependencies[0].vminstall = Some(true);
+        assert_ne!(
+            old.input_fingerprint(&info, &project, format, false)?,
+            before
+        );
+        Ok(())
+    }
 
     #[test]
     fn maxjobs_accepts_only_positive_worker_flag_values() {
