@@ -8,8 +8,10 @@ import {
   TooltipTrigger,
 } from "../components/ui/tooltip";
 import {
+  packageDetailsKey,
+  targetDetailsKey,
   type StatusSelection,
-  useOpenBuildDetails,
+  useBuildDetailsTrigger,
 } from "./BuildStatusDetails";
 import { getBuildStatus } from "./status";
 import "./build-workflow.css";
@@ -37,6 +39,7 @@ interface BuildLogProps {
   row: Schema["ResultRow"] | undefined;
   target: Schema["TargetEvent"];
   column: number;
+  rowKey?: string;
 }
 
 export function BuildStatusTrigger({
@@ -45,16 +48,19 @@ export function BuildStatusTrigger({
   details,
   label,
   selection,
+  rowKey,
 }: BadgeProps & {
   details: string;
   label: string;
   selection: StatusSelection;
+  rowKey: string;
 }) {
-  const open = useOpenBuildDetails();
+  const { expanded, controls, toggle, close } = useBuildDetailsTrigger(
+    rowKey,
+    selection,
+  );
   const tooltipId = useId();
   const [previewOpen, setPreviewOpen] = useState(false);
-  if (!open)
-    throw new Error("Build status trigger must be inside its details scope");
   const text = details.trim();
   const excerpt = text.split(/\r?\n/, 3).join("\n").slice(0, 240);
   return (
@@ -64,7 +70,18 @@ export function BuildStatusTrigger({
         className="build-status-trigger"
         aria-label={label}
         aria-describedby={previewOpen ? tooltipId : undefined}
-        onClick={(event) => open(selection, event.currentTarget)}
+        aria-expanded={expanded}
+        aria-controls={controls}
+        onClick={(event) => {
+          setPreviewOpen(false);
+          toggle(event.currentTarget);
+        }}
+        onKeyDown={(event) => {
+          if (expanded && event.key === "Escape") {
+            event.stopPropagation();
+            close();
+          }
+        }}
       >
         <BuildStatusBadge code={code} count={count} />
       </TooltipTrigger>
@@ -93,6 +110,7 @@ export function BuildTargetBadge({
       code={state}
       details={details}
       label={`${state}: ${repository} ${arch} target status details`}
+      rowKey={targetDetailsKey(target)}
       selection={{ repository, arch }}
     />
   ) : (
@@ -100,7 +118,13 @@ export function BuildTargetBadge({
   );
 }
 
-export function BuildLogBadge({ project, row, target, column }: BuildLogProps) {
+export function BuildLogBadge({
+  project,
+  row,
+  target,
+  column,
+  rowKey,
+}: BuildLogProps) {
   const code = row?.codes[column];
   if (!row || code === null || code === undefined)
     return <span className="core-muted">No result</span>;
@@ -112,6 +136,7 @@ export function BuildLogBadge({ project, row, target, column }: BuildLogProps) {
         code={code}
         details={details}
         label={`${code}: ${row.package} ${repository} ${arch} build status details`}
+        rowKey={rowKey ?? packageDetailsKey(row.package)}
         selection={{ package: row.package, repository, arch }}
       />
     );

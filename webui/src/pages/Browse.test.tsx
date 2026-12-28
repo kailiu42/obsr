@@ -311,12 +311,15 @@ test("shows the worst package result and opens diagnostics for its targets", asy
     http.get(resultsPath, () =>
       HttpResponse.json({
         cursor: matrix.cursor,
-        targets: matrix.targets.slice(0, 3),
+        targets: [
+          { ...matrix.targets[0]!, details: "Publishing repository" },
+          ...matrix.targets.slice(1, 3),
+        ],
         rows: [
           {
             package: "hello",
             codes: ["building", "unresolvable", null],
-            details: { "1": details },
+            details: { "0": "Building hello.spec", "1": details },
           },
         ],
       } satisfies Schema["ResultMatrix"]),
@@ -327,6 +330,7 @@ test("shows the worst package result and opens diagnostics for its targets", asy
   const badge = await table.findByRole("button", {
     name: "1 unresolvable / 3: hello build status details",
   });
+  expect(badge).toHaveAttribute("aria-expanded", "false");
   await user.hover(badge);
   expect(await screen.findByRole("tooltip")).toHaveTextContent(
     `standard / aarch64: ${first}`,
@@ -338,12 +342,24 @@ test("shows the worst package result and opens diagnostics for its targets", asy
   expect(badge).toHaveFocus();
   expect(await screen.findByRole("tooltip")).toHaveTextContent(second);
   await user.keyboard("{Enter}");
+  const region = await screen.findByRole("region", {
+    name: "Build status details",
+  });
+  const panel = within(region);
   expect(
-    await screen.findByRole("heading", { name: "Build status details" }),
-  ).toBeVisible();
-  const panel = within(
-    screen.getByRole("region", { name: "Build status details" }),
+    panel.getByRole("heading", { name: "Build status details" }),
+  ).toHaveFocus();
+  expect(badge).toHaveAttribute("aria-expanded", "true");
+  expect(badge.getAttribute("aria-controls")).toBeTruthy();
+  expect(region.id).toBe(badge.getAttribute("aria-controls"));
+  const detailsRow = region.closest("tr");
+  expect(detailsRow).toHaveClass("build-inline-details-row");
+  expect(detailsRow?.previousElementSibling).toBe(badge.closest("tr"));
+  expect(region.closest("td")).toHaveAttribute(
+    "colspan",
+    String(table.getAllByRole("columnheader").length),
   );
+  expect(panel.getByText("Building hello.spec", { exact: true })).toBeVisible();
   expect(
     panel.getByRole("heading", { name: "Missing dependencies" }),
   ).toBeVisible();
@@ -351,12 +367,45 @@ test("shows the worst package result and opens diagnostics for its targets", asy
   expect(items).toHaveLength(2);
   expect(items[0]).toHaveTextContent("pkgconfig(liburing)");
   expect(items[1]).toHaveTextContent("pkgconfig(libseccomp)");
+  const diagnostic = panel
+    .getByRole("heading", { name: "standard / aarch64" })
+    .closest("article")!;
   await user.click(
-    screen.getByRole("button", { name: "Copy original details" }),
+    within(diagnostic).getByRole("button", { name: "Copy original details" }),
   );
   expect(await navigator.clipboard.readText()).toBe(details);
   await user.keyboard("{Escape}");
   expect(badge).toHaveFocus();
+  expect(badge).toHaveAttribute("aria-expanded", "false");
+  expect(
+    screen.queryByRole("region", { name: "Build status details" }),
+  ).toBeNull();
+
+  await user.keyboard(" ");
+  expect(
+    await screen.findByRole("region", { name: "Build status details" }),
+  ).toBeVisible();
+  const target = screen.getByRole("button", {
+    name: /standard x86_64 target status details$/,
+  });
+  await user.click(target);
+  expect(badge).toHaveAttribute("aria-expanded", "false");
+  expect(target).toHaveAttribute("aria-expanded", "true");
+  const targetPanel = screen.getByRole("region", {
+    name: "Build status details",
+  });
+  expect(targetPanel.id).toBe(target.getAttribute("aria-controls"));
+  expect(targetPanel.closest("dd")).toHaveClass("build-target-details");
+  expect(targetPanel.closest(".build-target")).toBe(
+    target.closest(".build-target"),
+  );
+  expect(within(targetPanel).getByText("Publishing repository")).toBeVisible();
+  await user.click(target);
+  expect(target).toHaveAttribute("aria-expanded", "false");
+  expect(target).toHaveFocus();
+  expect(
+    screen.queryByRole("region", { name: "Build status details" }),
+  ).toBeNull();
   expect(
     table.getByRole("link", { name: "Monitor: hello build results" }),
   ).toHaveAttribute("href", "/project/monitor/Factory?package=hello");

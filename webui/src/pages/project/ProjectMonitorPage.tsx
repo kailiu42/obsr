@@ -4,13 +4,17 @@ import {
   useParams,
   useSearch,
 } from "@tanstack/react-router";
-import { useId, useMemo } from "react";
+import { type ComponentProps, useId, useMemo } from "react";
 import type { Schema } from "../../api/client";
 import { BuildLogBadge, BuildStatusBadge } from "../../build/BuildStatusBadge";
 import {
-  BuildStatusDetails,
   BuildStatusDetailsScope,
+  packageDetailsKey,
+  useActiveBuildDetailsRow,
+  useActiveBuildDetailsSelection,
+  useValidateBuildDetailsRow,
 } from "../../build/BuildStatusDetails";
+import { InlineBuildDetails } from "../../build/InlineBuildDetails";
 import { ResultsHeading } from "../../build/ResultsHeading";
 import { sourcePackageName } from "../../build/sourcePackage";
 import { buildCodes, buildStatuses } from "../../build/status";
@@ -21,6 +25,46 @@ import { Input } from "../../components/ui/input";
 
 const from = "/project/monitor/$project";
 type Row = Schema["ResultRow"];
+const getPackageKey = (row: Row) => packageDetailsKey(row.package);
+const ownsMonitorRow = () => true;
+
+function MonitorMatrix({
+  data,
+  columns,
+  visible,
+}: Pick<ComponentProps<typeof VirtualTable<Row>>, "data" | "columns"> & {
+  visible: { target: Schema["TargetEvent"] }[];
+}) {
+  const activeRow = useActiveBuildDetailsRow();
+  const selection = useActiveBuildDetailsSelection();
+  useValidateBuildDetailsRow(
+    (key) =>
+      visible.some(
+        ({ target }) =>
+          target.repository === selection?.repository &&
+          target.arch === selection?.arch,
+      ) && data.some((row) => getPackageKey(row) === key),
+    ownsMonitorRow,
+  );
+
+  if (!data.length) return null;
+  return (
+    <div className="core-panel monitor-matrix">
+      <VirtualTable
+        label="Build results"
+        data={data}
+        columns={columns}
+        expandable={{
+          getKey: getPackageKey,
+          expandedKey: activeRow,
+          renderDetails: (row, wrap) => (
+            <InlineBuildDetails rowKey={getPackageKey(row)} wrap={wrap} />
+          ),
+        }}
+      />
+    </div>
+  );
+}
 
 function Filter({
   label,
@@ -239,16 +283,7 @@ export function ProjectMonitorPage() {
         targets={targets}
         rows={rows}
       >
-        <BuildStatusDetails />
-        {filtered.length > 0 && (
-          <div className="core-panel monitor-matrix">
-            <VirtualTable
-              label="Build results"
-              data={filtered}
-              columns={columns}
-            />
-          </div>
-        )}
+        <MonitorMatrix data={filtered} columns={columns} visible={visible} />
       </BuildStatusDetailsScope>
     </section>
   );

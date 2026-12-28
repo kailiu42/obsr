@@ -64,6 +64,11 @@
   border-color: currentColor;
 }
 
+.build-status-trigger[aria-expanded="true"] .build-status-chip {
+  border-color: currentColor;
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
 .build-status-trigger:focus-visible,
 .build-details-scope:focus-visible,
 .build-details :is(h2, h4):focus-visible {
@@ -88,13 +93,33 @@
   min-inline-size: 0;
 }
 
+.build-inline-details {
+  min-inline-size: 0;
+  overflow: hidden;
+}
+
+.build-inline-details > div {
+  /* Include the panel's margins in the measured content height. */
+  display: flow-root;
+}
+
+:is(.core-table, .virtual-table) tbody tr > td.build-inline-details-cell {
+  padding: 0;
+  border: 0;
+}
+
 .build-details.core-panel {
   display: grid;
   gap: 0.75rem;
   min-inline-size: 0;
-  margin-block-end: 0.75rem;
+  margin: 0.375rem 0.625rem;
   padding: 0.875rem;
   overflow-wrap: anywhere;
+}
+
+.build-target > .build-target-details .build-details.core-panel {
+  margin-inline: 0;
+  margin-block-end: 0;
 }
 
 .build-details :is(h2, h3, h4, dl, dd, p, pre) {
@@ -112,6 +137,11 @@
 .build-detail-meta dt {
   color: var(--muted-text);
   font-size: 0.875rem;
+}
+
+.build-detail-diagnostics {
+  display: grid;
+  gap: inherit;
 }
 
 .build-detail-diagnostic {
@@ -170,7 +200,7 @@
 
 .core-build-results .build-target {
   display: grid;
-  gap: 0.375rem;
+  grid-template-columns: minmax(0, 1fr);
   overflow-wrap: anywhere;
 }
 
@@ -179,14 +209,15 @@
   margin-block-start: 0.25rem;
 }
 
-.core-build-results .build-target dd {
+.core-build-results .build-target > dd:not(.build-target-details) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.25rem 0.625rem;
+  margin-block-start: 0.375rem;
 }
 
-.core-build-results .build-target a {
+.core-build-results .build-target > dd > a {
   display: inline-flex;
   align-items: center;
   min-block-size: var(--target-size);

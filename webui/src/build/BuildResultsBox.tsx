@@ -9,9 +9,10 @@ import {
   BuildTargetBadge,
 } from "./BuildStatusBadge";
 import {
-  BuildStatusDetails,
   BuildStatusDetailsScope,
+  targetDetailsKey,
 } from "./BuildStatusDetails";
+import { InlineBuildDetails } from "./InlineBuildDetails";
 import { ResultsHeading } from "./ResultsHeading";
 import { buildCodes, getBuildStatus, isBuildCode } from "./status";
 import {
@@ -55,43 +56,56 @@ function TargetSummary({
   return links.length ? links : <span className="core-muted">No results</span>;
 }
 
+function wrapTargetDetails(content: ReactNode, open: boolean) {
+  return (
+    <dd className="build-target-details" aria-hidden={!open || undefined}>
+      {content}
+    </dd>
+  );
+}
+
 function ResultsPanel({
   project,
   stream,
   targets,
-  showDetails,
   renderTarget,
 }: {
   project: string;
   stream: ComponentProps<typeof ResultsHeading>["results"];
   targets: readonly Schema["TargetEvent"][] | undefined;
-  showDetails?: boolean;
-  renderTarget: (target: Schema["TargetEvent"], column: number) => ReactNode;
+  renderTarget: (
+    target: Schema["TargetEvent"],
+    column: number,
+    rowKey: string,
+  ) => ReactNode;
 }) {
   return (
     <section className="core-build-results">
       <ResultsHeading title="Build Results" results={stream} />
-      {showDetails && <BuildStatusDetails />}
       {targets && (
         <Card className="core-panel build-targets" size="sm">
           {targets.length === 0 ? (
             <p className="core-muted">No build targets configured.</p>
           ) : (
             <dl>
-              {targets.map((target, column) => (
-                <div
-                  className="build-target"
-                  key={JSON.stringify([target.repository, target.arch])}
-                >
-                  <dt>
-                    {target.repository} / {target.arch}
-                    <span className="build-target-state">
-                      <BuildTargetBadge project={project} target={target} />
-                    </span>
-                  </dt>
-                  <dd>{renderTarget(target, column)}</dd>
-                </div>
-              ))}
+              {targets.map((target, column) => {
+                const rowKey = targetDetailsKey(target);
+                return (
+                  <div className="build-target" key={rowKey}>
+                    <dt>
+                      {target.repository} / {target.arch}
+                      <span className="build-target-state">
+                        <BuildTargetBadge project={project} target={target} />
+                      </span>
+                    </dt>
+                    <dd>{renderTarget(target, column, rowKey)}</dd>
+                    <InlineBuildDetails
+                      rowKey={rowKey}
+                      wrap={wrapTargetDetails}
+                    />
+                  </div>
+                );
+              })}
             </dl>
           )}
         </Card>
@@ -150,14 +164,14 @@ export function BuildResultsBox({
         project={project}
         stream={stream}
         targets={results.targets}
-        showDetails
-        renderTarget={(target, column) => (
+        renderTarget={(target, column, rowKey) => (
           <>
             <BuildLogBadge
               project={project}
               row={row}
               target={target}
               column={column}
+              rowKey={rowKey}
             />
             <Link
               className="body-link"
