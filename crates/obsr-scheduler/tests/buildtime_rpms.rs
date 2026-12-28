@@ -1,17 +1,26 @@
 #[expect(dead_code, reason = "the scenario tests use different fixture helpers")]
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use common::{ARCH, Fixture, HDR, NEW_SOURCE, REPO, binary};
 use obsr_model::{
     types::{MultibuildName, PackageCode, Sha256},
-    xml::{self, BuildInfo},
+    xml::{
+        self, BuildInfo, ProjectMeta,
+        project::{ProjectChild, RepositoryChild},
+    },
 };
 use obsr_scheduler::conflict::{CheckConflict, ConflictCause};
-use obsr_solv::BinaryInfo;
+use obsr_solv::{BinRef, BinaryInfo};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256 as Sha256Hasher};
 use wiremock::{Mock, ResponseTemplate, matchers::path};
 
 const LEAP: &str = "openSUSE:Leap:16.0";
@@ -46,6 +55,27 @@ const COMBO: &str = r#"<services>
         <param name="file">*.tar</param><param name="compression">zst</param>
     </service>
 </services>"#;
+
+const COMBO_SPEC: &str = "\
+Name: fixture
+Version: 1.2
+Release: 0
+Summary: Buildtime source archive replay
+License: MIT
+Source0: %{name}-%{version}.tar.zst
+
+%description
+Package a payload archived by the tar and recompress services.
+
+%prep
+%setup -q
+
+%install
+install -Dpm 0755 module/payload %{buildroot}%{_datadir}/%{name}/payload
+
+%files
+%{_datadir}/%{name}/payload
+";
 
 #[derive(Clone, Copy)]
 enum Membership {
@@ -234,7 +264,7 @@ async fn assert_assignment(
     package: &str,
     pins: &[LockedRpm],
     selected: Option<Membership>,
-) -> Result<String> {
+) -> Result<()> {
     let assignment = f
         .claim_assignment(project, package)
         .await?
@@ -303,7 +333,7 @@ async fn assert_assignment(
             pin.name,
         );
     }
-    Ok(assignment.buildinfo)
+    Ok(())
 }
 
 #[tokio::test]
@@ -395,15 +425,250 @@ async fn claimed_leap_inputs_follow_the_selected_buildtime_services() -> Result<
         ("unselected", None),
         ("effective", Some(Membership::Tar)),
     ] {
-        let buildinfo = assert_assignment(&f, INHERITOR, name, &pins, selected).await?;
-        if name == "combo"
-            && let Some(path) = std::env::var_os("OBSR_BUILDTIME_ASSIGNMENT_XML")
-        {
-            std::fs::write(path, buildinfo).context("write claimed BuildTime assignment")?;
-        }
+        assert_assignment(&f, INHERITOR, name, &pins, selected).await?;
     }
     f.close().await;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned RPM repository cache from data/buildtime_rpms/prepare.sh"]
+async fn claims_real_leap_buildtime_rpms() -> Result<()> {
+    let cache = PathBuf::from(
+        env::var_os("OBSR_BUILDTIME_REPO_CACHE").context("set OBSR_BUILDTIME_REPO_CACHE")?,
+    );
+    let output = PathBuf::from(
+        env::var_os("OBSR_BUILDTIME_ASSIGNMENT_XML")
+            .context("set OBSR_BUILDTIME_ASSIGNMENT_XML")?,
+    );
+    let pins = locked_rpms()?;
+    let repository = real_repository_pins(&pins)?;
+
+    let (leap_name, mut leap) = staging_project(
+        include_str!("../../../deploy/staging/seed/leap.xml"),
+        include_str!("../../../deploy/staging/seed/prjconf"),
+    )?;
+    let (slfo_name, slfo) = staging_project(
+        include_str!("../../../deploy/staging/seed/slfo.xml"),
+        include_str!("../../../deploy/staging/seed/slfo.prjconf"),
+    )?;
+    let (backports_name, backports) = staging_project(
+        include_str!("../../../deploy/staging/seed/backports.xml"),
+        include_str!("../../../deploy/staging/seed/backports.prjconf"),
+    )?;
+    leap["packages"] = json!({
+        "fixture": { "files": { "fixture.spec": COMBO_SPEC, "_service": COMBO } }
+    });
+    let scenario = json!({
+        "projects": {
+            (leap_name): leap,
+            (slfo_name): slfo,
+            (backports_name): backports,
+        }
+    });
+    let mut f = Fixture::start_inline(&scenario.to_string()).await?;
+    for (project, packages) in repository {
+        let dir = cache.join("repository").join(project);
+        let files = packages
+            .iter()
+            .map(|(name, digest)| {
+                let filename = format!("{name}.rpm");
+                let path = dir.join(&filename);
+                ensure!(
+                    rpm_sha256_matches(&path, digest)?,
+                    "SHA-256 mismatch for {}",
+                    path.display(),
+                );
+                Ok((filename, digest))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bins = files
+            .iter()
+            .map(|(filename, digest)| BinRef {
+                path: Path::new(filename),
+                id: digest.as_str(),
+            })
+            .collect::<Vec<_>>();
+        f.update_rpm_selection_from_bins(project, &dir, &bins)
+            .await
+            .with_context(|| format!("load {project}/{REPO}/{ARCH} from {}", dir.display()))?;
+    }
+
+    let checked = f.check(LEAP).await?;
+    assert_eq!(checked.created, 1, "{:?}", checked.state.packstatus);
+    let assignment = f
+        .claim_assignment(LEAP, "fixture")
+        .await?
+        .context("claim the Leap tar + recompress assignment")?;
+    let info: BuildInfo = xml::from_str(&assignment.buildinfo)?;
+    for pin in pins {
+        let mut deps = info
+            .build_dependencies
+            .iter()
+            .filter(|dep| dep.name.as_deref() == Some(pin.name));
+        let dep = deps
+            .next()
+            .with_context(|| format!("missing claimed RPM {}", pin.name))?;
+        assert!(deps.next().is_none(), "duplicate input {}", pin.name);
+        assert_ne!(dep.noinstall, Some(true), "{}", pin.name);
+        assert_eq!(dep.preinstall == Some(true), pin.bootstrap, "{}", pin.name);
+        assert_eq!(
+            (
+                dep.project.as_ref().map(|p| p.as_str()),
+                dep.repository.as_ref().map(|r| r.as_str()),
+                dep.repoarch.as_ref().map(|a| a.as_str()),
+                dep.epoch.as_deref().unwrap_or("0"),
+                dep.version.as_deref(),
+                dep.release.as_deref(),
+                dep.arch.as_ref().map(|a| a.as_str()),
+            ),
+            (
+                Some(pin.project),
+                Some(REPO),
+                Some(ARCH),
+                pin.epoch,
+                Some(pin.version),
+                Some(pin.release),
+                Some(pin.arch),
+            ),
+            "{}",
+            pin.name,
+        );
+        let filename = format!("{}.rpm", pin.name);
+        assert_eq!(
+            dep.binary.as_ref().map(|file| file.as_str()),
+            Some(filename.as_str()),
+            "{}",
+            pin.name,
+        );
+        assert_eq!(
+            dep.annotation
+                .as_deref()
+                .and_then(|value| value.strip_prefix("obsr-buildtime-rpm-sha256:")),
+            Some(pin.sha256.as_str()),
+            "{}",
+            pin.name,
+        );
+    }
+    fs::write(&output, assignment.buildinfo)
+        .with_context(|| format!("write claimed Buildtime assignment to {}", output.display()))?;
+    f.close().await;
+    Ok(())
+}
+
+fn staging_project(meta: &str, config: &str) -> Result<(String, Value)> {
+    let project: ProjectMeta = xml::from_str(meta)?;
+    let name = project.name.context("staging project name")?;
+    let repo = project
+        .children
+        .iter()
+        .find_map(|child| match child {
+            ProjectChild::Repository(repo) if repo.name.as_str() == REPO => Some(repo),
+            _ => None,
+        })
+        .with_context(|| format!("missing staging {name}/{REPO} repository"))?;
+    ensure!(
+        repo.children
+            .iter()
+            .any(|child| matches!(child, RepositoryChild::Arch(arch) if arch.as_str() == ARCH)),
+        "missing staging {name}/{REPO}/{ARCH} target",
+    );
+    let paths = repo
+        .children
+        .iter()
+        .filter_map(|child| match child {
+            RepositoryChild::Path(path) => Some(path),
+            _ => None,
+        })
+        .map(|path| {
+            ensure!(path.repository.as_str() == REPO, "unexpected staging path");
+            Ok(path.project.as_str())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((
+        name.to_string(),
+        json!({ "config": config, "paths": paths, "rebuild": repo.rebuild }),
+    ))
+}
+
+type RepositoryPins = BTreeMap<&'static str, BTreeMap<&'static str, Sha256>>;
+
+fn real_repository_pins(service: &[LockedRpm]) -> Result<RepositoryPins> {
+    const BASE: &str = include_str!("../../../deploy/staging/seed/base.lock");
+    const OVERRIDES: &str = include_str!("data/buildtime_rpms/replay-overrides.lock");
+    let read_lock = |text: &'static str| {
+        text.lines().filter_map(|line| {
+            let line = line.trim();
+            (!line.is_empty() && !line.starts_with('#')).then(|| {
+                let mut fields = line.split_ascii_whitespace();
+                let [Some(project), Some(name), Some(_path), Some(digest)] =
+                    [(); 4].map(|()| fields.next())
+                else {
+                    bail!("invalid repository RPM lock row: {line}");
+                };
+                ensure!(fields.next().is_none(), "extra fields in {line}");
+                ensure!(matches!(project, SLFO | BACKPORTS), "unexpected {project}");
+                Ok((project, name, digest.parse::<Sha256>()?))
+            })
+        })
+    };
+    let mut repository = RepositoryPins::new();
+    for entry in read_lock(BASE) {
+        let (project, name, sha256) = entry?;
+        ensure!(
+            repository
+                .entry(project)
+                .or_default()
+                .insert(name, sha256)
+                .is_none(),
+            "duplicate base.lock input {project}/{name}",
+        );
+    }
+    for entry in read_lock(OVERRIDES) {
+        let (project, name, sha256) = entry?;
+        let current = repository
+            .get_mut(project)
+            .and_then(|rpms| rpms.get_mut(name))
+            .with_context(|| format!("replay override {project}/{name} is not in base.lock"))?;
+        *current = sha256;
+    }
+    for pin in service {
+        let digest = repository
+            .entry(pin.project)
+            .or_default()
+            .entry(pin.name)
+            .or_insert_with(|| pin.sha256.clone());
+        ensure!(
+            digest.as_str() == pin.sha256.as_str(),
+            "conflicting lock for {}",
+            pin.name,
+        );
+    }
+    Ok(repository)
+}
+
+fn rpm_sha256_matches(path: &Path, expected: &Sha256) -> Result<bool> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut input = BufReader::new(
+        fs::File::open(path).with_context(|| format!("open locked RPM {}", path.display()))?,
+    );
+    let mut hasher = Sha256Hasher::new();
+    loop {
+        let chunk = input
+            .fill_buf()
+            .with_context(|| format!("read locked RPM {}", path.display()))?;
+        if chunk.is_empty() {
+            break;
+        }
+        hasher.update(chunk);
+        let len = chunk.len();
+        input.consume(len);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .flat_map(|&byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]])
+        .eq(expected.as_str().bytes()))
 }
 
 #[tokio::test]
