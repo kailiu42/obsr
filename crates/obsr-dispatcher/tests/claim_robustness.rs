@@ -3,6 +3,7 @@
 mod common;
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{DEADLINE, Fixture, assign, assigned, failed_result, heartbeat, reply, resume};
@@ -12,9 +13,13 @@ use obsr_db::build::jobs::{
 };
 use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerRepository};
 use obsr_db::pool::{Db, DbOptions};
+use obsr_db::redis::Redis;
+use obsr_db::testing::TestRedis;
 use obsr_dispatcher::Clock;
+use obsr_dispatcher::liveness::{Heartbeat as LivenessHeartbeat, Liveness};
 use obsr_dispatcher::testing::{
-    FakeWorker, LaneHold, WORKER_BEARER, hello, lane_hooks, rpc_request, settings,
+    FakeWorker, FaultLiveness, LaneHold, Loopback, WORKER_BEARER, gateway, hello, lane_hooks,
+    rpc_request, settings,
 };
 use obsr_model::types::JobId;
 use obsr_proto::worker::v1::session_request::Message as Request;
@@ -22,8 +27,10 @@ use obsr_proto::worker::v1::session_response::Message as Reply;
 use obsr_proto::worker::v1::{
     AssignJob, CommitResultRequest, CommitResultStatus, Heartbeat, JobFinished, JobOutcome, Ready,
 };
+use serde_json::{Value, json};
 use time::OffsetDateTime;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
 use tonic::Code;
 
 async fn ready(worker: &FakeWorker, free_slots: u32) {
@@ -73,6 +80,16 @@ fn short_lease_settings() -> DispatcherSettings {
 }
 
 async fn pause_and_renew(fixture: &Fixture, worker: &mut FakeWorker, already_assigned: &AssignJob) {
+    let lease_deadline = || async {
+        sqlx::query_scalar::<_, OffsetDateTime>(
+            "SELECT lease_expires_at FROM build_jobs WHERE id = $1",
+        )
+        .bind(i64::try_from(already_assigned.job_id).expect("job ID fits in PostgreSQL"))
+        .fetch_one(fixture.db().pool())
+        .await
+        .expect("read the busy assignment's durable deadline")
+    };
+    let before = lease_deadline().await;
     ready(worker, 0).await;
     // A renewal of the earlier assignment acknowledges the heartbeat sent
     // after Ready(0) on the ordered stream, without opening the claim gate.
@@ -85,6 +102,50 @@ async fn pause_and_renew(fixture: &Fixture, worker: &mut FakeWorker, already_ass
         panic!("the earlier assignment should renew while new credit is zero");
     };
     assert_eq!(renewal.job_id, already_assigned.job_id);
+    assert_eq!(renewal.lease_id, already_assigned.lease_id);
+    // The wire deadline is rounded to seconds, but the renewal may take less than a second.
+    assert!(lease_deadline().await > before);
+}
+
+async fn observe_heartbeat(live: &FaultLiveness, worker: &str, accepting: bool) {
+    timeout(DEADLINE, async {
+        loop {
+            if let LivenessHeartbeat::Present(document) = live.heartbeat(worker).await
+                && document.accepting() == Some(accepting)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("busy heartbeat records whether the worker is accepting new builds");
+}
+
+async fn registration_generation(redis: &Redis, worker: &str) -> i64 {
+    timeout(DEADLINE, async {
+        loop {
+            let snapshots = redis
+                .worker_build_snapshots(&[worker])
+                .await
+                .expect("read worker registration cache");
+            if let Some(snapshot) = snapshots.into_iter().flatten().next() {
+                return snapshot.generation;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("observe registration generation")
+}
+
+async fn availability_hint(redis: &Redis, key: &str) -> Value {
+    let hint = redis
+        .get_cache("worker-availability", 1, key)
+        .await
+        .expect("read worker availability")
+        .expect("the current generation has a worker availability hint");
+    serde_json::from_slice(&hint).expect("decode worker availability")
 }
 
 async fn assert_unclaimed(fixture: &Fixture, id: JobId) {
@@ -176,18 +237,45 @@ async fn a_persistent_miss_stops_rescanning_without_a_new_wake() {
 
 #[tokio::test]
 async fn queued_claim_is_withdrawn_by_ready_zero() {
+    const WORKER: &str = "paused";
     let fixture = Fixture::start().await;
-    let replica = fixture.replica(None).await;
-    let mut worker = replica.worker("paused", 2).await;
+    let live = Arc::new(FaultLiveness::new());
+    let gateway = gateway(
+        fixture.db().clone(),
+        None,
+        settings(),
+        fixture.clock.clone(),
+        live.clone(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("start dispatcher gateway");
+    let loopback = Loopback::start(gateway.clone())
+        .await
+        .expect("serve the loopback gateway");
+    let mut worker = timeout(
+        DEADLINE,
+        FakeWorker::connect(&mut loopback.client(), WORKER_BEARER, hello(WORKER, 2)),
+    )
+    .await
+    .expect("connect before the deadline")
+    .expect("open the worker session");
+    assert!(matches!(reply(&mut worker).await, Reply::Welcome(_)));
     fixture.enqueue("already-assigned").await;
     let already_assigned = assign(&mut worker).await;
 
     let id = fixture.enqueue("queued").await;
-    let hooks = lane_hooks(&replica.gateway);
+    let hooks = lane_hooks(&gateway);
     let mut gate = hooks.hold_next_batch();
     ready(&worker, 2).await;
     entered(&mut gate).await;
+    worker
+        .send(heartbeat(&already_assigned))
+        .await
+        .expect("report a busy slot with one slot still available");
+    observe_heartbeat(&live, WORKER, true).await;
     pause_and_renew(&fixture, &mut worker, &already_assigned).await;
+    observe_heartbeat(&live, WORKER, false).await;
     let scans = hooks.scan_counts();
     gate.release();
     timeout(DEADLINE, hooks.wait_for_batches(2))
@@ -200,8 +288,13 @@ async fn queued_claim_is_withdrawn_by_ready_zero() {
     let assignment = assigned(&mut worker).await;
     assert_eq!(assignment.job_id, id.get().cast_unsigned());
     assert_eq!(assignment.attempt, 1);
+    worker
+        .send(heartbeat(&already_assigned))
+        .await
+        .expect("report the still-running build after restoring capacity");
+    observe_heartbeat(&live, WORKER, true).await;
 
-    drop((worker, replica));
+    drop((worker, loopback, gateway));
     fixture.close().await;
 }
 
@@ -235,20 +328,35 @@ async fn committed_claim_survives_pause() {
 
 #[tokio::test]
 async fn committed_claim_at_cutoff_is_assigned_and_resumable() {
+    const WORKER: &str = "at-cutoff";
     let fixture = Fixture::start().await;
     let id = fixture.enqueue("cutoff").await;
+    let redis = TestRedis::start().await;
+    let cache = redis.redis();
     let mut config = short_lease_settings();
     config.max_connection_age = serde_json::from_str(r#""3s""#).expect("valid connection age");
-    let replica = fixture.replica_with(fixture.db().clone(), config).await;
+    let replica = fixture
+        .start_replica(fixture.db().clone(), config, Some(cache.clone()))
+        .await;
     let mut gate = lane_hooks(&replica.gateway).hold_next_claim();
-    let mut worker = replica.worker("at-cutoff", 1).await;
-    let after_cutoff = Instant::now() + Duration::from_millis(1600);
+    let (mut worker, welcome) = replica.connect(WORKER_BEARER, hello(WORKER, 1)).await;
     ready(&worker, 1).await;
     entered(&mut gate).await;
+    let generation = registration_generation(cache, WORKER).await;
+    let key = format!("{WORKER}:{generation}");
+    assert_eq!(
+        availability_hint(cache, &key).await,
+        json!({"session": welcome.session_id, "accepting": true})
+    );
     let committed = dispatch_inputs(&fixture, id).await;
     let lease = committed.lease_id.expect("claim committed before cutoff");
-    // Even the latest jittered cutoff is 1.3s; the session lasts at least 2.7s.
-    sleep_until(after_cutoff).await;
+    timeout(DEADLINE, async {
+        while availability_hint(cache, &key).await["accepting"] != false {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cutoff withdraws availability before releasing the committed claim");
     gate.release();
     let assignment = assigned(&mut worker).await;
     assert_eq!(assignment.job_id, id.get().cast_unsigned());
@@ -260,7 +368,7 @@ async fn committed_claim_at_cutoff_is_assigned_and_resumable() {
         .expect("short-lived worker session expired")
         .expect_err("the gateway reports session expiry");
     assert_eq!(expired.code(), Code::Unavailable);
-    let mut returning = hello("at-cutoff", 1);
+    let mut returning = hello(WORKER, 1);
     returning.resume.push(resume(&assignment));
     let (mut successor, _) = replica.connect(WORKER_BEARER, returning).await;
     let Reply::LeaseRenewed(renewed) = reply(&mut successor).await else {
@@ -271,6 +379,7 @@ async fn committed_claim_at_cutoff_is_assigned_and_resumable() {
     assert!(renewed.lease_id > lease.get());
 
     drop((successor, worker, replica));
+    redis.close().await;
     fixture.close().await;
 }
 
@@ -300,29 +409,61 @@ async fn drain_worker(fixture: &Fixture, worker: &mut FakeWorker) {
 
 #[tokio::test]
 async fn queued_claim_is_withdrawn_by_drain() {
+    const WORKER: &str = "disabled";
     let fixture = Fixture::start().await;
     let id = fixture.enqueue("queued").await;
-    let replica = fixture.replica(None).await;
-    let mut worker = replica.worker("disabled", 1).await;
+    let redis = TestRedis::start().await;
+    let cache = redis.redis();
+    let replica = fixture.replica(Some(cache.clone())).await;
+    let (mut worker, welcome) = replica.connect(WORKER_BEARER, hello(WORKER, 1)).await;
     let hooks = lane_hooks(&replica.gateway);
     let mut gate = hooks.hold_next_batch();
     ready(&worker, 1).await;
     entered(&mut gate).await;
+    let generation = registration_generation(cache, WORKER).await;
+    let key = format!("{WORKER}:{generation}");
+    let withdrawn = json!({"session": welcome.session_id, "accepting": false});
+    assert_eq!(
+        availability_hint(cache, &key).await,
+        json!({"session": welcome.session_id, "accepting": true})
+    );
     drain_worker(&fixture, &mut worker).await;
+    assert_eq!(availability_hint(cache, &key).await, withdrawn);
     gate.release();
     timeout(DEADLINE, hooks.wait_for_batches(1))
         .await
         .expect("the drained request left the lane");
     assert_eq!(hooks.scan_counts(), (0, 0));
     assert_unclaimed(&fixture, id).await;
-    assert!(
-        timeout(Duration::from_millis(100), worker.recv())
-            .await
-            .is_err(),
-        "the drained worker must remain connected without an assignment"
-    );
+
+    ready(&worker, 1).await;
+    worker
+        .send(Request::Heartbeat(Heartbeat::default()))
+        .await
+        .expect("report after a late Ready on the drained session");
+    // A second Hello terminates the stream only after the late Ready and
+    // heartbeat were processed, without relying on a quiet receive timeout.
+    worker
+        .send(Request::Hello(hello(WORKER, 1)))
+        .await
+        .expect("send a terminal marker on the ordered stream");
+    let rejected = timeout(DEADLINE, worker.recv())
+        .await
+        .expect("the gateway processed the terminal marker")
+        .expect_err("no assignment should precede the rejection of a second Hello");
+    assert_eq!(rejected.code(), Code::InvalidArgument);
+    let document = cache
+        .heartbeat(WORKER)
+        .await
+        .expect("read worker heartbeat")
+        .expect("the drained worker still sends heartbeats");
+    let document: Value = serde_json::from_str(&document).expect("decode worker heartbeat");
+    assert_eq!(document["accepting"], false);
+    assert_eq!(document["generation"], generation);
+    assert_eq!(availability_hint(cache, &key).await, withdrawn);
 
     drop((worker, replica));
+    redis.close().await;
     fixture.close().await;
 }
 

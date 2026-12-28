@@ -12,9 +12,11 @@ use obsr_db::redis::{
     WorkerBuildCrate, WorkerBuildMetadata,
 };
 use obsr_db::testing::{TestDb, TestRedis};
+use obsr_model::types::Arch;
 use obsr_model::xml::worker::{
     WorkerBuildAverage, WorkerDaemon, WorkerJobCount, WorkerPartition, WorkerQueue,
 };
+use serde_json::json;
 use tokio::time::sleep;
 use wiremock::MockServer;
 
@@ -51,6 +53,66 @@ fn scheduler(arch: &str, instance: &str, started_at: u64) -> DaemonHeartbeat {
 fn backend(db: &TestDb, redis: Redis) -> Result<Backend> {
     // Worker status never needs storage credentials.
     Ok(Backend::connect(db.db().clone(), "unused-status-service-token")?.with_redis(redis))
+}
+
+async fn register_worker(
+    tx: &mut sqlx::PgTransaction<'_>,
+    arch: &Arch,
+    worker_id: &str,
+    slots: u32,
+) -> Result<()> {
+    PgWorkers
+        .register(
+            tx,
+            &WorkerHello {
+                capacity: None,
+                execution_class: None,
+                capabilities: Default::default(),
+                worker_id: worker_id.to_owned(),
+                pool: "default".to_owned(),
+                host_arch: arch.clone(),
+                build_arches: vec![arch.clone()],
+                hardware: None,
+                sandbox: "kvm".to_owned(),
+                host_labels: Vec::new(),
+                linux: None,
+                worker_version: "test".to_owned(),
+                protocol_revision: 1,
+                slots,
+            },
+            "facade-worker-pool",
+        )
+        .await?;
+    Ok(())
+}
+
+async fn put_availability(
+    redis: &Redis,
+    worker_id: &str,
+    generation: i64,
+    session: &str,
+    accepting: bool,
+) -> Result<()> {
+    redis
+        .put_cache(
+            "worker-availability",
+            1,
+            &format!("{worker_id}:{generation}"),
+            &serde_json::to_vec(&json!({"session": session, "accepting": accepting}))?,
+            Duration::from_secs(45),
+        )
+        .await?;
+    Ok(())
+}
+
+fn availability_heartbeat(generation: i64, session: &str, accepting: bool) -> String {
+    json!({
+        "session": session,
+        "assignments": {},
+        "generation": generation,
+        "accepting": accepting,
+    })
+    .to_string()
 }
 
 #[tokio::test]
@@ -194,29 +256,11 @@ async fn worker_status_counts_building_and_idle_entries_and_keeps_jobs_without_a
         ("idle", 1),
         ("partial", 2),
     ] {
-        PgWorkers
-            .register(
-                &mut tx,
-                &WorkerHello {
-                    capacity: None,
-                    execution_class: None,
-                    capabilities: Default::default(),
-                    worker_id: worker_id.to_owned(),
-                    pool: "default".to_owned(),
-                    host_arch: fixture.prpa.arch().clone(),
-                    build_arches: vec![fixture.prpa.arch().clone()],
-                    hardware: None,
-                    sandbox: "kvm".to_owned(),
-                    host_labels: Vec::new(),
-                    linux: None,
-                    worker_version: "test".to_owned(),
-                    protocol_revision: 1,
-                    slots,
-                },
-                "facade-worker-pool",
-            )
-            .await?;
+        register_worker(&mut tx, fixture.prpa.arch(), worker_id, slots).await?;
     }
+    let partial_generation = next_component_registration(&mut tx, "partial").await?;
+    let busy_generation = next_component_registration(&mut tx, "busy").await?;
+    let away_generation = next_component_registration(&mut tx, "away").await?;
     PgWorkers
         .set_disabled(
             &mut tx,
@@ -238,18 +282,42 @@ async fn worker_status_counts_building_and_idle_entries_and_keeps_jobs_without_a
     fixture.claim_job("partial").await;
 
     let redis = valkey.redis();
-    for worker in ["away", "busy", "idle", "partial"] {
-        redis.set_heartbeat(worker, "{}").await?;
+    redis.set_heartbeat("idle", "{}").await?;
+    for (worker, generation) in [
+        ("away", away_generation),
+        ("busy", busy_generation),
+        ("partial", partial_generation),
+    ] {
+        redis
+            .set_heartbeat(worker, &availability_heartbeat(generation, "s1", true))
+            .await?;
+    }
+    for (worker, generation) in [("away", away_generation), ("busy", busy_generation)] {
+        put_availability(redis, worker, generation, "s1", true).await?;
     }
     redis
         .set_daemon_heartbeat(&scheduler("aarch64", "standby", 42))
         .await?;
 
-    let status = fixture
-        .backend
-        .with_redis(redis.clone())
-        .worker_status()
+    let backend = fixture.backend.with_redis(redis.clone());
+    let mut wire = redis::Client::open(valkey.url())?
+        .get_multiplexed_async_connection()
         .await?;
+    let key = format!("{}worker:partial:hb", valkey.key_prefix());
+    // Shorten the deadline so a refresh to the configured TTL cannot go unnoticed.
+    assert!(
+        redis::cmd("PEXPIRE")
+            .arg(&key)
+            .arg(20_000)
+            .query_async::<bool>(&mut wire)
+            .await?
+    );
+    let deadline: i64 = redis::cmd("PEXPIRETIME")
+        .arg(&key)
+        .query_async(&mut wire)
+        .await?;
+    let heartbeat = redis.heartbeat("partial").await?;
+    let status = backend.worker_status().await?;
     assert_eq!(
         status.clients,
         Some(4),
@@ -309,8 +377,154 @@ async fn worker_status_counts_building_and_idle_entries_and_keeps_jobs_without_a
         ]
     );
 
+    put_availability(redis, "partial", partial_generation, "s1", false).await?;
+    let withdrawn = backend.worker_status().await?;
+    assert_eq!(withdrawn.idle.as_slice(), &status.idle[..1]);
+    assert_eq!(withdrawn.building, status.building);
+    assert_eq!(withdrawn.down, status.down);
+    assert_eq!(withdrawn.away, status.away);
+    assert_eq!(withdrawn.clients, Some(3));
+
+    put_availability(redis, "partial", partial_generation, "s1", true).await?;
+    let restored = backend.worker_status().await?;
+    assert_eq!(restored.idle, status.idle);
+    assert_eq!(restored.building, status.building);
+    assert_eq!(restored.down, status.down);
+    assert_eq!(restored.away, status.away);
+    assert_eq!(restored.clients, Some(4));
+    assert_eq!(redis.heartbeat("partial").await?, heartbeat);
+    assert_eq!(
+        redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async::<i64>(&mut wire)
+            .await?,
+        deadline
+    );
+
     valkey.close().await;
     fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_status_fences_stale_readiness_and_heartbeats_across_registrations() -> Result<()> {
+    let (db, valkey) = tokio::join!(TestDb::start(), TestRedis::start());
+    let redis = valkey.redis();
+    let backend = backend(&db, redis.clone())?;
+    let arch = "x86_64".parse()?;
+    let mut tx = db.db().pool().begin().await?;
+    register_worker(&mut tx, &arch, "worker", 1).await?;
+    let first = next_component_registration(&mut tx, "worker").await?;
+    tx.commit().await?;
+
+    redis
+        .set_heartbeat("worker", &availability_heartbeat(first, "old", false))
+        .await?;
+    let unavailable = backend.worker_status().await?;
+    assert!(unavailable.idle.is_empty());
+    assert!(unavailable.down.is_empty());
+
+    let old_heartbeat = availability_heartbeat(first, "old", true);
+    redis.set_heartbeat("worker", &old_heartbeat).await?;
+    put_availability(redis, "worker", first, "old", true).await?;
+    assert_eq!(backend.worker_status().await?.idle[0].worker_id, "worker");
+
+    let mut tx = db.db().pool().begin().await?;
+    register_worker(&mut tx, &arch, "worker", 1).await?;
+    let current = next_component_registration(&mut tx, "worker").await?;
+    tx.commit().await?;
+    let replaced = backend.worker_status().await?;
+    assert!(replaced.idle.is_empty());
+    assert_eq!(replaced.down[0].worker_id, "worker");
+
+    // A legacy dispatcher heartbeat can keep an upgraded registration online,
+    // but current-generation unavailability still suppresses the idle entry.
+    redis.set_heartbeat("worker", "{}").await?;
+    assert_eq!(backend.worker_status().await?.idle[0].worker_id, "worker");
+    put_availability(redis, "worker", current, "current", false).await?;
+    let legacy_unavailable = backend.worker_status().await?;
+    assert!(legacy_unavailable.idle.is_empty());
+    assert!(legacy_unavailable.down.is_empty());
+
+    put_availability(redis, "worker", current, "current", true).await?;
+    redis
+        .set_heartbeat("worker", r#"{"session":"old","assignments":{}}"#)
+        .await?;
+    let old_legacy = backend.worker_status().await?;
+    assert!(old_legacy.idle.is_empty());
+    assert!(old_legacy.down.is_empty());
+
+    redis.set_heartbeat("worker", &old_heartbeat).await?;
+    let stale = backend.worker_status().await?;
+    assert!(stale.idle.is_empty());
+    assert_eq!(stale.down[0].worker_id, "worker");
+
+    redis
+        .set_heartbeat("worker", &availability_heartbeat(current, "current", false))
+        .await?;
+    put_availability(redis, "worker", first, "old", false).await?;
+    let fresh = backend.worker_status().await?;
+    assert_eq!(fresh.idle[0].worker_id, "worker");
+    assert!(fresh.down.is_empty());
+
+    valkey.close().await;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_status_requires_live_heartbeats_even_with_readiness_cached() -> Result<()> {
+    let (db, valkey) = tokio::join!(TestDb::start(), TestRedis::start());
+    let redis = valkey.redis();
+    let backend = backend(&db, redis.clone())?;
+    let arch = "x86_64".parse()?;
+    let mut tx = db.db().pool().begin().await?;
+    register_worker(&mut tx, &arch, "current", 1).await?;
+    register_worker(&mut tx, &arch, "legacy", 1).await?;
+    let generation = next_component_registration(&mut tx, "current").await?;
+    tx.commit().await?;
+
+    put_availability(redis, "current", generation, "s1", true).await?;
+    let missing = backend.worker_status().await?;
+    assert!(missing.idle.is_empty());
+    assert_eq!(missing.down[0].worker_id, "current");
+    assert_eq!(missing.down[1].worker_id, "legacy");
+
+    redis
+        .set_heartbeat("current", &availability_heartbeat(generation, "s1", true))
+        .await?;
+    redis.set_heartbeat("legacy", "{}").await?;
+    let live = backend.worker_status().await?;
+    assert_eq!(live.idle[0].worker_id, "current");
+    assert_eq!(live.idle[1].worker_id, "legacy");
+    assert!(live.down.is_empty());
+
+    let mut wire = redis::Client::open(valkey.url())?
+        .get_multiplexed_async_connection()
+        .await?;
+    for worker in ["current", "legacy"] {
+        assert!(
+            redis::cmd("PEXPIREAT")
+                .arg(format!("{}worker:{worker}:hb", valkey.key_prefix()))
+                .arg(1)
+                .query_async::<bool>(&mut wire)
+                .await?
+        );
+        assert!(redis.heartbeat(worker).await?.is_none());
+    }
+    assert!(
+        redis
+            .get_cache("worker-availability", 1, &format!("current:{generation}"))
+            .await?
+            .is_some()
+    );
+    let expired = backend.worker_status().await?;
+    assert!(expired.idle.is_empty());
+    assert_eq!(expired.down, missing.down);
+    assert_eq!(expired.clients, Some(0));
+
+    valkey.close().await;
+    db.close().await;
     Ok(())
 }
 

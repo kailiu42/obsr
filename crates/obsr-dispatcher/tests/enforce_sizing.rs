@@ -10,18 +10,21 @@ use obsr_db::build::jobs::{
     BuildJobRepository, BuildJobState, CommitStatus, JobLease, PgBuildJobs,
 };
 use obsr_db::build::{profiles, sizing_pools};
+use obsr_db::redis::Redis;
+use obsr_db::testing::TestRedis;
 use obsr_dispatcher::testing::{FakeWorker, WORKER_BEARER, hello, lane_hooks, settings};
 use obsr_model::types::{
     BuildOutcome, FailureClass, FailureResolution, GrantRecord, IsolationPolicy, JobId,
     ResourcePolicy, ResourceTelemetry, ResourceVector as ModelResources, RetryState, SizingMode,
 };
 use obsr_proto::worker::v1::{
-    AssignJob, ExecutionClass, Hello, JobStarted, Ready, RejectJob, RejectReason, ResourceVector,
-    session_request::Message,
+    AssignJob, ExecutionClass, Heartbeat, Hello, JobStarted, Ready, RejectJob, RejectReason,
+    ResourceVector, session_request::Message,
 };
+use serde_json::Value;
 use tokio::time::timeout;
 
-use common::{DEADLINE, Fixture, Replica, assign, assigned};
+use common::{DEADLINE, Fixture, Replica, assign, assigned, heartbeat};
 
 const POOL: &str = "fixture";
 const GIB: u64 = 1 << 30;
@@ -300,8 +303,14 @@ async fn legacy_retry_requires_room_for_its_floors_and_compatible_fixed_jobs() {
 async fn charged_assignment_requires_a_fresh_ready_after_start() {
     let fixture = fixture(None).await;
     enable_pool(&fixture).await;
+    let redis = TestRedis::start().await;
+    let cache = redis.redis();
     let replica = fixture
-        .replica_with(fixture.db().clone(), configure(&["memory"]))
+        .start_replica(
+            fixture.db().clone(),
+            configure(&["memory"]),
+            Some(cache.clone()),
+        )
         .await;
     for (name, capacity) in [
         ("known", CAPACITY),
@@ -323,7 +332,7 @@ async fn charged_assignment_requires_a_fresh_ready_after_start() {
             .enqueue_priced(&format!("{name}-second"), 1)
             .await
             .unwrap();
-        let (mut worker, _) = replica
+        let (mut worker, welcome) = replica
             .connect(
                 WORKER_BEARER,
                 Hello {
@@ -338,9 +347,47 @@ async fn charged_assignment_requires_a_fresh_ready_after_start() {
         assert_eq!(assignment.job_id, first.get().cast_unsigned());
         assert_eq!(assignment.grant.is_some(), name == "known");
         assert_waiting(&fixture, &mut worker, second, 0).await;
+        worker
+            .send(Message::Heartbeat(Heartbeat::default()))
+            .await
+            .unwrap();
+        let initial = heartbeat_document(cache, name, |_| true).await;
+        assert_eq!(initial["accepting"], true);
+        let generation = initial["generation"].as_i64().unwrap();
+        let key = format!("{name}:{generation}");
+        worker.send(Message::Ready(Ready::default())).await.unwrap();
+        timeout(DEADLINE, async {
+            loop {
+                let hint = cache
+                    .get_cache("worker-availability", 1, &key)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let hint: Value = serde_json::from_slice(&hint).unwrap();
+                if hint["accepting"] == false {
+                    assert_eq!(hint["session"], welcome.session_id);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Ready(0) withdraws while an enforced assignment awaits resolution");
+        assert_eq!(
+            serde_json::from_str::<Value>(&cache.heartbeat(name).await.unwrap().unwrap()).unwrap(),
+            initial
+        );
 
         // This snapshot still comes from before the worker saw the first assignment.
         ready(&mut worker, Some(CAPACITY)).await;
+        worker.send(heartbeat(&assignment)).await.unwrap();
+        let busy = heartbeat_document(cache, name, |document| {
+            document["assignments"]
+                .as_object()
+                .is_some_and(|assignments| !assignments.is_empty())
+        })
+        .await;
+        assert_eq!(busy["accepting"], false);
         assert_waiting(&fixture, &mut worker, second, 0).await;
         started(&mut worker, &assignment).await;
         assert_waiting(&fixture, &mut worker, second, 0).await;
@@ -352,7 +399,28 @@ async fn charged_assignment_requires_a_fresh_ready_after_start() {
         assert_eq!(assignment.grant.is_some(), name == "known");
     }
     drop(replica);
+    redis.close().await;
     fixture.close().await;
+}
+
+async fn heartbeat_document(
+    redis: &Redis,
+    worker: &str,
+    observed: impl Fn(&Value) -> bool,
+) -> Value {
+    timeout(DEADLINE, async {
+        loop {
+            if let Some(json) = redis.heartbeat(worker).await.unwrap() {
+                let document = serde_json::from_str(&json).unwrap();
+                if observed(&document) {
+                    return document;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("observe the expected heartbeat on the ordered stream")
 }
 
 #[tokio::test]
