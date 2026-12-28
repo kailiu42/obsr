@@ -34,6 +34,7 @@ use obsr_db::source::projects::{
 use obsr_db::source::revisions::{
     PgSources, PseudoEntry, SourceError as RevisionError, SourceRepository as _, TreeEntry,
 };
+use obsr_model::service::MAX_SERVICE_BYTES;
 use obsr_model::types::{
     Arch, FileName, KNOWN_ARCHS, LinkedBuildMode, Md5, MultibuildName, PackageName, ProjectName,
     Prp, Prpa, RebuildMode, RepoName, Rev, Sha256, SrcMd5, VRev,
@@ -48,6 +49,7 @@ use sqlx::{PgPool, PgTransaction};
 use tonic::Status;
 
 use crate::aggregate::{Definition, MAX_BYTES};
+use crate::buildtime;
 use crate::conflict::{CheckConflict, ConflictCause};
 use crate::core::LinkOrigin;
 use crate::multibuild::{self, Flavors};
@@ -217,6 +219,7 @@ pub struct PreparedRecipe {
     pub file: FileName,
     /// Parser result shared by target checks with the same inputs.
     pub info: Arc<RecipeInfo>,
+    pub(crate) buildtime: buildtime::Selected,
 }
 
 /// A target-wide input failure that should be reported as `broken`.
@@ -451,6 +454,7 @@ struct TargetContext<'a> {
     config: Arc<BuildConfig>,
     config_sha256: [u8; 32],
     format: RepositoryFormat,
+    leap_buildtime: bool,
 }
 
 struct ProjectSource<'a> {
@@ -802,6 +806,7 @@ impl Sources {
                     kind,
                     file: upload.filename,
                     info: Arc::new(info),
+                    buildtime: buildtime::Selected::default(),
                 }),
                 aggregate: None,
                 source_ids: None,
@@ -872,6 +877,12 @@ impl Sources {
             config: Arc::new(config),
             config_sha256: HashSha256::digest(text).into(),
             format,
+            leap_buildtime: format == RepositoryFormat::Rpm
+                && prpa.arch().as_str() == "x86_64"
+                && path.iter().any(|repo| {
+                    repo.project.as_str() == "openSUSE:Leap:16.0"
+                        && repo.repository.as_str() == "standard"
+                }),
         };
         let project_flags = snapshot.take_project_flags(target.project_id)?;
         let mut packages = BTreeMap::new();
@@ -1274,14 +1285,55 @@ impl Sources {
                 output.error = Some(format!("can not parse name from {file}"));
             }
             Ok(info) => {
+                let buildtime = if context.leap_buildtime && kind == RecipeType::Spec {
+                    match self
+                        .read_buildtime(&output.origin_project, base, tree)
+                        .await
+                    {
+                        Ok(selected) => selected,
+                        Err(error) => {
+                            output.error =
+                                Some(format!("could not read buildtime _service: {error:#}"));
+                            return;
+                        }
+                    }
+                } else {
+                    buildtime::Selected::default()
+                };
                 output.recipe = Some(PreparedRecipe {
                     kind,
                     file: file.clone(),
                     info,
+                    buildtime,
                 });
             }
             Err(error) => output.error = Some(format!("{error:#}")),
         }
+    }
+
+    async fn read_buildtime(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        tree: &[TreeEntry],
+    ) -> Result<buildtime::Selected> {
+        // The effective expanded tree has one plain _service containing its
+        // filtered buildtime definition. Never merge it with the original.
+        let Some(TreeEntry::File {
+            name,
+            md5,
+            sha256,
+            size,
+        }) = tree.iter().find(|entry| entry.name() == "_service")
+        else {
+            return Ok(buildtime::Selected::default());
+        };
+        ensure!(
+            *size <= MAX_SERVICE_BYTES as u64,
+            "definition exceeds {MAX_SERVICE_BYTES} bytes"
+        );
+        let bytes = self.blob(project, package, md5, sha256, name).await?;
+        Ok(buildtime::Selected::parse(&bytes)?)
     }
 
     async fn index_broken_link(

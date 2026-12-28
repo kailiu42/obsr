@@ -8,7 +8,7 @@ use obsr_db::build::binaries::{
     BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, FullChange,
     FullEntry, PgBinaries,
 };
-use obsr_db::build::jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs};
+use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, NewBuildJob, PgBuildJobs};
 use obsr_db::build::{Target, resolve_target};
 use obsr_db::pool::Db;
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
@@ -27,13 +27,16 @@ use obsr_dispatcher::testing::{
     settings,
 };
 use obsr_model::types::{Attempt, JobId, Producer, Prpa, Rev};
+use obsr_model::xml::{self, BuildInfo};
+use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use obsr_proto::worker::v1::{
     BeginUploadRequest, Ready, ResolveInputsRequest, SourceInput, session_request, session_response,
 };
 use obsr_storage_client::v1::MAX_UPLOAD_CHUNK_BYTES;
 use time::OffsetDateTime;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
+use tonic::transport::Channel;
 
 const TREE: &str = "0123456789abcdef0123456789abcdef";
 const PIN: &str = "5d41402abc4b2a76b9719d911017c592";
@@ -97,6 +100,122 @@ async fn resolves_exact_apk_inputs_or_rejects_a_stale_pin() -> anyhow::Result<()
         false,
     )
     .await
+}
+
+#[tokio::test]
+async fn fully_pinned_rpm_rejects_replacements_before_and_after_offer() -> anyhow::Result<()> {
+    let db = TestDb::start().await;
+    let jobs = JobFixture::seed(db.db()).await?;
+    store_source(db.db(), false).await?;
+    let far = repository(db.db(), "Repo:Far", "https://far.test/cache/far/").await?;
+    let replace = |sha256| file("pinned", "pinned.rpm", PIN, sha256);
+    index(db.db(), &far, "producer", &[replace(CURRENT_SHA)?], true).await?;
+    let buildinfo = format!(
+        r#"<buildinfo project="Source:Upstream" repository="standard" package="demo:feature">
+            <arch>x86_64</arch>
+            <srcmd5>{TREE}</srcmd5>
+            <path project="Repo:Far" repository="standard"/>
+            <bdep name="pinned" project="Repo:Far" repository="standard" repoarch="x86_64"
+                package="header-source" binary="pinned.rpm" hdrmd5="{PIN}"
+                annotation="obsr-buildtime-rpm-sha256:{PIN_SHA}"/>
+            <bdep name="container:image" annotation="container-metadata"/>
+        </buildinfo>"#
+    );
+    let job_id = enqueue_buildinfo(db.db(), &jobs, &buildinfo).await?;
+    let loopback = Loopback::start(
+        gateway(
+            db.db().clone(),
+            None,
+            settings(),
+            Arc::new(ManualClock::new(OffsetDateTime::now_utc())),
+            Arc::new(FaultLiveness::new()),
+            CancellationToken::new(),
+        )
+        .await?,
+    )
+    .await?;
+    let mut client = loopback.client();
+    let stale_worker = ready_worker(&mut client, "stale-rpm-worker").await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let mut conn = db.db().pool().acquire().await?;
+            let inputs = PgBuildJobs
+                .dispatch_inputs(&mut conn, job_id)
+                .await?
+                .context("fixture job is missing")?;
+            drop(conn);
+            if inputs.state == BuildJobState::Scheduled && inputs.job.attempt.get() > 0 {
+                assert_eq!(inputs.lease_id, None);
+                return anyhow::Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("dispatcher did not release the claim with the stale RPM pin")??;
+    drop(stale_worker);
+
+    index(db.db(), &far, "producer", &[replace(PIN_SHA)?], true).await?;
+    let mut worker = ready_worker(&mut client, "exact-rpm-worker").await?;
+    let Some(session_response::Message::AssignJob(assigned)) =
+        timeout(Duration::from_secs(5), worker.recv()).await??
+    else {
+        anyhow::bail!("expected the job with the exact RPM to be assigned");
+    };
+    assert_eq!(assigned.job_id, u64::try_from(job_id.get())?);
+    let native: BuildInfo = xml::from_str(std::str::from_utf8(&assigned.buildinfo)?)?;
+    let [rpm, container] = native.build_dependencies.as_slice() else {
+        anyhow::bail!("expected the RPM and container dependencies");
+    };
+    assert_eq!(rpm.annotation, None);
+    assert_eq!(container.annotation.as_deref(), Some("container-metadata"));
+
+    let request = || {
+        rpc_request(
+            ResolveInputsRequest {
+                job_id: assigned.job_id,
+                attempt: assigned.attempt,
+            },
+            WORKER_BEARER,
+            Some(assigned.capability_token.as_str()),
+        )
+    };
+    let resolved = client.resolve_inputs(request()?).await?.into_inner();
+    assert_eq!(resolved.binaries[0].sha256, PIN_SHA);
+
+    // The catalog now points to different bytes at the same filename and
+    // with the same hdrmd5. The in-flight attempt must not accept them.
+    index(db.db(), &far, "producer", &[replace(CURRENT_SHA)?], true).await?;
+    let error = client
+        .resolve_inputs(request()?)
+        .await
+        .expect_err("replacement does not match the full RPM pin");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("pinned.rpm"));
+    assert!(error.message().contains(PIN_SHA));
+    assert!(error.message().contains(CURRENT_SHA));
+
+    drop((worker, loopback, jobs));
+    db.close().await;
+    Ok(())
+}
+
+async fn ready_worker(
+    client: &mut WorkerGatewayClient<Channel>,
+    worker_id: &str,
+) -> anyhow::Result<FakeWorker> {
+    let mut worker = FakeWorker::connect(client, WORKER_BEARER, hello(worker_id, 1)).await?;
+    assert!(matches!(
+        timeout(Duration::from_secs(5), worker.recv()).await??,
+        Some(session_response::Message::Welcome(_))
+    ));
+    worker
+        .send(session_request::Message::Ready(Ready {
+            free_slots: 1,
+            free: None,
+        }))
+        .await?;
+    Ok(worker)
 }
 
 async fn resolve_fixture(
@@ -201,18 +320,7 @@ async fn resolve_fixture(
     )
     .await?;
     let mut client = loopback.client();
-    let mut worker =
-        FakeWorker::connect(&mut client, WORKER_BEARER, hello("input-worker", 1)).await?;
-    assert!(matches!(
-        timeout(Duration::from_secs(5), worker.recv()).await??,
-        Some(session_response::Message::Welcome(_))
-    ));
-    worker
-        .send(session_request::Message::Ready(Ready {
-            free_slots: 1,
-            free: None,
-        }))
-        .await?;
+    let mut worker = ready_worker(&mut client, "input-worker").await?;
     let Some(session_response::Message::AssignJob(assigned)) =
         timeout(Duration::from_secs(5), worker.recv()).await??
     else {
@@ -580,6 +688,10 @@ async fn enqueue(
             <bdep name="container:image"/>
         </buildinfo>"#
     );
+    enqueue_buildinfo(db, jobs, &buildinfo).await
+}
+
+async fn enqueue_buildinfo(db: &Db, jobs: &JobFixture, buildinfo: &str) -> anyhow::Result<JobId> {
     let mut tx = db.pool().begin().await?;
     let id = PgBuildJobs
         .create(
@@ -597,7 +709,7 @@ async fn enqueue(
                 versrel: "1-1",
                 bcnt: 1,
                 reason: None,
-                buildinfo: &buildinfo,
+                buildinfo,
                 meta: "abc\n",
                 meta_md5: &"900150983cd24fb0d6963f7d28e17f72".parse()?,
                 sign: false,

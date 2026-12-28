@@ -19,6 +19,57 @@ use url::Url;
 use crate::capability::{self, Authorized};
 use crate::{Gateway, pesign, unavailable};
 
+const RPM_SHA256_ANNOTATION: &str = "obsr-buildtime-rpm-sha256:";
+
+fn rpm_sha256_annotation(dep: &BuildDependency) -> Option<&str> {
+    dep.annotation
+        .as_deref()?
+        .strip_prefix(RPM_SHA256_ANNOTATION)
+}
+
+fn is_pinned_rpm_dependency(dep: &BuildDependency) -> bool {
+    capability::is_binary_dependency(dep) && rpm_sha256_annotation(dep).is_some()
+}
+
+pub(crate) async fn prepare_offer(g: &Gateway, buildinfo: &mut String) -> Result<(), Status> {
+    // The scheduler writes the prefix literally. Ordinary offers need no
+    // extra XML parsing or repository lookups.
+    if !buildinfo.contains(RPM_SHA256_ANNOTATION) {
+        return Ok(());
+    }
+    let mut info: BuildInfo = xml::from_str(buildinfo).map_err(invalid_buildinfo)?;
+    if !info.build_dependencies.iter().any(is_pinned_rpm_dependency) {
+        return Ok(());
+    }
+    let arch = capability::build_arch(&info)?;
+    let format = repository_format(&info, arch)?;
+    if format != RepositoryFormat::Rpm {
+        return Ok(());
+    }
+    let shards = shards(g).await?;
+    resolve_binary_dependencies(
+        g,
+        &shards,
+        &info,
+        arch,
+        format,
+        info.build_dependencies
+            .iter()
+            .filter(|dep| is_pinned_rpm_dependency(dep)),
+        |_, _, _| Ok(()),
+    )
+    .await?;
+    for dep in &mut info.build_dependencies {
+        if is_pinned_rpm_dependency(dep) {
+            dep.annotation = None;
+        }
+    }
+    // Only the worker-facing copy is rewritten; ResolveInputs reads the
+    // queued BuildInfo and must see the pin again.
+    *buildinfo = xml::to_string(&info).map_err(unavailable)?;
+    Ok(())
+}
+
 pub(crate) async fn resolve(g: &Gateway, a: &Authorized) -> Result<ResolveInputsResponse, Status> {
     let info: BuildInfo = xml::from_str(&a.inputs.buildinfo).map_err(invalid_buildinfo)?;
     let shards = shards(g).await?;
@@ -119,6 +170,7 @@ struct Dependency<'info> {
     arch: &'info Arch,
     origin: Option<Prp>,
     producer: Option<&'info str>,
+    rpm_pin: Option<(&'info Md5, Sha256)>,
 }
 
 impl<'info> Dependency<'info> {
@@ -136,6 +188,21 @@ impl<'info> Dependency<'info> {
         if format == RepositoryFormat::Apk && info.hdrmd5.is_none() {
             return Err(Status::internal("APK build dependency lacks a header pin"));
         }
+        let rpm_pin = if format == RepositoryFormat::Rpm
+            && let Some(sha256) = rpm_sha256_annotation(info)
+        {
+            let hdrmd5 = info.hdrmd5.as_ref().ok_or_else(|| {
+                Status::internal(format!("pinned RPM build dependency '{name}' lacks hdrmd5"))
+            })?;
+            let sha256 = sha256.parse().map_err(|_| {
+                Status::internal(format!(
+                    "pinned RPM build dependency '{name}' has an invalid SHA-256 pin"
+                ))
+            })?;
+            Some((hdrmd5, sha256))
+        } else {
+            None
+        };
         let origin = match (&info.project, &info.repository) {
             (Some(project), Some(repo)) => Some(Prp::new(project.clone(), repo.clone())),
             (None, None) => None,
@@ -166,6 +233,7 @@ impl<'info> Dependency<'info> {
             arch,
             origin,
             producer,
+            rpm_pin,
         })
     }
 
@@ -191,6 +259,9 @@ impl<'info> Dependency<'info> {
     }
 
     fn digest_matches(&self, candidate: &Candidate) -> bool {
+        if let Some((hdrmd5, sha256)) = &self.rpm_pin {
+            return *hdrmd5 == &candidate.hdrmd5 && sha256 == &candidate.sha256;
+        }
         // Without a pin, keep normal repository path precedence.
         self.info
             .hdrmd5
@@ -220,21 +291,45 @@ async fn resolve_binaries(
     info: &BuildInfo,
 ) -> Result<Vec<BinaryInput>, Status> {
     let arch = capability::build_arch(info)?;
+    let format = repository_format(info, arch)?;
+    resolve_binary_dependencies(
+        g,
+        shards,
+        info,
+        arch,
+        format,
+        info.build_dependencies
+            .iter()
+            .filter(|dep| capability::is_binary_dependency(dep)),
+        binary_input,
+    )
+    .await
+}
+
+fn repository_format(info: &BuildInfo, arch: &Arch) -> Result<RepositoryFormat, Status> {
     // Pre-multiformat jobs did not always persist a config and were RPM-only.
-    let format = match &info.config {
-        None => RepositoryFormat::Rpm,
+    match &info.config {
+        None => Ok(RepositoryFormat::Rpm),
         Some(text) => {
             let config = prjconf::read_config(arch.as_str().as_bytes(), text.as_bytes());
             if let Some(error) = config.parse_error {
                 return Err(invalid_buildinfo(error));
             }
-            prjconf::effective_format(&config).map_err(invalid_buildinfo)?
+            prjconf::effective_format(&config).map_err(invalid_buildinfo)
         }
-    };
-    let deps = info
-        .build_dependencies
-        .iter()
-        .filter(|dep| capability::is_binary_dependency(dep))
+    }
+}
+
+async fn resolve_binary_dependencies<'info, T>(
+    g: &Gateway,
+    shards: &[StorageShard],
+    info: &'info BuildInfo,
+    arch: &'info Arch,
+    format: RepositoryFormat,
+    deps: impl Iterator<Item = &'info BuildDependency>,
+    input: impl Fn(&str, &Repository<'_>, &Candidate) -> Result<T, Status>,
+) -> Result<Vec<T>, Status> {
+    let deps = deps
         .map(|dep| Dependency::new(dep, info, arch, format))
         .collect::<Result<Vec<_>, _>>()?;
     let path: Vec<_> = capability::path(info).collect();
@@ -273,9 +368,29 @@ async fn resolve_binaries(
                     continue;
                 };
                 if dep.digest_matches(candidate) {
-                    return binary_input(dep.name, repo, candidate);
+                    return input(dep.name, repo, candidate);
                 }
                 fallback.get_or_insert((repo, candidate));
+            }
+            if let Some((hdrmd5, sha256)) = &dep.rpm_pin {
+                return Err(match fallback {
+                    Some((repo, candidate)) => Status::failed_precondition(format!(
+                        "pinned RPM build dependency '{}' digest mismatch for {}/{}/{}: \
+                         expected hdrmd5 {} and SHA-256 {}, found hdrmd5 {} and SHA-256 {}",
+                        dep.name,
+                        repo.target,
+                        candidate.package,
+                        candidate.filename,
+                        hdrmd5,
+                        sha256,
+                        candidate.hdrmd5,
+                        candidate.sha256,
+                    )),
+                    None => Status::not_found(format!(
+                        "pinned RPM build dependency '{}' is not indexed (expected SHA-256 {})",
+                        dep.name, sha256,
+                    )),
+                });
             }
             let (repo, candidate) =
                 fallback.ok_or_else(|| Status::not_found("build dependency is not indexed"))?;
@@ -284,7 +399,7 @@ async fn resolve_binaries(
                     "pinned APK build dependency has changed",
                 ));
             }
-            binary_input(dep.name, repo, candidate)
+            input(dep.name, repo, candidate)
         })
         .collect()
 }

@@ -817,6 +817,8 @@ impl Checker {
             if self.metadata.job_format(&mut conn, job.job.id).await? != Some(expanded.format) {
                 other_formats.insert(job.job.id);
             } else if job.cancel_mode != Some(CancelMode::Discard)
+                // A queued buildtime job cannot survive losing its locked inputs.
+                && !expanded.invalid_buildtime_inputs(&job.package_name)
                 && prepared
                     .packages
                     .get(&job.package_name)
@@ -1050,6 +1052,8 @@ impl Checker {
                 .is_some_and(crate::sources::PreparedPackage::is_aggregate)
                 || released.contains_key(name)
                 || other_formats.contains(&job.job.id)
+                || (job.state == BuildJobState::Scheduled
+                    && expanded.invalid_buildtime_inputs(name))
                 || match result.decisions.get(name) {
                     None | Some(Decision::Build(_)) => true,
                     Some(Decision::Status(status)) => match status.code {

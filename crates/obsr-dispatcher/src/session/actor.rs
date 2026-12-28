@@ -40,7 +40,9 @@ use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
 use crate::matching::JobLane;
 use crate::wakeup::{self, Hint};
-use crate::{Gateway, capability, logs, matching, pesign, unavailable, yocto, yocto_progress};
+use crate::{
+    Gateway, capability, inputs, logs, matching, pesign, unavailable, yocto, yocto_progress,
+};
 
 use super::worker_build;
 
@@ -976,16 +978,22 @@ impl Actor<'_> {
             mut buildinfo,
         } = claim.item;
         let deadline = claim.lease_expires_at;
-        let followup =
-            match pesign::prepare_offer(self.gateway, &self.profile, lease, &mut buildinfo).await {
-                Ok(followup) => followup,
-                Err(error) => {
-                    tracing::warn!(job = ?lease.job, %error, "could not prepare job offer");
-                    self.release(lease, Some(RejectReason::InvalidGrant))
-                        .await?;
-                    return Ok(());
-                }
-            };
+        let prepared = async {
+            let followup =
+                pesign::prepare_offer(self.gateway, &self.profile, lease, &mut buildinfo).await?;
+            inputs::prepare_offer(self.gateway, &mut buildinfo).await?;
+            Ok::<_, Status>(followup)
+        }
+        .await;
+        let followup = match prepared {
+            Ok(followup) => followup,
+            Err(error) => {
+                tracing::warn!(job = ?lease.job, %error, "could not prepare job offer");
+                self.release(lease, Some(RejectReason::InvalidGrant))
+                    .await?;
+                return Ok(());
+            }
+        };
         let Some(grants) = self.grants(
             lease,
             deadline,
