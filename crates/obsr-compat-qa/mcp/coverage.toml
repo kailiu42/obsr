@@ -96,6 +96,21 @@ ref = "openapi:GET /ui-api/v1/projects/{project}/flag-baseline"
 entries = ["openapi:GET /ui-api/v1/projects/{project}/flag-baseline"]
 
 [[exclusions]]
+reason = "Browser job history view; not part of the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/job-history"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/job-history"]
+
+[[exclusions]]
+reason = "Browser build history view; not part of the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/packages/{package}/build-history"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/packages/{package}/build-history"]
+
+[[exclusions]]
+reason = "Exact attempt log for the browser history view; not part of the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/jobs/{job_id}/attempts/{attempt}/log"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/jobs/{job_id}/attempts/{attempt}/log"]
+
+[[exclusions]]
 reason = "API rejects modification of the IdP-managed identity mirror."
 ref = "variants:DELETE /group/{title}"
 entries = [
