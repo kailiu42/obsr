@@ -34,17 +34,20 @@ for (const [surface, url] of [
       }),
     );
     await page.goto(url);
-    const linux = page.getByRole("link", {
-      name: "building: hello standard x86_64 build log",
-      exact: true,
-    });
-    const arm = page.getByRole("link", {
-      name: "building: hello standard aarch64 build log",
-      exact: true,
-    });
+    const badge = (arch: string) =>
+      page.getByRole("link", {
+        name:
+          surface === "Overview Packages"
+            ? `building standard / ${arch}: hello build log`
+            : `building: hello standard ${arch} build log`,
+        exact: true,
+      });
+    const linux = badge("x86_64");
+    const arm = badge("aarch64");
     const armLog = "/package/live_build_log/Factory/hello/standard/aarch64";
     await expect(linux).toHaveAttribute("href", log);
     await expect(arm).toHaveAttribute("href", armLog);
+    await checkA11y(page);
     await expect(
       page.getByRole("button", { name: /^building:.*status details/ }),
     ).toHaveCount(0);

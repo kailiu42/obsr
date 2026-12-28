@@ -366,7 +366,7 @@ test("shows the worst package result and opens diagnostics for its targets", asy
   expect(panel.queryByText("Building hello.spec", { exact: true })).toBeNull();
   expect(
     table.getByRole("link", {
-      name: "building: hello standard x86_64 build log",
+      name: "building standard / x86_64: hello build log",
     }),
   ).toHaveAttribute(
     "href",
