@@ -102,7 +102,7 @@ function createStore(identity: string | undefined) {
   return {
     identity,
     getSnapshot: () => snapshot,
-    subscribe(notify: () => void) {
+    listenForShortcutChanges(notify: () => void) {
       if (identity === undefined) return () => {};
       listeners.add(notify);
       if (listeners.size === 1) window.addEventListener("storage", onStorage);
@@ -165,7 +165,7 @@ export function ProjectShortcutsProvider({
     return next;
   }, [identity, stores]);
   const lists = useSyncExternalStore(
-    store.subscribe,
+    store.listenForShortcutChanges,
     store.getSnapshot,
     serverSnapshot,
   );
