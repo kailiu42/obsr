@@ -110,7 +110,7 @@ srcstore:
         size: 35Gi
       resources:
         requests: {cpu: 250m, memory: 256Mi}
-        limits: {cpu: 500m, memory: 768Mi}
+        limits: {cpu: 1000m, memory: 1536Mi}
 repostore:
   enabled: true
   serviceAuth:
@@ -127,14 +127,14 @@ repostore:
         size: 60Gi
       resources:
         requests: {cpu: 250m, memory: 256Mi}
-        limits: {cpu: 500m, memory: 768Mi}
+        limits: {cpu: 1500m, memory: 1536Mi}
 
 scheduler:
   enabled: true
   arches: [x86_64, aarch64]
   resources:
     requests: {cpu: 250m, memory: 512Mi}
-    limits: {cpu: 450m, memory: 1Gi}
+    limits: {cpu: 1500m, memory: 1536Mi}
 dispatcher:
   enabled: true
   config:
@@ -159,10 +159,10 @@ signer:
     enabled: true
     userId: 'OBSR Staging <signing@obsr-stag.jcsmt.com>'
   resources:
-    requests: {cpu: 150m, memory: 128Mi}
-    limits: {cpu: 500m, memory: 512Mi}
+    requests: {cpu: 250m, memory: 128Mi}
+    limits: {cpu: 2000m, memory: 512Mi}
 publisher:
   enabled: true
   resources:
     requests: {cpu: 250m, memory: 256Mi}
-    limits: {cpu: 500m, memory: 1Gi}
+    limits: {cpu: 2000m, memory: 2Gi}
