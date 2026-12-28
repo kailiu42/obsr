@@ -12,7 +12,7 @@ die() {
 }
 
 usage() {
-  die 'Usage: quint-ci.sh models --json | tlc-cells --json | typecheck | test | sim | sim-deep | mutants | transitions [--check | MODEL] | tlc MODEL {safety|liveness} [--full | --pass LABEL]'
+  die 'Usage: quint-ci.sh models --json | tlc-cells --json | typecheck | test | sim | sim-deep | mutants | transitions [--check | MODEL] | tlc MODEL {safety|liveness} [--full | --pass LABEL] | tlc worker legacy'
 }
 
 shopt -s nullglob
@@ -39,6 +39,9 @@ declare -Ar tlc_routes=(
   [publish/safety]='components:publish_sign_tlc:sign induction:publish_induction:pub'
   [publish/liveness]='progress:publish_progress:pub components:publish_sign_live:sign'
   [publish/full]=publish:publish_tlc:full
+  [worker/safety]=worker:worker_safety
+  [worker/liveness]=worker:worker_live
+  [worker/legacy]=worker:worker_old_live
   [yocto/safety]='yocto:yocto_tlc:mixed yocto:yocto_batch_tlc:batch yocto:yocto_precise_tlc:precise'
 )
 
@@ -170,7 +173,7 @@ tlc_pass() {
   local -a properties logs=("$log")
   case "$property" in
     safety) properties=(--invariants safety --search-observations) ;;
-    liveness) properties=(--no-invariant --temporal liveness) ;;
+    liveness|legacy) properties=(--no-invariant --temporal liveness) ;;
     *) usage ;;
   esac
   : > "$log" || return
@@ -186,7 +189,21 @@ tlc_pass() {
   # Require native completion of the property pass, not just a zero exit.
   # Later searches may intentionally violate negated observations, but each
   # observation must be witnessed.
-  if (( status == 0 )) && ! awk '
+  if [[ "$property" == legacy ]]; then
+    # A failing translation or timed-out TLC is not a killed mutant. Require
+    # a native temporal violation and a cycle, not a finite safety trace.
+    if (( status == 1 )) && awk '
+      /^Error: Temporal propert.* (was|were|is|are) violated/ { violation = 1 }
+      /Back to state [0-9]+|^[[:space:]]*State [0-9]+: Stuttering/ { cycle = 1 }
+      END { exit !(violation && cycle) }
+    ' "$log"; then
+      printf '%s\n' "$main: reproduced the legacy temporal counterexample"
+      status=0
+    else
+      printf '%s\n' "$main: expected a native temporal counterexample (exit $status)" >&2
+      status=1
+    fi
+  elif (( status == 0 )) && ! awk '
     /^Model checking completed\. No error has been found\./ && !concluded { proved = 1 }
     /^[[:space:]]*\[ok\] No violation found/ { concluded = 1 }
     /was not observed/ { missed = 1 }
@@ -216,7 +233,8 @@ check_tlc() {
   local dist="$QUINT_HOME/apalache-dist-$APALACHE_VERSION/apalache"
   local java_settings target file main label aggregate=
   local -a targets
-  [[ "$property" == safety || "$property" == liveness ]] || usage
+  [[ "$property" == safety || "$property" == liveness ||
+     ( "$model" == worker && "$property" == legacy && $# == 2 ) ]] || usage
   case $# in
     2) ;;
     3) [[ "$model" == publish && $3 == --full ]] || usage; route=full ;;

@@ -77,6 +77,7 @@ jobs:
                 spec/*|Cargo.toml|Cargo.lock|.github/workflows/verify.yml|.github/verify-tools.env|.github/actions/setup-quint/*) mbt=true ;;
                 crates/obsr-dispatcher/*|crates/obsr-db/*|crates/obsr-proto/*|crates/obsr-config/*|crates/obsr-model/*) mbt=true ;;
                 crates/obsr-publisher/*|crates/obsr-repostore/*|crates/obsr-filestore/*|crates/obsr-signer/*|crates/obsr-storage-client/*) mbt=true ;;
+                crates/obsr-worker/*) mbt=true ;;
               esac
             done < "$paths"
           fi
@@ -112,7 +113,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.spec == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -180,3 +181,7 @@ jobs:
           cargo test --locked -p obsr-dispatcher --features mbt --test mbt_dispatch -- --nocapture
           cargo test --locked -p obsr-repostore --features mbt --test mbt_sign -- --nocapture
           cargo test --locked -p obsr-publisher --features mbt --test mbt_publish -- --nocapture
+      - name: Replay worker lifecycle traces
+        run: |
+          cargo test --locked -p obsr-worker --features mbt --lib lifecycle
+          cargo test --locked -p obsr-worker --features mbt --test mbt_lifecycle -- --nocapture
