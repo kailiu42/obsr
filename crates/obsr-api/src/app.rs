@@ -22,6 +22,7 @@ use obsr_db::{
     pool::Db,
     redis::Redis,
 };
+use obsr_model::types::Arch;
 use obsr_telemetry::{Health, MetricsHandle};
 use sqlx::{Connection, PgPool, postgres::PgPoolOptions};
 use tokio::sync::Semaphore;
@@ -86,6 +87,7 @@ pub(crate) struct AppState {
     pub(crate) layers: Option<Arc<BackendSourceService>>,
     pub(crate) yocto_artifacts: Option<Arc<YoctoArtifacts>>,
     pub(crate) buildinfo: Option<Arc<dyn BuildInfoReads>>,
+    pub(crate) scheduler_arches: Arc<[Arch]>,
     pub(crate) diagnostics_buildinfo: Option<Arc<BuildInfoService>>,
     pub(crate) diagnostics_backend: Option<Arc<DiagnosticsBackend>>,
     pub(crate) diag_metrics: Option<Arc<PrometheusMetrics>>,
@@ -209,6 +211,7 @@ impl Api {
             layers: None,
             yocto_artifacts: None,
             buildinfo: None,
+            scheduler_arches: Arc::default(),
             diagnostics_buildinfo: None,
             diagnostics_backend: None,
             diag_metrics: None,
@@ -308,6 +311,13 @@ impl Api {
     pub fn with_buildinfo_service(mut self, service: Arc<BuildInfoService>) -> Self {
         self.0.buildinfo = Some(service.clone());
         self.0.diagnostics_buildinfo = Some(service);
+        self
+    }
+
+    /// Sets the architecture keys of the configured buildinfo endpoints.
+    #[must_use]
+    pub fn with_scheduler_arches(mut self, arches: Vec<Arch>) -> Self {
+        self.0.scheduler_arches = arches.into();
         self
     }
 

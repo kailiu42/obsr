@@ -13,16 +13,20 @@ use obsr_model::{
     types::{Arch, MultibuildName, ProjectName, RepoName},
     xml::{
         Masked, WorkerStatus,
-        configuration::{OnOff, Registration, Schedulers},
+        configuration::{OnOff, Registration},
         worker::{BuildingWorker, WorkerJobCount, WorkerQueue},
     },
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use utoipa::ToSchema;
+use utoipa::{
+    PartialSchema, ToSchema,
+    openapi::{RefOr, Schema},
+};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     app::AppState,
+    architecture_readiness::{self, ArchitectureReadiness},
     auth::Principal,
     authz::Subject,
     error::ApiError,
@@ -79,13 +83,23 @@ struct InstanceConfiguration {
     tos_url: Option<String>,
     code_of_conduct: Option<String>,
     default_tracker: Option<String>,
-    /// Architectures enabled for scheduling.
-    #[schema(value_type = Vec<String>)]
+    #[schema(schema_with = deployed_schedulers_schema)]
     schedulers: Vec<Arch>,
 }
 
+fn deployed_schedulers_schema() -> RefOr<Schema> {
+    // Utoipa's array derive applies read_only to items, not the property.
+    utoipa::openapi::OneOfBuilder::new()
+        .item(Vec::<String>::schema())
+        .read_only(true)
+        .description(Some(
+            "Scheduler architectures derived from deployment configuration and live status.",
+        ))
+        .into()
+}
+
 impl InstanceConfiguration {
-    fn from_stored(config: StoredConfiguration, schedulers: Schedulers) -> Self {
+    fn from_stored(config: StoredConfiguration, schedulers: Vec<Arch>) -> Self {
         Self {
             title: config.title,
             description: config.description,
@@ -117,7 +131,7 @@ impl InstanceConfiguration {
             tos_url: config.tos_url,
             code_of_conduct: config.code_of_conduct,
             default_tracker: config.default_tracker,
-            schedulers: schedulers.arches,
+            schedulers,
         }
     }
 }
@@ -187,9 +201,11 @@ struct ConfigurationEdit {
     #[serde(default, deserialize_with = "nullable_text")]
     #[schema(value_type = Option<String>)]
     default_tracker: Option<Option<String>>,
-    /// Replace the enabled architecture list when supplied. An empty list disables all schedulers.
+    /// Legacy input. Ignored; scheduler architectures are read-only.
+    #[deprecated]
+    #[serde(rename = "schedulers")]
     #[schema(value_type = Option<Vec<String>>)]
-    schedulers: Option<Vec<Arch>>,
+    _schedulers: Option<serde::de::IgnoredAny>,
 }
 
 fn nullable_text<'de, D: Deserializer<'de>>(
@@ -205,7 +221,7 @@ fn cleanup_days<'de, D: Deserializer<'de>>(
 }
 
 impl ConfigurationEdit {
-    fn apply(self, config: &mut StoredConfiguration) -> Option<Schedulers> {
+    fn apply(self, config: &mut StoredConfiguration) {
         macro_rules! set_supplied {
             ($($field:ident),+ $(,)?) => {
                 $(if let Some(value) = self.$field {
@@ -243,7 +259,6 @@ impl ConfigurationEdit {
             code_of_conduct,
             default_tracker,
         );
-        self.schedulers.map(|arches| Schedulers { arches })
     }
 }
 
@@ -271,7 +286,7 @@ async fn get_configuration(
     }
 }
 
-/// Update instance settings as an administrator. Registration and password policy are ignored.
+/// Update instance settings as an administrator. Read-only settings are ignored.
 #[utoipa::path(
     put, path = CONFIGURATION, operation_id = "putConfiguration",
     security(("sessionCookie" = [])),
@@ -303,8 +318,11 @@ async fn put_configuration(
                 )
             }
         })?;
-    let tag =
-        instance::write_configuration(&state, &condition, |config| Ok(edit.apply(config))).await?;
+    let tag = instance::write_configuration(&state, &condition, |config| {
+        edit.apply(config);
+        Ok(())
+    })
+    .await?;
     Ok(instance::configuration_receipt(
         StatusCode::NO_CONTENT,
         tag.as_deref(),
@@ -320,6 +338,8 @@ struct WorkerOverview {
     waiting: Vec<ArchitectureJobCount>,
     blocked: Vec<ArchitectureJobCount>,
     schedulers: Vec<SchedulerStatus>,
+    /// Architecture readiness, or null if the inventory could not be established.
+    architecture_readiness: Option<Vec<ArchitectureReadiness>>,
 }
 
 #[derive(Debug, Default, Serialize, ToSchema)]
@@ -504,8 +524,11 @@ impl From<WorkerQueue> for SchedulerQueue {
     }
 }
 
-impl From<WorkerStatus> for WorkerOverview {
-    fn from(snapshot: WorkerStatus) -> Self {
+impl WorkerOverview {
+    fn new(
+        snapshot: WorkerStatus,
+        architecture_readiness: Option<Vec<ArchitectureReadiness>>,
+    ) -> Self {
         Self {
             workers: worker_counts(&snapshot),
             building_job_count: snapshot.building.len(),
@@ -538,6 +561,7 @@ impl From<WorkerStatus> for WorkerOverview {
                     })
                 })
                 .collect(),
+            architecture_readiness,
         }
     }
 }
@@ -556,6 +580,18 @@ async fn get_worker_status(
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<WorkerOverview>, UiError> {
     let subject = state.authz.subject(&principal).await?;
-    let snapshot = worker::visible_snapshot(&state, &subject).await?;
-    Ok(Json(snapshot.into()))
+    let deadline = architecture_readiness::status_deadline();
+    let (snapshot, (inventory, components)) =
+        tokio::try_join!(worker::visible_snapshot(&state, &subject), async {
+            Ok::<_, ApiError>(tokio::join!(
+                architecture_readiness::inventory(&state, deadline),
+                architecture_readiness::worker_components(&state, deadline),
+            ))
+        },)?;
+    let readiness = inventory.summarize(
+        &state.scheduler_arches,
+        components.as_deref(),
+        Some(&snapshot),
+    );
+    Ok(Json(WorkerOverview::new(snapshot, readiness)))
 }

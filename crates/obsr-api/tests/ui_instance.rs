@@ -1,5 +1,7 @@
 //! Browser contracts for instance configuration and worker status.
 
+#[path = "support/architecture_readiness.rs"]
+mod architecture_readiness;
 #[path = "support/source.rs"]
 pub mod support;
 #[path = "support/workers.rs"]
@@ -8,12 +10,17 @@ mod workers;
 use std::sync::Arc;
 
 use axum::{
+    Router,
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
+use obsr_api::Api;
+use obsr_backend::source::BackendSourceService;
+use obsr_db::{redis::Redis, testing::TestRedis};
 use obsr_model::xml::{self, WorkerStatus};
 use serde_json::{Value, json};
 use support::{ADMIN, BOB, SourceApi, TestResponse};
+use tokio::net::TcpSocket;
 use workers::Workers;
 
 const CONFIGURATION: &str = "/ui-api/v1/configuration";
@@ -150,6 +157,7 @@ async fn configuration_requires_session_and_admin_with_valid_csrf() {
     }
     let before = admin.get(&api, CONFIGURATION).await;
     assert_eq!(bob.get(&api, CONFIGURATION).await, before);
+    assert_eq!(before["schedulers"], json!([]));
     api.call(Method::PUT, CONFIGURATION, None, "{}")
         .await
         .assert_status(StatusCode::UNAUTHORIZED);
@@ -171,12 +179,15 @@ async fn configuration_requires_session_and_admin_with_valid_csrf() {
 }
 
 #[tokio::test]
-async fn configuration_partial_updates_read_only_identity_settings_and_rolls_back() {
-    let api = SourceApi::start().await;
+async fn configuration_partial_updates_ignore_legacy_scheduler_edits() {
+    let api = SourceApi::configured(None, |api, _| {
+        api.with_scheduler_arches(vec!["x86_64".parse().expect("valid test architecture")])
+    })
+    .await;
     let admin = Browser::login(&api, ADMIN).await;
     let before = admin.get(&api, CONFIGURATION).await;
     let edit = json!({"title": "New title", "anonymous": false, "cleanup_after_days": 30,
-        "schedulers": ["riscv64"], "registration": "allow", "change_password": "on"});
+        "schedulers": ["riscv64", "not_in_catalog"], "registration": "allow", "change_password": "on"});
     admin
         .put(&api, edit, Some(&admin.csrf))
         .await
@@ -185,31 +196,22 @@ async fn configuration_partial_updates_read_only_identity_settings_and_rolls_bac
     assert_eq!(updated["title"], "New title");
     assert_eq!(updated["anonymous"], false);
     assert_eq!(updated["cleanup_after_days"], 30);
-    assert_eq!(updated["schedulers"], json!(["riscv64"]));
+    assert_eq!(updated["schedulers"], json!(["x86_64"]));
     assert_eq!(updated["registration"], "deny");
     assert_eq!(updated["change_password"], "off");
     assert_eq!(updated["description"], before["description"]);
-    let rejected = admin
-        .put(
-            &api,
-            json!({"title": "Should roll back", "schedulers": ["i586", "not_in_catalog"]}),
-            Some(&admin.csrf),
-        )
-        .await;
-    problem(&rejected, StatusCode::BAD_REQUEST, "unknown_architecture");
-    assert_eq!(admin.get(&api, CONFIGURATION).await, updated);
     admin
         .put(
             &api,
-            json!({"cleanup_after_days": null, "schedulers": []}),
+            json!({"title": "Empty scheduler edit", "cleanup_after_days": null, "schedulers": []}),
             Some(&admin.csrf),
         )
         .await
         .assert_status(StatusCode::NO_CONTENT);
     let cleared = admin.get(&api, CONFIGURATION).await;
     assert_eq!(cleared["cleanup_after_days"], Value::Null);
-    assert_eq!(cleared["schedulers"], json!([]));
-    assert_eq!(cleared["title"], "New title");
+    assert_eq!(cleared["schedulers"], json!(["x86_64"]));
+    assert_eq!(cleared["title"], "Empty scheduler edit");
     api.close().await;
 }
 
@@ -228,6 +230,68 @@ fn snapshot() -> WorkerStatus {
           <daemon type="scheduler" arch="i586" state="running" starttime="123"><queue high="1" med="2" low="3" next="4"/></daemon>
         </partition>
     </workerstatus>"#).expect("worker snapshot")
+}
+
+async fn worker_overview(router: &Router, cookie: &str) -> Value {
+    let response = SourceApi::send_to(
+        router,
+        Request::get(WORKERS)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .expect("worker overview request"),
+    )
+    .await;
+    response.assert_status(StatusCode::OK);
+    body(&response)
+}
+
+#[tokio::test]
+async fn worker_overview_combines_scheduler_and_worker_inventory() {
+    let (source_api, cache) = tokio::join!(SourceApi::start(), TestRedis::start());
+    let cookie = source_api.session(BOB).await;
+    let db = source_api.db();
+    let sources = Arc::new(
+        BackendSourceService::connect(db.clone(), source_api.store().token_path())
+            .expect("connect to the real source store"),
+    );
+    let config = source_api.trigger_config(None);
+    let api = |redis: Redis| {
+        Api::new(&config, db.pool().clone(), Some(redis), sources.clone())
+            .expect("assemble API with the cache")
+    };
+
+    // A reserved port without a listener refuses the connection; no scheduler
+    // evidence is available and the registry is still empty.
+    let closed = TcpSocket::new_v4().expect("create cache socket");
+    closed
+        .bind("127.0.0.1:0".parse().expect("loopback address"))
+        .expect("reserve unused cache port");
+    let disconnected = Redis::new(
+        format!("redis://{}/", closed.local_addr().expect("cache address")),
+        Default::default(),
+    )
+    .expect("configure disconnected cache");
+    let unavailable = api(disconnected)
+        .with_workers(Arc::new(Workers(WorkerStatus::default())))
+        .router();
+    assert_eq!(
+        worker_overview(&unavailable, &cookie)
+            .await
+            .get("architecture_readiness"),
+        Some(&Value::Null)
+    );
+    drop((unavailable, closed));
+
+    let router = architecture_readiness::configure(api(cache.redis().clone()), db, cache.redis())
+        .await
+        .router();
+    assert_eq!(
+        worker_overview(&router, &cookie).await["architecture_readiness"],
+        architecture_readiness::expected()
+    );
+    drop(router);
+    cache.close().await;
+    source_api.close().await;
 }
 
 #[tokio::test]

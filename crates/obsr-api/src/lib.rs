@@ -7,6 +7,7 @@
 
 mod aead;
 mod app;
+mod architecture_readiness;
 pub mod auth;
 pub mod authz;
 pub mod build;

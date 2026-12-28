@@ -1,14 +1,62 @@
 #[path = "support/source.rs"]
 pub mod support;
 
-use axum::http::{Method, StatusCode};
-use obsr_model::xml::{
-    self, About, Architecture, Configuration, Directory,
-    configuration::{OnOff, Registration, Setting},
-    directory::DirectoryItem,
+use std::{
+    io,
+    sync::{Arc, Mutex},
 };
 
+use axum::http::{Method, StatusCode};
+use obsr_api::Api;
+use obsr_backend::{source::BackendSourceService, testing::TestSourceStore};
+use obsr_db::{
+    config::{ConfigurationRepository, PgConfiguration},
+    redis::{DaemonHeartbeat, DaemonKind, DaemonState},
+    testing::{TestDb, TestRedis},
+};
+use obsr_model::{
+    types::Arch,
+    xml::{
+        self, About, Architecture, Configuration, Directory,
+        configuration::{OnOff, Registration, Setting},
+        directory::DirectoryItem,
+    },
+};
+use serde_json::Value;
+use tracing::instrument::WithSubscriber;
+
 use support::{ADMIN, ALICE, BOB, SourceApi};
+
+fn arch(name: &str) -> Arch {
+    name.parse().expect("valid test architecture")
+}
+
+fn scheduler_names(config: &Configuration) -> Vec<&str> {
+    config
+        .settings
+        .iter()
+        .find_map(|setting| match setting {
+            Setting::Schedulers(schedulers) => {
+                Some(schedulers.arches.iter().map(Arch::as_str).collect())
+            }
+            _ => None,
+        })
+        .expect("configuration includes the schedulers element")
+}
+
+#[derive(Clone, Default)]
+struct WarningLog(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for WarningLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("warning log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[tokio::test]
 async fn instance_xml_and_authentication_contract() {
@@ -65,12 +113,30 @@ async fn instance_xml_and_authentication_contract() {
     api.call(Method::GET, "/architectures/LOCAL", Some(BOB), "")
         .await
         .assert_error(StatusCode::BAD_REQUEST, "unknown_architecture");
+
+    let response = api
+        .call(Method::GET, "/configuration", Some(ALICE), "")
+        .await;
+    response.assert_api_xml(StatusCode::OK, "configuration.rng");
+    let config: Configuration = xml::from_str(response.text()).expect("decode configuration");
+    assert!(scheduler_names(&config).is_empty());
     api.close().await;
 }
 
 #[tokio::test]
-async fn configuration_updates_schedulers_and_immediately_changes_authorization() {
-    let api = SourceApi::start().await;
+async fn configuration_ignores_scheduler_edits_and_immediately_changes_authorization() {
+    let api = SourceApi::configured(None, |api, _| {
+        api.with_scheduler_arches(vec![arch("x86_64")])
+    })
+    .await;
+    let db_catalog = || async {
+        let mut conn = api.db().pool().acquire().await.expect("acquire connection");
+        PgConfiguration
+            .list_architectures(&mut conn)
+            .await
+            .expect("read stored architecture catalog")
+    };
+    let catalog_before = db_catalog().await;
 
     // Prime the settings cache through a route that honors the anonymous switch.
     api.call(Method::GET, "/public", None, "")
@@ -83,6 +149,7 @@ async fn configuration_updates_schedulers_and_immediately_changes_authorization(
     original.assert_api_xml(StatusCode::OK, "configuration.rng");
     let original: Configuration =
         xml::from_str(original.text()).expect("decode seeded configuration");
+    assert_eq!(scheduler_names(&original), ["x86_64"]);
     assert!(
         original
             .settings
@@ -95,17 +162,36 @@ async fn configuration_updates_schedulers_and_immediately_changes_authorization(
         <change_password>on</change_password>\
         <registration>allow</registration>\
         <cleanup_after_days>30</cleanup_after_days>\
-        <schedulers><arch>riscv64</arch></schedulers>\
+        <schedulers><arch>riscv64</arch><arch>not_in_catalog</arch></schedulers>\
         </configuration>";
 
     api.call(Method::PUT, "/configuration", Some(BOB), desired)
         .await
         .assert_error(StatusCode::FORBIDDEN, "admin_required");
+    let warnings = WarningLog::default();
+    let output = warnings.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || output.clone())
+        .finish();
     let response = api
         .call(Method::PUT, "/configuration", Some(ADMIN), desired)
+        .with_subscriber(subscriber)
         .await;
     response.assert_status(StatusCode::OK);
     assert!(response.body.is_empty());
+    assert!(
+        serde_json::Deserializer::from_slice(&warnings.0.lock().expect("warning log"))
+            .into_iter::<Value>()
+            .map(|event| event.expect("structured warning event"))
+            .any(|event| {
+                event["level"] == "WARN"
+                    && event["fields"]["setting"] == "schedulers"
+                    && event["fields"]["message"] == "Ignoring read-only configuration setting"
+            }),
+        "legacy scheduler edits must emit a warning",
+    );
 
     api.call(Method::GET, "/public", None, "")
         .await
@@ -146,31 +232,35 @@ async fn configuration_updates_schedulers_and_immediately_changes_authorization(
             .find(|setting| matches!(setting, Setting::Description(_))),
         "unset fields must not be cleared by a partial update",
     );
-    assert!(
-        current.settings.iter().any(|setting| matches!(
-            setting,
-            Setting::Schedulers(schedulers)
-                if matches!(&schedulers.arches[..], [arch] if arch.as_str() == "riscv64")
-        )),
-        "scheduler PUT must enable the selected architecture and disable unselected ones",
-    );
-    api.call(Method::GET, "/architectures/x86_64", Some(BOB), "")
-        .await
-        .assert_api_xml(StatusCode::OK, "architecture.rng");
+    assert_eq!(scheduler_names(&current), ["x86_64"]);
+    assert_eq!(db_catalog().await, catalog_before);
 
-    for (body, code) in [
-        ("<not-configuration/>", "validation_failed"),
-        (
-            "<configuration><title>Rejected</title><schedulers>\
-             <arch>i586</arch><arch>not_in_catalog</arch>\
-             </schedulers></configuration>",
-            "unknown_architecture",
-        ),
-    ] {
-        api.call(Method::PUT, "/configuration", Some(ADMIN), body)
-            .await
-            .assert_error(StatusCode::BAD_REQUEST, code);
-    }
+    api.call(
+        Method::PUT,
+        "/configuration",
+        Some(ADMIN),
+        "<configuration><title>Empty scheduler edit</title><schedulers/></configuration>",
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    let response = api.call(Method::GET, "/configuration", Some(BOB), "").await;
+    let current: Configuration = xml::from_str(response.text()).expect("decode empty-list edit");
+    assert!(
+        current
+            .settings
+            .contains(&Setting::Title("Empty scheduler edit".into()))
+    );
+    assert_eq!(scheduler_names(&current), ["x86_64"]);
+    assert_eq!(db_catalog().await, catalog_before);
+
+    api.call(
+        Method::PUT,
+        "/configuration",
+        Some(ADMIN),
+        "<not-configuration/>",
+    )
+    .await
+    .assert_error(StatusCode::BAD_REQUEST, "validation_failed");
     let after_rejection = api
         .call(Method::GET, "/configuration", Some(ALICE), "")
         .await;
@@ -179,7 +269,87 @@ async fn configuration_updates_schedulers_and_immediately_changes_authorization(
         xml::from_str::<Configuration>(after_rejection.text())
             .expect("decode unchanged configuration"),
         current,
-        "rejected scheduler changes must not partially update the configuration",
+        "malformed XML must not change the configuration",
     );
     api.close().await;
+}
+
+#[tokio::test]
+async fn configuration_merges_static_and_heartbeat_architectures_in_name_order() {
+    let (db, cache, (_idp, config)) =
+        tokio::join!(TestDb::start(), TestRedis::start(), SourceApi::identity());
+    let store = TestSourceStore::start(db.db()).await;
+    let sources = Arc::new(
+        BackendSourceService::connect(db.db().clone(), store.token_path())
+            .expect("connect to the real source store"),
+    );
+    for (kind, name, instance, state) in [
+        (
+            DaemonKind::Scheduler,
+            Some("i586"),
+            "retained",
+            DaemonState::Running,
+        ),
+        (
+            DaemonKind::Scheduler,
+            Some("aarch64"),
+            "booting",
+            DaemonState::Booting,
+        ),
+        (
+            DaemonKind::Scheduler,
+            Some("x86_64"),
+            "overlap",
+            DaemonState::Running,
+        ),
+        (
+            DaemonKind::Dispatcher,
+            None,
+            "dispatcher",
+            DaemonState::Running,
+        ),
+    ] {
+        let heartbeat = DaemonHeartbeat {
+            kind,
+            arch: name.map(arch),
+            instance: instance.into(),
+            started_at: 1,
+            state,
+            scheduler: None,
+        };
+        cache
+            .redis()
+            .set_daemon_heartbeat(&heartbeat)
+            .await
+            .expect("register daemon heartbeat");
+        if instance == "retained" {
+            cache
+                .redis()
+                .remove_daemon_heartbeat(&heartbeat)
+                .await
+                .expect("gracefully remove live scheduler but retain the registration");
+        }
+    }
+
+    let router = Api::new(
+        &config,
+        db.db().pool().clone(),
+        Some(cache.redis().clone()),
+        sources,
+    )
+    .expect("assemble source API with cache")
+    .with_scheduler_arches(vec![arch("x86_64"), arch("riscv64"), arch("x86_64")])
+    .router();
+    let response =
+        SourceApi::call_on(&router, Method::GET, "/configuration", Some(ALICE), "").await;
+    response.assert_api_xml(StatusCode::OK, "configuration.rng");
+    let derived: Configuration = xml::from_str(response.text()).expect("decode configuration");
+    assert_eq!(
+        scheduler_names(&derived),
+        ["aarch64", "i586", "riscv64", "x86_64"]
+    );
+
+    drop((router, store));
+    cache.close().await;
+    db.close().await;
 }

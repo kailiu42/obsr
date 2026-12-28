@@ -300,13 +300,16 @@ async fn rebuild_requires_build_control() {
 
 #[tokio::test]
 async fn architecture_catalog_matches_xml_and_reports_scheduler_availability() {
-    let api = SourceApi::start().await;
+    let api = SourceApi::configured(None, |api, _| {
+        api.with_scheduler_arches(vec!["riscv64".parse().expect("valid test architecture")])
+    })
+    .await;
     let alice = Browser::login(&api, ALICE).await;
     api.call(
         Method::PUT,
         "/configuration",
         Some(ADMIN),
-        "<configuration><schedulers><arch>riscv64</arch></schedulers></configuration>",
+        "<configuration><schedulers><arch>x86_64</arch></schedulers></configuration>",
     )
     .await
     .assert_status(StatusCode::OK);
