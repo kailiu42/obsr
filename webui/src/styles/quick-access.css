@@ -1,0 +1,55 @@
+.quick-access {
+  display: grid;
+  gap: 0.375rem;
+  font-size: 0.875rem;
+}
+
+.quick-access h2 {
+  margin: 0.5rem 0 0;
+  padding-inline: 0.625rem;
+  font-size: inherit;
+  font-weight: 650;
+}
+
+.quick-access p {
+  margin: 0;
+  padding-inline: 0.625rem;
+  color: var(--muted-foreground);
+}
+
+.quick-access ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.quick-access li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.quick-access a {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-block-size: var(--target-size);
+  padding-inline: 0.625rem;
+  overflow-wrap: anywhere;
+  border-radius: var(--radius);
+  color: inherit;
+  text-decoration: none;
+}
+
+.quick-access a svg {
+  flex: none;
+}
+
+.quick-access a:where(:hover, [aria-current="page"]) {
+  background: var(--sidebar-accent);
+  color: var(--sidebar-accent-foreground);
+}
+
+.quick-access a[aria-current="page"] {
+  font-weight: 650;
+}

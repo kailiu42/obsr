@@ -7,6 +7,7 @@ import { Breadcrumbs } from "./Breadcrumbs";
 import { Flash } from "./Flash";
 import { Footer } from "./Footer";
 import { LeftNavigation } from "./LeftNavigation";
+import { ProjectShortcutsProvider } from "./projectShortcuts";
 import { TopNavigation } from "./TopNavigation";
 
 export function AppShell() {
@@ -17,6 +18,12 @@ export function AppShell() {
   const main = useRef<HTMLElement>(null);
   const previousPath = useRef(location.pathname);
   const user = expired ? null : session.data?.user;
+  const shortcutIdentity =
+    expired || !session.data || logout.isSuccess
+      ? undefined
+      : user
+        ? `user:${user.login}`
+        : "anonymous";
   const login = session.data?.login_url ? loginHref(location.href) : undefined;
 
   useEffect(() => {
@@ -28,39 +35,41 @@ export function AppShell() {
   }, [location.pathname]);
 
   return (
-    <ThemeProvider>
-      <div id="grid" className="app-shell">
-        <a className="shell-skip" href="#content">
-          Skip to main content
-        </a>
-        <TopNavigation
-          user={user}
-          login={expired ? undefined : login}
-          loginUnavailable={session.data?.login_url === null && !expired}
-          onLogout={() => logout.mutate()}
-          logoutPending={logout.isPending || logout.isSuccess}
-        />
-        <LeftNavigation login={user?.login} />
-        <div id="content-area">
-          <main id="content" ref={main} tabIndex={-1}>
-            <div className="shell-container">
-              <Flash
-                expired={expired}
-                login={login}
-                logoutFailure={
-                  logout.isError ? (user ? "retry" : "incomplete") : undefined
-                }
-                sessionFailed={session.isError && !session.data}
-                retrySession={() => void session.refetch()}
-              />
-              <Breadcrumbs />
-              <Outlet />
-            </div>
-          </main>
-          <Footer login={user?.login} />
+    <ProjectShortcutsProvider identity={shortcutIdentity}>
+      <ThemeProvider>
+        <div id="grid" className="app-shell">
+          <a className="shell-skip" href="#content">
+            Skip to main content
+          </a>
+          <TopNavigation
+            user={user}
+            login={expired ? undefined : login}
+            loginUnavailable={session.data?.login_url === null && !expired}
+            onLogout={() => logout.mutate()}
+            logoutPending={logout.isPending || logout.isSuccess}
+          />
+          <LeftNavigation />
+          <div id="content-area">
+            <main id="content" ref={main} tabIndex={-1}>
+              <div className="shell-container">
+                <Flash
+                  expired={expired}
+                  login={login}
+                  logoutFailure={
+                    logout.isError ? (user ? "retry" : "incomplete") : undefined
+                  }
+                  sessionFailed={session.isError && !session.data}
+                  retrySession={() => void session.refetch()}
+                />
+                <Breadcrumbs />
+                <Outlet />
+              </div>
+            </main>
+            <Footer isAdmin={user?.is_admin === true} />
+          </div>
+          <BottomNavigation />
         </div>
-        <BottomNavigation login={user?.login} />
-      </div>
-    </ThemeProvider>
+      </ThemeProvider>
+    </ProjectShortcutsProvider>
   );
 }

@@ -2,8 +2,9 @@ import { AxeBuilder } from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
-import { admin } from "./support/adminFixtures";
-import { mockProjects } from "./support/mockApi";
+import { projects } from "../src/test/fixtures/p1";
+import { admin, configuration } from "./support/adminFixtures";
+import { checkA11y, mockProjects } from "./support/mockApi";
 import { computedColors, pinTheme } from "./support/visual";
 
 declare global {
@@ -14,6 +15,9 @@ declare global {
 
 test.beforeEach(async ({ page }) => {
   await mockProjects(page);
+  await page.route("/ui-api/v1/projects", (route) =>
+    route.fulfill({ json: projects }),
+  );
   await page.route("/ui-api/v1/session", (route) =>
     route.fulfill({ json: anonymous }),
   );
@@ -25,12 +29,16 @@ test("shows the desktop sidebar and remembers that it was collapsed after a relo
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/");
 
-  const places = page.getByRole("navigation", { name: "Places", exact: true });
+  const site = page.getByRole("navigation", { name: "Site", exact: true });
   const collapse = page.getByRole("button", { name: "Collapse sidebar" });
   const expand = page.getByRole("button", { name: "Expand sidebar" });
-  await expect(places.getByRole("link", { name: "Projects" })).toBeVisible();
+  await expect(site.getByRole("list").getByRole("link")).toHaveText([
+    "Projects",
+    "Monitor",
+    "Components",
+  ]);
   await expect(
-    page.getByRole("button", { name: "Places", exact: true }),
+    page.getByRole("button", { name: "Menu", exact: true }),
   ).toBeHidden();
   await collapse.click();
   await expect(expand).toBeVisible();
@@ -41,7 +49,7 @@ test("shows the desktop sidebar and remembers that it was collapsed after a relo
   await expect(collapse).toBeVisible();
 });
 
-test("replaces the sidebar with bottom navigation on a narrow screen", async ({
+test("folds the global links into a mobile navigation disclosure", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -50,15 +58,24 @@ test("replaces the sidebar with bottom navigation on a narrow screen", async ({
   await expect(
     page.getByRole("button", { name: "Collapse sidebar" }),
   ).toBeHidden();
-  const places = page.getByRole("navigation", { name: "Places", exact: true });
-  const projects = places.getByRole("link", { name: "Projects", exact: true });
+  const site = page.getByRole("navigation", { name: "Site", exact: true });
+  const menu = page.getByRole("button", { name: "Menu", exact: true });
+  const projects = site.getByRole("link", { name: "Projects", exact: true });
   await expect(projects).toBeHidden();
-  await places.getByRole("button", { name: "Places", exact: true }).click();
-  await projects.click();
+  await menu.press("Enter");
+  await expect(projects).toBeVisible();
+  await checkA11y(page);
+  await page.keyboard.press("Escape");
+  await expect(projects).toBeHidden();
+  await expect(menu).toBeFocused();
+  await menu.press("Space");
+  await projects.press("Enter");
   await expect(page).toHaveURL("/project");
+  await menu.press("Enter");
+  await expect(projects).toHaveAttribute("aria-current", "page");
 });
 
-test("shows package breadcrumbs, navigates to the project, and offers only local footer links", async ({
+test("shows package breadcrumbs and keeps global navigation out of the footer", async ({
   page,
 }) => {
   await page.goto("/package/show/example/widgets");
@@ -81,17 +98,21 @@ test("shows package breadcrumbs, navigates to the project, and offers only local
   );
 
   const footer = page.getByRole("contentinfo");
-  await expect(footer.getByRole("link")).toHaveCount(2);
-  await expect(footer.getByRole("link", { name: "Projects" })).toHaveAttribute(
-    "href",
-    "/project",
-  );
-  await expect(
-    footer.getByRole("link", { name: "Components" }),
-  ).toHaveAttribute("href", "/components");
+  await expect(footer.getByRole("link")).toHaveText([
+    "About",
+    "Documentation",
+    "API",
+    "GitHub",
+    "Issues",
+  ]);
+  for (const name of ["GitHub", "Issues"]) {
+    const link = footer.getByRole("link", { name, exact: true });
+    await expect(link).toHaveAttribute("target", "_blank");
+    await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  }
 });
 
-test("opens Components from the public footer and expands crates by keyboard on mobile", async ({
+test("opens public Components from the mobile menu and expands crates by keyboard", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -115,15 +136,13 @@ test("opens Components from the public footer and expands crates by keyboard on 
     }),
   );
   await page.goto("/");
-  const footerLink = page.getByRole("contentinfo").getByRole("link", {
-    name: "Components",
-  });
-  const footerColor = await footerLink.evaluate(
-    (el) => getComputedStyle(el).color,
-  );
-  await footerLink.hover();
-  await expect(footerLink).not.toHaveCSS("color", footerColor);
-  await footerLink.click();
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  const componentLink = page
+    .getByRole("navigation", { name: "Site" })
+    .getByRole("link", {
+      name: "Components",
+    });
+  await componentLink.click();
   await expect(page).toHaveURL("/components");
   await expect(page.getByRole("heading", { name: "Components" })).toBeVisible();
   await expect(page.getByText("Page loaded")).toBeVisible();
@@ -141,6 +160,112 @@ test("opens Components from the public footer and expands crates by keyboard on 
   await expect(crate).toBeVisible();
   await summary.press("Space");
   await expect(crate).toBeHidden();
+});
+
+for (const [link, path, heading] of [
+  ["About", "/about", /About/],
+  ["Documentation", "/docs", /Documentation/],
+  ["API", "/api-docs", /API/],
+] as const) {
+  test(`opens and reloads ${link} without an account`, async ({ page }) => {
+    const adminRequests: string[] = [];
+    page.on("request", (request) => {
+      if (
+        /^\/ui-api\/v1\/(?:admin\/|configuration$|workerstatus$)/.test(
+          new URL(request.url()).pathname,
+        )
+      ) {
+        adminRequests.push(request.url());
+      }
+    });
+    await pinTheme(page, "dark");
+    await page.goto("/");
+    await page
+      .getByRole("contentinfo")
+      .getByRole("link", { name: link, exact: true })
+      .click();
+    await expect(page).toHaveURL(path);
+    const main = page.getByRole("main");
+    await expect(
+      main.getByRole("heading", { level: 1, name: heading }),
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      main.getByRole("heading", { level: 1, name: heading }),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByRole("navigation", { name: "Site" })
+        .getByRole("button", { name: "Admin" }),
+    ).toHaveCount(0);
+    await checkA11y(page);
+    expect(adminRequests).toEqual([]);
+  });
+}
+
+test("uses the configured instance name only when the setting is available", async ({
+  page,
+}) => {
+  await page.route("/ui-api/v1/session", (route) =>
+    route.fulfill({ json: admin }),
+  );
+  let name = "Example build farm";
+  await page.route("/ui-api/v1/configuration", (route) =>
+    route.fulfill({ json: { ...configuration, name } }),
+  );
+  await page.goto("/");
+  const footer = page.getByRole("contentinfo");
+  await expect(footer.getByText(name, { exact: true })).toBeVisible();
+  name = "   ";
+  await page.reload();
+  await expect(footer.getByText("OBSR", { exact: true })).toBeVisible();
+});
+
+test("shares favorites and recent projects between the project page and mobile quick access", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("/ui-api/v1/session", (route) =>
+    route.fulfill({ json: authenticated }),
+  );
+  const toggle = page.getByRole("button", { name: "Favorite project" });
+  const open = page.getByRole("button", { name: "Quick Access", exact: true });
+  const favorites = page.getByRole("region", { name: "Favorites" });
+  const recent = page.getByRole("region", { name: "Recent" });
+
+  await page.goto("/project/show/Factory");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await page.reload();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+
+  await open.click();
+  await expect(favorites.getByRole("link", { name: "Factory" })).toBeVisible();
+  await expect(recent.getByRole("link", { name: "Factory" })).toBeVisible();
+  await favorites
+    .getByRole("button", { name: "Remove Factory from favorites" })
+    .click();
+  await expect(favorites.getByRole("link", { name: "Factory" })).toHaveCount(0);
+  await expect(page).toHaveURL("/project/show/Factory");
+  await checkA11y(page);
+  await page.keyboard.press("Escape");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  await page
+    .getByRole("navigation", { name: "Site" })
+    .getByRole("link", { name: "Monitor" })
+    .click();
+  await expect(page).toHaveURL("/monitor");
+  await page
+    .getByRole("main")
+    .getByRole("link", { name: "Factory", exact: true })
+    .click();
+  await expect(page).toHaveURL("/project/monitor/Factory");
+  await open.click();
+  await recent.getByRole("link", { name: "Factory" }).click();
+  await expect(page).toHaveURL("/project/show/Factory");
 });
 
 test("keeps account actions on one line and long names inside the viewport", async ({
@@ -183,21 +308,9 @@ test("keeps account actions on one line and long names inside the viewport", asy
         );
       }),
     ).toBe(true);
-    const home = menu.getByRole("menuitem", { name: "Your Home Project" });
-    await expect(home).toBeVisible();
-    expect(
-      await home.evaluate((el) => {
-        const range = document.createRange();
-        const text = [...el.childNodes].find(
-          (node) => node.textContent?.trim() === "Your Home Project",
-        );
-        if (!text) return 0;
-        range.selectNodeContents(text);
-        return range.getClientRects().length;
-      }),
-    ).toBe(1);
+    await expect(menu.getByRole("menuitem", { name: "Log Out" })).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(home).toBeHidden();
+    await expect(menu).toBeHidden();
     await expect(toggle).toBeFocused();
   }
 });
@@ -216,15 +329,17 @@ test("keeps both admin and account menus keyboard accessible at 320px", async ({
   );
   await page.goto("/");
   const header = page.getByRole("banner");
-  const admin = header.getByRole("button", { name: "Site Admin" });
+  const navigation = header.getByRole("button", { name: "Menu", exact: true });
+  await navigation.press("Enter");
+  const admin = header.getByRole("button", { name: "Admin", exact: true });
   await admin.press("Enter");
   const config = page.getByRole("menuitem", { name: "Site Configuration" });
   await expect(config).toBeInViewport({ ratio: 1 });
   await page.keyboard.press("Escape");
   await expect(admin).toBeFocused();
-  await page.keyboard.press("Tab");
+  await page.keyboard.press("Escape");
+  await expect(navigation).toBeFocused();
   const account = header.getByRole("button", { name: "alice" });
-  await expect(account).toBeFocused();
   await account.press("Enter");
   await expect(page.getByRole("menuitem", { name: "Log Out" })).toBeInViewport({
     ratio: 1,
@@ -253,7 +368,7 @@ for (const theme of ["light", "dark"] as const) {
     const header = page.getByRole("banner");
     for (const [triggerName, linkNames, otherItem] of [
       [
-        "Site Admin",
+        "Admin",
         [
           "Site Configuration",
           "Worker Monitor",
@@ -262,7 +377,6 @@ for (const theme of ["light", "dark"] as const) {
         ],
         "Worker Monitor",
       ],
-      [authenticated.user.login, ["Your Home Project"], "Log Out"],
     ] as const) {
       const trigger = header.getByRole("button", {
         name: triggerName,

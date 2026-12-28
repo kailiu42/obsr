@@ -356,15 +356,21 @@ for (const visual of visualCases) {
       });
     }
 
-    for (const [trigger, surface, link] of [
-      ["Site Admin", "site-admin-menu", "Worker Monitor"],
-      [authenticated.user.login, "user-menu", "Your Home Project"],
+    for (const [trigger, surface, action] of [
+      ["Admin", "site-admin-menu", "Worker Monitor"],
+      [authenticated.user.login, "user-menu", "Log Out"],
     ] as const) {
       test(`expanded ${surface}`, async ({ page }, info) => {
         await page.goto("/admin/configuration");
         await expect(
           page.getByRole("textbox", { name: "Site title" }),
         ).toHaveValue(configuration.title);
+        if (trigger === "Admin" && visual.options.viewport.width === 390) {
+          await page
+            .getByRole("navigation", { name: "Site", exact: true })
+            .getByRole("button", { name: "Menu", exact: true })
+            .press("Enter");
+        }
         await page
           .getByRole("banner")
           .getByRole("button", { name: trigger, exact: true })
@@ -372,7 +378,7 @@ for (const visual of visualCases) {
         await expect(
           page
             .getByRole("menu")
-            .getByRole("menuitem", { name: link, exact: true }),
+            .getByRole("menuitem", { name: action, exact: true }),
         ).toBeVisible();
         await auditVisual(page, info, visual, surface, { fullPage: false });
       });

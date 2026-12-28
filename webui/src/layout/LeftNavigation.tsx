@@ -1,7 +1,7 @@
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useState } from "react";
 import { Button } from "../components/ui/button";
-import { PlaceLinks } from "./PlaceLinks";
+import { QuickAccess } from "./QuickAccess";
 
 const storageKey = "obsr:sidebar-collapsed";
 
@@ -13,7 +13,7 @@ function readCollapsed() {
   }
 }
 
-export function LeftNavigation({ login }: { login?: string }) {
+export function LeftNavigation() {
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
 
@@ -34,7 +34,7 @@ export function LeftNavigation({ login }: { login?: string }) {
     >
       <div className="shell-sidebar-inner">
         <div className="shell-sidebar-heading">
-          {!collapsed && <span aria-hidden="true">Places</span>}
+          {!collapsed && <span aria-hidden="true">Quick Access</span>}
           <Button
             id="toggle-sidebar-button"
             variant="ghost"
@@ -47,8 +47,8 @@ export function LeftNavigation({ login }: { login?: string }) {
             <ToggleIcon aria-hidden="true" />
           </Button>
         </div>
-        <nav id="left-navigation" aria-label="Places">
-          <PlaceLinks login={login} condensed={collapsed} />
+        <nav id="left-navigation" aria-label="Quick Access" hidden={collapsed}>
+          {!collapsed && <QuickAccess />}
         </nav>
       </div>
     </aside>
