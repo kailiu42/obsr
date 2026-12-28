@@ -1,12 +1,15 @@
 //! The gateway authenticates each RPC independently of the session connection.
 
 use obsr_proto::worker::v1::{
-    self, project_certificate_server::ProjectCertificate, worker_gateway_server::WorkerGateway,
+    self, project_certificate_server::ProjectCertificate,
+    project_public_key_server::ProjectPublicKey, worker_gateway_server::WorkerGateway,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming, metadata::MetadataMap};
 
-use crate::{Gateway, capability, inputs, logs, project_certificate, session, upload};
+use crate::{
+    Gateway, capability, inputs, logs, project_certificate, project_public_key, session, upload,
+};
 
 impl Gateway {
     async fn authorize(
@@ -33,6 +36,23 @@ impl ProjectCertificate for Gateway {
         let certificate_pem = project_certificate::get(self, &grant).await?;
         Ok(Response::new(v1::ProjectCertificateGetResponse {
             certificate_pem,
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl ProjectPublicKey for Gateway {
+    async fn get(
+        &self,
+        request: Request<v1::ProjectPublicKeyGetRequest>,
+    ) -> Result<Response<v1::ProjectPublicKeyGetResponse>, Status> {
+        let req = request.get_ref();
+        let grant = self
+            .authorize(request.metadata(), req.job_id, req.attempt)
+            .await?;
+        let public_key_armored = project_public_key::get(self, &grant).await?;
+        Ok(Response::new(v1::ProjectPublicKeyGetResponse {
+            public_key_armored,
         }))
     }
 }

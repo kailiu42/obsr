@@ -5,14 +5,14 @@ use obsr_proto::worker::v1::{
     CancelMode, CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
     ExecutionClass, Hardware, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress, JobStarted,
     LeaseRenewed, Linux, LogSignal, ProjectCertificateGetRequest, ProjectCertificateGetResponse,
-    Ready, RejectJob, RejectReason, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant,
-    ResourceTelemetry, ResourceVector, ResultFile, ResumeJob, SessionRequest, SessionResponse,
-    SlotState, SlotStatus, SourceInput, StreamLogRequest, StreamLogResponse, Sysrq,
-    UpgradeRequired, Welcome, YoctoBitbakeSnapshot, YoctoBlocked, YoctoBuildArtifact,
-    YoctoBuildOutput, YoctoExecution, YoctoFailed, YoctoInputKind, YoctoInputRef,
-    YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoSucceeded, YoctoTask, YoctoUnitResult,
-    session_request::Message as RequestMessage, session_response::Message as ResponseMessage,
-    yocto_unit_result::Status as UnitStatus,
+    ProjectPublicKeyGetRequest, ProjectPublicKeyGetResponse, Ready, RejectJob, RejectReason,
+    ResolveInputsRequest, ResolveInputsResponse, ResourceGrant, ResourceTelemetry, ResourceVector,
+    ResultFile, ResumeJob, SessionRequest, SessionResponse, SlotState, SlotStatus, SourceInput,
+    StreamLogRequest, StreamLogResponse, Sysrq, UpgradeRequired, Welcome, YoctoBitbakeSnapshot,
+    YoctoBlocked, YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution, YoctoFailed,
+    YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoSucceeded,
+    YoctoTask, YoctoUnitResult, session_request::Message as RequestMessage,
+    session_response::Message as ResponseMessage, yocto_unit_result::Status as UnitStatus,
 };
 use obsr_proto::yocto::{YoctoTaskError, validate_task};
 use prost::Message;
@@ -709,6 +709,36 @@ fn project_certificate_has_only_the_attempt_and_opaque_certificate_bytes_on_the_
     assert_eq!(response.encode_to_vec(), response_wire);
     assert_eq!(
         ProjectCertificateGetResponse::decode(response_wire.as_slice())
+            .expect("decode the opaque bytes fixture"),
+        response
+    );
+}
+
+#[test]
+fn project_public_key_request_has_only_the_attempt_on_the_wire() {
+    let request = ProjectPublicKeyGetRequest {
+        job_id: JOB_ID,
+        attempt: u32::MAX,
+    };
+    let wire = [
+        0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x20, 0x10, 0xff, 0xff, 0xff, 0xff, 0x0f,
+    ];
+    assert_eq!(request.encode_to_vec(), wire);
+    assert_eq!(
+        ProjectPublicKeyGetRequest::decode(wire.as_slice()).expect("decode the attempt fixture"),
+        request
+    );
+}
+
+#[test]
+fn project_public_key_response_has_only_opaque_key_bytes_on_the_wire() {
+    let response = ProjectPublicKeyGetResponse {
+        public_key_armored: vec![0x00, 0xff],
+    };
+    let wire = [0x0a, 0x02, 0x00, 0xff];
+    assert_eq!(response.encode_to_vec(), wire);
+    assert_eq!(
+        ProjectPublicKeyGetResponse::decode(wire.as_slice())
             .expect("decode the opaque bytes fixture"),
         response
     );

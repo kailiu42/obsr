@@ -14,7 +14,7 @@ use obsr_dispatcher::testing::{OTHER_WORKER_BEARER, WORKER_BEARER, rpc_request, 
 use obsr_dispatcher::{Clock, pesign_preflight};
 use obsr_model::types::Prpa;
 use obsr_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES;
-use obsr_proto::worker::v1::{AssignJob, ProjectCertificateGetRequest};
+use obsr_proto::worker::v1::{AssignJob, ProjectCertificateGetRequest, ProjectPublicKeyGetRequest};
 use pgp::composed::{SignedKeyDetails, SignedPublicKey};
 use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::packet::PublicKey;
@@ -362,6 +362,16 @@ async fn selects_target_inheritance_on_every_call_and_enforces_worker_binding() 
         let denied = request(&replica, job_id, attempt, bearer, token)
             .await
             .expect_err("an unauthorized request must not return the certificate");
+        assert_eq!(denied.code(), code);
+        let denied = replica
+            .project_public_key()
+            .get(rpc_request(
+                ProjectPublicKeyGetRequest { job_id, attempt },
+                bearer,
+                token,
+            )?)
+            .await
+            .expect_err("an unauthorized request must not return the public key");
         assert_eq!(denied.code(), code);
     }
 

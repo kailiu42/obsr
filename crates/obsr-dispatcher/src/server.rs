@@ -5,9 +5,10 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result};
 use obsr_config::components::{DispatcherSettings, DispatcherTlsConfig};
 use obsr_proto::{
-    MAX_MESSAGE_BYTES, MAX_PROJECT_CERTIFICATE_PEM_BYTES,
+    MAX_MESSAGE_BYTES, MAX_PROJECT_CERTIFICATE_PEM_BYTES, MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES,
     worker::v1::{
         project_certificate_server::ProjectCertificateServer,
+        project_public_key_server::ProjectPublicKeyServer,
         worker_gateway_server::WorkerGatewayServer,
     },
 };
@@ -21,9 +22,10 @@ use crate::Gateway;
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
-const MAX_CERTIFICATE_REQUEST_BYTES: usize = 1024;
-// One length-delimited field: one tag byte plus up to three length bytes.
+const MAX_SIGNING_MATERIAL_REQUEST_BYTES: usize = 1024;
+// Each response has one length-delimited field: one tag byte plus up to three length bytes.
 const MAX_CERTIFICATE_RESPONSE_BYTES: usize = MAX_PROJECT_CERTIFICATE_PEM_BYTES + 4;
+const MAX_PUBLIC_KEY_RESPONSE_BYTES: usize = MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES + 4;
 
 /// A configured worker transport, ready to serve once the listener is bound.
 #[derive(Debug)]
@@ -63,13 +65,17 @@ impl WorkerServer {
         let service = WorkerGatewayServer::new(gateway.clone())
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        let certificates = ProjectCertificateServer::new(gateway)
-            .max_decoding_message_size(MAX_CERTIFICATE_REQUEST_BYTES)
+        let certificates = ProjectCertificateServer::new(gateway.clone())
+            .max_decoding_message_size(MAX_SIGNING_MATERIAL_REQUEST_BYTES)
             .max_encoding_message_size(MAX_CERTIFICATE_RESPONSE_BYTES);
+        let public_keys = ProjectPublicKeyServer::new(gateway)
+            .max_decoding_message_size(MAX_SIGNING_MATERIAL_REQUEST_BYTES)
+            .max_encoding_message_size(MAX_PUBLIC_KEY_RESPONSE_BYTES);
         let server = self
             .0
             .add_service(service)
             .add_service(certificates)
+            .add_service(public_keys)
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.clone().cancelled_owned(),

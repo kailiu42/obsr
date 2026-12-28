@@ -20,6 +20,7 @@ use obsr_dispatcher::testing::{
 use obsr_dispatcher::{Clock, Gateway, ManualClock};
 use obsr_model::types::JobId;
 use obsr_proto::worker::v1::project_certificate_client::ProjectCertificateClient;
+use obsr_proto::worker::v1::project_public_key_client::ProjectPublicKeyClient;
 use obsr_proto::worker::v1::session_request::Message as WorkerMessage;
 use obsr_proto::worker::v1::session_response::Message as Reply;
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
@@ -172,6 +173,10 @@ impl Replica {
 
     pub fn certificates(&self) -> ProjectCertificateClient<Channel> {
         self.loopback.certificates()
+    }
+
+    pub fn project_public_key(&self) -> ProjectPublicKeyClient<Channel> {
+        self.loopback.project_public_key()
     }
 
     pub async fn worker(&self, worker: &str, slots: u32) -> FakeWorker {

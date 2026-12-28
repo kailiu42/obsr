@@ -19,6 +19,9 @@ pub const MAX_WORKER_ID_BYTES: usize = 128;
 /// Maximum size of the public PEM returned by `ProjectCertificate.Get`.
 pub const MAX_PROJECT_CERTIFICATE_PEM_BYTES: usize = 16 * 1024;
 
+/// Maximum size of the armored OpenPGP key returned by `ProjectPublicKey.Get`.
+pub const MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES: usize = 65_536;
+
 /// Minimum negotiated revision for resource grants, telemetry and rejection.
 /// This is a feature threshold, not the revision supported by either peer.
 pub const RESOURCE_PROTOCOL_REVISION: u32 = 2;
