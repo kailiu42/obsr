@@ -5,7 +5,7 @@
 //! ```text
 //! bash crates/obsr-builder/tests/fixtures/leap_patch/prepare.sh /tmp/obsr-leap-patch
 //! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch \
-//!   cargo test -p obsr-builder --test leap_patch -- --ignored --test-threads=1 --skip buildtime_services
+//!   cargo test -p obsr-builder --test leap_patch -- --ignored --test-threads=1 --skip buildtime
 //! ```
 //! The lock records `sha256 name epoch version release arch`. The source row
 //! is the signed Leap 16 GNU patch SRPM. The remaining rows are the clean
@@ -15,12 +15,29 @@
 //! The separate inspection lock supplies `getcap` for offline installation
 //! verification; it is not part of the build transaction.
 //!
-//! The build-time service replay also requires host RPM, GNU tar/cpio, gzip,
-//! xz and zstd. Prepare its additional pinned Leap 16 RPMs and inputs:
+//! Both build-time replays need the separate fixture below and host RPM tools
+//! (`rpm`, `rpm2cpio`), GNU tar/cpio, gzip, xz and zstd. The preparation
+//! script uses the same locally available pinned Leap 16 Docker image as the
+//! base fixture preparation.
 //! ```text
 //! bash crates/obsr-builder/tests/fixtures/buildtime/prepare.sh /tmp/obsr-buildtime
-//! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch OBSR_BUILDTIME_FIXTURE=/tmp/obsr-buildtime \
-//!   cargo test -p obsr-builder --test leap_patch buildtime_services -- --ignored
+//! ```
+//!
+//! The offline builder replay requires both prepared fixtures, Docker and
+//! cgroup v2:
+//! ```text
+//! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch \
+//! OBSR_BUILDTIME_FIXTURE=/tmp/obsr-buildtime \
+//!   cargo test -p obsr-builder --test leap_patch buildtime_services_offline_replay -- --ignored --exact
+//! ```
+//!
+//! The obs-build preflight replay needs only the build-time fixture. It
+//! requires the pinned OBS backend Docker image and host bubblewrap (`bwrap`)
+//! with namespace support and `rpmbuild`:
+//! ```text
+//! docker pull registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend@sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7
+//! OBSR_BUILDTIME_FIXTURE=/tmp/obsr-buildtime \
+//!   cargo test -p obsr-builder --test leap_patch buildtime_obs_build_preflight_replay -- --ignored --exact
 //! ```
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
