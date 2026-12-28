@@ -38,6 +38,7 @@ use crate::auth::Identity;
 use crate::dispatch::{Admission, ClaimResult, Offer, Scan, SessionClaims};
 use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
+use crate::liveness::{Readiness, record_readiness};
 use crate::matching::JobLane;
 use crate::wakeup::{self, Hint};
 use crate::{Gateway, capability, logs, matching, pesign, unavailable, yocto, yocto_progress};
@@ -94,7 +95,6 @@ pub async fn open(
         };
         let result = tokio::select! {
             biased;
-            () = outbox.closed() => return,
             () = stop.cancelled() => Err(Status::unavailable("worker session superseded or dispatcher shutting down")),
             () = timer::sleep_until(expires) => Err(Status::unavailable("worker session expired")),
             result = connection.serve(&outbox, &stop) => result,
@@ -212,6 +212,17 @@ impl Connection {
         registration.after_commit();
 
         let session_id = self.session.to_string();
+        record_readiness(
+            gateway.0.redis.as_ref(),
+            &profile.worker_id,
+            Readiness {
+                session: &session_id,
+                generation: build_registration,
+                accepting: false,
+            },
+            gateway.0.settings.heartbeat_ttl.as_std(),
+        )
+        .await;
         let build_heartbeat = gateway.0.redis.as_ref().map(|redis| {
             worker_build::publish(
                 redis.clone(),
@@ -246,6 +257,7 @@ impl Connection {
             outbox,
             profile,
             session_id,
+            generation: build_registration,
             stop,
             claims,
             claim_until: self.claim_until,
@@ -254,6 +266,7 @@ impl Connection {
             credits: 0,
             free: ResourceVector::default(),
             awaiting_resolution: None,
+            accepting: false,
             drained: false,
             registration_checked: gateway.0.clock.now(),
             build_heartbeat,
@@ -271,6 +284,7 @@ struct Actor<'session> {
     outbox: &'session Outbox,
     profile: Arc<WorkerHello>,
     session_id: String,
+    generation: i64,
     stop: &'session CancellationToken,
     claims: SessionClaims,
     claim_until: Instant,
@@ -280,6 +294,7 @@ struct Actor<'session> {
     free: ResourceVector,
     // Credit stays at zero until a Ready follows this assignment's resolution.
     awaiting_resolution: Option<JobId>,
+    accepting: bool,
     drained: bool,
     registration_checked: OffsetDateTime,
     build_heartbeat: Option<watch::Sender<()>>,
@@ -445,6 +460,12 @@ impl Actor<'_> {
         let mut resync = false;
 
         loop {
+            if before_cutoff && Instant::now() >= self.claim_until {
+                before_cutoff = false;
+                self.credits = 0;
+                self.claims.pause();
+                self.set_accepting(false).await;
+            }
             if self.gateway.0.clock.now() >= self.auth_until {
                 return Err(Status::unavailable("worker session expired"));
             }
@@ -468,11 +489,9 @@ impl Actor<'_> {
                 None
             };
             tokio::select! {
-                () = timer::sleep_until(self.claim_until), if before_cutoff => {
-                    before_cutoff = false;
-                    self.credits = 0;
-                    self.claims.pause();
-                }
+                () = timer::sleep_until(self.claim_until), if before_cutoff => {}
+                // Do not interrupt an availability write on disconnect after Ready.
+                () = self.outbox.closed() => return Ok(()),
                 () = timer::sleep_until(retry_at.unwrap_or(self.claim_until)), if retry_at.is_some() => {
                     self.claims.retry_ready();
                 }
@@ -486,7 +505,7 @@ impl Actor<'_> {
                 message = stream.message() => {
                     let Some(message) = message? else { return Ok(()) };
                     match message.message {
-                        Some(Request::Ready(ready)) => self.ready(ready),
+                        Some(Request::Ready(ready)) => self.ready(ready).await,
                         Some(Request::JobStarted(started)) => self.started(started).await?,
                         Some(Request::JobFinished(finished)) => self.finished(finished).await?,
                         Some(Request::JobProgress(progress)) if self.supports_yocto() => {
@@ -572,10 +591,45 @@ impl Actor<'_> {
         !self.drained && Instant::now() < self.claim_until
     }
 
-    fn ready(&mut self, ready: Ready) {
+    fn readiness(&self) -> Readiness<'_> {
+        Readiness {
+            session: &self.session_id,
+            generation: self.generation,
+            accepting: self.accepting && self.can_claim(),
+        }
+    }
+
+    async fn publish_readiness(&self, readiness: Readiness<'_>) {
+        record_readiness(
+            self.gateway.0.redis.as_ref(),
+            &self.profile.worker_id,
+            readiness,
+            self.gateway.0.settings.heartbeat_ttl.as_std(),
+        )
+        .await;
+    }
+
+    async fn set_accepting(&mut self, accepting: bool) {
+        if self.accepting != accepting {
+            self.accepting = accepting;
+            self.publish_readiness(self.readiness()).await;
+        }
+    }
+
+    async fn ready(&mut self, ready: Ready) {
+        let advertised = ready.free_slots > 0;
+        if !self.can_claim() {
+            self.set_accepting(false).await;
+            return;
+        }
         // A Ready preceding the response to an enforced assignment may have
-        // been generated before the worker accounted for it.
-        if !self.can_claim() || self.awaiting_resolution.is_some() {
+        // been generated before the worker accounted for it. Only a withdrawal
+        // is authoritative until that assignment's response arrives.
+        if self.awaiting_resolution.is_some() {
+            if !advertised {
+                self.free = ResourceVector::default();
+                self.set_accepting(false).await;
+            }
             return;
         }
         self.claims.clear_ready_rejections();
@@ -586,7 +640,7 @@ impl Actor<'_> {
             .count();
         // Unacknowledged slot-only assignments have no reliable debit.
         let free = match ready.free {
-            Some(free) if pending == 0 => ResourceVector {
+            Some(free) if advertised && pending == 0 => ResourceVector {
                 cpu_millis: free.cpu_millis,
                 memory_bytes: free.memory_bytes,
                 disk_bytes: free.disk_bytes,
@@ -618,6 +672,7 @@ impl Actor<'_> {
         } else if !enforce || slots_opened {
             self.claims.wake();
         }
+        self.set_accepting(advertised).await;
     }
 
     async fn refresh_availability(&mut self) -> Result<(), MaintenanceError> {
@@ -644,6 +699,7 @@ impl Actor<'_> {
             self.drained = true;
             self.credits = 0;
             self.claims.pause();
+            self.set_accepting(false).await;
             send(
                 self.outbox,
                 Response::Drain(Drain {
@@ -1346,11 +1402,14 @@ impl Actor<'_> {
             .values()
             .filter_map(|assignment| assignment.last_seen.map(|seen| (assignment.lease, seen)))
             .collect();
+        let readiness = self.readiness();
         self.gateway
             .0
             .live
-            .record(&self.profile.worker_id, &self.session_id, &seen)
+            .record(&self.profile.worker_id, readiness, &seen)
             .await;
+        // Refresh the hint after the heartbeat so it covers the heartbeat TTL.
+        self.publish_readiness(readiness).await;
         Ok(())
     }
 

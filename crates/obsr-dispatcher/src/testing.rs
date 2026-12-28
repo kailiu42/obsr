@@ -48,7 +48,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Status, Streaming};
 
 use crate::auth::{Authenticator, Identity};
-use crate::liveness::{Heartbeat, HeartbeatDocument, Liveness};
+use crate::liveness::{Heartbeat, HeartbeatDocument, Liveness, Readiness};
 use crate::upload::ResultCommitter;
 use crate::{Clock, Gateway, GatewayDependencies, capability, server, unavailable};
 
@@ -236,14 +236,22 @@ impl FaultLiveness {
 
 #[tonic::async_trait]
 impl Liveness for FaultLiveness {
-    async fn record(&self, worker: &str, session: &str, assignments: &[(JobLease, i64)]) {
+    async fn record(
+        &self,
+        worker: &str,
+        readiness: Readiness<'_>,
+        assignments: &[(JobLease, i64)],
+    ) {
         if let Some(documents) = self
             .documents
             .lock()
             .expect("fixture heartbeat lock")
             .as_mut()
         {
-            documents.insert(worker.into(), HeartbeatDocument::new(session, assignments));
+            documents.insert(
+                worker.into(),
+                HeartbeatDocument::new(readiness, assignments),
+            );
         }
     }
 

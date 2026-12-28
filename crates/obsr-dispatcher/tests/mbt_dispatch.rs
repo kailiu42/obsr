@@ -19,7 +19,7 @@ use obsr_db::testing::{
     terminate_advisory_lock_holder,
 };
 use obsr_db::transitions::StateMachine;
-use obsr_dispatcher::liveness::{Heartbeat, Liveness};
+use obsr_dispatcher::liveness::{Heartbeat, Liveness, Readiness};
 use obsr_dispatcher::testing::{self, FakeWorker, FaultLiveness, JobFixture, Loopback};
 use obsr_dispatcher::{Clock, Gateway, ManualClock, reaper};
 use obsr_model::types::{FailureClass, JobId};
@@ -285,9 +285,14 @@ struct RecordingLiveness {
 
 #[tonic::async_trait]
 impl Liveness for RecordingLiveness {
-    async fn record(&self, worker: &str, session: &str, assignments: &[(JobLease, i64)]) {
+    async fn record(
+        &self,
+        worker: &str,
+        readiness: Readiness<'_>,
+        assignments: &[(JobLease, i64)],
+    ) {
         if !self.barrier_only.load(Ordering::Relaxed) {
-            self.store.record(worker, session, assignments).await;
+            self.store.record(worker, readiness, assignments).await;
         }
         self.generation.fetch_add(1, Ordering::Release);
         self.recorded.notify_one();

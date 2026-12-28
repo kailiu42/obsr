@@ -6,7 +6,7 @@ use std::pin::pin;
 use futures_util::{StreamExt, stream};
 use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs};
-use obsr_db::build::workers::{PgWorkers, WorkerRepository};
+use obsr_db::build::workers::{PgWorkers, WorkerRepository, component_registrations};
 use obsr_db::redis::{DaemonState, DaemonStatus, Redis, RedisOp, best_effort};
 use obsr_model::types::Arch;
 use obsr_model::xml::WorkerStatus;
@@ -14,6 +14,7 @@ use obsr_model::xml::worker::{
     BuildingWorker, IdleWorker, UnavailableWorker, WorkerBuildAverage, WorkerDaemon,
     WorkerJobCount, WorkerPartition, WorkerQueue,
 };
+use serde::Deserialize;
 
 use crate::{Backend, BackendError};
 
@@ -21,10 +22,11 @@ use crate::{Backend, BackendError};
 pub trait WorkerStatusService: Send + Sync {
     /// Reports active assignments, available workers, and daemon and queue status.
     ///
-    /// Heartbeat presence is best effort: a worker without a heartbeat is
-    /// down unless administratively disabled. Assignments come from PostgreSQL
-    /// and remain visible until they settle or are reclaimed. If the daemon
-    /// snapshot cannot be read, the response still contains an empty partition.
+    /// Heartbeat presence is best effort: a worker without a current heartbeat
+    /// is down unless administratively disabled. Only workers accepting work
+    /// can appear idle. Assignments come from PostgreSQL and remain visible
+    /// until they settle or are reclaimed. If the daemon snapshot cannot be
+    /// read, the response still contains an empty partition.
     ///
     /// # Errors
     ///
@@ -32,24 +34,56 @@ pub trait WorkerStatusService: Send + Sync {
     fn worker_status(&self) -> impl Future<Output = Result<WorkerStatus, BackendError>> + Send;
 }
 
-// Limit concurrent heartbeat reads without serializing Valkey round trips.
-const HEARTBEAT_CONCURRENCY: usize = 32;
+// Bound per-worker Valkey reads while preserving the registry's output order.
+const WORKER_STATUS_CONCURRENCY: usize = 32;
+
+#[derive(Deserialize)]
+struct HeartbeatReadiness {
+    generation: Option<i64>,
+    accepting: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CachedReadiness {
+    accepting: bool,
+}
+
+enum Readiness {
+    Down,
+    NotAccepting,
+    Accepting,
+}
 
 impl WorkerStatusService for Backend {
     async fn worker_status(&self) -> Result<WorkerStatus, BackendError> {
         let redis = self.redis.as_ref();
         let (pg, daemons) = tokio::join!(
             async {
-                let mut conn = self.db.pool().acquire().await.map_err(BuildError::from)?;
-                Ok::<_, BuildError>((
-                    PgWorkers.list(&mut conn).await?,
-                    PgBuildJobs.active_jobs(&mut conn).await?,
-                    PgBuildJobs.scheduled_counts(&mut conn).await?,
-                ))
+                // A re-registration must not pair a new fence with old worker fields.
+                let mut tx = self
+                    .db
+                    .pool()
+                    .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    .await
+                    .map_err(BuildError::from)?;
+                let workers = PgWorkers.list(&mut tx).await?;
+                let generations: HashMap<_, _> = if redis.is_some() && !workers.is_empty() {
+                    component_registrations(&mut tx)
+                        .await?
+                        .into_iter()
+                        .filter_map(|row| Some((row.worker_id, row.generation?)))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+                let active = PgBuildJobs.active_jobs(&mut tx).await?;
+                let waiting = PgBuildJobs.scheduled_counts(&mut tx).await?;
+                tx.commit().await.map_err(BuildError::from)?;
+                Ok::<_, BuildError>((workers, generations, active, waiting))
             },
             daemon_snapshot(redis),
         );
-        let (workers, active, waiting) = pg?;
+        let (workers, generations, active, waiting) = pg?;
 
         let mut busy = HashMap::new();
         for job in &active {
@@ -59,33 +93,44 @@ impl WorkerStatusService for Backend {
         let mut status = WorkerStatus::default();
         let mut workers = pin!(
             stream::iter(workers)
-                .map(|worker| async move {
-                    let online = worker.disabled_at.is_none()
-                        && has_heartbeat(redis, &worker.hello.worker_id).await;
-                    (worker, online)
+                .map(|worker| {
+                    let generation = generations.get(&worker.hello.worker_id).copied();
+                    async move {
+                        let readiness = match redis {
+                            Some(redis) if worker.disabled_at.is_none() => {
+                                readiness(redis, &worker.hello.worker_id, generation).await
+                            }
+                            _ => Readiness::Down,
+                        };
+                        (worker, readiness)
+                    }
                 })
-                .buffered(HEARTBEAT_CONCURRENCY)
+                .buffered(WORKER_STATUS_CONCURRENCY)
         );
-        while let Some((worker, online)) = workers.next().await {
+        while let Some((worker, readiness)) = workers.next().await {
             let hello = worker.hello;
             if worker.disabled_at.is_some() {
                 status.away.push(UnavailableWorker {
                     worker_id: hello.worker_id,
                     host_arch: hello.host_arch,
                 });
-            } else if !online {
-                status.down.push(UnavailableWorker {
-                    worker_id: hello.worker_id,
-                    host_arch: hello.host_arch,
-                });
             } else {
-                let assigned = busy.get(hello.worker_id.as_str()).copied().unwrap_or(0);
-                if assigned < hello.slots {
-                    status.idle.push(IdleWorker {
-                        uri: None,
+                match readiness {
+                    Readiness::Down => status.down.push(UnavailableWorker {
                         worker_id: hello.worker_id,
                         host_arch: hello.host_arch,
-                    });
+                    }),
+                    Readiness::NotAccepting => {}
+                    Readiness::Accepting => {
+                        let assigned = busy.get(hello.worker_id.as_str()).copied().unwrap_or(0);
+                        if assigned < hello.slots {
+                            status.idle.push(IdleWorker {
+                                uri: None,
+                                worker_id: hello.worker_id,
+                                host_arch: hello.host_arch,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -231,12 +276,51 @@ fn perl_number(value: f64) -> String {
     number
 }
 
-async fn has_heartbeat(redis: Option<&Redis>, worker_id: &str) -> bool {
-    match redis {
-        Some(redis) => best_effort(RedisOp::Heartbeat, redis.heartbeat(worker_id).await)
-            .flatten()
-            .is_some(),
-        None => false,
+async fn readiness(redis: &Redis, worker_id: &str, generation: Option<i64>) -> Readiness {
+    let Some(json) = best_effort(RedisOp::Heartbeat, redis.heartbeat(worker_id).await).flatten()
+    else {
+        return Readiness::Down;
+    };
+    let Ok(heartbeat) = serde_json::from_str::<HeartbeatReadiness>(&json) else {
+        return Readiness::Down;
+    };
+    // Neither a cache hit nor a previous registration's heartbeat establishes liveness.
+    if heartbeat.generation.is_some() && heartbeat.generation != generation {
+        return Readiness::Down;
+    }
+
+    let cached = if let Some(generation) = generation {
+        best_effort(
+            RedisOp::GetCache,
+            redis
+                .get_cache(
+                    "worker-availability",
+                    1,
+                    &format!("{worker_id}:{generation}"),
+                )
+                .await,
+        )
+        .flatten()
+        .and_then(|json| serde_json::from_slice::<CachedReadiness>(&json).ok())
+    } else {
+        None
+    };
+    let accepting = cached.map_or_else(
+        || {
+            heartbeat
+                .accepting
+                .unwrap_or(heartbeat.generation.is_none())
+        },
+        |cached| {
+            // During upgrades an old dispatcher can still write an unversioned
+            // heartbeat. Do not let it confirm the new session's positive Ready.
+            cached.accepting && heartbeat.generation.is_some()
+        },
+    );
+    if accepting {
+        Readiness::Accepting
+    } else {
+        Readiness::NotAccepting
     }
 }
 
