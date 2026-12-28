@@ -26,7 +26,12 @@ import {
 import { ThemeMenu } from "../theme/ThemeMenu";
 import { places } from "./places";
 
-const destinations = [places.projects, places.monitor, places.components];
+const destinations = [
+  places.projects,
+  places.search,
+  places.monitor,
+  places.components,
+];
 const adminDestinations = [
   { to: "/admin/configuration", label: "Site Configuration", icon: Settings2 },
   { to: "/admin/workers", label: "Worker Monitor", icon: Workflow },

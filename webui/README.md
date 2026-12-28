@@ -28,6 +28,11 @@ and the OBSR GitHub repository and issue tracker.
 
 ## Browsing projects and builds
 
+Open **Search** from the top navigation (inside **Menu** on narrow screens)
+to find visible projects or packages by name. Switch between **Projects**
+and **Packages** and open a result to see its details. Shared links preserve
+the search term, category, and page; results depend on the viewer's access.
+
 **Show all projects** remembers your choice in this browser. Open
 `/project?all=true` or `/project?all=false` to override it for a visit.
 Opening a shared link does not change the saved preference.

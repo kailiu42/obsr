@@ -38,6 +38,7 @@ test("shows the desktop sidebar and remembers that it was collapsed after a relo
   const expand = page.getByRole("button", { name: "Expand sidebar" });
   await expect(site.getByRole("list").getByRole("link")).toHaveText([
     "Projects",
+    "Search",
     "Monitor",
     "Components",
   ]);
