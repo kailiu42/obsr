@@ -117,7 +117,7 @@ impl Browser {
         Self::login_as(run, USER, "OBSR_ALICE_PASSWORD").await
     }
 
-    async fn login_as(run: &Run, user: &str, credential: &str) -> Result<Self> {
+    pub(super) async fn login_as(run: &Run, user: &str, credential: &str) -> Result<Self> {
         let api = crate::http::credential_url(&run.api)?;
         let domain = api
             .host_str()
@@ -252,12 +252,15 @@ impl Browser {
     }
 
     pub(in crate::e2e) fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.client
-            .request(
-                method,
-                format!("{}{path}", self.ui.as_str().trim_end_matches('/')),
-            )
+        self.unauthenticated_request(method, path)
             .header(header::COOKIE, &self.cookie)
+    }
+
+    pub(super) fn unauthenticated_request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client.request(
+            method,
+            format!("{}{path}", self.ui.as_str().trim_end_matches('/')),
+        )
     }
 
     fn post(&self, path: &str) -> RequestBuilder {
