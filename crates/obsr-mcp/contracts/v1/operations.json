@@ -272,10 +272,12 @@
   "web_queries": {
     "api/client.ts GET sessionPath": ["GET /ui-api/v1/session"],
     "api/queries/assignments.ts GET flagsPath": ["GET /ui-api/v1/projects/{project}/flags"],
+    "api/queries/assignments.ts GET packageFlagsPath": ["GET /ui-api/v1/projects/{project}/packages/{package}/flags"],
     "api/queries/assignments.ts GET packageRolesPath": ["GET /ui-api/v1/projects/{project}/packages/{package}/roles"],
     "api/queries/assignments.ts GET projectMetaPath": ["GET /ui-api/v1/projects/{project}/meta"],
     "api/queries/assignments.ts GET projectRolesPath": ["GET /ui-api/v1/projects/{project}/roles"],
     "api/queries/assignments.ts PUT flagsPath": ["PUT /ui-api/v1/projects/{project}/flags"],
+    "api/queries/assignments.ts PUT packageFlagsPath": ["PUT /ui-api/v1/projects/{project}/packages/{package}/flags"],
     "api/queries/assignments.ts PUT packageRolesPath": ["PUT /ui-api/v1/projects/{project}/packages/{package}/roles"],
     "api/queries/assignments.ts PUT projectRolesPath": ["PUT /ui-api/v1/projects/{project}/roles"],
     "api/queries/binaries.ts GET `${binariesPath}/{filename}`": ["GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries/{filename}"],
