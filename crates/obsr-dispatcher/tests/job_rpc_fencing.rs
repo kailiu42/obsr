@@ -14,8 +14,8 @@ use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::worker::v1::session_response::Message;
 use obsr_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, CommitResultStatus,
-    ProjectCertificateGetRequest, ProjectCertificateGetResponse, ResolveInputsRequest,
-    ResolveInputsResponse, StreamLogRequest,
+    ProjectCertificateGetRequest, ProjectCertificateGetResponse, ProjectPublicKeyGetRequest,
+    ProjectPublicKeyGetResponse, ResolveInputsRequest, ResolveInputsResponse, StreamLogRequest,
 };
 use tonic::{Code, Request, Response, Status};
 
@@ -66,6 +66,23 @@ async fn project_certificate(
         .certificates()
         .get(request(
             ProjectCertificateGetRequest {
+                job_id: job.job_id,
+                attempt: job.attempt,
+            },
+            token,
+        ))
+        .await
+}
+
+async fn project_public_key(
+    replica: &Replica,
+    job: &AssignJob,
+    token: &str,
+) -> Result<Response<ProjectPublicKeyGetResponse>, Status> {
+    replica
+        .project_public_key()
+        .get(request(
+            ProjectPublicKeyGetRequest {
                 job_id: job.job_id,
                 attempt: job.attempt,
             },
@@ -135,6 +152,10 @@ async fn reaping_fences_all_live_rpcs_before_redispatch() {
         .await
         .expect_err("a reaped attempt must not resolve the project certificate");
     assert_eq!(certificate.code(), Code::FailedPrecondition);
+    let key = project_public_key(&replica, &job, token)
+        .await
+        .expect_err("a reaped attempt must not resolve the project public key");
+    assert_eq!(key.code(), Code::FailedPrecondition);
     let upload = begin_upload(&replica, &job, token)
         .await
         .expect_err("a reaped attempt must not begin an upload");
@@ -159,6 +180,11 @@ async fn reaping_fences_all_live_rpcs_before_redispatch() {
     let stale = project_certificate(&replica, &job, token)
         .await
         .expect_err("a superseded attempt must not resolve the project certificate");
+    assert_eq!(stale.code(), Code::FailedPrecondition);
+    assert_eq!(stale.message(), "job attempt is no longer current");
+    let stale = project_public_key(&replica, &job, token)
+        .await
+        .expect_err("a superseded attempt must not resolve the project public key");
     assert_eq!(stale.code(), Code::FailedPrecondition);
     assert_eq!(stale.message(), "job attempt is no longer current");
 
@@ -201,6 +227,10 @@ async fn resuming_fences_the_old_lease_but_accepts_the_replacement() -> anyhow::
         .await
         .expect_err("the superseded lease must not resolve the project certificate");
     assert_eq!(certificate.code(), Code::FailedPrecondition);
+    let key = project_public_key(&first, &job, &job.capability_token)
+        .await
+        .expect_err("the superseded lease must not resolve the project public key");
+    assert_eq!(key.code(), Code::FailedPrecondition);
 
     begin_upload(&second, &job, &replacement.capability_token)
         .await
@@ -213,6 +243,10 @@ async fn resuming_fences_the_old_lease_but_accepts_the_replacement() -> anyhow::
         .expect_err(
             "the replacement lease reaches the certificate lookup, but no key is installed",
         );
+    assert_eq!(missing.code(), Code::NotFound);
+    let missing = project_public_key(&second, &job, &replacement.capability_token)
+        .await
+        .expect_err("the replacement lease reaches the empty public key lookup");
     assert_eq!(missing.code(), Code::NotFound);
 
     drop((successor, worker, first, second));
@@ -239,11 +273,19 @@ async fn kill_allows_log_upload_and_the_failed_result_can_be_retried() -> anyhow
     begin_upload(&replica, &job, &job.capability_token)
         .await
         .expect("the cancelled worker may upload its final logfile");
+    let missing = project_public_key(&replica, &job, &job.capability_token)
+        .await
+        .expect_err("the cancelled but live lease reaches the empty public key lookup");
+    assert_eq!(missing.code(), Code::NotFound);
 
     let result = commit(&replica, &job)
         .await
         .expect("the cancelled worker may publish a failed result");
     assert_eq!(result.status, CommitResultStatus::Accepted as i32);
+    let key = project_public_key(&replica, &job, &job.capability_token)
+        .await
+        .expect_err("a completed attempt must not resolve the project public key");
+    assert_eq!(key.code(), Code::FailedPrecondition);
     let retry = commit(&replica, &job)
         .await
         .expect("an identical commit may retry after the job loses its lease");

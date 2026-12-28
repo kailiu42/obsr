@@ -342,6 +342,29 @@ validity period, or does not match the key. The dispatcher never tries another
 key after selecting an effective key and does not cache the result across
 calls.
 
+### Project public key
+
+`obsr.worker.v1.ProjectPublicKey/Get` is an independent unary RPC on the same
+TLS listener as `WorkerGateway`. It takes only `job_id` and `attempt` and
+requires the same credentials and live-lease checks as `ResolveInputs`.
+It does not change session revision negotiation. Dispatchers without this
+RPC return `UNIMPLEMENTED`; workers that do not need the key need not call it.
+
+The dispatcher resolves the durable job's build target project, not the source
+project. It selects the effective signing key from the target, its nearest
+ancestor with an active key, or the global key. It validates the selected
+certificate and encodes it anew as one OpenPGP `PUBLIC KEY BLOCK` in
+`public_key_armored`. Both the stored armor and returned bytes are limited to
+`obsr_proto::MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES` (65,536 bytes).
+
+`NOT_FOUND` means there is no effective key. `INTERNAL` means the selected
+key is expired or revoked, its fingerprint does not match the stored
+fingerprint, its self-signatures or bindings are invalid, or its armor is
+malformed, contains mixed or trailing data, or exceeds the limit. A database
+failure returns `UNAVAILABLE`. The dispatcher
+does not fall back after selecting a key, cache the result across calls, or
+require or generate an X.509 certificate or invoke pesign.
+
 ## Authentication and fencing
 
 Use TLS with server identity verification; deployments may also require mTLS.
@@ -358,11 +381,11 @@ attempt. A valid signed capability proves scope and the claimed tuple,
 **not** that the tuple is still current. Use authoritative lease state for
 fencing on every dispatcher replica:
 
-- `ResolveInputs`, `ProjectCertificate/Get`, `BeginUpload`, and the opening of
-  `StreamLog` require the current attempt to be dispatched or building, with a
-  lease generation matching the capability. A cancellation request does not by
-  itself end this lease; `KILL` and `BADHOST` still allow `BeginUpload` to stage
-  the log.
+- `ResolveInputs`, `ProjectCertificate/Get`, `ProjectPublicKey/Get`,
+  `BeginUpload`, and the opening of `StreamLog` require the current attempt to
+  be dispatched or building, with a lease generation matching the capability.
+  A cancellation request does not by itself end this lease; `KILL` and
+  `BADHOST` still allow `BeginUpload` to stage the log.
 - `StreamLog` checks lease state at stream start, not on every chunk. Before
   accepting each chunk, it checks capability expiry with the same clock-skew
   tolerance as initial verification. If the capability has expired, the

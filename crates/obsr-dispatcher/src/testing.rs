@@ -31,6 +31,7 @@ use obsr_model::types::{
 use obsr_proto::MAX_MESSAGE_BYTES;
 use obsr_proto::capability::CAPABILITY_METADATA_KEY;
 use obsr_proto::worker::v1::project_certificate_client::ProjectCertificateClient;
+use obsr_proto::worker::v1::project_public_key_client::ProjectPublicKeyClient;
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use obsr_proto::worker::v1::{
     Hardware, Hello, SessionRequest, SessionResponse, session_request, session_response,
@@ -537,6 +538,11 @@ impl Loopback {
     /// Opens a project certificate client on the same worker channel.
     pub fn certificates(&self) -> ProjectCertificateClient<Channel> {
         ProjectCertificateClient::new(self.channel.clone())
+    }
+
+    /// Opens a project public key client on the same worker channel.
+    pub fn project_public_key(&self) -> ProjectPublicKeyClient<Channel> {
+        ProjectPublicKeyClient::new(self.channel.clone())
     }
 }
 

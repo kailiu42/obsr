@@ -32,6 +32,23 @@ message ProjectCertificateGetResponse {
   bytes certificate_pem = 1;
 }
 
+// Optional, independent worker RPC using the same authentication and live
+// attempt fencing as ResolveInputs. It does not change session negotiation.
+// buf:lint:ignore SERVICE_SUFFIX
+service ProjectPublicKey {
+  rpc Get(ProjectPublicKeyGetRequest) returns (ProjectPublicKeyGetResponse);
+}
+
+message ProjectPublicKeyGetRequest {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+}
+
+message ProjectPublicKeyGetResponse {
+  // One OpenPGP PUBLIC KEY BLOCK in ASCII armor, at most 65,536 bytes.
+  bytes public_key_armored = 1;
+}
+
 // Every chunk on the stream must refer to the same job and attempt.
 message StreamLogRequest {
   uint64 job_id = 1;

@@ -18,6 +18,7 @@ mod maintenance;
 pub mod matching;
 mod pesign;
 mod project_certificate;
+mod project_public_key;
 pub mod reaper;
 mod reservations;
 pub mod server;
