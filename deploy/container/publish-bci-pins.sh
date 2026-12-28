@@ -5,13 +5,16 @@ path=deploy/container/Containerfile
 branch=automation/bci-pins
 ref=refs/heads/$branch
 title='container: refresh SUSE BCI image pins'
-bot="${APP_SLUG:?Expected the GitHub App slug}[bot]"
+slug=${APP_SLUG:?Expected the GitHub App slug}
+bot="${slug}[bot]"
 repo=${GITHUB_REPOSITORY:?Expected the GitHub repository}
 
 prs=$(gh pr list --repo "$repo" --head "$branch" --base main \
   --state open --json author,isCrossRepository --limit 2)
-if ! jq -e --arg bot "$bot" \
-    'length == 0 or (length == 1 and (.[0] | .author.login == $bot and (.isCrossRepository | not)))' \
+if ! jq -e --arg login "app/$slug" '
+    length == 0 or (length == 1 and (.[0] |
+      .author.is_bot == true and .author.login == $login and .isCrossRepository == false))
+    ' \
     <<< "$prs" >/dev/null; then
   echo '::error::BCI update branch already has a pull request not owned by this App.' >&2
   exit 1

@@ -29,6 +29,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash deploy/container/bci-pins-test.sh
+      - run: bash deploy/container/publish-bci-pins-test.sh
       - run: bash deploy/container/bci-pins.sh labels
       - run: bash deploy/container/rpm-pins-test.sh
       - run: bash deploy/container/rpm-pins.sh list
