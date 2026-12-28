@@ -159,16 +159,21 @@ export function BuildLogBadge({
       />
     );
   }
+  const targetLabel = `${repository} / ${arch}`;
   return (
     <Link
       className="build-status-link"
       to="/package/live_build_log/$project/$package/$repository/$arch"
       params={{ project, package: row.package, repository, arch }}
-      aria-label={`${code}: ${row.package} ${repository} ${arch} build log`}
+      aria-label={
+        showTarget
+          ? `${code} ${targetLabel}: ${row.package} build log`
+          : `${code}: ${row.package} ${repository} ${arch} build log`
+      }
       aria-description={getBuildStatus(code).description}
     >
       <BuildStatusBadge code={code} />
-      {showTarget && ` ${repository} / ${arch}`}
+      {showTarget && ` ${targetLabel}`}
     </Link>
   );
 }
