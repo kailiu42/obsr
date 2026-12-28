@@ -32,11 +32,12 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
     };
     let check_error = |error| wc_error(error, "add", "add");
     for path in &args.paths {
-        if path.to_str().is_some_and(is_url) {
+        let exists = path.try_exists()?;
+        if !exists && path.to_str().is_some_and(is_url) {
             return Err(failure("Adding source URLs is not supported yet."));
         }
         reject_git(path, "add", "add")?;
-        if !path.try_exists()? {
+        if !exists {
             return Err(failure(format!("file '{}' does not exist", path.display())));
         }
         let parent = parent_path(path);
@@ -121,8 +122,13 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
 }
 
 fn is_url(path: &str) -> bool {
+    if let Some(scp) = path.strip_prefix("git@") {
+        return scp.split_once(':').is_some_and(|(host, repo)| {
+            !host.is_empty() && !host.contains('/') && !repo.is_empty()
+        });
+    }
     path.ends_with(".git")
-        || ["git://", "git@", "https://", "http://", "ftp://"]
+        || ["git://", "https://", "http://", "ftp://"]
             .iter()
             .any(|prefix| path.starts_with(prefix))
 }
