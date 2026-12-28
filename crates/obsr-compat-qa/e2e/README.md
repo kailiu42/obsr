@@ -21,6 +21,126 @@ they use the same `obsr-dev` cluster name and `deploy/kind/.state` directory.
 
 ## Run from the repository root
 
+### Worker drain and `/build/_workerstatus` (OBSR-641)
+
+Run on a disposable Linux x86_64 host with Docker (or the kind Podman
+provider), kind, kubectl, Helm, Rust, curl, jq, OpenSSL, RPM tooling, and
+loopback resolution for `api`, `build`, `id`, `storage`, `download`, and
+`worker` under `obsr.localhost`. Reserve the stock kind ports and `obsr-dev`
+for this run. Do not run the quickstart or another kind QA harness concurrently.
+The launcher refuses existing kind state or an existing `obsr-dev` and does
+not use the operator's Kubernetes context.
+
+```sh
+# Offline XML oracle and regression checks:
+cargo fmt --all -- --check
+cargo clippy --locked -p obsr-compat-qa --all-targets -- -D warnings
+cargo test --locked -p obsr-compat-qa --test worker_drain
+cargo test --locked -p obsr-backend --test facade worker_status
+cargo test --locked -p obsr-worker --test worker_tls
+
+# Opt-in: real PostgreSQL, Valkey, API, two dispatchers, and one two-slot worker.
+bash crates/obsr-compat-qa/e2e/worker-drain.sh
+```
+
+Use `current-wire` or `current-process` to isolate one half of a failed run
+in its own fresh cluster; neither replaces the default matrix.
+
+The default live run drives the two dispatcher replicas with an independent
+wire client **before** starting the Podman worker. The wire cases can control
+what the server observes: `Ready(0)` followed by a confirmed renewal, immediate
+disconnect, a final withdrawal frame never sent, and a replica loss that
+leaves heartbeat expiry to Valkey. The generation cases distinguish stale
+heartbeat data from a new connection's own readiness. The persisted attempt,
+not silence on the stream, is the evidence against a new claim. XML is fetched
+from `/build/_workerstatus`, not `osc workerinfo`. An independent gRPC client
+is generated from the wire schema and stages the result log over HTTPS.
+PostgreSQL observations are read-only fixture evidence for the fencing
+boundary and leases/attempts, not a substitute for XML. The status
+oracle counts building and idle *entries* (not unique workers) and rejects any
+target idle entry in every sampled post-fence frame.
+
+The real-worker cases use a held RPM build to distinguish draining from a
+premature exit. They check the committed result and RPM, exit status/reason,
+and capacity behavior after process replacement. All controls, including
+worker disable via `obsr-admin worker disable` / `enable`, short-lived worker
+tokens, and the disposable slot directory fault, are scoped to the owned kind
+cluster. `OBSR_DRAIN_BASE_ARCHIVE` may
+point to an existing, verified RPM build-root archive instead of fetching the
+fixture inputs again.
+
+The launcher prints a private report directory under
+`target/compat/worker-drain/` (`OBSR_E2E_WORK` can override the parent). Keep
+`revisions.txt`, `images.txt`, `commands.txt`, `tests.log`, the labelled XML
+frames, job/attempt/exit evidence, and the relevant redacted pod logs. For a
+failure, find the first missing boundary, compare the corresponding XML and
+job/attempt records, and cross-reference the two dispatcher pods and the
+worker container's previous state. A failed setup, port-forward, fixture
+import, or build is not evidence that a regression was reproduced. Do not
+share kubeconfig, credentials, tokens, raw Secret output, or unreviewed logs.
+
+To compare the fixes with their respective shipped predecessors, run each
+command in sequence (each creates and removes its own cluster and database):
+
+```sh
+bash crates/obsr-compat-qa/e2e/worker-drain.sh pre-withdrawal  # before the first commit of PR #590
+bash crates/obsr-compat-qa/e2e/worker-drain.sh pre-disconnect  # before the second commit of PR #590
+bash crates/obsr-compat-qa/e2e/worker-drain.sh pre-exit        # parent of PR #585
+bash crates/obsr-compat-qa/e2e/worker-drain.sh                 # current
+```
+
+The predecessor commands intentionally run the *same assertions* and should
+return nonzero **at the tested contract**, not at setup. For pre-withdrawal,
+look for idle after the ordered `Ready(0)`/renewal fence while the existing
+attempt is still building. For pre-disconnect, look for idle persisting after
+the stream has closed, before the last heartbeat expires. For pre-exit, look
+for a successful final report followed by the bounded wait expiring without a
+clean drain exit. The current run must pass all three, and the ordinary XML
+replay must catch a transient idle on a later heartbeat. Record the revision,
+exact command, first assertion failure, and corresponding current evidence.
+
+#### Post-merge single-worker Staging check
+
+This is a separate, authorized maintenance-window check, not part of the
+disposable kind run. Use one designated worker, a real RPM workload for its
+pool/architecture, and no other matching capacity for the probe. Use the
+normal authentication path for reads; never include credentials in captures.
+Record times in UTC or with an explicit offset, the deployed revision, and
+the correlation identifiers (worker, project/repository/architecture/package,
+job, attempt and lease renewal events).
+
+1. **Record the effective policy and the initial process.** For systemd use
+   `systemctl show obsr-worker -p Restart -p RestartUSec -p MainPID -p ExecMainStatus -p NRestarts`
+   and `journalctl -u obsr-worker`; verify any effective drop-ins. For a Pod use
+   `kubectl -n <namespace> get pod <worker-pod> -o json` and select
+   `.metadata.uid`, `.spec.restartPolicy`, and the `worker` container's
+   `containerID`, `restartCount`, `state`, and `lastState` (do not export the
+   whole Pod object). Retain the relevant `kubectl logs -c worker --previous`.
+2. **Observe the authorized drain and recovery.** Start a real RPM build,
+   correlate its attempt and one free slot in authenticated
+   `GET /build/_workerstatus`, then sample the endpoint and lease events across
+   the drain. After server-side withdrawal, require no idle for that worker,
+   the existing building to remain visible while it works, and the original
+   attempt to settle once with the expected result. For an authorized
+   host-failure event, require the expected reason and nonzero exit, not a
+   signal or probe restart; verify the replacement PID (or Pod UID/container
+   ID), successful scratch recovery, and positive Ready before capacity
+   returns. Queue the next real RPM, verify its lease was granted to the
+   replacement after Ready, and verify its successful result and RPM.
+3. **Run the administrative-disable control.** With a new in-flight build,
+   use the approved admin procedure to disable the designated worker. Require
+   a normal drain exit (`0`), retention of the in-flight terminal result, and
+   no new claim or idle even if the effective policy restarts it. Confirm the
+   registered worker appears `away`. Restore the previous administrative
+   setting only as authorized and record that restoration.
+
+Use bounded observation windows that cover the configured heartbeat TTL,
+lease, restart policy, and approved build budget. A network partition may
+converge at disconnect detection or TTL expiry; it does not imply immediate
+global agreement. Record **not run** for any unavailable or unauthorized
+check, including a host fault that did not occur. Do not inject failure in
+shared Staging or use a temporary PR as a gate.
+
 ### MCP acceptance
 
 Use an isolated x86-64 Linux runner with Docker or Podman, a free `obsr-dev`
