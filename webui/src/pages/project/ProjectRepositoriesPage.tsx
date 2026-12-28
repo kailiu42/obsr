@@ -261,8 +261,7 @@ function ProjectRepositories({ project }: { project: string }) {
         refreshPermissions={async () => {
           const latest = await source.refetch();
           return latest.isSuccess
-            ? latest.data.permissions.edit_meta &&
-                latest.data.repositories.some(({ archs }) => archs.length > 0)
+            ? latest.data.permissions.edit_meta
             : undefined;
         }}
       />

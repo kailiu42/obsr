@@ -25,10 +25,18 @@ type Props = {
   pkg?: string;
   kind: "meta" | "prjconf" | "yocto";
   canEdit: boolean;
+  showProjectFlags?: boolean;
   rev?: string;
 };
 
-function SourceDocumentPage({ project, pkg, kind, canEdit, rev }: Props) {
+function SourceDocumentPage({
+  project,
+  pkg,
+  kind,
+  canEdit,
+  showProjectFlags,
+  rev,
+}: Props) {
   const source = useSuspenseQuery(documentOptions(project, pkg, kind, rev));
   const save = useSaveDocument(project, pkg, kind);
   const labelId = useId();
@@ -101,6 +109,23 @@ function SourceDocumentPage({ project, pkg, kind, canEdit, rev }: Props) {
           </div>
         )}
       </div>
+      {showProjectFlags && (
+        <div className="tw:grid tw:justify-items-start tw:gap-1">
+          <p className="tw:m-0">
+            <Link
+              className="body-link"
+              to="/repositories/$project"
+              params={{ project }}
+              hash="flags"
+            >
+              Project Flags
+            </Link>
+          </p>
+          <p className="core-muted tw:m-0">
+            Manage Build, Publish, Use for build, and Debuginfo rules.
+          </p>
+        </div>
+      )}
       {yocto &&
         (rev !== undefined ? (
           <p className="core-muted tw:m-0">Revision {rev}</p>
@@ -249,6 +274,7 @@ export function ProjectConfigPage() {
       key={project}
       project={project}
       kind="prjconf"
+      showProjectFlags={!isLayerProject(role?.role)}
       canEdit={data.permissions.edit_prjconf && !isLayerProject(role?.role)}
     />
   );

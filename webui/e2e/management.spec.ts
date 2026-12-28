@@ -105,9 +105,7 @@ test("updates target flags without rewriting broader rules", async ({
     "Debuginfo",
   ]);
   const target = matrix.getByRole("row", { name: /standard \/ x86_64/ });
-  await expect(
-    target.getByRole("cell", { name: "Disabled", exact: true }),
-  ).toBeVisible();
+  await expect(target.getByRole("cell").first()).toContainText("Disabled");
 
   await page.getByRole("button", { name: "Edit flags" }).press("Enter");
   const build = matrix.getByLabel("Build for standard / x86_64", {
@@ -125,7 +123,7 @@ test("updates target flags without rewriting broader rules", async ({
   await page.getByRole("button", { name: "Save flags" }).click();
 
   await expect(page.getByText("Flags saved")).toBeVisible();
-  await expect(target.getByRole("cell").first()).toHaveText(
+  await expect(target.getByRole("cell").first()).toContainText(
     "Inherit (enabled)",
   );
   await expect(page.getByRole("button", { name: "Edit flags" })).toBeFocused();
@@ -159,6 +157,53 @@ test("updates target flags without rewriting broader rules", async ({
   ]);
 });
 
+test("edits project-wide, repository and architecture rules without replacing target rules", async ({
+  page,
+}) => {
+  const state = await mockFlags(page, [...broadRules, targetRule]);
+  await page.goto("/repositories/Factory#flags");
+  await expect(
+    page.getByRole("heading", { name: "Project Flags" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Edit flags" }).press("Enter");
+  const all = page.getByRole("combobox", {
+    name: "Build for All",
+    exact: true,
+  });
+  const repository = page.getByRole("combobox", {
+    name: "Build for Repository standard",
+    exact: true,
+  });
+  const architecture = page.getByRole("combobox", {
+    name: "Build for Architecture x86_64",
+    exact: true,
+  });
+  await expect(all).toHaveValue("disable");
+  await expect(repository).toHaveValue("enable");
+  await expect(architecture).toHaveValue("disable");
+  await all.selectOption("enable");
+  await repository.selectOption("disable");
+  await architecture.selectOption("inherit");
+  await page.getByRole("button", { name: "Save flags" }).press("Enter");
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  expect(state.writes).toHaveLength(1);
+  const saved = state.writes[0];
+  expect(saved?.etag).toBe('"projection-1"');
+  expect(saved?.body.flags).toHaveLength(3);
+  expect(saved?.body.flags).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ ...broadRules[0], state: "enable" }),
+      expect.objectContaining({ ...broadRules[2], state: "disable" }),
+      targetRule,
+    ]),
+  );
+  await page.reload();
+  await page.getByRole("button", { name: "Edit flags" }).press("Enter");
+  await expect(all).toHaveValue("enable");
+  await expect(repository).toHaveValue("disable");
+  await expect(architecture).toHaveValue("inherit");
+});
+
 test("the first maintenance build rule leaves the other architecture disabled and editable", async ({
   page,
 }) => {
@@ -169,8 +214,8 @@ test("the first maintenance build rule leaves the other architecture disabled an
       .getByRole("row", { name: new RegExp(`^standard / ${arch}`) })
       .getByRole("cell")
       .first();
-  await expect(buildCell("x86_64")).toHaveText("Inherit (disabled)");
-  await expect(buildCell("aarch64")).toHaveText("Inherit (disabled)");
+  await expect(buildCell("x86_64")).toContainText("Inherit (disabled)");
+  await expect(buildCell("aarch64")).toContainText("Inherit (disabled)");
   const edit = page.getByRole("button", { name: "Edit flags" });
   const save = page.getByRole("button", { name: "Save flags" });
   const chooseBuild = (arch: string) =>
@@ -202,8 +247,8 @@ test("the first maintenance build rule leaves the other architecture disabled an
     },
   });
   await page.reload();
-  await expect(buildCell("x86_64")).toHaveText("Disabled");
-  await expect(buildCell("aarch64")).toHaveText("Enabled");
+  await expect(buildCell("x86_64")).toContainText(/^Disabled/);
+  await expect(buildCell("aarch64")).toContainText(/^Enabled/);
 });
 
 test("removing the last maintenance build rule leaves the other architecture enabled", async ({
@@ -214,7 +259,9 @@ test("removing the last maintenance build rule leaves the other architecture ena
   await page.goto("/repositories/Factory");
   const target = page.getByRole("row", { name: /^standard \/ x86_64/ });
   const other = page.getByRole("row", { name: /^standard \/ aarch64/ });
-  await expect(other.getByRole("cell").first()).toHaveText("Inherit (enabled)");
+  await expect(other.getByRole("cell").first()).toContainText(
+    "Inherit (enabled)",
+  );
   await page.getByRole("button", { name: "Edit flags" }).click();
   const build = page.getByLabel("Build for standard / x86_64", { exact: true });
   await expect(
@@ -234,10 +281,10 @@ test("removing the last maintenance build rule leaves the other architecture ena
       },
     },
   ]);
-  await expect(target.getByRole("cell").first()).toHaveText(
+  await expect(target.getByRole("cell").first()).toContainText(
     "Inherit (disabled)",
   );
-  await expect(other.getByRole("cell").first()).toHaveText("Enabled");
+  await expect(other.getByRole("cell").first()).toContainText(/^Enabled/);
 });
 
 for (const etag of ['"stale"', 'W/"projection-1"']) {
@@ -270,7 +317,7 @@ for (const etag of ['"stale"', 'W/"projection-1"']) {
         .getByRole("row", { name: /^standard \/ x86_64/ })
         .getByRole("cell")
         .first(),
-    ).toHaveText("Inherit (disabled)");
+    ).toContainText("Inherit (disabled)");
   });
 }
 
@@ -521,7 +568,7 @@ test("requires a fresh flags version after a 428, even if the draft is cancelled
       .getByRole("row", { name: /^standard \/ x86_64/ })
       .getByRole("cell")
       .first(),
-  ).toHaveText("Inherit (enabled)");
+  ).toContainText("Inherit (enabled)");
   expect(attempts).toBe(1);
 });
 

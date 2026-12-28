@@ -7,10 +7,10 @@ import { api, sessionOptions, type Schema, unwrap } from "../client";
 import { keys } from "../keys";
 import { ProblemError } from "../problem";
 
-type BuildRules = Schema["BuildRules"];
 type RoleBindings = Schema["RoleBindings"];
 
-export type ProjectFlags = BuildRules & {
+export type PackageFlags = Schema["BuildRules"];
+export type ProjectFlags = Schema["BuildRules"] & {
   maintenanceRelease: boolean;
   targets: { repository: string; arch: string }[];
 };
@@ -19,6 +19,8 @@ export type AssignmentWrite<T> = { body: T; etag: string };
 type WriteHeaders = { "If-Match": string; "X-CSRF-Token": string };
 
 const flagsPath = "/ui-api/v1/projects/{project}/flags";
+const packageFlagsPath =
+  "/ui-api/v1/projects/{project}/packages/{package}/flags";
 const projectMetaPath = "/ui-api/v1/projects/{project}/meta";
 const projectRolesPath = "/ui-api/v1/projects/{project}/roles";
 const packageRolesPath =
@@ -93,6 +95,22 @@ export function flagsOptions(project: string) {
   });
 }
 
+export function packageFlagsOptions(project: string, packageName: string) {
+  return queryOptions({
+    queryKey: keys.packageFlags(project, packageName),
+    async queryFn({ signal }) {
+      return readAssignment<PackageFlags>(
+        await api.GET(packageFlagsPath, {
+          params: { path: { project, package: packageName } },
+          signal,
+        }),
+      );
+    },
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
 export function rolesOptions(project: string, pkg?: string) {
   return queryOptions({
     queryKey: keys.roles(project, pkg),
@@ -125,8 +143,12 @@ export async function invalidateAssignments(
     except !== "roles" &&
       client.invalidateQueries({ queryKey: keys.roles(project, pkg) }),
     except !== "flags" &&
-      pkg === undefined &&
-      client.invalidateQueries({ queryKey: keys.flags(project) }),
+      client.invalidateQueries({
+        queryKey:
+          pkg === undefined
+            ? keys.flags(project)
+            : keys.packageFlags(project, pkg),
+      }),
   ]);
 }
 
@@ -169,7 +191,13 @@ function useReplaceAssignment<T>(
         }),
         invalidateAssignments(client, project, pkg, section),
         section === "flags"
-          ? client.invalidateQueries({ queryKey: keys.results(project) })
+          ? client.invalidateQueries({
+              queryKey: keys.results(project),
+              predicate: ({ queryKey: [, , , , resultPackage] }) =>
+                pkg === undefined ||
+                resultPackage === undefined ||
+                resultPackage === pkg,
+            })
           : undefined,
       ]);
     },
@@ -193,6 +221,22 @@ export function useReplaceFlags(project: string) {
       // unchanged in the version identified by the write response.
       return { etag: saved.etag, body: { ...body, ...saved.body } };
     },
+  );
+}
+
+export function useReplacePackageFlags(project: string, packageName: string) {
+  return useReplaceAssignment<PackageFlags>(
+    project,
+    packageName,
+    "flags",
+    keys.packageFlags(project, packageName),
+    async (body, header) =>
+      readAssignment(
+        await api.PUT(packageFlagsPath, {
+          params: { path: { project, package: packageName }, header },
+          body,
+        }),
+      ),
   );
 }
 

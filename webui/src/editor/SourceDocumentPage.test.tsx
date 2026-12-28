@@ -179,6 +179,7 @@ test.each([
       keys.package("Factory", "hello"),
       keys.scmsync("Factory", "hello"),
       keys.roles("Factory", "hello"),
+      keys.packageFlags("Factory", "hello"),
     ],
   },
 ])(

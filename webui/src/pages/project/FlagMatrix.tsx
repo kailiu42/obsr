@@ -1,8 +1,16 @@
 import { useQuery } from "@tanstack/react-query";
-import { useId } from "react";
+import { useLocation } from "@tanstack/react-router";
+import { useEffect, useId, useRef } from "react";
 import type { Schema } from "../../api/client";
-import { flagsOptions, useReplaceFlags } from "../../api/queries/assignments";
+import {
+  flagsOptions,
+  packageFlagsOptions,
+  type ProjectFlags,
+  useReplaceFlags,
+  useReplacePackageFlags,
+} from "../../api/queries/assignments";
 import { AssignmentEditor } from "../../components/AssignmentEditor";
+import { Button } from "../../components/ui/button";
 import {
   TableBody,
   TableCaption,
@@ -11,7 +19,7 @@ import {
   TableHeader,
   TableRow,
 } from "../../components/ui/table";
-import { flagCells, type FlagChoice, setFlagCell } from "./flagRules";
+import { flagCells, type FlagChoice, setFlagRule } from "./flagRules";
 
 const columns = [
   ["build", "Build"],
@@ -20,157 +28,341 @@ const columns = [
   ["debuginfo", "Debuginfo"],
 ] as const;
 
+const labels = { inherit: "Inherit", enable: "Enabled", disable: "Disabled" };
+
 type Props = {
   project: string;
+  packageName?: string;
   repositories: Schema["ProjectRepository"][];
   mayEdit: boolean;
   refreshPermissions: () => Promise<boolean | undefined>;
 };
 
-export function FlagMatrix({
+type Scope = { repository?: string | null; arch?: string | null };
+
+function scopeLabel({ repository, arch }: Scope) {
+  if (repository != null && arch != null) return `${repository} / ${arch}`;
+  if (repository != null) return `Repository ${repository}`;
+  if (arch != null) return `Architecture ${arch}`;
+  return "All";
+}
+
+function wideScopes(
+  repositories: Props["repositories"],
+  targets: ProjectFlags["targets"],
+  rules: ProjectFlags["flags"],
+): Scope[] {
+  const repos = new Set(repositories.map(({ name }) => name));
+  const archs = new Set<string>();
+  for (const { repository, arch } of targets) {
+    repos.add(repository);
+    archs.add(arch);
+  }
+  for (const { repository, arch } of rules) {
+    if (repository != null && arch == null) repos.add(repository);
+    if (arch != null && repository == null) archs.add(arch);
+  }
+  return [
+    {},
+    ...Array.from(repos, (repository) => ({ repository })),
+    ...Array.from(archs, (arch) => ({ arch })),
+  ];
+}
+
+const scopeKey = ({ repository, arch }: Scope) =>
+  JSON.stringify([repository ?? null, arch ?? null]);
+
+function FlagTables({
+  repositories,
+  settings,
+  savedRules,
+  fallback,
+  update,
+}: {
+  repositories: Props["repositories"];
+  settings: ProjectFlags;
+  savedRules: ProjectFlags["flags"];
+  fallback?: ProjectFlags;
+  update?: (change: (body: ProjectFlags) => ProjectFlags) => void;
+}) {
+  const helpId = useId();
+  const cell = flagCells(settings, fallback);
+  const level = fallback ? "Package" : "Project";
+  const wide = wideScopes(repositories, settings.targets, savedRules);
+  const targets = new Map(
+    settings.targets.map((target) => [scopeKey(target), target]),
+  );
+  const exact: Scope[] = [...targets.values()];
+  const otherTargets = new Set<string>();
+  for (const rule of savedRules) {
+    if (rule.repository == null || rule.arch == null) continue;
+    const key = scopeKey(rule);
+    if (targets.has(key) || otherTargets.has(key)) continue;
+    exact.push(rule);
+    otherTargets.add(key);
+  }
+
+  function table(scopes: Scope[], byTarget: boolean) {
+    const caption = byTarget
+      ? `${level} build flag overrides by target`
+      : `${level} build flag overrides by scope`;
+    return (
+      <div
+        className="tw:max-w-full tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
+        role="region"
+        aria-label={caption}
+        tabIndex={0}
+      >
+        <table className="tw:w-full tw:border-collapse tw:text-sm">
+          <TableCaption className="tw:sr-only">{caption}</TableCaption>
+          <TableHeader className="tw:bg-muted">
+            <TableRow>
+              <TableHead scope="col" className="tw:w-1/5 tw:px-3">
+                {byTarget ? "Build target" : "Rule scope"}
+              </TableHead>
+              {columns.map(([kind, label]) => (
+                <TableHead key={kind} scope="col" className="tw:w-1/5 tw:px-3">
+                  {label}
+                </TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {scopes.map((scope, index) => {
+              const { repository = null, arch = null } = scope;
+              const key = scopeKey(scope);
+              const configured = byTarget && targets.has(key);
+              const name = scopeLabel(scope);
+              return (
+                <TableRow key={key}>
+                  <TableHead scope="row" className="tw:px-3 tw:py-2">
+                    {name}
+                    {byTarget && !configured && (
+                      <span className="tw:block tw:font-normal tw:text-muted-foreground">
+                        Not configured
+                      </span>
+                    )}
+                  </TableHead>
+                  {columns.map(([kind, label]) => {
+                    const { direct, inherited, effective, source } = cell(
+                      kind,
+                      repository,
+                      arch,
+                    );
+                    const inheritLabel = configured
+                      ? `Inherit (${labels[inherited].toLowerCase()})`
+                      : labels.inherit;
+                    const effectiveId = `${helpId}-${index}-${kind}`;
+                    return (
+                      <TableCell key={kind} className="tw:px-3">
+                        {update ? (
+                          <select
+                            className="tw:h-9 tw:w-full tw:min-w-36 tw:rounded-md tw:border tw:border-input tw:bg-background tw:px-2 tw:text-sm tw:text-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-1 tw:focus-visible:outline-focus tw:disabled:opacity-50"
+                            name={`${kind}/${key}`}
+                            aria-label={`${label} for ${name}`}
+                            aria-describedby={
+                              configured ? effectiveId : undefined
+                            }
+                            value={direct}
+                            onChange={(event) => {
+                              const choice = event.target.value as FlagChoice;
+                              update((current) =>
+                                setFlagRule(
+                                  current,
+                                  kind,
+                                  repository,
+                                  arch,
+                                  choice,
+                                  Boolean(fallback),
+                                ),
+                              );
+                            }}
+                          >
+                            <option value="inherit">{inheritLabel}</option>
+                            <option value="enable">Enabled</option>
+                            <option value="disable">Disabled</option>
+                          </select>
+                        ) : (
+                          <span
+                            className={
+                              direct === "inherit"
+                                ? "tw:text-muted-foreground"
+                                : "tw:font-medium"
+                            }
+                          >
+                            {direct === "inherit"
+                              ? inheritLabel
+                              : labels[direct]}
+                          </span>
+                        )}
+                        {configured && (
+                          <span
+                            id={effectiveId}
+                            className="tw:mt-1 tw:block tw:text-xs tw:text-muted-foreground"
+                          >
+                            Effective: {labels[effective]} (
+                            {source.level === "default"
+                              ? "Default"
+                              : `${source.level === "package" ? "Package" : "Project"} · ${scopeLabel(source)}`}
+                            )
+                          </span>
+                        )}
+                      </TableCell>
+                    );
+                  })}
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </table>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <p className="tw:m-0 tw:max-w-prose tw:text-sm tw:text-muted-foreground">
+        Inherit removes the rule at that scope. Target values use the most
+        specific matching rule: target, repository, architecture, then All.
+        {fallback
+          ? " Package rules take precedence over project rules."
+          : settings.maintenanceRelease &&
+            " Changing the first or last exact Build rule may add rules to keep other targets unchanged."}
+      </p>
+      {exact.length > 0 && table(exact, true)}
+      {targets.size === 0 && (
+        <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
+          No build targets are configured. You can still set rules by scope.
+        </p>
+      )}
+      {table(wide, false)}
+    </>
+  );
+}
+
+export function FlagMatrix(props: Props) {
+  const { project, packageName } = props;
+  const heading = useRef<HTMLHeadingElement>(null);
+  const hash = useLocation({ select: (location) => location.hash });
+  useEffect(() => {
+    if (packageName === undefined && hash === "flags") {
+      heading.current?.focus({ preventScroll: true });
+      heading.current?.scrollIntoView();
+    }
+  }, [hash, packageName, project]);
+
+  return (
+    <section className="tw:grid tw:min-w-0 tw:gap-3">
+      <h2
+        ref={heading}
+        id={packageName === undefined ? "flags" : undefined}
+        tabIndex={packageName === undefined ? -1 : undefined}
+        className="tw:m-0 tw:scroll-mt-4 tw:text-lg tw:font-semibold"
+      >
+        {packageName === undefined ? "Project Flags" : "Package Flags"}
+      </h2>
+      {packageName === undefined ? (
+        <ProjectFlagEditor key={project} {...props} />
+      ) : (
+        <PackageFlagEditor
+          key={JSON.stringify([project, packageName])}
+          {...props}
+          packageName={packageName}
+        />
+      )}
+    </section>
+  );
+}
+
+function ProjectFlagEditor({
   project,
   repositories,
   mayEdit,
   refreshPermissions,
 }: Props) {
-  const headingId = useId();
-  const helpId = useId();
-  const hasTargets = repositories.some(({ archs }) => archs.length > 0);
-  const source = useQuery({ ...flagsOptions(project), enabled: hasTargets });
+  const source = useQuery(flagsOptions(project));
   const save = useReplaceFlags(project);
-  const noTargets = (
-    <p className="tw:m-0 tw:rounded-lg tw:border tw:border-border tw:bg-muted tw:p-4 tw:text-sm tw:text-muted-foreground">
-      Configure a repository with an architecture to edit target flags.
-    </p>
-  );
-
   return (
-    <section className="tw:grid tw:min-w-0 tw:gap-3">
-      <h2 id={headingId} className="tw:m-0 tw:text-lg tw:font-semibold">
-        Build flags
-      </h2>
-      {hasTargets || source.data ? (
-        <AssignmentEditor
-          title="Flags"
-          source={source}
-          save={save}
-          mayEdit={Boolean(
-            hasTargets && source.data?.body.targets.length && mayEdit,
-          )}
-          refreshPermissions={refreshPermissions}
-        >
-          {(settings, update) => {
-            if (!settings.targets.length || (!hasTargets && !update))
-              return noTargets;
-            const cell = flagCells(settings);
-            return (
-              <>
-                <p
-                  id={helpId}
-                  className="tw:m-0 tw:max-w-prose tw:text-sm tw:text-muted-foreground"
-                >
-                  Inherit removes the rule for that build target and uses a
-                  broader rule or the default instead.
-                  {settings.maintenanceRelease &&
-                    " Changing the first or last Build rule may add rules to keep other build targets unchanged."}
-                </p>
-                <div
-                  className="tw:max-w-full tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
-                  role="region"
-                  aria-labelledby={headingId}
-                  tabIndex={0}
-                >
-                  <table className="tw:w-full tw:border-collapse tw:text-sm">
-                    <TableCaption className="tw:sr-only">
-                      Project build flag overrides by target
-                    </TableCaption>
-                    <TableHeader className="tw:bg-muted">
-                      <TableRow>
-                        <TableHead scope="col" className="tw:px-3">
-                          Build target
-                        </TableHead>
-                        {columns.map(([kind, label]) => (
-                          <TableHead key={kind} scope="col" className="tw:px-3">
-                            {label}
-                          </TableHead>
-                        ))}
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {settings.targets.map(({ repository: name, arch }) => (
-                        <TableRow key={`${name}/${arch}`}>
-                          <TableHead
-                            scope="row"
-                            className="tw:px-3 tw:font-mono"
-                          >
-                            {name} / {arch}
-                          </TableHead>
-                          {columns.map(([kind, label]) => {
-                            const { direct, inherited } = cell(
-                              kind,
-                              name,
-                              arch,
-                            );
-                            const inheritance =
-                              inherited === "enable" ? "enabled" : "disabled";
-                            const inheritLabel = `Inherit (${inheritance})`;
-                            return (
-                              <TableCell key={kind} className="tw:px-3">
-                                {update ? (
-                                  <select
-                                    className="tw:h-9 tw:w-full tw:min-w-36 tw:rounded-md tw:border tw:border-input tw:bg-background tw:px-2 tw:text-sm tw:text-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-1 tw:focus-visible:outline-focus tw:disabled:opacity-50"
-                                    name={`${kind}/${name}/${arch}`}
-                                    aria-label={`${label} for ${name} / ${arch}`}
-                                    aria-describedby={helpId}
-                                    value={direct}
-                                    onChange={(event) => {
-                                      const choice = event.target
-                                        .value as FlagChoice;
-                                      update((current) =>
-                                        setFlagCell(
-                                          current,
-                                          kind,
-                                          name,
-                                          arch,
-                                          choice,
-                                        ),
-                                      );
-                                    }}
-                                  >
-                                    <option value="inherit">
-                                      {inheritLabel}
-                                    </option>
-                                    <option value="enable">Enabled</option>
-                                    <option value="disable">Disabled</option>
-                                  </select>
-                                ) : direct === "inherit" ? (
-                                  <span className="tw:text-muted-foreground">
-                                    {inheritLabel}
-                                  </span>
-                                ) : direct === "enable" ? (
-                                  <span className="tw:font-medium">
-                                    Enabled
-                                  </span>
-                                ) : (
-                                  <span className="tw:font-medium">
-                                    Disabled
-                                  </span>
-                                )}
-                              </TableCell>
-                            );
-                          })}
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </table>
-                </div>
-              </>
-            );
-          }}
-        </AssignmentEditor>
-      ) : (
-        noTargets
+    <AssignmentEditor
+      title="Flags"
+      source={source}
+      save={save}
+      mayEdit={mayEdit}
+      refreshPermissions={refreshPermissions}
+    >
+      {(settings, update) => (
+        <FlagTables
+          repositories={repositories}
+          savedRules={source.data?.body.flags ?? settings.flags}
+          settings={settings}
+          update={update}
+        />
       )}
-    </section>
+    </AssignmentEditor>
+  );
+}
+
+function PackageFlagEditor({
+  project,
+  packageName,
+  repositories,
+  mayEdit,
+  refreshPermissions,
+}: Props & { packageName: string }) {
+  const projectSource = useQuery(flagsOptions(project));
+  const source = useQuery(packageFlagsOptions(project, packageName));
+  const save = useReplacePackageFlags(project, packageName);
+  const fallback = projectSource.data?.body;
+  return (
+    <>
+      {projectSource.isError && (
+        <div className="tw:grid tw:justify-items-start tw:gap-2">
+          <p role="alert" className="tw:m-0 tw:text-sm">
+            Could not load project flags. Effective package values are
+            unavailable until the project rules are loaded.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={projectSource.isFetching}
+            onClick={() => void projectSource.refetch()}
+          >
+            Retry project flags
+          </Button>
+        </div>
+      )}
+      <AssignmentEditor
+        title="Flags"
+        source={source}
+        save={save}
+        mayEdit={mayEdit && Boolean(fallback) && !projectSource.isError}
+        refreshPermissions={refreshPermissions}
+      >
+        {(body, update) =>
+          fallback && !projectSource.isError ? (
+            <FlagTables
+              repositories={repositories}
+              savedRules={source.data?.body.flags ?? body.flags}
+              settings={{ ...fallback, flags: body.flags }}
+              fallback={fallback}
+              update={
+                update &&
+                ((change) =>
+                  update((current) => {
+                    const next = change({ ...fallback, flags: current.flags });
+                    return next.flags === current.flags
+                      ? current
+                      : { flags: next.flags };
+                  }))
+              }
+            />
+          ) : projectSource.isPending ? (
+            <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
+              Loading project flags…
+            </p>
+          ) : null
+        }
+      </AssignmentEditor>
+    </>
   );
 }

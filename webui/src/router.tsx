@@ -53,6 +53,7 @@ import {
 } from "./pages/project/packageListSearch";
 import { ProjectRepositoriesPage } from "./pages/project/ProjectRepositoriesPage";
 import { ProjectMonitorPage } from "./pages/project/ProjectMonitorPage";
+import { PackageFlagsPage } from "./pages/package/PackageFlagsPage";
 import { PackageOverviewPage } from "./pages/package/PackageOverviewPage";
 import { PackageRevisionsPage } from "./pages/package/PackageRevisionsPage";
 import { LiveBuildLogPage } from "./pages/package/LiveBuildLogPage";
@@ -413,6 +414,17 @@ const routes = [
         !isLayerProject(role) &&
           queryClient.ensureQueryData(resultsOptions(project, pkg)),
       ]);
+    },
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/package/flags/$project/$package",
+    component: withTabs(PackageFlagsPage),
+    loader: async ({ params }) => {
+      if (isLayerProject((await loadPackage(params)).role)) {
+        throw redirect({ to: "/package/show/$project/$package", params });
+      }
+      await queryClient.ensureQueryData(projectOptions(params.project));
     },
   }),
   createRoute({
