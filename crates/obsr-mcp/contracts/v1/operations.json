@@ -347,6 +347,8 @@
     "api/queries/resources.ts GET resourcesPath": ["GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/resources"],
     "api/queries/resources.ts PUT policyPath": ["PUT /ui-api/v1/projects/{project}/packages/{package}/resource-policy"],
     "api/queries/results.ts GET \"/ui-api/v1/projects/{project}/results\"": ["GET /ui-api/v1/projects/{project}/results"],
+    "api/queries/sccPolicy.ts GET path": ["GET /ui-api/v1/projects/{project}/scc-policy"],
+    "api/queries/sccPolicy.ts PUT path": ["PUT /ui-api/v1/projects/{project}/scc-policy"],
     "api/queries/scmsync.ts GET packageSourcePath": ["GET /ui-api/v1/projects/{project}/packages/{package}/scmsync"],
     "api/queries/scmsync.ts GET sourcePath": ["GET /ui-api/v1/projects/{project}/scmsync"],
     "api/queries/scmsync.ts POST `${packageSourcePath}/sync`": ["POST /ui-api/v1/projects/{project}/packages/{package}/scmsync/sync"],
