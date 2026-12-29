@@ -109,12 +109,10 @@ export function ApiDocsPage() {
       <section>
         <h2 className="tw:mt-0">OBS-compatible XML API</h2>
         <p>
-          Use the instance's API origin for <code>osc</code> and other
-          OBS-compatible clients. In a split-host deployment it is separate from
-          the Web UI: for example, <code>api.obsr.localhost:8443</code> serves
-          the XML API while <code>build.obsr.localhost:8443</code> serves the
-          browser interface. Use the addresses provided by your instance
-          administrator.
+          Use the OBSR Rust CLI (<code>osc</code>) with the XML API origin
+          provided by your instance administrator. In a split-host deployment,
+          for example, <code>api.obsr.localhost:8443</code> serves the XML API
+          while <code>build.obsr.localhost:8443</code> serves the Web UI.
         </p>
       </section>
       <section>

@@ -279,6 +279,20 @@ for (const [link, path, heading] of [
     await expect(
       main.getByRole("heading", { level: 1, name: heading }),
     ).toBeVisible();
+    if (path === "/api-docs") {
+      await expect(
+        main.getByText(/OBSR Rust CLI \(osc\).*XML API origin/),
+      ).toBeVisible();
+      await expect(
+        main.getByText(
+          /api\.obsr\.localhost:8443 serves the XML API while build\.obsr\.localhost:8443 serves the Web UI/,
+        ),
+      ).toBeVisible();
+      await expect(
+        main.getByText(/\/ui-api\/v1\/.*browser requests use a session/),
+      ).toBeVisible();
+      await expect(main.getByText(/not an osc endpoint/)).toBeVisible();
+    }
     await expect(
       page
         .getByRole("navigation", { name: "Site" })
