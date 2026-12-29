@@ -32,6 +32,10 @@ use obsr_solv::{
     depsort::{SccMode, depsort2},
     expander::{ExpandProblem, ExpandRequest as SolvRequest, Expander, ExpanderConfig},
 };
+use obsr_storage_client::{
+    ShardId,
+    scc::{InputSelection, LegacyInput},
+};
 
 use crate::{
     buildinfo::{
@@ -40,14 +44,17 @@ use crate::{
     buildtime,
     conflict::{CheckConflict, ConflictCause},
     core::{LinkOrigin, check::REASON_PREFIX_LIMIT, flags},
-    solv::pool_for,
+    solv::{CandidateFile, CandidateOverlay, pool_for},
     sources::{Prepared, PreparedPackage, PreparedRecipe, recipe_format},
 };
+
+type CandidateInputs = BTreeMap<MultibuildName, Vec<InputSelection>>;
 
 /// Dependency order and per-package build inputs for a single scheduler target.
 #[derive(Debug)]
 pub struct Expanded {
     indexed_binaries: BTreeMap<Prpa, IndexedBinaries>,
+    candidate_files: Option<HashMap<String, CandidateFile>>,
     buildtime: BTreeMap<MultibuildName, buildtime::Selected>,
     pub(crate) format: RepositoryFormat,
     /// Package names with known dependencies before their consumers.
@@ -89,9 +96,52 @@ impl Expanded {
         path: &[SchedulingTarget],
         in_flight: impl Fn(&MultibuildName) -> bool,
     ) -> Result<BTreeSet<String>> {
+        let (replaced, _) = self.resolve_inputs(conn, path, in_flight, false).await?;
+        Ok(replaced)
+    }
+
+    /// Pin every worker input to the exact public row or private artifact selected by the solve.
+    pub(crate) async fn resolve_candidate_inputs(
+        &mut self,
+        conn: &mut sqlx::PgConnection,
+        path: &[SchedulingTarget],
+        in_flight: impl Fn(&MultibuildName) -> bool,
+    ) -> Result<CandidateInputs> {
+        let (_, selections) = self.resolve_inputs(conn, path, in_flight, true).await?;
+        Ok(selections)
+    }
+
+    async fn resolve_inputs(
+        &mut self,
+        conn: &mut sqlx::PgConnection,
+        path: &[SchedulingTarget],
+        in_flight: impl Fn(&MultibuildName) -> bool,
+        exact: bool,
+    ) -> Result<(BTreeSet<String>, CandidateInputs)> {
         use obsr_db::build::binaries::{BinaryRepository, PgBinaries};
         let mut replaced = BTreeSet::new();
+        let mut selections = BTreeMap::new();
         let mut origins = HashMap::new();
+        if let Some(files) = &self.candidate_files {
+            for (name, file) in files {
+                let input = &file.input;
+                origins.insert(
+                    name.as_str(),
+                    BinaryOrigin {
+                        target: &input.prpa,
+                        file: Some(BinaryObject {
+                            filename: input.filename.clone(),
+                            arch: file.arch.clone(),
+                            hdrmd5: file.hdrmd5.clone(),
+                            sha256: input.sha256.clone(),
+                        }),
+                        producer: input.producer.clone(),
+                        local: true,
+                        selection: Some(InputSelection::Fixed(input.clone())),
+                    },
+                );
+            }
+        }
         for (prpa, binaries) in &self.indexed_binaries {
             let repo = path
                 .iter()
@@ -110,6 +160,7 @@ impl Expanded {
             for entry in full {
                 let (id, binary) = &binaries[&entry.name];
                 let stored = entry.binary;
+                let mut selection = None;
                 let file = if stored.id == *id {
                     let BinaryKind::Package(header) = stored.file.kind else {
                         return Err(CheckConflict::new(ConflictCause::Producers).into());
@@ -123,6 +174,17 @@ impl Expanded {
                     {
                         return Err(CheckConflict::new(ConflictCause::Producers).into());
                     }
+                    if exact {
+                        selection = Some(InputSelection::Legacy(LegacyInput {
+                            name: binary.clone(),
+                            prpa: prpa.clone(),
+                            producer: stored.package.clone(),
+                            filename: stored.file.filename.clone(),
+                            sha256: stored.file.sha256.clone(),
+                            size: stored.file.size,
+                            shard: ShardId(repo.repo_shard_id),
+                        }));
+                    }
                     Some(BinaryObject {
                         filename: stored.file.filename,
                         arch: header.arch,
@@ -132,7 +194,7 @@ impl Expanded {
                 } else {
                     // Only a local in-flight build can explain a changed selection.
                     // Repository uploads have no in-flight job.
-                    if !local || !stored.package.as_package().is_some_and(&in_flight) {
+                    if exact || !local || !stored.package.as_package().is_some_and(&in_flight) {
                         return Err(CheckConflict::new(ConflictCause::Producers).into());
                     }
                     replaced.insert(binary.clone());
@@ -149,24 +211,31 @@ impl Expanded {
                         file,
                         producer: stored.package,
                         local,
+                        selection,
                     },
                 );
             }
         }
-        if origins.is_empty() && self.buildtime.is_empty() && self.format != RepositoryFormat::Rpm {
-            return Ok(replaced);
+        if !exact
+            && origins.is_empty()
+            && self.buildtime.is_empty()
+            && self.format != RepositoryFormat::Rpm
+        {
+            return Ok((replaced, selections));
         }
-        for result in self.packages.values_mut() {
+        for (package, result) in &mut self.packages {
             let Ok(info) = result else { continue };
             let mut missing = BTreeSet::new();
+            let mut inputs = Vec::new();
+            let collect = exact && !self.build_errors.contains_key(package);
             for dep in &mut info.build_dependencies {
                 let Some(name) = dep.name.as_deref() else {
                     continue;
                 };
                 let origin = origins.get(name);
-                if self.format == RepositoryFormat::Rpm
-                    && (dep.preinstall == Some(true) || dep.vminstall == Some(true))
-                {
+                let pin_rpm = self.format == RepositoryFormat::Rpm
+                    && (dep.preinstall == Some(true) || dep.vminstall == Some(true));
+                if pin_rpm || collect {
                     let Some(origin) = origin else {
                         missing.insert(name);
                         continue;
@@ -183,7 +252,16 @@ impl Expanded {
                     {
                         return Err(CheckConflict::new(ConflictCause::Producers).into());
                     }
-                    dep.annotation = Some(buildtime::rpm_pin_annotation(&file.sha256));
+                    if pin_rpm {
+                        dep.annotation = Some(buildtime::rpm_pin_annotation(&file.sha256));
+                    }
+                    if collect {
+                        let selection = origin
+                            .selection
+                            .as_ref()
+                            .context("candidate dependency has no immutable input selection")?;
+                        inputs.push(selection.clone());
+                    }
                 }
                 if let Some(origin) = origin {
                     dep.binary = origin.file.as_ref().map(|file| file.filename.clone());
@@ -209,10 +287,17 @@ impl Expanded {
                 }
             }
             if !missing.is_empty() {
+                let what = if exact {
+                    "build inputs"
+                } else {
+                    "pre/vminstall RPMs"
+                };
                 *result = Err(format!(
-                    "pre/vminstall RPMs have no indexed object: {}",
+                    "{what} have no indexed object: {}",
                     missing.into_iter().collect::<Vec<_>>().join(", ")
                 ));
+            } else if collect {
+                selections.insert(package.clone(), inputs);
             }
         }
         for (package, selected) in &self.buildtime {
@@ -228,9 +313,10 @@ impl Expanded {
                 })
             {
                 *result = Err(error);
+                selections.remove(package);
             }
         }
-        Ok(replaced)
+        Ok((replaced, selections))
     }
 }
 
@@ -239,6 +325,7 @@ struct BinaryOrigin<'a> {
     file: Option<BinaryObject>,
     producer: Producer,
     local: bool,
+    selection: Option<InputSelection>,
 }
 
 struct BinaryObject {
@@ -384,11 +471,21 @@ struct ExpansionState<'a> {
     observed: Option<&'a RefCell<Vec<SchedulerReason>>>,
 }
 
-fn load_repositories(input: &Prepared, pool: &mut Pool) -> Result<()> {
-    for repo in &input.solv {
+fn load_repositories(
+    input: &Prepared,
+    pool: &mut Pool,
+    candidate: Option<&CandidateOverlay<'_>>,
+) -> Result<()> {
+    for (index, repo) in input.solv.iter().enumerate() {
         let name = repo.target.prp().to_string();
-        pool.repo_from_full_solv(&name, &repo.bytes)
+        let repo = pool
+            .repo_from_full_solv(&name, &repo.bytes)
             .with_context(|| format!("repository '{name}' is unavailable"))?;
+        if index == 0
+            && let Some(candidate) = candidate
+        {
+            candidate.update(pool, repo)?;
+        }
     }
     pool.create_whatprovides(RepoOrder::Ordered)
         .with_context(|| format!("repository '{}' is unavailable", input.target.prp()))
@@ -489,10 +586,21 @@ fn expand_package(
 /// Returns a target-wide error for invalid repository snapshots or expander
 /// configuration. Dependency and installation errors remain package-local.
 pub fn expand(input: &Prepared) -> Result<Expanded> {
+    expand_with(input, None)
+}
+
+pub(crate) fn expand_candidate(
+    input: &Prepared,
+    candidate: &CandidateOverlay<'_>,
+) -> Result<Expanded> {
+    expand_with(input, Some(candidate))
+}
+
+fn expand_with(input: &Prepared, candidate: Option<&CandidateOverlay<'_>>) -> Result<Expanded> {
     let format =
         effective_format(&input.config).map_err(|error| anyhow!("project config: {error}"))?;
     let mut pool = pool_for(format);
-    load_repositories(input, &mut pool)?;
+    load_repositories(input, &mut pool, candidate)?;
     let hashes = pool.prepare_full_hashes(&input.target.prp().to_string(), &Default::default());
     let (excluded, only) = build_filters(&input.config);
     let target = &input.target;
@@ -644,6 +752,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
     Ok(Expanded {
         format,
         buildtime,
+        candidate_files: candidate.map(|candidate| candidate.selected_files(&pool, &hashes)),
         indexed_binaries: binaries
             .indexed_binaries
             .into_iter()
@@ -776,7 +885,7 @@ fn solve_buildinfo(
                 .map_err(|error| invalid(error.to_string()))?;
         }
     }
-    load_repositories(input, &mut pool).map_err(BuildInfoIssue::Unavailable)?;
+    load_repositories(input, &mut pool, None).map_err(BuildInfoIssue::Unavailable)?;
     let repository = input.target.prp().to_string();
     let apk_upload = options.upload && format == RepositoryFormat::Apk;
     let named_apk_upload = apk_upload && !options.repository_upload;

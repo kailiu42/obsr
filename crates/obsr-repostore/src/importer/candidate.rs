@@ -117,6 +117,10 @@ impl File {
     pub(crate) fn binary(&self) -> &BinaryFile {
         &self.binary
     }
+
+    pub(crate) fn into_parts(self) -> (BinaryFile, ArtifactRef) {
+        (self.binary, self.artifact)
+    }
 }
 
 /// Successful metadata and its immutable backing object, if too large to inline.
@@ -138,6 +142,10 @@ impl Metadata {
     /// Returns the success metadata with the original build and attempt identity.
     pub(crate) fn success_meta(&self) -> &SuccessMeta {
         &self.success
+    }
+
+    pub(crate) fn into_parts(self) -> (SuccessMeta, Option<ArtifactRef>) {
+        (self.success, self.external)
     }
 }
 

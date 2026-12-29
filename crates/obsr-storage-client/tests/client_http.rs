@@ -52,6 +52,69 @@ const REPOSITORY_TEST_ETAG: &str =
     "\"81fa95d6b8b5756ae87dc4e8fd82f771906d378cbee673bc61c18bb33e33dfb1\"";
 
 #[tokio::test]
+async fn scheduler_scc_rejects_old_readiness_and_does_not_replay_fenced_publication() {
+    use obsr_model::scc::Generation;
+    use obsr_storage_client::scc::{Guard, RunVersion, SchedulerEpoch};
+
+    let server = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&server.uri())]]);
+    Mock::given(method("GET"))
+        .and(path("/v1/scc/readiness"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        fixture.client.check_scc_readiness(ShardId(100)).await,
+        Err(ClientError::SccUnsupported)
+    ));
+
+    Mock::given(method("POST"))
+        .and(path("/v1/scc/promote"))
+        .and(header("authorization", "Bearer first-token"))
+        .and(body_json(json!({
+            "prpa": "home:alice/standard/x86_64",
+            "epoch": {"arch": "x86_64", "epoch": 9},
+            "operation": {
+                "guard": {"run": {"id": 51, "generation": 4, "revision": 3}, "stable": null},
+                "repositories": {"51": 0}, "source_heads": {}, "configs": {}
+            }
+        })))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "scc_fenced",
+            "message": "scheduler leadership was fenced"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let prpa: Prpa = "home:alice/standard/x86_64".parse().expect("target");
+    let epoch = SchedulerEpoch {
+        arch: prpa.arch().clone(),
+        epoch: 9,
+    };
+    let guard = Guard {
+        run: RunVersion {
+            id: 51,
+            generation: Generation(4),
+            revision: 3,
+        },
+        stable: None,
+    };
+    let promotion = obsr_storage_client::scc::Promotion {
+        guard,
+        repositories: [(51, 0)].into(),
+        source_heads: Default::default(),
+        configs: Default::default(),
+    };
+    let result = fixture.client.promote_scc(&prpa, &epoch, &promotion).await;
+    assert!(matches!(
+        result,
+        Err(ClientError::Http(error)) if error.status() == StatusCode::CONFLICT
+            && error.body().is_some_and(|body| body.error == "scc_fenced")
+    ));
+}
+
+#[tokio::test]
 async fn layer_runner_distinguishes_missing_blobs_from_a_fenced_attempt() {
     const RUN_PATH: &str = "/storage/v1/runner/layers/91/2";
     let server = MockServer::start().await;

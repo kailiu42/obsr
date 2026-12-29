@@ -18,9 +18,14 @@ use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository};
 use obsr_model::types::{Attempt, JobId, Md5, MultibuildName, Prpa, RebuildMode, SrcMd5};
 use obsr_model::xml::{self, buildinfo::BuildDependency};
 use obsr_solv::meta::{GenMetaAlgo, MetaInput, add_meta, diffdepth_meta, gen_meta};
-use obsr_storage_client::{StorageClient, v1::BuildMetaKind};
+use obsr_storage_client::{
+    StorageClient,
+    scc::{Snapshot, SnapshotMeta, SnapshotSuccess},
+    v1::{BuildMetaKind, ShardId},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Sha256;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 
@@ -305,13 +310,50 @@ impl Metadata {
         target: &SchedulingTarget,
         batch: MetaBatch<'_>,
     ) -> Result<Comparisons> {
+        self.compare_with(pool, target, batch, None).await
+    }
+
+    /// Compare against a private SCC view without publishing metadata or quick checks.
+    pub(crate) async fn compare_candidate(
+        &self,
+        pool: &PgPool,
+        target: &SchedulingTarget,
+        batch: MetaBatch<'_>,
+        candidate: &Snapshot,
+    ) -> Result<Comparisons> {
+        self.compare_with(pool, target, batch, Some(candidate))
+            .await
+    }
+
+    async fn compare_with(
+        &self,
+        pool: &PgPool,
+        target: &SchedulingTarget,
+        batch: MetaBatch<'_>,
+        candidate: Option<&Snapshot>,
+    ) -> Result<Comparisons> {
         let mode = target.rebuild.unwrap_or(RebuildMode::Transitive);
         let mut output = BTreeMap::new();
         let mut work = Vec::new();
         let mut local = BTreeSet::new();
         for (package, request) in batch.requests {
-            let (summary, comparison) = if request.ignore_previous {
+            let (previous, comparison) = if request.ignore_previous {
                 (None, Comparison::Missing)
+            } else if let Some(last) = candidate.and_then(|view| candidate_last(view, package)) {
+                let comparison = if &last.srcmd5 != request.source {
+                    Comparison::SourceChanged
+                } else if last.is_fake {
+                    // A private attempt without real metadata cannot certify convergence.
+                    Comparison::Missing
+                } else {
+                    let mut conn = pool.acquire().await?;
+                    if self.job_format(&mut conn, last.job_id).await? == Some(batch.format) {
+                        Comparison::Unchanged
+                    } else {
+                        Comparison::Missing
+                    }
+                };
+                (Some(&last.meta_md5), comparison)
             } else {
                 let summary = batch.summaries.get(package);
                 let binary = batch
@@ -319,7 +361,7 @@ impl Metadata {
                     .get(package)
                     .and_then(|imported| imported.binary.as_deref());
                 (
-                    summary,
+                    summary.map(|summary| &summary.meta_md5),
                     classify(request.source, summary, binary, batch.format),
                 )
             };
@@ -341,25 +383,27 @@ impl Metadata {
             if generate {
                 let dependencies = dependencies(target, request.dependencies, batch.summaries)
                     .with_context(|| format!("resolve metadata inputs for {package}"))?;
-                let mut check = summary.filter(|_| check_dependencies).map(|summary| {
-                    fingerprint(
-                        batch.format,
-                        &summary.meta_md5,
-                        mode,
-                        request.subpackages,
-                        &dependencies,
-                    )
-                });
+                let mut key = previous
+                    .filter(|_| check_dependencies && candidate.is_none())
+                    .map(|digest| {
+                        fingerprint(
+                            batch.format,
+                            digest,
+                            mode,
+                            request.subpackages,
+                            &dependencies,
+                        )
+                    });
                 // `repo.rebuild` can delete the last metadata without deleting success
                 // metadata. Without a latest import, a success update may be invisible here.
-                if check
+                if key
                     .as_ref()
                     .is_some_and(|key| batch.previous.get(package) == Some(key))
                     && dependencies
                         .iter()
                         .all(|dep| dep.local.is_none_or(|local| local.last_import.is_some()))
                 {
-                    result.quick = check.take();
+                    result.quick = key.take();
                 }
                 if result.quick.is_none() || request.force_generate {
                     local.extend(
@@ -379,11 +423,13 @@ impl Metadata {
                                 local: dep.local.map(|local| local.package.clone()),
                             })
                             .collect(),
-                        check: check.zip(summary).map(|(key, summary)| PendingCheck {
-                            key,
-                            previous: summary.meta_md5.clone(),
-                            force_generate: request.force_generate,
-                        }),
+                        check: previous
+                            .filter(|_| check_dependencies && result.quick.is_none())
+                            .map(|digest| PendingCheck {
+                                key,
+                                previous: digest.clone(),
+                                force_generate: request.force_generate,
+                            }),
                     });
                 }
             }
@@ -398,7 +444,9 @@ impl Metadata {
             target.repository.clone(),
             target.target.arch.clone(),
         );
-        let local = self.read_success(pool, target, &prpa, local).await?;
+        let local = self
+            .read_success(pool, target, &prpa, local, candidate)
+            .await?;
         let (mut output, changed) = tokio::task::spawn_blocking(move || {
             let changed = generate_batch(&mut output, work, local)?;
             Ok::<_, anyhow::Error>((output, changed))
@@ -408,8 +456,18 @@ impl Metadata {
             return Ok(output);
         }
 
-        let packages: Vec<_> = changed.iter().map(|(package, _)| package.clone()).collect();
-        let mut latest = {
+        let packages: Vec<_> = changed
+            .iter()
+            .filter(|(package, _)| {
+                candidate
+                    .and_then(|view| candidate_last(view, package))
+                    .is_none()
+            })
+            .map(|(package, _)| package.clone())
+            .collect();
+        let mut latest = if packages.is_empty() {
+            BTreeMap::new()
+        } else {
             let mut conn = pool.acquire().await?;
             PgBuildMeta
                 .get_many(&mut conn, &target.target, &packages)
@@ -419,23 +477,28 @@ impl Metadata {
         while !changed.as_slice().is_empty() {
             let mut diffs = Vec::with_capacity(changed.len().min(DIFF_BATCH_SIZE));
             for (package, check) in changed.by_ref().take(DIFF_BATCH_SIZE) {
-                let summary = &batch.summaries[&package];
-                let previous = latest
-                    .remove(&package)
-                    .filter(|row| {
-                        row.updated_at == summary.updated_at
-                            && row.metadata.meta_md5 == summary.meta_md5
-                    })
-                    .ok_or_else(|| CheckConflict::new(ConflictCause::Meta))?;
-                let previous = self
-                    .read_text(
+                let previous = if let Some((view, last)) =
+                    candidate.and_then(|view| Some((view, candidate_last(view, &package)?)))
+                {
+                    self.read_candidate_text(view.shard, &package, last).await?
+                } else {
+                    let summary = &batch.summaries[&package];
+                    let previous = latest
+                        .remove(&package)
+                        .filter(|row| {
+                            row.updated_at == summary.updated_at
+                                && row.metadata.meta_md5 == summary.meta_md5
+                        })
+                        .ok_or_else(|| CheckConflict::new(ConflictCause::Meta))?;
+                    self.read_text(
                         &prpa,
                         &package,
                         BuildMetaKind::Last,
                         previous.metadata.contents,
                         &summary.meta_md5,
                     )
-                    .await?;
+                    .await?
+                };
                 diffs.push((package, check, previous));
             }
             output = tokio::task::spawn_blocking(move || {
@@ -453,18 +516,31 @@ impl Metadata {
         target: &SchedulingTarget,
         prpa: &Prpa,
         packages: BTreeSet<&MultibuildName>,
+        candidate: Option<&Snapshot>,
     ) -> Result<BTreeMap<MultibuildName, Text>> {
-        if packages.is_empty() {
-            return Ok(BTreeMap::new());
+        let mut result = BTreeMap::new();
+        let mut ordinary = Vec::new();
+        for package in packages {
+            if let Some(view) = candidate.filter(|view| view.changed.contains(package)) {
+                if let Some(success) = candidate_success(view, package) {
+                    let text = self
+                        .read_candidate_text(view.shard, package, success)
+                        .await?;
+                    result.insert(package.clone(), text);
+                }
+            } else {
+                ordinary.push(package.clone());
+            }
         }
-        let packages: Vec<_> = packages.into_iter().cloned().collect();
+        if ordinary.is_empty() {
+            return Ok(result);
+        }
         let records = {
             let mut conn = pool.acquire().await?;
             PgSuccessMeta
-                .get_many(&mut conn, &target.target, &packages)
+                .get_many(&mut conn, &target.target, &ordinary)
                 .await?
         };
-        let mut result = BTreeMap::new();
         for (package, record) in records {
             let meta = record.metadata;
             let text = self
@@ -479,6 +555,46 @@ impl Metadata {
             result.insert(package, text);
         }
         Ok(result)
+    }
+
+    async fn read_candidate_text(
+        &self,
+        shard: ShardId,
+        package: &MultibuildName,
+        meta: &SnapshotSuccess,
+    ) -> Result<Text> {
+        let result = async {
+            match &meta.contents {
+                SnapshotMeta::Inline(text) => {
+                    verify_external(text.as_bytes(), &meta.meta_md5)?;
+                    Ok::<_, anyhow::Error>(Text::Inline(text.clone()))
+                }
+                SnapshotMeta::Object(artifact) => {
+                    let size = usize::try_from(artifact.size_bytes)
+                        .context("metadata size does not fit in memory")?;
+                    let mut response = self.storage.scc_object(shard, artifact).await?;
+                    let mut bytes = Vec::new();
+                    let mut sha256 = Sha256::new();
+                    while let Some(chunk) = response.chunk().await? {
+                        ensure!(
+                            chunk.len() <= size - bytes.len(),
+                            "metadata exceeded its size"
+                        );
+                        sha256.update(&chunk);
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    ensure!(bytes.len() == size, "incorrect metadata size");
+                    ensure!(
+                        crate::sha256_hex(sha256.finalize().into()) == artifact.sha256.as_bytes(),
+                        "metadata object checksum mismatch"
+                    );
+                    verify_external(&bytes, &meta.meta_md5)?;
+                    Ok(Text::External(Arc::new(bytes)))
+                }
+            }
+        }
+        .await;
+        result.with_context(|| format!("read private SCC metadata for {package}"))
     }
 
     async fn read_text(
@@ -587,7 +703,7 @@ struct BuildInput {
 }
 
 struct PendingCheck {
-    key: Md5,
+    key: Option<Md5>,
     previous: Md5,
     force_generate: bool,
 }
@@ -621,6 +737,22 @@ fn classify(
         },
         Some(_) => Comparison::Unchanged,
     }
+}
+
+fn candidate_last<'a>(view: &'a Snapshot, package: &MultibuildName) -> Option<&'a SnapshotSuccess> {
+    view.last
+        .get(package)
+        .or_else(|| candidate_success(view, package))
+}
+
+fn candidate_success<'a>(
+    view: &'a Snapshot,
+    package: &MultibuildName,
+) -> Option<&'a SnapshotSuccess> {
+    view.changed
+        .contains(package)
+        .then(|| view.packages.get(package)?.success.as_ref())
+        .flatten()
 }
 
 fn dependencies<'a>(
@@ -733,7 +865,7 @@ fn generate_batch(
             .expect("work items have not been compared yet");
         if let Some(check) = work.check {
             if job_meta.md5 == check.previous {
-                result.quick = Some(check.key);
+                result.quick = check.key;
                 if !check.force_generate {
                     continue;
                 }
@@ -850,7 +982,7 @@ fn compare_batch(
         );
         result.comparison = compare_text(old, &next.text, mode)?;
         if result.comparison == Comparison::Unchanged {
-            result.quick = Some(check.key);
+            result.quick = check.key;
             if !check.force_generate {
                 result.job_meta = None;
             }
@@ -930,12 +1062,70 @@ fn packagechange<'a>(
 
 #[cfg(test)]
 mod tests {
+    use obsr_storage_client::scc::SnapshotPackage;
+
     use super::*;
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const C: &str = "cccccccccccccccccccccccccccccccc";
     const D: &str = "dddddddddddddddddddddddddddddddd";
+
+    #[test]
+    fn unchanged_candidate_attempt_supplies_last_but_not_dependency_success() -> Result<()> {
+        let changed: MultibuildName = "changed".parse()?;
+        let ordinary: MultibuildName = "ordinary".parse()?;
+        let meta = |job, text: String| -> Result<SnapshotSuccess> {
+            Ok(SnapshotSuccess {
+                srcmd5: A.parse()?,
+                meta_md5: meta_md5(&text),
+                job_id: JobId::new(job),
+                job_attempt: Attempt::new(1),
+                is_fake: false,
+                contents: SnapshotMeta::Inline(text),
+            })
+        };
+        let package = |job, name| -> Result<SnapshotPackage> {
+            Ok(SnapshotPackage {
+                files: Vec::new(),
+                success: Some(meta(job, format!("{A}  {name}\n{B}  lib\n"))?),
+            })
+        };
+        let snapshot = Snapshot {
+            shard: ShardId(1),
+            stable: None,
+            candidate: None,
+            changed: BTreeSet::from([changed.clone()]),
+            packages: BTreeMap::from([
+                (changed.clone(), package(1, &changed)?),
+                (ordinary.clone(), package(2, &ordinary)?),
+            ]),
+            last: BTreeMap::from([
+                (
+                    changed.clone(),
+                    meta(3, format!("{A}  {changed}\n{C}  lib\n"))?,
+                ),
+                (
+                    ordinary.clone(),
+                    meta(4, format!("{A}  {ordinary}\n{D}  lib\n"))?,
+                ),
+            ]),
+        };
+        assert_eq!(
+            candidate_last(&snapshot, &changed).map(|meta| meta.job_id),
+            Some(JobId::new(3))
+        );
+        assert_eq!(
+            candidate_success(&snapshot, &changed).map(|meta| meta.job_id),
+            Some(JobId::new(1))
+        );
+        assert_eq!(
+            candidate_last(&snapshot, &ordinary).map(|meta| meta.job_id),
+            Some(JobId::new(4))
+        );
+        assert!(candidate_success(&snapshot, &ordinary).is_none());
+        Ok(())
+    }
 
     #[test]
     fn job_meta_rebases_successful_source_and_prunes_duplicate_paths() -> Result<()> {

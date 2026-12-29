@@ -97,13 +97,24 @@ async fn unchanged_promotion_supersedes_failure_without_replacing_success() -> a
         .await?
         .context("candidate run")?;
     drop(conn);
+    let [successor] = reconciled(
+        reconcile_http(
+            &f,
+            &scheduler,
+            None,
+            &[ready.version],
+            &[successor("unchanged-successor", &[&f.package])],
+        )
+        .await?,
+    )
+    .await?;
     let interrupted = f
         .store
         .interrupt_scc_projection(
             &scheduler,
             &f.target,
             Guard {
-                run: ready.version,
+                run: successor,
                 stable: None,
             },
         )

@@ -1,5 +1,6 @@
 //! Generation-aware cache of solver repositories produced by repostore.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -8,12 +9,28 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, ensure};
 use futures_util::future::BoxFuture;
 use md5::{Digest as _, Md5};
-use obsr_buildrecipe::prjconf::RepositoryFormat;
-use obsr_model::types::Prpa;
-use obsr_solv::{DistType, Pool};
-use obsr_storage_client::{StorageClient, v1::OBSR_FULL_GENERATION};
+use obsr_buildrecipe::prjconf::{RepositoryFormat, effective_format};
+use obsr_db::build::{
+    binaries::{BinaryRepository, PgBinaries},
+    scheduling::SchedulingTarget,
+};
+use obsr_model::types::{Arch, Md5 as HeaderMd5, Producer, Prpa};
+use obsr_solv::{BinRef, DistType, Pool, PreparedHashes, RepoId};
+use obsr_storage_client::{
+    StorageClient,
+    scc::{FixedInput, Snapshot},
+    v1::OBSR_FULL_GENERATION,
+};
 use reqwest::{Response, StatusCode};
-use tempfile::NamedTempFile;
+use sha2::Sha256;
+use sqlx::PgPool;
+use tempfile::{NamedTempFile, TempDir};
+use tokio::io::AsyncWriteExt;
+
+use crate::{
+    conflict::{CheckConflict, ConflictCause},
+    sources::Prepared,
+};
 
 // Bound the serialized bytes held in memory for any one repository snapshot.
 const MAX_SOLV_BYTES: usize = 128 * 1024 * 1024;
@@ -27,6 +44,250 @@ pub(crate) fn pool_for(format: RepositoryFormat) -> Pool {
         RepositoryFormat::Apk => DistType::Apk,
     });
     pool
+}
+
+/// Borrowed candidate overlay for a single target's blocking solve.
+pub(crate) struct CandidateOverlay<'a> {
+    loaded: &'a LoadedCandidate,
+}
+
+/// Owns the candidate's staged native packages until the blocking solve is finished.
+pub(crate) struct LoadedCandidate {
+    directory: Option<TempDir>,
+    removed: HashSet<i64>,
+    files: Vec<StagedFile>,
+}
+
+struct StagedFile {
+    path: PathBuf,
+    id: String,
+    file: CandidateFile,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CandidateFile {
+    pub(crate) input: FixedInput,
+    pub(crate) arch: Arch,
+    pub(crate) hdrmd5: HeaderMd5,
+}
+
+impl LoadedCandidate {
+    pub(crate) fn overlay(&self) -> CandidateOverlay<'_> {
+        CandidateOverlay { loaded: self }
+    }
+}
+
+impl CandidateOverlay<'_> {
+    pub(crate) async fn load(
+        storage: &StorageClient,
+        db: &PgPool,
+        target: &SchedulingTarget,
+        input: &Prepared,
+        snapshot: &Snapshot,
+    ) -> Result<LoadedCandidate> {
+        let mut candidate = LoadedCandidate {
+            directory: None,
+            removed: HashSet::new(),
+            files: Vec::new(),
+        };
+        if snapshot.changed.is_empty() {
+            return Ok(candidate);
+        }
+        let format = effective_format(&input.config)
+            .map_err(|error| anyhow::anyhow!("project config: {error}"))?;
+        let local = input
+            .solv
+            .first()
+            .context("candidate solve has no local repository")?;
+        {
+            let mut conn = db.acquire().await?;
+            let generation = PgBinaries
+                .full_generation(&mut conn, &target.target)
+                .await?;
+            ensure!(
+                u64::try_from(generation)? == local.generation,
+                CheckConflict::new(ConflictCause::Generation)
+            );
+            for producer in &snapshot.changed {
+                let producer = Producer::Package(producer.clone());
+                candidate.removed.extend(
+                    PgBinaries
+                        .list_package(&mut conn, &target.target, &producer)
+                        .await?
+                        .into_iter()
+                        .map(|binary| binary.id),
+                );
+            }
+            ensure!(
+                PgBinaries
+                    .full_generation(&mut conn, &target.target)
+                    .await?
+                    == generation,
+                CheckConflict::new(ConflictCause::Generation)
+            );
+        }
+
+        for producer in &snapshot.changed {
+            let Some(package) = snapshot.packages.get(producer) else {
+                continue;
+            };
+            for file in &package.files {
+                let Some(header) = &file.package else {
+                    continue;
+                };
+                let name = file.filename.as_str();
+                if !format
+                    .binary_suffixes()
+                    .iter()
+                    .any(|&suffix| name.ends_with(suffix))
+                    || [".src.rpm", ".nosrc.rpm", ".patch.rpm"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix))
+                    || matches!(header.arch.as_str(), "src" | "nosrc")
+                    || (format != RepositoryFormat::Arch
+                        && header.deps.source.as_deref().is_none_or(str::is_empty))
+                {
+                    continue;
+                }
+                let selected = FixedInput {
+                    name: header.name.clone(),
+                    prpa: input.target.clone(),
+                    producer: Producer::Package(producer.clone()),
+                    filename: file.filename.clone(),
+                    sha256: file.sha256.clone(),
+                    size: file.size,
+                    artifact: file.artifact.clone(),
+                    shard: snapshot.shard.0,
+                };
+                ensure!(
+                    selected.is_valid(),
+                    "invalid candidate binary {producer}/{name}"
+                );
+                if candidate.directory.is_none() {
+                    candidate.directory = Some(tempfile::tempdir()?);
+                }
+                let directory = candidate
+                    .directory
+                    .as_ref()
+                    .expect("candidate staging directory");
+                // Separate the files so two producers with the same basename can both be read.
+                let index = candidate.files.len().to_string();
+                let path = Path::new(&index).join(name);
+                tokio::fs::create_dir(directory.path().join(&index)).await?;
+                stage_candidate(storage, &selected, &directory.path().join(&path))
+                    .await
+                    .with_context(|| format!("stage candidate binary {producer}/{name}"))?;
+                candidate.files.push(StagedFile {
+                    path,
+                    id: format!("candidate:{index}"),
+                    file: CandidateFile {
+                        input: selected,
+                        arch: header.arch.clone(),
+                        hdrmd5: header.hdrmd5.clone(),
+                    },
+                });
+            }
+        }
+        Ok(candidate)
+    }
+
+    pub(crate) fn update(&self, pool: &mut Pool, repo: RepoId) -> Result<()> {
+        let loaded = self.loaded;
+        if loaded.removed.is_empty() && loaded.files.is_empty() {
+            return Ok(());
+        }
+        // Keep original native solvables for all unchanged binaries. Updating by
+        // identity and path rereads only new files, never reconstructing public headers.
+        let mut retained = Vec::new();
+        for id in pool.packages(repo) {
+            let binary = pool.pkg(id).context("unknown public solvable")?;
+            let origin = binary
+                .build_id()
+                .context("public binary has no row identity")?;
+            if !loaded.removed.contains(&origin.parse()?) {
+                let path = binary
+                    .path()
+                    .context("public binary has no repository path")?;
+                retained.push((path, origin.to_owned()));
+            }
+        }
+        let bins: Vec<_> = retained
+            .iter()
+            .map(|(path, id)| BinRef {
+                path: Path::new(path.strip_prefix("./").unwrap_or(path)),
+                id,
+            })
+            .chain(loaded.files.iter().map(|candidate| BinRef {
+                path: &candidate.path,
+                id: &candidate.id,
+            }))
+            .collect();
+        let directory = loaded
+            .directory
+            .as_ref()
+            .map_or(Path::new(""), TempDir::path);
+        pool.update_from_bins(repo, directory, &bins)
+            .context("merge candidate binaries into the local solver repository")?;
+        let mut producers = Vec::new();
+        for id in pool.packages(repo) {
+            let binary = pool.pkg(id).context("unknown candidate solvable")?;
+            if let Some(file) = self.file(binary.build_id()) {
+                ensure!(
+                    binary.name() == file.input.name
+                        && binary.arch() == file.arch.as_str()
+                        && binary.header_md5().as_deref() == Some(file.hdrmd5.as_str()),
+                    "candidate binary header differs from snapshot: {}",
+                    file.input.filename
+                );
+                producers.push((id, file.input.producer.as_str()));
+            }
+        }
+        pool.set_repo_producers(repo, producers)?;
+        Ok(())
+    }
+
+    fn file(&self, origin: Option<&str>) -> Option<&CandidateFile> {
+        let index: usize = origin?.strip_prefix("candidate:")?.parse().ok()?;
+        self.loaded.files.get(index).map(|staged| &staged.file)
+    }
+
+    pub(crate) fn selected_files(
+        &self,
+        pool: &Pool,
+        hashes: &PreparedHashes,
+    ) -> HashMap<String, CandidateFile> {
+        hashes
+            .dep2pkg
+            .iter()
+            .filter_map(|(name, &id)| {
+                let file = self.file(pool.pkg(id)?.build_id())?;
+                Some((name.clone(), file.clone()))
+            })
+            .collect()
+    }
+}
+
+async fn stage_candidate(storage: &StorageClient, input: &FixedInput, path: &Path) -> Result<()> {
+    let mut response = storage
+        .scc_object(obsr_storage_client::ShardId(input.shard), &input.artifact)
+        .await?;
+    let mut file = tokio::fs::File::create(path).await?;
+    let mut digest = Sha256::new();
+    let mut remaining = input.size;
+    while let Some(chunk) = response.chunk().await? {
+        remaining = remaining
+            .checked_sub(u64::try_from(chunk.len())?)
+            .context("candidate binary exceeds its recorded size")?;
+        digest.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    ensure!(
+        remaining == 0
+            && crate::sha256_hex(digest.finalize().into()) == input.sha256.as_str().as_bytes(),
+        "candidate binary does not match its recorded size and digest"
+    );
+    Ok(())
 }
 
 /// One trusted repostore snapshot, owned independently of any libsolv pool.
@@ -281,12 +542,47 @@ mod tests {
     use std::io::{Seek as _, SeekFrom};
 
     use obsr_model::types::ProjectName;
+    use obsr_solv::{BinaryInfo, RepoOrder};
     use obsr_storage_client::{
         CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId,
         ShardKind, ShardRouter,
     };
     use wiremock::matchers::{header, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn removed_candidate_row_exposes_remote_fallback_without_hiding_a_shared_source() -> Result<()>
+    {
+        let binary = |name: &str, id: &str| BinaryInfo {
+            name: name.into(),
+            version: "1".into(),
+            arch: "noarch".into(),
+            source: Some("shared-source".into()),
+            path: Some(format!("{name}.rpm")),
+            id: Some(id.into()),
+            ..BinaryInfo::default()
+        };
+        let mut pool = pool_for(RepositoryFormat::Rpm);
+        let local =
+            pool.repo_from_data("local", &[binary("removed", "1"), binary("other", "2")])?;
+        pool.repo_from_data("remote", &[binary("removed", "3")])?;
+        let candidate = LoadedCandidate {
+            directory: None,
+            removed: HashSet::from([1]),
+            files: Vec::new(),
+        };
+
+        candidate.overlay().update(&mut pool, local)?;
+        pool.create_whatprovides(RepoOrder::Ordered)?;
+        let hashes = pool.prepare_full_hashes("local", &Default::default());
+        let selected = |name| pool.pkg(*hashes.dep2pkg.get(name)?);
+        assert_eq!(
+            selected("removed").and_then(|pkg| pkg.build_id()),
+            Some("3")
+        );
+        assert_eq!(selected("other").and_then(|pkg| pkg.build_id()), Some("2"));
+        Ok(())
+    }
 
     struct Catalog(ShardEndpoint);
 

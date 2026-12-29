@@ -67,7 +67,7 @@ pub const TRANSFER_FINALIZE_PATH: &str = "/v1/transfers/{transfer_id}/{attempt}/
 pub const TRANSFER_INPUT_PATH: &str = "/v1/transfers/inputs/{binary_id}";
 /// Transfer marker for an installed package view on a repository shard.
 pub const TRANSFER_VIEW_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/_transfer";
-/// Service-only access to an immutable SCC input or repository view manifest.
+/// Service-only access to immutable SCC inputs, views, and backing objects.
 pub const SCC_MANIFEST_PATH: &str = "/v1/scc/{kind}/{sha256}";
 /// Service-only readiness probe for the SCC repository storage contract.
 pub const SCC_READINESS_PATH: &str = "/v1/scc/readiness";
@@ -75,6 +75,24 @@ pub const SCC_READINESS_PATH: &str = "/v1/scc/readiness";
 pub const SCC_FREEZE_INPUT_PATH: &str = "/v1/scc/freeze-input";
 /// Service-only verification of an immutable dependency on its owning shard.
 pub const SCC_VERIFY_INPUT_PATH: &str = "/v1/scc/verify-input";
+/// Scheduler-only view snapshot with optional private overlay.
+pub const SCC_SNAPSHOT_PATH: &str = "/v1/scc/snapshot";
+/// Scheduler-only rebase of a revalidated run.
+pub const SCC_REBASE_PATH: &str = "/v1/scc/rebase";
+/// Scheduler-only publication of a fixed point.
+pub const SCC_PROMOTE_PATH: &str = "/v1/scc/promote";
+/// Scheduler-only retirement of superseded policy state.
+pub const SCC_ROLLBACK_PATH: &str = "/v1/scc/rollback";
+/// Scheduler-only exact input preparation.
+pub const SCC_PREPARE_PATH: &str = "/v1/scc/prepare";
+/// Explicit, idempotent cleanup of a preparation on its original shard.
+pub const SCC_RELEASE_PREPARE_PATH: &str = "/v1/scc/release-prepare";
+/// Scheduler-only topology reconciliation.
+pub const SCC_RECONCILE_PATH: &str = "/v1/scc/reconcile";
+
+pub(crate) fn scc_scheduler_url(base: &Url, operation: &str) -> Result<Url, RouteError> {
+    append(base, ["v1", "scc", operation])
+}
 
 pub(crate) fn scc_readiness_url(base: &Url) -> Result<Url, RouteError> {
     append(base, ["v1", "scc", "readiness"])

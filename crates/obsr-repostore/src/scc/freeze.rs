@@ -168,8 +168,32 @@ async fn freeze(state: &RepostoreState, input: LegacyInput) -> Result<FixedInput
 
 fn local_failure(error: ApiError) -> anyhow::Error {
     let (status, body) = error.into_parts();
-    anyhow::anyhow!("{} ({status}): {}", body.error, body.message)
+    LocalSelectionFailure {
+        status,
+        message: body.message,
+    }
+    .into()
 }
+
+#[derive(Debug)]
+pub(super) struct LocalSelectionFailure {
+    status: StatusCode,
+    message: String,
+}
+
+impl LocalSelectionFailure {
+    pub(super) fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
+impl std::fmt::Display for LocalSelectionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.status)
+    }
+}
+
+impl std::error::Error for LocalSelectionFailure {}
 
 fn missing() -> ApiError {
     ApiError::new(

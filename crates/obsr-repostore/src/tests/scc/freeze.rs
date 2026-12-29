@@ -7,23 +7,36 @@ use obsr_db::build::scc::{
 use obsr_model::scc::{PolicyMode, PolicyOptions, PolicyRevision};
 use obsr_model::types::{Producer, ProjectName};
 use obsr_storage_client::{
-    CatalogFuture, ClientError, ProjectPlacement, ServiceToken, ShardCatalog, ShardRouter,
-    StorageClient,
+    CatalogFuture, ClientError, PreparedInputs, ProjectPlacement, ServiceToken, ShardCatalog,
+    ShardRouter, StorageClient,
     scc::{InputSelection, LegacyInput},
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 
 use super::super::*;
 
-struct FixtureShards(Vec<ShardEndpoint>);
+struct FixtureShards {
+    endpoints: Vec<ShardEndpoint>,
+    consumer: ShardId,
+}
 
 impl ShardCatalog for FixtureShards {
     fn endpoints(&self) -> CatalogFuture<'_, Vec<ShardEndpoint>> {
-        Box::pin(async { Ok(self.0.clone()) })
+        Box::pin(async { Ok(self.endpoints.clone()) })
     }
 
-    fn placement<'a>(&'a self, _: &'a ProjectName) -> CatalogFuture<'a, Option<ProjectPlacement>> {
-        Box::pin(async { Ok(None) })
+    fn placement<'a>(
+        &'a self,
+        project: &'a ProjectName,
+    ) -> CatalogFuture<'a, Option<ProjectPlacement>> {
+        Box::pin(async {
+            Ok(
+                (project.as_str() == REMOTE_PROJECT).then_some(ProjectPlacement {
+                    src: self.consumer,
+                    repo: self.consumer,
+                }),
+            )
+        })
     }
 }
 
@@ -62,16 +75,19 @@ async fn freezes_exact_legacy_bytes_on_source_shard_and_rejects_missing_refs() -
     let token = source.workspace.path().join("freeze-token");
     std::fs::write(&token, SERVICE)?;
     let client = StorageClient::new(
-        ShardRouter::new(Arc::new(FixtureShards(vec![
-            ShardEndpoint {
-                kind: ShardKind::Repository,
-                id: source_shard,
-                name: "main".into(),
-                internal_url: origin.parse()?,
-                external_url: origin.parse()?,
-            },
-            consumer_endpoint.clone(),
-        ]))),
+        ShardRouter::new(Arc::new(FixtureShards {
+            endpoints: vec![
+                ShardEndpoint {
+                    kind: ShardKind::Repository,
+                    id: source_shard,
+                    name: "main".into(),
+                    internal_url: origin.parse()?,
+                    external_url: origin.parse()?,
+                },
+                consumer_endpoint.clone(),
+            ],
+            consumer: consumer_endpoint.id,
+        })),
         ServiceToken::new(token),
     )?;
     assert!(source.store.state.scc_storage.set(client.clone()).is_ok());
@@ -116,17 +132,23 @@ async fn freezes_exact_legacy_bytes_on_source_shard_and_rejects_missing_refs() -
         size: old.size,
         shard: source_shard,
     };
-    let prepared = consumer
-        .prepare_scc_selections(vec![InputSelection::Legacy(selection.clone())])
+    let consumer_prpa: Prpa = format!("{REMOTE_PROJECT}/{REPO}/{ARCH}").parse()?;
+    client.check_scc_readiness(consumer_endpoint.id).await?;
+    let prepared = client
+        .prepare_scc_selections(&consumer_prpa, &[InputSelection::Legacy(selection.clone())])
         .await?;
-    let manifest =
-        crate::scc::load_inputs(&consumer.state, remote.repo_shard_id, prepared.reference())
-            .await?;
+    let manifest = client
+        .scc_inputs(prepared.shard(), prepared.reference())
+        .await?;
     let [fixed] = manifest.as_slice() else {
         anyhow::bail!("expected a single frozen dependency");
     };
     let original_manifest = prepared.reference().clone();
+    let pin = roots::PreparePinId(prepared.pin_id());
     let lease = dispatch_consumer(&source, remote.id, prepared).await?;
+    let mut tx = source.db().pool().begin().await?;
+    assert!(!roots::release_prepare(&mut tx, pin).await?);
+    tx.rollback().await?;
     assert!(selection.matches(fixed));
     assert_eq!(fixed.shard, source_shard.0);
     let object = fixed.artifact.key.parse()?;
@@ -207,7 +229,7 @@ async fn freezes_exact_legacy_bytes_on_source_shard_and_rejects_missing_refs() -
 async fn dispatch_consumer(
     f: &Fixture,
     project_id: i64,
-    prepared: crate::scc::PreparedInputs,
+    prepared: PreparedInputs,
 ) -> anyhow::Result<JobLease> {
     let prpa = Prpa::new(REMOTE_PROJECT.parse()?, REPO.parse()?, ARCH.parse()?);
     let arch = prpa.arch().clone();
@@ -295,8 +317,9 @@ async fn dispatch_consumer(
     else {
         anyhow::bail!("expected a new consumer job");
     };
-    prepared.bind(&mut tx).await?;
+    assert!(roots::release_prepare(&mut tx, roots::PreparePinId(prepared.pin_id())).await?);
     tx.commit().await?;
+    prepared.release().await?;
     let lease = f.claim().await?;
     assert_eq!(lease.job.id, job);
     Ok(lease)
