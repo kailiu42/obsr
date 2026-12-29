@@ -736,7 +736,9 @@ pub(crate) mod fixtures {
         CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardRouter,
         StorageClient,
     };
-    use sqlx::PgTransaction;
+    use sqlx::{PgPool, PgTransaction};
+
+    use super::{ArchState, Lookat};
 
     pub(crate) const SRCMD5: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     pub(crate) const META: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  source";
@@ -839,6 +841,15 @@ pub(crate) mod fixtures {
                 )
                 .await
                 .expect("schedule fixture job")
+        }
+
+        pub(crate) async fn settle_exhausted(
+            &self,
+            pool: &PgPool,
+            state: &mut ArchState,
+            queue: &mut Lookat,
+        ) -> Result<bool> {
+            super::settle_exhausted(pool, &self.epoch, state, queue).await
         }
     }
 }

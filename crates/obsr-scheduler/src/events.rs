@@ -953,6 +953,8 @@ async fn abort_running_attempt(
 
 #[cfg(test)]
 mod tests {
+    mod check_meta;
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::Path;
