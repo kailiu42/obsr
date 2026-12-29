@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pickle
 import stat
+import sys
 import tempfile
 
 from build_observations import UnitLogs, install_progress, recipe_unit, task_unit
@@ -150,7 +151,7 @@ class _EventReader(pickle.Unpickler):
         raise pickle.UnpicklingError(f"unexpected event log class: {module}.{name}")
 
 
-def _read_outcomes(log, parts=None, policy_tasks=()):
+def _read_outcomes(log, parts=None, policy_tasks=(), dependency_receipts=None):
     completed, restored, failed = set(), set(), {}
     policy_skips = set()
     if not log.exists():
@@ -174,9 +175,18 @@ def _read_outcomes(log, parts=None, policy_tasks=()):
             payload = base64.b64decode(record["vars"])
             data = _EventReader(io.BytesIO(payload)).load()
             task = data.taskid
-            if (event == "runQueueTaskStarted" and task in policy_tasks
-                    and getattr(data, "noexec", False)):
-                policy_skips.add(task)
+            if task in policy_tasks:
+                if event == "runQueueTaskStarted":
+                    policy_skips.discard(task)
+                    if getattr(data, "noexec", False):
+                        policy_skips.add(task)
+                if dependency_receipts is not None and task in dependency_receipts:
+                    if event == "runQueueTaskCompleted" and task in policy_skips:
+                        dependency_receipts[task] = "skipped_by_policy"
+                    elif event == "runQueueTaskSkipped" and getattr(data, "reason", None) == "covered":
+                        dependency_receipts[task] = "covered by setscene"
+                    elif event in ("runQueueTaskStarted", "runQueueTaskFailed"):
+                        dependency_receipts[task] = None
             if parts is not None:
                 parts.lifecycle(event, data, policy_skip=task in policy_skips)
             if event == "sceneQueueTaskCompleted":
@@ -486,10 +496,23 @@ def run(s):
         runtime = json.loads(queue.read_text(encoding="utf-8"))
         with s.tinfoil() as handle:
             graph, pns = _identity_graph(s, handle, runtime["deps"])
-            parts = UnitLogs(s.top, s.tmp, graph["tids"], frozenset(assigned)) if assigned else None
+            reported = frozenset(assigned or ())
+            parts = UnitLogs(s.top, s.tmp, graph["tids"], reported) if assigned else None
             if parts is not None:
                 parts.check_inapplicable(runtime["check_inapplicable"])
-            completed, failed = _read_outcomes(log, parts, frozenset(runtime["check_tasks"]))
+            policy_tasks = frozenset(runtime["check_tasks"])
+            # The worker imports per-unit logs only for assigned report roots.
+            # Put excluded dependencies' decisions in the existing job log.
+            dependencies = {tid: None for tid in policy_tasks
+                            if graph["tids"][tid][0] not in reported}
+            completed, failed = _read_outcomes(log, parts, policy_tasks, dependencies)
+            for tid, status in sorted(dependencies.items()):
+                if status is not None:
+                    unit, task = graph["tids"][tid]
+                    print(f"OBSR check policy: [{unit}:{task}] {status}", file=sys.stderr)
+            for unit in runtime["check_inapplicable"]:
+                if unit not in reported:
+                    print(f"OBSR check policy: [{unit}] not_applicable", file=sys.stderr)
             units = _units(graph, runtime["unihashes"], assigned,
                            completed, failed, result.returncode)
             succeeded = {unit["unit"] for unit in units if unit["status"]["code"] == "succeeded"}

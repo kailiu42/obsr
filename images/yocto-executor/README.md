@@ -101,6 +101,8 @@ after launch. The serial console is for diagnostics, not settlement.
   or an output-producing test task conflicts with the exclusion.
   Native signatures, hash equivalence, and sstate reuse are unchanged.
   Per-unit logs distinguish `skipped_by_policy` from `covered by setscene`.
+  For excluded dependencies outside the reported units, those decisions
+  appear with the unit and task name in the job log.
   To advertise `recipe-check-v1:yocto`, configure the accepted BitBake commits
   in `yocto.executors.<release>.check_bitbake_commits` and point
   `yocto.recipe_check_acceptance` to a protected JSON array of acceptance
