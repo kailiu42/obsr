@@ -11,6 +11,7 @@ use sqlx::{PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
 
 use super::jobs::JobAttempt;
+use super::scc::ledger::record_effective_inputs;
 use super::{BuildError, Target};
 use crate::events::{self, NewEvent};
 
@@ -734,6 +735,9 @@ pub(super) async fn record_settlement(
     settlement: Settlement,
 ) -> Result<(), BuildError> {
     let row = write_settlement(tx, job, attempt, settlement).await?;
+    if matches!(row.code.as_str(), "succeeded" | "unchanged") {
+        record_effective_inputs(tx, job, attempt).await?;
+    }
     let target = Prpa::new(
         row.project_name.parse()?,
         row.repository_name.parse()?,

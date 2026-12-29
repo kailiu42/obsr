@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use obsr_db::build::scheduling::load_check_rules;
+use obsr_db::build::{Target, scc::ledger::latest_effective_inputs, scheduling::load_check_rules};
 use obsr_db::source::meta::{
     FlagSpec, GroupSpec, MetaError, PackageMetaChildren, PersonSpec, ProjectMetaChildren,
     RepositoryPathKind, RepositoryPathSpec, RepositorySpec,
@@ -89,6 +89,71 @@ async fn load_project(db: &TestDb, id: i64) -> ProjectMetaChildren {
         .await
         .expect("load project metadata")
         .children
+}
+
+#[tokio::test]
+async fn architecture_reorder_preserves_baselines_but_removal_clears_them() -> TestResult {
+    let db = fixture().await;
+    let project = create_project(&db, "Stable").await;
+    let x86 = "x86_64".parse()?;
+    let i586 = "i586".parse()?;
+    let mut children = ProjectMetaChildren {
+        repositories: vec![RepositorySpec {
+            architectures: vec![x86, i586],
+            ..repository("standard")
+        }],
+        ..ProjectMetaChildren::default()
+    };
+    replace_project(&db, project, children.clone()).await?;
+    let pool = db.db().pool();
+    let repository_id: i64 =
+        sqlx::query_scalar("SELECT id FROM repositories WHERE project_id = $1")
+            .bind(project)
+            .fetch_one(pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO stable_job_input_baseline
+             (repository_id, arch, member, job_id, attempt, outcome, finished_at)
+         VALUES ($1, 'x86_64', 'pkg', 1, 1, 'succeeded', now()),
+                ($1, 'i586', 'pkg', 2, 1, 'succeeded', now())",
+    )
+    .bind(repository_id)
+    .execute(pool)
+    .await?;
+
+    children.repositories[0].architectures.swap(0, 1);
+    replace_project(&db, project, children.clone()).await?;
+    assert_eq!(
+        load_project(&db, project).await.repositories,
+        children.repositories
+    );
+    children.repositories[0].architectures.pop();
+    replace_project(&db, project, children.clone()).await?;
+    assert_eq!(
+        load_project(&db, project).await.repositories,
+        children.repositories
+    );
+
+    let pkg = "pkg".parse()?;
+    let removed = Target {
+        repository_id,
+        arch: "x86_64".parse()?,
+    };
+    let retained = Target {
+        repository_id,
+        arch: "i586".parse()?,
+    };
+    let mut tx = pool.begin().await?;
+    assert!(
+        latest_effective_inputs(&mut tx, &removed, &pkg)
+            .await?
+            .is_none()
+    );
+    let baseline = latest_effective_inputs(&mut tx, &retained, &pkg)
+        .await?
+        .expect("reordering did not erase the retained baseline");
+    assert_eq!(baseline.job.id.get(), 2);
+    Ok(())
 }
 
 #[tokio::test]

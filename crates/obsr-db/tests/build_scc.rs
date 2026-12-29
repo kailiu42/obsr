@@ -1,5 +1,7 @@
 #![cfg(feature = "testing")]
 
+#[path = "build_scc/fixed_inputs.rs"]
+mod fixed_inputs;
 #[path = "build_scc/frozen.rs"]
 mod frozen;
 #[path = "build_scc/imports.rs"]
@@ -12,6 +14,8 @@ mod promotion;
 mod publication;
 #[path = "build_scc/roots.rs"]
 mod roots;
+#[path = "build_scc/stable_inputs.rs"]
+mod stable_inputs;
 
 use std::{error::Error, time::Duration};
 
