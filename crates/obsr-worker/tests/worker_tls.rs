@@ -2016,7 +2016,7 @@ async fn legacy_worker_refuses_recipe_check_disable_and_invalid_policy_before_st
             .hello
             .capabilities
             .iter()
-            .any(|cap| cap == "recipe-check-v1:rpm")
+            .any(|cap| obsr_proto::recipe_check::RecipeCheckFormat::from_capability(cap).is_some())
     );
     for (job, value) in [(1, "0"), (2, "invalid")] {
         let mut message = assign(job, LEASE);
