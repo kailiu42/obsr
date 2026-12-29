@@ -86,6 +86,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bstr"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
+dependencies = [
+ "memchr",
+ "serde_core",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -847,6 +857,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsr-buildrecipe"
+version = "0.1.0"
+dependencies = [
+ "bstr",
+ "regex",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "obsr-config"
 version = "0.1.0"
 dependencies = [
@@ -869,6 +889,7 @@ dependencies = [
  "futures-util",
  "md-5",
  "metrics",
+ "obsr-buildrecipe",
  "obsr-config",
  "obsr-model",
  "regex",
