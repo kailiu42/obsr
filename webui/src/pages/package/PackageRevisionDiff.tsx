@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { Link, useLocation, useNavigate } from "@tanstack/react-router";
+import { useEffect, useEffectEvent } from "react";
 import type { Schema } from "../../api/client";
 import { ProblemError } from "../../api/problem";
 import { packageDiffOptions } from "../../api/queries/packages";
@@ -51,20 +53,52 @@ export function PackageRevisionDiff({
   rev: number;
   orev?: number;
 }) {
+  const { hash, state } = useLocation();
+  const navigate = useNavigate();
   const result = useQuery(
     packageDiffOptions(project, packageName, mode, rev, orev),
   );
-  const { items, pagination, page, pageSize } = useClientPagination(
+  const scope = JSON.stringify([project, packageName, mode, rev, orev]);
+  const { items, pagination, page, pageSize, goToPage } = useClientPagination(
     result.data?.files ?? noFiles,
-    JSON.stringify([project, packageName, mode, rev, orev]),
+    scope,
   );
+  const loading =
+    result.isPending || (mode === "linkdiff" && result.isFetching);
+  const fileNumber = Number(/^diff-file-([1-9]\d*)$/.exec(hash)?.[1]);
+  const anchorPage =
+    !loading &&
+    !result.isError &&
+    fileNumber <= (result.data?.files.length ?? 0)
+      ? Math.ceil(fileNumber / pageSize)
+      : undefined;
+  const selectAnchorPage = useEffectEvent(goToPage);
+  useEffect(() => {
+    if (anchorPage === undefined) return;
+    if (page !== anchorPage) selectAnchorPage(anchorPage);
+    else document.getElementById(hash)?.scrollIntoView();
+  }, [anchorPage, hash, page, pageSize, scope, state.__TSR_key]);
+
+  async function changePage(nextPage: number) {
+    if (nextPage === page) return;
+    if (anchorPage !== undefined) {
+      // Remove the old target before changing pages so it cannot restore itself.
+      await navigate({
+        search: true,
+        hash: "",
+        replace: true,
+        resetScroll: false,
+      });
+    }
+    goToPage(nextPage);
+  }
   if (result.isError)
     return (
       <p className="core-error" role="alert">
         {describeError(result.error)}
       </p>
     );
-  if (result.isPending || (mode === "linkdiff" && result.isFetching))
+  if (loading)
     return (
       <p className="core-muted" role="status">
         Loading comparison…
@@ -94,18 +128,54 @@ export function PackageRevisionDiff({
             <ul className="grid gap-1" role="list">
               {items.map((file, index) => {
                 const number = (page - 1) * pageSize + index + 1;
+                const id = `diff-file-${number}`;
                 return (
                   <li key={number} className="wrap-anywhere">
-                    <a className="body-link" href={`#diff-file-${number}`}>
+                    <Link
+                      className="body-link"
+                      to="."
+                      search={true}
+                      hash={id}
+                      resetScroll={false}
+                      hashScrollIntoView={false}
+                      onClick={(event) => {
+                        if (
+                          event.button !== 0 ||
+                          event.metaKey ||
+                          event.altKey ||
+                          event.ctrlKey ||
+                          event.shiftKey
+                        )
+                          return;
+                        const heading = document.getElementById(id);
+                        heading?.focus({ preventScroll: true });
+                        if (hash === id) {
+                          event.preventDefault();
+                          heading?.scrollIntoView();
+                        }
+                      }}
+                    >
                       {fileName(file)}
-                    </a>{" "}
+                    </Link>{" "}
                     <span className="core-muted">({states[file.state]})</span>
                   </li>
                 );
               })}
             </ul>
           </nav>
-          <Pagination {...pagination} label="Changed files" />
+          <Pagination
+            {...pagination}
+            label="Changed files"
+            onPageChange={(nextPage) => void changePage(nextPage)}
+            onPrevious={
+              pagination.onPrevious
+                ? () => void changePage(page - 1)
+                : undefined
+            }
+            onNext={
+              pagination.onNext ? () => void changePage(page + 1) : undefined
+            }
+          />
           {items.map((file, index) => {
             const id = `diff-file-${(page - 1) * pageSize + index + 1}`;
             return (
