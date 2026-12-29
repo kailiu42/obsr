@@ -1,4 +1,5 @@
 use obsr_db::build::jobs::{CancelMode, CancelOutcome, JobAttempt};
+use obsr_db::build::lock_repository_writer;
 use obsr_db::build::scc::lock_targets;
 use obsr_model::events::{Event, EventPayload, SccSlotOutcome, SccSlotSettledV1};
 use obsr_model::types::{Attempt, LeaseId};
@@ -49,6 +50,85 @@ async fn assert_stale_inputs(
         ),
         "worker download lookup accepted {context}: {lease:?} on {target:?}"
     );
+}
+
+#[tokio::test]
+async fn package_job_visibility_reads_cancelled_jobs_without_the_writer_lock() -> TestResult {
+    let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
+    let ordinary = "one".parse()?;
+    let non_package = "two".parse()?;
+    let actual = artifact("inputs/visibility");
+    let mut tx = fixture.begin().await?;
+    let ordinary_job = PgBuildJobs
+        .create_with_producer(
+            &mut tx,
+            &fixture.epoch,
+            fixture.dispatch(&ordinary, 0, &actual, None).job,
+            fixture.producers[0],
+        )
+        .await?;
+    assert_eq!(
+        PgBuildJobs
+            .cancel(
+                &mut tx,
+                &fixture.epoch,
+                JobAttempt {
+                    id: ordinary_job,
+                    attempt: Attempt::new(0),
+                },
+                CancelMode::Discard,
+            )
+            .await?,
+        CancelOutcome::Cancelled
+    );
+    let non_package_job = PgBuildJobs
+        .create_with_producer(
+            &mut tx,
+            &fixture.epoch,
+            fixture.dispatch(&non_package, 1, &actual, None).job,
+            fixture.producers[1],
+        )
+        .await?;
+    sqlx::query(
+        "UPDATE build_jobs SET kind = 'yocto_build', buildinfo = NULL, task_spec = '{}'::jsonb
+         WHERE id = $1",
+    )
+    .bind(non_package_job.get())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let wrong_arch = Target {
+        arch: "aarch64".parse()?,
+        ..fixture.target.clone()
+    };
+    let wrong_repository = Target {
+        repository_id: i64::MAX,
+        ..fixture.target.clone()
+    };
+    let mut writer = fixture.begin().await?;
+    lock_repository_writer(&mut writer, &fixture.target).await?;
+    let mut reader = fixture.pool().begin_with("BEGIN READ ONLY").await?;
+    sqlx::query("SET LOCAL lock_timeout = '250ms'")
+        .execute(&mut *reader)
+        .await?;
+    for (target, job, expected) in [
+        (&fixture.target, ordinary_job, Some(false)),
+        (&wrong_arch, ordinary_job, None),
+        (&wrong_repository, ordinary_job, None),
+        (&fixture.target, JobId::new(i64::MAX), None),
+        (&fixture.target, non_package_job, None),
+    ] {
+        assert_eq!(
+            ledger::package_job_visibility(&mut reader, target, job).await?,
+            expected,
+            "job {job:?} on {target:?}"
+        );
+    }
+    reader.commit().await?;
+    writer.commit().await?;
+    fixture.close().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -523,6 +603,14 @@ async fn superseded_lease_cannot_pin_private_inputs_from_an_old_snapshot() -> Te
     );
     tx.commit().await?;
 
+    let mut reader = pool.begin_with("BEGIN READ ONLY").await?;
+    assert_eq!(
+        ledger::package_job_visibility(&mut reader, &fixture.target, job).await?,
+        Some(true),
+        "cancelled bounded job"
+    );
+    reader.commit().await?;
+
     let mut tx = fixture.begin().await?;
     let shard: i64 = sqlx::query_scalar("SELECT repo_shard_id FROM projects WHERE id = $1")
         .bind(fixture.project)
@@ -545,6 +633,11 @@ async fn superseded_lease_cannot_pin_private_inputs_from_an_old_snapshot() -> Te
     );
     assert_stale_inputs(&mut tx, &fixture.target, lease, "retired generation").await;
     assert_eq!(
+        ledger::package_job_visibility(&mut tx, &fixture.target, job).await?,
+        Some(true),
+        "the durable job stays private without its slot"
+    );
+    assert_eq!(
         ledger::settle(
             &mut tx,
             &fixture.target,
@@ -564,6 +657,11 @@ async fn superseded_lease_cannot_pin_private_inputs_from_an_old_snapshot() -> Te
         CompletionStatus::Stale
     );
     assert_eq!(PgBuildJobs.purge_terminal(&mut tx, cutoff).await?, 1);
+    assert_eq!(
+        ledger::package_job_visibility(&mut tx, &fixture.target, job).await?,
+        None,
+        "a purged job must not be treated as public"
+    );
     assert_stale_inputs(&mut tx, &fixture.target, lease, "purged job").await;
     assert_eq!(ledger::actual_inputs(&mut tx, job).await?, Some(actual));
     assert_eq!(
