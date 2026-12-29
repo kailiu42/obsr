@@ -1,5 +1,8 @@
 #![cfg(feature = "testing")]
 
+#[path = "build_scc/lease.rs"]
+mod lease;
+
 use std::{error::Error, time::Duration};
 
 use obsr_db::build::jobs::{
@@ -174,7 +177,7 @@ impl Fixture {
         .await?)
     }
 
-    async fn finish_job(&self, job: JobId) -> TestResult<JobLease> {
+    async fn claim_job(&self, job: JobId) -> TestResult<JobLease> {
         let [claim]: [_; 1] = PgBuildJobQueue::new(self.db.db())
             .claim(
                 &BuildJobSelector {
@@ -192,6 +195,11 @@ impl Fixture {
             .expect("one scheduled job");
         let lease = claim.item.lease;
         assert_eq!(lease.job.id, job);
+        Ok(lease)
+    }
+
+    async fn finish_job(&self, job: JobId) -> TestResult<JobLease> {
+        let lease = self.claim_job(job).await?;
         let mut tx = self.begin().await?;
         assert!(
             ledger::inputs_for_lease(&mut tx, &self.target, lease)
@@ -445,6 +453,137 @@ async fn slot_job_and_inputs_are_atomic_and_epoch_does_not_fence_valid_import() 
     else {
         panic!("redelivery must not create a generation");
     };
+    tx.commit().await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn job_purge_preserves_inputs_until_slots_and_comparisons_are_retired() -> TestResult {
+    let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
+    let names = ["one".parse()?, "two".parse()?];
+    let ring = [component("ring", &names)];
+    let run = fixture.runs("source:old", &ring).await?[0];
+    let actual = artifact("original-consumption");
+    let mut tx = fixture.begin().await?;
+    let Dispatched::New(job, dispatched) = ledger::dispatch(
+        &mut tx,
+        &fixture.epoch,
+        guard(run, None),
+        fixture.dispatch(&names[0], 0, &actual, None),
+    )
+    .await?
+    else {
+        panic!("new logical job");
+    };
+    tx.commit().await?;
+
+    let lease = fixture.finish_job(job).await?;
+    let candidate = fixture.candidate(None, "old-candidate").await?;
+    let mut tx = fixture.begin().await?;
+    let CompletionStatus::Accepted(settled) = ledger::settle(
+        &mut tx,
+        &fixture.target,
+        Completion::Imported {
+            lease,
+            expected: guard(dispatched, None),
+            candidate: Some(candidate),
+        },
+    )
+    .await?
+    else {
+        panic!("accepted attempt");
+    };
+    PgBuildJobs
+        .mark_imported_with_files(&mut tx, lease.job, &[])
+        .await?;
+    tx.commit().await?;
+
+    let cutoff = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
+    let mut tx = fixture.begin().await?;
+    assert_eq!(PgBuildJobs.purge_terminal(&mut tx, cutoff).await?, 1);
+    assert_eq!(
+        ledger::collect_actual_inputs(&mut tx, &fixture.target).await?,
+        0
+    );
+    tx.commit().await?;
+
+    // Recover the active run from a fresh transaction with no ordinary job row.
+    let mut tx = fixture.begin().await?;
+    let slots = ledger::spent_slots(&mut tx, &fixture.target, settled.generation).await?;
+    assert_eq!(slots[0].job_id, job.get());
+    assert_eq!(slots[0].outcome.as_deref(), Some("succeeded"));
+    assert_eq!(
+        ledger::actual_inputs(&mut tx, job).await?.as_ref(),
+        Some(&actual)
+    );
+    let Started::New(_, next) = ledger::start(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        Start {
+            events: &["source:new"],
+            policy_revision: fixture.revision,
+            stable: None,
+            replaces: &[settled],
+            components: &ring,
+        },
+    )
+    .await?
+    else {
+        panic!("new external generation");
+    };
+    let next = guard(next[0], None);
+    let differences = artifact("suppressed-against-retired-job");
+    let comparison = ledger::Suppression {
+        member: &names[0],
+        baseline: job,
+        key: "recomputed-vector",
+        differences: &differences,
+    };
+    ledger::record_suppression(&mut tx, &fixture.epoch, &fixture.target, next, comparison).await?;
+    assert_eq!(
+        ledger::retire_terminal(&mut tx, &fixture.target, cutoff).await?,
+        1
+    );
+    assert!(
+        ledger::spent_slots(&mut tx, &fixture.target, settled.generation)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        ledger::collect_actual_inputs(&mut tx, &fixture.target).await?,
+        0
+    );
+    assert_eq!(
+        ledger::suppressed(&mut tx, &fixture.target, next, comparison)
+            .await?
+            .as_ref(),
+        Some(&differences)
+    );
+    assert_eq!(
+        ledger::actual_inputs(&mut tx, job).await?.as_ref(),
+        Some(&actual)
+    );
+
+    ledger::stop(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        next,
+        Stop::GraphChanged,
+        &json!({}),
+    )
+    .await?;
+    assert_eq!(
+        ledger::retire_terminal(&mut tx, &fixture.target, cutoff).await?,
+        1
+    );
+    assert_eq!(
+        ledger::collect_actual_inputs(&mut tx, &fixture.target).await?,
+        1
+    );
+    assert_eq!(ledger::actual_inputs(&mut tx, job).await?, None);
     tx.commit().await?;
     fixture.close().await;
     Ok(())

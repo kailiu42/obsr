@@ -4,8 +4,8 @@ mod inputs;
 mod settlement;
 
 pub use inputs::{
-    JobInputs, Suppression, actual_inputs, inputs_for_lease, record_actual_inputs,
-    record_suppression, suppressed,
+    JobInputs, Suppression, actual_inputs, collect_actual_inputs, inputs_for_lease,
+    record_actual_inputs, record_suppression, suppressed,
 };
 pub use settlement::{Completion, CompletionStatus, retire_terminal, settle};
 

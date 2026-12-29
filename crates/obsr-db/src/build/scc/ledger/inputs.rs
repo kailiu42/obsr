@@ -10,7 +10,7 @@ use crate::build::{
     jobs::JobLease,
     lock_repository_writer,
     scc::{
-        SccError, lock_target,
+        SccError, lock_target, require_read_committed,
         views::{self, PinKind, ViewPinId},
     },
 };
@@ -31,13 +31,16 @@ pub struct JobInputs {
 ///
 /// # Errors
 ///
-/// Returns stale for a superseded or expired bounded assignment, or a database error.
+/// Requires READ COMMITTED so the generation check sees writes committed before
+/// the repository lock was acquired. Returns stale for a superseded or expired
+/// bounded assignment, or a database error.
 /// A normal job with no bounded slot returns `None`.
 pub async fn inputs_for_lease(
     tx: &mut PgTransaction<'_>,
     target: &Target,
     lease: JobLease,
 ) -> Result<Option<JobInputs>, SccError> {
+    require_read_committed(tx).await?;
     lock_repository_writer(tx, target).await?;
     let id = lease.job.id.get();
     let attempt = i32::try_from(lease.job.attempt.get()).map_err(|_| SccError::InvalidInput)?;
@@ -102,7 +105,9 @@ pub async fn record_actual_inputs(
         return Err(SccError::InvalidInput);
     }
     let inserted = sqlx::query(
-        "INSERT INTO scc_job_input (job_id, actual_ref) VALUES ($1, $2)
+        "INSERT INTO scc_job_input (job_id, repository_id, arch, member, actual_ref)
+         SELECT id, repository_id, arch, package_name, $2
+         FROM build_jobs WHERE id = $1 FOR KEY SHARE
          ON CONFLICT (job_id) DO NOTHING",
     )
     .bind(job.get())
@@ -132,6 +137,32 @@ pub async fn actual_inputs(
     .fetch_optional(connection)
     .await?
     .map(|reference| reference.0))
+}
+
+/// Retires snapshots for a target after their job, slot and comparison references are gone.
+///
+/// This releases database references only; the artifact store owns the bytes.
+///
+/// # Errors
+///
+/// Requires READ COMMITTED and returns an error if storage cannot be updated.
+pub async fn collect_actual_inputs(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+) -> Result<u64, SccError> {
+    require_read_committed(tx).await?;
+    lock_repository_writer(tx, target).await?;
+    Ok(sqlx::query(
+        "DELETE FROM scc_job_input i WHERE i.repository_id = $1 AND i.arch = $2
+         AND NOT EXISTS (SELECT FROM build_jobs j WHERE j.id = i.job_id)
+         AND NOT EXISTS (SELECT FROM scc_slot s WHERE s.job_id = i.job_id)
+         AND NOT EXISTS (SELECT FROM scc_suppression s WHERE s.baseline_job_id = i.job_id)",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
 }
 
 /// Identifies an exact suppressed comparison relative to real consumption.
@@ -193,9 +224,9 @@ pub async fn record_suppression(
     let inserted = sqlx::query(
         "INSERT INTO scc_suppression
          (repository_id, arch, generation, member, baseline_job_id, comparison_key, differences_ref)
-         SELECT j.repository_id, j.arch, $3, j.package_name, j.id, $6, $7
-         FROM build_jobs j WHERE j.repository_id = $1 AND j.arch = $2
-           AND j.package_name = $4 AND j.id = $5
+         SELECT i.repository_id, i.arch, $3, i.member, i.job_id, $6, $7
+         FROM scc_job_input i WHERE i.repository_id = $1 AND i.arch = $2
+           AND i.member = $4 AND i.job_id = $5
          ON CONFLICT DO NOTHING",
     )
     .bind(target.repository_id)

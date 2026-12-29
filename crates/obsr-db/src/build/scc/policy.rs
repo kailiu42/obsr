@@ -8,7 +8,7 @@ use obsr_model::types::{Login, ProjectName};
 use sqlx::types::Json;
 use sqlx::{PgExecutor, PgTransaction};
 
-use super::SccError;
+use super::{SccError, require_read_committed};
 use crate::events::{self, NewEvent};
 
 /// The persisted explicit values, their effective values, and CAS revision.
@@ -174,17 +174,6 @@ pub async fn reset_policy(
     actor: &Login,
 ) -> Result<PolicyRecord, SccError> {
     write_policy(tx, project_id, expected, PolicyOptions::default(), actor).await
-}
-
-async fn require_read_committed(tx: &mut PgTransaction<'_>) -> Result<(), SccError> {
-    let read_committed: bool =
-        sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
-            .fetch_one(&mut **tx)
-            .await?;
-    if !read_committed {
-        return Err(SccError::InvalidInput);
-    }
-    Ok(())
 }
 
 async fn validate_targets(

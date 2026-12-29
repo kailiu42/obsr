@@ -32,6 +32,17 @@ pub enum SccError {
     InvalidInput,
 }
 
+async fn require_read_committed(tx: &mut PgTransaction<'_>) -> Result<(), SccError> {
+    let read_committed: bool =
+        sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !read_committed {
+        return Err(SccError::InvalidInput);
+    }
+    Ok(())
+}
+
 /// Fences the scheduler and acquires target writer locks in database key order.
 ///
 /// Call before composing writes spanning multiple targets. Hold until commit; never
