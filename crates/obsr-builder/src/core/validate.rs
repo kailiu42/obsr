@@ -10,7 +10,7 @@ use obsr_proto::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    Bootstrap, Budget, ValidationError, checked_span,
+    Bootstrap, Budget, MAX_INPUT_COUNT, ValidationError, checked_span,
     limits::validate_budget,
     manifest::{ProjectMaterial, has_project_material_origin, verify_source_manifest},
     order,
@@ -35,7 +35,6 @@ pub(crate) const PESIGN_RECIPE: &str = "pesign-repackage.spec";
 pub(crate) const PESIGN_REQUEST_SUFFIX: &str = ".cpio.rsasign";
 const PESIGN_SIGNATURE_SUFFIX: &str = ".cpio.rsasign.sig";
 
-const MAX_INPUT_COUNT: usize = 8_192;
 const MAX_IDENTIFIER_BYTES: usize = 255;
 const MAX_TEXT_BYTES: usize = 4_096;
 
@@ -753,7 +752,12 @@ fn validate_install(
             return Err(ValidationError::Duplicate("dependency object ID"));
         }
     }
-    order::bootstrap(plan, &deps, original)
+    order::bootstrap(
+        plan,
+        &deps,
+        original,
+        profile.isolation == v1::IsolationClass::Kvm,
+    )
 }
 
 fn validate_dependency<'a>(

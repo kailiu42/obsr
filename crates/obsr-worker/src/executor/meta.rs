@@ -5,6 +5,8 @@ use std::fmt::Write;
 use anyhow::{Context, Result, ensure};
 use obsr_model::xml::{BuildInfo, buildinfo::BuildDependency};
 
+use crate::{executor::BuildPlan, inputs::frozen_startup};
+
 fn dependency_name(dep: &BuildDependency) -> Result<&str> {
     let name = dep
         .name
@@ -25,6 +27,14 @@ fn dependency_name(dep: &BuildDependency) -> Result<&str> {
 /// The scheduler owns transitive rebuild metadata. The worker does not obtain
 /// dependency `.meta` files from `ResolveInputs`.
 pub(crate) fn render(info: &BuildInfo) -> Result<String> {
+    render_inner(info, None)
+}
+
+pub(crate) fn render_kvm(plan: &BuildPlan<'_>) -> Result<String> {
+    render_inner(plan.info, Some(plan))
+}
+
+fn render_inner(info: &BuildInfo, project_boot: Option<&BuildPlan<'_>>) -> Result<String> {
     let package = info.package.as_ref().context("buildinfo has no package")?;
     let source = info
         .verifymd5
@@ -47,14 +57,19 @@ pub(crate) fn render(info: &BuildInfo) -> Result<String> {
                 .hdrmd5
                 .as_ref()
                 .with_context(|| format!("missing hdrmd5 for {name}"))?;
-            Ok((name, checksum.as_str()))
+            Ok((name, checksum.as_str(), dep))
         })
         .collect::<Result<Vec<_>>>()?;
     // All direct dependency paths have depth zero. BSBuild::gen_meta sorts
     // them by binary name, then by the complete line as a tiebreaker.
-    deps.sort_unstable();
+    deps.sort_unstable_by_key(|&(name, checksum, _)| (name, checksum));
+    if let Some(plan) = project_boot {
+        // The assignment has passed preflight. Only the same fully pinned
+        // startup dependency can appear more than once on a KVM attempt.
+        deps.dedup_by(|(_, _, a), (_, _, b)| a == b && frozen_startup(plan, a));
+    }
     let mut meta = format!("{source}  {package}\n");
-    for (name, checksum) in deps {
+    for (name, checksum, _) in deps {
         writeln!(meta, "{checksum}  {name}").expect("writing to String cannot fail");
     }
     Ok(meta)

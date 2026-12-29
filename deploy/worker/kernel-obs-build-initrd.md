@@ -23,7 +23,7 @@ command line.
 | `modprobe` | `/sbin` → `usr/sbin`; `/usr/sbin/modprobe` → `../bin/kmod`; `/usr/bin/kmod` is executable ELF64, with interpreter `/lib64/ld-linux-x86-64.so.2` (`/lib64` → `usr/lib64`). |
 | Loader closure | The archive resolves `libzstd.so.1`, `liblzma.so.5`, `libz.so.1`, `libcrypto.so.3`, `libc.so.6`, and the transitive `libjitterentropy.so.3` in `/usr/lib64`. The cache and `/etc/ld.so.conf` are present; the latter adds `/usr/local/lib64` and `/usr/local/lib` and includes `/etc/ld.so.conf.d/*.conf`; no such directory was in this sample. |
 | Module metadata and config | `modules.{builtin,builtin.bin,dep,dep.bin}` under `/usr/lib/modules/6.12.0-160000.43-default`; vendor snippets under `/usr/lib/modprobe.d`. |
-| `mkfs.ext4` | Neither a `mkfs.ext4` entry nor its usual `mke2fs` target exists in the archive. Formatting a new disk requires the frozen project's tool closure. |
+| `mkfs.ext4` | Neither a `mkfs.ext4` entry nor its usual `mke2fs` target exists in the archive. The stock archive does not meet the native KVM boot contract. |
 | Drivers | `virtio_pci` is listed in `modules.builtin`; `virtio_blk.ko.zst` and `ext4.ko.zst` are in the archive and in `modules.dep`. `ext4` depends on `crc16`, `mbcache`, and `jbd2`. Neither `modules.builtin` nor `modules.dep` lists the virtio-vsock transport. |
 
 Reproduce in an empty directory as an unprivileged user: use `rpm -qpl`,

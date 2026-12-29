@@ -89,7 +89,7 @@ impl Fields {
     }
 }
 
-pub(super) fn identity(text: &str) -> Result<(String, String, String)> {
+pub(crate) fn identity(text: &str) -> Result<(String, String, String)> {
     Fields::parse(text)?.identity()
 }
 
@@ -238,14 +238,14 @@ fn architecture(arch: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-pub(super) struct Version<'a> {
-    pub(super) epoch: Option<&'a str>,
-    pub(super) upstream: &'a str,
-    pub(super) revision: Option<&'a str>,
+pub(crate) struct Version<'a> {
+    pub(crate) epoch: Option<&'a str>,
+    pub(crate) upstream: &'a str,
+    pub(crate) revision: Option<&'a str>,
 }
 
 impl<'a> Version<'a> {
-    pub(super) fn parse(version: &'a str) -> Result<Self> {
+    pub(crate) fn parse(version: &'a str) -> Result<Self> {
         let (epoch, rest) = version
             .split_once(':')
             .map_or((None, version), |(epoch, rest)| (Some(epoch), rest));

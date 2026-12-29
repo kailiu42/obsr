@@ -636,6 +636,40 @@ fn bootstrap_distinguishes_omitted_and_empty_directives() {
 }
 
 #[test]
+fn only_project_boot_objects_can_repeat_in_kvm_vminstall() {
+    let mut spec = spec();
+    let mut trusted = profile();
+    trusted.isolation = v1::IsolationClass::Kvm;
+    spec.profile.as_mut().unwrap().isolation = trusted.isolation.into();
+    let validate = |spec: &v1::BuildSpec| validate(&start(spec.encode_to_vec()), RUN, &trusted, 32);
+    let kernel = add_dep(
+        &mut spec,
+        "kernel-obs-build",
+        v1::DependencyFlags::default(),
+    );
+    let ordinary = add_dep(&mut spec, "libdemo", v1::DependencyFlags::default());
+    let set_vminstall = |spec: &mut v1::BuildSpec, ids| {
+        spec.inputs
+            .as_mut()
+            .unwrap()
+            .install
+            .as_mut()
+            .unwrap()
+            .vminstall = Some(v1::BootstrapList { object_ids: ids });
+    };
+    set_vminstall(&mut spec, vec![kernel, ordinary, kernel]);
+    assert_eq!(
+        validate(&spec).unwrap().bootstrap().vminstall,
+        [kernel, ordinary]
+    );
+    set_vminstall(&mut spec, vec![kernel, ordinary, ordinary]);
+    assert!(matches!(
+        validate(&spec),
+        Err(ValidationError::Duplicate("bootstrap directive"))
+    ));
+}
+
+#[test]
 fn install_exposure_and_metadata_flags_are_independent() {
     let mut spec = spec();
     for (name, flags) in [

@@ -58,7 +58,10 @@ mod pod;
 mod pty;
 mod rpm;
 
+pub(crate) use alpine::visit_apk;
+pub(crate) use arch::open_boot_archive;
 pub use buildtime::prepare_obs_build_services;
+pub(crate) use debian::{DebianVersion, debian_identity, visit_deb};
 pub use guest::run_guest;
 pub use outputs::{verify_artifacts, verify_pesign_artifacts};
 pub use pod::{POD_PREFLIGHT_EXIT_CODE, PodPreflightError, PodRuntime, run_pod, run_pod_preflight};

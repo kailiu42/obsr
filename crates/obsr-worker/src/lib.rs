@@ -28,7 +28,6 @@ mod yocto;
 use std::{collections::BTreeSet, ffi::OsStr, path::Path, sync::Arc};
 
 use anyhow::{Result, ensure};
-use obsr_builder::core::TrustedProfile;
 use obsr_proto::{
     PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY,
     YOCTO_PROTOCOL_REVISION,
@@ -54,7 +53,7 @@ struct Runtime {
     plane: WorkerDataPlane,
     cache: cache::BinaryCache,
     resources: resources::Resources,
-    native_kvm: Option<Arc<TrustedProfile>>,
+    native_kvm: Option<executor::native::Profiles>,
     cgroups: Option<Arc<cgroup::Cgroups>>,
     kube: Option<kube::Controller>,
     yocto: Option<yocto::Host>,
@@ -86,7 +85,7 @@ pub async fn run(path: &Path) -> Result<()> {
         filter: None,
     })?;
     let config = WorkerConfig::load(path)?;
-    let native_kvm = executor::native::load(&config)?.map(Arc::new);
+    let native_kvm = executor::native::load(&config)?;
     let health = Health::new();
     let session_ready = health.component("gateway");
     let router = admin_router(health, Some(install_metrics()?));
@@ -175,11 +174,11 @@ pub async fn run(path: &Path) -> Result<()> {
                 hello.protocol_revision = YOCTO_PROTOCOL_REVISION;
                 hello.capabilities.push(YOCTO_CAPABILITY.to_owned());
             }
-            if native_kvm.is_some() {
+            if let Some(profiles) = &native_kvm {
                 hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
                 hello
                     .capabilities
-                    .push(executor::native::CAPABILITY.to_owned());
+                    .extend(profiles.capabilities().map(str::to_owned));
             } else if kube.is_some() {
                 hello.capabilities.push(kube::NATIVE_CAPABILITY.to_owned());
             }

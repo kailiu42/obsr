@@ -47,9 +47,9 @@ or put the OBSR agent into the initrd.
    project or mark actual kernel dependencies `notmeta`.
 
 The bootstrap build does not enable any worker capabilities. Use only formats
-supported by the deployed worker when configuring native KVM consumers. Do
-not remove RPM runtime supplementation until a verified, published replacement
-is available on the consumer's build path.
+supported by the deployed worker when configuring native KVM consumers.
+Before upgrading RPM consumers to this boot contract, publish a verified
+replacement that contains both early tools on the consumer's build path.
 
 ## Native build and inspection
 
@@ -131,5 +131,5 @@ both early tools ran from the unpacked initrd. `rpmlint` reported `no-binary`
 and root-path/FHS diagnostics for the boot images; neither diagnostic was
 suppressed. This was a local package check, not a staging publication or VM
 boot. Publish a freshly verified package in your RPM bootstrap repository and
-verify its object digest on the consuming path before removing the worker's
-runtime supplementation.
+verify its object digest on the consuming path before upgrading the worker:
+the worker no longer adds missing tools to the initrd.

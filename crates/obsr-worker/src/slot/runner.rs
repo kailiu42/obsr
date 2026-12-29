@@ -419,7 +419,7 @@ impl Job {
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
         };
         *mode = plan.mode;
-        let meta = match executor::meta::render(&info) {
+        let meta = match executor::meta::render_kvm(&plan) {
             Ok(meta) => meta,
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
         };
@@ -465,8 +465,8 @@ impl Job {
                 },
                 grant: self.grant,
                 slot: self.slot,
-                clock,
             },
+            clock,
             self.cancel.clone(),
         )
         .await)

@@ -3,9 +3,10 @@
 Use a dedicated Linux build host. The systemd examples run as root. For
 official Linux packages, follow the
 [release verification and installation guide](../release/README.md) before
-installing the worker. Systemd package workers use native KVM for RPM
-builds. Use the [Pod worker](../helm/obsr/docs/k3s-pod-worker.md) for Debian,
-Arch, or Alpine builds. The separate [Yocto pools](#yocto-workers-kvm-or-rootless-podman)
+installing the worker. On x86-64, systemd package workers use native KVM
+for RPM, Debian, Arch, and Alpine builds. On AArch64, native package KVM
+supports RPM only. The [Pod worker](../helm/obsr/docs/k3s-pod-worker.md)
+remains a separate route. The [Yocto pools](#yocto-workers-kvm-or-rootless-podman)
 keep their own backends.
 
 Provide a WorkerGateway URL, an OIDC client authorized for workers and
@@ -19,9 +20,9 @@ streams over HTTP/2.
 ## Worker isolation
 
 Projects without an explicit isolation policy require a VM (`vm`).
-KVM workers satisfy the default. Route the RPM repositories intended for
-KVM to a dedicated RPM worker pool; use a separate Pod worker pool for
-other package formats. See [worker pool routing](../helm/obsr/README.md#build-workers).
+KVM workers satisfy the default. Route repositories intended for native KVM
+to a KVM worker pool; a separate Pod worker pool can serve projects whose
+policy admits its runtime. See [worker pool routing](../helm/obsr/README.md#build-workers).
 If no worker matches the effective policy, jobs stay `scheduled` with a
 `details` message rather than falling back to weaker isolation.
 
@@ -32,8 +33,9 @@ additional worker formats.
 
 ## Recipe check qualification
 
-Builds leave recipe tests to the tool by default. A job that disables
-recipe tests requires an accepted worker profile for its package format.
+Builds leave recipe tests to the tool by default. Only RPM jobs can disable
+recipe tests on the native package routes, and only with an accepted worker
+profile. The four-format KVM rollout does not change this gate.
 
 After verifying a native profile against RFC-0009 §8, an operator can set
 `recipe_check_acceptance` to an absolute path to a protected JSON record. Keep
@@ -43,7 +45,9 @@ marker) as separate, reviewable runs of the exact profile. Record their IDs
 as `enabled_failure_run`, `disabled_success_run`, and `enabled_success_run`.
 The record also needs `capability` (`recipe-check-v1:<format>`), `architecture`,
 `isolation`, `profile`, and `image`. For native KVM, use `recipe-check-v1:rpm`,
-`kvm`, and the boot-composition SHA-256 for both `profile` and `image`.
+`kvm`, and the v5 boot-composition SHA-256 for both `profile` and `image`.
+Repeat qualification when the composition changes; a v4 composition does
+not qualify a v5 boot.
 For native Kubernetes, use the native runtime name, `profile_digest`, and
 the exact digest-pinned build image. The record is an operator sign-off on
 the evidence, not a substitute for running acceptance. It must be a regular
@@ -109,10 +113,10 @@ KVM uses the grant for vCPUs, CPU quota, guest RAM, and disk. It reserves
 additional host memory for QEMU and virtiofsd; the disk grant covers both
 the disposable ext4 job disk and staging on the host. Guests have no NIC.
 
-## Native RPM/KVM worker
+## Native package KVM worker
 
-Set `build.native_kvm` to run native RPM builds on x86-64 or AArch64.
-The worker does not need obs-build:
+Set `build.native_kvm` to enable the package worker. The worker does not
+need obs-build:
 
 ```yaml
 build:
@@ -121,18 +125,62 @@ build:
   native_kvm: {}
 ```
 
+After KVM host preflight, the worker advertises format capabilities
+automatically. Do not add them to `worker.capabilities`.
+
+| Recipe | Frozen package format | Capability |
+| --- | --- | --- |
+| `.spec` | RPM | `native-kvm-rpm-v1` |
+| `.dsc` | DEB (`amd64` package, `x86_64` worker and repository) | `native-kvm-deb-v1` |
+| `PKGBUILD` | Arch (`.pkg.tar.gz`, `.pkg.tar.xz`, `.pkg.tar.zst`) | `native-kvm-arch-v1` |
+| `APKBUILD` | APK | `native-kvm-apk-v1` |
+
+These are native builds, not cross builds. Non-RPM KVM jobs need a
+resource grant and a matching project recipe and repository configuration;
+Alpine requires `Type: apk`, `Binarytype: apk`, and `Repotype: apk`. Native
+KVM negotiates the project-boot worker protocol and does not connect at
+an older revision. PESIGN and project certificate/key recipe directives
+remain RPM-only on the native KVM route.
+
 For each attempt, the worker selects `kernel-obs-build` from the project's
-frozen `VMinstall` inputs. The RPM must match the build architecture and
-contain a usable kernel and initrd. The guest agent comes from the frozen
-VM-install inputs when present, otherwise from the worker binary. Required
-early boot tools can come from the initrd or frozen packages. The worker
-does not read host boot files or retry with another boot chain. Missing
-or unusable project boot inputs are reported as failed builds
-(`ProjectBoot`); host faults and cancellation are handled separately.
-See the [Leap 16 initrd inspection](kernel-obs-build-initrd.md) for
-observed package contents and limitations and the
+frozen `VMinstall` inputs. The published package must match the recipe
+format and native architecture and contain the kernel and raw initrd as
+root-level regular `.build.kernel.kvm` and `.build.initrd.kvm` files. The
+raw initrd must already contain the required early boot tools and their
+loader, libraries, and configuration; the worker no longer imports a
+tool closure from other packages. The agent comes from the pinned native
+`obsr-guest-agent` VM-install input when selected, otherwise from the
+worker binary. Invalid selected agent material does not fall back to the
+embedded agent. The worker does not read host boot files or retry with
+another boot chain.
+
+With the current dispatcher, jobs without frozen bootstrap evidence stay
+scheduled. If an assignment reaches the worker but its verified package
+cannot supply usable boot material, the attempt fails as `ProjectBoot`;
+storage or host faults and cancellation are handled separately. Before
+upgrading a pool, verify the complete replacement boot package through
+the consumer repository's path. The
+[Leap 16 initrd inspection](kernel-obs-build-initrd.md) documents why the
+inspected stock RPM is not sufficient. The
 [native KVM acceptance fixture](../../crates/obsr-worker/tests/native_kvm.rs)
-for validating a project boot RPM on a disposable host.
+validates a project boot RPM on a disposable host.
+
+The `selected native KVM boot inputs` event (`stage=Select`) records
+`run`, `target_project`, `target_repository`, and `target_arch`. The
+separate `repository` field identifies the boot package's source, not
+necessarily the build target. Other fields are `source`, `format` (the
+builder `RecipeFormat` enum name), `object` (the exact boot package
+SHA-256), `isa`, `machine`, `transport`, and `protocol_minor`.
+`kernel`, `initrd`, `overlay`, `final_initrd`, `profile`, `agent`, and
+optional `agent_object` give the SHA-256 of the kernel, raw initrd,
+generated overlay, final initrd passed to QEMU, trusted profile, agent
+binary, and selected agent package,
+respectively. `composition` is the v5 boot-composition SHA-256. Use these
+fields instead of the former `rpm`, `agent_rpm`, and `tool_closure` fields.
+Selection evidence records host-verified inputs; it does not establish a
+successful launch, guest handshake, or build.
+On failure, the worker records the attempt and, when known, the target,
+boot phase, and authority (for example, `project` versus `storage`).
 
 * The host needs QEMU, accessible `/dev/kvm` and `/dev/vhost-vsock`, and
   delegated cgroup v2 `cpu` and `memory` controllers (`Delegate=yes` with
@@ -249,8 +297,8 @@ For **each** stage, supply one x86-64 `kernel-obs-build` RPM tagged
 digest. It must contain a kernel and matching initrd that boot via
 virtio-vsock. Do not assume the
 [inspected stock Leap RPM](kernel-obs-build-initrd.md) is sufficient.
-Supply native `modprobe` and `mkfs.ext4` in the initrd or as resolvable
-tagged project inputs with their loader, libraries and configuration.
+Supply native `modprobe` and `mkfs.ext4` in each initrd with their loader,
+libraries, and configuration.
 Do not tag an `obsr-guest-agent` RPM for VM install in this fixture:
 the test exercises the embedded agent. Each `*-native_boot.sha256`
 lists one `sha256  RPM-basename` row per `vminstall` or `preinstall`

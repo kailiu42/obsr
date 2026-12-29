@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     fs::{self, Permissions},
     io,
     os::unix::fs::PermissionsExt as _,
@@ -169,14 +169,14 @@ async fn stage_with_budget(
         .then(|| pesign::check_sources(&resolved.sources))
         .transpose()
         .map_err(InputError::Recipe)?;
-    let binaries = binaries(plan, resolved)?;
+    let binaries = match_binaries(plan, resolved, cache.is_some())?;
     // Cache materialization can copy across filesystems or retain an unlinked
     // inode. Charge the full staged size before downloading.
     let sizes = resolved
         .sources
         .iter()
         .map(|input| input.size)
-        .chain(resolved.binaries.iter().map(|input| input.size));
+        .chain(binaries.iter().map(|(_, binary)| binary.record.size));
     let native_staged_bytes = sum_staged(sizes, 4096)
         .filter(|&size| size <= native_input_cap)
         .ok_or(InputError::Manifest(
@@ -466,6 +466,63 @@ fn binaries<'a>(
     plan: &BuildPlan<'_>,
     resolved: &'a ResolveInputsResponse,
 ) -> Result<Vec<(usize, ResolvedBinary<'a>)>, InputError> {
+    match_binaries(plan, resolved, false)
+}
+
+pub(crate) fn startup_reference(dep: &BuildDependency) -> bool {
+    dep.vminstall == Some(true)
+        && matches!(
+            dep.name.as_deref(),
+            Some("kernel-obs-build" | "obsr-guest-agent")
+        )
+}
+
+/// The assignment no longer includes the scheduler's private digest annotation.
+/// Require the complete native package identity here; equivalence of two
+/// resolved objects is checked separately against ResolveInputs.
+pub(crate) fn frozen_startup(plan: &BuildPlan<'_>, dep: &BuildDependency) -> bool {
+    plan.info.arch.as_ref().is_some_and(|arch| {
+        arch.as_str() == "x86_64"
+            && dep.repoarch.as_ref() == Some(arch)
+            && dep.arch.as_ref().is_some_and(|binary_arch| {
+                binary_arch.as_str()
+                    == if plan.dependencies == RecipeType::Dsc {
+                        "amd64"
+                    } else {
+                        "x86_64"
+                    }
+            })
+    }) && startup_reference(dep)
+        && dep.noinstall != Some(true)
+        && dep.project.is_some()
+        && dep.repository.is_some()
+        && dep
+            .package
+            .as_ref()
+            .is_some_and(|pkg| pkg.as_str() != Producer::VOLATILE)
+        && dep
+            .binary
+            .as_ref()
+            .is_some_and(|file| matches_binary_suffix(plan.dependencies, file.as_str()))
+        && dep
+            .version
+            .as_deref()
+            .is_some_and(|version| !version.is_empty())
+        && dep.hdrmd5.is_some()
+}
+
+fn match_binaries<'a>(
+    plan: &BuildPlan<'_>,
+    resolved: &'a ResolveInputsResponse,
+    project_boot: bool,
+) -> Result<Vec<(usize, ResolvedBinary<'a>)>, InputError> {
+    struct Expected<'a, 'r> {
+        index: usize,
+        dependency: &'a BuildDependency,
+        repeated: bool,
+        resolved: Option<&'r BinaryInput>,
+    }
+
     let info = plan.info;
     let mut expected = HashMap::with_capacity(info.build_dependencies.len());
     for (index, dependency) in info.build_dependencies.iter().enumerate() {
@@ -483,17 +540,53 @@ fn binaries<'a>(
             .as_deref()
             .filter(|name| !name.is_empty())
             .ok_or(InputError::Manifest("build dependency lacks a name"))?;
-        if expected.insert(name, (index, dependency)).is_some() {
-            return Err(InputError::Manifest("duplicate build dependency name"));
+        match expected.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(Expected {
+                    index,
+                    dependency,
+                    repeated: false,
+                    resolved: None,
+                });
+            }
+            Entry::Occupied(mut entry) => {
+                let first = entry.get_mut();
+                if !project_boot
+                    || first.dependency != dependency
+                    || !frozen_startup(plan, dependency)
+                {
+                    return Err(InputError::Manifest("duplicate build dependency name"));
+                }
+                first.repeated = true;
+            }
         }
     }
-    let mut binaries = Vec::with_capacity(resolved.binaries.len());
+    const UNEXPECTED: InputError = InputError::Manifest("unexpected or duplicate resolved binary");
+    let mut binaries = Vec::with_capacity(expected.len());
     for binary in &resolved.binaries {
-        let (index, dep) = expected
-            .remove(binary.name.as_str())
-            .ok_or(InputError::Manifest(
-                "unexpected or duplicate resolved binary",
-            ))?;
+        let entry = expected.get_mut(binary.name.as_str()).ok_or(UNEXPECTED)?;
+        let dep = entry.dependency;
+        // A repeated startup reference is one input only if the assignment pins
+        // its published producer and the full resolution record is identical.
+        let startup = || {
+            project_boot
+                && frozen_startup(plan, dep)
+                && dep
+                    .package
+                    .as_ref()
+                    .is_some_and(|pkg| pkg.as_str() == binary.package)
+        };
+        if let Some(first) = entry.resolved {
+            if first == binary && startup() {
+                continue;
+            }
+            return Err(UNEXPECTED);
+        }
+        if entry.repeated && !startup() {
+            return Err(InputError::Manifest(
+                "repeated startup binary differs from buildinfo",
+            ));
+        }
         let checksum = dep
             .hdrmd5
             .as_ref()
@@ -514,15 +607,16 @@ fn binaries<'a>(
             return Err(InputError::Manifest("resolved binary is empty"));
         }
         binaries.push((
-            index,
+            entry.index,
             ResolvedBinary {
                 file: BinaryFile::try_from(binary)?,
                 dependency: dependency_provenance(dep, binary)?,
                 record: binary,
             },
         ));
+        entry.resolved = Some(binary);
     }
-    if !expected.is_empty() {
+    if binaries.len() != expected.len() {
         return Err(InputError::Manifest(
             "resolved inputs are missing a build dependency",
         ));
@@ -956,6 +1050,71 @@ mod tests {
                 "resolved inputs are missing a build dependency"
             ))
         ));
+    }
+
+    #[test]
+    fn kvm_collapses_only_identical_frozen_startup_references() -> anyhow::Result<()> {
+        for name in ["kernel-obs-build", "obsr-guest-agent", "ordinary"] {
+            let filename = format!("{name}_1-1_amd64.deb");
+            let (mut info, mut record) = binary_fixture("demo.dsc", "Type: dsc", &filename);
+            info.project = Some("Build".parse()?);
+            info.repository = Some("standard".parse()?);
+            info.package = Some("demo".parse()?);
+            info.srcmd5 = Some(ALPHA_MD5.parse()?);
+            record.name = name.into();
+            let dep = &mut info.build_dependencies[0];
+            dep.name = Some(name.into());
+            dep.project = Some(record.project.parse()?);
+            dep.repository = Some(record.repository.parse()?);
+            dep.repoarch = Some(record.arch.parse()?);
+            dep.package = Some(record.package.parse()?);
+            dep.binary = Some(record.filename.parse()?);
+            dep.arch = Some("amd64".parse()?);
+            dep.version = Some("1".into());
+            dep.release = Some("1".into());
+            dep.vminstall = Some(true);
+            let duplicate = dep.clone();
+            info.build_dependencies.push(duplicate);
+            let mut manifest = ResolveInputsResponse {
+                binaries: vec![record.clone(), record],
+                ..Default::default()
+            };
+            let startup = name != "ordinary";
+            assert_eq!(
+                crate::executor::native_inputs::validate(&plan(&info), "x86_64", true).is_ok(),
+                startup,
+                "{name}"
+            );
+            assert!(crate::executor::args::validate_pod_for_arch("x86_64", &info).is_err());
+            assert!(binaries(&plan(&info), &manifest).is_err(), "{name}");
+            let matched = match_binaries(&plan(&info), &manifest, true);
+            if !startup {
+                assert!(matched.is_err());
+                continue;
+            }
+            let metadata = crate::executor::meta::render_kvm(&plan(&info))?;
+            assert_eq!(
+                metadata.lines().filter(|line| line.ends_with(name)).count(),
+                1
+            );
+            let matched = matched?;
+            assert_eq!(matched.len(), 1);
+            assert_eq!(matched[0].0, 0);
+            assert_eq!(matched[0].1.dependency.vminstall, Some(true));
+
+            manifest.binaries[1].sha256 = OMEGA_SHA256.into();
+            assert!(match_binaries(&plan(&info), &manifest, true).is_err());
+            manifest.binaries.pop();
+            assert_eq!(match_binaries(&plan(&info), &manifest, true)?.len(), 1);
+            info.build_dependencies[1].runscripts = Some(true);
+            assert!(match_binaries(&plan(&info), &manifest, true).is_err());
+            info.build_dependencies[1].runscripts = None;
+            for dep in &mut info.build_dependencies {
+                dep.binary = None;
+            }
+            assert!(match_binaries(&plan(&info), &manifest, true).is_err());
+        }
+        Ok(())
     }
 
     #[test]

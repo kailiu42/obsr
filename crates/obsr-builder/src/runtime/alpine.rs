@@ -2,6 +2,7 @@
 
 pub(super) mod install;
 pub(super) mod package;
+pub(crate) use package::visit_apk;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

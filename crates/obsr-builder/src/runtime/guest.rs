@@ -347,68 +347,31 @@ fn mount_boot_filesystems(tools: &EarlyTools) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EarlyTools {
-    modprobe: Option<PathBuf>,
-    modprobe_loader: Option<PathBuf>,
+    modprobe: PathBuf,
     mkfs_ext4: Option<PathBuf>,
-    mkfs_ext4_loader: Option<PathBuf>,
-    mkfs_ext4_config: Option<PathBuf>,
-    tool_library_path: Option<PathBuf>,
 }
 
 impl EarlyTools {
     fn load() -> Result<Self> {
         let tools = fs::read("/obsr/early-tools").context("read guest early tools")?;
         let tools: Self = serde_json::from_slice(&tools).context("decode guest early tools")?;
-        for path in [
-            &tools.modprobe,
-            &tools.modprobe_loader,
-            &tools.mkfs_ext4,
-            &tools.mkfs_ext4_loader,
-            &tools.mkfs_ext4_config,
-            &tools.tool_library_path,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            ensure!(
-                path.is_absolute(),
-                "guest early tool path is not absolute: {path:?}"
-            );
-        }
         ensure!(
-            tools.modprobe_loader.is_none() || tools.modprobe.is_some(),
-            "guest modprobe loader has no program"
-        );
-        ensure!(
-            (tools.mkfs_ext4_loader.is_none() && tools.mkfs_ext4_config.is_none())
-                || tools.mkfs_ext4.is_some(),
-            "guest ext4 formatter loader or config has no program"
+            tools.modprobe.is_absolute()
+                && tools.mkfs_ext4.as_deref().is_none_or(Path::is_absolute),
+            "guest early tool path is not absolute"
         );
         Ok(tools)
     }
+}
 
-    fn command(&self, program: &Path, loader: Option<&Path>) -> Result<Command> {
-        let mut command = if let Some(loader) = loader {
-            let library_path = self
-                .tool_library_path
-                .as_deref()
-                .context("guest early tool loader has no library path")?;
-            let mut command = Command::new(loader);
-            command
-                .args(["--inhibit-cache", "--library-path"])
-                .arg(library_path)
-                .arg(program);
-            command
-        } else {
-            Command::new(program)
-        };
-        command
-            .env_clear()
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
-        Ok(command)
-    }
+fn early_tool_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
 }
 
 fn load_boot_modules(tools: &EarlyTools) -> Result<()> {
@@ -418,12 +381,7 @@ fn load_boot_modules(tools: &EarlyTools) -> Result<()> {
             Some(release) => release,
             slot @ None => slot.insert(kernel_release()?),
         };
-        let modprobe = tools
-            .modprobe
-            .as_deref()
-            .with_context(|| format!("guest driver {module} requires modprobe"))?;
-        let status = tools
-            .command(modprobe, tools.modprobe_loader.as_deref())?
+        let status = early_tool_command(&tools.modprobe)
             .args([
                 "--config",
                 "/dev/null",
@@ -434,7 +392,12 @@ fn load_boot_modules(tools: &EarlyTools) -> Result<()> {
                 module,
             ])
             .status()
-            .with_context(|| format!("load guest module {module} for kernel {release}"))?;
+            .with_context(|| {
+                format!(
+                    "load guest module {module} for kernel {release} using {}",
+                    tools.modprobe.display()
+                )
+            })?;
         ensure!(
             status.success(),
             "guest module {module} is unavailable for kernel {release}: {status}"
@@ -852,11 +815,7 @@ fn format_ext4(
         .mkfs_ext4
         .as_deref()
         .context("fresh guest root requires mkfs.ext4")?;
-    let mut command = tools.command(mkfs, tools.mkfs_ext4_loader.as_deref())?;
-    if let Some(config) = &tools.mkfs_ext4_config {
-        command.env("MKE2FS_CONFIG", config);
-    }
-    let mut child = command
+    let mut child = early_tool_command(mkfs)
         .args([
             "-q",
             "-F",
@@ -868,7 +827,7 @@ fn format_ext4(
         ])
         .arg(scratch)
         .spawn()
-        .context("launch trusted ext4 formatter")?;
+        .with_context(|| format!("launch project initramfs formatter {}", mkfs.display()))?;
     loop {
         if let Some(status) = child.try_wait()? {
             ensure!(status.success(), "guest ext4 formatter failed: {status}");

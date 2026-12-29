@@ -371,7 +371,9 @@ impl LocalRun {
     ) -> Result<(Self, BootPlan)> {
         budget.validate()?;
         let (recipe_checks, check_source) = resolve_checks(snapshot_checks, override_checks);
-        let trusted = kvm::trusted_profile();
+        let format =
+            crate::core::recipe_format(&inputs.recipe).context("unsupported native recipe")?;
+        let trusted = kvm::trusted_profile_for(format).context("unsupported native KVM recipe")?;
         let (inputs, (plan, prepared)) =
             Inputs::new(inputs, &trusted, budget, recipe_checks, |body, objects| {
                 let prepared = inputs::Prepared::freeze(body, objects, staging, cancel)?;
@@ -646,11 +648,16 @@ pub fn load_kvm_boot(
         "frozen KVM start record is too large"
     );
     let start = v1::Start::decode(bytes.as_slice())?;
-    let run_id = v1::BuildSpec::decode(start.spec.as_slice())?.run_id;
+    let spec = v1::BuildSpec::decode(start.spec.as_slice())?;
+    let trusted =
+        kvm::trusted_profile_for(spec.format()).context("unsupported frozen KVM recipe")?;
     select_local_boot(
-        &inputs::LaunchSpec { start, run_id },
+        &inputs::LaunchSpec {
+            start,
+            run_id: spec.run_id,
+        },
         &open_record(KVM_OBJECTS)?,
-        &kvm::trusted_profile(),
+        &trusted,
         cancel,
         agent,
     )

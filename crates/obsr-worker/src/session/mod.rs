@@ -14,6 +14,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use obsr_buildrecipe::recipe::RecipeType;
 use obsr_model::xml::BuildInfo;
 use obsr_proto::recipe_check::{RecipeCheckFormat, supports_ordinary};
 use obsr_proto::worker::v1::{
@@ -556,8 +557,14 @@ impl Supervisor {
                 .map_or((false, false), |info| {
                     let disabled = info.check == Some(false);
                     let allowed = (!disabled || crate::recipe_checks::accepted(&self.runtime))
-                        && preflight(&self.runtime.config, &info, Execution::NativePod, false)
-                            .is_ok();
+                        && preflight(
+                            &self.runtime.config,
+                            &info,
+                            Execution::NativePod,
+                            false,
+                            true,
+                        )
+                        .is_ok();
                     (disabled, allowed)
                 });
             self.slots.recover(
@@ -1234,7 +1241,13 @@ impl Slots {
             }
         };
         if let Some(info) = info
-            && let Err(error) = preflight(cfg, &info, execution, pesign_admitted)
+            && let Err(error) = preflight(
+                cfg,
+                &info,
+                execution,
+                pesign_admitted,
+                assign.grant.is_some(),
+            )
         {
             tracing::warn!(
                 job_id = id.job_id,
@@ -1815,10 +1828,16 @@ fn preflight(
     info: &BuildInfo,
     execution: Execution,
     pesign_admitted: bool,
+    has_grant: bool,
 ) -> Result<()> {
     match execution {
         Execution::NativeKvm => {
-            executor::validate(cfg, info, pesign_admitted, execution).map(|_| ())
+            let plan = executor::validate(cfg, info, pesign_admitted, execution)?;
+            ensure!(
+                has_grant || plan.dependencies == RecipeType::Spec,
+                "native KVM non-RPM builds require a resource grant"
+            );
+            Ok(())
         }
         Execution::NativePod => args::validate_pod_for_arch(&cfg.worker.hostarch, info).map(|_| ()),
         Execution::Yocto => Ok(()),
@@ -2221,10 +2240,10 @@ cache: {dir: /unused/cache}
     }
 
     #[test]
-    fn ordinary_format_admission_differs_between_kvm_and_native_pods() -> Result<()> {
+    fn four_format_kvm_admission_keeps_legacy_static_rpm_grants_only() -> Result<()> {
         let kvm = config_fixture(VmType::Kvm);
         let pod = config_fixture(VmType::Kube);
-        for (recipe, config, kvm_allowed) in [
+        for (recipe, config, static_kvm_allowed) in [
             ("sample.spec", "Type: spec", true),
             ("sample.dsc", "Type: deb", false),
             ("PKGBUILD", "Type: arch", false),
@@ -2235,12 +2254,14 @@ cache: {dir: /unused/cache}
             ),
         ] {
             let info = crate::pod::parse_buildinfo(&buildinfo(recipe, config))?;
+            preflight(&kvm, &info, Execution::NativeKvm, false, true)
+                .with_context(|| format!("native x86_64 KVM rejected {recipe}"))?;
             assert_eq!(
-                preflight(&kvm, &info, Execution::NativeKvm, false).is_ok(),
-                kvm_allowed,
+                preflight(&kvm, &info, Execution::NativeKvm, false, false).is_ok(),
+                static_kvm_allowed,
                 "{recipe}",
             );
-            preflight(&pod, &info, Execution::NativePod, false)
+            preflight(&pod, &info, Execution::NativePod, false, true)
                 .with_context(|| format!("native Pod rejected {recipe}"))?;
         }
         Ok(())

@@ -39,7 +39,12 @@ use crate::{
     slot::DrainCause,
 };
 
-pub(crate) const CAPABILITY: &str = "native-kvm-rpm-v1";
+const FORMATS: [(wire::RecipeFormat, &str); 4] = [
+    (wire::RecipeFormat::Rpm, "native-kvm-rpm-v1"),
+    (wire::RecipeFormat::Debian, "native-kvm-deb-v1"),
+    (wire::RecipeFormat::Arch, "native-kvm-arch-v1"),
+    (wire::RecipeFormat::Alpine, "native-kvm-apk-v1"),
+];
 const GENERATED: &str = "_generated_buildreqs";
 const GENERATED_MAX_BYTES: usize = 100_000;
 const HANDSHAKE_MS: u64 = 30_000;
@@ -53,17 +58,56 @@ struct CgroupSetup;
 #[error("{}", crate::recipe_checks::NATIVE_REQUIRED)]
 struct RecipeChecksUnavailable;
 
-pub(crate) fn load(config: &WorkerConfig) -> Result<Option<TrustedProfile>> {
-    if config.build.native_kvm.is_none() {
+pub(crate) fn reserved_capability(label: &str) -> bool {
+    FORMATS.iter().any(|(_, capability)| *capability == label)
+}
+
+pub(super) fn supports_format(arch: &str, format: wire::RecipeFormat) -> bool {
+    (arch == "x86_64" && FORMATS.iter().any(|(kind, _)| *kind == format))
+        || (arch == "aarch64" && format == wire::RecipeFormat::Rpm)
+}
+
+pub(crate) struct Profiles(Vec<(wire::RecipeFormat, &'static str, TrustedProfile)>);
+
+impl Profiles {
+    pub(crate) fn capabilities(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.0.iter().map(|(_, label, _)| *label)
+    }
+
+    fn get(&self, format: wire::RecipeFormat) -> Option<&TrustedProfile> {
+        self.0
+            .iter()
+            .find_map(|(kind, _, profile)| (*kind == format).then_some(profile))
+    }
+
+    fn for_host(arch: &str) -> Result<Self> {
+        let profiles = FORMATS
+            .iter()
+            .filter(|(format, _)| supports_format(arch, *format))
+            .map(|&(format, label)| {
+                let profile = kvm::trusted_profile_for(format)
+                    .with_context(|| format!("native KVM profile unavailable for {format:?}"))?;
+                ensure!(
+                    profile.architecture == arch,
+                    "native KVM profile does not match this worker architecture"
+                );
+                Ok((format, label, profile))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self(profiles))
+    }
+}
+
+pub(crate) fn load(config: &WorkerConfig) -> Result<Option<Profiles>> {
+    if config.build.native_kvm.is_none() || config.yocto.is_some() {
         return Ok(None);
     }
-    let profile = kvm::trusted_profile();
     ensure!(
-        profile.architecture == config.worker.hostarch,
+        config.worker.hostarch == std::env::consts::ARCH,
         "native KVM profile does not match this worker architecture"
     );
     kvm::check_host()?;
-    Ok(Some(profile))
+    Ok(Some(Profiles::for_host(&config.worker.hostarch)?))
 }
 
 pub(crate) fn input_stage_cap(config: &NativeKvm) -> u64 {
@@ -87,11 +131,11 @@ pub(crate) struct Attempt {
     pub(crate) identity: wire::ServerIdentity,
     pub(crate) grant: Option<ResourceGrant>,
     pub(crate) slot: u32,
-    pub(crate) clock: BuildClock,
 }
 
 pub(crate) async fn execute(
     attempt: Attempt,
+    clock: BuildClock,
     mut stop: watch::Receiver<CancelMode>,
 ) -> BuildResult {
     let cancellation = Arc::new(Cancellation::default());
@@ -102,10 +146,11 @@ pub(crate) async fn execute(
     let runtime = Arc::clone(&attempt.runtime);
     let root = attempt.root.clone();
     let slot = attempt.slot;
+    let identity = attempt.identity;
     let mut task = tokio::task::spawn_blocking(move || {
         let mut observed = Observed::default();
-        let result = build(attempt, &signal, &mut observed);
-        (result, observed)
+        let result = build(&attempt, &signal, &mut observed);
+        (attempt, result, observed)
     });
     let joined = loop {
         tokio::select! {
@@ -125,23 +170,26 @@ pub(crate) async fn execute(
         }
     };
     let mut result = match joined {
-        Ok((build, observed)) => {
+        Ok((mut attempt, build, observed)) => {
             let mut result = match build {
-                Ok((attempt, report)) => {
+                Ok(report) => {
                     if let Some(settlement) = rejected_report(&report, &observed) {
                         let outcome = Outcome::try_from(report.report.outcome);
                         failure(
                             &root,
+                            identity,
+                            Some(&attempt.info),
                             anyhow::anyhow!("native KVM report: {outcome:?}"),
                             settlement,
                         )
                         .await
                     } else {
-                        match collect(attempt, report).await {
+                        match collect(&mut attempt, report, clock).await {
                             Ok(result) => result,
                             Err(error) => {
                                 let settlement = boot::classify(&error);
-                                failure(&root, error, settlement).await
+                                failure(&root, identity, Some(&attempt.info), error, settlement)
+                                    .await
                             }
                         }
                     }
@@ -155,11 +203,13 @@ pub(crate) async fn execute(
                     if observed.oom_kills.is_some() {
                         settlement.outcome = JobOutcome::Failed;
                         settlement.stage = None;
+                        settlement.authority = Some("host");
                     } else if observed.log_failed {
                         settlement.outcome = JobOutcome::Badhost;
                         settlement.stage = None;
+                        settlement.authority = Some("host");
                     }
-                    failure(&root, error, settlement).await
+                    failure(&root, identity, Some(&attempt.info), error, settlement).await
                 }
             };
             if result.boot_failure.is_none() {
@@ -170,6 +220,8 @@ pub(crate) async fn execute(
         Err(error) => {
             failure(
                 &root,
+                identity,
+                None,
                 error.into(),
                 boot::Settlement {
                     retain_reason: Some("worker_task"),
@@ -211,12 +263,27 @@ fn stop_reason(mode: CancelMode) -> Option<StopReason> {
     }
 }
 
-async fn failure(root: &Path, error: anyhow::Error, settlement: boot::Settlement) -> BuildResult {
+async fn failure(
+    root: &Path,
+    identity: wire::ServerIdentity,
+    info: Option<&BuildInfo>,
+    error: anyhow::Error,
+    settlement: boot::Settlement,
+) -> BuildResult {
     let stage = settlement.stage;
+    let boot_phase = boot::phase(&error);
     let diagnostic = format!("native KVM {stage:?}: {error:#}");
     let end = diagnostic.floor_char_boundary(8192);
     tracing::warn!(
+        job_id = identity.job_id,
+        attempt = identity.attempt,
+        lease_generation = identity.lease_generation,
+        target_project = info.and_then(|info| info.project.as_ref()).map(|project| project.as_str()),
+        target_repository = info.and_then(|info| info.repository.as_ref()).map(|repository| repository.as_str()),
+        target_arch = info.and_then(|info| info.arch.as_ref()).map(|arch| arch.as_str()),
+        ?boot_phase,
         ?stage,
+        authority = settlement.authority,
         outcome = ?settlement.outcome,
         drain = settlement.retain_reason.is_some(),
         "native KVM attempt failed"
@@ -248,7 +315,7 @@ async fn failure(root: &Path, error: anyhow::Error, settlement: boot::Settlement
 fn rejected_report(run: &RunResult, observed: &Observed) -> Option<boot::Settlement> {
     let outcome = Outcome::try_from(run.report.outcome).ok()?;
     if observed.oom_kills.is_some() {
-        Some(boot::Settlement::plain(JobOutcome::Failed))
+        Some(boot::Settlement::plain(JobOutcome::Failed).attributed_to("host"))
     } else if matches!(outcome, Outcome::InfrastructureFailure | Outcome::Capacity)
         || (outcome == Outcome::Timeout && !observed.guest_started)
     {
@@ -260,10 +327,10 @@ fn rejected_report(run: &RunResult, observed: &Observed) -> Option<boot::Settlem
 }
 
 fn build(
-    attempt: Attempt,
+    attempt: &Attempt,
     cancellation: &Cancellation,
     observed: &mut Observed,
-) -> Result<(Attempt, RunResult)> {
+) -> Result<RunResult> {
     let runtime = &attempt.runtime;
     let config = &runtime.config;
     let native = config
@@ -271,11 +338,12 @@ fn build(
         .native_kvm
         .as_ref()
         .context("missing native KVM configuration")?;
+    let plan = BuildPlan::with_mode(&attempt.info, attempt.mode)?;
     let profile = runtime
         .native_kvm
-        .as_deref()
-        .context("missing native KVM profile")?;
-    let plan = BuildPlan::with_mode(&attempt.info, attempt.mode)?;
+        .as_ref()
+        .and_then(|profiles| profiles.get(plan.format()))
+        .context("missing trusted native KVM profile for the recipe format")?;
     let run_id = format!(
         "{}.{}.{}",
         attempt.identity.job_id, attempt.identity.attempt, attempt.identity.lease_generation
@@ -332,6 +400,7 @@ fn build(
         request,
         |objects, spec| {
             let selected = boot::select(spec, objects, remaining, cancellation, group_path)?;
+            boot::record(&run_id, spec, &selected);
             if attempt.info.check == Some(false)
                 && !crate::recipe_checks::accepted_native_boot(
                     runtime,
@@ -340,7 +409,6 @@ fn build(
             {
                 return Err(RecipeChecksUnavailable.into());
             }
-            boot::record(&run_id, &selected);
             qemu_oom_before.set(group.oom_kills());
             Ok(selected)
         },
@@ -371,7 +439,7 @@ fn build(
     if let Some(error) = log_error {
         return Err(error).context("writing native KVM log");
     }
-    Ok((attempt, result))
+    Ok(result)
 }
 
 fn read_counter(path: &Path) -> Option<u64> {
@@ -476,7 +544,7 @@ fn limits(
     ))
 }
 
-async fn collect(mut attempt: Attempt, run: RunResult) -> Result<BuildResult> {
+async fn collect(attempt: &mut Attempt, run: RunResult, clock: BuildClock) -> Result<BuildResult> {
     let report = run.report;
     ensure!(
         !attempt.mode.is_followup() || report.unmet_dynamic_requirements.is_empty(),
@@ -495,8 +563,7 @@ async fn collect(mut attempt: Attempt, run: RunResult) -> Result<BuildResult> {
     let mut result = BuildResult::empty(outcome);
     if outcome == JobOutcome::Succeeded {
         let plan = BuildPlan::with_mode(&attempt.info, attempt.mode)?;
-        let format = obsr_builder::core::recipe_format(plan.name)
-            .context("invalid native build recipe format")?;
+        let format = plan.format();
         let arch = attempt.runtime.config.worker.hostarch.clone();
         let manifest = report
             .manifest
@@ -542,7 +609,7 @@ async fn collect(mut attempt: Attempt, run: RunResult) -> Result<BuildResult> {
                 &attempt.runtime.config.worker.id,
             ),
             attempt.identity.job_id,
-            attempt.clock,
+            clock,
         )?
         .write(&attempt.root, &mut result, &ObsStatistics::default())
         .await?;
@@ -664,6 +731,22 @@ impl Observed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn native_labels_only_cover_loaded_host_profiles() -> Result<()> {
+        let profiles = Profiles::for_host(std::env::consts::ARCH)?;
+        let mut expected = vec!["native-kvm-rpm-v1"];
+        if cfg!(target_arch = "x86_64") {
+            expected.extend([
+                "native-kvm-deb-v1",
+                "native-kvm-arch-v1",
+                "native-kvm-apk-v1",
+            ]);
+        }
+        assert_eq!(profiles.capabilities().collect::<Vec<_>>(), expected);
+        Ok(())
+    }
 
     #[test]
     fn followup_rejects_wrong_inventory_or_rpm_digests() -> Result<()> {

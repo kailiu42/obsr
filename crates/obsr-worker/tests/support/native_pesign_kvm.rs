@@ -416,7 +416,10 @@ impl StageFixture {
         );
         assert!(
             daemon_log.lines().any(|line| {
-                line.contains("selected native KVM boot inputs") && line.contains(&boot_sha256)
+                line.contains("selected native KVM boot inputs")
+                    && line.contains("RECIPE_FORMAT_RPM")
+                    && line.contains(&boot_sha256)
+                    && line.contains("final_initrd")
             }),
             "{label}: no project boot selection for the resolved RPM {boot_sha256}:\n{daemon_log}"
         );
