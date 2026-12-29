@@ -27,8 +27,13 @@ case "$command" in
         project=$1 repository=$2
         [[ $project =~ ^obsr-e2e:legacy:[a-zA-Z0-9_-]+$ &&
            $repository =~ ^[a-zA-Z0-9_-]+$ ]] || usage
+        osc=${OBSR_QA_EXPORT_OSC:-}
+        if [[ $osc != /* || ! -f $osc || ! -x $osc ]]; then
+            printf '%s\n' 'Set OBSR_QA_EXPORT_OSC to the absolute path of the executable obsr-osc file; build it with: cargo build --locked -p obsr-osc' >&2
+            exit 1
+        fi
         : "${OBSR_QA_OSCRC:?set to the osc config for the disposable cluster}"
-        osc --config "$OBSR_QA_OSCRC" -A https://api.obsr.localhost:8443 api -X POST \
+        "$osc" --config "$OBSR_QA_OSCRC" -A https://api.obsr.localhost:8443 api -X POST \
             "/build/$project?cmd=rebuild&package=$package&repository=$repository&arch=x86_64"
         ;;
     export)

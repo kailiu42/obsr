@@ -348,7 +348,7 @@ The following cases are **untestable** with deterministic replay inputs:
   history tests for selection and ordering.
 - These projects do not produce reproducible published binaries. Check
   post-publication paths and build identifiers in a real kind build, and
-  run upstream `osc build` against that deployment for the full client flow.
+  run OBSR's Rust `osc build` against that deployment for the full client flow.
 
 ## CI
 

@@ -60,15 +60,15 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # target/compat/e2e contains a venv, private state and a separate RPM cache.
-          # Restoring a pruned target can leave Python packages without bin scripts.
+          # Keep private QA state and reports out of the Rust cache.
+          # The package cache is managed separately above.
           prefix-key: e2e-registry-${{ matrix.scenario }}-v1
           cache-targets: false
-      - name: Install cluster tools and upstream osc
+      - name: Install pinned cluster tools
         run: |
           bash "$COMPAT_ROOT/e2e/env.sh" tools
           echo "$GITHUB_WORKSPACE/target/compat/e2e/bin" >> "$GITHUB_PATH"
-      - name: Build harness and osc
+      - name: Build harness and OBSR Rust osc
         run: cargo build --locked -p obsr-compat-qa -p obsr-osc
       - name: Build Arch decoder and check snapshot observation
         if: matrix.scenario == 'arch'

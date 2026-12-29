@@ -31,12 +31,6 @@ tools() (
     tar -xzf "$tmp/helm.tgz" -C "$tmp"
     install -m 755 "$tmp/linux-amd64/helm" "$bin/helm"
     chmod 755 "$bin/kind" "$bin/kubectl"
-    # Ubuntu's python3-rpm provides the native bindings used by the rpm shim.
-    python3 -m venv "$work/venv"
-    "$work/venv/bin/pip" install --require-hashes -r "$here/upstream-osc/requirements.txt"
-    local site
-    site=$("$work/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-    printf '%s\n' /usr/lib/python3/dist-packages >"$site/obsr-system-rpm.pth"
 )
 
 images() {
