@@ -607,6 +607,11 @@ equivalence lookups or reports, for those tasks in any domain. This also
 applies to hash stream lookups and output-hash lookups. Unaffected tasks
 retain normal domain-scoped access; `ignore_sstate` still forces a miss.
 
+The scheduler uses the complete unit inventory of the configured targets
+for exclusions, not the scheduling DAG, which can omit dependencies within
+a cycle. If a partial target selection cannot prove an exact exclusion set,
+the scheduler uses a batch of the full configured targets.
+
 Cache and hash endpoints authorize the operation and domain, not a recipe
 name or runqueue. They do not infer the affected set. Do not advertise
 `recipe-check-v1:yocto` for an executor that cannot reliably produce and

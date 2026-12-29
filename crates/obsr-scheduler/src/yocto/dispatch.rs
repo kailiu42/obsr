@@ -39,7 +39,7 @@ use obsr_yocto::{
     wave::{self, Baseline, Decision, Phase},
 };
 use serde::Deserialize as _;
-use sqlx::{PgConnection, PgPool, PgTransaction};
+use sqlx::{Acquire as _, PgConnection, PgPool, PgTransaction};
 
 use super::{
     ATTEMPTS, Check, Recheck, YoctoOptions, ingest, plan_state, publication, publish, recover,
@@ -203,7 +203,32 @@ impl Dispatch<'_> {
             phase,
             self.options.max_batch_rounds,
         );
-        let selected = select_jobs(plan, &impact, &input.targets, decision);
+        let mut selected = select_jobs(plan, &impact, &input.targets, decision);
+        let mut checks = matches!(selected, Selection::Jobs(_)).then(|| WaveChecks::new(plan));
+        if let (Selection::Jobs(jobs), Some(Ok(wave_checks))) = (&selected, &checks)
+            && uses_partial_targets(jobs, &input.targets)
+        {
+            // A plan reports the union of units from the native task graph for
+            // all configured targets. Its scheduling edges may omit BitBake
+            // dependencies inside a unit cycle (e.g. Kirkstone SPDX edges).
+            // For partial targets we cannot freeze a nonempty exact set.
+            let mut tx = conn.begin().await?;
+            let exclusions = wave_checks.exclusions(&mut tx, self.target).await;
+            tx.commit().await?;
+            match exclusions {
+                Ok(units) if !units.is_empty() => {
+                    selected = select_jobs(
+                        plan,
+                        &impact,
+                        &input.targets,
+                        Decision::Batch(YoctoModeReason::PreciseDisabled),
+                    );
+                }
+                Ok(_) => {}
+                Err(FreezeError::Rejected(details)) => checks = Some(Err(details)),
+                Err(error) => return Err(error.into()),
+            }
+        }
         let chain = if matches!(selected, Selection::Jobs(_)) {
             domain_chain(&mut conn, input.domain_id).await?
         } else {
@@ -234,8 +259,9 @@ impl Dispatch<'_> {
                         activity = waiting_for_fetch(plan, &jobs, &downloads.missing);
                         Write::Fetch(execution.domain_chain)
                     } else {
+                        let partial_targets = uses_partial_targets(&jobs, &execution.targets);
                         let jobs = job_specs(installed.id, execution, jobs, downloads.inputs)?;
-                        let checks = WaveChecks::new(plan, &jobs);
+                        let checks = checks.context("selected jobs lack Yocto check input")?;
                         activity.extend(jobs.iter().flat_map(|job| {
                             job.units
                                 .iter()
@@ -245,6 +271,7 @@ impl Dispatch<'_> {
                         Write::Enqueue {
                             jobs,
                             checks,
+                            partial_targets,
                             observation: Observation {
                                 roots: impact.roots().len(),
                                 remaining: impact.changed().len() - impact.changed_targets().len(),
@@ -329,13 +356,24 @@ impl Dispatch<'_> {
             }
         }
         let mut write = write;
-        if let Write::Enqueue { jobs, checks, .. } = &mut write {
+        if let Write::Enqueue {
+            jobs,
+            checks,
+            partial_targets,
+            ..
+        } = &mut write
+        {
             let validation = match checks.as_ref() {
-                Ok(checks) => checks.freeze(&mut tx, self.target, jobs).await,
+                Ok(checks) => {
+                    checks
+                        .freeze(&mut tx, self.target, jobs, *partial_targets)
+                        .await
+                }
                 Err(details) => Err(FreezeError::Rejected(details)),
             };
             match validation {
                 Ok(()) => {}
+                Err(FreezeError::PartialTargets) => return Ok(recover()),
                 Err(FreezeError::Rejected(details)) => {
                     reject(&mut state, changed, details);
                     write = Write::Projection;
@@ -464,6 +502,7 @@ enum Write<'a> {
     Enqueue {
         jobs: Vec<FrozenJob>,
         checks: std::result::Result<WaveChecks<'a>, &'static str>,
+        partial_targets: bool,
         observation: Observation,
     },
 }
@@ -525,6 +564,14 @@ enum Selection<'a> {
     Converged,
     Exhausted,
     Jobs(Vec<SelectedJob<'a>>),
+}
+
+fn uses_partial_targets(jobs: &[SelectedJob<'_>], configured: &[String]) -> bool {
+    jobs.iter().any(|job| {
+        job.targets
+            .as_deref()
+            .is_some_and(|targets| targets != configured)
+    })
 }
 
 struct SelectedJob<'a> {
@@ -708,36 +755,36 @@ fn job_specs(
     Ok(jobs)
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum FreezeError {
+    #[error("{0}")]
     Rejected(&'static str),
+    #[error(transparent)]
     Rules(CheckRulesError),
+    #[error("partial Yocto targets cannot freeze recipe check exclusions")]
+    PartialTargets,
 }
 
 const INVALID_CLOSURE: &str = "invalid Yocto execution closure";
 const INVALID_SPEC: &str = "invalid Yocto job specification";
 
 struct WaveChecks<'a> {
-    closures: Vec<BTreeSet<&'a MultibuildName>>,
+    units: BTreeSet<&'a MultibuildName>,
     packages: Vec<PackageName>,
 }
 
 impl<'a> WaveChecks<'a> {
-    fn new(plan: &'a ValidatedPlan, jobs: &[FrozenJob]) -> std::result::Result<Self, &'static str> {
-        let closures: Vec<_> = jobs
-            .iter()
-            .map(|job| job_closure(plan, job))
-            .collect::<std::result::Result<_, _>>()?;
-        let packages = logical_mothers(plan, &closures)?;
-        Ok(Self { closures, packages })
+    fn new(plan: &'a ValidatedPlan) -> std::result::Result<Self, &'static str> {
+        let units = plan.output().units.iter().map(|unit| &unit.unit).collect();
+        let packages = logical_mothers(plan)?;
+        Ok(Self { units, packages })
     }
 
-    async fn freeze(
+    async fn exclusions(
         &self,
         tx: &mut PgTransaction<'_>,
         target: &SchedulingTarget,
-        jobs: &mut [FrozenJob],
-    ) -> std::result::Result<(), FreezeError> {
+    ) -> std::result::Result<Vec<MultibuildName>, FreezeError> {
         // Read the project and all relevant package rules together for the entire wave.
         let rules = check_rules::snapshot(tx, target.project_id, &self.packages)
             .await
@@ -750,59 +797,32 @@ impl<'a> WaveChecks<'a> {
         if !rules.unmatched.is_empty() {
             return Err(FreezeError::Rejected("unmatched Yocto package check rules"));
         }
-        for (job, closure) in jobs.iter_mut().zip(&self.closures) {
-            job.spec.check_disabled_units = check_exclusions(target, &rules, closure);
-            validate_frozen_job(job, closure)?;
+        Ok(check_exclusions(target, &rules, &self.units))
+    }
+
+    async fn freeze(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        target: &SchedulingTarget,
+        jobs: &mut [FrozenJob],
+        partial_targets: bool,
+    ) -> std::result::Result<(), FreezeError> {
+        let exclusions = self.exclusions(tx, target).await?;
+        if partial_targets && !exclusions.is_empty() {
+            // Rules changed after selecting and preparing the wave. Re-evaluate
+            // before probing the full targets; never enqueue the partial jobs.
+            return Err(FreezeError::PartialTargets);
+        }
+        if let Some((last, rest)) = jobs.split_last_mut() {
+            for job in rest {
+                job.spec.check_disabled_units.clone_from(&exclusions);
+                validate_frozen_job(job, &self.units)?;
+            }
+            last.spec.check_disabled_units = exclusions;
+            validate_frozen_job(last, &self.units)?;
         }
         Ok(())
     }
-}
-
-fn job_closure<'a>(
-    plan: &'a ValidatedPlan,
-    job: &FrozenJob,
-) -> std::result::Result<BTreeSet<&'a MultibuildName>, &'static str> {
-    let execution = job.spec.execution.as_ref().ok_or(INVALID_SPEC)?;
-    let precise = if job.spec.mode == YoctoJobMode::Precise {
-        let [unit] = job.units.as_slice() else {
-            return Err(INVALID_CLOSURE);
-        };
-        Some(plan.unit(unit).ok_or(INVALID_CLOSURE)?)
-    } else {
-        None
-    };
-    let mut roots = Vec::new();
-    for target in &execution.targets {
-        let root = match plan.targets().get(target) {
-            Some(TargetResolution::Unit(unit)) => unit,
-            Some(TargetResolution::Skipped(_)) if precise.is_none() => continue,
-            None => match precise {
-                Some(unit) if native_target(unit) == Some(target.as_str()) => &unit.unit,
-                _ => return Err(INVALID_CLOSURE),
-            },
-            _ => return Err(INVALID_CLOSURE),
-        };
-        if precise.is_some_and(|unit| unit.unit != *root) {
-            return Err(INVALID_CLOSURE);
-        }
-        roots.push(root);
-    }
-    execution_closure(roots, |name| plan.unit(name))
-}
-
-fn execution_closure<'a>(
-    mut pending: Vec<&'a MultibuildName>,
-    unit: impl Fn(&MultibuildName) -> Option<&'a YoctoPlanUnit>,
-) -> std::result::Result<BTreeSet<&'a MultibuildName>, &'static str> {
-    let mut closure = BTreeSet::new();
-    while let Some(name) = pending.pop() {
-        if closure.insert(name) {
-            // Cache availability and the job's result members do not narrow the
-            // graph BitBake can execute.
-            pending.extend(&unit(name).ok_or(INVALID_CLOSURE)?.dependencies);
-        }
-    }
-    Ok(closure)
 }
 
 fn logical_mother(unit: &MultibuildName) -> &str {
@@ -810,25 +830,13 @@ fn logical_mother(unit: &MultibuildName) -> &str {
     name.split_once(':').map_or(name, |(mother, _)| mother)
 }
 
-fn logical_mothers(
-    plan: &ValidatedPlan,
-    closures: &[BTreeSet<&MultibuildName>],
-) -> std::result::Result<Vec<PackageName>, &'static str> {
-    let wanted: BTreeSet<_> = closures
-        .iter()
-        .flatten()
-        .map(|name| logical_mother(name))
-        .collect();
+fn logical_mothers(plan: &ValidatedPlan) -> std::result::Result<Vec<PackageName>, &'static str> {
     let mut recipes = BTreeMap::new();
-    // Consider even sibling variants outside this wave: the logical mother
-    // must identify the same recipe throughout the plan, not merely the job.
     for unit in &plan.output().units {
         let mother = logical_mother(&unit.unit);
-        if wanted.contains(mother) {
-            let recipe = (&unit.layer, &unit.recipe_path);
-            if *recipes.entry(mother).or_insert(recipe) != recipe {
-                return Err("ambiguous Yocto logical package mother");
-            }
+        let recipe = (&unit.layer, &unit.recipe_path);
+        if *recipes.entry(mother).or_insert(recipe) != recipe {
+            return Err("ambiguous Yocto logical package mother");
         }
     }
     recipes
@@ -1050,7 +1058,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn closure_deduplicates_dependencies_and_rejects_ambiguous_logical_mothers() -> Result<()> {
+    fn freeze_rejects_ambiguous_logical_mothers() -> Result<()> {
         let context = PlanContext {
             targets: ["virtual/app".into(), "other".into()].into(),
             target_overrides: BTreeMap::from([("virtual/app".into(), "app".parse()?)]),
@@ -1098,35 +1106,9 @@ mod tests {
         });
         let report = serde_json::to_vec(&json!({"schema_version": 1, "units": units}))?;
         let plan = parse_plan(&report, &context)?;
-        let TargetResolution::Unit(root) = &plan.targets()["virtual/app"] else {
-            anyhow::bail!("virtual target should resolve to its provider");
-        };
-        let Ok(closure) = execution_closure(vec![root], |name| plan.unit(name)) else {
-            anyhow::bail!("valid dependency graph should resolve");
-        };
-        assert_eq!(
-            closure.iter().map(|unit| unit.as_str()).collect::<Vec<_>>(),
-            ["app", "common:native", "provider:native"]
-        );
         assert!(matches!(
-            logical_mothers(&plan, &[closure]),
+            WaveChecks::new(&plan),
             Err("ambiguous Yocto logical package mother")
-        ));
-        let common = plan
-            .unit(&"common:native".parse()?)
-            .context("common native variant")?;
-        let Ok(mothers) = logical_mothers(&plan, &[BTreeSet::from([&common.unit])]) else {
-            anyhow::bail!("valid graph names should map to logical mothers");
-        };
-        assert_eq!(
-            mothers.iter().map(PackageName::as_str).collect::<Vec<_>>(),
-            ["common"]
-        );
-        assert!(matches!(
-            execution_closure(vec![root], |name| plan
-                .unit(name)
-                .filter(|unit| unit.unit.as_str() != "common:native")),
-            Err(INVALID_CLOSURE)
         ));
         Ok(())
     }

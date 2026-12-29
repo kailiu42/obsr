@@ -995,10 +995,13 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
             {"filename": "tool.tar", "source_uri": "https://example.test/tool.tar"}
         ]);
         vec![
-            planned_unit("kernel", "linux", &["adapter"]),
-            planned_unit("adapter", "adapter", &["base", "tool:native"]),
+            planned_unit("kernel", "linux", &["glib-2.0", "shared-mime-info"]),
+            planned_unit("glib-2.0", "glib-2.0", &["base", "tool:native"]),
             base,
             tool,
+            // Kirkstone projects out glib-2.0's runtime SPDX edge to
+            // shared-mime-info but keeps the reverse build-provider edge.
+            planned_unit("shared-mime-info", "shared-mime-info", &["glib-2.0"]),
         ]
     };
     composition.check(pool, epoch).await?;
@@ -1034,8 +1037,9 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
         &[
             ("base", DIGEST),
             ("tool:native", DIGEST),
-            ("adapter", DIGEST),
+            ("glib-2.0", DIGEST),
             ("kernel", DIGEST),
+            ("shared-mime-info", DIGEST),
         ],
     )
     .await?;
@@ -1064,10 +1068,10 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
     composition.check(pool, epoch).await?;
     let next_signature = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     let mut changed = units();
-    for unit in &mut changed {
+    for unit in &mut changed[..4] {
         unit["signature"] = json!(next_signature);
     }
-    for root in &mut changed[2..] {
+    for root in &mut changed[2..4] {
         root["reason"] = json!({
             "direct": [{"kind": "file", "layer": "Core", "path": "meta/linux.bb"}]
         });
@@ -1075,10 +1079,6 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
     changed[3]["missing_sstate"] = json!(["do_compile"]);
     let (view, plan) = install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
     let input = frozen_context(pool, &view).await?;
-    let mut tx = pool.begin().await?;
-    package_check_rule(&mut tx, &composition.target, "base", FlagState::Disable).await?;
-    package_check_rule(&mut tx, &composition.target, "tool", FlagState::Disable).await?;
-    tx.commit().await?;
     dispatch
         .run(&view, input.clone(), &plan, Recheck::Idle, invalid_probe)
         .await?;
@@ -1141,10 +1141,7 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
             [pn]
         );
         assert!(job.task_spec.ignore_sstate.is_empty());
-        assert_eq!(
-            job.task_spec.check_disabled_units,
-            [unit.parse::<MultibuildName>()?]
-        );
+        assert!(job.task_spec.check_disabled_units.is_empty());
         let [input] = job.task_spec.inputs.as_slice() else {
             anyhow::bail!("precise job must only freeze its own download");
         };
@@ -1197,40 +1194,44 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
     changed[3]["missing_sstate"] = json!([]);
     let (follow_up, plan) =
         install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
+    let context = frozen_context(pool, &follow_up).await?;
+    let probe_with_check_change =
+        async |options: &YoctoOptions, domains: &[i64], paths: BTreeSet<&LayerPath>| {
+            let mut tx = pool.begin().await?;
+            package_check_rule(
+                &mut tx,
+                &composition.target,
+                "shared-mime-info",
+                FlagState::Disable,
+            )
+            .await?;
+            tx.commit().await?;
+            probe(options, domains, paths).await
+        };
+    // A rule becoming effective between the precise selection and commit
+    // must not disappear from the frozen job's policy or consume a wave.
+    dispatch
+        .run(
+            &follow_up,
+            context.clone(),
+            &plan,
+            Recheck::Idle,
+            probe_with_check_change,
+        )
+        .await?;
+    let mut conn = pool.acquire().await?;
+    assert!(
+        yocto_control_jobs(&mut conn, target, None, 10)
+            .await?
+            .is_empty()
+    );
+    drop(conn);
     // Reconstruct the dispatcher; progress and wave counts must come from PG.
     composition
         .dispatcher(pool, epoch)
         .run(
-            &follow_up,
-            frozen_context(pool, &follow_up).await?,
-            &plan,
-            Recheck::Idle,
-            probe,
-        )
-        .await?;
-    let job = composition.job(pool).await?;
-    assert_eq!(job.task_spec.mode, YoctoJobMode::Precise);
-    let mut conn = pool.acquire().await?;
-    let members = results::job_units(&mut conn, job.job.id).await?;
-    assert_eq!(members.len(), 1);
-    assert_eq!(members[0].unit.as_str(), "adapter");
-    let [closure_input] = job.task_spec.inputs.as_slice() else {
-        anyhow::bail!("the adapter job only needs base's missing sstate source");
-    };
-    assert_eq!(closure_input.path, "base.tar");
-    assert_eq!(
-        job.task_spec.check_disabled_units,
-        ["base".parse::<MultibuildName>()?, "tool:native".parse()?]
-    );
-    drop(conn);
-    settle(pool, target, &job, &[("adapter", next_signature)]).await?;
-    composition.check(pool, epoch).await?;
-
-    let (fallback, plan) = install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
-    dispatch
-        .run(
-            &fallback,
-            frozen_context(pool, &fallback).await?,
+            &composition.snapshot(pool).await?,
+            context,
             &plan,
             Recheck::Idle,
             probe,
@@ -1240,7 +1241,7 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
     assert_eq!(job.task_spec.mode, YoctoJobMode::Batch);
     assert_eq!(
         job.task_spec.mode_reason,
-        Some(YoctoModeReason::PreciseNotConverged)
+        Some(YoctoModeReason::PreciseDisabled)
     );
     assert_eq!(
         job.task_spec
@@ -1252,9 +1253,23 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
     );
     assert_eq!(
         job.task_spec.check_disabled_units,
-        ["base".parse::<MultibuildName>()?, "tool:native".parse()?]
+        ["shared-mime-info".parse::<MultibuildName>()?]
     );
-    settle(pool, target, &job, &[("kernel", next_signature)]).await?;
+    let mut conn = pool.acquire().await?;
+    let members = results::job_units(&mut conn, job.job.id).await?;
+    assert!(
+        !members
+            .iter()
+            .any(|member| member.unit.as_str() == "shared-mime-info")
+    );
+    drop(conn);
+    settle(
+        pool,
+        target,
+        &job,
+        &[("glib-2.0", next_signature), ("kernel", next_signature)],
+    )
+    .await?;
     composition.check(pool, epoch).await?;
 
     let (converged, plan) = install_fixture_plan(pool, &composition, epoch, changed).await?;
@@ -1284,7 +1299,7 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
         .context("dispatch history")?;
     assert_eq!(
         (rounds.precise_waves, rounds.batch_rounds, rounds.fell_back),
-        (2, 1, true)
+        (1, 1, true)
     );
     drop(conn);
     drop(fixture);
