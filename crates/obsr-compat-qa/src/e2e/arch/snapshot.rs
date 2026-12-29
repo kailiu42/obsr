@@ -15,8 +15,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
-use super::oracle::{self, Side};
 use super::seed::{BUILD_PATH, LockedPackage};
+use crate::e2e::oracle::{self, Side};
 use crate::e2e::{Run, exec};
 
 const WATCH_SECONDS: u64 = 30;

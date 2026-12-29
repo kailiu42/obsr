@@ -10,8 +10,8 @@ use roxmltree::Document;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
-use super::{BASE, PROJECT, oracle, snapshot};
-use crate::e2e::{Run, exec};
+use super::{BASE, PROJECT, snapshot};
+use crate::e2e::{Run, exec, oracle};
 
 const FIXTURE: &str = "e2e/fixtures/arch";
 const SNAPSHOT: &str = "https://archive.archlinux.org/repos/2026/12/01/";

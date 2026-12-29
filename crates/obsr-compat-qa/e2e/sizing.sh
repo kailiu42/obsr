@@ -36,7 +36,7 @@ run=("$repo/target/debug/obsr-compat-qa" --root "$here/.." e2e run --scenario si
     --api "$api" --download-url "https://download.$domain:8443/repositories"
     --token-url "https://id.$domain:8443/realms/obsr/protocol/openid-connect/token"
     --secret-file "$work/private/client-secret" --ca "$state/ca.crt"
-    --cache "$work/cache" --osc "$repo/target/debug/osc" --python-osc "$work/venv/bin/osc")
+    --cache "$work/cache" --osc "$repo/target/debug/osc")
 
 # The two clusters use the same fixed ports. Collect and release the current
 # cluster before starting the isolated legacy schema and control plane.

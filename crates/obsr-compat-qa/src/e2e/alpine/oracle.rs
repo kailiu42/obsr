@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
-use reqwest::{Method, StatusCode, header};
+use reqwest::{Method, StatusCode};
 use roxmltree::Document;
 use tokio::process::Command;
 
 use super::{ARCH, BASE, INDEX, PROJECT, REPO};
-use crate::e2e::arch::oracle::{
-    Differential, Side, checkout_fixture, normalize_config, prepare, provision_projects, response,
-    upstream_osc, upstream_text, xml_body,
+use crate::e2e::oracle::{
+    Differential, Side, normalize_config, prepare, provision_projects, recipe_archive, response,
+    save_evidence, submit_fixture, upstream_text, xml_body,
 };
 use crate::e2e::{Run, exec};
 use crate::{checksum, cpio};
@@ -28,25 +28,15 @@ const FIXTURES: &[(&str, &[&str], &[&str])] = &[
     ("obsr-app", &["APKBUILD", "main.c"], &["obsr-app"]),
 ];
 
-fn evidence(run: &Run, path: &Path, text: &str) -> Result<()> {
-    fs::write(path, run.scrub(text).replace("opensuse", "[REDACTED]"))?;
-    Ok(())
-}
-
-async fn submit(run: &Run, fixtures: &Path, work: &Path) -> Result<()> {
+async fn submit(run: &mut Run, fixtures: &Path, reports: &Path) -> Result<()> {
     for &(package, files, _) in FIXTURES {
-        let checkout = checkout_fixture(run, PROJECT, package, work).await?;
-        for file in files {
-            fs::copy(fixtures.join(package).join(file), checkout.join(file))?;
-        }
-        let mut add = vec!["add"];
-        add.extend_from_slice(files);
-        upstream_osc(run, work, &add, &checkout).await?;
-        upstream_osc(
+        let fixture = fixtures.join(package);
+        submit_fixture(
             run,
-            work,
-            &["commit", "-m", "Add Alpine lifecycle fixture"],
-            &checkout,
+            PROJECT,
+            package,
+            files.iter().map(|file| fixture.join(file)),
+            reports,
         )
         .await?;
     }
@@ -83,7 +73,7 @@ async fn published(run: &Run, build: &str, reports: &Path) -> Result<()> {
         });
         let remaining = deadline.saturating_duration_since(Instant::now());
         if published || remaining.is_zero() {
-            evidence(run, &reports.join("result.upstream.xml"), &result)?;
+            save_evidence(run, &reports.join("result.upstream.xml"), &result)?;
             if published {
                 return Ok(());
             }
@@ -108,7 +98,7 @@ async fn published(run: &Run, build: &str, reports: &Path) -> Result<()> {
                         }
                         Err(err) => err.to_string(),
                     };
-                    evidence(
+                    save_evidence(
                         run,
                         &reports.join(format!("{package}.upstream.{extension}")),
                         &text,
@@ -119,58 +109,6 @@ async fn published(run: &Run, build: &str, reports: &Path) -> Result<()> {
         }
         tokio::time::sleep(run.poll.min(remaining)).await;
     }
-}
-
-async fn compare_text(
-    diff: &mut Differential<'_>,
-    reports: &Path,
-    name: &str,
-    mut fetch: impl AsyncFnMut(&Run, Side) -> Result<String>,
-    normalize: impl Fn(Side, &str) -> Result<String>,
-) -> Result<()> {
-    diff.run.refresh().await?;
-    let mut results = Vec::with_capacity(2);
-    for side in [Side::Upstream, Side::Obsr] {
-        let fetched = fetch(diff.run, side).await;
-        let path = reports.join(format!("{name}.{}.raw.txt", side.label()));
-        match &fetched {
-            Ok(text) => evidence(diff.run, &path, text)?,
-            Err(error) => evidence(diff.run, &path, &format!("{error:#}"))?,
-        }
-        results.push(fetched.and_then(|text| normalize(side, &text)));
-    }
-    let obsr = results.pop().context("missing OBSR response")?;
-    let upstream = results.pop().context("missing upstream response")?;
-    diff.compare_results(name, upstream, obsr)
-}
-
-async fn text(run: &Run, side: Side, path: &str, upload: Option<&[u8]>) -> Result<String> {
-    let method = if upload.is_some() {
-        Method::POST
-    } else {
-        Method::GET
-    };
-    let mut request = side
-        .request(run, method, path)
-        .header(header::ACCEPT, "application/xml");
-    if let Some(bytes) = upload {
-        request = request
-            .header(header::CONTENT_TYPE, "text/plain")
-            .body(bytes.to_vec());
-    }
-    let response = request.timeout(Duration::from_secs(30)).send().await?;
-    let status = response.status();
-    let error = response
-        .headers()
-        .get("x-opensuse-errorcode")
-        .map(|value| value.to_str().map(str::to_owned))
-        .transpose()?;
-    let body = response.text().await?;
-    ensure!(
-        status == StatusCode::OK && error.is_none(),
-        "HTTP {status}; errorcode={error:?}\n{body}"
-    );
-    Ok(body)
 }
 
 type Headers = BTreeMap<&'static str, String>;
@@ -442,7 +380,7 @@ async fn index(
         )
         .await;
     if raw.is_file() {
-        evidence(
+        save_evidence(
             run,
             &reports.join(format!("index.{}.raw.txt", side.label())),
             &fs::read_to_string(raw)?,
@@ -478,7 +416,7 @@ impl Run {
         fs::create_dir(&upstream)?;
         let candidate = self.private.join("apk/v1");
         provision_projects(self, &fixtures, BASE, PROJECT, seeds).await?;
-        submit(self, &fixtures, &work).await?;
+        submit(self, &fixtures, &reports).await?;
         let build = format!("/build/{PROJECT}/{REPO}/{ARCH}");
         published(self, &build, &reports).await?;
         self.refresh().await?;
@@ -489,49 +427,14 @@ impl Run {
         let obsr_index = index(self, Side::Obsr, &script, &candidate, &reports).await;
         let upstream_headers = headers(self, &upstream).await?;
         let obsr_headers = headers(self, &candidate).await?;
-        let mut diff = Differential::new(self, reports.clone());
+        let mut diff = Differential::new(self, reports);
         diff.compare_results("native-index", upstream_index, obsr_index)?;
 
-        compare_text(
-            &mut diff,
-            &reports,
-            "osc-targets",
-            async |run, side| {
-                let args = ["repos", PROJECT, "obsr-app"];
-                match side {
-                    Side::Upstream => upstream_osc(run, &work, &args, &work).await,
-                    Side::Obsr => run.python_args(&args, Some(&work)).await,
-                }
-            },
-            |_, text| {
-                ensure!(
-                    text.split_whitespace().eq([REPO, ARCH]),
-                    "wrong Alpine osc target"
-                );
-                Ok(format!("{REPO} {ARCH}"))
-            },
-        )
-        .await?;
-        let config_path = format!("/build/{PROJECT}/{REPO}/_buildconfig");
-        compare_text(
-            &mut diff,
-            &reports,
+        diff.targets(PROJECT, "obsr-app", REPO, ARCH).await?;
+        diff.probe_text(
             "buildconfig",
-            async |run, side| text(run, side, &config_path, None).await,
-            |_, text| config(text),
-        )
-        .await?;
-        compare_text(
-            &mut diff,
-            &reports,
-            "osc-buildconfig",
-            async |run, side| {
-                let args = ["buildconfig", PROJECT, REPO];
-                match side {
-                    Side::Upstream => upstream_osc(run, &work, &args, &work).await,
-                    Side::Obsr => run.python_args(&args, Some(&work)).await,
-                }
-            },
+            &format!("/build/{PROJECT}/{REPO}/_buildconfig"),
+            None,
             |_, text| config(text),
         )
         .await?;
@@ -546,72 +449,34 @@ impl Run {
                 };
                 buildinfo(text, stored, package, binaries, hashes)
             };
-            compare_text(
-                &mut diff,
-                &reports,
+            diff.probe_text(
                 &format!("buildinfo-get-{package}"),
-                async |run, side| text(run, side, &stored, None).await,
+                &stored,
+                None,
                 |side, text| normalize(side, text, true),
             )
             .await?;
             let recipe = fs::read(fixtures.join(package).join("APKBUILD"))?;
             fs::write(work.join("APKBUILD"), &recipe)?;
-            let archive = exec::capture(
-                Command::new("sh")
-                    .current_dir(&work)
-                    .args(["-c", "printf '%s\\n' APKBUILD | cpio -o -H newc"]),
-                &diff.run.private,
-            )
-            .await?;
-            ensure!(
-                archive.status.success(),
-                "packing Alpine APKBUILD for _buildinfo"
-            );
-            for (encoding, bytes) in [
-                ("raw", recipe.as_slice()),
-                ("newc", archive.stdout.as_slice()),
-            ] {
-                compare_text(
-                    &mut diff,
-                    &reports,
+            let archive = recipe_archive(diff.run, &work, "APKBUILD").await?;
+            for (encoding, bytes) in [("raw", recipe.as_slice()), ("newc", archive.as_slice())] {
+                diff.probe_text(
                     &format!("buildinfo-{encoding}-{package}"),
-                    async |run, side| text(run, side, &submitted, Some(bytes)).await,
+                    &submitted,
+                    Some(bytes),
                     |side, text| normalize(side, text, false),
                 )
                 .await?;
             }
-            compare_text(
-                &mut diff,
-                &reports,
-                &format!("osc-buildinfo-{package}"),
-                async |run, side| {
-                    let args = [
-                        "buildinfo",
-                        "--no-debug-packages",
-                        PROJECT,
-                        "_repository",
-                        REPO,
-                        ARCH,
-                        "APKBUILD",
-                    ];
-                    match side {
-                        Side::Upstream => upstream_osc(run, &work, &args, &work).await,
-                        Side::Obsr => run.python_args(&args, Some(&work)).await,
-                    }
-                },
-                |side, text| normalize(side, text, false),
-            )
-            .await?;
 
             let packages = |side| match side {
                 Side::Upstream => &left[i],
                 Side::Obsr => &right[i],
             };
-            compare_text(
-                &mut diff,
-                &reports,
+            diff.probe_text(
                 &format!("package-list-{package}"),
-                async |run, side| text(run, side, &path, None).await,
+                &path,
+                None,
                 |side, text| package_inventory(text, packages(side)),
             )
             .await?;
@@ -670,11 +535,10 @@ impl Run {
             }
         }
         let missing_recipe = fs::read(fixtures.join("oracle/APKBUILD.missing"))?;
-        compare_text(
-            &mut diff,
-            &reports,
+        diff.probe_text(
             "buildinfo-missing",
-            async |run, side| text(run, side, &submitted, Some(&missing_recipe)).await,
+            &submitted,
+            Some(&missing_recipe),
             |_, text| missing(text),
         )
         .await?;

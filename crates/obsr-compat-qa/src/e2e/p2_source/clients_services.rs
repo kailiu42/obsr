@@ -1,17 +1,17 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep};
 
-use super::{Checks, Expected, View, document, next_revision, wc_revision, xml_value};
+use super::{
+    Basis, Cli, Lane, Observation, Report, Run, document, next_revision, wc_revision, xml_value,
+};
+use crate::checksum::lowercase_hex;
 
-const MODE_XML: &str = include_str!("../../../tests/fixtures/p2-source/modes-osc.xml");
-const MODE_BASELINE: &str = include_str!("../../../tests/fixtures/p2-source/modes-osc.json");
 const ARCHIVE: &[u8] =
     include_bytes!("../../../scenarios/p2-source/data/services/service-input.tar");
 const ARCHIVE_NAME: &str = "service-input.tar";
@@ -20,25 +20,9 @@ const GENERATED: &str = "_service:extract_file:payload.txt";
 const SPEC: &str = "probe.spec";
 const UNKNOWN_LOCAL: &str = "obsr_compat_missing_localonly";
 const EMPTY_DEFINITION: &str = "<services/>\n";
-const PROBE: &str = "#!/bin/sh\nset -eu\ntest \"$#\" -eq 2 && test \"$1\" = '--outdir' || exit 1\n\
-     name=${0##*/}\nprintf '%s\\n' \"$name\" > \"$2/$name.txt\"\n";
 const EXTRACT: &str =
     r#"<param name="archive">service-input.tar</param><param name="files">q0/payload.txt</param>"#;
 const VERIFY: &str = r#"<param name="file">service-input.tar</param><param name="verifier">sha256</param><param name="checksum">a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87</param>"#;
-
-#[derive(Deserialize)]
-struct Matrix {
-    samples: Vec<Sample>,
-}
-
-#[derive(Deserialize)]
-struct Sample {
-    args: Vec<String>,
-    exit: i32,
-    stdout: String,
-    stderr: String,
-    outputs: BTreeMap<String, String>,
-}
 
 fn spec(version: &str, release: &str) -> String {
     format!(
@@ -119,13 +103,13 @@ fn check_working_files(wc: &Path, expected: &[(&str, &[u8])]) -> Result<()> {
 }
 
 async fn check_remote_files(
-    checks: &Checks<'_>,
+    run: &Run,
+    lane: &Lane,
     path: &str,
     query: &str,
     expected: &[(&str, &[u8])],
 ) -> Result<()> {
-    let lane = checks.lane;
-    let raw = lane.get(checks.run, &format!("{path}?{query}")).await?;
+    let raw = lane.get(run, &format!("{path}?{query}")).await?;
     let doc = document(&raw)?;
     let entries: Vec<_> = doc
         .root_element()
@@ -142,87 +126,25 @@ async fn check_remote_files(
     );
     for &(name, bytes) in expected {
         ensure!(
-            lane.get(checks.run, &format!("{path}/{name}?{query}"))
-                .await?
-                == bytes,
+            lane.get(run, &format!("{path}/{name}?{query}")).await? == bytes,
             "remote file {name} has different bytes at {query}"
         );
     }
     Ok(())
 }
 
-pub(super) async fn matrix(checks: &mut Checks<'_>) -> Result<()> {
-    let baseline: Matrix = serde_json::from_str(MODE_BASELINE)?;
-    let definitions = document(MODE_XML.as_bytes())?;
+pub(super) async fn matrix(cli: &mut Cli<'_>, basis: &Basis, report: &mut Report) -> Result<()> {
+    let definitions = document(&basis.definition)?;
     let modes: Vec<_> = definitions
         .root_element()
         .children()
         .filter(|node| node.is_element())
         .collect();
-    let path = checks.lane.package(checks.run, "mode-matrix").await?;
-    let rev = checks
+    let path = cli.lane.package(cli.run, "mode-matrix").await?;
+    let rev = cli
         .lane
-        .seed(checks.run, &format!("{path}/service-input.tar"), ARCHIVE)
+        .seed(cli.run, &format!("{path}/service-input.tar"), ARCHIVE)
         .await?;
-    if checks.lane.client.is_python() {
-        let probes = checks.lane.home.join("mode-probes");
-        fs::create_dir(&probes)?;
-        for mode in &modes {
-            let name = mode.attribute("name").context("mode probe without name")?;
-            let path = probes.join(name);
-            fs::write(&path, PROBE)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-        }
-        for (index, sample) in baseline.samples.iter().enumerate() {
-            let result = async {
-                let checkout = format!("python-baseline-co-{index}");
-                let wc = checks.checkout(&checkout, "mode-matrix", &[]).await?;
-                fs::write(wc.join("_service"), MODE_XML)?;
-                let label = format!("python-baseline-mode-{index}");
-                let args: Vec<_> = sample.args.iter().map(String::as_str).collect();
-                checks
-                    .invoke(
-                        &label,
-                        &wc,
-                        &args,
-                        View::Exact,
-                        Expected::Success,
-                        Some(&probes),
-                    )
-                    .await?;
-                let result = &checks.observed[&label];
-                ensure!(
-                    result.exit == Some(sample.exit)
-                        && result.stdout == sample.stdout.as_bytes()
-                        && result.stderr == sample.stderr.as_bytes(),
-                    "mode fixture exit/stdout/stderr differs from pinned Python baseline"
-                );
-                let mut actual = files(&wc)?;
-                ensure!(
-                    actual.remove("service-input.tar").as_deref() == Some(ARCHIVE),
-                    "mode fixture archive changed"
-                );
-                ensure!(
-                    actual.remove("_service").as_deref() == Some(MODE_XML.as_bytes()),
-                    "mode fixture definition changed"
-                );
-                ensure!(
-                    actual.len() == sample.outputs.len()
-                        && sample.outputs.iter().all(|(name, bytes)| actual
-                            .get(name)
-                            .is_some_and(|actual| actual.as_slice() == bytes.as_bytes())),
-                    "mode fixture file names or bytes differ from pinned Python baseline"
-                );
-                ensure!(
-                    wc_revision(&wc)? == rev,
-                    "local mode fixture advanced source revision"
-                );
-                Ok(())
-            }
-            .await;
-            checks.record(&format!("Python baseline matrix {index}"), result);
-        }
-    }
 
     // The fixed Rust policy excludes arbitrary fixture programs. Repeat the
     // same mode selection with real allowlisted programs; one input spec per
@@ -245,10 +167,10 @@ pub(super) async fn matrix(checks: &mut Checks<'_>) -> Result<()> {
     }
     definition.push_str("</services>");
     single_definition.push_str("</services>");
-    for (index, sample) in baseline.samples.iter().enumerate() {
-        let result = async {
+    for (index, sample) in basis.samples.iter().enumerate() {
+        let result: Result<()> = async {
             let label = format!("real-mode-co-{index}");
-            let wc = checks.checkout(&label, "mode-matrix", &[]).await?;
+            let wc = cli.checkout(&label, "mode-matrix", &[]).await?;
             let definition = if sample.args.len() == 3 { &single_definition } else { &definition };
             fs::write(wc.join("_service"), definition)?;
             let source = spec("1.0", "1");
@@ -260,8 +182,14 @@ pub(super) async fn matrix(checks: &mut Checks<'_>) -> Result<()> {
                 if arg == "mode-buildtime" { "set_version" } else { arg.as_str() }
             }).collect();
             let label = format!("real-mode-{index}");
-            checks.command(&label, &wc, &args).await?;
-            let observed = &checks.observed[&label];
+            let observed = cli.invoke(&label, &wc, &args).await?;
+            ensure!(
+                observed.exit == Some(sample.exit),
+                "service exit {:?}, frozen osc exit {}{}",
+                observed.exit,
+                sample.exit,
+                super::diagnostic(&observed)
+            );
             let mut stdout = sample.stdout.clone();
             for mode in &modes {
                 let name = mode.attribute("name").context("mode probe without name")?;
@@ -277,9 +205,10 @@ pub(super) async fn matrix(checks: &mut Checks<'_>) -> Result<()> {
             for file in &inputs {
                 expected.insert(file.clone(), source.as_bytes());
             }
-            for name in sample.outputs.keys() {
+            for (name, recorded_bytes) in &sample.outputs {
                 let (prefix, filename) = name.rsplit_once(':').unwrap_or(("", name));
                 let stem = filename.strip_suffix(".txt").context("invalid mode sample filename")?;
+                ensure!(recorded_bytes == &format!("{stem}\n"), "invalid mode probe contents");
                 let name = if prefix.is_empty() {
                     format!("{stem}.spec")
                 } else {
@@ -294,35 +223,35 @@ pub(super) async fn matrix(checks: &mut Checks<'_>) -> Result<()> {
             );
             ensure!(wc_revision(&wc)? == rev, "local mode run advanced source revision");
             ensure!(
-                observed.exit == Some(sample.exit) && observed.stdout == stdout.as_bytes()
-                    && observed.stderr == sample.stderr.as_bytes(),
+                observed.stdout == stdout.as_bytes() && observed.stderr == sample.stderr.as_bytes(),
                 "real service exit/stdout/stderr differs from mode baseline after program-name substitution"
             );
             Ok(())
         }.await;
-        checks.record(&format!("allowlisted matrix {index}"), result);
+        report.record(cli.run, cli.lane.surface, &sample.args.join(" "), result);
     }
     Ok(())
 }
 
-async fn fixture(checks: &Checks<'_>, name: &str, include_local: bool) -> Result<(String, String)> {
-    let path = checks.lane.package(checks.run, name).await?;
-    checks
-        .lane
-        .seed(checks.run, &format!("{path}/service-input.tar"), ARCHIVE)
+async fn fixture(
+    run: &Run,
+    lane: &Lane,
+    name: &str,
+    include_local: bool,
+) -> Result<(String, String)> {
+    let path = lane.package(run, name).await?;
+    lane.seed(run, &format!("{path}/service-input.tar"), ARCHIVE)
         .await?;
-    let initial = checks
-        .lane
-        .seed(checks.run, &format!("{path}/{SPEC}"), spec("1.0", "1"))
+    let initial = lane
+        .seed(run, &format!("{path}/{SPEC}"), spec("1.0", "1"))
         .await?;
     let mut services = step("extract_file", Some("serveronly"), EXTRACT);
     if include_local {
         services.push_str(&set_version(SPEC, Some("localonly")));
     }
-    let rev = checks
-        .lane
+    let rev = lane
         .seed(
-            checks.run,
+            run,
             &format!("{path}/_service"),
             format!("<services>{services}</services>"),
         )
@@ -334,10 +263,10 @@ async fn fixture(checks: &Checks<'_>, name: &str, include_local: bool) -> Result
     Ok((path, initial))
 }
 
-async fn wait_generated(checks: &Checks<'_>, path: &str) -> Result<()> {
+async fn wait_generated(run: &Run, lane: &Lane, path: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
-        let raw = checks.lane.get(checks.run, path).await?;
+        let raw = lane.get(run, path).await?;
         let doc = document(&raw)?;
         if let Some(info) = doc
             .root_element()
@@ -359,9 +288,7 @@ async fn wait_generated(checks: &Checks<'_>, path: &str) -> Result<()> {
         sleep(Duration::from_secs(1)).await;
     }
     ensure!(
-        checks
-            .lane
-            .get(checks.run, &format!("{path}/{GENERATED}?expand=1"))
+        lane.get(run, &format!("{path}/{GENERATED}?expand=1"))
             .await?
             == PAYLOAD,
         "expanded server output did not contain expected payload"
@@ -369,26 +296,21 @@ async fn wait_generated(checks: &Checks<'_>, path: &str) -> Result<()> {
     Ok(())
 }
 
-async fn rerun(
-    checks: &mut Checks<'_>,
-    package: &str,
-    path: &str,
-    [rr, wait]: [&str; 2],
-) -> Result<String> {
-    let lane = checks.lane;
-    let before = lane.revision(checks.run, path).await?;
-    checks
-        .command(rr, &lane.home, &["service", "rr", &lane.origin, package])
-        .await?;
-    checks
-        .command(
-            wait,
-            &lane.home,
-            &["service", "wait", &lane.origin, package],
-        )
-        .await?;
-    wait_generated(checks, path).await?;
-    let rerun = lane.revision(checks.run, path).await?;
+async fn service_status(run: &Run, lane: &Lane, path: &str, command: &str) -> Result<()> {
+    let receipt = lane.post(run, &format!("{path}?cmd={command}")).await?;
+    ensure!(
+        xml_value(&receipt, "/status/@code")? == "ok",
+        "{command} did not return an ok receipt"
+    );
+    Ok(())
+}
+
+async fn rerun(run: &Run, lane: &Lane, path: &str) -> Result<String> {
+    let before = lane.revision(run, path).await?;
+    service_status(run, lane, path, "runservice").await?;
+    service_status(run, lane, path, "waitservice").await?;
+    wait_generated(run, lane, path).await?;
+    let rerun = lane.revision(run, path).await?;
     ensure!(
         next_revision(&before, &rerun)?,
         "remote rerun did not create the next source revision"
@@ -396,26 +318,19 @@ async fn rerun(
     Ok(rerun)
 }
 
-pub(super) async fn remote(checks: &mut Checks<'_>) -> Result<()> {
-    let lane = checks.lane;
-    let package = "remote-service";
-    let (path, _) = fixture(checks, package, false).await?;
-    wait_generated(checks, &path).await?;
+pub(super) async fn remote(run: &Run, lane: &Lane) -> Result<()> {
+    let (path, _) = fixture(run, lane, "remote-service", false).await?;
+    wait_generated(run, lane, &path).await?;
 
-    let rerun = rerun(checks, package, &path, ["rr", "wait"]).await?;
-    checks
-        .command(
-            "merge",
-            &lane.home,
-            &["service", "merge", &lane.origin, package],
-        )
-        .await?;
-    let merged = lane.revision(checks.run, &path).await?;
+    let rerun = rerun(run, lane, &path).await?;
+    service_status(run, lane, &path, "waitservice").await?;
+    let receipt = lane.post(run, &format!("{path}?cmd=mergeservice")).await?;
+    let merged = lane.revision(run, &path).await?;
     ensure!(
-        next_revision(&rerun, &merged)?,
+        next_revision(&rerun, &merged)? && xml_value(&receipt, "/revision/@rev")? == merged,
         "merge did not create the next source revision"
     );
-    let raw = lane.get(checks.run, &path).await?;
+    let raw = lane.get(run, &path).await?;
     let doc = document(&raw)?;
     let mut entries: Vec<_> = doc
         .root_element()
@@ -432,53 +347,50 @@ pub(super) async fn remote(checks: &mut Checks<'_>) -> Result<()> {
         "merge did not replace service definition with tracked output"
     );
     ensure!(
-        lane.get(checks.run, &format!("{path}/payload.txt?rev={merged}"))
+        lane.get(run, &format!("{path}/payload.txt?rev={merged}"))
             .await?
             == PAYLOAD,
         "merged payload bytes differ"
     );
     ensure!(
-        lane.get(checks.run, &format!("{path}/{SPEC}?rev={merged}"))
+        lane.get(run, &format!("{path}/{SPEC}?rev={merged}"))
             .await?
             == spec("1.0", "1").as_bytes(),
         "merge modified the tracked input spec"
     );
     ensure!(
-        lane.get(
-            checks.run,
-            &format!("{path}/service-input.tar?rev={merged}")
-        )
-        .await?
+        lane.get(run, &format!("{path}/service-input.tar?rev={merged}"))
+            .await?
             == ARCHIVE,
         "merge modified the tracked input archive"
     );
     Ok(())
 }
 
-pub(super) async fn remote_mixed(checks: &mut Checks<'_>) -> Result<()> {
-    let lane = checks.lane;
+pub(super) async fn remote_mixed(run: &Run, lane: &Lane) -> Result<()> {
     let package = "remote-service-mixed";
-    let path = lane.package(checks.run, package).await?;
-    lane.seed(checks.run, &format!("{path}/{ARCHIVE_NAME}"), ARCHIVE)
+    let path = lane.package(run, package).await?;
+    lane.seed(run, &format!("{path}/{ARCHIVE_NAME}"), ARCHIVE)
         .await?;
     let input = spec("1.0", "1");
-    lane.seed(checks.run, &format!("{path}/{SPEC}"), input.clone())
+    lane.seed(run, &format!("{path}/{SPEC}"), input.clone())
         .await?;
     let active = step("extract_file", Some("serveronly"), EXTRACT);
     let local = step(UNKNOWN_LOCAL, Some("localonly"), "");
     let definition = mixed_definition(&format!("{active}\n  {local}"));
     let initial = lane
-        .seed(checks.run, &format!("{path}/_service"), definition.clone())
+        .seed(run, &format!("{path}/_service"), definition.clone())
         .await?;
-    wait_generated(checks, &path).await?;
-    let rev = rerun(checks, package, &path, ["rr-mixed", "wait-mixed"]).await?;
+    wait_generated(run, lane, &path).await?;
+    let rev = rerun(run, lane, &path).await?;
 
     let [service, spec, archive] = source_files(&definition, &input);
     let raw = [service, spec, archive];
-    check_remote_files(checks, &path, &format!("rev={initial}"), &raw).await?;
-    check_remote_files(checks, &path, &format!("rev={rev}"), &raw).await?;
+    check_remote_files(run, lane, &path, &format!("rev={initial}"), &raw).await?;
+    check_remote_files(run, lane, &path, &format!("rev={rev}"), &raw).await?;
     check_remote_files(
-        checks,
+        run,
+        lane,
         &path,
         &format!("rev={rev}&expand=1"),
         &[service, spec, archive, (GENERATED, PAYLOAD)],
@@ -486,16 +398,20 @@ pub(super) async fn remote_mixed(checks: &mut Checks<'_>) -> Result<()> {
     .await
 }
 
-pub(super) async fn checkout_update(checks: &mut Checks<'_>) -> Result<()> {
-    let lane = checks.lane;
+pub(super) async fn checkout_update(
+    cli: &mut Cli<'_>,
+    basis: &Basis,
+    report: &mut Report,
+) -> Result<()> {
     let package = "service-flags";
-    let (path, initial) = fixture(checks, package, true).await?;
-    wait_generated(checks, &path).await?;
-    let raw_rev = lane.revision(checks.run, &path).await?;
-    let service = lane
-        .get(checks.run, &format!("{path}/_service?rev={raw_rev}"))
+    let (path, initial) = fixture(cli.run, &cli.lane, package, true).await?;
+    wait_generated(cli.run, &cli.lane, &path).await?;
+    let raw_rev = cli.lane.revision(cli.run, &path).await?;
+    let service = cli
+        .lane
+        .get(cli.run, &format!("{path}/_service?rev={raw_rev}"))
         .await?;
-    let expanded = lane.get(checks.run, &format!("{path}?expand=1")).await?;
+    let expanded = cli.lane.get(cli.run, &format!("{path}?expand=1")).await?;
     let expanded_rev = xml_value(&expanded, "/directory/@rev")?;
     let expanded_md5 = xml_value(&expanded, "/directory/@srcmd5")?;
     let server_spec = spec("1.0", "1");
@@ -505,20 +421,26 @@ pub(super) async fn checkout_update(checks: &mut Checks<'_>) -> Result<()> {
             let action = if update { "update" } else { "checkout" };
             let label = format!("{action}-{mode}");
             let result = async {
-                let wc = if update {
-                    let old = checks
+                let (wc, observed) = if update {
+                    let old = cli
                         .checkout(&format!("{label}-old"), package, &["-r", &initial])
                         .await?;
                     ensure!(
                         wc_revision(&old)? == initial,
                         "flag update did not start at pinned old revision"
                     );
-                    checks.command(&label, &old, &["up", flag]).await?;
-                    old
+                    let observed = cli.invoke(&label, &old, &["up", flag]).await?;
+                    (old, observed)
                 } else {
-                    checks.checkout(&label, package, &[flag]).await?
+                    cli.checkout_observed(&label, package, &[flag]).await?
                 };
                 let actual = files(&wc)?;
+                let args: &[_] = if update {
+                    &["up", flag]
+                } else {
+                    &["co", flag, "@origin@", package]
+                };
+                compare_working_copy(basis, &label, args, &cli.lane.origin, &observed, &actual)?;
                 let names: Vec<_> = actual.keys().map(String::as_str).collect();
                 let rev = wc_revision(&wc)?;
                 if flag == "-s" {
@@ -558,36 +480,37 @@ pub(super) async fn checkout_update(checks: &mut Checks<'_>) -> Result<()> {
                     "service flag changed tracked service definition"
                 );
                 ensure!(
-                    lane.revision(checks.run, &path).await? == raw_rev,
+                    cli.lane.revision(cli.run, &path).await? == raw_rev,
                     "working-copy command changed server revision"
                 );
                 Ok(())
             }
             .await;
-            checks.record(&label, result);
+            report.record(cli.run, cli.lane.surface, &label, result);
         }
     }
     Ok(())
 }
 
 async fn commit_case(
-    checks: &mut Checks<'_>,
+    cli: &mut Cli<'_>,
+    basis: &Basis,
     label: &str,
     definition: &str,
     skip_local: bool,
     unknown_local: bool,
 ) -> Result<()> {
-    let lane = checks.lane;
-    let path = lane.package(checks.run, label).await?;
-    lane.seed(checks.run, &format!("{path}/{ARCHIVE_NAME}"), ARCHIVE)
+    let lane = &cli.lane;
+    let path = lane.package(cli.run, label).await?;
+    lane.seed(cli.run, &format!("{path}/{ARCHIVE_NAME}"), ARCHIVE)
         .await?;
     let original = spec("1.0", "1");
-    lane.seed(checks.run, &format!("{path}/{SPEC}"), original.clone())
+    lane.seed(cli.run, &format!("{path}/{SPEC}"), original.clone())
         .await?;
     let initial = lane
-        .seed(checks.run, &format!("{path}/_service"), EMPTY_DEFINITION)
+        .seed(cli.run, &format!("{path}/_service"), EMPTY_DEFINITION)
         .await?;
-    let wc = checks.checkout(&format!("{label}-co"), label, &[]).await?;
+    let wc = cli.checkout(&format!("{label}-co"), label, &[]).await?;
     ensure!(
         wc_revision(&wc)? == initial,
         "checkout did not start at the seeded revision"
@@ -604,33 +527,35 @@ async fn commit_case(
         &["ci", "-m", "Run local service"]
     };
     let reject = unknown_local && !skip_local;
-    let expected = if reject {
-        Expected::UnknownLocalService(UNKNOWN_LOCAL)
-    } else {
-        Expected::Success
-    };
     let history_path = format!("{path}/_history");
     let history = if reject {
-        Some(lane.get(checks.run, &history_path).await?)
+        Some(cli.lane.get(cli.run, &history_path).await?)
     } else {
         None
     };
-    checks
-        .invoke(label, &wc, args, View::Exact, expected, None)
-        .await?;
+    let observed = cli.invoke(label, &wc, args).await?;
+    let actual = files(&wc)?;
+    compare_working_copy(basis, label, args, &cli.lane.origin, &observed, &actual)?;
 
-    let committed = lane.revision(checks.run, &path).await?;
+    let lane = &cli.lane;
+    let committed = lane.revision(cli.run, &path).await?;
     if let Some(history) = history {
         ensure!(
             initial == committed && wc_revision(&wc)? == initial,
             "rejected local service changed the working or remote revision"
         );
         ensure!(
-            lane.get(checks.run, &history_path).await? == history,
+            lane.get(cli.run, &history_path).await? == history,
             "rejected local service changed remote history"
         );
-        check_working_files(&wc, &source_files(definition, &edited))?;
-        return check_remote_files(checks, &path, &format!("rev={initial}"), &original_files).await;
+        return check_remote_files(
+            cli.run,
+            lane,
+            &path,
+            &format!("rev={initial}"),
+            &original_files,
+        )
+        .await;
     }
 
     ensure!(
@@ -639,11 +564,112 @@ async fn commit_case(
     );
     let expected_spec = if skip_local { edited } else { spec("2.0", "0") };
     let expected_files = source_files(definition, &expected_spec);
-    check_working_files(&wc, &expected_files)?;
-    check_remote_files(checks, &path, &format!("rev={committed}"), &expected_files).await
+    check_remote_files(
+        cli.run,
+        lane,
+        &path,
+        &format!("rev={committed}"),
+        &expected_files,
+    )
+    .await
 }
 
-pub(super) async fn commit(checks: &mut Checks<'_>) {
+fn compare_working_copy(
+    basis: &Basis,
+    label: &str,
+    args: &[&str],
+    origin: &str,
+    observed: &Observation,
+    actual: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let sample = basis
+        .working_copy
+        .get(label)
+        .context("missing frozen working-copy command")?;
+    ensure!(
+        sample
+            .args
+            .iter()
+            .map(String::as_str)
+            .eq(args.iter().copied()),
+        "working-copy command arguments differ from the frozen basis"
+    );
+    ensure!(
+        observed.exit == Some(sample.exit),
+        "working-copy exit {:?}, frozen osc exit {}{}",
+        observed.exit,
+        sample.exit,
+        super::diagnostic(observed)
+    );
+    if label == "ci-unknown-local" {
+        ensure!(
+            sample.stdout
+                == format!(
+                    "ERROR: please install ('obs-service-{UNKNOWN_LOCAL}',) or use the --noservice option\n"
+                )
+                && sample.stderr.is_empty(),
+            "frozen osc missing-service diagnostic changed"
+        );
+        ensure!(
+            unknown_local_service(observed),
+            "unknown service did not get the Rust allowlist rejection"
+        );
+    } else {
+        let stdout = std::str::from_utf8(&observed.stdout)?;
+        let stdout = stdout.replace(origin, "@origin@");
+        ensure!(
+            stdout == sample.stdout,
+            "working-copy stdout differs from frozen osc"
+        );
+        // Python's noninteractive download meter prints file paths on stderr.
+        // Rust omits the meter, not arbitrary diagnostics.
+        let prefix = "@root@/@origin@/service-flags/";
+        ensure!(
+            sample.stderr.is_empty()
+                || (args[0] != "ci"
+                    && sample.stderr.split_inclusive('\n').all(|line| {
+                        matches!(
+                            line.strip_prefix(prefix),
+                            Some(
+                                ".osc/sources/_service\n"
+                                    | ".osc/sources/probe.spec\n"
+                                    | ".osc/sources/service-input.tar\n"
+                                    | "_service:extract_file:payload.txt\n"
+                            )
+                        )
+                    })),
+            "frozen osc stderr includes diagnostics other than the download meter"
+        );
+        ensure!(
+            observed.stderr.is_empty(),
+            "unexpected Rust working-copy stderr"
+        );
+    }
+    ensure!(
+        actual.len() == sample.files.len(),
+        "working-copy file count differs from frozen osc"
+    );
+    for (name, hash) in &sample.files {
+        let data = actual
+            .get(name)
+            .with_context(|| format!("working-copy file {name} missing"))?;
+        ensure!(
+            lowercase_hex(&Sha256::digest(data)) == *hash,
+            "working-copy file {name} differs from frozen osc"
+        );
+    }
+    Ok(())
+}
+
+fn unknown_local_service(observed: &Observation) -> bool {
+    // Python reports a missing native service package. Rust uses a fixed
+    // allowlist; neither rejection is interchangeable with a transport error.
+    observed.exit == Some(1)
+        && observed.stdout.is_empty()
+        && observed.stderr == b"unsupported source service\n"
+}
+
+pub(super) async fn commit(cli: &mut Cli<'_>, basis: &Basis, report: &mut Report) {
     let known = mixed_definition(&set_version(SPEC, Some("localonly")));
     let unknown = mixed_definition(&step(UNKNOWN_LOCAL, Some("localonly"), ""));
     for (label, definition, skip_local, unknown_local) in [
@@ -652,7 +678,28 @@ pub(super) async fn commit(checks: &mut Checks<'_>) {
         ("ci-unknown-local", &unknown, false, true),
         ("ci-unknown-local-noservice", &unknown, true, true),
     ] {
-        let result = commit_case(checks, label, definition, skip_local, unknown_local).await;
-        checks.record(label, result);
+        let result = commit_case(cli, basis, label, definition, skip_local, unknown_local).await;
+        report.record(cli.run, cli.lane.surface, label, result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_commit_failures_do_not_count_as_unavailable_service() {
+        let expected = b"unsupported source service\n";
+        for (exit, stdout, stderr) in [
+            (Some(1), &b""[..], &b"connection refused\n"[..]),
+            (Some(2), &b""[..], &expected[..]),
+            (Some(1), &b"Sending probe.spec\n"[..], &expected[..]),
+        ] {
+            assert!(!unknown_local_service(&Observation {
+                exit,
+                stdout: stdout.to_vec(),
+                stderr: stderr.to_vec(),
+            }));
+        }
     }
 }

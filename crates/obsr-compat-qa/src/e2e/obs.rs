@@ -66,7 +66,7 @@ impl Run {
         self.token = response.access_token;
         let lifetime = Duration::from_secs(response.expires_in.unwrap_or(60));
         self.refresh_at = now.checked_add(lifetime / 2).unwrap_or(now);
-        self.write_configs()
+        Ok(())
     }
 
     pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {

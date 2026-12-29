@@ -11,9 +11,10 @@ use roxmltree::Document;
 use tokio::process::Command;
 
 use super::{BASE, PROJECT, seed};
-use crate::e2e::arch::oracle::{
-    Differential, Side, binary_list, checkout_fixture, normalize_config, prepare,
-    provision_projects, response, upstream, upstream_osc, upstream_text, write_upstream, xml_body,
+use crate::e2e::oracle::{
+    Differential, Side, binary_list, normalize_config, prepare, provision_projects, recipe_archive,
+    response, safe_filename, save_evidence, scrub_evidence, submit_fixture, upstream,
+    upstream_text, write_upstream, xml_body,
 };
 use crate::e2e::{Run, exec};
 use crate::{checksum, cpio, rewrite::Rewrites, xml};
@@ -31,14 +32,6 @@ fn filename(path: &Path) -> Result<&str> {
     path.file_name()
         .and_then(|name| name.to_str())
         .context("invalid Debian fixture filename")
-}
-
-fn safe_filename(name: &str) -> bool {
-    !name.starts_with('.')
-        && !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".+_~-".contains(&byte))
 }
 
 async fn published(run: &Run, packages: &[(&str, &str)], reports: &Path) -> Result<()> {
@@ -61,47 +54,31 @@ async fn published(run: &Run, packages: &[(&str, &str)], reports: &Path) -> Resu
                     })
                 })
         }) {
-            fs::write(reports.join("result.upstream.xml"), run.scrub(&result))?;
+            save_evidence(run, &reports.join("result.upstream.xml"), &result)?;
             return Ok(());
         }
         if Instant::now() >= deadline {
-            fs::write(reports.join("result.upstream.xml"), run.scrub(&result))?;
+            save_evidence(run, &reports.join("result.upstream.xml"), &result)?;
             for (package, _) in packages {
                 let path = format!("/build/{PROJECT}/{TARGET}/{package}/_log?nostream=1");
                 if let Ok(log) = upstream_text(run, &path).await {
-                    fs::write(
-                        reports.join(format!("{package}.upstream.log")),
-                        run.scrub(&log),
-                    )?;
+                    save_evidence(run, &reports.join(format!("{package}.upstream.log")), &log)?;
                 }
             }
-            anyhow::bail!("pinned upstream did not publish the Debian fixture: {result}");
+            anyhow::bail!(
+                "pinned upstream did not publish the Debian fixture: {}",
+                scrub_evidence(run, &result)
+            );
         }
         tokio::time::sleep(run.poll).await;
     }
 }
 
-async fn submit(run: &Run, work: &Path, package: &str) -> Result<()> {
-    let checkout = checkout_fixture(run, PROJECT, package, work).await?;
-    let mut sources = fs::read_dir(run.private.join("sources").join(package))?
+async fn submit(run: &mut Run, package: &str, reports: &Path) -> Result<()> {
+    let sources = fs::read_dir(run.private.join("sources").join(package))?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
-    sources.sort_unstable();
-    let mut add = vec!["add"];
-    for source in &sources {
-        let name = filename(source)?;
-        fs::copy(source, checkout.join(name))?;
-        add.push(name);
-    }
-    upstream_osc(run, work, &add, &checkout).await?;
-    upstream_osc(
-        run,
-        work,
-        &["commit", "-m", "Add Debian lifecycle fixture"],
-        &checkout,
-    )
-    .await?;
-    Ok(())
+    submit_fixture(run, PROJECT, package, sources, reports).await
 }
 
 fn config(_: Side, body: &[u8]) -> Result<String> {
@@ -520,7 +497,7 @@ impl Run {
         let reports = self.artifacts.join(ORACLE_DIR);
         prepare(self, &work, &reports).await?;
         provision_projects(self, &fixtures, BASE, PROJECT, &seed).await?;
-        submit(self, &work, PACKAGES[0].0).await?;
+        submit(self, PACKAGES[0].0, &reports).await?;
         published(self, &PACKAGES[..1], &reports).await?;
         // Upstream's canonical spelling is dsc; the candidate separately
         // exercises its accepted deb alias with the same resulting config.
@@ -534,7 +511,7 @@ impl Run {
         )
         .await?;
         for (package, _) in &PACKAGES[1..] {
-            submit(self, &work, package).await?;
+            submit(self, package, &reports).await?;
         }
         published(self, PACKAGES, &reports).await?;
 
@@ -569,28 +546,8 @@ impl Run {
             },
         )
         .await?;
-        diff.osc(
-            &work,
-            "osc-targets",
-            &["repos", PROJECT, "obsr-app"],
-            |_, body| {
-                ensure!(
-                    str::from_utf8(body)?
-                        .split_whitespace()
-                        .eq(["standard", "x86_64"]),
-                    "osc did not select standard/x86_64"
-                );
-                Ok("standard x86_64".to_owned())
-            },
-        )
-        .await?;
-        diff.osc(
-            &work,
-            "osc-buildconfig",
-            &["buildconfig", PROJECT, "standard"],
-            config,
-        )
-        .await?;
+        diff.targets(PROJECT, "obsr-app", "standard", "x86_64")
+            .await?;
         diff.probe(
             "buildconfig",
             Method::GET,
@@ -624,38 +581,13 @@ impl Run {
                 |side, body| buildinfo(body, None, for_side(side).1, needs_lib),
             )
             .await?;
-            let archive = exec::capture(
-                Command::new("sh").current_dir(&work).args([
-                    "-c",
-                    "printf '%s\\n' \"$1\" | cpio -o -H newc",
-                    "sh",
-                    recipe,
-                ]),
-                &diff.run.private,
-            )
-            .await?;
-            ensure!(archive.status.success(), "packing {recipe} for _buildinfo");
+            let archive = recipe_archive(diff.run, &work, recipe).await?;
             diff.probe(
                 &format!("buildinfo-newc-{package}"),
                 Method::POST,
                 &submitted,
                 ok,
-                Some(&archive.stdout),
-                |side, body| buildinfo(body, None, for_side(side).1, needs_lib),
-            )
-            .await?;
-            diff.osc(
-                &work,
-                &format!("osc-buildinfo-newc-{package}"),
-                &[
-                    "buildinfo",
-                    "--no-debug-packages",
-                    PROJECT,
-                    "_repository",
-                    "standard",
-                    "x86_64",
-                    recipe,
-                ],
+                Some(&archive),
                 |side, body| buildinfo(body, None, for_side(side).1, needs_lib),
             )
             .await?;

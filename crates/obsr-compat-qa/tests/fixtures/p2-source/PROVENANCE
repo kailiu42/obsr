@@ -1,0 +1,40 @@
+Python CLI oracle: https://github.com/openSUSE/osc at
+5471c710af05139f9e39b2fad3b43e425629e69f (reported version 1.28.0).
+
+modes-osc.json and modes-osc.xml are the existing seven local-mode
+observations and their input definition. The original capture used a
+loopback endpoint returning an empty project service list and isolated
+mode-named programs that wrote their names to their output files. The
+acceptance run does not install or execute those programs: it maps the
+observed selection to spec changes produced by the Rust CLI allowlist.
+
+working-copy-osc.json records eight commands observed from the clean
+pinned osc-wrapper.py against a scripted, loopback-only source API.
+The server was an input to the CLI capture, not evidence of live OBS
+behavior. It supplied package metadata, directory/file responses with
+content hashes, an empty inherited service list and commitfilelist
+negotiation (request missing files, receive uploads, return revision 4).
+The service-flags cases began with the package's two input files at
+revision 2, then added _service and the expanded generated file at
+revision 3. The commit cases started at revision 3 with a tracked empty
+_service definition, then edited both that definition and probe.spec.
+Their archive input and generated payload are the existing P2 service
+fixtures. No OBSR CLI or API supplied the expected values.
+
+Capture environment: Python 3.13.14 (uv), urllib3 2.8.1,
+cryptography 51.0.1, ruamel.yaml 0.19.1, C.UTF-8, TERM=dumb and
+isolated HOME/XDG state. Bubblewrap 0.11.0 made the filesystem read-only
+apart from the working directory and exposed only the native set_version
+program in /usr/lib/obs/service. That executable came from
+https://github.com/openSUSE/obs-service-set_version at
+7d8707d572dd2486b49054681e3250212f1eab0d (SHA-256
+d165aa98c4e6c8c2b33fe338cc2979e5a66c20d796758afdb50ecd6404f92631).
+
+The capture replaces the scratch directory and project identifiers with
+@root@ and @origin@ and hashes working files (not the .osc store).
+The Rust comparison requires the same exit code, console output and
+working-file hashes, with two explicit diagnostic differences:
+Rust does not print Python's noninteractive download-meter paths, and
+Rust's allowlist rejects an unknown local service on stderr rather than
+printing Python's installation advice on stdout. The live HTTP lane checks
+server behavior separately, without replaying the scripted capture API.

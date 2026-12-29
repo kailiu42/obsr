@@ -154,8 +154,7 @@ jobs:
             --secret-file "$GITHUB_WORKSPACE/target/compat/e2e/private/client-secret" \
             --ca "$GITHUB_WORKSPACE/deploy/kind/.state/ca.crt" \
             --cache "$GITHUB_WORKSPACE/target/compat/e2e/cache" \
-            --osc "$GITHUB_WORKSPACE/target/debug/osc" \
-            --python-osc "$GITHUB_WORKSPACE/target/compat/e2e/venv/bin/osc"
+            --osc "$GITHUB_WORKSPACE/target/debug/osc"
       - name: Verify MCP across both routes and the disposable build environment
         if: matrix.scenario == 'mcp'
         env:
