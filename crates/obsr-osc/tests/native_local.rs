@@ -149,7 +149,7 @@ fn replay(sample: Sample, backend: &str, root_store: &str, runner: &str) -> Resu
 
     let online = roots.path().join("online");
     let offline = roots.path().join("offline");
-    let build = |root: &Path, flags: &[&str], disconnected: bool| -> Result<PathBuf> {
+    let build = |root: &Path, flags: &[&str], disconnected: bool| -> Result<(PathBuf, String)> {
         let mut command = if disconnected {
             let mut command = Command::new(&runner);
             command.arg(OSC);
@@ -174,7 +174,12 @@ fn replay(sample: Sample, backend: &str, root_store: &str, runner: &str) -> Resu
             products.starts_with(root),
             "artifacts outside the selected root"
         );
-        Ok(products)
+        let stderr = String::from_utf8(output.stderr)?;
+        let policy = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("Recipe checks: "))
+            .context("osc did not report the effective recipe check policy")?;
+        Ok((products, policy.to_owned()))
     };
     let install = |artifacts: &Path| -> Result<()> {
         ensure!(artifacts.join(&binary).is_file(), "missing {binary}");
@@ -205,7 +210,14 @@ fn replay(sample: Sample, backend: &str, root_store: &str, runner: &str) -> Resu
         Ok(())
     };
 
-    install(&build(&online, &[], false)?)?;
+    let (products, online_policy) = build(&online, &[], false)?;
+    install(&products)?;
+    let (offline_policy, online_override) = match online_policy.as_str() {
+        "true (online buildinfo)" => ("true (offline lock)", "--nocheck"),
+        "false (online buildinfo)" => ("false (offline lock)", "--check"),
+        "true (default)" => ("true (default)", "--nocheck"),
+        other => anyhow::bail!("unexpected online recipe check policy: {other}"),
+    };
 
     let saved_recipes = tempfile::tempdir_in(work.path())?;
     let mut recipes = Vec::new();
@@ -265,7 +277,13 @@ fn replay(sample: Sample, backend: &str, root_store: &str, runner: &str) -> Resu
         matches!(disconnected.status.code(), Some(5 | 6 | 7 | 28)),
         "the offline runner did not disconnect the OBS API: {disconnected:?}"
     );
-    install(&build(&offline, &["--offline"], true)?)?;
+    for (flag, expected) in [
+        ("--check", "true (override)"),
+        ("--nocheck", "false (override)"),
+    ] {
+        let (_, policy) = build(&offline, &["--offline", flag], true)?;
+        ensure!(policy == expected, "{flag} reported {policy:?}");
+    }
     checked(
         enter(
             &offline,
@@ -274,7 +292,19 @@ fn replay(sample: Sample, backend: &str, root_store: &str, runner: &str) -> Resu
         )?,
         "the second COW root must not see changes to the first",
     )?;
-    build(&online, &["--clean"], false)?;
+    let (_, policy) = build(&online, &["--clean", online_override], false)?;
+    let expected = if online_override == "--check" {
+        "true (override)"
+    } else {
+        "false (override)"
+    };
+    ensure!(policy == expected, "{online_override} reported {policy:?}");
+    let (products, policy) = build(&offline, &["--offline"], true)?;
+    ensure!(
+        policy == offline_policy,
+        "one-run overrides changed the offline policy: {policy:?}, expected {offline_policy:?}"
+    );
+    install(&products)?;
     checked(
         enter(
             &online,
