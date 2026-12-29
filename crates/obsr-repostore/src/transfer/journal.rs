@@ -7,6 +7,7 @@ use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{StoreError, Volume, VolumePath};
 use obsr_model::types::{Producer, TransferState};
 use obsr_storage_client::v1::transfer::{PreparedView, TransferView};
+use serde::{Deserialize, Serialize};
 
 use crate::importer::journal::{read_prefix, read_small, write};
 use crate::state::{RepostoreHandle, RepostoreState};
@@ -18,37 +19,30 @@ const VIEWS: &str = "views";
 const STABLE_VIEW: &str = "stable-view.json";
 const PREPARE_PIN: &str = "transfer-prepare-pin.json";
 
+#[derive(Deserialize, Serialize)]
+struct PrepareOwner {
+    transfer_id: i64,
+    attempt: i64,
+    pin: i64,
+}
+
 pub(crate) async fn release_staging_pin(state: &RepostoreState, stage: &VolumePath) -> Result<()> {
-    if let Some(bytes) = read_small(&state.volume, &stage.join(PREPARE_PIN)?).await? {
-        let id: i64 = serde_json::from_slice(&bytes)?;
-        ensure!(id > 0, "invalid transfer prepare pin");
-        crate::scc::release_prepare(state, PreparePinId(id)).await?;
+    if let Some(owner) = read_pin(&state.volume, stage).await? {
+        crate::scc::release_prepare(state, PreparePinId(owner.pin)).await?;
     }
     Ok(())
 }
 
-pub(super) async fn save_pin(volume: &Volume, stage: &VolumePath, id: PreparePinId) -> Result<()> {
-    write(
-        volume,
-        &stage.join(PREPARE_PIN)?,
-        &serde_json::to_vec(&id.0)?,
-    )
-    .await
-}
-
-pub(super) async fn clear_pin(state: &RepostoreState, stage: &VolumePath) -> Result<()> {
-    let path = stage.join(PREPARE_PIN)?;
-    if read_small(&state.volume, &path).await?.is_some() {
-        release_staging_pin(state, stage).await?;
-        state.volume.remove_file(&path).await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn has_pin(volume: &Volume, stage: &VolumePath) -> Result<bool> {
-    Ok(read_small(volume, &stage.join(PREPARE_PIN)?)
-        .await?
-        .is_some())
+async fn read_pin(volume: &Volume, stage: &VolumePath) -> Result<Option<PrepareOwner>> {
+    let Some(bytes) = read_small(volume, &stage.join(PREPARE_PIN)?).await? else {
+        return Ok(None);
+    };
+    let owner: PrepareOwner = serde_json::from_slice(&bytes)?;
+    ensure!(
+        owner.pin > 0 && owner.transfer_id > 0 && owner.attempt > 0,
+        "invalid transfer prepare pin"
+    );
+    Ok(Some(owner))
 }
 
 pub(super) fn package_view(
@@ -69,7 +63,69 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
-    pub(super) fn new(target: &Target, id: i64, attempt: i64) -> Result<Self> {
+    pub(crate) async fn register_prepare(
+        &self,
+        state: &RepostoreState,
+        stage: &VolumePath,
+    ) -> Result<()> {
+        let marker = stage.join(PREPARE_PIN)?;
+        ensure!(
+            read_pin(&state.volume, stage).await?.is_none(),
+            "transfer prepare already registered"
+        );
+        let key = format!(
+            "prepare/{}/transfer/{}.{}",
+            state.shard.id, self.id, self.attempt
+        );
+        crate::scc::register_prepare(&state.db, key, async |id| {
+            let owner = PrepareOwner {
+                transfer_id: self.id,
+                attempt: self.attempt,
+                pin: id.0,
+            };
+            write(&state.volume, &marker, &serde_json::to_vec(&owner)?).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn prepare_owner(&self, volume: &Volume) -> Result<Option<PrepareOwner>> {
+        let owner = read_pin(volume, &self.path).await?;
+        ensure!(
+            owner
+                .as_ref()
+                .is_none_or(|o| o.transfer_id == self.id && o.attempt == self.attempt),
+            "prepare pin belongs to a different transfer attempt"
+        );
+        Ok(owner)
+    }
+
+    pub(super) async fn clear_prepare(&self, state: &RepostoreState) -> Result<()> {
+        if let Some(owner) = self.prepare_owner(&state.volume).await? {
+            crate::scc::release_prepare(state, PreparePinId(owner.pin)).await?;
+            state
+                .volume
+                .remove_file(&self.path.join(PREPARE_PIN)?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn require_prepare_for_view(
+        &self,
+        volume: &Volume,
+        view: &Option<PreparedView>,
+    ) -> Result<()> {
+        if view.is_some() {
+            ensure!(
+                self.prepare_owner(volume).await?.is_some(),
+                "versioned transfer journal has no prepare pin"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn new(target: &Target, id: i64, attempt: i64) -> Result<Self> {
         let path = RepoLayout::tmp(target.repository_id, &target.arch)?
             .join(&format!("{PREFIX}{id}.{attempt}"))?;
         Ok(Self { path, id, attempt })
@@ -261,6 +317,17 @@ pub(crate) async fn replay(
         if transfer.attempt == journal.attempt {
             match transfer.state {
                 TransferState::Preparing | TransferState::Verified => {
+                    // An incomplete migration of an older journal never
+                    // returned a versioned receipt. Once armed and complete,
+                    // only database settlement may release its prepare pin.
+                    match journal.read_view(&state.volume).await? {
+                        Some(view) => {
+                            journal
+                                .require_prepare_for_view(&state.volume, &view)
+                                .await?
+                        }
+                        None => journal.clear_prepare(state).await?,
+                    }
                     pending = true;
                     continue;
                 }
@@ -287,7 +354,7 @@ pub(crate) async fn replay(
                 TransferState::Aborted => {}
             }
         }
-        release_staging_pin(state, &journal.path).await?;
+        journal.clear_prepare(state).await?;
         // Retire the intent only after its pin has been released. Replay may
         // repeat both operations if cleanup is interrupted.
         if journal.read(&state.volume).await?.is_some() {
