@@ -70,14 +70,20 @@ the build user.
   `lsinitramfs` on the extracted initrd.
 - **Arch:** run `makepkg --cleanbuild`; inspect the resulting `.pkg.tar.zst`
   with `namcap PKGBUILD "$pkg"`, `bsdtar -tvf "$pkg"`, and
-  `lsinitcpio -a` on the extracted initrd.
+  `lsinitcpio -a` on the extracted initrd. Makepkg 7.1 rejects root
+  dotfiles by default. The recipe allows only the two required boot files
+  in that check; unrelated dotfiles and other makepkg checks still fail
+  as usual. Namcap's no-ELF warning for the outer package is left visible
+  (the kernel is a bzImage).
 - **Alpine:** provision an `abuild` signing key in the isolated build root
   (`abuild-keygen -a`, then trust its public key in that root). Run
   `abuild validate` and `abuild -d`; `linux-firmware-none` satisfies the
   kernel's firmware dependency for the virtual devices used here.
-  Inspect the APK v2 with
-  `apk verify "$apk"`, `apk manifest "$apk"` and
+  Verify the signature with `apk verify "$apk"` and check the payload with
   `tar --ignore-zeros -tvzf "$apk"` (GNU tar reads all APK v2 streams).
+  APK v2 installation skips leading-dot entries, so `apk add` and
+  `apk manifest` do not expose these boot files. The KVM boot path reads them
+  directly from the frozen package archive rather than installing the package.
   List the extracted initrd with `gzip -dc "$initrd" | cpio -itv`.
 
 For every sample, record the source revision, effective project config,

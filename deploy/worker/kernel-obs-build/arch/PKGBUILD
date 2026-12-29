@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+# Maintainer: OBSR Maintainers <kailiu42@users.noreply.github.com>
 pkgname=kernel-obs-build
 pkgver=1
 pkgrel=1
@@ -60,5 +61,21 @@ package() {
     --include "$modules/modules.builtin" \
     --generate "$pkgdir/.build.initrd.kvm" || return
   _require_boot_file "$pkgdir/.build.initrd.kvm" "$((512 * 1024 * 1024))" || return
-  chmod 644 -- "$pkgdir/.build.initrd.kvm"
+  chmod 644 -- "$pkgdir/.build.initrd.kvm" || return
+
+  # Makepkg 7.1 rejects root dotfiles. In the packaging subprocess, allow
+  # only the two OBSR boot files; leave all other makepkg checks intact.
+  check_dotfiles() {
+    local path status=0
+    for path in "$pkgdir"/.[!.]* "$pkgdir"/..?*; do
+      [[ -e $path || -L $path ]] || continue
+      case ${path##*/} in
+        .build.kernel.kvm|.build.initrd.kvm)
+          [[ -f $path && ! -L $path ]] && continue ;;
+      esac
+      printf "Dotfile found in package root '%s'\n" "$path" >&2
+      status=1
+    done
+    return "$status"
+  }
 }
