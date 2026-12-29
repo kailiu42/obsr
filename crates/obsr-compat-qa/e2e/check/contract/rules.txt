@@ -1,10 +1,11 @@
 # id target project-rules package-rules project-result package-result
 # z/x = zeta/x86_64; a/y = alpha/aarch64; scope g=global r=zeta a=x86_64 t=exact
 # Codes e=enable d=disable, rules comma-separated, - empty, owner p=project k=package n=default
-# Defensive tie-break expectations outside admissible persisted inputs:
-# project eg,dg -> pdg; project dg,eg -> pdg
-# package eg,dg -> kdg; package dg,eg -> kdg
-# Live duplicate-replacement cases separately require atomic rejection in both orders.
+# Raw evaluator cases are prefixed @raw; these inputs cannot be persisted.
+@raw project-conflict-first z/x et,dt - pdt pdt
+@raw project-conflict-last z/x dt,et - pdt pdt
+@raw package-conflict-first z/x et et,dt pet kdt
+@raw package-conflict-last z/x et dt,et pet kdt
 default z/x - - neg neg
 project-global-enable z/x eg - peg peg
 project-global-disable z/x dg - pdg pdg
@@ -24,14 +25,28 @@ package-exact-enable z/x dt et pdt ket
 package-exact-disable z/x et dt pet kdt
 project-repo-over-arch z/x da,er,dg - per per
 project-repo-over-arch-reverse z/x dg,er,da - per per
+project-repo-disable-over-arch z/x eg,dr,ea - pdr pdr
+project-repo-disable-over-arch-reverse z/x ea,dr,eg - pdr pdr
 project-exact-over-repo z/x da,er,dg,dt - pdt pdt
 project-exact-over-repo-reverse z/x dt,dg,er,da - pdt pdt
+project-exact-enable-over-repo z/x ea,dr,eg,et - pet pet
+project-exact-enable-over-repo-reverse z/x et,eg,dr,ea - pet pet
 package-repo-over-arch z/x dt ea,dr,eg pdt kdr
 package-repo-over-arch-reverse z/x dt eg,dr,ea pdt kdr
+package-repo-enable-over-arch z/x dt dg,er,da pdt ker
+package-repo-enable-over-arch-reverse z/x dt da,er,dg pdt ker
 package-exact-over-repo z/x dt ea,dr,eg,et pdt ket
 package-exact-over-repo-reverse z/x dt et,eg,dr,ea pdt ket
+package-exact-disable-over-repo z/x et da,er,dg,dt pet kdt
+package-exact-disable-over-repo-reverse z/x et dt,dg,er,da pet kdt
 project-arch-over-global z/x eg,da - pda pda
+project-arch-over-global-reverse z/x da,eg - pda pda
+project-arch-enable-over-global z/x dg,ea - pea pea
+project-arch-enable-over-global-reverse z/x ea,dg - pea pea
 package-arch-over-global z/x et eg,da pet kda
+package-arch-over-global-reverse z/x et da,eg pet kda
+package-arch-enable-over-global z/x dt dg,ea pdt kea
+package-arch-enable-over-global-reverse z/x dt ea,dg pdt kea
 one-repo-miss a/y dr et neg neg
 one-arch-miss a/y da dt neg neg
 one-exact-miss a/y dt dr,da neg neg

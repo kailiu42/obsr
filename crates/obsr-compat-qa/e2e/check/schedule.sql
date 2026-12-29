@@ -9,11 +9,13 @@ WITH target AS MATERIALIZED (
     FROM projects p
     JOIN repositories r ON r.project_id = p.id
     JOIN repository_architectures a ON a.repository_id = r.id
-    WHERE p.name = :'project' AND r.name = :'repository' AND a.arch = :'arch'
+    WHERE p.name = :'project' AND p.deleted_at IS NULL
+      AND r.name = :'repository' AND a.arch = :'arch'
 )
 SELECT jsonb_build_object(
     'target', to_jsonb(t),
     'event_floor', :'event_floor'::bigint,
+    'migration_head', (SELECT max(version)::text FROM _sqlx_migrations WHERE success),
     'consumers', (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.name)
         FROM event_consumers c
         WHERE c.name IN ('scheduler:' || t.arch || ':v1', 'scheduler:' || t.arch || ':yocto:v2')),
@@ -52,6 +54,8 @@ SELECT jsonb_build_object(
         FROM yocto_unit_results y WHERE (y.repository_id, y.arch) = (t.repository_id, t.arch)),
     'yocto_history', (SELECT coalesce(jsonb_agg(to_jsonb(y) ORDER BY y.job_id, y.attempt, y.unit), '[]'::jsonb)
         FROM yocto_unit_history y WHERE (y.repository_id, y.arch) = (t.repository_id, t.arch)),
+    'yocto_imports', (SELECT coalesce(jsonb_agg(to_jsonb(y) ORDER BY y.job_id, y.attempt), '[]'::jsonb)
+        FROM yocto_import_commits y WHERE (y.repository_id, y.arch) = (t.repository_id, t.arch)),
     'yocto_published_plans', (SELECT coalesce(jsonb_agg(to_jsonb(y) ORDER BY y.plan_id, y.snapshot), '[]'::jsonb)
         FROM yocto_plan_publication_refs y WHERE (y.repository_id, y.arch) = (t.repository_id, t.arch))
 )

@@ -12,6 +12,12 @@ use sha2::{Digest as _, Sha256};
 use super::{BuildCell, Matrix, evidence_file, read_json};
 use crate::checksum::lowercase_hex;
 
+#[path = "builds_debian.rs"]
+mod debian;
+#[cfg(test)]
+#[path = "builds_replay.rs"]
+mod replay_tests;
+
 const ENTER: &str = "OBSR_CHECK_POLICY_FIXTURE_ENTER";
 const FAIL: &str = "OBSR_CHECK_POLICY_FIXTURE_FAIL";
 const PASS: &str = "OBSR_CHECK_POLICY_FIXTURE_PASS";
@@ -479,38 +485,6 @@ fn local_command(attempt: &Attempt, case: &OrdinaryCase, log: &str) -> Result<()
     Ok(())
 }
 
-fn debian_options(log: &str, enabled: bool) -> Result<()> {
-    let mut options_seen = false;
-    let mut profiles_seen = false;
-    for line in log.lines() {
-        if let Some(value) = line.strip_prefix("OBSR_CHECK_POLICY_DEB_OPTIONS=") {
-            options_seen = true;
-            let tokens: Vec<_> = value.split_ascii_whitespace().collect();
-            ensure!(
-                tokens.len() == 3 + usize::from(!enabled)
-                    && ["parallel=2", "noopt", "terse"]
-                        .iter()
-                        .all(|token| tokens.contains(token))
-                    && tokens.iter().filter(|token| **token == "nocheck").count()
-                        == usize::from(!enabled),
-                "DEB_BUILD_OPTIONS lost a token or gained a duplicate"
-            );
-        }
-        if let Some(value) = line.strip_prefix("OBSR_CHECK_POLICY_DEB_PROFILES=") {
-            profiles_seen = true;
-            ensure!(
-                value.trim_ascii_end() == "stage1 pkg.obsr.probe",
-                "wrong DEB_BUILD_PROFILES"
-            );
-        }
-    }
-    ensure!(
-        options_seen && profiles_seen,
-        "missing debian/rules environment observations"
-    );
-    Ok(())
-}
-
 fn ordinary_attempt(
     scope: &Scope<'_>,
     cell: &BuildCell,
@@ -603,7 +577,7 @@ fn ordinary_attempt(
             "missing native tool policy observation"
         );
         if cell.format == "debian" {
-            debian_options(&log, enabled)?;
+            debian::ordinary_options(&log, enabled)?;
         }
         if cell.format == "rpm" {
             ensure!(
@@ -771,6 +745,7 @@ fn verify_ordinary(scope: &Scope<'_>, cell: &BuildCell, ids: &mut BTreeSet<Strin
             &seen["ignore-nocheck"] != fail,
             "nonconforming rules did not change"
         );
+        debian::verify_configured(&scope.child("debian-configured"), pass, ids)?;
     }
     if cell.format == "alpine" {
         ensure!(
