@@ -396,17 +396,15 @@ for (const visual of visualCases) {
     const panel = mobile
       ? page.getByRole("navigation", { name: "Quick Access", exact: true })
       : page.getByRole("complementary");
-    for (const [section, icon] of [
-      ["Favorites", "star"],
-      ["Recent", "clock"],
-    ]) {
+    for (const section of ["Favorites", "Recent"]) {
       const group = panel.getByRole("region", { name: section });
       const heading = group.getByRole("heading", { name: section });
-      await expect(heading.locator(`svg.lucide-${icon}`)).toBeVisible();
-      await expect(group.locator("svg")).toHaveCount(1);
+      await expect(group.locator("svg")).toHaveCount(0);
       const full = group.getByRole("link", { name: long, exact: true });
       const short = group.getByRole("link", { name: "Factory", exact: true });
       await expect(short).toHaveAttribute("aria-current", "page");
+      await expect(short).toHaveCSS("font-weight", "650");
+      await expect(short).toHaveCSS("box-shadow", "none");
       await expect(group.getByRole("listitem").getByRole("button")).toHaveCount(
         0,
       );

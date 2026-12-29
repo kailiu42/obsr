@@ -1,5 +1,5 @@
 import { Link, useLinkProps, useLocation } from "@tanstack/react-router";
-import { Clock, Folders, House, Star } from "lucide-react";
+import { Folders, House } from "lucide-react";
 import { useId } from "react";
 import { Pagination } from "../components/Pagination";
 import {
@@ -85,10 +85,7 @@ export function QuickAccess() {
         </Link>
       )}
       <section aria-labelledby={favoritesHeading}>
-        <h2 id={favoritesHeading}>
-          <Star size={14} aria-hidden="true" />
-          Favorites
-        </h2>
+        <h2 id={favoritesHeading}>Favorites</h2>
         {favorites.length ? (
           <ProjectLinks projects={items} />
         ) : (
@@ -99,10 +96,7 @@ export function QuickAccess() {
         )}
       </section>
       <section aria-labelledby={recentHeading}>
-        <h2 id={recentHeading}>
-          <Clock size={14} aria-hidden="true" />
-          Recent
-        </h2>
+        <h2 id={recentHeading}>Recent</h2>
         {recent.length ? (
           <ProjectLinks projects={recent} />
         ) : (
