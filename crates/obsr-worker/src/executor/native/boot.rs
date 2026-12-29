@@ -50,27 +50,34 @@ pub(crate) fn select(
     Ok(plan)
 }
 
-pub(crate) fn record(run: &str, plan: &BootPlan) {
+pub(super) fn record(run: &str, spec: &ValidatedSpec, plan: &BootPlan) {
     let boot = plan.identity();
+    let spec = spec.spec();
+    let target = spec.target.as_ref();
     let BootSource::Project {
         repository,
-        rpm_sha256,
+        object_sha256,
+        format,
     } = &boot.source;
     tracing::info!(
         run,
         source = "project",
         repository = repository.as_str(),
-        rpm = %hex::encode(rpm_sha256),
+        target_project = target.map(|target| target.project.as_str()),
+        target_repository = target.map(|target| target.repository.as_str()),
+        target_arch = spec.target_arch.as_str(),
+        format = format.as_str_name(),
+        object = %hex::encode(object_sha256),
         isa = boot.architecture,
         machine = boot.machine,
         transport = boot.transport,
         kernel = %hex::encode(boot.kernel_sha256),
         initrd = %hex::encode(boot.initrd_sha256),
         overlay = %hex::encode(boot.overlay_sha256),
+        final_initrd = %hex::encode(boot.final_initrd_sha256),
         profile = %hex::encode(boot.profile_sha256),
         agent = %hex::encode(boot.agent_sha256),
-        agent_rpm = ?boot.agent_rpm_sha256.map(hex::encode),
-        tool_closure = %hex::encode(boot.tool_closure_sha256),
+        agent_object = ?boot.agent_object_sha256.map(hex::encode),
         protocol_minor = boot.protocol_minor,
         composition = %hex::encode(boot.composition_sha256),
         stage = ?BootStage::Select,
@@ -81,6 +88,7 @@ pub(crate) fn record(run: &str, plan: &BootPlan) {
 pub(super) struct Settlement {
     pub(super) outcome: JobOutcome,
     pub(super) stage: Option<BootFailure>,
+    pub(super) authority: Option<&'static str>,
     pub(super) retain_reason: Option<&'static str>,
 }
 
@@ -89,6 +97,7 @@ impl Settlement {
         Self {
             outcome: JobOutcome::Failed,
             stage: Some(stage),
+            authority: Some("project"),
             retain_reason: None,
         }
     }
@@ -97,8 +106,14 @@ impl Settlement {
         Self {
             outcome,
             stage: None,
+            authority: None,
             retain_reason: None,
         }
+    }
+
+    pub(super) const fn attributed_to(mut self, authority: &'static str) -> Self {
+        self.authority = Some(authority);
+        self
     }
 }
 
@@ -106,8 +121,10 @@ fn selection_failure(error: &SelectionError) -> Settlement {
     match error {
         SelectionError::Project(_) => Settlement::project(BootFailure::Input),
         SelectionError::Storage(_) => storage_failure(&DataPlaneError::DigestMismatch),
-        SelectionError::Host(_) => Settlement::plain(JobOutcome::Badhost),
-        SelectionError::Canceled => Settlement::plain(JobOutcome::Failed),
+        SelectionError::Host(_) => Settlement::plain(JobOutcome::Badhost).attributed_to("host"),
+        SelectionError::Canceled => {
+            Settlement::plain(JobOutcome::Failed).attributed_to("controller")
+        }
         SelectionError::ExitUnconfirmed { selection, .. } => {
             let mut result = selection_failure(selection);
             result.retain_reason = Some("unreaped_process");
@@ -118,6 +135,7 @@ fn selection_failure(error: &SelectionError) -> Settlement {
 
 fn storage_failure(error: &DataPlaneError) -> Settlement {
     Settlement::plain(inputs::classify(error).unwrap_or(JobOutcome::Failed))
+        .attributed_to("storage")
 }
 
 fn selection_error(error: &anyhow::Error) -> Option<&SelectionError> {
@@ -128,14 +146,18 @@ fn selection_error(error: &anyhow::Error) -> Option<&SelectionError> {
     })
 }
 
+pub(super) fn phase(error: &anyhow::Error) -> Option<BootStage> {
+    error.downcast_ref::<BootError>().map(|error| error.stage)
+}
+
 pub(super) fn classify(error: &anyhow::Error) -> Settlement {
-    let stage = error.downcast_ref::<BootError>().map(|error| error.stage);
+    let stage = phase(error);
     let mut result = if let Some(error) = selection_error(error) {
         selection_failure(error)
     } else if let Some(error) = error.downcast_ref::<DataPlaneError>() {
         storage_failure(error)
     } else if error.is::<HostBootError>() {
-        Settlement::plain(JobOutcome::Badhost)
+        Settlement::plain(JobOutcome::Badhost).attributed_to("host")
     } else if stage == Some(BootStage::Select) && error.is::<ValidationError>() {
         Settlement::plain(JobOutcome::Failed)
     } else if let Some(stage) = stage {
@@ -146,7 +168,7 @@ pub(super) fn classify(error: &anyhow::Error) -> Settlement {
             BootStage::Start | BootStage::Report => BootFailure::Session,
         })
     } else if error.is::<std::io::Error>() {
-        Settlement::plain(JobOutcome::Badhost)
+        Settlement::plain(JobOutcome::Badhost).attributed_to("host")
     } else {
         Settlement::plain(JobOutcome::Failed)
     };
@@ -218,18 +240,34 @@ mod tests {
 
     #[test]
     fn verification_timeout_is_project_input_failure_but_corruption_and_cancellation_are_not() {
-        for (error, outcome, stage) in [
+        for (error, outcome, stage, authority) in [
             (
                 SelectionError::Project(anyhow::anyhow!("project RPM extraction timed out")),
                 JobOutcome::Failed,
                 Some(BootFailure::Input),
+                "project",
+            ),
+            (
+                SelectionError::Project(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "multiple or conflicting boot objects",
+                ))),
+                JobOutcome::Failed,
+                Some(BootFailure::Input),
+                "project",
             ),
             (
                 SelectionError::Storage(anyhow::anyhow!("corrupt object")),
                 JobOutcome::Badhost,
                 None,
+                "storage",
             ),
-            (SelectionError::Canceled, JobOutcome::Failed, None),
+            (
+                SelectionError::Canceled,
+                JobOutcome::Failed,
+                None,
+                "controller",
+            ),
         ] {
             let error = anyhow::Error::from(error).context(BootError {
                 stage: BootStage::Select,
@@ -238,6 +276,8 @@ mod tests {
             let result = classify(&error);
             assert_eq!(result.outcome, outcome);
             assert_eq!(result.stage, stage);
+            assert_eq!(result.authority, Some(authority));
+            assert_eq!(phase(&error), Some(BootStage::Select));
             assert_eq!(result.retain_reason, None);
         }
     }

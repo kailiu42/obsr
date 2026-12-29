@@ -28,7 +28,7 @@ use obsr_proto::builder::v1::{Blob, Dependency, Nevra, RecipeFormat};
 use rpm::{CompressionType, IndexTag};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{SealFlags, fcntl_add_seals},
+    fs::{OFlags, SealFlags, fcntl_add_seals, fcntl_getfl},
     process::{Resource, Rlimit, geteuid, getppid, getrlimit, setrlimit},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -36,11 +36,11 @@ use sha2::{Digest, Sha256};
 
 use super::{
     bundle::{boot_memfd, validate_native_kernel},
+    initrd::{INITRD_MAX_BYTES as INITRD, validate_initrd},
     material::{
-        self, BootRpm, MaterialHostError, MaterialIdentity, MaterialOutputError,
+        self, AgentObject, MaterialHostError, MaterialIdentity, MaterialOutputError,
         MaterialStorageError,
     },
-    overlay::validate_initrd,
 };
 use crate::{
     core::{ValidatedSpec, checked_span},
@@ -48,14 +48,16 @@ use crate::{
     runtime::read_boot_rpm,
 };
 
+pub(super) mod packages;
+
 const PACKAGE: &str = "kernel-obs-build";
+const AGENT_PACKAGE: &str = "obsr-guest-agent";
 /// Internal worker mode dispatched before normal worker startup.
 #[doc(hidden)]
 pub const CHILD_ARG: &str = "__obsr-kvm-extract-v1";
 const HEADER: u64 = 16 * 1024 * 1024;
 const EXPANDED: u64 = 1024 * 1024 * 1024;
 const KERNEL: u64 = 128 * 1024 * 1024;
-const INITRD: u64 = 512 * 1024 * 1024;
 /// Maximum total size of an extracted project kernel and initrd.
 pub const PROJECT_BOOT_PAIR_MAX_BYTES: u64 = KERNEL + INITRD;
 const META: usize = 4096;
@@ -77,14 +79,13 @@ const RESPONSE: u64 = (META * 2 + 1024) as u64;
 const MATERIAL_MODE: &str = "material";
 const MAX_REQUEST: u64 = 1024 * 1024;
 const MAX_EMBEDDED_AGENT: u64 = 16 * 1024 * 1024;
-const MAX_BOOT_RPMS: usize = 4096;
 
 /// A project kernel and matching initrd emitted by the restricted extractor.
 #[derive(Debug)]
 pub(super) struct ProjectPair {
     pub(super) kernel: File,
     pub(super) initrd: File,
-    pub(super) rpm_sha256: [u8; 32],
+    pub(super) object: FrozenObject,
     pub(super) repository: String,
     pub(super) cmdline_sha256: Option<[u8; 32]>,
     pub(super) console: Option<String>,
@@ -116,10 +117,10 @@ pub enum SelectionError {
     },
 }
 
-fn candidate(spec: &ValidatedSpec) -> Result<Option<(&Dependency, &Blob)>, SelectionError> {
-    if spec.spec().format() != RecipeFormat::Rpm {
-        return Ok(None);
-    }
+fn candidate<'a>(
+    spec: &'a ValidatedSpec,
+    name: &str,
+) -> Result<Option<(&'a Dependency, &'a Blob)>, SelectionError> {
     let inputs = spec
         .spec()
         .inputs
@@ -130,46 +131,147 @@ fn candidate(spec: &ValidatedSpec) -> Result<Option<(&Dependency, &Blob)>, Selec
         .dependencies
         .as_ref()
         .map_or(&[][..], |deps| deps.entries.as_slice());
-    let Some(dep) = candidate_dependency(deps, &spec.bootstrap().vminstall)? else {
-        return Ok(None);
-    };
-    let blob = inputs
-        .objects
-        .iter()
-        .find(|blob| blob.id == dep.object_id)
-        .context("validated vminstall object missing")
-        .map_err(SelectionError::Host)?;
-    Ok(Some((dep, blob)))
+    candidate_dependency(deps, &inputs.objects, &spec.bootstrap().vminstall, name)
 }
 
-pub(super) fn matches_project_object(spec: &ValidatedSpec, digest: &[u8; 32]) -> bool {
-    candidate(spec)
-        .is_ok_and(|candidate| candidate.is_some_and(|(_, blob)| blob.sha256.as_slice() == digest))
+pub(super) fn boot_objects(
+    spec: &ValidatedSpec,
+    repository: &str,
+) -> Result<(FrozenObject, Option<FrozenObject>), SelectionError> {
+    let (dep, kernel) = candidate(spec, PACKAGE)?
+        .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: kernel-obs-build")))?;
+    if source_repository(dep) != repository {
+        return Err(SelectionError::Project(anyhow!(
+            "sealed kernel provenance does not match the frozen VMinstall source"
+        )));
+    }
+    let agent = candidate(spec, AGENT_PACKAGE)?
+        .map(|(_, blob)| FrozenObject::try_from(blob))
+        .transpose()?;
+    Ok((FrozenObject::try_from(kernel)?, agent))
 }
 
 fn candidate_dependency<'a>(
     deps: &'a [Dependency],
+    blobs: &'a [Blob],
     vminstall: &[u64],
-) -> Result<Option<&'a Dependency>, SelectionError> {
-    let mut found: Option<&Dependency> = None;
-    for dep in deps.iter().filter(|dep| {
-        dep.nevra
-            .as_ref()
-            .is_some_and(|nevra| nevra.name == PACKAGE)
-    }) {
+    name: &str,
+) -> Result<Option<(&'a Dependency, &'a Blob)>, SelectionError> {
+    let mut found: Option<(&Dependency, &Blob)> = None;
+    for dep in deps
+        .iter()
+        .filter(|dep| dep.nevra.as_ref().is_some_and(|nevra| nevra.name == name))
+    {
         if !vminstall.contains(&dep.object_id) {
             continue;
         }
-        if found.is_some_and(|first| first.object_id != dep.object_id) {
-            return Err(SelectionError::Project(anyhow!(
-                "multiple {PACKAGE} objects in vminstall"
-            )));
+        let blob = blobs
+            .iter()
+            .find(|blob| blob.id == dep.object_id)
+            .context("validated vminstall object missing")
+            .map_err(SelectionError::Host)?;
+        if let Some((first, object)) = found {
+            if object.sha256 != blob.sha256
+                || object.size_bytes != blob.size_bytes
+                || first.nevra != dep.nevra
+                || first.origin != dep.origin
+                || first.binary != dep.binary
+                || first.hdrmd5 != dep.hdrmd5
+                || first.srcmd5 != dep.srcmd5
+            {
+                return Err(SelectionError::Project(anyhow!(
+                    "multiple or conflicting {name} objects in VMinstall"
+                )));
+            }
+        } else {
+            found = Some((dep, blob));
         }
-        found.get_or_insert(dep);
     }
     Ok(found)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrozenObject {
+    offset: u64,
+    length: u64,
+    pub(super) digest: [u8; 32],
+}
+
+impl TryFrom<&Blob> for FrozenObject {
+    type Error = SelectionError;
+
+    fn try_from(blob: &Blob) -> Result<Self, Self::Error> {
+        Ok(Self {
+            offset: blob.disk_offset,
+            length: blob.size_bytes,
+            digest: blob
+                .sha256
+                .as_slice()
+                .try_into()
+                .context("invalid boot object SHA-256")
+                .map_err(SelectionError::Storage)?,
+        })
+    }
+}
+
+impl FrozenObject {
+    pub(super) fn verify(
+        &self,
+        objects: &File,
+        cancel: &Cancellation,
+        deadline: Instant,
+    ) -> Result<(), SelectionError> {
+        self.validate_range(objects)?;
+        self.visit(objects, cancel, deadline, |_| Ok(()))
+    }
+
+    fn validate_range(&self, objects: &File) -> Result<(), SelectionError> {
+        let stat = objects
+            .metadata()
+            .context("stat boot object store")
+            .map_err(SelectionError::Storage)?;
+        let flags = fcntl_getfl(objects)
+            .context("check boot object store access mode")
+            .map_err(SelectionError::Storage)?;
+        if !stat.is_file()
+            || self.length == 0
+            || checked_span(self.offset, self.length, stat.len()).is_none()
+            || flags.intersection(OFlags::ACCMODE) != OFlags::RDONLY
+        {
+            return Err(SelectionError::Storage(anyhow!(
+                "boot object range is not available read-only"
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn package_arch(format: RecipeFormat) -> &'static str {
+    if format == RecipeFormat::Debian {
+        crate::core::debian_arch(std::env::consts::ARCH)
+    } else {
+        std::env::consts::ARCH
+    }
+}
+
+fn boot_nevra(dep: &Dependency, format: RecipeFormat) -> Result<&Nevra, SelectionError> {
+    let nevra = dep
+        .nevra
+        .as_ref()
+        .context("validated boot identity missing")
+        .map_err(SelectionError::Host)?;
+    if nevra.arch.as_deref() != Some(package_arch(format))
+        || nevra.version.is_none()
+        || (format == RecipeFormat::Rpm && nevra.release.is_none())
+    {
+        return Err(SelectionError::Project(anyhow!(
+            "{} requires a frozen version and native architecture {}",
+            nevra.name,
+            package_arch(format),
+        )));
+    }
+    Ok(nevra)
+}
 pub(super) struct Selection<'a> {
     spec: &'a ValidatedSpec,
     objects: &'a File,
@@ -229,15 +331,37 @@ impl<'a> Selection<'a> {
         grant: u64,
         embedded_agent: &[u8],
         fresh_root: bool,
-    ) -> Result<MaterialIdentity, SelectionError> {
-        let candidates = material_candidates(self.spec)?;
-        let embedded_agent = if candidates.iter().any(|rpm| rpm.name == "obsr-guest-agent") {
+    ) -> Result<(MaterialIdentity, Option<FrozenObject>), SelectionError> {
+        let format = self.spec.spec().format();
+        let candidate = candidate(self.spec, AGENT_PACKAGE)?
+            .map(|(dep, blob)| -> Result<_, SelectionError> {
+                let object = FrozenObject::try_from(blob)?;
+                object.validate_range(self.objects)?;
+                let nevra = boot_nevra(dep, format)?;
+                Ok((
+                    AgentObject {
+                        name: nevra.name.clone(),
+                        version: nevra.version.clone(),
+                        release: nevra.release.clone(),
+                        epoch: nevra.epoch.clone(),
+                        arch: nevra.arch.clone(),
+                        offset: object.offset,
+                        len: object.length,
+                        sha256: object.digest,
+                    },
+                    object,
+                ))
+            })
+            .transpose()?;
+        let embedded_agent = if candidate.is_some() {
             &[]
         } else {
             embedded_agent
         };
+        let (candidate, object) = candidate.unzip();
         let request = MaterialRequest {
-            candidates,
+            candidate,
+            format: format as i32,
             grant: grant.min(material::BOOT_MATERIAL_MAX_BYTES + 3),
             fresh_root,
         };
@@ -246,7 +370,13 @@ impl<'a> Selection<'a> {
                 "no space left for the project boot overlay"
             )));
         }
-        run_material(self, initrd, &request, embedded_agent)
+        let identity = run_material(self, initrd, &request, embedded_agent)?;
+        if identity.agent_object_sha256 != object.map(|object| object.digest) {
+            return Err(SelectionError::Host(anyhow!(
+                "inconsistent boot agent object selection"
+            )));
+        }
+        Ok((identity, object))
     }
 }
 
@@ -259,36 +389,20 @@ fn extract_pair(selection: &Selection<'_>) -> Result<ProjectPair, SelectionError
         group,
         deadline,
     } = *selection;
-    let (dep, blob) = candidate(spec)?
+    let format = spec.spec().format();
+    let (dep, blob) = candidate(spec, PACKAGE)?
         .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: kernel-obs-build")))?;
-    let rpm_sha256 = <[u8; 32]>::try_from(blob.sha256.as_slice())
-        .context("invalid boot object SHA-256")
-        .map_err(SelectionError::Storage)?;
-    let stat = objects
-        .metadata()
-        .context("stat boot object store")
-        .map_err(SelectionError::Storage)?;
-    if !stat.is_file() || checked_span(blob.disk_offset, blob.size_bytes, stat.len()).is_none() {
-        return Err(SelectionError::Storage(anyhow!(
-            "boot object range unavailable"
-        )));
-    }
-    // Validate storage first, even when the declared architecture or RPM is wrong.
-    verify_object(objects, blob, &rpm_sha256, cancel, deadline)?;
-    let nevra = dep
-        .nevra
-        .as_ref()
-        .context("validated boot NEVRA missing")
-        .map_err(SelectionError::Host)?;
-    if nevra
-        .arch
-        .as_deref()
-        .is_some_and(|arch| arch != std::env::consts::ARCH)
-    {
-        return Err(SelectionError::Project(anyhow!(
-            "declared RPM architecture does not match native ISA"
-        )));
-    }
+    let object = FrozenObject::try_from(blob)?;
+    object.validate_range(objects)?;
+    // The streaming extractor authenticates the bytes it consumes. Even an
+    // invalid declared identity must not mask corruption of the frozen range.
+    let nevra = match boot_nevra(dep, format) {
+        Ok(nevra) => nevra,
+        Err(error) => {
+            object.verify(objects, cancel, deadline)?;
+            return Err(error);
+        }
+    };
     let expanded = grant_bytes.min(EXPANDED);
     let memory = spec.budget().memory_bytes.min(ADDRESS_SPACE);
     if expanded == 0 {
@@ -300,10 +414,14 @@ fn extract_pair(selection: &Selection<'_>) -> Result<ProjectPair, SelectionError
     let initrd = boot_memfd("obsr-project-initrd").map_err(SelectionError::Host)?;
     let reply = run_helper(Request {
         objects,
-        blob,
-        digest: &rpm_sha256,
+        object,
+        format,
         nevra,
-        hdrmd5: dep.hdrmd5.as_deref(),
+        hdrmd5: if format == RecipeFormat::Rpm {
+            dep.hdrmd5.as_deref()
+        } else {
+            None
+        },
         expanded,
         memory,
         kernel: &kernel,
@@ -341,84 +459,25 @@ fn extract_pair(selection: &Selection<'_>) -> Result<ProjectPair, SelectionError
     validate_native_kernel(&kernel).map_err(output_validation)?;
     validate_initrd(&initrd).map_err(output_validation)?;
     check_cancel(cancel)?;
-    let repository = dep
-        .origin
+    Ok(ProjectPair {
+        kernel,
+        initrd,
+        object,
+        repository: source_repository(dep),
+        cmdline_sha256: reply.cmdline_sha256,
+        console: reply.console,
+    })
+}
+
+fn source_repository(dep: &Dependency) -> String {
+    dep.origin
         .as_ref()
         .and_then(|origin| match (&origin.project, &origin.repository) {
             (Some(project), Some(repo)) => Some(format!("{project}/{repo}")),
             (None, Some(repo)) => Some(repo.clone()),
             _ => None,
         })
-        .unwrap_or_default();
-    Ok(ProjectPair {
-        kernel,
-        initrd,
-        rpm_sha256,
-        repository,
-        cmdline_sha256: reply.cmdline_sha256,
-        console: reply.console,
-    })
-}
-
-fn material_candidates(spec: &ValidatedSpec) -> Result<Vec<BootRpm>, SelectionError> {
-    let inputs = spec
-        .spec()
-        .inputs
-        .as_ref()
-        .context("validated inputs missing")
-        .map_err(SelectionError::Host)?;
-    let Some(deps) = &inputs.dependencies else {
-        return Ok(Vec::new());
-    };
-    let bootstrap = spec.bootstrap();
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
-    for dep in &deps.entries {
-        let Some(nevra) = &dep.nevra else { continue };
-        let vmin = bootstrap.vminstall.contains(&dep.object_id);
-        if nevra.name == "obsr-guest-agent" {
-            if !vmin {
-                continue;
-            }
-        } else if (!vmin && !bootstrap.preinstall.contains(&dep.object_id))
-            || nevra
-                .arch
-                .as_deref()
-                .is_some_and(|arch| arch != std::env::consts::ARCH && arch != "noarch")
-        {
-            continue;
-        }
-        if !seen.insert(dep.object_id) {
-            continue;
-        }
-        if candidates.len() == MAX_BOOT_RPMS {
-            return Err(SelectionError::Project(anyhow!(
-                "too many project boot material packages"
-            )));
-        }
-        let blob = inputs
-            .objects
-            .iter()
-            .find(|blob| blob.id == dep.object_id)
-            .context("validated boot material object missing")
-            .map_err(SelectionError::Host)?;
-        candidates.push(BootRpm {
-            name: nevra.name.clone(),
-            version: nevra.version.clone(),
-            release: nevra.release.clone(),
-            epoch: nevra.epoch.clone(),
-            arch: nevra.arch.clone(),
-            offset: blob.disk_offset,
-            len: blob.size_bytes,
-            sha256: blob
-                .sha256
-                .as_slice()
-                .try_into()
-                .context("invalid boot material SHA-256")
-                .map_err(SelectionError::Storage)?,
-        });
-    }
-    Ok(candidates)
+        .unwrap_or_default()
 }
 
 fn output_validation(error: anyhow::Error) -> SelectionError {
@@ -444,54 +503,45 @@ fn check_deadline(cancel: &Cancellation, deadline: Instant) -> Result<(), Select
     check_cancel(cancel)?;
     if Instant::now() >= deadline {
         return Err(SelectionError::Project(anyhow!(
-            "project RPM extraction timed out"
+            "project boot extraction timed out"
         )));
     }
     Ok(())
 }
 
-fn verify_object(
-    objects: &File,
-    blob: &Blob,
-    expected: &[u8; 32],
-    cancel: &Cancellation,
-    deadline: Instant,
-) -> Result<(), SelectionError> {
-    visit_object(objects, blob, expected, cancel, deadline, |_| Ok(()))
-}
-
-fn visit_object(
-    objects: &File,
-    blob: &Blob,
-    expected: &[u8; 32],
-    cancel: &Cancellation,
-    deadline: Instant,
-    mut consume: impl FnMut(&[u8]) -> Result<(), SelectionError>,
-) -> Result<(), SelectionError> {
-    let mut buffer = [0; BUFFER];
-    let mut offset = blob.disk_offset;
-    let mut remaining = blob.size_bytes;
-    let mut digest = Sha256::new();
-    while remaining != 0 {
-        check_deadline(cancel, deadline)?;
-        let bytes = buffer.len().min(remaining.try_into().unwrap_or(usize::MAX));
-        let data = &mut buffer[..bytes];
-        objects
-            .read_exact_at(data, offset)
-            .context("read selected project RPM range")
-            .map_err(SelectionError::Storage)?;
-        digest.update(&*data);
-        consume(data)?;
-        offset += bytes as u64;
-        remaining -= bytes as u64;
+impl FrozenObject {
+    fn visit(
+        &self,
+        objects: &File,
+        cancel: &Cancellation,
+        deadline: Instant,
+        mut consume: impl FnMut(&[u8]) -> Result<(), SelectionError>,
+    ) -> Result<(), SelectionError> {
+        let mut buffer = [0; BUFFER];
+        let mut offset = self.offset;
+        let mut remaining = self.length;
+        let mut digest = Sha256::new();
+        while remaining != 0 {
+            check_deadline(cancel, deadline)?;
+            let bytes = buffer.len().min(remaining.try_into().unwrap_or(usize::MAX));
+            let data = &mut buffer[..bytes];
+            objects
+                .read_exact_at(data, offset)
+                .context("read selected project package range")
+                .map_err(SelectionError::Storage)?;
+            digest.update(&*data);
+            consume(data)?;
+            offset += bytes as u64;
+            remaining -= bytes as u64;
+        }
+        check_cancel(cancel)?;
+        if <[u8; 32]>::from(digest.finalize()) != self.digest {
+            return Err(SelectionError::Storage(anyhow!(
+                "project boot object SHA-256 mismatch"
+            )));
+        }
+        Ok(())
     }
-    check_cancel(cancel)?;
-    if &<[u8; 32]>::from(digest.finalize()) != expected {
-        return Err(SelectionError::Storage(anyhow!(
-            "project boot RPM SHA-256 mismatch"
-        )));
-    }
-    Ok(())
 }
 
 trait ExtractorChild {
@@ -544,7 +594,7 @@ impl<C: ExtractorChild> Extractor<C> {
             (Ok(()), _) => Ok(()),
             (Err(error), Ok(())) => Err(error),
             (Err(error), Err(kill)) => {
-                Err(error.context(format!("kill project RPM extractor: {kill}")))
+                Err(error.context(format!("kill project boot extractor: {kill}")))
             }
         }
     }
@@ -555,12 +605,12 @@ impl<C: ExtractorChild> Extractor<C> {
                 Ok(Some(_)) => return Ok(()),
                 Ok(None) => (),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
-                Err(error) => return Err(error).context("reap project RPM extractor"),
+                Err(error) => return Err(error).context("reap project boot extractor"),
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(
                 !remaining.is_zero(),
-                "could not confirm project RPM extractor exit"
+                "could not confirm project boot extractor exit"
             );
             thread::sleep(POLL.min(remaining));
         }
@@ -584,8 +634,8 @@ struct Reply {
 
 struct Request<'a> {
     objects: &'a File,
-    blob: &'a Blob,
-    digest: &'a [u8; 32],
+    object: FrozenObject,
+    format: RecipeFormat,
     nevra: &'a Nevra,
     hdrmd5: Option<&'a [u8]>,
     expanded: u64,
@@ -610,9 +660,10 @@ fn run_helper(request: Request<'_>) -> Result<Reply, SelectionError> {
     command
         .arg(CHILD_ARG)
         .arg(std::process::id().to_string())
-        .arg(request.blob.size_bytes.to_string())
+        .arg(request.object.length.to_string())
         .arg(request.expanded.to_string())
         .arg(request.memory.to_string())
+        .arg((request.format as i32).to_string())
         .arg(request.nevra.version.as_deref().unwrap_or_default())
         .arg(request.nevra.release.as_deref().unwrap_or_default())
         .arg(request.nevra.epoch.as_deref().unwrap_or_default())
@@ -640,7 +691,7 @@ fn run_helper(request: Request<'_>) -> Result<Reply, SelectionError> {
     let mut child = Extractor::new(
         command
             .spawn()
-            .context("start project RPM extractor")
+            .context("start project boot extractor")
             .map_err(SelectionError::Host)?,
     );
     drop(command);
@@ -671,14 +722,14 @@ fn exchange_child<R: DeserializeOwned, C: ExtractorChild>(
     reap_timeout: Duration,
     send: impl FnOnce(&mut UnixStream, &mut Extractor<C>) -> Result<ExitStatus, SelectionError>,
 ) -> Result<R, SelectionError> {
-    // The child cannot parse any RPM bytes until it is charged to the job.
+    // The child cannot parse any package bytes until it is charged to the job.
     let status = group
         .map_or(Ok(()), |group| {
             OpenOptions::new()
                 .write(true)
                 .open(group.join("cgroup.procs"))
                 .and_then(|mut file| file.write_all(child.child.id().to_string().as_bytes()))
-                .context("attach project RPM extractor to the job cgroup")
+                .context("attach project boot extractor to the job cgroup")
                 .map_err(SelectionError::Host)
         })
         .and_then(|()| send(control, child));
@@ -740,14 +791,13 @@ fn send_and_reap(
 ) -> Result<ExitStatus, SelectionError> {
     let Request {
         objects,
-        blob,
-        digest,
+        object,
         cancel,
         deadline,
         ..
     } = *request;
     let mut receiver_open = true;
-    visit_object(objects, blob, digest, cancel, deadline, |data| {
+    object.visit(objects, cancel, deadline, |data| {
         if receiver_open {
             receiver_open = write_request(control, data, cancel, deadline)?;
         }
@@ -777,7 +827,7 @@ fn write_request(
                     Ok(_) | Err(rustix::io::Errno::INTR) => (),
                     Err(e) => {
                         return Err(SelectionError::Host(
-                            anyhow!(e).context("poll project RPM channel"),
+                            anyhow!(e).context("poll project boot channel"),
                         ));
                     }
                 }
@@ -792,7 +842,7 @@ fn write_request(
             }
             Err(e) => {
                 return Err(SelectionError::Host(
-                    anyhow!(e).context("write project RPM channel"),
+                    anyhow!(e).context("write project boot channel"),
                 ));
             }
         }
@@ -811,7 +861,7 @@ fn finish_request(
         Err(e) if e.kind() == io::ErrorKind::NotConnected => (),
         Err(e) => {
             return Err(SelectionError::Host(
-                anyhow!(e).context("close project RPM stream"),
+                anyhow!(e).context("close project boot stream"),
             ));
         }
     }
@@ -819,7 +869,7 @@ fn finish_request(
         check_deadline(cancel, deadline)?;
         if let Some(status) = child
             .try_wait()
-            .context("reap project RPM extractor")
+            .context("reap project boot extractor")
             .map_err(SelectionError::Host)?
         {
             return Ok(status);
@@ -831,7 +881,8 @@ fn finish_request(
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MaterialRequest {
-    candidates: Vec<BootRpm>,
+    candidate: Option<AgentObject>,
+    format: i32,
     grant: u64,
     fresh_root: bool,
 }
@@ -983,6 +1034,7 @@ pub fn child_main(args: impl Iterator<Item = OsString>) -> i32 {
     let ChildRequest {
         length,
         limit,
+        format,
         nevra,
         hdrmd5,
     } = match setup {
@@ -993,15 +1045,29 @@ pub fn child_main(args: impl Iterator<Item = OsString>) -> i32 {
         }
     };
     let input = BufReader::with_capacity(BUFFER, Descriptor(channel.as_fd()));
-    match extract_rpm(
-        input,
-        length,
-        limit,
-        &nevra,
-        hdrmd5.as_deref(),
-        &mut Descriptor(kernel.as_fd()),
-        &mut Descriptor(initrd.as_fd()),
-    ) {
+    let (mut kernel, mut initrd) = (Descriptor(kernel.as_fd()), Descriptor(initrd.as_fd()));
+    let result = if format == RecipeFormat::Rpm {
+        extract_rpm(
+            input,
+            length,
+            limit,
+            &nevra,
+            hdrmd5.as_deref(),
+            &mut kernel,
+            &mut initrd,
+        )
+    } else {
+        extract_tar_package(
+            format,
+            input,
+            length,
+            limit,
+            &nevra,
+            &mut kernel,
+            &mut initrd,
+        )
+    };
+    match result {
         Ok(reply) => {
             // The parent waits for child exit before reading this bounded reply.
             // Coalesce the encoder's small writes so Unix socket bookkeeping
@@ -1072,6 +1138,9 @@ fn material_child(mut args: impl Iterator<Item = OsString>) -> i32 {
         input.read_exact(&mut metadata)?;
         let request: MaterialRequest = serde_json::from_slice(&metadata)?;
         drop(metadata);
+        let format = RecipeFormat::try_from(request.format)?;
+        let profile =
+            super::trusted_profile_for(format).context("unsupported boot material format")?;
         ensure!(
             (1..=material::BOOT_MATERIAL_MAX_BYTES + 3).contains(&request.grant),
             "invalid material grant"
@@ -1085,8 +1154,9 @@ fn material_child(mut args: impl Iterator<Item = OsString>) -> i32 {
         material::append(
             &initrd,
             &objects,
-            &request.candidates,
-            &super::trusted_profile(),
+            request.candidate.as_ref(),
+            format,
+            &profile,
             &agent,
             request.fresh_root,
             request.grant,
@@ -1136,6 +1206,7 @@ fn report_error(response: &mut Descriptor<'_>, error: &anyhow::Error) {
 struct ChildRequest {
     length: u64,
     limit: u64,
+    format: RecipeFormat,
     nevra: Nevra,
     hdrmd5: Option<Vec<u8>>,
 }
@@ -1150,6 +1221,7 @@ fn child_setup(mut args: impl Iterator<Item = OsString>) -> Result<ChildRequest>
     let length = next()?.parse::<u64>()?;
     let limit = next()?.parse::<u64>()?;
     let memory = next()?.parse::<u64>()?;
+    let format = RecipeFormat::try_from(next()?.parse::<i32>()?)?;
     let version = next()?;
     let release = next()?;
     let epoch = next()?;
@@ -1168,7 +1240,7 @@ fn child_setup(mut args: impl Iterator<Item = OsString>) -> Result<ChildRequest>
     };
     let nevra = Nevra {
         name: PACKAGE.to_owned(),
-        arch: Some(std::env::consts::ARCH.to_owned()),
+        arch: Some(package_arch(format).to_owned()),
         epoch: (!epoch.is_empty()).then_some(epoch),
         version: (!version.is_empty()).then_some(version),
         release: (!release.is_empty()).then_some(release),
@@ -1177,6 +1249,7 @@ fn child_setup(mut args: impl Iterator<Item = OsString>) -> Result<ChildRequest>
     Ok(ChildRequest {
         length,
         limit,
+        format,
         nevra,
         hdrmd5: md5,
     })
@@ -1395,6 +1468,52 @@ fn extract_rpm(
         "unexpected data after compressed RPM payload"
     );
     Ok(reply)
+}
+
+fn extract_tar_package(
+    format: RecipeFormat,
+    input: impl BufRead,
+    length: u64,
+    limit: u64,
+    nevra: &Nevra,
+    kernel: &mut impl Write,
+    initrd: &mut impl Write,
+) -> Result<Reply> {
+    let (mut have_kernel, mut have_initrd) = (false, false);
+    packages::visit(
+        format,
+        input,
+        length,
+        limit,
+        nevra,
+        |name, size, mode, data| {
+            let (seen, max, output): (&mut bool, u64, &mut dyn Write) = match name {
+                b".build.kernel.kvm" => (&mut have_kernel, KERNEL, kernel),
+                b".build.initrd.kvm" => (&mut have_initrd, INITRD, initrd),
+                _ => return Ok(()),
+            };
+            ensure!(
+                !*seen && mode & 0o170_000 == 0o100_000 && (1..=max).contains(&size),
+                "duplicate, non-regular, empty or oversized project boot member: {}",
+                String::from_utf8_lossy(name),
+            );
+            let mut buffer = [0; BUFFER];
+            let mut left = size;
+            while left != 0 {
+                let len = left.min(BUFFER as u64) as usize;
+                data.read_exact(&mut buffer[..len])?;
+                output.write_all(&buffer[..len]).map_err(OutputError)?;
+                left -= len as u64;
+            }
+            *seen = true;
+            Ok(())
+        },
+    )?;
+    ensure!(
+        have_kernel && have_initrd,
+        "project boot package must contain a nonempty kernel and matching initrd"
+    );
+    Ok(Reply::default())
 }
 
 struct Bounded<R> {
@@ -1694,9 +1813,9 @@ fn boot_bounds() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Blob, Cancellation, Dependency, Extractor, ExtractorChild, Instant, Nevra, PACKAGE,
-        Request, SelectionError, WALL, candidate_dependency, exchange, read_cpio, verify_object,
-        visit_object,
+        Blob, Cancellation, Dependency, Extractor, ExtractorChild, FrozenObject, Instant, Nevra,
+        PACKAGE, RecipeFormat, Request, SelectionError, WALL, candidate_dependency, exchange,
+        read_cpio,
     };
     use obsr_proto::builder::v1::StopReason;
     use sha2::{Digest, Sha256};
@@ -1741,11 +1860,12 @@ mod tests {
         exchange(
             &Request {
                 objects: &objects,
-                blob: &Blob {
-                    size_bytes: 1,
-                    ..Blob::default()
+                object: FrozenObject {
+                    offset: 0,
+                    length: 1,
+                    digest: [0; 32],
                 },
-                digest: &[0; 32],
+                format: RecipeFormat::Rpm,
                 nevra: &Nevra::default(),
                 hdrmd5: None,
                 expanded: 0,
@@ -1797,7 +1917,7 @@ mod tests {
         assert!(
             cleanup
                 .to_string()
-                .contains("could not confirm project RPM extractor exit"),
+                .contains("could not confirm project boot extractor exit"),
             "{cleanup}"
         );
         assert!(child.child.killed);
@@ -1894,63 +2014,90 @@ mod tests {
             dep(PACKAGE, 2),
             dep(PACKAGE, 2),
             dep(PACKAGE, 3),
+            dep(PACKAGE, 4),
+        ];
+        let blobs = [
+            Blob {
+                id: 2,
+                disk_offset: 0,
+                size_bytes: 42,
+                sha256: vec![1; 32],
+            },
+            Blob {
+                id: 3,
+                disk_offset: 512,
+                size_bytes: 42,
+                sha256: vec![2; 32],
+            },
+            Blob {
+                id: 4,
+                disk_offset: 1024,
+                size_bytes: 42,
+                sha256: vec![1; 32],
+            },
         ];
         assert!(
-            candidate_dependency(&deps, &[1])
+            candidate_dependency(&deps, &blobs, &[1], PACKAGE)
                 .expect("exact name required")
                 .is_none()
         );
         assert_eq!(
-            candidate_dependency(&deps, &[2, 2])
+            candidate_dependency(&deps, &blobs, &[2, 2, 4], PACKAGE)
                 .expect("one object")
                 .expect("project candidate")
+                .0
                 .object_id,
             2
         );
         assert!(matches!(
-            candidate_dependency(&deps, &[2, 3]),
+            candidate_dependency(&deps, &blobs, &[2, 3], PACKAGE),
             Err(SelectionError::Project(_))
         ));
     }
 
     #[test]
     fn storage_check_hashes_the_selected_span_not_adjacent_objects() {
-        let mut file = tempfile::tempfile().expect("object file");
+        let mut file = tempfile::NamedTempFile::new().expect("object file");
         file.write_all(b"prefixRPMsuffix")
             .expect("test object bytes");
-        let blob = Blob {
-            disk_offset: 6,
-            size_bytes: 3,
-            ..Blob::default()
+        let read_only = std::fs::File::open(file.path()).expect("read-only object store");
+        let object = FrozenObject {
+            offset: 6,
+            length: 3,
+            digest: Sha256::digest(b"RPM").into(),
         };
         let cancel = Cancellation::default();
-        let expected = Sha256::digest(b"RPM").into();
         let mut range = Vec::new();
-        visit_object(
-            &file,
-            &blob,
-            &expected,
-            &cancel,
-            Instant::now() + WALL,
-            |data| {
+        object
+            .visit(&read_only, &cancel, Instant::now() + WALL, |data| {
                 range.extend_from_slice(data);
                 Ok(())
-            },
-        )
-        .expect("matching range");
+            })
+            .expect("matching range");
         assert_eq!(range, b"RPM");
+        assert!(
+            object
+                .verify(&read_only, &cancel, Instant::now() + WALL)
+                .is_ok()
+        );
         assert!(matches!(
-            verify_object(&file, &blob, &[0; 32], &cancel, Instant::now() + WALL,),
+            object.verify(file.as_file(), &cancel, Instant::now() + WALL),
+            Err(SelectionError::Storage(_))
+        ));
+        std::os::unix::fs::FileExt::write_all_at(file.as_file(), b"NEW", 6)
+            .expect("simulate object replacement");
+        assert!(matches!(
+            object.verify(&read_only, &cancel, Instant::now() + WALL),
             Err(SelectionError::Storage(_))
         ));
         let expired = Instant::now();
         assert!(matches!(
-            verify_object(&file, &blob, &expected, &cancel, expired),
+            object.verify(&read_only, &cancel, expired),
             Err(SelectionError::Project(_))
         ));
         cancel.stop(StopReason::LeaseExpired);
         assert!(matches!(
-            verify_object(&file, &blob, &expected, &cancel, expired),
+            object.verify(&read_only, &cancel, expired),
             Err(SelectionError::Canceled)
         ));
     }
@@ -1995,6 +2142,19 @@ mod tests {
         assert_eq!(kernel, b"kernel");
         assert_eq!(initrd, b"original opaque initrd");
         assert_eq!(reply.cmdline_sha256, Some(Sha256::digest(cmdline).into()));
+    }
+
+    #[test]
+    fn rpm_requires_both_nonempty_root_boot_files() {
+        for name in [b".build.kernel.kvm".as_slice(), b".build.initrd.kvm"] {
+            let mut bytes = Vec::new();
+            entry(&mut bytes, name, 0o100_644, 1, b"present", None);
+            finish(&mut bytes);
+            assert!(
+                read_cpio(bytes.as_slice(), 8192, &mut sink(), &mut sink())
+                    .is_err_and(|error| error.to_string().contains("matching initrd"))
+            );
+        }
     }
 
     #[test]

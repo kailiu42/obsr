@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::{borrow::Cow, collections::BTreeMap, fs::File, io, os::unix::fs::FileExt as _};
+use std::{collections::BTreeMap, fs::File, io, os::unix::fs::FileExt as _};
 
 use anyhow::{Context as _, Result, ensure};
 use sha2::{Digest as _, Sha256};
+
+use super::initrd::file_len;
 
 const HEADER_BYTES: u64 = 110;
 const DIRECTORY: u32 = 0o040755;
 const FILE: u32 = 0o100644;
 const EXECUTABLE: u32 = 0o100755;
-const SYMLINK: u32 = 0o120777;
 
 struct Entry<'a> {
     mode: u32,
-    bytes: Cow<'a, [u8]>,
+    bytes: &'a [u8],
 }
 
 /// Inode numbers and record order are derived entirely from the member names.
@@ -30,24 +31,7 @@ impl<'a> Archive<'a> {
             path,
             Entry {
                 mode: if executable { EXECUTABLE } else { FILE },
-                bytes: Cow::Borrowed(bytes),
-            },
-        )
-    }
-
-    pub(super) fn symlink(&mut self, path: &str, target: &str) -> Result<()> {
-        ensure!(
-            target.starts_with("obsr/tools/") && safe_path(target),
-            "invalid private tool alias: {target}"
-        );
-        let mut bytes = Vec::with_capacity(target.len() + 1);
-        bytes.push(b'/');
-        bytes.extend_from_slice(target.as_bytes());
-        self.insert(
-            path,
-            Entry {
-                mode: SYMLINK,
-                bytes: Cow::Owned(bytes),
+                bytes,
             },
         )
     }
@@ -61,7 +45,7 @@ impl<'a> Archive<'a> {
         while let Some((dir, _)) = prefix.rsplit_once('/') {
             let entry = self.0.entry(dir.to_owned()).or_insert(Entry {
                 mode: DIRECTORY,
-                bytes: Cow::Borrowed(&[]),
+                bytes: &[],
             });
             ensure!(
                 entry.mode == DIRECTORY,
@@ -85,7 +69,7 @@ impl<'a> Archive<'a> {
         let pad = padding(raw_len);
         let trailer = Entry {
             mode: 0,
-            bytes: Cow::Borrowed(&[]),
+            bytes: &[],
         };
         let entries = self
             .0
@@ -127,7 +111,7 @@ impl<'a> Archive<'a> {
             write(header.as_bytes())?;
             write(path.as_bytes())?;
             write(&[0; 4][..1 + padding(HEADER_BYTES + name as u64) as usize])?;
-            write(&item.bytes)?;
+            write(item.bytes)?;
             write(&[0; 3][..padding(size as u64) as usize])?;
         }
         Ok((hash.finalize().into(), len))
@@ -144,30 +128,6 @@ pub(super) fn safe_path(path: &str) -> bool {
 
 const fn padding(bytes: u64) -> u64 {
     (4 - bytes % 4) % 4
-}
-
-fn file_len(file: &File) -> io::Result<u64> {
-    let size = rustix::fs::fstat(file)?.st_size;
-    u64::try_from(size)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative initrd size"))
-}
-
-pub(super) fn validate_initrd(initrd: &File) -> Result<()> {
-    let bytes = file_len(initrd)?;
-    let mut magic = [0; 6];
-    ensure!(bytes >= magic.len() as u64, "truncated kernel initrd");
-    initrd.read_exact_at(&mut magic, 0)?;
-    ensure!(
-        matches!(&magic, b"070701" | b"070702" | b"\xfd7zXZ\0")
-            || magic.starts_with(b"\x1f\x8b")
-            || magic.starts_with(b"\x28\xb5\x2f\xfd")
-            || magic.starts_with(b"BZh")
-            || magic.starts_with(b"\x02\x21\x4c\x18")
-            || magic.starts_with(b"\x89LZO\0\r")
-            || magic.starts_with(b"\x5d\0\0"),
-        "unsupported kernel initramfs format"
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -194,8 +154,8 @@ mod tests {
             Ok(output)
         };
         assert_eq!(
-            compose(["obsr/tools/b", "obsr/a"])?,
-            compose(["obsr/a", "obsr/tools/b"])?
+            compose(["obsr/runner", "obsr/profile"])?,
+            compose(["obsr/profile", "obsr/runner"])?
         );
         Ok(())
     }

@@ -361,7 +361,7 @@ fn extract_tar_payload(
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) enum TarFormat {
+pub(crate) enum TarFormat {
     Standard,
     ApkData,
     ApkSegment,
@@ -372,6 +372,7 @@ pub(super) struct TarReader<R> {
     format: TarFormat,
     extensions: TarExtensions,
     preceding_size: u64,
+    strict_paths: bool,
 }
 
 pub(super) struct TarMember {
@@ -397,6 +398,7 @@ impl<R: Read> TarReader<R> {
             format,
             extensions: TarExtensions::default(),
             preceding_size: 0,
+            strict_paths: false,
         }
     }
 
@@ -506,15 +508,27 @@ impl<R: Read> TarReader<R> {
                     remaining.member(size)?;
                     let header_name = header.path_bytes();
                     let name = current.path.as_deref().unwrap_or(&header_name);
-                    let path = member_path(name)?;
-                    if self.format == TarFormat::ApkSegment && path.as_os_str().as_bytes() != name {
-                        return Err(invalid("non-canonical APK control path"));
-                    }
                     if kind.is_file() && name.ends_with(b"/") {
                         if self.format != TarFormat::Standard {
                             return Err(invalid("APK regular file has a trailing slash"));
                         }
                         kind = EntryType::Directory;
+                    }
+                    let path = member_path(name)?;
+                    if self.format == TarFormat::ApkSegment && path.as_os_str().as_bytes() != name {
+                        return Err(invalid("non-canonical APK control path"));
+                    }
+                    if self.strict_paths {
+                        let canonical = root_path(&path).as_os_str().as_bytes();
+                        let name = if kind.is_dir() {
+                            name.strip_suffix(b"/").unwrap_or(name)
+                        } else {
+                            name
+                        };
+                        let name = name.strip_prefix(b"./").unwrap_or(name);
+                        if name != canonical || (canonical == b"." && !kind.is_dir()) {
+                            return Err(invalid("unsafe package tar path"));
+                        }
                     }
                     self.preceding_size = size;
                     return Ok(Some(TarMember {
@@ -534,6 +548,66 @@ impl<R: Read> TarReader<R> {
             }
             padding(&mut self.input, header_size, 512)?;
         }
+    }
+}
+
+/// Visits members of a native package tar without interpreting links or writing files.
+pub(crate) fn visit_tar(
+    input: impl Read,
+    format: TarFormat,
+    remaining: &mut ArchiveLimits,
+    mut visit: impl FnMut(&[u8], u64, u32, &mut dyn Read) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut tar = TarReader::new(input, format);
+    tar.strict_paths = true;
+    while let Some(member) = tar.next(remaining)? {
+        let file_type = match member.kind {
+            EntryType::Regular | EntryType::Continuous => libc::S_IFREG,
+            EntryType::Directory => libc::S_IFDIR,
+            EntryType::Symlink => libc::S_IFLNK,
+            EntryType::Char => libc::S_IFCHR,
+            EntryType::Block => libc::S_IFBLK,
+            EntryType::Fifo => libc::S_IFIFO,
+            // A tar hardlink has no independent body or file type.
+            EntryType::Link => 0,
+            _ => return Err(invalid("unsupported package tar member type").into()),
+        };
+        if file_type != libc::S_IFREG {
+            empty_body(member.size)?;
+        }
+        let mode = file_type | (member.mode? & 0o7777);
+        let mut data = (&mut tar.input).take(member.size);
+        visit(
+            root_path(&member.path).as_os_str().as_bytes(),
+            member.size,
+            mode,
+            &mut data,
+        )?;
+        if data.limit() != 0 {
+            io::copy(&mut data, &mut io::sink())?;
+        }
+        if data.limit() != 0 {
+            return Err(invalid("truncated tar member").into());
+        }
+    }
+    Ok(())
+}
+
+/// Counts every decoded byte, including headers, padding and extension records.
+pub(crate) struct Expanded<'a, R> {
+    pub(crate) input: R,
+    pub(crate) remaining: &'a mut u64,
+}
+
+impl<R: Read> Read for Expanded<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let limit = self.remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+        let n = self.input.read(&mut buffer[..limit])?;
+        *self.remaining = self
+            .remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| invalid("package expanded byte limit exceeded"))?;
+        Ok(n)
     }
 }
 

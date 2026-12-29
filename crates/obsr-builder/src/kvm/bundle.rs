@@ -9,6 +9,7 @@ pub(super) const CPU: &str = "host";
 pub(super) const BLOCK_DEVICE: &str = "virtio-blk-pci";
 pub(super) const VSOCK_DEVICE: &str = "vhost-vsock-pci";
 pub(super) const TRANSPORT: &str = "af-vsock-3lane-v1";
+pub(super) const STATIC_BOOT_ARGUMENTS: &str = "rdinit=/obsr/runner noresume quiet loglevel=3";
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Machine {

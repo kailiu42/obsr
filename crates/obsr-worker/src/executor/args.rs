@@ -5,14 +5,14 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result, bail, ensure};
 use obsr_builder::core::recipe_format;
 use obsr_buildrecipe::{
-    prjconf::{self, BuildConfig, FlagValue},
+    prjconf::{self, BuildConfig, FlagValue, RepositoryFormat},
     recipe::RecipeType,
 };
 use obsr_model::{types::FileName, xml::BuildInfo};
 use obsr_proto::builder::v1::RecipeFormat;
 
 use super::{
-    VmType, native_inputs,
+    VmType, native, native_inputs,
     pesign::{Mode, RECIPE as PESIGN_SPEC},
 };
 use crate::{config::WorkerConfig, resources::Execution};
@@ -38,7 +38,7 @@ pub(crate) fn validate_pod_for_arch<'a>(arch: &str, info: &'a BuildInfo) -> Resu
         "PESIGN followup requires a capable native KVM session"
     );
     let plan = BuildPlan::with_mode(info, Mode::Normal)?;
-    native_inputs::validate(&plan, arch)?;
+    native_inputs::validate(&plan, arch, false)?;
     Ok(plan)
 }
 
@@ -63,10 +63,30 @@ fn validate_kvm_for_arch<'a>(
     };
     let plan = BuildPlan::with_mode(info, mode)?;
     ensure!(
-        plan.dependencies == RecipeType::Spec,
-        "native KVM supports RPM builds only; use a native Pod route for this format"
+        native::supports_format(arch, plan.format()),
+        "native KVM does not support this recipe format on {arch}"
     );
-    native_inputs::validate(&plan, arch)?;
+    if plan.dependencies != RecipeType::Spec {
+        let config = if plan.config.recipe_type == "deb" {
+            Cow::Owned(prjconf::read_obsr_config(
+                arch.as_bytes(),
+                info.config.as_deref().unwrap_or_default().as_bytes(),
+            ))
+        } else {
+            Cow::Borrowed(&plan.config)
+        };
+        let format = prjconf::effective_format(&config).map_err(anyhow::Error::msg)?;
+        ensure!(
+            matches!(
+                (plan.dependencies, format),
+                (RecipeType::Dsc, RepositoryFormat::Debian)
+                    | (RecipeType::Arch, RepositoryFormat::Arch)
+                    | (RecipeType::Apk, RepositoryFormat::Apk)
+            ),
+            "project repository format conflicts with native KVM recipe"
+        );
+    }
+    native_inputs::validate(&plan, arch, true)?;
     Ok(plan)
 }
 
@@ -161,6 +181,16 @@ impl<'a> BuildPlan<'a> {
             Cow::Owned(prjconf::combine_configs(&[config, b"Type: dsc\n"]).into())
         } else {
             Cow::Borrowed(config)
+        }
+    }
+
+    pub(super) fn format(&self) -> RecipeFormat {
+        match self.dependencies {
+            RecipeType::Spec => RecipeFormat::Rpm,
+            RecipeType::Dsc => RecipeFormat::Debian,
+            RecipeType::Arch => RecipeFormat::Arch,
+            RecipeType::Apk => RecipeFormat::Alpine,
+            _ => unreachable!("build plan only admits native recipe formats"),
         }
     }
 }
@@ -279,24 +309,37 @@ mod tests {
             info.config = Some(config.into());
             let plan = validate_pod_for_arch(ARCH, &info)?;
             assert_eq!((plan.name, plan.dependencies), (recipe, kind));
-            assert_eq!(
-                validate_kvm_for_arch(ARCH, &info, false).is_ok(),
-                kind == RecipeType::Spec,
-                "{recipe}: only RPM KVM jobs are supported"
-            );
+            validate_kvm_for_arch(ARCH, &info, false)
+                .with_context(|| format!("native x86_64 KVM rejected {recipe}"))?;
             info.check = Some(false);
             assert_eq!(
                 validate_pod_for_arch(ARCH, &info).is_ok(),
                 kind == RecipeType::Spec,
                 "{recipe}: only certified RPM may disable checks"
             );
+            assert_eq!(
+                validate_kvm_for_arch(ARCH, &info, false).is_ok(),
+                kind == RecipeType::Spec,
+                "{recipe}: only certified RPM may disable checks on KVM"
+            );
             info.check = None;
+            info.arch = Some("aarch64".parse()?);
+            assert_eq!(
+                validate_kvm_for_arch("aarch64", &info, false).is_ok(),
+                kind == RecipeType::Spec,
+                "{recipe}: only RPM is supported on AArch64 KVM"
+            );
+            info.arch = Some(ARCH.parse()?);
             let mut dep = obsr_model::xml::buildinfo::BuildDependency::default();
             dep.name = Some("tool".into());
             dep.hdrmd5 = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?);
             dep.binary = Some(wrong_binary.parse()?);
             info.build_dependencies.push(dep);
             assert!(validate_pod_for_arch(ARCH, &info).is_err(), "{recipe}");
+            assert!(
+                validate_kvm_for_arch(ARCH, &info, false).is_err(),
+                "{recipe}"
+            );
         }
         Ok(())
     }
@@ -326,12 +369,29 @@ mod tests {
                 validate_pod_for_arch(ARCH, &info).is_err(),
                 "{file} {config}"
             );
+            assert!(
+                validate_kvm_for_arch(ARCH, &info, false).is_err(),
+                "{file} {config}"
+            );
         }
         info.file = Some("_service:gen:debian.control".into());
         info.config = Some("Type: dsc".into());
         let error = validate_pod_for_arch(ARCH, &info).expect_err("legacy-only Debian recipe");
         assert!(error.to_string().contains("use a .dsc"));
         Ok(())
+    }
+
+    #[test]
+    fn rejects_mismatched_kvm_repository_types() {
+        let mut info = job();
+        for (file, config) in [
+            ("sample.dsc", "Type: deb\nRepotype: rpm-md"),
+            ("PKGBUILD", "Type: arch\nRepotype: debian"),
+        ] {
+            info.file = Some(file.into());
+            info.config = Some(config.into());
+            assert!(validate_kvm_for_arch(ARCH, &info, false).is_err(), "{file}");
+        }
     }
 
     #[test]
@@ -346,6 +406,11 @@ mod tests {
         let plan = validate_kvm_for_arch(ARCH, &info, true)?;
         assert!(plan.mode.is_followup());
         assert_eq!(plan.name, PESIGN_SPEC);
+        info.file = Some("sample.dsc".into());
+        info.config = Some("Type: dsc".into());
+        assert!(validate_kvm_for_arch(ARCH, &info, true).is_err());
+        info.file = Some("sample.spec".into());
+        info.config = Some("Type: spec".into());
         info.followupsteps = Some(2);
         assert!(validate_kvm_for_arch(ARCH, &info, true).is_err());
         Ok(())

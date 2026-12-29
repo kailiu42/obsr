@@ -2,6 +2,7 @@
 
 mod install;
 pub(super) mod package;
+pub(crate) use package::open_boot_archive;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

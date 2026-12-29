@@ -1,7 +1,7 @@
 //! Adapt verified worker inputs to the native builder's private wire format.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, hash_map::Entry},
     fs::{self, File, Permissions},
     io::{self, BufRead as _, BufReader, Read as _, Seek as _, Write as _},
     os::unix::fs::{FileExt as _, PermissionsExt as _},
@@ -12,10 +12,7 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use md5::Md5;
 use obsr_builder::{
-    core::{
-        PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE, TrustedProfile, debian_arch,
-        recipe_format,
-    },
+    core::{PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE, TrustedProfile, debian_arch},
     driver::Cancellation,
 };
 use obsr_buildrecipe::prjconf::BuildConfig;
@@ -51,7 +48,7 @@ pub(crate) struct NativeInputs {
 }
 
 /// Checks assignment data before any source or package is downloaded.
-pub(crate) fn validate(plan: &BuildPlan<'_>, arch: &str) -> Result<()> {
+pub(crate) fn validate(plan: &BuildPlan<'_>, arch: &str, project_boot: bool) -> Result<()> {
     let info = plan.info;
     let format = native_format(plan, arch)?;
     ensure!(
@@ -106,7 +103,7 @@ pub(crate) fn validate(plan: &BuildPlan<'_>, arch: &str) -> Result<()> {
         info.build_dependencies.len() <= MAX_OBJECTS - 2,
         "too many native build dependencies"
     );
-    let mut names = HashSet::with_capacity(info.build_dependencies.len());
+    let mut names = HashMap::with_capacity(info.build_dependencies.len());
     for dep in &info.build_dependencies {
         let name = dep
             .name
@@ -119,7 +116,17 @@ pub(crate) fn validate(plan: &BuildPlan<'_>, arch: &str) -> Result<()> {
                 && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()),
             "invalid build dependency name {name:?}"
         );
-        ensure!(names.insert(name), "duplicate build dependency name");
+        match names.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(dep);
+            }
+            Entry::Occupied(entry) => {
+                ensure!(
+                    project_boot && *entry.get() == dep && crate::inputs::frozen_startup(plan, dep),
+                    "duplicate build dependency name"
+                );
+            }
+        }
         ensure!(dep.hdrmd5.is_some(), "build dependency lacks a header MD5");
         ensure!(
             dep.repoarch
@@ -168,7 +175,7 @@ fn native_format(plan: &BuildPlan<'_>, arch: &str) -> Result<v1::RecipeFormat> {
                 .is_none_or(|host| host.as_str() == arch),
         "native build requires the trusted native architecture"
     );
-    let format = recipe_format(plan.name).context("unsupported native recipe filename")?;
+    let format = plan.format();
     ensure!(
         matches!(
             effective_engine(plan.dependencies, &plan.config),
@@ -351,7 +358,12 @@ pub(crate) fn build(
             .get(name)
             .context("missing verified package pin")?;
         let object_id = pack.file(path, *size, sha256)?;
-        if format == v1::RecipeFormat::Debian {
+        if format == v1::RecipeFormat::Debian
+            && !(profile.isolation == v1::IsolationClass::Kvm
+                && crate::inputs::startup_reference(dep))
+        {
+            // KVM checks boot packages during project selection so malformed
+            // startup material is reported at the project boot input stage.
             pack.check_debian_archive(*size)?;
         }
         dependencies.push(dependency(info, dep, format, object_id)?);

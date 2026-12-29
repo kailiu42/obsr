@@ -31,10 +31,21 @@ pub(super) fn binary_stem(name: &str) -> Option<&str> {
 }
 
 pub(in crate::runtime) fn open_archive<'a>(input: impl Read + 'a) -> Result<Box<dyn Read + 'a>> {
-    decode(input, None)
+    decode(input, None, WINDOW)
 }
 
-fn decode<'a>(input: impl Read + 'a, extension: Option<&str>) -> Result<Box<dyn Read + 'a>> {
+pub(crate) fn open_boot_archive<'a>(
+    input: impl Read + 'a,
+    window: usize,
+) -> Result<Box<dyn Read + 'a>> {
+    decode(input, None, window)
+}
+
+fn decode<'a>(
+    input: impl Read + 'a,
+    extension: Option<&str>,
+    window: usize,
+) -> Result<Box<dyn Read + 'a>> {
     let mut input = BufReader::new(input);
     // Callers can pass arbitrary Read implementations, including readers that
     // return one byte at a time. Replay the probe without losing any bytes.
@@ -59,11 +70,11 @@ fn decode<'a>(input: impl Read + 'a, extension: Option<&str>) -> Result<Box<dyn 
         "xz" => Box::new(lzma_rust2::XzReader::new_mem_limit(
             input,
             true,
-            (WINDOW / 1024) as u32,
+            (window / 1024) as u32,
         )),
         "zst" => {
             let mut decoder =
-                ruzstd::decoding::StreamingDecoder::new_with_max_window_size(input, WINDOW as u64)?;
+                ruzstd::decoding::StreamingDecoder::new_with_max_window_size(input, window as u64)?;
             Box::new(ReadFn(move |output: &mut [u8]| {
                 let n = decoder.read(output)?;
                 if n == 0 && !output.is_empty() && !decoder.get_mut().fill_buf()?.is_empty() {
@@ -112,7 +123,11 @@ pub(super) fn output_binary(
 ) -> Result<PackageInfo> {
     file.rewind()?;
     read_binary(
-        decode(file, name.rsplit_once('.').map(|(_, extension)| extension))?,
+        decode(
+            file,
+            name.rsplit_once('.').map(|(_, extension)| extension),
+            WINDOW,
+        )?,
         None,
         progress,
         |_| Ok(()),
@@ -155,7 +170,11 @@ pub(super) fn output_source(
 ) -> Result<SourceInfo> {
     file.rewind()?;
     read_source(
-        decode(file, name.rsplit_once('.').map(|(_, extension)| extension))?,
+        decode(
+            file,
+            name.rsplit_once('.').map(|(_, extension)| extension),
+            WINDOW,
+        )?,
         progress,
     )
 }

@@ -251,7 +251,13 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
     let boot_sha256 = hex::encode(boot.sha256);
     ensure!(
         daemon_log.lines().any(|line| {
-            line.contains("selected native KVM boot inputs") && line.contains(&boot_sha256)
+            line.contains("selected native KVM boot inputs")
+                && line.contains("RECIPE_FORMAT_RPM")
+                && line.contains(&boot_sha256)
+                && line.contains("final_initrd")
+                && line.contains("target_project")
+                && line.contains("target_repository")
+                && line.contains("target_arch")
         }),
         "worker did not boot the pinned project RPM {boot_sha256}:\n{daemon_log}"
     );

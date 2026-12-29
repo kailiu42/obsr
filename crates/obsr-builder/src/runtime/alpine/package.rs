@@ -14,7 +14,9 @@ use md5::Md5;
 use sha2::{Digest as _, Sha256};
 
 use crate::core::alpine::parse_pkginfo;
-use crate::runtime::archive::{ArchiveLimits, TarFormat, TarMember, TarReader, validate_apk_tar};
+use crate::runtime::archive::{
+    ArchiveLimits, Expanded, TarFormat, TarMember, TarReader, validate_apk_tar, visit_tar,
+};
 
 const MAX_METADATA: u64 = 128 * 1024;
 const MAX_CONTROL: u64 = MAX_METADATA * 4;
@@ -25,7 +27,7 @@ const MAX_DATA_RECORDS: u32 = 250_000;
 const TICK_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug)]
-pub(in crate::runtime) struct PkgInfo {
+pub(crate) struct PkgInfo {
     pub pkgname: String,
     pub pkgver: String,
     pub arch: String,
@@ -97,7 +99,66 @@ fn inspect_stream(
     mut limits: ArchiveLimits,
     protected: &[&str],
     mut visit: impl FnMut(&Path, bool) -> Result<()>,
+    progress: impl FnMut() -> Result<()>,
+) -> Result<PkgInfo> {
+    inspect_members(
+        input,
+        SegmentQuota::unrestricted(),
+        progress,
+        |data, tick, _| {
+            let data = Limited {
+                reader: data,
+                remaining: limits.bytes,
+                until_tick: TICK_BYTES,
+                tick: Some(tick),
+            };
+            validate_apk_tar(data, &mut limits, protected, |path, directory| {
+                visit(path, directory).map_err(io::Error::other)
+            })?;
+            Ok(())
+        },
+    )
+}
+
+pub(crate) fn visit_apk(
+    input: impl Read,
+    expanded: u64,
+    mut limits: ArchiveLimits,
+    visit: impl FnMut(&[u8], u64, u32, &mut dyn Read) -> Result<()>,
+) -> Result<PkgInfo> {
+    inspect_members(
+        input,
+        SegmentQuota {
+            expanded,
+            records: limits.files,
+        },
+        || Ok(()),
+        |data, _, records| {
+            limits.files = records;
+            visit_tar(data, TarFormat::ApkData, &mut limits, visit)
+        },
+    )
+}
+
+struct SegmentQuota {
+    expanded: u64,
+    records: u32,
+}
+
+impl SegmentQuota {
+    fn unrestricted() -> Self {
+        Self {
+            expanded: u64::MAX,
+            records: u32::MAX,
+        }
+    }
+}
+
+fn inspect_members(
+    input: impl Read,
+    mut quota: SegmentQuota,
     mut progress: impl FnMut() -> Result<()>,
+    read_data: impl FnOnce(&mut dyn Read, &dyn Fn() -> io::Result<()>, u32) -> Result<()>,
 ) -> Result<PkgInfo> {
     progress()?;
     let progress = std::cell::RefCell::new(progress);
@@ -114,26 +175,30 @@ fn inspect_stream(
         "APK v3 is unsupported"
     );
 
-    let (signed, control_start, control) = match read_segment(&mut input, true, b".PKGINFO")? {
-        Segment::Signature => {
-            let offset = input.position;
-            (true, offset, read_control(&mut input, b".PKGINFO")?)
-        }
-        Segment::Control(control) => (false, 0, control),
-    };
+    let (signed, control_start, control) =
+        match read_segment(&mut input, true, b".PKGINFO", &mut quota)? {
+            Segment::Signature => {
+                let offset = input.position;
+                (
+                    true,
+                    offset,
+                    read_control(&mut input, b".PKGINFO", &mut quota)?,
+                )
+            }
+            Segment::Control(control) => (false, 0, control),
+        };
     let raw = control.context("missing .PKGINFO in APK control segment")?;
     let info = parse_pkginfo(std::str::from_utf8(&raw).context(".PKGINFO is not UTF-8")?)?;
     let data_start = input.position;
     input.digest = Some(Sha256::new());
-    let data = Limited {
-        reader: GzDecoder::new(&mut input),
-        remaining: limits.bytes,
-        until_tick: TICK_BYTES,
-        tick: Some(&tick),
-    };
-    validate_apk_tar(data, &mut limits, protected, |path, directory| {
-        visit(path, directory).map_err(io::Error::other)
-    })
+    read_data(
+        &mut Expanded {
+            input: GzDecoder::new(&mut input),
+            remaining: &mut quota.expanded,
+        },
+        &tick,
+        quota.records,
+    )
     .context("invalid APK data segment")?;
     let digest = input
         .digest
@@ -179,7 +244,7 @@ pub(in crate::runtime) fn data_tar<'a>(
 pub(in crate::runtime) fn post_install(file: &mut File, info: &PkgInfo) -> Result<Option<Vec<u8>>> {
     file.seek(SeekFrom::Start(info.control_start))?;
     let reader = BufReader::new(file.take(info.data_start - info.control_start));
-    read_control(reader, b".post-install")
+    read_control(reader, b".post-install", &mut SegmentQuota::unrestricted())
 }
 
 enum Segment {
@@ -187,18 +252,34 @@ enum Segment {
     Control(Option<Vec<u8>>),
 }
 
-fn read_control(input: impl BufRead, wanted: &[u8]) -> Result<Option<Vec<u8>>> {
-    match read_segment(input, false, wanted)? {
+fn read_control(
+    input: impl BufRead,
+    wanted: &[u8],
+    quota: &mut SegmentQuota,
+) -> Result<Option<Vec<u8>>> {
+    match read_segment(input, false, wanted, quota)? {
         Segment::Signature => unreachable!("read_segment rejects signatures here"),
         Segment::Control(content) => Ok(content),
     }
 }
 
-fn read_segment(input: impl BufRead, allow_signature: bool, wanted: &[u8]) -> Result<Segment> {
-    let mut tar = TarReader::new(GzDecoder::new(input), TarFormat::ApkSegment);
+fn read_segment(
+    input: impl BufRead,
+    allow_signature: bool,
+    wanted: &[u8],
+    quota: &mut SegmentQuota,
+) -> Result<Segment> {
+    let mut tar = TarReader::new(
+        Expanded {
+            input: GzDecoder::new(input),
+            remaining: &mut quota.expanded,
+        },
+        TarFormat::ApkSegment,
+    );
+    let records = quota.records.min(MAX_CONTROL_RECORDS);
     let mut limit = ArchiveLimits {
         bytes: MAX_CONTROL,
-        files: MAX_CONTROL_RECORDS,
+        files: records,
     };
     let first = tar.next(&mut limit)?.context("empty APK tar segment")?;
     let first_name = first.path.as_os_str().as_bytes();
@@ -225,6 +306,7 @@ fn read_segment(input: impl BufRead, allow_signature: bool, wanted: &[u8]) -> Re
             tar.next(&mut limit)?.is_none(),
             "extra APK signature segment record"
         );
+        quota.records -= records - limit.files;
         return Ok(Segment::Signature);
     }
 
@@ -263,6 +345,7 @@ fn read_segment(input: impl BufRead, allow_signature: bool, wanted: &[u8]) -> Re
         }
         member = tar.next(&mut limit)?;
     }
+    quota.records -= records - limit.files;
     Ok(Segment::Control(content))
 }
 

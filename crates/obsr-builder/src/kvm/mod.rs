@@ -12,7 +12,7 @@ mod overlay;
 mod qemu;
 mod vsock;
 
-pub use boot::{BootIdentity, BootPlan, BootSource, trusted_profile};
+pub use boot::{BootIdentity, BootPlan, BootSource, trusted_profile, trusted_profile_for};
 pub use extract::{
     PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES, PROJECT_BOOT_PAIR_MAX_BYTES, SelectionError,
 };

@@ -19,17 +19,22 @@ pub(super) fn bootstrap(
     plan: &v1::InstallPlan,
     deps: &HashMap<u64, &v1::Dependency>,
     original: &[v1::Dependency],
+    project_kvm: bool,
 ) -> Result<Bootstrap, ValidationError> {
-    let preinstall = directive(plan.preinstall.as_ref(), deps, original, |flags| {
+    let preinstall = directive(plan.preinstall.as_ref(), deps, original, false, |flags| {
         flags.preinstall == Some(true)
     })?;
-    let vminstall = directive(plan.vminstall.as_ref(), deps, original, |flags| {
-        flags.vminstall == Some(true)
-    })?;
+    let vminstall = directive(
+        plan.vminstall.as_ref(),
+        deps,
+        original,
+        project_kvm,
+        |flags| flags.vminstall == Some(true),
+    )?;
     let runscripts = if plan.runscripts.is_none() {
         preinstall.clone()
     } else {
-        directive(plan.runscripts.as_ref(), deps, original, |_| false)?
+        directive(plan.runscripts.as_ref(), deps, original, false, |_| false)?
     };
     Ok(Bootstrap {
         preinstall,
@@ -42,6 +47,7 @@ fn directive(
     list: Option<&v1::BootstrapList>,
     deps: &HashMap<u64, &v1::Dependency>,
     original: &[v1::Dependency],
+    project_boot: bool,
     enabled: impl Fn(&v1::DependencyFlags) -> bool,
 ) -> Result<Vec<u64>, ValidationError> {
     let Some(list) = list else {
@@ -51,19 +57,34 @@ fn directive(
             .map(|dep| dep.object_id)
             .collect());
     };
-    if list.object_ids.len() > deps.len() {
+    if list.object_ids.len()
+        > if project_boot {
+            super::MAX_INPUT_COUNT
+        } else {
+            deps.len()
+        }
+    {
         return Err(ValidationError::Invalid("bootstrap list length"));
     }
-    let mut seen = HashSet::with_capacity(list.object_ids.len());
+    let capacity = list.object_ids.len().min(deps.len());
+    let mut seen = HashSet::with_capacity(capacity);
+    let mut unique = Vec::with_capacity(capacity);
     for id in &list.object_ids {
-        if !deps.get(id).is_some_and(|dep| installable(dep)) {
-            return Err(ValidationError::Reference("bootstrap directive"));
-        }
-        if !seen.insert(id) {
+        let dep = deps
+            .get(id)
+            .filter(|dep| installable(dep))
+            .ok_or(ValidationError::Reference("bootstrap directive"))?;
+        if seen.insert(*id) {
+            unique.push(*id);
+        } else if !project_boot
+            || !dep.nevra.as_ref().is_some_and(|nevra| {
+                matches!(nevra.name.as_str(), "kernel-obs-build" | "obsr-guest-agent")
+            })
+        {
             return Err(ValidationError::Duplicate("bootstrap directive"));
         }
     }
-    Ok(list.object_ids.clone())
+    Ok(unique)
 }
 
 pub(super) fn stable_order(

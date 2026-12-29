@@ -448,11 +448,9 @@ impl WorkerConfig {
             "worker.capabilities must not contain empty labels, whitespace or control characters"
         );
         ensure!(
-            !self
-                .worker
-                .capabilities
-                .iter()
-                .any(|label| label == native::CAPABILITY || label == crate::kube::NATIVE_CAPABILITY),
+            !self.worker.capabilities.iter().any(|label| {
+                native::reserved_capability(label) || label == crate::kube::NATIVE_CAPABILITY
+            }),
             "worker.capabilities must not override verified native execution capabilities"
         );
         ensure!(
@@ -1212,6 +1210,31 @@ yocto:
                 .to_string()
                 .contains("automatic pesign followup capability")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_rejects_manual_native_execution_capabilities() -> Result<()> {
+        for label in [
+            "native-kvm-rpm-v1",
+            "native-kvm-deb-v1",
+            "native-kvm-arch-v1",
+            "native-kvm-apk-v1",
+            "native-rpm",
+        ] {
+            let config = WorkerConfig::parse(&YAML.replace(
+                "pool: default",
+                &format!("pool: default, capabilities: [{label}]"),
+            ))?;
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("verified native execution capabilities"),
+                "{label}"
+            );
+        }
         Ok(())
     }
 

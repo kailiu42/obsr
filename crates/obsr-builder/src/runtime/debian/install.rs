@@ -4,6 +4,9 @@ mod archive;
 mod control;
 mod graph;
 
+pub(crate) use archive::visit_deb;
+pub(crate) use control::{Version as DebianVersion, identity as debian_identity};
+
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};

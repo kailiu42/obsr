@@ -29,9 +29,9 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::{
-    BootPlan, BootSource,
-    bundle::{BLOCK_DEVICE, CPU, Machine, VSOCK_DEVICE},
-    extract::{SelectionError, matches_project_object},
+    BootPlan,
+    bundle::{BLOCK_DEVICE, CPU, Machine, STATIC_BOOT_ARGUMENTS, VSOCK_DEVICE},
+    extract::SelectionError,
     vsock::{self, Boot, Lanes, Listeners, SECRET_LEN, Secret},
 };
 use crate::{
@@ -289,11 +289,8 @@ fn execute_with_plan<P: Borrow<BootPlan>>(
                     plan.profile() == profile,
                     "selected kernel does not match the signed runner profile"
                 );
-                let BootSource::Project { rpm_sha256, .. } = plan.source();
-                ensure!(
-                    matches_project_object(spec, rpm_sha256),
-                    "selected kernel does not match the validated VMinstall object"
-                );
+                plan.matches_spec(spec)
+                    .map_err(|error| selection_failure(error.into()))?;
                 stage.set(BootStage::Launch);
                 let mut vm = launch(plan, budget, run_dir, group, cancellation, objects, spec)?;
                 stage.set(BootStage::Start);
@@ -577,6 +574,10 @@ fn launch_vm<'a>(
             disk(&mut command, "obsr-objects", 7, 2, true);
         }
         disk(&mut command, "obsr-auth", 8, 3, true);
+        if let Some(objects) = objects {
+            plan.verify_objects(objects, cancellation, deadlines.boot)
+                .map_err(|error| selection_failure(error.into()))?;
+        }
         check_boot_stop(cancellation)?;
         if Instant::now() >= deadlines.boot {
             return Err(
@@ -942,7 +943,7 @@ fn boot_arguments(machine: &Machine, boot: &Boot<'_>, ports: [u32; 3]) -> String
     // Keep a local panic from masquerading as a successful guest poweroff.
     let panic = if mode.is_some() { 0 } else { 1 };
     let mut arguments = format!(
-        "rdinit=/obsr/runner panic={panic} noresume quiet loglevel=3 console={} obsr.run={} obsr.vsock={},{},{}",
+        "{STATIC_BOOT_ARGUMENTS} panic={panic} console={} obsr.run={} obsr.vsock={},{},{}",
         machine.console,
         boot.run_id(),
         ports[0],
@@ -1434,7 +1435,7 @@ mod tests {
             assert_eq!(
                 append,
                 format!(
-                    "rdinit=/obsr/runner panic=0 noresume quiet loglevel=3 console={uart} obsr.run=local-test obsr.vsock=1024,1025,1026 obsr.local=enter"
+                    "{STATIC_BOOT_ARGUMENTS} panic=0 console={uart} obsr.run=local-test obsr.vsock=1024,1025,1026 obsr.local=enter"
                 )
             );
         }

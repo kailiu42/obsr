@@ -2,6 +2,8 @@
 
 mod install;
 
+pub(crate) use install::{DebianVersion, debian_identity, visit_deb};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
