@@ -1,6 +1,6 @@
 use std::sync::mpsc;
 
-use obsr_db::build::jobs::MatchCursor;
+use obsr_db::build::jobs::{CheckFormat, FrozenCheck, MatchCursor};
 use obsr_db::build::scheduling::WaitDiagnostic;
 use obsr_db::build::{BuildError, ReaperEpoch};
 use obsr_db::dispatch::DispatchQueue;
@@ -149,13 +149,42 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
     let f = Fixture::new().await;
     let first = f.schedule(ARCH, 1, f.primary, 0, -1.0).await;
     let package = f.package().await;
+    let invalid_domain = f.schedule(ARCH, 2, f.primary, 0, 0.0).await;
     let legacy = f.schedule(OTHER_ARCH, 1, f.primary, 0, 0.0).await;
-    let last = f.schedule(ARCH, 2, f.fallback, 0, 10.0).await;
+    let explicit = f.schedule(ARCH, 3, f.primary, 0, 0.0).await;
+    let last = f.schedule(ARCH, 4, f.fallback, 0, 10.0).await;
+    sqlx::query(
+        "UPDATE build_jobs SET task_spec = jsonb_set(task_spec, '{execution,domain_chain,0}', $2)
+         WHERE id = $1",
+    )
+    .bind(invalid_domain.get())
+    .bind(serde_json::json!("not a domain ID"))
+    .execute(f.pool())
+    .await
+    .expect("persist a malformed frozen write domain");
     sqlx::query("UPDATE build_jobs SET task_spec = task_spec - 'execution' WHERE id = $1")
         .bind(legacy.get())
         .execute(f.pool())
         .await
         .expect("simulate a legacy Yocto job with no frozen write domain");
+    sqlx::query(
+        "UPDATE build_jobs SET task_spec = jsonb_set(task_spec, '{check_disabled_units}', $2)
+         WHERE id = $1",
+    )
+    .bind(explicit.get())
+    .bind(serde_json::json!([]))
+    .execute(f.pool())
+    .await
+    .expect("store explicitly enabled checks");
+    sqlx::query(
+        "UPDATE build_jobs SET task_spec = jsonb_set(task_spec, '{check_disabled_units}', $2)
+         WHERE id = $1",
+    )
+    .bind(last.get())
+    .bind(serde_json::json!(["dep"]))
+    .execute(f.pool())
+    .await
+    .expect("store a frozen check exclusion");
     let (leader, fence) = elect_reaper(&f).await;
     f.queue
         .refresh_wait_reasons(&fence, None, 10, |job| {
@@ -168,7 +197,7 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
     let mut seen = Vec::new();
     let cursor = f
         .queue
-        .refresh_yocto_wait_reasons(&fence, None, 2, &caps(), |job| {
+        .refresh_yocto_wait_reasons(&fence, None, 3, &caps(), |job| {
             seen.push(job.id);
             assert_eq!(job.repository_id, f.repository);
             assert!(!job.domain_full);
@@ -176,26 +205,42 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
                 assert_eq!(job.arch.as_str(), OTHER_ARCH);
                 assert!(job.domain.is_none());
                 Some(WaitReason::NoWorker.into())
+            } else if job.id == invalid_domain {
+                assert_eq!(job.check, FrozenCheck::Invalid);
+                assert!(job.domain.is_none());
+                Some(WaitReason::Isolation.into())
             } else {
                 assert_eq!(job.id, first);
+                assert_eq!(job.check, FrozenCheck::Enabled);
                 Some(WaitReason::Capacity.into())
             }
         })
         .await
         .expect("classify the first page");
-    assert_eq!(seen, [first, legacy]);
+    assert_eq!(seen, [first, invalid_domain, legacy]);
     assert_eq!(cursor, Some(legacy));
     assert_eq!(job_reason(&f, last).await, None);
     seen.clear();
     let cursor = f
         .queue
-        .refresh_yocto_wait_reasons(&fence, cursor, 2, &caps(), |job| {
+        .refresh_yocto_wait_reasons(&fence, cursor, 3, &caps(), |job| {
             seen.push(job.id);
+            if job.id == explicit {
+                assert_eq!(job.check, FrozenCheck::Enabled);
+                assert_eq!(job.domain.as_ref().map(|domain| domain.id), Some(f.primary));
+            } else {
+                assert_eq!(job.id, last);
+                assert_eq!(job.check, FrozenCheck::Disabled(CheckFormat::Yocto));
+                assert_eq!(
+                    job.domain.as_ref().map(|domain| domain.id),
+                    Some(f.fallback)
+                );
+            }
             Some(WaitReason::Capabilities.into())
         })
         .await
         .expect("classify the last page");
-    assert_eq!(seen, [last]);
+    assert_eq!(seen, [explicit, last]);
     assert_eq!(cursor, None);
     assert_eq!(job_reason(&f, package).await.as_deref(), Some("isolation"));
 
@@ -208,7 +253,9 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
         .expect("reclassify only the ordinary package");
     for (id, reason) in [
         (first, "capacity"),
+        (invalid_domain, "isolation"),
         (legacy, "no_worker"),
+        (explicit, "capabilities"),
         (last, "capabilities"),
         (package, "worker_pool"),
     ] {

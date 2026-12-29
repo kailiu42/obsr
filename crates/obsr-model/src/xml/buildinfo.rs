@@ -6,7 +6,48 @@ use crate::types::{
     Arch, FileName, Md5, MultibuildName, PackageCode, ProjectName, RepoName, RevSpec, SrcMd5,
 };
 
-use super::serde_helpers::bool01;
+use super::{XmlError, serde_helpers::bool01};
+
+impl BuildInfo {
+    /// Decodes a stored job's single `<buildinfo>` document.
+    ///
+    /// Unfamiliar fields are ignored for compatibility with older schedulers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a wrong root, invalid buildinfo, or trailing content.
+    pub fn from_job_xml(input: &str) -> Result<Self, XmlError> {
+        use quick_xml::{Reader, events::Event};
+
+        // The generic DTO deserializer accepts other root names and can buffer
+        // trailing text. Check the document boundary with the event reader.
+        let mut reader = Reader::from_str(input);
+        let mut seen_root = false;
+        loop {
+            match reader.read_event()? {
+                Event::Start(tag) if !seen_root && tag.name().as_ref() == "buildinfo" => {
+                    reader.read_to_end(tag.name())?;
+                    seen_root = true;
+                }
+                Event::Empty(tag) if !seen_root && tag.name().as_ref() == "buildinfo" => {
+                    seen_root = true;
+                }
+                Event::Decl(_) if !seen_root => {}
+                Event::Comment(_) | Event::PI(_) => {}
+                Event::Text(text)
+                    if text
+                        .bytes()
+                        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) => {}
+                Event::Eof if seen_root => return super::from_str(input),
+                _ => {
+                    return Err(XmlError::Unsupported {
+                        path: "/buildinfo".into(),
+                    });
+                }
+            }
+        }
+    }
+}
 
 /// Build inputs in the order defined by the backend's `BSXML::$buildinfo`.
 ///

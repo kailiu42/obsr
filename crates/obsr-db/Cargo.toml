@@ -15,6 +15,7 @@ testing = ["dep:rcgen", "dep:tempfile", "dep:testcontainers-modules", "dep:url"]
 futures-util.workspace = true
 md-5.workspace = true
 metrics.workspace = true
+obsr-buildrecipe.workspace = true
 obsr-config.workspace = true
 obsr-model.workspace = true
 rcgen = { workspace = true, optional = true }

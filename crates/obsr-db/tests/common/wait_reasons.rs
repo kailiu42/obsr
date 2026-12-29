@@ -1,5 +1,6 @@
 use std::sync::mpsc;
 
+use obsr_db::build::jobs::{CheckFormat, FrozenCheck};
 use obsr_db::build::{BuildError, ReaperEpoch};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_model::types::{JobId, WaitReason};
@@ -40,6 +41,20 @@ async fn wait_reason_pages_skip_locked_rows_and_do_not_rewrite_unchanged_rows() 
     let clear = fixture.schedule("clear", false).await;
     let later = fixture.schedule("later", false).await;
     let pool = fixture.test.db().pool();
+    sqlx::query(
+        "UPDATE build_jobs AS job SET buildinfo = frozen.buildinfo, recipe_type = 'spec'
+         FROM (VALUES ($1::bigint, '<buildinfo><check>1</check></buildinfo>'),
+                      ($2::bigint, '<buildinfo><file>recipe.spec</file><check>0</check></buildinfo>'),
+                      ($3::bigint, '<buildinfo><check>true</check></buildinfo>'))
+             AS frozen(id, buildinfo)
+         WHERE job.id = frozen.id",
+    )
+    .bind(same.get())
+    .bind(set.get())
+    .bind(clear.get())
+    .execute(pool)
+    .await
+    .expect("seed explicit and invalid frozen check settings");
     sqlx::query("UPDATE build_jobs SET wait_reason = 'isolation' WHERE id IN ($1, $2, $3)")
         .bind(locked.get())
         .bind(same.get())
@@ -75,6 +90,12 @@ async fn wait_reason_pages_skip_locked_rows_and_do_not_rewrite_unchanged_rows() 
             assert_eq!(job.arch, fixture.target.arch);
             assert_eq!(job.repository_id, fixture.target.repository_id);
             assert_eq!(job.policy.worker_pool.as_deref(), Some("preferred"));
+            let check = if job.id == set {
+                FrozenCheck::Disabled(CheckFormat::Rpm)
+            } else {
+                FrozenCheck::Enabled
+            };
+            assert_eq!(job.check, check);
             if job.id == same {
                 Some(WaitReason::Isolation.into())
             } else {
@@ -105,8 +126,14 @@ async fn wait_reason_pages_skip_locked_rows_and_do_not_rewrite_unchanged_rows() 
         .refresh_wait_reasons(&fence, cursor, 3, |job| {
             seen.push(job.id);
             match job.package_name.as_str() {
-                "clear" => None,
-                "later" => Some(WaitReason::Capabilities.into()),
+                "clear" => {
+                    assert_eq!(job.check, FrozenCheck::Invalid);
+                    None
+                }
+                "later" => {
+                    assert_eq!(job.check, FrozenCheck::Enabled);
+                    Some(WaitReason::Capabilities.into())
+                }
                 package => panic!("unexpected package in second page: {package}"),
             }
         })

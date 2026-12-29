@@ -2,19 +2,254 @@ use std::sync::Arc;
 
 use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{
-    BuildJobRepository, CancelMode, CommitStatus, FailureStage, JobLease, MatchCursor,
-    PgBuildJobQueue, PgBuildJobs,
+    BuildJobRepository, CancelMode, CheckFormat, CommitStatus, FailureStage, FrozenCheck, JobLease,
+    MatchCursor, PgBuildJobQueue, PgBuildJobs,
 };
 use obsr_db::build::workers::PgWorkers;
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::testing::{expire_build_job_badhost, expire_build_job_lease};
 use obsr_db::wakeup::{PgWakeupBus, Topic, WakeupBus};
-use obsr_model::types::{BuildOutcome, JobId};
+use obsr_model::types::{
+    BuildOutcome, ExecutionClass, GrantRecord, JobId, ResourceGrant, ResourceVector, SizingMode,
+};
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 
 use super::{DEADLINE, Fixture, LEASE, expect_hint, selector};
+
+pub(super) const RPM_DISABLED: &str = "<buildinfo>\r\n  <arch>x86_64</arch>\r\n\
+    <file>recipe.spec</file><config>Type: spec</config><!-- café -->\r\n\
+    <check>0</check>\r\n</buildinfo>\n";
+const DEBIAN_DISABLED: &str =
+    "<buildinfo><file>recipe.dsc</file><config>Type: dsc</config><check>0</check></buildinfo>";
+const MALFORMED_XML: &str = "<buildinfo><file>recipe.spec</file><check>0</check></broken>";
+
+#[tokio::test]
+async fn priced_claims_project_frozen_check_policy_and_hide_invalid_payloads() {
+    let fixture = Fixture::start().await;
+    let cases = [
+        (None, "<buildinfo/>", FrozenCheck::Enabled),
+        (
+            Some("spec"),
+            "<buildinfo><file>recipe.spec</file><check>1</check></buildinfo>",
+            FrozenCheck::Enabled,
+        ),
+        (
+            Some("spec"),
+            RPM_DISABLED,
+            FrozenCheck::Disabled(CheckFormat::Rpm),
+        ),
+        (
+            Some("dsc"),
+            DEBIAN_DISABLED,
+            FrozenCheck::Disabled(CheckFormat::Debian),
+        ),
+        (
+            Some("arch"),
+            "<buildinfo><file>PKGBUILD</file><config>Type: arch</config><check>0</check></buildinfo>",
+            FrozenCheck::Disabled(CheckFormat::Arch),
+        ),
+        (
+            Some("apk"),
+            "<buildinfo><file>APKBUILD</file><config>Type: apk</config><check>0</check></buildinfo>",
+            FrozenCheck::Disabled(CheckFormat::Alpine),
+        ),
+        (
+            None,
+            "<buildinfo><file/><specfile>legacy.spec</specfile><check>0</check></buildinfo>",
+            FrozenCheck::Disabled(CheckFormat::Rpm),
+        ),
+        (
+            Some("arch"),
+            "<buildinfo><file>_service:obs_scm:PKGBUILD</file><specfile>legacy.spec</specfile><check>0</check></buildinfo>",
+            FrozenCheck::Disabled(CheckFormat::Arch),
+        ),
+        (Some("dsc"), RPM_DISABLED, FrozenCheck::Invalid),
+        (
+            Some("unknown"),
+            "<buildinfo><file>recipe.unknown</file><check>0</check></buildinfo>",
+            FrozenCheck::Invalid,
+        ),
+        (Some("spec"), MALFORMED_XML, FrozenCheck::Invalid),
+        (
+            Some("spec"),
+            "<buildinfo><file>recipe.spec</file><check>2</check></buildinfo>",
+            FrozenCheck::Invalid,
+        ),
+    ];
+    let ids = fixture.seed(i32::try_from(cases.len()).unwrap()).await;
+    let mut eligible = Vec::new();
+    for (&id, (recipe_type, buildinfo, check)) in ids.iter().zip(cases) {
+        let id = JobId::new(id);
+        set_frozen_payload(&fixture, id, recipe_type, buildinfo).await;
+        if check != FrozenCheck::Invalid {
+            eligible.push((id, check));
+        }
+    }
+
+    let mut pages = 0;
+    let claim = fixture
+        .queue
+        .claim_priced(
+            &selector("frozen-check"),
+            LEASE,
+            "frozen-check-worker",
+            &mut MatchCursor::default(),
+            |page| {
+                pages += 1;
+                assert!(
+                    page.iter()
+                        .map(|candidate| (candidate.id, candidate.check))
+                        .eq(eligible.iter().copied()),
+                    "pricing saw the wrong jobs or check requirements: {page:?}",
+                );
+                None
+            },
+        )
+        .await
+        .expect("inspect scheduled check policies");
+    assert!(claim.is_none());
+    assert_eq!(pages, 1);
+    assert_unassigned(&fixture, &ids).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn priced_claim_skips_full_rejected_pages_and_keeps_retry_payload_frozen() {
+    let fixture = Fixture::start().await;
+    let ids = fixture.seed(129).await;
+    let (&eligible, rejected) = ids.split_last().unwrap();
+    let eligible = JobId::new(eligible);
+    let (invalid, unsupported) = rejected.split_at(64);
+    // The first page is wholly invalid. The next full page is valid but
+    // requires Debian support. The RPM job ties both pages on score.
+    sqlx::query(
+        "UPDATE build_jobs
+         SET dispatch_score = 100, buildinfo = $2, recipe_type = 'spec'
+         WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .bind(MALFORMED_XML)
+    .execute(fixture.test.db().pool())
+    .await
+    .expect("seed tied high-priority rows with invalid frozen XML");
+    sqlx::query("UPDATE build_jobs SET buildinfo = $2, recipe_type = 'dsc' WHERE id = ANY($1)")
+        .bind(unsupported)
+        .bind(DEBIAN_DISABLED)
+        .execute(fixture.test.db().pool())
+        .await
+        .expect("give the second page a check requirement the worker cannot meet");
+    set_frozen_payload(&fixture, eligible, Some("spec"), RPM_DISABLED).await;
+
+    let mut first = None;
+    for (worker, attempt) in [("rpm-worker", 1), ("replacement-rpm-worker", 2)] {
+        let mut rejected_pages = 0;
+        let claim = tokio::time::timeout(
+            DEADLINE,
+            fixture.queue.claim_priced(
+                &selector(worker),
+                LEASE,
+                worker,
+                &mut MatchCursor::default(),
+                |page| {
+                    if let [job] = page
+                        && job.check == FrozenCheck::Disabled(CheckFormat::Rpm)
+                    {
+                        assert_eq!(job.id, eligible);
+                        return Some((job.id, rpm_grant()));
+                    }
+                    rejected_pages += 1;
+                    assert!(
+                        page.iter()
+                            .map(|job| (job.id.get(), job.check))
+                            .eq(unsupported
+                                .iter()
+                                .map(|&id| (id, FrozenCheck::Disabled(CheckFormat::Debian)))),
+                        "pricing must skip the invalid page and expose only the Debian jobs: {page:?}",
+                    );
+                    None
+                },
+            ),
+        )
+        .await
+        .expect("pricing advances past rejected pages")
+        .expect("claim a compatible job")
+        .expect("the tied RPM job must remain reachable");
+        assert_eq!(rejected_pages, 1);
+        assert_eq!(claim.item.lease.job.id, eligible);
+        assert_eq!(claim.item.lease.job.attempt.get(), attempt);
+        assert_eq!(claim.item.buildinfo, RPM_DISABLED);
+        if let Some(first) = first {
+            assert_ne!(claim.item.lease.lease_id, first);
+        } else {
+            first = Some(claim.item.lease.lease_id);
+            assert_eq!(
+                fixture
+                    .commit(claim.item.lease, &BuildOutcome::BadHost, &[])
+                    .await
+                    .expect("requeue the assignment after a bad host"),
+                CommitStatus::Accepted,
+            );
+        }
+    }
+    assert_unassigned(&fixture, invalid).await;
+    assert_unassigned(&fixture, unsupported).await;
+    fixture.close().await;
+}
+
+pub(super) async fn set_frozen_payload(
+    fixture: &Fixture,
+    id: JobId,
+    recipe_type: Option<&str>,
+    buildinfo: &str,
+) {
+    sqlx::query("UPDATE build_jobs SET buildinfo = $2, recipe_type = $3 WHERE id = $1")
+        .bind(id.get())
+        .bind(buildinfo)
+        .bind(recipe_type)
+        .execute(fixture.test.db().pool())
+        .await
+        .expect("set the scheduled job's frozen payload");
+}
+
+pub(super) async fn assert_unassigned(fixture: &Fixture, ids: &[i64]) {
+    let unassigned: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM build_jobs
+         WHERE id = ANY($1) AND state = 'scheduled' AND attempt = 0
+           AND lease_id IS NULL AND lease_expires_at IS NULL AND resource_grant IS NULL",
+    )
+    .bind(ids)
+    .fetch_one(fixture.test.db().pool())
+    .await
+    .expect("read scheduled jobs' attempt, lease, and grant");
+    assert_eq!(
+        usize::try_from(unassigned).expect("row count fits in usize"),
+        ids.len(),
+        "skipped jobs must stay scheduled without spending an attempt or publishing a lease or grant",
+    );
+}
+
+fn rpm_grant() -> GrantRecord {
+    GrantRecord {
+        attempt: 0,
+        pool: "pool".into(),
+        mode: SizingMode::Enforce,
+        actual: ResourceGrant {
+            charged: ResourceVector {
+                cpu_millis: 1_000,
+                memory_bytes: 1 << 30,
+                disk_bytes: 2 << 30,
+            },
+            jobs: 1,
+            cpu_limit_millis: 1_000,
+        },
+        shadow: None,
+        decision: None,
+        recipe_type: "spec".into(),
+        execution_class: ExecutionClass::Kvm,
+    }
+}
 
 #[tokio::test]
 async fn clear_and_restart_do_not_fence_existing_leases_or_reapply_late_badhosts() {
