@@ -1,0 +1,2 @@
+#!/bin/sh
+printf '%s\n' 'OBSR_CHECK_POLICY_PACKAGE_PAYLOAD'

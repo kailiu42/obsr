@@ -3,6 +3,7 @@
 mod alpine;
 mod arch;
 mod base;
+mod check;
 mod debian;
 mod exec;
 mod obs;
@@ -32,6 +33,9 @@ use crate::http;
 pub(crate) enum Command {
     /// Delete and recreate the selected scenario's disposable projects.
     Run(Args),
+    /// Collect or replay the independent RFC-0009 qualification matrix.
+    #[command(subcommand)]
+    Check(check::Command),
     /// Download and verify the locked build dependencies and pack them into a newc archive.
     BaseArchive(BaseArchiveArgs),
     /// Seed the build base of a disposable instance and wait for the packages to be indexed.
@@ -207,6 +211,7 @@ pub(crate) async fn execute(
 ) -> Result<ExitCode> {
     match command {
         Command::Run(args) => return run(args, root, artifacts).await,
+        Command::Check(command) => return check::execute(command, &root).await,
         Command::BaseArchive(args) => base::base_archive(args, &root).await?,
         Command::SeedBase(args) => base::seed_base(args, &root).await?,
         Command::PrepareDebianBase(args) => debian::prepare_debian_base(args, &root).await?,

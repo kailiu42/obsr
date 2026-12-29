@@ -1,0 +1,5 @@
+obsr-check-probe (1.0) unstable; urgency=medium
+
+  * Probe recipe checks.
+
+ -- OBSR Fixture <fixture@example.invalid>  Thu, 01 Jan 2026 00:00:00 +0000

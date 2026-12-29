@@ -1,0 +1,29 @@
+#!/usr/bin/make -f
+
+stage := debian/obsr-check-probe
+arch := $(shell dpkg-architecture -qDEB_HOST_ARCH)
+version := $(shell dpkg-parsechangelog -SVersion)
+ignore_nocheck := @IGNORE_NOCHECK@
+
+.PHONY: clean build build-arch build-indep binary binary-arch binary-indep
+
+clean:
+	rm -rf $(stage) debian/files
+
+build: build-arch build-indep
+build-indep:
+build-arch:
+	@printf '%s\n' 'OBSR_CHECK_POLICY_DEB_OPTIONS=$(strip $(DEB_BUILD_OPTIONS))' 'OBSR_CHECK_POLICY_DEB_PROFILES=$(strip $(DEB_BUILD_PROFILES))'
+# BEGIN CHECK
+ifneq ($(filter nocheck,$(DEB_BUILD_OPTIONS)):$(ignore_nocheck),nocheck:no)
+	sh ./run-check ./obsr-check-probe
+endif
+# END CHECK
+
+binary: binary-arch binary-indep
+binary-indep:
+binary-arch: build-arch
+	install -Dm755 obsr-check-probe $(stage)/usr/bin/obsr-check-probe
+	mkdir -p $(stage)/DEBIAN
+	dpkg-gencontrol -P$(stage)
+	dpkg-deb --root-owner-group --build $(stage) ../obsr-check-probe_$(version)_$(arch).deb

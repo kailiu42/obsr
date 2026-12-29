@@ -21,6 +21,62 @@ they use the same `obsr-dev` cluster name and `deploy/kind/.state` directory.
 
 ## Run from the repository root
 
+### RFC-0009 recipe check policy qualification
+
+Run only on an **isolated, disposable** lab. This suite changes flag writers,
+upgrades an old database, interrupts workers, rebuilds packages, and exercises
+rollback. Never point it at a shared instance. Keep check writes disabled
+outside the lab (`OBSR_API_CHECK_WRITES`); a successful replay is not
+authorization to enable writes.
+
+```sh
+cargo run --locked -p obsr-compat-qa -- mcp inventory
+cargo run --locked -p obsr-compat-qa -- e2e check live --lab "$LAB" --out "$RUN"
+cargo run --locked -p obsr-compat-qa -- e2e check replay --input "$RUN"
+```
+
+`LAB` holds a reviewed, executable `collector` and `matrix.json`. `RUN` must
+not already exist. The matrix has `schema_version: 1`, `obsr_revision` and
+`upgraded_from` (distinct full Git commits), and a `builds` array. Each row has
+`format`, `version`, `arch`, `backend`, `mode`, `wave`, and `cache`:
+
+- `rpm`, `debian`, `arch`, `alpine`: record the pinned target distribution
+  version and at least one `server` and `local` cell per format. `wave` and
+  `cache` are `none`.
+- `yocto`: `mode` is `server`. For **each** deployed arch/backend pair include
+  `kirkstone` (BitBake 2.0) and `scarthgap` (BitBake 2.8), each with both
+  `precise` and `batch`, and both `cold` and `warm`.
+- Enumerate **all** in-use combinations before collecting, not just successful
+  ones. Review the matrix against the deployment inventory; the validator
+  cannot discover an omitted deployment. A cell identifier joins those seven
+  values in order with `--`.
+
+The runner invokes `collector SLICE ABSOLUTE_RUN_DIR` once each for `contract`,
+`schedule`, and `builds`, with `OBSR_QA_CHECK_MATRIX` pointing to the archived
+matrix and `OBSR_QA_CHECK_FIXTURES` pointing to the suite's fixture directory.
+Provisioning, authentication, log export and backend control are the lab
+adapter's responsibility. Use the step and capture contracts for
+[metadata/clients](check/contract.md), [scheduling/upgrade](check/schedule.md),
+and [builds](check/builds.md). Pin the candidate server, worker, UI and Rust
+`osc`, the pre-RFC reader/worker, image/base digests, and the native BitBake
+reference. Collect from fresh isolated projects and pools and retain each
+run/attempt identifier. No upstream `osc` support for `<check>` is assumed.
+
+Live collection is bounded by `--timeout` seconds per slice. The runner
+suppresses collector output; record private diagnostics and set cleanup
+traps in the adapter. Stop workers and remove test instances, projects, DB
+snapshots and temporary isolation roots when done; never use destructive
+cleanup against a reused environment. Store credentials, browser sessions
+and unredacted logs privately. Export only reviewed evidence and use restrictive
+permissions on lab and archive directories.
+
+Missing or failed captures fail qualification. Keep the archive and record
+which deployment cells were **unverified**, including unavailable environments.
+Replay checks evidence consistency and coverage, not the origin or authenticity
+of captures. Report the pinned deployment, cell IDs, log and artifact evidence,
+and native cache observations from real runs. Do not open writes while any
+in-use combination is failed or unverified.
+
 ### Worker drain and `/build/_workerstatus` (OBSR-641)
 
 Run on a disposable Linux x86_64 host with Docker (or the kind Podman

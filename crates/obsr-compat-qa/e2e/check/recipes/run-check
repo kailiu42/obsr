@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+test "$(sh "$1")" = OBSR_CHECK_POLICY_PACKAGE_PAYLOAD
+expected_root=@ROOT@
+result=@RESULT@
+case "$expected_root" in
+    root) test "$(id -u)" -eq 0; echo 'OBSR_CHECK_POLICY_UID=0' ;;
+    nonroot) test "$(id -u)" -ne 0; echo 'OBSR_CHECK_POLICY_UID=nonroot' ;;
+esac
+echo 'OBSR_CHECK_POLICY_FIXTURE_ENTER'
+if [ "$result" = fail ]; then
+    echo 'OBSR_CHECK_POLICY_FIXTURE_FAIL'
+    exit 87
+fi
+echo 'OBSR_CHECK_POLICY_FIXTURE_PASS'
