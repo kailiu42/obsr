@@ -1,7 +1,7 @@
 # tool	action	kind	condition	gate	body	target	query
 obsr_artifact_write	repository_delete	delete	if_match	none	none	/build/{project}/{repository}/{arch}/_repository/{file}	-
 obsr_artifact_write	repository_put	upload	if_match_or_absent	none	none	/build/{project}/{repository}/{arch}/_repository/{file}	wipe,ignoreolder
-obsr_build_evaluate	buildinfo	evaluate	none	none	text	/build/{project}/{repository}/{arch}/{package}/_buildinfo	add[],debug,striphdrmd5
+obsr_build_evaluate	buildinfo	evaluate	none	none	text	/build/{project}/{repository}/{arch}/{package}/_buildinfo	add[],debug
 obsr_build_write	abort	command	none	confirm	none	/build/{project}?cmd=abortbuild	repository[],arch[],package[],code[],lastbuild,comment
 obsr_build_write	rebuild	command	none	confirm	none	/build/{project}?cmd=rebuild	repository[],arch[],package[],code[],lastbuild,comment
 obsr_build_write	rebuild_packages	command	none	confirm	json	/ui-api/v1/projects/{project}/rebuild	-
