@@ -242,8 +242,9 @@ For a build demonstration, use a test project with a small known-good
 package, select the pilot pool and an isolation policy that permits that
 runtime, and request a rebuild. Roll out the dispatcher that sends
 `AssignJob.grant` before using the Kubernetes worker for builds. Verify
-via `osc results` and the OBS build log that the build completed and the
-resulting package arrived in repository storage. Watch the Job Pod by its owner label:
+via the OBSR Rust CLI (`osc results`) and the OBS build log that the build
+completed and the resulting package arrived in repository storage. Watch the
+Job Pod by its owner label:
 it should show `fetch` and `build` as init containers and `transfer` as
 the only regular container. Check that successful runs remove their Job
 and companion objects; finished Jobs have a fallback TTL of 15 minutes.
@@ -252,10 +253,32 @@ Do not print ticket data or dump Secret objects as part of validation.
 For the native pilot, seed the reviewed Leap patch and file-attributes fixtures
 in a disposable project routed exclusively to the native worker. Set
 `OBSR_NATIVE_POD_API`, `OBSR_NATIVE_POD_PROJECT`, `OBSR_NATIVE_POD_REPOSITORY`,
-`OBSR_NATIVE_POD_WORKER` and `OBSR_NATIVE_POD_RUNTIME` (`userns` or `kata`) and run
-`cargo test --locked -p obsr-worker --test native_pod -- --ignored --nocapture`
-from the repository root. This verifies new build history entries, the native
-worker log marker and installation of the resulting RPMs.
+`OBSR_NATIVE_POD_WORKER` and `OBSR_NATIVE_POD_RUNTIME` (`userns` or `kata`).
+On the test host, make Docker and the pinned Leap inspection image available
+for offline RPM installation. From the repository root:
+
+```sh
+bash crates/obsr-builder/tests/fixtures/leap_patch/prepare.sh /tmp/obsr-leap-patch
+export OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch
+
+cargo build --locked -p obsr-osc --bin osc
+export OBSR_NATIVE_POD_OSC="$PWD/target/debug/osc"
+"$OBSR_NATIVE_POD_OSC" -A "$OBSR_NATIVE_POD_API" login
+
+cargo test --locked -p obsr-worker --test native_pod -- \
+  --ignored --exact real_native_pod_builds_and_installs_rpm --nocapture
+```
+
+If Cargo uses a custom target directory, point `OBSR_NATIVE_POD_OSC` at the
+actual OBSR Rust binary. An absolute path or an explicit relative path such
+as `./target/debug/osc` is required; the test does not search `PATH` or use
+the upstream Python `osc`. Before contacting the pilot API, it checks that the
+selected binary advertises OBSR's `login` and `yocto` commands. Use only a
+trusted build of `obsr-osc`; this check does not authenticate the binary.
+
+The acceptance test rebuilds `patch` twice and the file-attributes package once,
+checks each new build history entry and native worker log marker, and downloads
+and installs the resulting RPMs to verify patch application and file attributes.
 
 Drain the pilot pool and wait for builds to exit before updating the
 isolation contract or uninstalling. The dedicated namespace, its
