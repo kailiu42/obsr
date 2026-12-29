@@ -9,8 +9,12 @@ workspace=$root/target/compat/cluster
 kind_dir=$workspace/kind
 state=$kind_dir/.state
 qa=crates/obsr-compat-qa
+engine=${KIND_EXPERIMENTAL_PROVIDER:-docker}
+# shellcheck source=kind-native-kvm.sh
+source "$qa/scripts/kind-native-kvm.sh"
 export KUBECONFIG=$state/kubeconfig
 if [[ ${1:-} == up ]]; then
+    kind_kvm_host
     clusters=$(kind get clusters)
     if [[ -e $workspace ]] || grep -Fxq obsr-dev <<<"$clusters"; then
         echo 'Refusing to reuse an existing kind directory or obsr-dev cluster' >&2
@@ -22,7 +26,7 @@ if [[ ${1:-} == up ]]; then
     fi
     mkdir -p "$kind_dir"
     ln -s "$root/deploy/helm" "$workspace/helm"
-    cp -r deploy/kind/*.{sh,yaml,env} deploy/kind/{manifests,keycloak} "$kind_dir/"
+    cp -R deploy/kind/*.{sh,yaml,env} deploy/kind/{manifests,keycloak} "$kind_dir/"
     cat "$qa/scripts/kind-replay-node.yaml" >>"$kind_dir/kind-config.yaml"
     # Multi-node kind otherwise taints the only node for control-plane services.
     cat >>"$kind_dir/kind-config.yaml" <<'YAML'
@@ -32,11 +36,14 @@ kubeadmConfigPatches:
     nodeRegistration:
       taints: []
 YAML
-    "$kind_dir/obsr-kind.sh" up
-    docker inspect --format '{{.Id}}' obsr-dev-control-plane >"$workspace/node"
+    result=0
+    "$kind_dir/obsr-kind.sh" up || result=$?
+    "$engine" inspect --format '{{.Id}}' obsr-dev-control-plane >"$workspace/node"
+    (( result == 0 )) || exit "$result"
+    kind_kvm_nodes "$engine" obsr-dev-control-plane obsr-dev-worker
     exit 0
 fi
-[[ -s $workspace/node && $(<"$workspace/node") == "$(docker inspect --format '{{.Id}}' obsr-dev-control-plane)" ]] ||
+[[ -s $workspace/node && $(<"$workspace/node") == "$("$engine" inspect --format '{{.Id}}' obsr-dev-control-plane)" ]] ||
     { echo 'Not a compatibility-owned cluster' >&2; exit 1; }
 if [[ ${1:-} == down ]]; then
     "$kind_dir/obsr-kind.sh" down --purge
@@ -46,6 +53,7 @@ fi
 domain=$(<"$state/domain")
 
 if [[ ${1:-} == deploy ]]; then
+    kind_kvm_nodes "$engine" obsr-dev-control-plane obsr-dev-worker
     tag=${2:-smoke}
     "$kind_dir/obsr-kind.sh" load-image "obsr-admin:$tag" "obsr-api:$tag" "obsr-backend:$tag" \
         "obsr-publisher:$tag" "obsr-worker:$tag"
@@ -65,7 +73,6 @@ if [[ ${1:-} == deploy ]]; then
         --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443"
     kubectl -n obsr rollout status statefulset --timeout=300s
     kubectl -n obsr rollout status deployment --timeout=300s
-    kubectl label --overwrite node/obsr-dev-worker obsr.dev/worker=true
     "$kind_dir/obsr-kind.sh" deploy-worker -f "$qa/scripts/kind-replay-worker.yaml" \
         --set-string global.image.registry= --set-string "worker.image.tag=$tag"
     kubectl -n obsr-workers rollout status daemonset/obsr-worker --timeout=600s

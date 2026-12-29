@@ -93,7 +93,9 @@ impl Run {
             Scenario::Sizing => sizing::STEPS,
             Scenario::P2Source => p2_source::STEPS,
             Scenario::P2Search => p2_source::SEARCH_STEPS,
-            Scenario::PodWorker | Scenario::PodWorkerLifecycle => pod_worker::STEPS,
+            Scenario::PodWorker | Scenario::PodWorkerLifecycle | Scenario::PodWorkerVm => {
+                pod_worker::STEPS
+            }
         };
         let (extra, isolation) = pod_steps(scenario, &mut report);
         for &(id, deps) in steps.iter().chain(extra).chain(isolation) {
@@ -135,7 +137,8 @@ impl Run {
                 Scenario::P2Source
                 | Scenario::P2Search
                 | Scenario::PodWorker
-                | Scenario::PodWorkerLifecycle => {}
+                | Scenario::PodWorkerLifecycle
+                | Scenario::PodWorkerVm => {}
                 Scenario::Sizing => self.diagnose(sizing::PROJECT, sizing::PACKAGES).await?,
             }
             return Ok(ExitCode::FAILURE);
@@ -255,6 +258,7 @@ type Steps = &'static [(&'static str, &'static [&'static str])];
 fn pod_steps(scenario: Scenario, report: &mut Report) -> (Steps, Steps) {
     match scenario {
         Scenario::PodWorker => (pod_worker::PACKAGE_STEPS, pod_worker::ISOLATION_STEPS),
+        Scenario::PodWorkerVm => (&[], pod_worker::ISOLATION_STEPS),
         Scenario::PodWorkerLifecycle => {
             report.not_run("pod.isolation", "Independent isolation review: OBSR-518");
             (pod_worker::PACKAGE_STEPS, &[])
@@ -278,6 +282,9 @@ fn pod_worker_lifecycle_never_reports_isolation_as_passed() -> Result<()> {
     let (strict_packages, strict_gate) = pod_steps(Scenario::PodWorker, &mut Report::default());
     assert_eq!(packages, strict_packages);
     assert_eq!(strict_gate, &[("pod.isolation", &["pod.preflight"][..])]);
+    let (vm_packages, vm_gate) = pod_steps(Scenario::PodWorkerVm, &mut Report::default());
+    assert!(vm_packages.is_empty());
+    assert_eq!(vm_gate, strict_gate);
     Ok(())
 }
 

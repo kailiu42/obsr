@@ -5,7 +5,7 @@ use anyhow::Result;
 
 fn command(scenario: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"));
-    cmd.args([
+    cmd.env_remove("OBSR_QA_POD_WORK").args([
         "e2e",
         "run",
         "--scenario",
@@ -36,6 +36,10 @@ pub fn check_bootstrap(scenario: &str) -> Result<()> {
             &["--token-url", "http://127.0.0.1", "--ca", "not-read"][..],
             "requires HTTPS",
         ),
+        (
+            &["--token-url", "https://localhost", "--ca", "not-read"][..],
+            "requires a disposable runner workspace",
+        ),
     ] {
         let output = command(scenario).args(args).output()?;
         let error = String::from_utf8(output.stderr)?;
@@ -58,9 +62,19 @@ pub fn check_auth_failure(scenario: &str, last_step: &str) -> Result<()> {
     // A loopback peer closes during TLS negotiation, before any HTTP exchange.
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let endpoint = format!("https://{}", listener.local_addr()?);
+    fs::write(root.path().join("mode"), "userns\n")?;
+    fs::write(
+        root.path().join("deploy.env"),
+        format!(
+            "API_URL={endpoint}\nBUILD_NAMESPACE=qa-builds\n\
+             POD_WORKER_DEPLOYMENT=obsr-pod-worker\nPOD_WORKER_POOL=qa-pod-worker\n\
+             DISK_OVERHEAD_MIB=512\n"
+        ),
+    )?;
     let peer = std::thread::spawn(move || drop(listener.accept()));
     let output = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
         .current_dir(root.path())
+        .env("OBSR_QA_POD_WORK", root.path())
         .args([
             "--root",
             ".",

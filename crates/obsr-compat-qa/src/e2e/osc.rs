@@ -115,7 +115,7 @@ impl Run {
 
     pub(super) async fn hello_project(&self) -> Result<()> {
         self.project_meta("prj", PROJECT, "meta/hello.xml").await?;
-        self.allow_containers(&[PROJECT]).await
+        self.require_kvm(&[PROJECT]).await
     }
 
     pub(super) async fn hello_package(&self) -> Result<()> {

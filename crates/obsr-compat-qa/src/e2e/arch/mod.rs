@@ -20,7 +20,8 @@ const BASE: &str = "obsr-e2e:archbase";
 pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("auth.token", &[]),
     ("osc.whois", &["auth.token"]),
-    ("arch.projects", &["osc.whois"]),
+    ("pod.preflight", &["osc.whois"]),
+    ("arch.projects", &["pod.preflight"]),
     ("arch.seed", &["arch.projects"]),
     ("arch.build-v1", &["arch.seed"]),
     ("arch.install-v1", &["arch.build-v1"]),

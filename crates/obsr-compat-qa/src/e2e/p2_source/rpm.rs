@@ -200,7 +200,7 @@ impl Run {
             self.p2_project(&project, OWNER, true, &[SLFO, BASE], &[])
                 .await
                 .context("creating Leap project; the isolated OBSR must have the seeded SLFO buildtime repository")?;
-            self.allow_containers(&[&project]).await?;
+            self.require_kvm(&[&project]).await?;
             self.p2_leap_obsr_packages(work, &project, evidence).await
         }
         .await;
@@ -866,8 +866,7 @@ impl Run {
             self.p2_project(project, OWNER, enabled, bases, targets)
                 .await?;
         }
-        self.allow_containers(&[&names.source, &names.aggregate])
-            .await?;
+        self.require_kvm(&[&names.source, &names.aggregate]).await?;
 
         let source_path = source(&names.source);
         self.p2_services(

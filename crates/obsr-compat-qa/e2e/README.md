@@ -48,7 +48,7 @@ Use `current-wire` or `current-process` to isolate one half of a failed run
 in its own fresh cluster; neither replaces the default matrix.
 
 The default live run drives the two dispatcher replicas with an independent
-wire client **before** starting the Podman worker. The wire cases can control
+wire client **before** starting the native KVM worker. The wire cases can control
 what the server observes: `Ready(0)` followed by a confirmed renewal, immediate
 disconnect, a final withdrawal frame never sent, and a replica loss that
 leaves heartbeat expiry to Valkey. The generation cases distinguish stale
@@ -158,6 +158,12 @@ and put `kind`, `kubectl`, and `helm` on `PATH`. Install Rust, `cpio`,
 `api`, `build`, `id`, `mcp`, `storage`, `download`, and `worker` under
 `obsr.localhost` to `127.0.0.1` for the duration of the run.
 
+For `all`, prepare ordinary KVM for RPM and a separate disposable native
+userns Pod deployment with the same revision and MCP enabled for Debian.
+`OBSR_MCP_NATIVE_ENV` points to its private endpoint and test-credential
+file (`mcp.sh --help`). `mcp.sh debian` exercises only that native Pod lane.
+Use `routes` and `keycloak` without either build lane.
+
 ```sh
 bash crates/obsr-compat-qa/e2e/mcp.sh all
 ```
@@ -229,7 +235,11 @@ private run directories, tokens, or raw Pod logs.
 
 This is separate from the kind suite. From a disposable Ubuntu 24.04 amd64
 runner with writable `/dev/kvm`, QEMU, `xorriso`, Docker/Buildx, `crane`,
-and the package tooling below:
+and the package tooling below, point `OBSR_QA_SCRATCH_CERTIFIED` to the
+operator-reviewed artifacts for the tested commit and runtime. The build VM,
+worker and admission images, runtime profile, and calibrated CSI geometry
+must match that export; the runner does not invent a certification from
+its local configuration.
 
 ```sh
 bash crates/obsr-compat-qa/e2e/pod-worker.sh userns --lifecycle-only
@@ -248,12 +258,15 @@ fresh `OBSR_QA_POD_REPORT` directory for each rerun. The runner keeps
 credentials and verbose logs private and archives only step statuses,
 aggregate Kubernetes/OBS observations and package archive digests.
 
-The RPM, Debian, Arch and Alpine fixtures each build one generation and
+The userns RPM, Debian, Arch and Alpine fixtures each build one generation and
 install the downloaded binaries in fresh digest-pinned containers with
 networking disabled. A continuous Kubernetes watch starts at the initial
 list revision and correlates Job owners, Pod UIDs and OBS attempts. OOM and
-disk recovery require native Kubernetes evidence and the actual OBS grants;
-exit 137 alone and node `DiskPressure` are not accepted. The restart
+disk evidence require native scratch and Kubernetes observations and the
+actual OBS grants. The pinned profile admits one memory size; an OOM must
+not cause a retry with an inadmissible memory grant. Disk retry uses the
+second certified work-volume geometry after a measured ENOSPC; exit 137
+alone and node `DiskPressure` are not accepted. The restart
 preserves the controller's original volume and verifies a single accepted
 result. Cancellation uses the OBS `abortbuild` command and requires
 cleanup within 120 seconds, followed by observation through 180 seconds.
@@ -285,17 +298,16 @@ a passing isolation review. The review file itself is never published.
 | Kata | `external_network`, `kubernetes_api`, `metadata_service`, `host`, `worker_credentials` | `guest_root`, `job_ticket`, `storage_network` |
 
 **Kata (human-optional, not a pass when unexecuted).** Provision the two
-VMs with `vm.sh up "$work"` (use a private absolute directory created by
-`mktemp -d`). On the dedicated build guest only, install and pin an
-approved Kata runtime as described in
+VMs with `vm.sh up "$work" kata` (use a private absolute directory created by
+`mktemp -d`). The certified build image for this run must already contain
+the pinned Kata runtime described in
 [the Pod worker deployment guide](../../../deploy/helm/obsr/docs/k3s-pod-worker.md).
-Select a non-fallback RuntimeClass with VM CPU and memory overhead,
-enable guest seccomp and use `block-plain` storage. Apply the selected
-class with the existing protected build-node selector, then run:
+It uses a non-fallback RuntimeClass with VM CPU and memory overhead,
+guest seccomp, `block-plain` storage and the protected build-node selector.
+Then run:
 
 ```sh
-OBSR_QA_KATA_RUNTIME_CLASS=obsr-kata \
-  OBSR_QA_POD_REPORT="$PWD/target/compat/e2e-pod-worker/kata" \
+OBSR_QA_POD_REPORT="$PWD/target/compat/e2e-pod-worker/kata" \
   bash crates/obsr-compat-qa/e2e/pod-worker.sh kata "$work"
 ```
 
@@ -305,7 +317,9 @@ destroys both VMs on exit; if you stop before invoking it, use
 
 ### kind
 
-Use the prerequisites from [kind](../../../deploy/kind/README.md), Docker,
+Use a Linux x86_64 worker with cgroup v2, `/dev/kvm` and `/dev/vhost-vsock`
+available in each selected Kind node. Use the prerequisites from
+[kind](../../../deploy/kind/README.md), Docker,
 Rust, `xmllint`, `cpio`, `rpmkeys`, GNU coreutils, Python 3.12 and Ubuntu's
 `python3-rpm` for the independent verifiers. `env.sh tools` installs only
 the pinned amd64 `kind`, `kubectl`, and `helm` binaries. No Python `osc`
@@ -314,6 +328,15 @@ client runs use OBSR's Rust `osc`. Ensure
 `api.obsr.localhost`, `id.obsr.localhost`, `storage.obsr.localhost`
 and `download.obsr.localhost` resolve to `127.0.0.1`. Use a clean checkout with
 no existing `obsr-dev` cluster or `deploy/kind/.state` directory.
+
+The RPM `VMinstall` set includes the signed Leap kernel sample and its
+`mkfs.ext4` tool closure. The inspected stock initrd does not contain
+virtio-vsock. For a successful lab build, export `OBSR_E2E_KVM_BOOT_RPM` as
+the absolute path to a reviewed x86_64 `kernel-obs-build` RPM with a working
+kernel/initrd pair and `OBSR_E2E_KVM_BOOT_SHA256` as its pinned digest.
+`native-kvm.sh kernel-rpm` can package the reviewed pair; record its origin
+and digest outside the repository. The harness verifies the exact bytes
+and RPM header and seeds only this kernel instead of the stock sample.
 
 ```bash
 set -eu
@@ -338,8 +361,8 @@ Trust `deploy/kind/.state/ca.crt` in the disposable runner's system trust
 store after `up` if needed for smoke replay. `down` purges the managed kind
 state. Keep `private/` out of artifacts; delete it after use. Only `report/`
 contains the JSON and Markdown summary, per-step logs and cluster diagnostics.
-The **Kind end-to-end** workflow runs daily at 04:41 UTC or on manual dispatch
-and retains that directory for 14 days.
+The scheduled **Kind MCP routes** workflow runs the workerless MCP route and
+Keycloak checks daily at 04:41 UTC. It is not native-build evidence.
 
 `env.sh deploy` layers the Helm profiles in this order:
 
@@ -355,17 +378,18 @@ and retains that directory for 14 days.
 ## Adaptive sizing and B12
 
 Run `bash crates/obsr-compat-qa/e2e/sizing.sh run` from the repository root on
-the same disposable Linux runner. The `sizing` nightly matrix entry uses this
-wrapper and shares the locked RPM cache. It uses only the single Podman worker
-in the `qa-sizing` test pool. Do not run it concurrently with any other
-`obsr-dev` cluster.
+the same disposable KVM runner, using the locked RPM cache and project boot
+RPM. The native worker is the only worker in the `qa-sizing` test pool.
+Do not run it concurrently with any other `obsr-dev` cluster.
 
-The probes use the worker's real memory cgroup, a verified 64 MiB private
-tmpfs for ENOSPC, a parallel file collision, and a compiler error. No
-write targets the host disk to manufacture ENOSPC. The authenticated package
-resources API records the grant, classification, retry reason, and profile;
-RPM build logs report actual limits and parallelism. B12 uses real RPMs and
-compares the retired command against its pinned upstream recording.
+The probes trigger guest OOM, filesystem ENOSPC, a parallel file collision,
+and a compiler error under observed grants. Do not inject host mounts or
+manufacture guest failures by filling the host disk. Compare the resources
+API and the guest build logs with allocation and release. Native KVM does
+not report Podman-style guest resource peaks to the dispatcher; the offline
+classification/retry regression is not proof of learned native KVM retries.
+B12 uses real RPMs and compares the retired command against its pinned
+upstream recording.
 
 The rev 1 dispatcher direction starts a separate cluster from the historical
 schema and control plane, with the current worker. It does not downgrade the
@@ -551,27 +575,24 @@ client-side timeout is not sufficient evidence.
 
 ## Arch: independent build, publication and native verification
 
-Use the same clean runner and preparation through `env.sh deploy` above.
+Use a disposable native userns Pod deployment, not the ordinary KVM
+Kind worker. Prepare it as in [Per-build Pod acceptance](#per-build-pod-acceptance-k3s).
 Also install GnuPG, `libarchive-tools`, `jq` and Docker Compose with
 `!override` and `!reset` support. Building OBSR's standalone snapshot decoder
 needs CMake, libclang, and development headers for zlib, liblzma, and zstd.
 Build it in the same target directory and profile as the harness; the harness
 calls `examples/arch-solv` next to its executable. Reserve loopback port 3000
-for the [upstream oracle](../oracle/up.sh). Replace the RPM invocation with:
+for the [upstream oracle](../oracle/up.sh). With the certified userns
+artifacts configured:
 
 ```bash
-cargo build --locked -p obsr-solv --example arch-solv
-trap 'bash "$qa/../oracle/down.sh"; bash "$qa/env.sh" collect; bash "$qa/env.sh" down' EXIT
+qa=crates/obsr-compat-qa/e2e
+trap 'bash "$qa/../oracle/down.sh"' EXIT
 bash "$qa/../oracle/up.sh"
-target/debug/obsr-compat-qa --report-dir "$work/report" e2e run --scenario arch \
-  --api https://api.obsr.localhost:8443 \
-  --download-url https://download.obsr.localhost:8443/repositories \
-  --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
-  --secret-file "$work/private/client-secret" --ca deploy/kind/.state/ca.crt \
-  --cache "$work/cache" --osc target/debug/osc
+bash "$qa/pod-worker.sh" userns --scenario arch
 ```
 
-Arch requires HTTPS and the kind CA. It neither accepts `--pending` nor
+Arch requires HTTPS and the fixture CA. It neither accepts `--pending` nor
 loads RPM waivers. `fixtures/arch/lock.tsv` pins the 2026-12-01 Arch Archive
 packages and signatures. The seed verifier uses the separately reviewed
 distribution keys even on cache hits. Only packages enter the disabled
@@ -583,7 +604,7 @@ The download server's `.key` is never a trust root.
 The v1 run compares the same inputs over HTTP on the pinned upstream OBS
 stack and OBSR. The upstream oracle uses Basic auth; OBSR uses Bearer auth.
 Arch requires a disposable Linux
-Docker host with a local Docker daemon and access to the QA-owned Kind
+Docker host with a local Docker daemon and access to the QA-owned native Pod
 cluster, its local-path volume, and the independently started Compose
 oracle. Do not use a shared cluster or allow concurrent writers to the
 base repository. The observation containers use the oracle backend image
@@ -685,7 +706,8 @@ The workflow jobs run independently; a failed job does not cancel
 the others.
 
 `fixtures/debian/recipes/prepare.sh OUTPUT_ROOT` creates deterministic
-native `.dsc` source groups and a `debian.control` with `source.obscpio`.
+native `.dsc` source groups. Only the independent upstream oracle uses the
+archived `debian.control` with `source.obscpio`.
 The administrator imports 142 packages locked to the 2026-06-01 Bookworm
 snapshot into the disabled
 base repository. The maintainer creates a project signing key and builds
@@ -714,16 +736,14 @@ with a 404. A bad signature is not a reason to fall back.
 
 For offline checks run `cargo test --locked -p obsr-compat-qa --bin
 obsr-compat-qa e2e` and `cargo test --locked -p obsr-compat-qa --test
-e2e_debian --test e2e_arch --test e2e_mock`. For acceptance, dispatch
-`gh workflow run e2e-kind.yml --ref main` after merge. Record the run URL
-and commit, and retain `e2e-kind-debian-*` with its image and input hashes,
-project fingerprint, per-step client logs, job evidence and OBS/osc
-differences. Retain the RPM and Arch results too. Report any failure;
-neither offline tests nor a merged PR release the Alpine gate.
+e2e_debian --test e2e_arch --test e2e_mock`. For live acceptance, retain
+the deployed image and input hashes, project fingerprint, client logs,
+Job evidence and oracle differences. Offline tests do not exercise the
+worker or package installation.
 
 ## Alpine 3.22: APK v2 build, upgrade and trust
 
-Start a disposable x86_64 Kind instance using the Arch setup above, start the
+Start a disposable x86_64 native userns Pod instance using the Arch setup above, start the
 reference with `OBSR_COMPAT_ALPINE=1 crates/obsr-compat-qa/oracle/up.sh`,
 and run `e2e run --scenario alpine` with a separate report directory. Install
 GnuPG, `ssh-keygen`, OpenSSL, Python 3, GNU `cpio` and `bsdtar`
@@ -927,202 +947,64 @@ exception must name an exact permitted metadata field and the old and new
 values, with a reason and expiry date in UTC. Missing, altered, or repeated
 evidence is not another valid sample.
 
-### RFC-0006: four-format builder rollout
+### RFC-0006 M5: native Verify evidence
 
-M0's v1 comparator is the evidence gate, not a load generator. Run the live
-checks against a **disposable** control plane with dedicated build capacity
-and a pinned legacy executor. Keep source snapshots, sample logs, credentials,
-resource ledgers, worker state and the original submission archives private.
-Copy only the allowlisted summaries to a shared report directory.
+The live rollout and local qualification commands were retired with the old
+executor. Use native package lifecycles for normal build, publication, clean
+installation and upgrade checks. The offline v1 tools above still read
+historical captures; a successful replay is not a live build.
 
-#### Prepare paired evidence
+- Ordinary KVM covers RPM, including the separate two-stage PESIGN fixture.
+- Debian, Arch and Alpine use the native Pod pool. A project requiring VM
+  isolation uses Kata, never userns. An explicit `kvm` policy permits neither
+  Pod backend. Keep the separate native RPM Pod case.
+- Use a disposable deployment for writes and mixed-version protocol replay.
+  Staging Verify needs operator-provisioned pools, projects and inputs.
+  Do not restore dual running, a release-cycle wait or a rollback gate.
 
-Collect Leap `patch` (RPM), Debian `patch` (DEB), Arch `which` and Alpine
-`patch` (APK) on the applicable backend and architecture. Do not pool results
-across configurations, grants, machine/cache buckets, versions or backend
-profiles. For each proposed combination, collect at least 30 independent
-pairs covering the baseline, multiple subpackages, package failure, dynamic
-dependencies, resource limits and interruption. Include two fresh cold roots
-and verified offline installs of the locked baseline on both sides. Use the
-same sources, config, dependency closure, tool inputs, clock, grant and jobs.
-Measure setup/main/post/total time, peak memory, root/staging/host bytes and
-actual parallelism; thresholds and telemetry estimates are not measurements.
-Keep the unmodified logs and package files, including evidence of failed and
-interrupted attempts. For server runs, reconcile the sole authorized publisher
-against the actual repostore receipt rather than a harness endpoint.
+To verify a staging capture after deployment, an authorized operator should
+export the committed attempt for each package from the scheduler/repostore and
+record the selected worker image and native route from that same attempt. Do
+not combine the latest artifact with an earlier job's log; collect before
+another build can replace the public files. Record PESIGN Stage 1 and Stage 2
+separately, with the signed, repacked RPM and signing-service receipt. Keep
+captures private; remove credentials and lease or signing tokens.
 
-Use `builder seal-run --run RAW --out SEALED` for a prepared single run.
-Unlike `builder capture`, this does not require four directories or pair a
-legacy run with itself. For a committed legacy attempt prepare it with
-`builder worker-export` first. For a candidate worker shadow, copy the
-completed, renamed `sample` out of the worker capture directory before the
-next assignment. Pair it with the independently observed raw run:
+Run `bash crates/obsr-compat-qa/e2e/fixtures/m5/verify.sh CAPTURE REPORT`.
+This reads a private, operator-exported capture; it does not schedule jobs or
+independently authenticate the capture's source. The report path must be new.
+Preload both deployed Worker image manifest digests into Docker and install
+`syft` on the evidence host. Supply a fresh, locally loaded distro image ID per
+package with runtime dependencies but without the installed test package. The
+verifier does not pull images or use the network for installation. The RPM
+inventory and SBOM exclude `build`, `build-mkbaselibs` and `obs-build` (not
+`kernel-obs-build`).
 
-```sh
-"$qa" builder shadow-export --sample "$sample" --run "$candidate_raw" --out "$candidate_sealed"
-```
+`capture.json` contains:
 
-The shadow exporter preserves the worker event and binds it to the independent
-`resource-ledger.json`: `job_id`, `attempt`, `group`, `generation`,
-`spec_sha256` and `composition_sha256` identify the same sample, and
-`resources` contains the measured v1 values. Use the sample's `.run.run_id`
-in provenance and an independently recorded fresh `root_id`; the profile
-is `kvm:<composition_sha256>`. On success, install the exact captured main
-RPM in a fresh offline root. Begin the file named by `install.evidence` with
-`image=<image ID> network=none filename=<RPM basename>`, then the `sha256sum`
-line for that artifact, and retain the actual check output. The exporter
-does not turn worker `_statistics` into resource usage or an attempted
-write into a successful publication. Place the sealed legacy and native
-directories below the bundle; list their `run.json` paths in `bundle.json`
-under `pairs` as described above.
+- `schema: 1`, `scope: "staging Verify"`, and `images` with keys `worker`
+  and `pod-worker` mapped to deployed `name@sha256:…` manifest references.
+- `cases`: one row per `format` (`rpm`, `deb`, `arch`, `apk`), with
+  `project`, `repository`, `package`, `source_revision` (source MD5), `arch`,
+  `job_id`, `attempt`, `committed: true`, `outcome: "succeeded"`,
+  `isolation` (`kvm`, `vm` or `any`), `backend` (`kvm`, `kata` or `userns`),
+  `worker_image`, `build_log_sha256`, `install_image` (Docker image ID),
+  `version` (full package version), `primary` (binary basename), and
+  `manifest` (map of committed filenames to SHA-256, including `_buildenv`
+  and `_statistics`).
+- Each format's directory holds those manifest files, `build.log`, and
+  `attempt.json` with `job_id`, `attempt`, `source_revision`, `backend`,
+  `worker_image` and `build_log_sha256` from the log export. For KVM include
+  the redacted `worker.log` showing native boot selection for the same attempt.
 
-#### Qualification and publication
-
-On the worker, follow the [RPM/KVM collector and rollout contract][worker-rollout].
-Use the exact group ID, comparison key JSON object and current generation from
-`obsr-worker rollout status`. The comparison key is `.groups[$group]`, not the
-group's state entry. Let the independent collector publish into the protected
-evidence directory:
-
-```sh
-"$qa" builder attest --bundle "$bundle" --group "$group" --group-key "$key_json" \
-  --generation "$generation" --ttl "$ttl_seconds" --out "$evidence_dir"
-```
-
-The command re-evaluates the bundle, then publishes the report before its
-digest-bound attestation. A new generation needs new sealed worker samples.
-TTL starts at the newest verified worker sample, not at command invocation.
-The worker checks the live grant, evidence age and report reuse itself.
-Roll back between leases; never retry the same lease using a different
-executor. Stop the pool for an isolation or executor fault and verify cleanup
-before resuming. Neither promotion nor rollback changes RFC-0004 S9.
-
-#### Run the live drills
-
-Run `bash crates/obsr-compat-qa/e2e/builder-rollout.sh kind up`, `kind run`
-and `kind down` sequentially on a disposable KVM lab host. Use a fresh
-private `OBSR_QA_ROLLOUT_WORK` and the trusted lab input directory in
-`OBSR_QA_ROLLOUT_INPUT`. The wrapper starts and checks the real control plane
-and host worker. The collector supplies the locked fixture, boot payload
-and independent samples; it does not decide which executor ran or whether
-the production attempt committed. Set `OBSR_QA_ROLLOUT_REPORT` to a distinct
-private directory if the default report directory is not appropriate.
-Use `kind run --collect-only` to leave the compare worker running for a
-separate `drill` invocation. Without it, `kind run` collects, drills and
-stops the worker. Do not reuse evidence across deployments or generations.
-
-The lab host needs Docker, Kind, KVM and delegated cgroup v2, sudo/systemd,
-scratch capacity for two isolated VM builds and loopback-only
-`api/id/worker/storage.obsr.localhost` endpoints. Provision the pinned
-native boot composition and legacy build tools. Set `OBSR_QA_ROLLOUT_OSC`
-to the absolute path of a built or released OBSR Rust `osc` before `kind run`
-or `drill`, for example:
-
-```sh
-cargo build --locked -p obsr-osc
-export OBSR_QA_ROLLOUT_OSC="$PWD/target/debug/osc"
-```
-
-The default host QA and worker binaries are
-`target/debug/obsr-compat-qa` and `target/debug/obsr-worker`. The runner uses
-`OBSR_QA_ROLLOUT_BUILD_TIMEOUT` (default 900 seconds per build) and
-`OBSR_QA_ROLLOUT_TTL` (default 3600 seconds).
-
-Provide an executable `collector` in the lab input directory:
-
-| Hook | Contract |
-|---|---|
-| `setup` | Prepare locked Leap inputs and an idle test pool with fixed grants. Write `worker-template.json`, `oscrc` and `plan.json` into `OBSR_QA_ROLLOUT_PRIVATE`. The worker template has one RPM/x86_64 `qa-builder-rollout` group, pinned boot and legacy runners. The plan has `cases` (each `project`, `repository`, `package`, `scenario`), `drill` (one baseline `patch` subject) and optional comparator `exceptions`. All projects use `obsr-e2e:rollout:*`. |
-| `begin CASE` | Arm the sampler and apply the case conditions before the runner dispatches a real rebuild. The runner sets `OBSR_QA_ROLLOUT_CASE` and exports the selected control-plane endpoints and worker identity. |
-| `finish CASE JOB ATTEMPT` | Write `legacy-input/` and `shadow-input/` for each numbered case using the runner's private `archive/`, `confirmed.json` (for committed results) and moved `sample/`. Name a negative legacy run with its `job.attempt.` prefix; it has no commit receipt to export. The nonnumbered drill cases do not require replay exports. |
-| `stop` | Stop samplers and release the collector's lab resources. |
-
-The `RPM/KVM builder rollout` workflow is scheduled and manually dispatchable.
-Set the repository variable `OBSR_BUILDER_ROLLOUT_LAB` to `1` and configure
-the dedicated self-hosted runner labeled `obsr-builder-rollout` with
-`OBSR_BUILDER_ROLLOUT_INPUT`. Without the lab it records **NOT RUN**. The
-workflow uploads only `status.json` and `rollout.json`, not the inputs,
-credentials, attestation or evidence directory.
-
-In the local matrix, use a dedicated account and cache. Use two clean
-test checkouts on the same disposable API and repo: a qualified target
-and a different package as the negative control. Use a pinned `/usr/bin/build`
-and a locally imported, digest-pinned install image. Configure unattended
-legacy build privileges only on the disposable host. Both Podman test targets
-must permit container isolation. Never run the drill against production
-checkouts.
-
-For a local run, record `input.api`, `input.project`, `input.repository`,
-`input.package` and the lowercase SHA-256 of the tested osc executable as
-`input.osc_sha256` on both sides. Record the pinned `/usr/bin/build` digest
-as `input.obs_build_sha256` and set `configuration` to the digest of the raw
-`osc buildconfig REPOSITORY` response. The native profile is the actual
-`podman:<digest>` or `kvm:<digest>` reported by the backend. Use the locked
-baseline source digest and exact target scope, including the package and the
-canonical API URL (`https://example.test/` for a bare host):
-
-```sh
-"$qa" builder local-qualify --bundle "$bundle" --group-key "$key_json" \
-  --scope "$scope_json" --ttl "$ttl_seconds" --out "$private/local-v2.json"
-```
-
-`scope_json` supplies `api`, `project`, `repository`, and `package`.
-`OBSR_OSC_LOCAL_NATIVE_COMPARISONS` points to the resulting owner-writable
-file. `osc` rechecks executable identity, target scope, expiry, backend
-profile and performance before it permits a native build. Do not fabricate
-an activation record to collect bootstrap measurements: capture them from
-independent replays of the pinned engines, then use OBSR's Rust `osc build` to
-exercise consumption, auto-selection and revocation. After revocation, repair
-the backend and collect new replays before issuing another record; extending
-the expiry on the old bundle is not new evidence.
-
-```sh
-bash crates/obsr-compat-qa/e2e/builder-rollout.sh local rpm podman
-```
-
-For `local FORMAT BACKEND`, select `rpm`, `deb`, `arch` or `apk` and
-`podman` or `kvm`. Set `OBSR_ROLLOUT_OSC` and `OBSR_ROLLOUT_QA` to the
-tested binaries. Set the following `OBSR_ROLLOUT_LOCAL_*` variables:
-
-| Suffix | Value |
-|---|---|
-| `API`, `OSCRC` | Disposable OBS API and osc configuration file |
-| `CHECKOUT`, `UNKNOWN_CHECKOUT` | Target and out-of-scope package checkouts |
-| `REPOSITORY`, `ARCH` | Exact repository and architecture |
-| `BUNDLE`, `GROUP_KEY` | Independent v1 bundle and its exact group key JSON |
-| `BINARY`, `INSTALL_IMAGE` | Main package basename and preloaded offline installation image |
-| `LEGACY_SHA256` | Lowercase digest of `/usr/bin/build` |
-| `OUT` | Fresh private output directory |
-
-`OBSR_ROLLOUT_LOCAL_TIMEOUT` controls the timeout per live command (default
-1800 seconds). Set `OBSR_ROLLOUT_LOCAL_TTL` long enough for the drill (default
-28800 seconds; greater than ten times the per-command timeout plus grace).
-Provision the requested `osc` backend and filesystem before invoking the
-drill. Use a fresh deployment/work directory for each architecture and
-backend. Missing prerequisites, unsupported combinations and absent
-measurements are **NOT RUN**; neither a scheduled workflow nor an offline
-test is evidence that hardware ran successfully.
-
-#### Publish a matrix without enabling missing combinations
-
-Copy `crates/obsr-compat-qa/builder-matrix.toml` to private storage. On a
-supported row, replace `unavailable` with the measured `pool` and full
-`profile`; split its `formats` if their pools or profiles differ. Use
-`--bundle` once per sealed bundle:
-
-```sh
-"$qa" builder matrix --matrix "$matrix" --bundle "$bundle" --out "$report/matrix.json"
-```
-
-`qualified` means that the offline evidence matched the declared combination
-and passed its gate; it does not prove the live drill ran or enable the backend.
-`rejected` fails the command; `not_covered` reports **NOT RUN**, not a pass.
-Current worker rollout accepts RPM/KVM only. Leave other server formats
-closed and both Pod paths unavailable pending their independent shadow trust
-boundary (OBSR-515). Each architecture is judged independently; Yocto remains
-on its separate executor path.
-
-[worker-rollout]: ../../../deploy/worker/README.md#rpmkvm-executor-rollout
+The baseline validator accepts `patch` (RPM, Debian, Alpine) or `which`
+(Arch). For other packages put an operator-reviewed `install.sh` in that
+format directory. It runs with arguments `ARTIFACT VERSION PACKAGE_ARCH`
+inside the locked distro with read-only evidence and no network. Its checks
+must show the package is absent before installation, then verify version,
+architecture, payload ownership and executable output. An offline pass validates
+bytes, images and installation; mark unavailable hardware or captures **NOT
+RUN**, and mock scenarios **SIMULATED**.
 
 ## Native RPM KVM: project boot acceptance (OBSR-704)
 

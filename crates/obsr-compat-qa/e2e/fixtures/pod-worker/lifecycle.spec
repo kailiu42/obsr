@@ -14,16 +14,12 @@ A short package build with a bounded resource or lifetime probe.
 
 %build
 case '@CASE@' in
-    oom)
+    oom|disk)
         cc -O2 -Wall -Wextra -Werror -o probe %{SOURCE0}
-        ./probe memory
-        ;;
-    disk)
-        # With the still-live build root, this crosses the 1.5 GiB
-        # emptyDir limit but remains below its 2.5 GiB retry limit.
-        dd if=/dev/zero of=ballast bs=1M count=1536 conv=fdatasync status=none
-        sleep 45
-        rm ballast
+        case '@CASE@' in
+            oom) ./probe memory ;;
+            disk) ./probe disk ;;
+        esac
         ;;
     hold)
         echo 'obsr-pod-worker: holding live build'

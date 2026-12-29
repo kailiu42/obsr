@@ -290,11 +290,7 @@ impl Run {
         let wc = self.private.join(PROJECT).join(package);
         let metadata = format!("{package}_{version}.dsc");
         let tarball = format!("{package}_{version}.tar.xz");
-        let files = if package == APP {
-            ["debian.control", "source.obscpio"]
-        } else {
-            [metadata.as_str(), tarball.as_str()]
-        };
+        let files = [metadata.as_str(), tarball.as_str()];
         if phase != Phase::First {
             self.osc_args(
                 &[
@@ -601,10 +597,7 @@ impl WantedJob<'_> {
             && job
                 .version_revision
                 .rsplit_once('-')
-                .is_some_and(|(version, _)| {
-                    is_version(version, self.version)
-                        || (self.package == APP && version == "unknown")
-                })
+                .is_some_and(|(version, _)| is_version(version, self.version))
             && job.counter > self.after
     }
 }
@@ -655,10 +648,7 @@ fn same_app_job(previous: &str, latest: &str) -> Result<()> {
 fn check_buildinfo(root: Node<'_, '_>, expected: &WantedJob<'_>) -> Result<()> {
     let field = |tag| root.children().find(|node| node.has_tag_name(tag));
     let recipe = field("file").and_then(|node| node.text());
-    let recipe_matches = recipe.is_some_and(|name| match expected.package {
-        APP => name == "debian.control",
-        package => name == format!("{package}_{}.dsc", expected.version),
-    });
+    let wanted_recipe = format!("{}_{}.dsc", expected.package, expected.version);
     ensure!(
         root.has_tag_name("buildinfo")
             && root.attribute("project") == Some(PROJECT)
@@ -666,7 +656,7 @@ fn check_buildinfo(root: Node<'_, '_>, expected: &WantedJob<'_>) -> Result<()> {
             && root.attribute("package") == Some(expected.package)
             && field("arch").and_then(|node| node.text()) == Some(ARCH)
             && field("srcmd5").and_then(|node| node.text()) == Some(expected.source)
-            && recipe_matches
+            && recipe == Some(wanted_recipe.as_str())
             && field("error").is_none(),
         "wrong _buildinfo for {}: recipe {recipe:?}, error {:?}",
         expected.package,
@@ -1163,7 +1153,7 @@ mod tests {
             version: "1.0",
             after: 2,
         };
-        let before = r#"<jobhistlist><jobhist package="obsr-app" srcmd5="same" versrel="unknown-1" bcnt="2" code="succeeded" endtime="123"/></jobhistlist>"#;
+        let before = r#"<jobhistlist><jobhist package="obsr-app" srcmd5="same" versrel="1.0-1" bcnt="2" code="succeeded" endtime="123"/></jobhistlist>"#;
         let after = before.replace(r#"bcnt="2""#, r#"bcnt="3""#);
         let old = Document::parse(before)?;
         let new = Document::parse(&after)?;

@@ -64,7 +64,7 @@ pub(super) async fn run(run: &mut Run) -> Result<()> {
         ),
     )
     .await?;
-    run.allow_containers(&[PROJECT]).await?;
+    run.require_kvm_pool(&[PROJECT], super::POOL).await?;
     run.refresh().await?;
     let package_meta = format!("{SOURCE}/_meta");
     put(

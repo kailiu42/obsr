@@ -36,7 +36,7 @@ async fn management_exit_after_report() -> Result<()> {
     let case = Drain::Management;
     let project = "obsr-e2e:drain-exit";
     let package = "drain-exit-original";
-    let (pod, job, slot, _) = harness.start(case, project, package).await?;
+    let (pod, job, _, _) = harness.start(case, project, package).await?;
     harness
         .set_availability(&pod.worker, Availability::Disabled)
         .await?;
@@ -64,7 +64,7 @@ async fn management_exit_after_report() -> Result<()> {
         job: &job,
     };
     let result = harness
-        .finish_drained("management-exit", case, &attempt, &slot)
+        .finish_drained("management-exit", case, &attempt)
         .await;
     let restore = harness
         .set_availability(&pod.worker, Availability::Enabled)
@@ -467,7 +467,7 @@ impl Harness {
 
     async fn held(&self, project: &str, package: &str, pod: &Pod) -> Result<(Job, String)> {
         until(
-            &format!("RPM {package} to reach its release gate"),
+            &format!("RPM {package} to enter its in-guest hold"),
             BUILD,
             || async {
                 self.pod().await?.same_process(pod)?;
@@ -738,27 +738,18 @@ impl Harness {
         Ok(())
     }
 
-    async fn finish_drained(
-        &self,
-        label: &str,
-        case: Drain,
-        attempt: &Attempt<'_>,
-        slot: &str,
-    ) -> Result<()> {
+    async fn finish_drained(&self, label: &str, case: Drain, attempt: &Attempt<'_>) -> Result<()> {
         let mut exit = ExitWatch {
             label,
             original: attempt.pod,
             observed: None,
         };
         self.pod().await?.same_process(attempt.pod)?;
-        let released_at_us = now_us();
-        self.hook(&["release", &attempt.pod.name, attempt.package, slot])
-            .await?;
+        let still_drained_at_us = now_us();
         self.artifact(
-            &format!("{label}-release"),
+            &format!("{label}-await-report"),
             &json!({
-                "release_requested_at_us": released_at_us,
-                "release_confirmed_at_us": now_us(),
+                "drain_assertions_completed_at_us": still_drained_at_us,
             }),
         )
         .await?;
@@ -778,6 +769,16 @@ impl Harness {
         );
         let archived_exit = exit.archive(self).await?;
         let ((build, report), ()) = result?;
+        let log = self
+            .hook(&["build-log", attempt.project, attempt.package])
+            .await?;
+        let hold_ended = format!("OBSR drain hold ended: {}", attempt.package);
+        ensure!(
+            log.lines().any(|line| line == hold_ended),
+            "the original RPM did not finish its in-guest hold"
+        );
+        self.log_artifact(&format!("{label}-drained-build"), &log)
+            .await?;
         self.artifact(
             &format!("{label}-report"),
             &json!({
@@ -791,7 +792,7 @@ impl Harness {
         // so the differential cannot pass on an unrelated build failure.
         let (rpm, exited) = tokio::join!(
             self.successful_rpm(attempt, &build),
-            exit.wait(self, case, released_at_us, &report),
+            exit.wait(self, case, still_drained_at_us, &report),
         );
         if !archived_exit {
             exit.archive(self).await?;
@@ -958,7 +959,7 @@ impl Harness {
             job: &watch.session,
             ..watch.attempt
         };
-        self.finish_drained(label, case, &attempt, &slot).await?;
+        self.finish_drained(label, case, &attempt).await?;
 
         if case == Drain::Management {
             self.disabled_replacement(project, &probe, &queued, &pod)
@@ -977,10 +978,8 @@ impl Harness {
         self.artifact(&format!("{label}-ready-replacement"), &recovered)
             .await?;
         // Only submit once the replacement actually reports readiness.
-        self.hook(&["submit", project, &next, "held"]).await?;
-        let (next_job, next_slot) = self.held(project, &next, &recovered).await?;
-        self.hook(&["release", &recovered.name, &next, &next_slot])
-            .await?;
+        self.hook(&["submit", project, &next, "brief"]).await?;
+        let (next_job, _) = self.held(project, &next, &recovered).await?;
         let next_attempt = Attempt {
             project,
             package: &next,
@@ -1206,7 +1205,7 @@ impl ExitWatch<'_> {
         &mut self,
         harness: &Harness,
         case: Drain,
-        released_at_us: i64,
+        still_drained_at_us: i64,
         report: &ReportTime,
     ) -> Result<()> {
         if self.observed.is_none() {
@@ -1224,8 +1223,8 @@ impl ExitWatch<'_> {
             .exit_matching(|exit| exit.container_id == id)
             .context("missing matching original container termination")?;
         ensure!(
-            timestamp_us(&exit.finished_at)? + 1_000_000 >= released_at_us,
-            "the original container finished before its build was released: {exit:?}"
+            timestamp_us(&exit.finished_at)? + 1_000_000 >= still_drained_at_us,
+            "the original container finished before the drain assertions completed: {exit:?}"
         );
         ensure!(
             exit.signal.unwrap_or_default() == 0,

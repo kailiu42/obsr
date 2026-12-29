@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -206,6 +206,8 @@ pub(super) async fn create_project(
     tools: &Tools<'_>,
     project: &str,
     base: &str,
+    isolation: &str,
+    pool: &str,
     config: Option<&str>,
 ) -> Result<()> {
     tools
@@ -244,31 +246,7 @@ pub(super) async fn create_project(
             .any(|node| node.has_tag_name("arch") && node.text() == Some(ARCH)),
         "MCP-created repository differs from requested base or architecture"
     );
-    // Kind's worker uses podman. Use the MCP policy tool instead of the
-    // deployment-only PostgreSQL grant used by the existing osc fixture.
-    let policy = tools
-        .call(
-            "obsr_resource_read",
-            json!({"action": "get_project_resource_policy", "project": project}),
-        )
-        .await?;
-    let policy = tools
-        .call(
-            "obsr_resource_write",
-            json!({
-                "action": "put_project_resource_policy", "project": project,
-                "if_match": string(&policy, "/structuredContent/revision")?,
-                "body": json!({"isolation_policy": "any"}).to_string()
-            }),
-        )
-        .await?;
-    ensure!(
-        policy
-            .pointer("/structuredContent/data/effective/isolation_policy")
-            .and_then(Value::as_str)
-            == Some("any"),
-        "MCP project resource policy did not allow Kind container workers"
-    );
+    project_worker(tools, project, isolation, pool).await?;
     if let Some(config) = config {
         let selector = json!({"action": "get_prjconf", "project": project});
         let before = tools.call("obsr_meta_read", selector.clone()).await?;
@@ -287,6 +265,42 @@ pub(super) async fn create_project(
             "MCP prjconf readback differs from the submitted configuration"
         );
     }
+    Ok(())
+}
+
+pub(super) async fn project_worker(
+    tools: &Tools<'_>,
+    project: &str,
+    isolation: &str,
+    pool: &str,
+) -> Result<()> {
+    let policy = tools
+        .call(
+            "obsr_resource_read",
+            json!({"action": "get_project_resource_policy", "project": project}),
+        )
+        .await?;
+    let policy = tools
+        .call(
+            "obsr_resource_write",
+            json!({
+                "action": "put_project_resource_policy", "project": project,
+                "if_match": string(&policy, "/structuredContent/revision")?,
+                "body": json!({"isolation_policy": isolation, "worker_pool": pool}).to_string()
+            }),
+        )
+        .await?;
+    ensure!(
+        policy
+            .pointer("/structuredContent/data/effective/isolation_policy")
+            .and_then(Value::as_str)
+            == Some(isolation)
+            && policy
+                .pointer("/structuredContent/data/effective/worker_pool")
+                .and_then(Value::as_str)
+                == Some(pool),
+        "MCP project resource policy did not select {isolation}/{pool}"
+    );
     Ok(())
 }
 
@@ -593,6 +607,9 @@ async fn exercise(
 ) -> Result<()> {
     submit(tools, project, package, files).await?;
     wait_result(tools, project, package, &["succeeded", "unchanged"]).await?;
+    if package == DEB {
+        verify_native_debian_worker(tools, project, package, checks).await?;
+    }
     let mut log = target(project, package, "log_get");
     log["nostream"] = json!("1");
     download(tools, "obsr_artifact_read", log, io::sink())
@@ -678,6 +695,61 @@ async fn exercise(
     Ok(())
 }
 
+async fn verify_native_debian_worker(
+    tools: &Tools<'_>,
+    project: &str,
+    package: &str,
+    checks: &ArtifactChecks<'_>,
+) -> Result<()> {
+    let worker = required_env("OBSR_MCP_NATIVE_WORKER_ID")?;
+    let admin = checks.authority.human(Role::Admin, Audience::Api).await?;
+    let read = |path: String| -> Result<_> {
+        Ok(tools
+            .client
+            .http()
+            .get(checks.authority.api_url(&path)?)
+            .bearer_auth(admin.token()))
+    };
+    let source = read(format!("/source/{project}/{package}"))?
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let source = roxmltree::Document::parse(&source)?;
+    let digest = source
+        .root_element()
+        .attribute("srcmd5")
+        .context("missing source digest")?;
+    let history = read(format!(
+        "/build/{project}/{REPO}/{ARCH}/_jobhistory?package={package}&limit=2"
+    ))?
+    .send()
+    .await?
+    .error_for_status()?
+    .text()
+    .await?;
+    let history = roxmltree::Document::parse(&history)?;
+    let mut builds = history
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("jobhist"));
+    let build = builds.next().context("missing native Debian job history")?;
+    ensure!(
+        builds.next().is_none()
+            && build.attribute("package") == Some(package)
+            && build.attribute("srcmd5") == Some(digest)
+            && build.attribute("code") == Some("succeeded")
+            && build.attribute("workerid") == Some(worker.as_str()),
+        "Debian artifact did not settle the exact submitted source on the owned userns worker"
+    );
+    super::report::write(
+        checks.report,
+        "native-debian-build.json",
+        &json!({"project": project, "package": package, "srcmd5": digest, "worker": worker}),
+    )
+}
+
 async fn download_published(
     tools: &Tools<'_>,
     project: &str,
@@ -711,13 +783,13 @@ async fn lifecycle(
     output: &Path,
     checks: &mut ArtifactChecks<'_>,
 ) -> Result<()> {
-    let config = if package == DEB {
-        DEB_CONFIG
+    let (config, isolation, pool) = if package == DEB {
+        (DEB_CONFIG, "any", "qa-pod-worker")
     } else {
-        RPM_CONFIG
+        (RPM_CONFIG, "kvm", "qa-kvm")
     };
     let built = async {
-        create_project(tools, project, base, Some(config)).await?;
+        create_project(tools, project, base, isolation, pool, Some(config)).await?;
         create_key(tools, project).await?;
         exercise(tools, project, package, files, output, checks).await
     }
@@ -744,46 +816,42 @@ pub(super) async fn run(
     token: &str,
     project: &str,
     checks: &mut ArtifactChecks<'_>,
+    debian: bool,
 ) -> Result<()> {
     let tools = Tools::new(client, token, "/");
-    let rpm_base = required_env("OBSR_MCP_RPM_BASE")?;
-    let deb_base = required_env("OBSR_MCP_DEB_BASE")?;
-    let sources = PathBuf::from(required_env("OBSR_MCP_DEB_SOURCES")?).join("sources/obsr-support");
     let output = PathBuf::from(required_env("OBSR_MCP_ARTIFACT_DIR")?);
-    let deb_names = ["obsr-support_1.0.dsc", "obsr-support_1.0.tar.xz"];
-    let deb_result = fs::read(sources.join(deb_names[0]))
-        .and_then(|dsc| fs::read(sources.join(deb_names[1])).map(|tar| (dsc, tar)))
-        .with_context(|| format!("read prepared Debian sources at {}", sources.display()));
-    let rpm = lifecycle(
-        &tools,
-        &format!("{project}:rpm"),
-        &rpm_base,
-        RPM,
-        &[("obsr-e2e-hello.spec", RPM_SPEC), ("hello.sh", RPM_SCRIPT)],
-        &output,
-        checks,
-    )
-    .await;
-    let deb = match deb_result {
-        Ok((dsc, tar)) => {
-            lifecycle(
-                &tools,
-                &format!("{project}:deb"),
-                &deb_base,
-                DEB,
-                &[(deb_names[0], &dsc), (deb_names[1], &tar)],
-                &output,
-                checks,
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    };
-    match (rpm, deb) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error.context("MCP RPM lifecycle")),
-        (Ok(()), Err(error)) => Err(error.context("MCP Debian lifecycle")),
-        (Err(rpm), Err(deb)) => bail!("MCP RPM lifecycle: {rpm:#}; MCP Debian lifecycle: {deb:#}"),
+    if debian {
+        let base = required_env("OBSR_MCP_DEB_BASE")?;
+        let sources =
+            PathBuf::from(required_env("OBSR_MCP_DEB_SOURCES")?).join("sources/obsr-support");
+        let [dsc, tar] = ["obsr-support_1.0.dsc", "obsr-support_1.0.tar.xz"];
+        let files = [
+            (dsc, fs::read(sources.join(dsc))?),
+            (tar, fs::read(sources.join(tar))?),
+        ];
+        lifecycle(
+            &tools,
+            &format!("{project}:deb"),
+            &base,
+            DEB,
+            &files
+                .each_ref()
+                .map(|(name, bytes)| (*name, bytes.as_slice())),
+            &output,
+            checks,
+        )
+        .await
+    } else {
+        lifecycle(
+            &tools,
+            &format!("{project}:rpm"),
+            &required_env("OBSR_MCP_RPM_BASE")?,
+            RPM,
+            &[("obsr-e2e-hello.spec", RPM_SPEC), ("hello.sh", RPM_SCRIPT)],
+            &output,
+            checks,
+        )
+        .await
     }
 }
 

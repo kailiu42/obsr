@@ -11,20 +11,17 @@ Local package for observing work across a worker drain.
 %prep
 
 %build
-if [ "@GATE@" = held ]; then
-    gate=/tmp/obsr-drain-@PACKAGE@
-    mkdir "$gate"
-    trap 'rm -rf -- "$gate"' EXIT
-    touch "$gate/ready"
-    remaining=420
-    until [ -f "$gate/release" ]; do
-        if [ "$remaining" -eq 0 ]; then
-            echo 'OBSR drain release gate timed out' >&2
-            exit 1
-        fi
-        sleep 1
-        remaining=$((remaining - 1))
+if [ "@GATE@" != fast ]; then
+    echo 'OBSR drain hold started: @PACKAGE@'
+    # Cover registry refresh plus the token expiry and renewed lease without
+    # reaching into the guest. Heartbeat lines also keep its log stream active.
+    intervals=22
+    if [ "@GATE@" = brief ]; then intervals=2; fi
+    for i in $(seq 1 "$intervals"); do
+        sleep 10
+        echo "OBSR drain hold interval: $i"
     done
+    echo 'OBSR drain hold ended: @PACKAGE@'
 fi
 
 %install

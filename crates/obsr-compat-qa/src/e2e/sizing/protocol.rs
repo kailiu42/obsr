@@ -12,14 +12,16 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::e2e::{Run, p2_source::bff::Browser};
 
+use super::{WIDE_DISK, scratch};
+
 const PROJECT: &str = "obsr-e2e:protocol";
 const BUILD: &str = "/build/obsr-e2e:protocol/standard/x86_64";
 const WORKER: &str = "obsr-dev-control-plane";
 const HOLD: &str = "obsr-protocol-hold";
 const PROBE: &str = "obsr-protocol-probe";
 const OVERSIZE: &str = "obsr-protocol-oversize";
+const POOL: &str = "qa-sizing-protocol";
 const WORKSPACE_BYTES: u64 = 1 << 30;
-const ALLOCATION_BYTES: u64 = 1280 << 20;
 const HOLD_SECONDS: u64 = 90;
 const OCCUPIED_INTERVAL: Duration = Duration::from_secs(10);
 // Longer than a dispatcher idle rescan (30 seconds with up to 10% jitter).
@@ -48,7 +50,7 @@ pub(super) async fn run(run: &mut Run) -> Result<()> {
         return Ok(());
     }
 
-    run.allow_containers(&[PROJECT]).await?;
+    Browser::set_worker_policy(run, &[PROJECT], "any", POOL).await?;
     let browser = Browser::login(run).await?;
     let result = old_worker(run, &browser).await;
     let logout = browser.logout().await;
@@ -56,16 +58,6 @@ pub(super) async fn run(run: &mut Run) -> Result<()> {
 }
 
 async fn old_worker(run: &mut Run, browser: &Browser) -> Result<()> {
-    let oversize = submit(
-        run,
-        OVERSIZE,
-        include_str!("../../../e2e/fixtures/sizing/protocol-oversize.spec"),
-    )
-    .await?;
-    let learned_count = finish(run, OVERSIZE, &oversize, None, None, "learned").await?;
-    let learned_job = learned_oversize(run, browser).await?;
-    let learned_history = job_history(run, OVERSIZE, "before-switch").await?;
-
     run.exec(
         Command::new("bash")
             .arg(run.root.join("e2e/env.sh"))
@@ -96,13 +88,6 @@ async fn old_worker(run: &mut Run, browser: &Browser) -> Result<()> {
     .await
     .context("rev1 worker did not claim the holder RPM")??;
 
-    run.request(
-        Method::POST,
-        &format!("/build/{PROJECT}?cmd=rebuild&package={OVERSIZE}&repository=standard&arch=x86_64"),
-    )
-    .send()
-    .await?
-    .error_for_status()?;
     let second = submit_probe(run, PROBE, 1, 0).await?;
     // Require the second RPM to be schedulable while the exact first attempt
     // occupies the worker; a missing worker alone cannot satisfy the oracle.
@@ -110,9 +95,7 @@ async fn old_worker(run: &mut Run, browser: &Browser) -> Result<()> {
         let mut scheduled_since = None;
         loop {
             let queued = status(run, PROBE, "queued").await?;
-            let oversize_queued = status(run, OVERSIZE, "occupied").await?;
             let probe = resources(run, browser, PROBE, "queued").await?;
-            unclaimed_oversize(run, browser, "occupied", learned_job).await?;
             let holder = resources(run, browser, HOLD, "occupied").await?;
             ensure!(probe.current.is_none(), "one rev1 slot claimed two RPMs");
             ensure!(
@@ -121,9 +104,7 @@ async fn old_worker(run: &mut Run, browser: &Browser) -> Result<()> {
                     .is_some_and(|attempt| attempt.job_id == active && attempt.attempt == 1),
                 "the occupied-slot check did not observe the original holder"
             );
-            if queued.as_deref() == Some("scheduled")
-                && oversize_queued.as_deref() == Some("scheduled")
-            {
+            if queued.as_deref() == Some("scheduled") {
                 if scheduled_since.get_or_insert_with(Instant::now).elapsed() >= OCCUPIED_INTERVAL {
                     break Ok::<_, anyhow::Error>(());
                 }
@@ -134,7 +115,7 @@ async fn old_worker(run: &mut Run, browser: &Browser) -> Result<()> {
         }
     })
     .await
-    .context("did not observe both RPMs queued while the rev1 slot was occupied")??;
+    .context("did not observe the second RPM queued while the rev1 slot was occupied")??;
 
     finish(run, HOLD, &first, Some(1), None, "rev1").await?;
     finish(run, PROBE, &second, Some(1), None, "rev1").await?;
@@ -145,84 +126,63 @@ async fn old_worker(run: &mut Run, browser: &Browser) -> Result<()> {
             "{package}: a rev1 build produced telemetry or learned a profile"
         );
     }
-    let vacant = observe_vacant(run, browser, learned_job).await?;
+    // The pinned worker genuinely advertises 1 GiB. Ask for a larger cold
+    // sizing baseline instead of manufacturing a learned Podman sample.
+    scratch(run, &["default", "wide"]).await?;
+    let oversize = submit(
+        run,
+        OVERSIZE,
+        include_str!("../../../e2e/fixtures/sizing/protocol-oversize.spec"),
+    )
+    .await?;
+    let vacant = observe_vacant(run, browser).await?;
+    let history = job_history(run, OVERSIZE, "after-vacant").await?;
     ensure!(
-        job_history(run, OVERSIZE, "after-vacant").await? == learned_history,
-        "{OVERSIZE}: a new attempt settled before the rev1 worker was replaced"
+        !Document::parse(&history)?
+            .descendants()
+            .any(|node| node.has_tag_name("jobhist")),
+        "{OVERSIZE}: a build settled before the rev1 worker was replaced"
     );
     save(
         run,
         OVERSIZE,
         "slot-observations.txt",
         &format!(
-            "Rebuild stayed scheduled without an active attempt for at least {}s with holder job \
-             {active}, then for {}s with worker {WORKER} idle.\n",
+            "Second RPM stayed scheduled for {}s with holder job {active}; \
+             oversized RPM stayed scheduled for {}s with rev1 worker {WORKER} idle.\n",
             OCCUPIED_INTERVAL.as_secs(),
             vacant.as_secs()
         ),
     )?;
 
+    run.require_kvm_pool(&[PROJECT], POOL).await?;
     run.exec(Command::new("bash").arg(run.root.join("e2e/env.sh")).args([
         "sizing",
         &run.api,
         "restore-worker",
     ]))
     .await?;
-    finish(
-        run,
-        OVERSIZE,
-        &oversize,
-        None,
-        Some(learned_count),
-        "restored",
-    )
-    .await?;
-    Ok(())
-}
-
-async fn learned_oversize(run: &Run, browser: &Browser) -> Result<i64> {
     timeout(run.build_timeout, async {
         loop {
-            let learned = resources(run, browser, OVERSIZE, "learned").await?;
-            if let Some(profile) = learned.profile {
+            if let Some(active) = resources(run, browser, OVERSIZE, "native").await?.current {
                 ensure!(
-                    profile
-                        .disk_bound
-                        .is_some_and(|bound| bound > WORKSPACE_BYTES as f64),
-                    "{OVERSIZE}: learned disk_bound {:?} must exceed {WORKSPACE_BYTES} bytes",
-                    profile.disk_bound
+                    active.attempt == 1
+                        && active.grant.is_some_and(|grant| grant.charged.disk_bytes == WIDE_DISK),
+                    "{OVERSIZE}: native worker did not receive the oversize grant on its first attempt"
                 );
-                let [build] = learned.builds.as_slice() else {
-                    bail!("{OVERSIZE}: expected one completed build while learning");
-                };
-                ensure!(
-                    build.attempt == 1
-                        && build.disk_peak.is_some_and(|peak| peak >= ALLOCATION_BYTES),
-                    "{OVERSIZE}: first attempt did not measure the allocated disk ballast"
-                );
-                return Ok(build.job_id);
+                return Ok::<_, anyhow::Error>(());
             }
             sleep(run.poll).await;
         }
     })
     .await
-    .context("oversize RPM did not produce a learned profile")?
-}
-
-async fn unclaimed_oversize(run: &Run, browser: &Browser, stage: &str, learned: i64) -> Result<()> {
-    let queued = resources(run, browser, OVERSIZE, stage).await?;
-    ensure!(
-        queued.current.is_none(),
-        "{OVERSIZE}: rev1 claimed the rebuild ({stage})"
-    );
-    ensure!(
-        matches!(queued.builds.as_slice(), [build] if build.job_id == learned),
-        "{OVERSIZE}: the completed builds changed before the worker was replaced ({stage})"
-    );
+    .context("native worker did not claim the queued oversize RPM")??;
+    finish(run, OVERSIZE, &oversize, None, None, "restored").await?;
+    scratch(run, &["default", "cold"]).await?;
     Ok(())
 }
 
-async fn observe_vacant(run: &mut Run, browser: &Browser, learned: i64) -> Result<Duration> {
+async fn observe_vacant(run: &mut Run, browser: &Browser) -> Result<Duration> {
     timeout(run.build_timeout, async {
         let mut vacant_since = None;
         loop {
@@ -230,7 +190,11 @@ async fn observe_vacant(run: &mut Run, browser: &Browser, learned: i64) -> Resul
                 status(run, OVERSIZE, "vacant").await?.as_deref() == Some("scheduled"),
                 "{OVERSIZE}: the rebuild did not stay scheduled after the positive probes"
             );
-            unclaimed_oversize(run, browser, "vacant", learned).await?;
+            let parked = resources(run, browser, OVERSIZE, "vacant").await?;
+            ensure!(
+                parked.current.is_none() && parked.builds.is_empty(),
+                "{OVERSIZE}: rev1 claimed or completed the oversized RPM"
+            );
             let xml = run.get("/build/_workerstatus").await?;
             save(run, OVERSIZE, "vacant-workerstatus.xml", &xml)?;
             let idle = Document::parse(&xml)?
@@ -420,15 +384,10 @@ async fn finish(
 
 #[derive(Deserialize)]
 struct Resources {
-    profile: Option<Profile>,
+    profile: Option<serde_json::Value>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     current: Option<Attempt>,
     builds: Vec<Attempt>,
-}
-
-#[derive(Deserialize)]
-struct Profile {
-    disk_bound: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -436,7 +395,6 @@ struct Attempt {
     job_id: i64,
     attempt: u32,
     grant: Option<Grant>,
-    disk_peak: Option<u64>,
 }
 
 #[derive(Deserialize)]

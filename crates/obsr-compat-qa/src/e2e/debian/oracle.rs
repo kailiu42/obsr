@@ -25,7 +25,7 @@ const ORACLE_DIR: &str = "debian-oracle";
 const PACKAGES: &[(&str, &str)] = &[
     ("obsr-support", "obsr-support_1.0.dsc"),
     ("obsr-lib", "obsr-lib_1.0.dsc"),
-    ("obsr-app", "debian.control"),
+    ("obsr-app", "obsr-app_1.0.dsc"),
 ];
 
 fn filename(path: &Path) -> Result<&str> {
@@ -608,6 +608,23 @@ impl Run {
                 ok,
                 None,
                 |side, body| package_archive(body, for_side(side).0, package, None),
+            )
+            .await?;
+        }
+        // Keep exercising the historical debian.control buildinfo contract on
+        // both servers, independently of the now-native package build.
+        let legacy_recipe = "debian.control";
+        let legacy = fs::read(diff.run.private.join("legacy/obsr-app").join(legacy_recipe))?;
+        fs::write(work.join(legacy_recipe), &legacy)?;
+        let legacy_archive = recipe_archive(diff.run, &work, legacy_recipe).await?;
+        for (encoding, input) in [("raw", &legacy), ("newc", &legacy_archive)] {
+            diff.probe(
+                &format!("buildinfo-{encoding}-legacy-control"),
+                Method::POST,
+                &submitted,
+                ok,
+                Some(input),
+                |side, body| buildinfo(body, None, for_side(side).1, true),
             )
             .await?;
         }

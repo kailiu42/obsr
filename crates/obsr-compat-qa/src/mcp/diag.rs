@@ -29,6 +29,7 @@ const DEV_PUBLIC_LOG: &str = "OBSR dev fixture ready";
 const MISSING: &str = "obsr-mcp-fixture-nonexistent-provider";
 const UNRESOLVABLE: &str = "obsr-mcp-unresolvable";
 const BACKLOG: &str = "obsr-mcp-backlog";
+const UNSTAFFED_POOL: &str = "qa-mcp-no-match";
 const FAILING: &str = "obsr-mcp-failing";
 // The test compiler emits its errors immediately before the RPM failure
 // summary. Two Valkey pages covered only 4.6 KiB in the Kind fixture, even
@@ -156,7 +157,15 @@ fn finish(errors: &[String]) -> Result<()> {
 }
 
 async fn prepare(tools: &Tools<'_>, project: &str) -> Result<()> {
-    create_project(tools, project, &required_env("OBSR_MCP_RPM_BASE")?, None).await?;
+    create_project(
+        tools,
+        project,
+        &required_env("OBSR_MCP_RPM_BASE")?,
+        "kvm",
+        "qa-kvm",
+        None,
+    )
+    .await?;
     let mut errors = Vec::new();
     for (name, dependency, build, constrained) in [
         (
@@ -207,15 +216,14 @@ async fn prepare_backlog(
             }),
         )
         .await?;
-    // _constraints are opaque on this baseline (the B12 scenario explicitly
-    // tests that). A KVM-only package instead has no eligible Kind podman worker.
+    // KVM is staffed; the explicit unstaffed pool is the only matcher veto.
     let restricted = tools
         .call(
             "obsr_resource_write",
             json!({
                 "action": "put_package_resource_policy", "project": project, "package": package,
                 "if_match": string(&policy, "/structuredContent/revision")?,
-                "body": json!({"isolation_policy": "kvm"}).to_string()
+                "body": json!({"isolation_policy": "kvm", "worker_pool": UNSTAFFED_POOL}).to_string()
             }),
         )
         .await?;
@@ -223,8 +231,12 @@ async fn prepare_backlog(
         restricted
             .pointer("/structuredContent/data/effective/isolation_policy")
             .and_then(Value::as_str)
-            == Some("kvm"),
-        "MCP backlog policy did not select the unstaffed KVM isolation mode"
+            == Some("kvm")
+            && restricted
+                .pointer("/structuredContent/data/effective/worker_pool")
+                .and_then(Value::as_str)
+                == Some(UNSTAFFED_POOL),
+        "MCP backlog policy did not select the unstaffed KVM pool"
     );
     commit(tools, project, package, files).await
 }
@@ -369,7 +381,7 @@ async fn backlog(tools: &Tools<'_>, project: &str, proofs: &mut Vec<Proof>) -> R
         .context("dispatcher queue does not contain the unsatisfiable backlog fixture")?;
     ensure!(
         job["state"] == "scheduled" && job["worker_id"].is_null(),
-        "constraint fixture was unexpectedly assigned to a worker"
+        "unstaffed pool fixture was unexpectedly assigned to a worker"
     );
     proofs.push(proof(
         &queue_reply,

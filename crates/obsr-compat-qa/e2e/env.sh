@@ -10,6 +10,8 @@ state=$repo/deploy/kind/.state
 work=${OBSR_E2E_WORK:-$repo/target/compat/e2e}
 engine=${KIND_EXPERIMENTAL_PROVIDER:-docker}
 domain=${OBSR_DEV_DOMAIN:-obsr.localhost}
+# shellcheck source=../scripts/kind-native-kvm.sh
+source "$here/../scripts/kind-native-kvm.sh"
 
 fetch() {
     local url=$1 hash=$2 out=$3
@@ -42,6 +44,9 @@ images() {
 
 up() {
     local clusters result=0 id
+    if [[ ${OBSR_E2E_EXPECT_KVM:-1} == 1 ]]; then
+        kind_kvm_host
+    fi
     clusters=$(kind get clusters)
     if [[ -e $state ]] || grep -Fxq obsr-dev <<<"$clusters"; then
         printf '%s\n' 'Refusing to reuse an existing obsr-dev cluster or kind state.' >&2
@@ -106,21 +111,6 @@ kind_login() {
     esac
 }
 
-allow_containers() {
-    local api=$1 kind_domain
-    shift
-    if ! owned_cluster || [[ ! -s $state/kubeconfig || ! -s $state/domain ]]; then
-        printf '%s\n' 'Refusing to change policy outside an e2e-owned kind cluster.' >&2
-        return 1
-    fi
-    kind_domain=$(<"$state/domain")
-    if [[ $api != "https://api.$kind_domain:8443" ]]; then
-        printf '%s\n' 'The e2e API does not match the managed kind cluster.' >&2
-        return 1
-    fi
-    "$kind_script" allow-containers "$@"
-}
-
 p2_source_url() {
     sed -n 's/^Source0: //p' "$here/../scenarios/p2-source/data/services/chain.spec"
 }
@@ -137,19 +127,36 @@ p2_trigger_key() {
 deploy() {
     owned_cluster || { printf '%s\n' 'Not an e2e-owned cluster.' >&2; return 1; }
     export KUBECONFIG=$state/kubeconfig
+    local nodes
+    nodes=$(kubectl get nodes -l obsr.dev/worker=true \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+    local -a worker_nodes=(obsr-dev-control-plane)
+    while IFS= read -r node; do
+        if [[ -n $node && $node != obsr-dev-control-plane ]]; then
+            worker_nodes+=("$node")
+        fi
+    done <<<"$nodes"
+    kind_kvm_nodes "$engine" "${worker_nodes[@]}"
     local -a p2_args=()
-    local -a sizing_args=() sizing_worker=()
+    local -a sizing_args=()
+    local -a worker_args=(
+        --set-string "worker.config.worker.pool=${OBSR_E2E_KVM_POOL:-qa-kvm}"
+        --set "worker.config.worker.slots=${OBSR_E2E_KVM_SLOTS:-1}"
+    )
     local -a local_images=(obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-publisher:smoke)
     local p2_url registry='' image
     if [[ ${OBSR_E2E_SIZING:-0} == 1 ]]; then
         [[ -z ${OBSR_E2E_P2_RUNNER_VALUES:-} ]] || return 1
         sizing_args=(-f "$here/values-sizing.yaml")
-        sizing_worker=(
+        worker_args=(
             --set-string worker.config.worker.pool=qa-sizing
             --set worker.config.worker.slots=1 --set worker.config.worker.jobs=1
             --set worker.config.capacity.cpu_millis=2000
-            --set worker.config.capacity.memory=1536
-            --set worker.config.capacity.disk=2048
+            --set worker.config.capacity.memory=2048
+            --set worker.config.capacity.disk=9216
+            --set worker.config.build.vm.memory=768
+            --set worker.config.build.vm.disk=640
+            --set worker.config.build.logsizelimit=16777216
             --set worker.config.cache.size=268435456
         )
     fi
@@ -200,7 +207,7 @@ deploy() {
             '{"spec":{"template":{"spec":{"containers":[{"name":"api","volumeMounts":[{"name":"e2e-trigger","mountPath":"/etc/obsr/secrets/e2e-trigger","readOnly":true}]}],"volumes":[{"name":"e2e-trigger","secret":{"secretName":"obsr-e2e-trigger-key","defaultMode":288}}]}}}}' >/dev/null
     fi
     "$kind_script" deploy-worker --set-string global.image.registry= --set-string worker.image.tag=smoke \
-        "${sizing_worker[@]}"
+        "${worker_args[@]}"
     kubectl -n obsr rollout status statefulset --timeout=300s
     kubectl -n obsr rollout status deployment --timeout=300s
     kubectl -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
@@ -222,26 +229,6 @@ sizing() {
             helm -n obsr upgrade obsr "$repo/deploy/helm/obsr" --reuse-values \
                 --set-string "dispatcher.config.dispatcher.sizing.pools.qa-sizing.mode=$value"
             kubectl -n obsr rollout status deployment/obsr-dispatcher --timeout=300s
-            ;;
-        disk-signal)
-            case $value in first|next) ;; *) return 2 ;; esac
-            kubectl -n obsr-workers exec -i ds/obsr-worker -c worker -- sh -se -- "$value" <<'SCRIPT'
-set -- "$1" /var/lib/obsr-worker/roots/*/.mount/tmp/obsr-sizing-disk-ready
-[ "$#" -eq 2 ] || exit 1
-[ -f "$2" ] && [ ! -L "$2" ] || exit 1
-slot=${2%/.mount/tmp/obsr-sizing-disk-ready}
-recipe=$(cat "$slot/.podman-recipe")
-case $recipe in _service:obsr-*:*.spec) ;; *) exit 1 ;; esac
-name=build_$(printf '%s' "$recipe" | tr : -)
-pid=$(nsenter --mount="$slot/.podman-mount-ns" --cgroup="$slot/.podman-cgroup-ns" \
-    -- podman inspect --format '{{.State.Pid}}' "$name")
-case $pid in ''|0|*[!0-9]*) exit 1 ;; esac
-# obs-build can remount /dev/shm without the engine's configured size. Put
-# the probe's private tmpfs in the build container's own mount namespace.
-nsenter --target "$pid" --mount --root -- /usr/bin/mount -t tmpfs \
-    -o size=64M,mode=1777,nodev,nosuid,noexec obsr-sizing /tmp/obsr-sizing-volume
-mv -- "$2" "${2%ready}$1"
-SCRIPT
             ;;
         old-worker) bash "$here/sizing-protocol.sh" switch old-worker ;;
         restore-worker) bash "$here/sizing-protocol.sh" restore old-worker ;;
@@ -279,7 +266,6 @@ collect() {
 
 case ${1:-} in
     admin-login|writer-login|reader-login) kind_login "$2" "$1" ;;
-    allow-containers) shift; allow_containers "$@" ;;
     sizing) shift; sizing "$@" ;;
     sizing-protocol-switch) sizing "$2" old-worker ;;
     tools|images|up|deploy) "$1" ;;
@@ -293,5 +279,5 @@ case ${1:-} in
             printf '%s\n' 'No e2e-owned cluster to remove.' >&2
         fi
         ;;
-    *) printf 'Usage: %s {tools|images|up|deploy|allow-containers API PROJECT...|p2-source-url|collect [DIR]|down}\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s {tools|images|up|deploy|p2-source-url|collect [DIR]|down}\n' "$0" >&2; exit 2 ;;
 esac

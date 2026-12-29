@@ -3,5 +3,7 @@
       - |
         kind: JoinConfiguration
         nodeRegistration:
+          kubeletExtraArgs:
+            - {name: node-labels, value: "obsr.dev/worker=true"}
           taints:
             - {key: obsr.dev/worker, value: "true", effect: NoSchedule}
