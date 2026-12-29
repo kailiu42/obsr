@@ -42,6 +42,52 @@ fn get(target: &str, data: impl AsRef<[u8]>) -> ScriptedStep {
     ScriptedStep::new("GET", target, 200, data)
 }
 
+#[tokio::test]
+async fn meta_flag_xml_round_trips_without_rewriting_unrelated_fields() {
+    for (kind, target, path, xml) in [
+        (
+            "prj",
+            "P",
+            "/source/P/_meta",
+            r#"<?xml version='1.0'?><project name='P' extra='x'><person userid='alice' role='maintainer'/><check><disable arch='A'/><enable/></check><!-- keep --><future /></project>"#,
+        ),
+        (
+            "pkg",
+            "P/K",
+            "/source/P/K/_meta",
+            r#"<package project='P' name='K'><check><enable repository='R'/><disable/></check><group groupid='team' role='maintainer'/><future value='&amp;' /></package>"#,
+        ),
+    ] {
+        let server = ScriptedServer::start([
+            get(path, xml),
+            ScriptedStep::new("PUT", path, 200, "").with_body(xml, false),
+        ])
+        .await;
+        let (cwd, mut command) = osc(&server.uri());
+        let output = command
+            .args(["meta", kind, target])
+            .output()
+            .await
+            .expect("read metadata");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, xml.as_bytes());
+        std::fs::write(cwd.path().join("metadata.xml"), &output.stdout).expect("save raw metadata");
+        let (_cwd, mut command) = osc(&server.uri());
+        check(
+            command
+                .args(["meta", kind, target, "-F"])
+                .arg(cwd.path().join("metadata.xml"))
+                .output()
+                .await
+                .expect("upload metadata"),
+            0,
+            b"Sending meta data...\nDone.\n",
+            b"",
+        );
+        server.verify().expect("raw metadata round trip");
+    }
+}
+
 // Requests and output captured with osc 5471c710 against a local HTTP server.
 #[tokio::test]
 async fn long_list_aliases_select_the_same_expansion_as_python_osc() {

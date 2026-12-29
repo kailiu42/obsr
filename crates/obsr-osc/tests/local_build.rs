@@ -89,15 +89,38 @@ fn assert_exit(output: &Output, code: i32) {
     );
 }
 
+#[tokio::test]
+async fn recipe_check_overrides_conflict_before_any_api_call() -> Result<()> {
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server)?;
+    for options in [["--check", "--nocheck"], ["--nocheck", "--check"]] {
+        let output = command(&dir, &["build"]).args(options).output().await?;
+        assert_exit(&output, 2);
+        let error = String::from_utf8(output.stderr)?;
+        assert!(
+            error.contains("--check")
+                && error.contains("--nocheck")
+                && error.contains("cannot be used with"),
+            "{error}"
+        );
+    }
+    server
+        .verify()
+        .expect("clap conflict must precede API calls");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn legacy_options_report_how_to_migrate() -> Result<()> {
     let server = ScriptedServer::start([]).await;
     let dir = setup(&server)?;
     for action in ["build", "chroot"] {
-        let output = command(&dir, &[action, "--engine", "legacy", "standard", "x86_64"])
-            .output()
-            .await?;
+        let mut cmd = command(&dir, &[action, "--engine", "legacy", "standard", "x86_64"]);
+        if action == "build" {
+            cmd.arg("--nocheck");
+        }
+        let output = cmd.output().await?;
         let error = String::from_utf8(output.stderr)?;
         assert!(!output.status.success());
         assert!(
@@ -218,8 +241,8 @@ async fn explicit_kvm_rejects_each_legacy_override_even_when_empty() -> Result<(
 async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Result<()> {
     for (options, policy, backend) in [
         (&[][..], "any", "podman"),
-        (&["--engine", "auto"][..], "any", "podman"),
-        (&["--engine", "native"][..], "any", "podman"),
+        (&["--engine", "auto", "--check"][..], "any", "podman"),
+        (&["--engine", "native", "--nocheck"][..], "any", "podman"),
         (&["--backend", "podman"][..], "any", "podman"),
         (&[][..], "vm", "kvm"),
         (&["--backend", "kvm"][..], "any", "kvm"),
@@ -351,6 +374,17 @@ async fn kvm_chroot_rejects_invalid_options_before_entry() -> Result<()> {
     assert!(error.contains("--clean"), "{error}");
     assert!(error.contains("existing"), "{error}");
     check_unchanged()?;
+
+    for flag in ["--check", "--nocheck"] {
+        let output = chroot().arg(flag).output().await?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(
+            error.contains("existing") && error.contains(flag),
+            "{error}"
+        );
+        check_unchanged()?;
+    }
 
     server.verify().expect("chroot must not send a request");
     Ok(())

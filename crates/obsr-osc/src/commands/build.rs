@@ -83,6 +83,12 @@ pub(crate) struct Args {
     /// Use cached build metadata and dependencies without contacting the API.
     #[arg(long)]
     offline: bool,
+    /// Enable recipe checks for this local build only.
+    #[arg(long, conflicts_with = "nocheck")]
+    check: bool,
+    /// Disable recipe checks for this local build only.
+    #[arg(long)]
+    nocheck: bool,
     /// Skip RPM signature verification (does not disable TLS or checksums).
     #[arg(long)]
     no_verify: bool,
@@ -463,16 +469,29 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         flavor,
     })
     .await;
-    let (inputs, boot_lock) = if offline_kvm {
+    let (inputs, boot_lock, snapshot_checks) = if offline_kvm {
         resolved.with_context(kvm_refresh)?
     } else {
         resolved?
     };
     use obsr_builder::local::LocalRun;
 
+    let override_checks = if args.check {
+        Some(true)
+    } else if args.nocheck {
+        Some(false)
+    } else {
+        None
+    };
     let (mut runtime, run, staging) = match podman {
         Some(runtime) => {
-            let run = LocalRun::new(inputs, runtime.profile(), runtime.budget())?;
+            let run = LocalRun::new_with_checks(
+                inputs,
+                runtime.profile(),
+                runtime.budget(),
+                snapshot_checks,
+                override_checks,
+            )?;
             (runtime, run, None)
         }
         None => {
@@ -481,12 +500,14 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                 root.parent().context("missing build root parent")?,
             )?;
             let selected = run_local(context, move |cancel| {
-                let (run, plan) = LocalRun::new_kvm(
+                let (run, plan) = LocalRun::new_kvm_with_checks(
                     inputs,
                     session::kvm_budget(),
                     staging.path(),
                     cancel,
                     EMBEDDED_AGENT,
+                    snapshot_checks,
+                    override_checks,
                 )
                 .context("select the frozen project KVM boot inputs")?;
                 Ok((plan, run, staging))
@@ -529,6 +550,14 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         key: key.clone(),
         verify_signatures: verify,
     };
+    let source = match (override_checks, snapshot_checks) {
+        (Some(_), _) => "override",
+        (None, None) => "default",
+        (None, Some(_)) if args.offline => "offline lock",
+        (None, Some(_)) => "online buildinfo",
+    };
+    let effective_checks = override_checks.or(snapshot_checks).unwrap_or(true);
+    eprintln!("Recipe checks: {effective_checks} ({source})");
     run_local(context, move |cancel| {
         let _lock = lock;
         let _staging = staging;
@@ -651,8 +680,8 @@ async fn enter_native(
     let entry = NativeEntry::open(&path)?
         .context("no registered native root; build this target before entering its root")?;
     ensure!(
-        !args.clean && position.recipe.is_none() && !args.no_verify,
-        "native chroot enters an existing root; omit --clean, --no-verify and BUILD_DESCR"
+        !args.clean && position.recipe.is_none() && !args.no_verify && !args.check && !args.nocheck,
+        "native chroot enters an existing root; omit --clean, --no-verify, --check, --nocheck and BUILD_DESCR"
     );
     let (root, lock) = lock_root(explicit.as_deref().unwrap_or(&entry.root), cwd, true)?;
     let entry = NativeEntry::open(&root.join(NATIVE_ENTRY))?
