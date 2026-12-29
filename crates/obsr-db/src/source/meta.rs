@@ -310,14 +310,6 @@ async fn replace_repositories(
         }
         _ => error.into(),
     })?;
-    sqlx::query!(
-        "DELETE FROM repository_architectures arch USING repositories repo
-         WHERE arch.repository_id = repo.id AND repo.project_id = $1",
-        project_id,
-    )
-    .execute(&mut **tx)
-    .await?;
-
     for (repository, id) in repositories.iter().zip(retained_ids) {
         for kind in [RepositoryPathKind::Path, RepositoryPathKind::HostSystem] {
             for (position, path) in repository
@@ -341,22 +333,53 @@ async fn replace_repositories(
                 release_targets::insert(tx, id, position, target_id, target).await?;
             }
         }
-        for (position, arch) in repository.architectures.iter().enumerate() {
-            sqlx::query!(
-                "INSERT INTO repository_architectures (repository_id, arch, position)
-                 VALUES ($1, $2, $3)",
-                id,
-                arch.as_str(),
-                i32::try_from(position)?,
-            )
-            .execute(&mut **tx)
-            .await
-            .map_err(|error| match constraint(&error) {
-                Some("repository_architectures_arch_fk") => MetaError::UnknownArch(arch.clone()),
-                Some("repository_architectures_pkey") => MetaError::DuplicateArch,
-                _ => error.into(),
-            })?;
+        replace_architectures(tx, id, &repository.architectures).await?;
+    }
+    Ok(())
+}
+
+async fn replace_architectures(
+    tx: &mut PgTransaction<'_>,
+    repository_id: i64,
+    architectures: &[Arch],
+) -> Result<(), MetaError> {
+    let mut seen = HashSet::with_capacity(architectures.len());
+    let mut names = Vec::with_capacity(architectures.len());
+    for name in architectures.iter().map(Arch::as_str) {
+        if !seen.insert(name) {
+            return Err(MetaError::DuplicateArch);
         }
+        names.push(name);
+    }
+    // Preserve retained parent rows: a cascade should only invalidate baselines
+    // for architectures actually removed. Positions are checked at statement end,
+    // allowing a retained architecture to take a removed or reordered one's position.
+    let unknown: Option<String> = sqlx::query_scalar(
+        "WITH desired AS MATERIALIZED (
+             SELECT arch, (position - 1)::integer AS position
+             FROM unnest($2::text[]) WITH ORDINALITY AS input(arch, position)
+         ), unknown AS MATERIALIZED (
+             SELECT d.arch FROM desired d
+             WHERE NOT EXISTS (SELECT FROM architectures a WHERE a.name = d.arch)
+             ORDER BY d.position LIMIT 1
+         ), removed AS (
+             DELETE FROM repository_architectures
+             WHERE repository_id = $1 AND NOT (arch = ANY($2))
+               AND NOT EXISTS (SELECT FROM unknown)
+         ), saved AS (
+             INSERT INTO repository_architectures (repository_id, arch, position)
+             SELECT $1, arch, position FROM desired WHERE NOT EXISTS (SELECT FROM unknown)
+             ON CONFLICT (repository_id, arch) DO UPDATE SET position = EXCLUDED.position
+             WHERE repository_architectures.position <> EXCLUDED.position
+         )
+         SELECT arch FROM unknown",
+    )
+    .bind(repository_id)
+    .bind(&names)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(name) = unknown {
+        return Err(MetaError::UnknownArch(name.parse()?));
     }
     Ok(())
 }

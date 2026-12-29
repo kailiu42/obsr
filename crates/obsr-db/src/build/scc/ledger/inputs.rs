@@ -2,12 +2,12 @@ use obsr_model::{
     scc::{ArtifactRef, ViewRevision},
     types::{JobId, MultibuildName},
 };
-use sqlx::{PgConnection, PgTransaction, types::Json};
+use sqlx::{Acquire, PgConnection, PgTransaction, types::Json};
 
 use super::{Guard, guarded_run};
 use crate::build::{
     SchedulerEpoch, Target,
-    jobs::JobLease,
+    jobs::{JobLease, NewBuildJob, PgBuildJobs},
     lock_repository_writer,
     scc::{
         SccError, lock_target, require_read_committed,
@@ -24,46 +24,60 @@ pub struct JobInputs {
     pub input_view: Option<(ViewRevision, ViewPinId)>,
 }
 
+/// Schedules an ordinary package job bound to an immutable stable-only input manifest.
+///
+/// The caller prepares and verifies the manifest contents; this API validates only
+/// the artifact reference. The job, source owner and exact inputs are saved atomically
+/// in the caller's transaction without reserving a convergence slot. The scheduler
+/// fence and repository writer lock are held until the caller commits.
+///
+/// # Errors
+///
+/// Requires READ COMMITTED. Rejects a stale scheduler or inactive target, invalid
+/// job data, an invalid producer or artifact reference, and database failures.
+pub async fn create_with_stable_inputs(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    job: NewBuildJob<'_>,
+    producer_id: i64,
+    stable_manifest: &ArtifactRef,
+) -> Result<JobId, SccError> {
+    let mut tx = tx.begin().await?;
+    require_read_committed(&mut tx).await?;
+    lock_target(&mut tx, epoch, job.target).await?;
+    let id = PgBuildJobs
+        .create_with_producer(&mut tx, epoch, job, producer_id)
+        .await?;
+    record_actual_inputs(&mut tx, id, stable_manifest).await?;
+    sqlx::query("UPDATE build_jobs SET stable_inputs_bound = true WHERE id = $1")
+        .bind(id.get())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
 /// Resolves inputs for an already-authorized worker binary download.
 ///
 /// The caller must first verify the worker capability and its read grant for
 /// the requested artifact. `target` identifies the job's target, not
 /// necessarily the repository being read.
 ///
-/// `None` permits reading the public repository view for a persisted ordinary
-/// package job, even after settlement. `Some` requires reading the exact
-/// bounded inputs, even if they have no pinned view. Follow [`inputs_for_lease`]
+/// `None` permits reading the public repository view for a persisted legacy
+/// package job, even after settlement. `Some` requires reading the exact fixed
+/// or bounded inputs, even if they have no pinned view. Follow [`inputs_for_lease`]
 /// for the transaction and reader pin lifecycle.
 ///
 /// # Errors
 ///
 /// Requires READ COMMITTED. Returns stale for an unknown or mismatched job or
-/// a bounded job without a valid live assignment and input snapshot.
+/// a fixed or bounded job without a valid live assignment and input snapshot.
 pub async fn inputs_for_worker_download(
     tx: &mut PgTransaction<'_>,
     target: &Target,
     lease: JobLease,
 ) -> Result<Option<JobInputs>, SccError> {
-    require_read_committed(tx).await?;
-    lock_repository_writer(tx, target).await?;
-    let bounded: bool = sqlx::query_scalar(
-        "SELECT scc_generation IS NOT NULL FROM build_jobs
-         WHERE id = $1 AND repository_id = $2 AND arch = $3 AND kind = 'package'
-         FOR SHARE",
-    )
-    .bind(lease.job.id.get())
-    .bind(target.repository_id)
-    .bind(target.arch.as_str())
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(SccError::Stale)?;
-    if !bounded {
-        return Ok(None);
-    }
-    locked_inputs_for_lease(tx, target, lease)
-        .await?
-        .map(Some)
-        .ok_or(SccError::Stale)
+    job_inputs(tx, target, lease, true).await
 }
 
 /// Resolves private inputs from a live assignment, not a caller-chosen view or generation.
@@ -79,53 +93,67 @@ pub async fn inputs_for_worker_download(
 /// Requires READ COMMITTED so the generation check sees writes committed before
 /// the repository lock was acquired. Returns stale unless the exact live
 /// assignment is found, and for a bounded assignment whose run is no longer
-/// active or whose slot was retired. Only a live ordinary package job returns
+/// active or whose slot was retired. Only a live legacy package job returns
 /// `None`.
 pub async fn inputs_for_lease(
     tx: &mut PgTransaction<'_>,
     target: &Target,
     lease: JobLease,
 ) -> Result<Option<JobInputs>, SccError> {
-    require_read_committed(tx).await?;
-    lock_repository_writer(tx, target).await?;
-    locked_inputs_for_lease(tx, target, lease).await
+    job_inputs(tx, target, lease, false).await
 }
 
-// The caller must hold the repository writer lock in a READ COMMITTED transaction.
-async fn locked_inputs_for_lease(
+async fn job_inputs(
     tx: &mut PgTransaction<'_>,
     target: &Target,
     lease: JobLease,
+    allow_unleased_legacy: bool,
 ) -> Result<Option<JobInputs>, SccError> {
-    let id = lease.job.id.get();
-    let attempt = i32::try_from(lease.job.attempt.get()).map_err(|_| SccError::InvalidInput)?;
-    let lease_id = i64::try_from(lease.lease_id.get()).map_err(|_| SccError::InvalidInput)?;
-    let (generation, actual, input): (Option<i64>, Option<Json<ArtifactRef>>, Option<i64>) =
+    require_read_committed(tx).await?;
+    lock_repository_writer(tx, target).await?;
+    // Unrepresentable credentials cannot match a live assignment, but do not
+    // disqualify a persisted legacy job from the worker download path.
+    let attempt = i32::try_from(lease.job.attempt.get()).ok();
+    let lease_id = i64::try_from(lease.lease_id.get()).ok();
+    let invalid_lease = attempt.is_none() || lease_id.is_none();
+    if !allow_unleased_legacy && invalid_lease {
+        return Err(SccError::InvalidInput);
+    }
+    // Check expiry after taking the job lock: the lease can expire while waiting.
+    let (restricted, live, actual, input): (bool, bool, Option<Json<ArtifactRef>>, Option<i64>) =
         sqlx::query_as(
             "WITH locked AS MATERIALIZED (
-                SELECT id, scc_generation, lease_expires_at FROM build_jobs
-                WHERE id = $1 AND attempt = $2 AND lease_id = $3
-                  AND repository_id = $4 AND arch = $5 AND kind = 'package'
-                  AND state IN ('dispatched', 'building') AND cancel_mode IS NULL
+                SELECT id, scc_generation, stable_inputs_bound, attempt, lease_id,
+                       state, cancel_mode, lease_expires_at
+                FROM build_jobs
+                WHERE id = $1 AND repository_id = $4 AND arch = $5 AND kind = 'package'
                 FOR SHARE
+             ), assignment AS MATERIALIZED (
+                SELECT id, scc_generation, stable_inputs_bound,
+                       COALESCE(attempt = $2 AND lease_id = $3 AND cancel_mode IS NULL
+                           AND state IN ('dispatched', 'building')
+                           AND lease_expires_at > clock_timestamp(), false) AS live
+                FROM locked
              )
-             SELECT j.scc_generation, input.actual_ref, input.input_view FROM locked j
+             SELECT j.scc_generation IS NOT NULL OR j.stable_inputs_bound,
+                    j.live, actual.actual_ref, bounded.input_view
+             FROM assignment j
              LEFT JOIN LATERAL (
-                SELECT i.actual_ref, s.input_view FROM scc_slot s
+                SELECT s.job_id, s.input_view FROM scc_slot s
                 JOIN scc_member m USING (repository_id, arch, generation, member)
                 JOIN scc_run r ON r.id = m.run_id
                 JOIN scc_generation g ON g.id = s.generation
                 JOIN repositories repo ON repo.id = s.repository_id
                 JOIN projects p ON p.id = repo.project_id AND p.deleted_at IS NULL
                 LEFT JOIN scc_project_policy policy ON policy.project_id = p.id
-                JOIN scc_job_input i ON i.job_id = s.job_id
-                WHERE s.job_id = j.id AND s.generation = j.scc_generation
+                WHERE j.live AND s.job_id = j.id AND s.generation = j.scc_generation
                   AND s.repository_id = $4 AND s.arch = $5 AND r.state = 'running'
                   AND coalesce(policy.effective_revision, 0) = g.effective_policy_revision
-             ) input ON true
-             WHERE j.lease_expires_at > clock_timestamp()",
+             ) bounded ON true
+             LEFT JOIN scc_job_input actual ON actual.job_id = j.id AND j.live
+                AND (j.stable_inputs_bound OR bounded.job_id IS NOT NULL)",
         )
-        .bind(id)
+        .bind(lease.job.id.get())
         .bind(attempt)
         .bind(lease_id)
         .bind(target.repository_id)
@@ -133,7 +161,16 @@ async fn locked_inputs_for_lease(
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(SccError::Stale)?;
-    if generation.is_none() {
+    if !restricted && allow_unleased_legacy {
+        return Ok(None);
+    }
+    if invalid_lease {
+        return Err(SccError::InvalidInput);
+    }
+    if !live {
+        return Err(SccError::Stale);
+    }
+    if !restricted {
         return Ok(None);
     }
     let Json(actual) = actual.ok_or(SccError::Stale)?;
@@ -199,7 +236,7 @@ pub async fn actual_inputs(
     .map(|reference| reference.0))
 }
 
-/// Retires snapshots for a target after their job, slot and comparison references are gone.
+/// Retires snapshots for a target after their job, slot, comparison and baseline references are gone.
 ///
 /// This releases database references only; the artifact store owns the bytes.
 ///
@@ -216,7 +253,8 @@ pub async fn collect_actual_inputs(
         "DELETE FROM scc_job_input i WHERE i.repository_id = $1 AND i.arch = $2
          AND NOT EXISTS (SELECT FROM build_jobs j WHERE j.id = i.job_id)
          AND NOT EXISTS (SELECT FROM scc_slot s WHERE s.job_id = i.job_id)
-         AND NOT EXISTS (SELECT FROM scc_suppression s WHERE s.baseline_job_id = i.job_id)",
+         AND NOT EXISTS (SELECT FROM scc_suppression s WHERE s.baseline_job_id = i.job_id)
+         AND NOT EXISTS (SELECT FROM stable_job_input_baseline b WHERE b.input_job_id = i.job_id)",
     )
     .bind(target.repository_id)
     .bind(target.arch.as_str())
