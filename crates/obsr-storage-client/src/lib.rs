@@ -24,6 +24,7 @@ pub use client::{
     ClientError, HttpError, LayerUploadError, RunnerClient, ScmsyncUploadError, StorageClient,
 };
 pub use credentials::{ServiceToken, ServiceTokenError};
+pub mod scc;
 pub use routing::{
     CatalogError, CatalogFuture, ProjectPlacement, RoutingError, RoutingOptions, ShardCatalog,
     ShardRouter,

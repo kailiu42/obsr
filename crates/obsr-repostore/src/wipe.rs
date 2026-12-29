@@ -341,6 +341,7 @@ async fn begin_wipe<'a>(
         PgSuccessMeta
             .delete_many(&mut tx, target, &packages)
             .await?;
+        crate::scc::promotion::wipe(state, &mut tx, target, &packages).await?;
         return Ok(PendingWipe {
             tx,
             applied: packages,

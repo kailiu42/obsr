@@ -11,7 +11,7 @@ use rustix::fs::{self, AtFlags, Dev, Dir, FileType, Mode, OFlags, RenameFlags};
 
 use crate::{
     StoreError,
-    layout::{PACKAGE_SUCCESS_JOB, PACKAGE_SUCCESS_TRANSFER, RepoLayout},
+    layout::{PACKAGE_SUCCESS_JOB, PACKAGE_SUCCESS_TRANSFER, RepoLayout, SCC_PROMOTION_DIRECTORY},
     path::valid_component,
     volume::{
         FILE_FLAGS, check_device, dot_entry, entry_stat, entry_type, new_directory, new_file,
@@ -35,7 +35,11 @@ pub struct BuildReader {
 type TransferMarkers = Vec<(MultibuildName, Vec<u8>)>;
 
 impl PublishArea {
-    fn transfer_pending(&self, repository_id: i64, arch: &Arch) -> Result<bool, StoreError> {
+    fn package_projection_pending(
+        &self,
+        repository_id: i64,
+        arch: &Arch,
+    ) -> Result<bool, StoreError> {
         let path = RepoLayout::tmp(repository_id, arch)?;
         let device = self.0.device;
         let dir = match walk(&self.0.root, Some(path.as_str()), |parent, component| {
@@ -46,7 +50,9 @@ impl PublishArea {
             Err(error) => return Err(error),
         };
         for entry in Dir::read_from(&dir)? {
-            if entry?.file_name().to_bytes().starts_with(b"transfer-") {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name.starts_with(b"transfer-") || name == SCC_PROMOTION_DIRECTORY.as_bytes() {
                 return Ok(true);
             }
         }
@@ -69,9 +75,9 @@ impl PublishArea {
         if repository_id <= 0 {
             return Err(StoreError::InvalidPath);
         }
-        // A transfer visible to the caller armed its journal before committing.
-        // If its journal is already gone, the view was installed before this scan.
-        if self.transfer_pending(repository_id, arch)? {
+        // A transfer or promotion visible to the caller armed its journal before
+        // committing. If it is gone, the view was installed before this scan.
+        if self.package_projection_pending(repository_id, arch)? {
             return Ok(None);
         }
         let path = RepoLayout::build_arch(repository_id, arch)?;

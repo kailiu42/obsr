@@ -13,7 +13,8 @@ use obsr_db::build::transfers::{
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath};
 use obsr_model::types::{Producer, Sha256};
-use obsr_storage_client::v1::transfer::{TRANSFER_LEASE_SECONDS, TransferAttempt};
+use obsr_storage_client::v1::transfer::{PreparedView, TRANSFER_LEASE_SECONDS, TransferAttempt};
+use serde::Serialize;
 
 use crate::headers::lower_hex;
 use crate::importer::recovery::repair_target;
@@ -24,10 +25,19 @@ use super::{
     same_target, target_of,
 };
 
-pub(super) async fn prepare(
-    state: &TransferRouter,
-    request: &TransferAttempt,
-) -> Result<Vec<Receipt>> {
+#[derive(Serialize)]
+pub(super) struct Prepared {
+    pub(super) receipts: Vec<Receipt>,
+    pub(super) views: Vec<PreparedView>,
+}
+
+pub(super) async fn prepare(state: &TransferRouter, request: &TransferAttempt) -> Result<Prepared> {
+    let state = state.clone();
+    let request = request.clone();
+    tokio::spawn(async move { prepare_owned(&state, &request).await }).await?
+}
+
+async fn prepare_owned(state: &TransferRouter, request: &TransferAttempt) -> Result<Prepared> {
     // Retry the same attempt with byte-identical receipts even when the previous response was lost.
     let _operation = state
         .store
@@ -40,10 +50,12 @@ pub(super) async fn prepare(
     let stage = RepoLayout::repository_staging()?.join(&id.to_string())?;
     let result = prepare_local(state, request, transfer, &stage).await;
     // Any failed or cancelled private staging is not a journal and can be swept.
-    if result.is_err()
-        && let Err(error) = state.store.volume.remove_tree(&stage).await
-    {
-        tracing::warn!(%error, %stage, "leaving transfer staging for GC");
+    if result.is_err() {
+        if let Err(error) = super::journal::release_staging_pin(&state.store, &stage).await {
+            tracing::warn!(%error, %stage, "leaving transfer staging pin for GC");
+        } else if let Err(error) = state.store.volume.remove_tree(&stage).await {
+            tracing::warn!(%error, %stage, "leaving transfer staging for GC");
+        }
     }
     result
 }
@@ -53,9 +65,10 @@ async fn prepare_local(
     request: &TransferAttempt,
     transfer: Transfer,
     stage: &VolumePath,
-) -> Result<Vec<Receipt>> {
+) -> Result<Prepared> {
     let store = &state.store;
     let mut receipts = Vec::new();
+    let mut views = Vec::new();
     for group in transfer.plan.targets.chunk_by(same_target) {
         let target = target_of(&group[0]);
         let owner = {
@@ -71,9 +84,60 @@ async fn prepare_local(
         {
             let _import = store.import_lock(&target).lock_owned().await;
             if let Some(saved) = journal.read(&store.volume).await? {
+                let view = match journal.read_view(&store.volume).await? {
+                    Some(view) => {
+                        if view.is_some()
+                            && !super::journal::has_pin(&store.volume, journal.staged_path())
+                                .await?
+                        {
+                            let guard = crate::scc::prepare(store).await?;
+                            let saved = super::journal::save_pin(
+                                &store.volume,
+                                journal.staged_path(),
+                                guard.id(),
+                            )
+                            .await;
+                            if let Err(error) = saved {
+                                // A failed sync may still have published the marker.
+                                std::mem::forget(guard);
+                                return Err(error);
+                            }
+                            guard.persist();
+                        }
+                        view
+                    }
+                    None => {
+                        super::journal::clear_pin(store, journal.staged_path()).await?;
+                        let (view, guard) = prepare_view(
+                            store,
+                            &target,
+                            &transfer,
+                            group,
+                            journal.staged_path(),
+                            &saved,
+                        )
+                        .await?;
+                        if let Some(guard) = guard {
+                            let saved = super::journal::save_pin(
+                                &store.volume,
+                                journal.staged_path(),
+                                guard.id(),
+                            )
+                            .await;
+                            if let Err(error) = saved {
+                                std::mem::forget(guard);
+                                return Err(error);
+                            }
+                            guard.persist();
+                        }
+                        journal.save_view(&store.volume, &view).await?;
+                        view
+                    }
+                };
                 // An earlier request may have lost the result of the directory sync.
                 journal.sync(&store.volume).await?;
                 receipts.extend(saved);
+                views.extend(view);
                 continue;
             }
             repair_target(store, &target).await?;
@@ -107,6 +171,8 @@ async fn prepare_local(
         for (receipt, selections) in ready.iter_mut().zip(full) {
             receipt.full = selections;
         }
+        let (stable_view, guard) =
+            prepare_view(store, &target, &transfer, group, stage, &ready).await?;
 
         PgTransfers
             .renew(store.db.pool(), &lease(request)?, TRANSFER_LEASE_SECONDS)
@@ -115,19 +181,100 @@ async fn prepare_local(
         let stage = stage.clone();
         // Filesystem publication can finish after cancellation. Own both target locks until
         // the complete directory and its in-memory reader fence are visible together.
-        let ready = tokio::spawn(async move {
+        let (ready, stable_view) = tokio::spawn(async move {
             let _import = import;
-            journal.arm(&install, &target, &stage, &ready).await?;
-            Ok::<_, anyhow::Error>(ready)
+            if let Some(guard) = guard {
+                let saved = super::journal::save_pin(&install.volume, &stage, guard.id()).await;
+                if let Err(error) = saved {
+                    std::mem::forget(guard);
+                    return Err(error);
+                }
+                guard.persist();
+            }
+            journal
+                .arm(&install, &target, &stage, &ready, &stable_view)
+                .await?;
+            Ok::<_, anyhow::Error>((ready, stable_view))
         })
         .await??;
         receipts.extend(ready);
+        views.extend(stable_view);
     }
     ensure!(!receipts.is_empty(), Misdirected);
-    Ok(receipts)
+    Ok(Prepared { receipts, views })
 }
 
 type Replacements = Vec<(Producer, Vec<BinaryFile>)>;
+
+async fn prepare_view(
+    store: &RepostoreState,
+    target: &Target,
+    transfer: &Transfer,
+    group: &[TransferTarget],
+    stage: &VolumePath,
+    receipts: &[Receipt],
+) -> Result<(Option<PreparedView>, Option<crate::scc::PrepareGuard>)> {
+    let mut tx = store.db.pool().begin().await?;
+    let Some((expected, mut manifest)) =
+        crate::scc::promotion::stable(store, &mut tx, target).await?
+    else {
+        tx.commit().await?;
+        return Ok((None, None));
+    };
+    let guard = crate::scc::prepare(store).await?;
+    for (destination, receipt) in group.iter().zip(receipts) {
+        let mut files_by_id = HashMap::new();
+        for &position in &destination.inputs {
+            let input = &transfer.plan.inputs[position];
+            let source = Target {
+                repository_id: input.repository_id,
+                arch: input.arch.clone(),
+            };
+            for row in PgBinaries
+                .list_package(&mut tx, &source, &Producer::Package(input.producer.clone()))
+                .await?
+            {
+                files_by_id.insert(row.id, row.file);
+            }
+        }
+        let package_path = super::journal::package_view(stage, &destination.producer)?;
+        let mut files = Vec::with_capacity(receipt.files.len());
+        for output in &receipt.files {
+            let mut file = files_by_id
+                .remove(&output.binary_id)
+                .context(TransferError::Conflict)?;
+            file.filename = output.filename.clone();
+            file.sha256 = output.sha256.clone();
+            file.size = output.size;
+            let reader = store
+                .volume
+                .open_object(&package_path.join(file.filename.as_str())?)
+                .await?;
+            let reference =
+                crate::scc::store_binary(&store.volume, reader, &file.sha256, file.size).await?;
+            files.push(crate::importer::candidate::File::new(file, reference));
+        }
+        manifest.packages.insert(
+            destination.producer.clone(),
+            crate::importer::candidate::Package {
+                files,
+                metadata: None,
+                log: None,
+            },
+        );
+    }
+    tx.commit().await?;
+    let reference = crate::importer::candidate::store_view(&store.volume, &manifest).await?;
+    Ok((
+        Some(PreparedView {
+            repository_id: target.repository_id,
+            arch: target.arch.clone(),
+            expected,
+            manifest: reference,
+        }),
+        Some(guard),
+    ))
+}
 
 async fn stage_group(
     state: &TransferRouter,

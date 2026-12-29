@@ -59,12 +59,26 @@ pub const SOURCE_DIFF_PURE_PATH: &str = "/v1/source-collaboration/diff-pure";
 pub const TRANSFER_EXECUTE_PATH: &str = "/v1/transfers/{transfer_id}/execute";
 /// Instructs a destination repository shard to prepare its own receipts.
 pub const TRANSFER_PREPARE_PATH: &str = "/v1/transfers/prepare";
+/// Prepares receipts together with immutable stable-view updates.
+pub const TRANSFER_PREPARE_VIEWS_PATH: &str = "/v1/transfers/prepare-views";
 /// Reconciles a destination repository shard's committed files and views.
 pub const TRANSFER_FINALIZE_PATH: &str = "/v1/transfers/{transfer_id}/{attempt}/finalize";
 /// Opens a file pinned by the selected transfer attempt.
 pub const TRANSFER_INPUT_PATH: &str = "/v1/transfers/inputs/{binary_id}";
 /// Transfer marker for an installed package view on a repository shard.
 pub const TRANSFER_VIEW_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/_transfer";
+/// Service-only access to an immutable SCC input or repository view manifest.
+pub const SCC_MANIFEST_PATH: &str = "/v1/scc/{kind}/{sha256}";
+/// Service-only readiness probe for the SCC repository storage contract.
+pub const SCC_READINESS_PATH: &str = "/v1/scc/readiness";
+
+pub(crate) fn scc_readiness_url(base: &Url) -> Result<Url, RouteError> {
+    append(base, ["v1", "scc", "readiness"])
+}
+
+pub(crate) fn scc_manifest_url(base: &Url, kind: &str, digest: &str) -> Result<Url, RouteError> {
+    append(base, ["v1", "scc", kind, digest])
+}
 /// Asks the source shard to stage a self-contained source tree before release.
 pub const RELEASE_TREE_PATH: &str = "/v1/transfers/release-tree";
 /// Resolves the actual source chain before release authorization.
@@ -282,6 +296,10 @@ pub(crate) fn transfer_execute_url(base: &Url, id: i64) -> Result<Url, RouteErro
 
 pub(crate) fn transfer_prepare_url(base: &Url) -> Result<Url, RouteError> {
     append(base, ["v1", "transfers", "prepare"])
+}
+
+pub(crate) fn transfer_prepare_views_url(base: &Url) -> Result<Url, RouteError> {
+    append(base, ["v1", "transfers", "prepare-views"])
 }
 
 pub(crate) fn transfer_finalize_url(base: &Url, id: i64, attempt: i64) -> Result<Url, RouteError> {

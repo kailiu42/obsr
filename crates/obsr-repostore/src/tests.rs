@@ -6,6 +6,7 @@ mod meta;
 mod published;
 #[path = "../tests/repository.rs"]
 mod repository;
+mod scc;
 #[path = "../tests/signing.rs"]
 mod signing;
 mod transfer;

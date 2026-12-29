@@ -1,6 +1,7 @@
-//! Import settlement in PostgreSQL followed by replayable publication on the volume.
+//! Package result settlement: replayable ordinary publication or isolated SCC candidates.
 
 pub(crate) mod attempt_logs;
+pub(crate) mod candidate;
 mod extract;
 pub(crate) mod journal;
 pub(crate) mod recovery;
@@ -8,8 +9,12 @@ mod signed;
 pub(crate) mod yocto;
 
 use anyhow::{Context, Result};
-use obsr_db::build::jobs::{BuildImport, BuildJobRepository as _, FailureStage, PgBuildJobs};
+use obsr_db::build::jobs::{
+    BuildImport, BuildJobRepository as _, ClaimedImport, FailureStage, ImportKey, ImportOwnership,
+    PgBuildJobs,
+};
 use obsr_db::build::meta::{BuildMetaRepository as _, PgBuildMeta};
+use obsr_db::build::scc::{SccError, views};
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository as _};
 use obsr_db::build::{BuildError, Target};
 use obsr_db::yocto::results::YoctoImportPlan;
@@ -84,10 +89,13 @@ pub(crate) async fn import_package(state: &RepostoreState) -> Result<bool> {
         match import_inner(state).await {
             Err(error)
                 if attempt < MAX_SETTLEMENT_TRIES
-                    && matches!(
+                    && (matches!(
                         error.downcast_ref::<BuildError>(),
                         Some(BuildError::Conflict)
-                    ) =>
+                    ) || matches!(
+                        error.downcast_ref::<SccError>(),
+                        Some(SccError::Conflict | SccError::Build(BuildError::Conflict))
+                    )) =>
             {
                 tracing::debug!(attempt, error = %error, "retrying conflicting build import");
                 attempt += 1;
@@ -98,44 +106,62 @@ pub(crate) async fn import_package(state: &RepostoreState) -> Result<bool> {
 }
 
 struct Claim<'s> {
-    import: BuildImport,
+    key: ImportKey,
+    claimed: ClaimedImport,
     tx: PgTransaction<'s>,
     _import_guard: OwnedMutexGuard<()>,
 }
 
 async fn claim(state: &RepostoreState) -> Result<Option<Claim<'_>>> {
+    const PAGE_SIZE: u32 = 32;
+    let mut after = None;
+    let mut busy = None;
     loop {
-        let gate = state.import_claim.lock().await;
-        let mut tx = state.db.pool().begin().await?;
-        let mut jobs = PgBuildJobs
-            .claim_imports(&mut tx, state.shard.id.0, 1)
-            .await?;
-        let Some(import) = jobs.pop() else {
-            tx.rollback().await?;
-            return Ok(None);
+        let keys = {
+            let mut conn = state.db.pool().acquire().await?;
+            PgBuildJobs
+                .discover_imports(&mut conn, state.shard.id.0, after, PAGE_SIZE)
+                .await?
         };
-
-        let lock = state.import_lock(&import.target);
-        let Ok(guard) = lock.clone().try_lock_owned() else {
-            // Never wait for a publisher while holding a row lock and pool
-            // connection: publication may itself need a connection.
-            tx.rollback().await?;
-            drop(gate);
-            drop(lock.lock().await);
-            continue;
-        };
-        drop(gate);
-
-        if let Some(pending) = recovery::pending_repair(state, &import.target).await? {
-            tx.rollback().await?;
-            recovery::repair(state, &import.target, pending).await?;
-            continue;
+        let last_page = keys.len() < PAGE_SIZE as usize;
+        for key in keys {
+            after = Some(key.job.id);
+            let lock = state.import_lock(&key.target);
+            let Ok(guard) = lock.clone().try_lock_owned() else {
+                busy.get_or_insert(lock);
+                continue;
+            };
+            loop {
+                let mut tx = state.db.pool().begin().await?;
+                // The directed claim takes the DB writer before the job row lock.
+                let Some(claimed) = PgBuildJobs.claim_import(&mut tx, &key).await? else {
+                    tx.rollback().await?;
+                    break;
+                };
+                if matches!(claimed.ownership, ImportOwnership::Ordinary)
+                    && let Some(pending) = recovery::pending_repair(state, &key.target).await?
+                {
+                    // Replay uses its own writer fence and connections.
+                    tx.rollback().await?;
+                    recovery::repair(state, &key.target, pending).await?;
+                    continue;
+                }
+                return Ok(Some(Claim {
+                    key,
+                    claimed,
+                    tx,
+                    _import_guard: guard,
+                }));
+            }
         }
-        return Ok(Some(Claim {
-            import,
-            tx,
-            _import_guard: guard,
-        }));
+        if last_page {
+            let Some(lock) = busy.take() else {
+                return Ok(None);
+            };
+            // Wait without a job lock or a pool connection, then discover again.
+            drop(lock.lock().await);
+            after = None;
+        }
     }
 }
 
@@ -143,8 +169,21 @@ async fn import_inner(state: &RepostoreState) -> Result<bool> {
     let Some(claim) = claim(state).await? else {
         return Ok(false);
     };
-    if let Some(pending) = prepare(state, claim).await? {
-        pending.publish().await?;
+    match claim.claimed.ownership {
+        ImportOwnership::Ordinary => {
+            if let Some(pending) = prepare(state, claim).await? {
+                pending.publish().await?;
+            }
+        }
+        ownership => {
+            let Claim {
+                key,
+                claimed,
+                tx,
+                _import_guard,
+            } = claim;
+            candidate::settle(state, tx, &key, claimed.import, claimed.lease, ownership).await?;
+        }
     }
     Ok(true)
 }
@@ -154,12 +193,11 @@ async fn prepare<'s>(
     claim: Claim<'s>,
 ) -> Result<Option<PendingImport<'s>>> {
     let Claim {
-        mut import,
+        claimed: ClaimedImport { mut import, .. },
         mut tx,
         _import_guard,
+        ..
     } = claim;
-    // Guarded controls also take this lock before reading or mutating results.
-    crate::writer::lock_writer(&mut tx, &import.target).await?;
     let journal = Journal::new(&import)?;
     let prepared = match journal.prepare(state, &mut tx, &mut import).await {
         Ok(prepared) => prepared,
@@ -170,23 +208,25 @@ async fn prepare<'s>(
         Err(error) => return Err(error).context("preparing build result"),
     };
     let mut settlement = tx.begin().await?;
-    let (publish, delta) = match write_settlement(&mut settlement, &import, prepared).await {
-        Ok(result) => {
-            settlement.commit().await?;
-            result
-        }
-        Err(error)
-            if matches!(
-                error.downcast_ref::<BuildError>(),
-                Some(BuildError::InvalidInput)
-            ) =>
-        {
-            settlement.rollback().await?;
-            settle_invalid(state, tx, &import, &journal, error).await?;
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
+    let (publish, delta) =
+        match write_settlement(state, &mut settlement, &import, &journal, prepared).await {
+            Ok(result) => {
+                settlement.commit().await?;
+                result
+            }
+            Err(error)
+                if error.is::<InvalidResult>()
+                    || matches!(
+                        error.downcast_ref::<BuildError>(),
+                        Some(BuildError::InvalidInput)
+                    ) =>
+            {
+                settlement.rollback().await?;
+                settle_invalid(state, tx, &import, &journal, error).await?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
     Ok(Some(PendingImport {
         state,
         target: import.target,
@@ -247,29 +287,37 @@ async fn commit_for_publication(
 }
 
 async fn write_settlement(
+    state: &RepostoreState,
     tx: &mut PgTransaction<'_>,
     import: &BuildImport,
+    journal: &Journal,
     prepared: Prepared,
 ) -> Result<(Publish, Option<full::Delta>)> {
-    let delta = if prepared.publish.is_success() {
+    let Prepared {
+        publish,
+        binaries,
+        metadata,
+    } = prepared;
+    let delta = if publish.is_success() {
         full::replace_many(
             tx,
             &import.target,
             &[(
                 &Producer::from(import.package_name.clone()),
-                Some(&prepared.binaries),
+                Some(&binaries),
             )],
         )
         .await?
     } else {
         None
     };
-    if let Some(meta) = prepared.metadata {
+    let mut success = None;
+    if let Some(meta) = metadata {
         PgBuildMeta
             .put(tx, &import.target, &import.package_name, &meta)
             .await?;
-        if prepared.publish.is_success() {
-            let success = SuccessMeta {
+        if publish.is_success() {
+            let meta = SuccessMeta {
                 srcmd5: meta.srcmd5,
                 meta_md5: meta.meta_md5,
                 contents: meta.contents,
@@ -277,14 +325,44 @@ async fn write_settlement(
                 job_attempt: meta.job_attempt,
             };
             PgSuccessMeta
-                .put(tx, &import.target, &import.package_name, &success)
+                .put(tx, &import.target, &import.package_name, &meta)
                 .await?;
+            success = Some(meta);
         }
     }
     PgBuildJobs
-        .mark_imported_with_files(tx, import.job, &prepared.binaries)
+        .mark_imported_with_files(tx, import.job, &binaries)
         .await?;
-    Ok((prepared.publish, delta))
+    if let Some(meta) = success
+        && let Some((previous, mut manifest)) =
+            crate::scc::promotion::stable(state, tx, &import.target).await?
+    {
+        let pin = crate::scc::prepare(state).await?;
+        let package = candidate::package_from_staging(
+            &state.volume,
+            &journal.path,
+            &journal.staged_view()?,
+            binaries,
+            meta,
+        )
+        .await?;
+        manifest
+            .packages
+            .insert(import.package_name.clone(), package);
+        let reference = candidate::store_view(&state.volume, &manifest).await?;
+        let base = Some(previous);
+        let revision = views::create_view(
+            tx,
+            &import.target,
+            views::ViewKind::Ordinary,
+            base,
+            &reference,
+        )
+        .await?;
+        views::publish_ordinary_with_writer(tx, &import.target, base, revision).await?;
+        pin.release_in(tx).await?;
+    }
+    Ok((publish, delta))
 }
 
 async fn settle_invalid(
@@ -311,6 +389,10 @@ async fn settle_invalid(
 #[cfg(test)]
 pub(crate) async fn begin_import(state: &RepostoreState) -> Result<PendingImport<'_>> {
     let claim = claim(state).await?.context("claiming test build result")?;
+    anyhow::ensure!(
+        matches!(claim.claimed.ownership, ImportOwnership::Ordinary),
+        "test build result is not ordinary"
+    );
     prepare(state, claim)
         .await?
         .context("test build result was invalid")

@@ -14,6 +14,7 @@ mod headers;
 mod importer;
 mod published;
 mod repository;
+pub mod scc;
 #[cfg(not(feature = "testing"))]
 mod signing;
 #[cfg(feature = "testing")]
@@ -151,6 +152,7 @@ impl Repostore {
             evidence,
             pesign: settings.pesign,
             plan_cache: settings.plan_cache,
+            scc_storage: Default::default(),
             yocto_backoff: Default::default(),
             yocto_unavailable: Default::default(),
             staging_id: Default::default(),
@@ -161,12 +163,8 @@ impl Repostore {
             views: Default::default(),
             unsettled: Default::default(),
             retained: Default::default(),
-            import_claim: Default::default(),
         }));
-        state
-            .volume
-            .remove_tree(&obsr_filestore::layout::RepoLayout::repository_staging()?)
-            .await?;
+        importer::recovery::clear_staging(&state).await?;
         importer::recover(&state)
             .await
             .context("recover repository volume")?;
@@ -186,6 +184,7 @@ impl Repostore {
             .merge(cpio_view::routes())
             .merge(published::routes())
             .merge(repository::routes())
+            .merge(scc::routes())
             .merge(wipe::routes())
             .merge(worker.clone());
         if !self.external_prefix.is_empty() {
@@ -196,6 +195,7 @@ impl Repostore {
 
     /// Serves authenticated transfer preparation, input, and committed-result operations.
     pub fn transfer_router(&self, storage: StorageClient, signer: SignClient) -> Router {
+        let _ = self.state.scc_storage.set(storage.clone());
         transfer::router(self.state.clone(), storage, signer)
     }
 
@@ -258,6 +258,9 @@ impl Repostore {
                 _ = gc.tick() => {
                     if let Err(error) = importer::gc(state).await {
                         tracing::error!(?error, "repository volume maintenance failed");
+                    }
+                    if let Err(error) = scc::gc::sweep(state).await {
+                        tracing::warn!(%error, "SCC volume reclamation deferred");
                     }
                     continue;
                 }

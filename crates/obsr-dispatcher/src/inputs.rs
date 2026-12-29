@@ -1,10 +1,14 @@
-//! Resolves the source tree and exact indexed binaries for a worker attempt.
+//! Resolves the source tree and binary inputs for a worker attempt.
 
 use std::collections::{BTreeSet, HashMap};
 
 use obsr_buildrecipe::prjconf::{self, RepositoryFormat};
 use obsr_db::build::binaries::{BinaryKind, BinaryRepository, PgBinaries};
+use obsr_db::build::jobs::{
+    BuildJobRepository, BuildJobState, DispatchInputs, JobLease, PgBuildJobs,
+};
 use obsr_db::build::resolve_target;
+use obsr_db::build::scc::{SccError, ledger, roots, views};
 use obsr_db::build::workers::WorkerHello;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
@@ -14,7 +18,9 @@ use obsr_model::types::{Arch, FileName, Md5, PackageName, Producer, Prp, Prpa, S
 use obsr_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
 use obsr_proto::recipe_check::{RecipeCheckFormat, supports_ordinary};
 use obsr_proto::worker::v1::{BinaryInput, ResolveInputsResponse, SourceInput};
+use obsr_storage_client::ShardId;
 use obsr_storage_client::routes::{worker_binary_url, worker_followup_url, worker_source_url};
+use obsr_storage_client::scc::FixedInput;
 use tonic::Status;
 use url::Url;
 
@@ -54,34 +60,44 @@ pub(crate) fn buildinfo_for_session(
     Ok(info)
 }
 
-pub(crate) async fn prepare_offer(g: &Gateway, buildinfo: &mut String) -> Result<(), Status> {
+pub(crate) async fn prepare_offer(
+    g: &Gateway,
+    lease: JobLease,
+    buildinfo: &mut String,
+) -> Result<(), Status> {
+    let fixed = fixed_inputs(g, lease, None).await?;
     // The scheduler writes the prefix literally. Ordinary offers need no
     // extra XML parsing or repository lookups.
-    if !buildinfo.contains(RPM_SHA256_ANNOTATION) {
+    if fixed.is_none() && !buildinfo.contains(RPM_SHA256_ANNOTATION) {
         return Ok(());
     }
     let mut info: BuildInfo = xml::from_str(buildinfo).map_err(invalid_buildinfo)?;
-    if !info.build_dependencies.iter().any(is_pinned_rpm_dependency) {
+    let has_rpm_pins = info.build_dependencies.iter().any(is_pinned_rpm_dependency);
+    if fixed.is_none() && !has_rpm_pins {
         return Ok(());
     }
     let arch = capability::build_arch(&info)?;
     let format = repository_format(&info, arch)?;
-    if format != RepositoryFormat::Rpm {
+    if let Some(fixed) = fixed {
+        match_fixed_binaries(&info, arch, format, &fixed, |_, _, _| Ok(()))?;
+    } else if format == RepositoryFormat::Rpm {
+        let shards = shards(g).await?;
+        resolve_binary_dependencies(
+            g,
+            &shards,
+            &info,
+            arch,
+            format,
+            info.build_dependencies
+                .iter()
+                .filter(|dep| is_pinned_rpm_dependency(dep)),
+            |_, _, _| Ok(()),
+        )
+        .await?;
+    }
+    if format != RepositoryFormat::Rpm || !has_rpm_pins {
         return Ok(());
     }
-    let shards = shards(g).await?;
-    resolve_binary_dependencies(
-        g,
-        &shards,
-        &info,
-        arch,
-        format,
-        info.build_dependencies
-            .iter()
-            .filter(|dep| is_pinned_rpm_dependency(dep)),
-        |_, _, _| Ok(()),
-    )
-    .await?;
     for dep in &mut info.build_dependencies {
         if is_pinned_rpm_dependency(dep) {
             dep.annotation = None;
@@ -95,14 +111,102 @@ pub(crate) async fn prepare_offer(g: &Gateway, buildinfo: &mut String) -> Result
 
 pub(crate) async fn resolve(g: &Gateway, a: &Authorized) -> Result<ResolveInputsResponse, Status> {
     let info: BuildInfo = xml::from_str(&a.inputs.buildinfo).map_err(invalid_buildinfo)?;
+    let fixed = fixed_inputs(g, a.live_lease()?, Some(&a.inputs)).await?;
     let shards = shards(g).await?;
     let sources = if pesign::for_attempt(g, a.inputs.job).await?.is_some() {
         resolve_followup_sources(g, a, &shards).await?
     } else {
         resolve_sources(g, &shards, &info).await?
     };
-    let binaries = resolve_binaries(g, &shards, &info).await?;
+    let binaries = if let Some(fixed) = fixed {
+        let arch = capability::build_arch(&info)?;
+        let format = repository_format(&info, arch)?;
+        match_fixed_binaries(&info, arch, format, &fixed, |name, hdrmd5, record| {
+            let base = external_url(&shards, ShardKind::Repo, record.shard)?;
+            BinaryLocation {
+                base: &base,
+                target: &record.prpa,
+                producer: &record.producer,
+                filename: &record.filename,
+            }
+            .input(name, hdrmd5, &record.sha256, record.size)
+        })?
+    } else {
+        resolve_binaries(g, &shards, &info).await?
+    };
     Ok(ResolveInputsResponse { sources, binaries })
+}
+
+async fn fixed_inputs(
+    g: &Gateway,
+    lease: JobLease,
+    authorized: Option<&DispatchInputs>,
+) -> Result<Option<Vec<FixedInput>>, Status> {
+    let mut tx = g.0.db.pool().begin().await.map_err(unavailable)?;
+    let offer;
+    let dispatch = if let Some(dispatch) = authorized {
+        dispatch
+    } else {
+        offer = PgBuildJobs
+            .dispatch_inputs(&mut tx, lease.job.id)
+            .await
+            .map_err(unavailable)?
+            .filter(|inputs| {
+                inputs.job == lease.job
+                    && inputs.lease_id == Some(lease.lease_id)
+                    && matches!(
+                        inputs.state,
+                        BuildJobState::Dispatched | BuildJobState::Building
+                    )
+            })
+            .ok_or_else(stale_fixed_inputs)?;
+        &offer
+    };
+    let Some(inputs) = ledger::inputs_for_lease(&mut tx, &dispatch.target, lease)
+        .await
+        .map_err(|error| match error {
+            SccError::Stale => stale_fixed_inputs(),
+            error => unavailable(error),
+        })?
+    else {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(None);
+    };
+    let shard = ShardId(dispatch.repo_shard_id);
+    let actual_pin = roots::pin_reader(&mut tx, &inputs.actual)
+        .await
+        .map_err(unavailable)?;
+
+    // Commit the reader pin before storage I/O and release it even if the
+    // worker disconnects while the snapshot is being read.
+    let g = g.clone();
+    tokio::spawn(async move {
+        let result = async {
+            tx.commit().await.map_err(unavailable)?;
+            g.0.committer.scc_inputs(shard, &inputs.actual).await
+        }
+        .await;
+        let actual_released = roots::release_reader(g.0.db.pool(), actual_pin)
+            .await
+            .map_err(unavailable);
+        let released = async {
+            if let Some((_, pin)) = inputs.input_view {
+                let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
+                views::release_pin(&mut conn, pin)
+                    .await
+                    .map_err(unavailable)?;
+            }
+            actual_released
+        }
+        .await;
+        result.and_then(|fixed| released.map(|_| Some(fixed)))
+    })
+    .await
+    .map_err(unavailable)?
+}
+
+fn stale_fixed_inputs() -> Status {
+    Status::failed_precondition("fixed binary inputs are no longer available for this lease")
 }
 
 async fn resolve_followup_sources(
@@ -308,6 +412,66 @@ struct Repository<'info> {
     by_name: HashMap<&'info str, Vec<Candidate>>,
 }
 
+fn match_fixed_binaries<T>(
+    info: &BuildInfo,
+    arch: &Arch,
+    format: RepositoryFormat,
+    fixed: &[FixedInput],
+    mut input: impl FnMut(&str, &Md5, &FixedInput) -> Result<T, Status>,
+) -> Result<Vec<T>, Status> {
+    let mut by_name = HashMap::with_capacity(fixed.len());
+    for record in fixed {
+        if by_name.insert(record.name.as_str(), record).is_some() {
+            return Err(Status::failed_precondition(
+                "duplicate fixed binary input name",
+            ));
+        }
+    }
+    let path: Vec<_> = capability::path(info).collect();
+    let mut binaries = Vec::with_capacity(fixed.len());
+    for dep in info
+        .build_dependencies
+        .iter()
+        .filter(|dep| capability::is_binary_dependency(dep))
+    {
+        let dep = Dependency::new(dep, info, arch, format)?;
+        let missing = || {
+            Status::failed_precondition(format!(
+                "fixed binary input for '{}' is missing or does not match buildinfo",
+                dep.name,
+            ))
+        };
+        let hdrmd5 = dep.info.hdrmd5.as_ref().ok_or_else(missing)?;
+        let record = by_name.remove(dep.name).ok_or_else(missing)?;
+        if record.prpa.arch() != dep.arch
+            || !dep.repositories(&path).contains(record.prpa.prp())
+            || dep
+                .producer
+                .is_some_and(|producer| producer != record.producer.as_str())
+            || dep
+                .info
+                .binary
+                .as_ref()
+                .is_some_and(|filename| filename != &record.filename)
+            || !binary_suffix_matches(format, &record.filename)
+            || record.size == 0
+            || dep
+                .rpm_pin
+                .as_ref()
+                .is_some_and(|(_, sha256)| sha256 != &record.sha256)
+        {
+            return Err(missing());
+        }
+        // The fixed snapshot identifies the entire file by SHA-256. The
+        // worker protocol still carries the queued header pin separately.
+        binaries.push(input(dep.name, hdrmd5, record)?);
+    }
+    if !by_name.is_empty() {
+        return Err(Status::failed_precondition("unexpected fixed binary input"));
+    }
+    Ok(binaries)
+}
+
 async fn resolve_binaries(
     g: &Gateway,
     shards: &[StorageShard],
@@ -324,7 +488,15 @@ async fn resolve_binaries(
         info.build_dependencies
             .iter()
             .filter(|dep| capability::is_binary_dependency(dep)),
-        binary_input,
+        |name, repo, candidate| {
+            BinaryLocation {
+                base: &repo.external_url,
+                target: &repo.target,
+                producer: &candidate.package,
+                filename: &candidate.filename,
+            }
+            .input(name, &candidate.hdrmd5, &candidate.sha256, candidate.size)
+        },
     )
     .await
 }
@@ -478,12 +650,7 @@ async fn load_repository<'info>(
         if let BinaryKind::Package(header) = binary.file.kind
             && let Some(&name) = names.get(header.name.as_str())
             && !matches!(header.arch.as_str(), "src" | "nosrc")
-            && suffixes
-                .iter()
-                .any(|suffix| binary.file.filename.as_str().ends_with(suffix))
-            && ![".src.rpm", ".nosrc.rpm", ".patch.rpm"]
-                .iter()
-                .any(|suffix| binary.file.filename.as_str().ends_with(suffix))
+            && binary_suffix_matches(format, &binary.file.filename)
         {
             by_name.entry(name).or_default().push(Candidate {
                 package: binary.package,
@@ -506,30 +673,47 @@ async fn load_repository<'info>(
     }))
 }
 
-fn binary_input(
-    name: &str,
-    repo: &Repository<'_>,
-    candidate: &Candidate,
-) -> Result<BinaryInput, Status> {
-    let url = worker_binary_url(
-        &repo.external_url,
-        &repo.target,
-        &candidate.package,
-        &candidate.filename,
-    )
-    .map_err(unavailable)?;
-    Ok(BinaryInput {
-        project: repo.target.project().as_str().to_owned(),
-        repository: repo.target.repository().as_str().to_owned(),
-        arch: repo.target.arch().as_str().to_owned(),
-        package: candidate.package.as_str().to_owned(),
-        name: name.to_owned(),
-        filename: candidate.filename.as_str().to_owned(),
-        hdrmd5: candidate.hdrmd5.as_str().to_owned(),
-        sha256: candidate.sha256.as_str().to_owned(),
-        size: candidate.size,
-        url: url.into(),
-    })
+fn binary_suffix_matches(format: RepositoryFormat, filename: &FileName) -> bool {
+    let filename = filename.as_str();
+    format
+        .binary_suffixes()
+        .iter()
+        .any(|suffix| filename.ends_with(suffix))
+        && ![".src.rpm", ".nosrc.rpm", ".patch.rpm"]
+            .iter()
+            .any(|suffix| filename.ends_with(suffix))
+}
+
+struct BinaryLocation<'a> {
+    base: &'a Url,
+    target: &'a Prpa,
+    producer: &'a Producer,
+    filename: &'a FileName,
+}
+
+impl BinaryLocation<'_> {
+    fn input(
+        self,
+        name: &str,
+        hdrmd5: &Md5,
+        sha256: &Sha256,
+        size: u64,
+    ) -> Result<BinaryInput, Status> {
+        let url = worker_binary_url(self.base, self.target, self.producer, self.filename)
+            .map_err(unavailable)?;
+        Ok(BinaryInput {
+            project: self.target.project().as_str().to_owned(),
+            repository: self.target.repository().as_str().to_owned(),
+            arch: self.target.arch().as_str().to_owned(),
+            package: self.producer.as_str().to_owned(),
+            name: name.to_owned(),
+            filename: self.filename.as_str().to_owned(),
+            hdrmd5: hdrmd5.as_str().to_owned(),
+            sha256: sha256.as_str().to_owned(),
+            size,
+            url: url.into(),
+        })
+    }
 }
 
 pub(crate) async fn shards(g: &Gateway) -> Result<Vec<StorageShard>, Status> {
@@ -553,4 +737,142 @@ pub(crate) fn external_url(
 
 fn invalid_buildinfo<E>(_: E) -> Status {
     Status::internal("invalid job buildinfo")
+}
+
+#[cfg(test)]
+mod tests {
+    use obsr_model::scc::ArtifactRef;
+    use tonic::Code;
+
+    use super::*;
+
+    const HEADER: &str = "0123456789abcdef0123456789abcdef";
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn fixed(sha: &str) -> FixedInput {
+        FixedInput {
+            name: "binary".into(),
+            prpa: Prpa::new(
+                "Upstream".parse().expect("project"),
+                "standard".parse().expect("repository"),
+                "aarch64".parse().expect("repository architecture"),
+            ),
+            producer: "producer:flavor".parse().expect("producer"),
+            filename: "binary-1-2.noarch.rpm".parse().expect("binary filename"),
+            sha256: sha.parse().expect("binary digest"),
+            size: 17,
+            artifact: ArtifactRef {
+                key: format!("scc/objects/{sha}"),
+                sha256: sha.into(),
+                size_bytes: 17,
+            },
+            shard: 4,
+        }
+    }
+
+    fn buildinfo() -> BuildInfo {
+        xml::from_str(&format!(
+            r#"<buildinfo project="Local" repository="standard" arch="x86_64">
+                 <bdep name="binary" project="Upstream" repository="standard" repoarch="aarch64"
+                       arch="noarch" package="rpm-source" hdrmd5="{HEADER}"
+                       annotation="{RPM_SHA256_ANNOTATION}{SHA}" />
+               </buildinfo>"#
+        ))
+        .expect("queued buildinfo")
+    }
+
+    #[test]
+    fn fixed_remote_rpm_matches_its_repository_arch_and_keeps_its_original_producer() {
+        let info = buildinfo();
+        let record = fixed(SHA);
+        let inputs = match_fixed_binaries(
+            &info,
+            capability::build_arch(&info).expect("build architecture"),
+            RepositoryFormat::Rpm,
+            &[record],
+            |name, hdrmd5, record| {
+                let base = "https://origin.example/repo-shard-4/"
+                    .parse()
+                    .expect("origin shard URL");
+                BinaryLocation {
+                    base: &base,
+                    target: &record.prpa,
+                    producer: &record.producer,
+                    filename: &record.filename,
+                }
+                .input(name, hdrmd5, &record.sha256, record.size)
+            },
+        )
+        .expect("matching fixed binary");
+        let [input] = inputs.as_slice() else {
+            panic!("expected one input");
+        };
+        assert_eq!(input.arch, "aarch64");
+        assert_eq!(input.package, "producer:flavor");
+        assert_eq!(input.hdrmd5, HEADER);
+        assert_eq!(input.sha256, SHA);
+        assert_eq!(
+            input.url,
+            "https://origin.example/repo-shard-4/v1/worker/repo/Upstream/standard/aarch64/producer:flavor/binary-1-2.noarch.rpm"
+        );
+    }
+
+    #[test]
+    fn fixed_inputs_reject_missing_duplicate_or_shifted_binary() {
+        let info = buildinfo();
+        let arch = capability::build_arch(&info).expect("build architecture");
+        let check = |records: &[FixedInput]| {
+            match_fixed_binaries(
+                &info,
+                arch,
+                RepositoryFormat::Rpm,
+                records,
+                |_, _, _| Ok(()),
+            )
+            .expect_err("mismatched fixed inputs")
+            .code()
+        };
+        assert_eq!(check(&[]), Code::FailedPrecondition);
+        assert_eq!(check(&[fixed(SHA), fixed(SHA)]), Code::FailedPrecondition);
+        assert_eq!(check(&[fixed(OTHER_SHA)]), Code::FailedPrecondition);
+
+        let mut unexpected = fixed(SHA);
+        unexpected.name = "not-in-buildinfo".into();
+        assert_eq!(check(&[fixed(SHA), unexpected]), Code::FailedPrecondition);
+
+        let mut record = fixed(SHA);
+        record.prpa = "Different/standard/aarch64".parse().expect("wrong origin");
+        assert_eq!(check(&[record]), Code::FailedPrecondition);
+
+        let mut record = fixed(SHA);
+        record.prpa = Prpa::new(
+            "Upstream".parse().expect("project"),
+            "standard".parse().expect("repository"),
+            arch.clone(),
+        );
+        assert_eq!(check(&[record]), Code::FailedPrecondition);
+
+        let mut record = fixed(SHA);
+        record.filename = "binary-1-2.src.rpm".parse().expect("source filename");
+        assert_eq!(check(&[record]), Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn fixed_input_does_not_substitute_another_filename_for_the_pin() {
+        let mut info = buildinfo();
+        info.build_dependencies[0].binary =
+            Some("pinned-1-2.noarch.rpm".parse().expect("pinned filename"));
+        let result = match_fixed_binaries(
+            &info,
+            capability::build_arch(&info).expect("build architecture"),
+            RepositoryFormat::Rpm,
+            &[fixed(SHA)],
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(
+            result.expect_err("wrong filename for pin").code(),
+            Code::FailedPrecondition
+        );
+    }
 }

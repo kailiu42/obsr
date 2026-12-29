@@ -50,6 +50,31 @@ impl StorageClient {
         .await
     }
 
+    /// Prepares receipts and stable-view updates on a destination shard.
+    ///
+    /// # Errors
+    /// Returns an error for a fenced attempt, invalid contents, or transport failure.
+    pub async fn prepare_transfer_views(
+        &self,
+        shard: ShardId,
+        attempt: &TransferAttempt,
+    ) -> Result<Value, ClientError> {
+        let body = encode_json(attempt, MAX_PACKAGE_JSON_BYTES)?;
+        let response = self
+            .transfer_post(
+                ShardKind::Repository,
+                shard,
+                routes::transfer_prepare_views_url,
+                Some(body),
+            )
+            .await?;
+        decode_json(
+            expect_status(response, &[StatusCode::OK]).await?,
+            MAX_PACKAGE_JSON_BYTES,
+        )
+        .await
+    }
+
     /// Reconciles the owning shard's journal with the committed attempt.
     ///
     /// # Errors

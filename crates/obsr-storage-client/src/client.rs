@@ -88,6 +88,9 @@ pub enum ClientError {
     /// A success response did not contain the expected v1 JSON document.
     #[error("invalid storage metadata response")]
     Metadata(#[source] serde_json::Error),
+    /// An SCC manifest did not match its immutable reference.
+    #[error("invalid SCC job input manifest")]
+    InvalidSccManifest,
     /// A conditional repository mutation returned no unique, valid version ETag.
     #[error("missing or invalid repository upload version ETag")]
     InvalidRepositoryVersion,
@@ -800,6 +803,125 @@ impl StorageClient {
             )
             .await?;
         expect_status(response, &[StatusCode::OK, StatusCode::NOT_MODIFIED]).await
+    }
+
+    /// Reads the exact consumption manifest from its owning repository shard.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid, unavailable, oversized, or inconsistent manifests.
+    pub async fn scc_inputs(
+        &self,
+        shard: ShardId,
+        artifact: &obsr_model::scc::ArtifactRef,
+    ) -> Result<Vec<crate::scc::FixedInput>, ClientError> {
+        if !artifact.is_valid()
+            || artifact.key.strip_prefix("scc/inputs/") != Some(artifact.sha256.as_str())
+        {
+            return Err(ClientError::InvalidSccManifest);
+        }
+        let bytes = self
+            .scc_manifest(shard, artifact)
+            .await?
+            .ok_or(ClientError::InvalidSccManifest)?;
+        let inputs: Vec<crate::scc::FixedInput> =
+            serde_json::from_slice(&bytes).map_err(ClientError::Metadata)?;
+        if !inputs.iter().all(crate::scc::FixedInput::is_valid) {
+            return Err(ClientError::InvalidSccManifest);
+        }
+        Ok(inputs)
+    }
+
+    /// Checks that a repository shard can use the SCC storage contract.
+    ///
+    /// This is one part of capability negotiation; the caller must check the
+    /// dispatcher and publisher rollout independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the shard lacks the contract or cannot accept candidate writes.
+    pub async fn check_scc_readiness(&self, shard: ShardId) -> Result<(), ClientError> {
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Shard {
+                    kind: ShardKind::Repository,
+                    id: shard,
+                },
+                Method::GET,
+                routes::scc_readiness_url,
+                None,
+                None,
+            )
+            .await?;
+        expect_status(response, &[StatusCode::NO_CONTENT]).await?;
+        Ok(())
+    }
+
+    /// Reads and verifies an immutable SCC manifest, returning `None` on a missing local key.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid references, excessive size, and responses not matching the reference.
+    pub async fn scc_manifest(
+        &self,
+        shard: ShardId,
+        artifact: &obsr_model::scc::ArtifactRef,
+    ) -> Result<Option<Bytes>, ClientError> {
+        let kind = match artifact.key.split('/').nth(1) {
+            Some("inputs") => "inputs",
+            Some("views") => "views",
+            _ => return Err(ClientError::InvalidSccManifest),
+        };
+        if !artifact.is_valid() || artifact.key != format!("scc/{kind}/{}", artifact.sha256) {
+            return Err(ClientError::InvalidSccManifest);
+        }
+        let limit = if kind == "inputs" {
+            crate::scc::MAX_INPUT_MANIFEST_BYTES
+        } else {
+            crate::scc::MAX_VIEW_MANIFEST_BYTES
+        };
+        let size = usize::try_from(artifact.size_bytes)
+            .ok()
+            .filter(|size| *size <= limit)
+            .ok_or(ClientError::MetadataTooLarge)?;
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Shard {
+                    kind: ShardKind::Repository,
+                    id: shard,
+                },
+                Method::GET,
+                |base| routes::scc_manifest_url(base, kind, &artifact.sha256),
+                None,
+                None,
+            )
+            .await?;
+        let mut response = match expect_status(response, &[StatusCode::OK]).await {
+            Err(ClientError::Http(error))
+                if error.status() == StatusCode::NOT_FOUND
+                    && error
+                        .body()
+                        .is_some_and(|body| body.error == "scc_manifest_missing") =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
+        let mut bytes = BytesMut::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > size - bytes.len() {
+                return Err(ClientError::InvalidSccManifest);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let digest: Sha256 = artifact
+            .sha256
+            .parse()
+            .map_err(|_| ClientError::InvalidSccManifest)?;
+        if bytes.len() != size || !matches_sha256(&Sha256Hasher::digest(&bytes), &digest) {
+            return Err(ClientError::InvalidSccManifest);
+        }
+        Ok(Some(bytes.freeze()))
     }
 
     /// Opens build metadata for streaming, accepting `304` for the caller's known checksum.

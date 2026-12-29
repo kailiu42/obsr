@@ -1081,7 +1081,7 @@ impl Actor<'_> {
         let prepared = async {
             let followup =
                 pesign::prepare_offer(self.gateway, &self.profile, lease, &mut buildinfo).await?;
-            inputs::prepare_offer(self.gateway, &mut buildinfo).await?;
+            inputs::prepare_offer(self.gateway, lease, &mut buildinfo).await?;
             let info = inputs::buildinfo_for_session(&buildinfo, &self.profile)?;
             Ok::<_, Status>((followup, info))
         }

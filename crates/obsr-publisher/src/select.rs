@@ -397,7 +397,7 @@ impl PackageFence {
 
 pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Selection> {
     match capture_selection(area, db, id, CaptureMode::Normal).await {
-        Err(error) if error.is::<MissingFileProvenance>() || error.is::<TransferPending>() => {
+        Err(error) if error.is::<MissingFileProvenance>() || error.is::<ProjectionPending>() => {
             capture_selection(area, db, id, CaptureMode::WithdrawalOnly(error)).await
         }
         result => result,
@@ -410,8 +410,8 @@ enum CaptureMode {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("transfer result views are not ready for {0}/{1}")]
-struct TransferPending(i64, Arch);
+#[error("repository result projection is not ready for {0}/{1}")]
+struct ProjectionPending(i64, Arch);
 
 async fn capture_selection(
     area: &PublishArea,
@@ -984,7 +984,7 @@ async fn add_results(
         let arch = target.arch.clone();
         task::spawn_blocking(move || -> Result<_> {
             area.transferred_packages(repository_id, &arch)?
-                .ok_or(TransferPending(repository_id, arch).into())
+                .ok_or(ProjectionPending(repository_id, arch).into())
         })
         .await??
         .into_iter()
@@ -1011,7 +1011,7 @@ async fn add_results(
             })
             .transpose()?;
         if marker.is_some_and(|marker| marker.generation > stamp.generation) {
-            return Err(TransferPending(target.repository_id, target.arch.clone()).into());
+            return Err(ProjectionPending(target.repository_id, target.arch.clone()).into());
         }
         let producer = Producer::Package(package.clone());
         // Only package producers can enter selection; standalone administrator

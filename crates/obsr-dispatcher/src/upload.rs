@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use obsr_db::build::jobs::{JobAttempt, PgBuildJobs};
 use obsr_db::storage::ShardKind;
+use obsr_model::scc::ArtifactRef;
 use obsr_model::types::{
     Arch, BuildOutcome, FailureResolution, FileName, GrantRecord, LeaseId, Md5, MultibuildName,
 };
@@ -16,6 +17,7 @@ use obsr_proto::worker::v1::{
     CommitResultStatus, JobOutcome, ResultFile, yocto_unit_result,
 };
 use obsr_storage_client::routes::worker_upload_url;
+use obsr_storage_client::scc::FixedInput;
 use obsr_storage_client::v1::{
     CommitFile, CommitRequest, CommitResponse, MAX_RESULT_FILES, MAX_UPLOAD_CHUNK_BYTES,
 };
@@ -28,9 +30,20 @@ use crate::lease::model_outcome;
 use crate::matching::JobLane;
 use crate::{Gateway, healing, pesign, telemetry, unavailable};
 
-/// Submits results to the attempt's storage shard, which verifies staging and fences publication.
+/// Accesses private job artifacts and submits results to the attempt's storage shard.
 #[tonic::async_trait]
 pub trait ResultCommitter: Send + Sync {
+    /// Reads the immutable input snapshot recorded by the SCC ledger.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot cannot be read or verified, including
+    /// any inconsistent binary object references within it.
+    async fn scc_inputs(
+        &self,
+        shard: ShardId,
+        actual: &ArtifactRef,
+    ) -> Result<Vec<FixedInput>, Status>;
+
     /// Fetches verification digests for a follow-up's exact sources from private staging.
     ///
     /// # Errors
@@ -57,6 +70,26 @@ pub trait ResultCommitter: Send + Sync {
 
 #[tonic::async_trait]
 impl ResultCommitter for StorageClient {
+    async fn scc_inputs(
+        &self,
+        shard: ShardId,
+        actual: &ArtifactRef,
+    ) -> Result<Vec<FixedInput>, Status> {
+        StorageClient::scc_inputs(self, shard, actual)
+            .await
+            .map_err(|error| match error {
+                ClientError::Http(error) if error.status().as_u16() == 404 => {
+                    Status::failed_precondition("fixed binary input snapshot is missing")
+                }
+                ClientError::InvalidSccManifest
+                | ClientError::Metadata(_)
+                | ClientError::MetadataTooLarge => {
+                    Status::failed_precondition("fixed binary input snapshot is invalid")
+                }
+                error => unavailable(error),
+            })
+    }
+
     async fn followup_metadata(
         &self,
         shard: ShardId,

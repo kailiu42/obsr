@@ -43,6 +43,7 @@ pub(crate) struct RepostoreState {
     pub(crate) evidence: Option<EvidenceStore>,
     pub(crate) pesign: PesignPolicy,
     pub(crate) plan_cache: Option<PlanCache>,
+    pub(crate) scc_storage: std::sync::OnceLock<obsr_storage_client::StorageClient>,
     pub(crate) yocto_backoff: Mutex<HashMap<JobAttempt, Backoff>>,
     pub(crate) yocto_unavailable: AtomicBool,
     pub(super) staging_id: std::sync::atomic::AtomicU64,
@@ -57,7 +58,6 @@ pub(crate) struct RepostoreState {
     pub(super) unsettled: Mutex<HashSet<Target>>,
     // A scheduling hint, rebuilt from the volume on recovery.
     pub(super) retained: Mutex<HashSet<Target>>,
-    pub(crate) import_claim: AsyncMutex<()>,
 }
 
 impl RepostoreState {
