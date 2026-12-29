@@ -21,7 +21,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_builder::{
-    kvm::BootPlan,
+    kvm::{BootPlan, BootSource},
     local::{
         self, ContainerConnection, ContainerLaunch, ContainerLauncher, LocalBudget, LocalProfile,
         PtyInput, PtyIo, ReapError,
@@ -76,6 +76,29 @@ pub(super) fn announce_kvm() {
     eprintln!("KVM boots a guest controlled by the build project; use only projects you trust.");
 }
 
+pub(super) fn record_kvm_boot(plan: &BootPlan) {
+    let boot = plan.identity();
+    let BootSource::Project {
+        repository,
+        object_sha256,
+        format,
+    } = &boot.source;
+    // Use the worker's field names and format enum spelling for direct comparison.
+    eprintln!(
+        "selected native KVM boot inputs: source=project repository={repository} \
+         object={} format={} kernel={} final_initrd={} agent={} profile={} \
+         protocol_minor={} composition={}",
+        hex::encode(object_sha256),
+        format.as_str_name(),
+        hex::encode(boot.kernel_sha256),
+        hex::encode(boot.final_initrd_sha256),
+        hex::encode(boot.agent_sha256),
+        hex::encode(boot.profile_sha256),
+        boot.protocol_minor,
+        hex::encode(boot.composition_sha256),
+    );
+}
+
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
@@ -96,6 +119,7 @@ impl Runtime {
             }),
             ProfileMismatch(mismatch)
         );
+        record_kvm_boot(&plan);
         Ok(Self::Kvm(plan))
     }
 

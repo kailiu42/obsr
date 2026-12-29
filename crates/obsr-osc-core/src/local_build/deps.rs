@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -115,25 +115,45 @@ pub enum RpmSignature {
 
 impl PreparedDependency<'_> {
     /// Check the staged copy of an RPM under the original selection and trust mode.
+    /// Returns the architecture read from the verified RPM header.
     ///
     /// # Errors
     ///
     /// Returns an error for non-RPM records or when the copy fails verification.
-    pub fn verify_copy(&self, path: &Path) -> io::Result<()> {
+    pub fn verify_copy(&self, path: &Path) -> io::Result<String> {
         let signatures = match self.rpm_signature {
             RpmSignature::Verified => true,
             RpmSignature::Skipped => false,
             RpmSignature::NotApplicable => return Err(corrupt("dependency is not an RPM")),
         };
-        verify_file(
-            path,
-            true,
+        let filename = cached_filename(path)?;
+        if filename != cached_filename(&self.path)?
+            || self
+                .selection
+                .binary
+                .as_ref()
+                .is_some_and(|binary| binary.as_str() != filename)
+        {
+            return Err(corrupt(
+                "staged RPM filename does not match buildinfo selection",
+            ));
+        }
+        if !path.symlink_metadata()?.is_file() {
+            return Err(corrupt("staged RPM is not a regular file"));
+        }
+        let mut reader = BufReader::new(File::open(path)?);
+        let (has_payload_md5, main_start, main) = rpm_checksum(
+            &mut reader,
             self.selection
                 .hdrmd5
                 .as_ref()
                 .map(|md5| hex_md5(md5.as_str())),
-            signatures,
-        )
+        )?;
+        let arch = verify_rpm_identity(&mut reader, main_start, &main, self.selection, filename)?;
+        if signatures || !has_payload_md5 {
+            verify_rpm(path, signatures, !has_payload_md5)?;
+        }
+        Ok(arch)
     }
 
     /// Check a staged archive against the selected full-file digest and buildinfo.
@@ -1110,7 +1130,7 @@ fn verify_file(
         }
         return Ok(());
     }
-    let has_payload_md5 = rpm_checksum(file, checksum)?;
+    let (has_payload_md5, ..) = rpm_checksum(&mut BufReader::new(file), checksum)?;
     if verify_signatures || !has_payload_md5 {
         verify_rpm(path, verify_signatures, !has_payload_md5)?;
     }
@@ -1150,19 +1170,21 @@ fn read_words(reader: &mut impl io::Read) -> io::Result<[u32; 4]> {
     Ok(words)
 }
 
-fn rpm_checksum(file: File, expected: Option<[u8; 16]>) -> io::Result<bool> {
+fn rpm_checksum(
+    reader: &mut BufReader<File>,
+    expected: Option<[u8; 16]>,
+) -> io::Result<(bool, u64, RpmHeader)> {
     const LEAD_LEN: u64 = 96;
     const SIGTAG_MD5: u32 = 1004;
     const SIGTAG_SHA256: u32 = 273;
-    let file_len = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
+    let file_len = reader.get_ref().metadata()?.len();
     let mut magic = [0; 4];
     reader.read_exact(&mut magic)?;
     if magic != [0xed, 0xab, 0xee, 0xdb] {
         return Err(corrupt("not an RPM package"));
     }
     reader.seek(SeekFrom::Start(LEAD_LEN))?;
-    let signature = RpmHeader::read(&mut reader)?;
+    let signature = RpmHeader::read(reader)?;
     let main_start = LEAD_LEN + signature.len().next_multiple_of(8);
     // Apply RPM's signature index limit and reject impossible offsets before scanning.
     if signature.count >= 0x1_0000 || main_start + 16 > file_len {
@@ -1171,7 +1193,7 @@ fn rpm_checksum(file: File, expected: Option<[u8; 16]>) -> io::Result<bool> {
     let mut md5_offset = None;
     let mut sha256_offset = None;
     for _ in 0..signature.count {
-        let [tag, kind, offset, count] = read_words(&mut reader)?;
+        let [tag, kind, offset, count] = read_words(reader)?;
         let offset = u64::from(offset);
         match tag {
             SIGTAG_MD5 if kind == 7 && count == 16 && offset + 16 <= signature.size => {
@@ -1186,7 +1208,7 @@ fn rpm_checksum(file: File, expected: Option<[u8; 16]>) -> io::Result<bool> {
     }
     let data_start = LEAD_LEN + 16 + signature.count * 16;
     reader.seek(SeekFrom::Start(main_start))?;
-    let main = RpmHeader::read(&mut reader)?;
+    let main = RpmHeader::read(reader)?;
     if main_start + main.len() >= file_len {
         return Err(corrupt("truncated RPM header or missing payload"));
     }
@@ -1203,7 +1225,7 @@ fn rpm_checksum(file: File, expected: Option<[u8; 16]>) -> io::Result<bool> {
         if stored != <[u8; 16]>::from(md5.finalize()) {
             return Err(corrupt("RPM header or payload checksum mismatch"));
         }
-        return Ok(true);
+        return Ok((true, main_start, main));
     }
     // The backend's RPM importer (libsolv) uses the first 16 bytes of the
     // SHA-256 header digest as hdrmd5 if the legacy MD5 tag is absent.
@@ -1229,9 +1251,134 @@ fn rpm_checksum(file: File, expected: Option<[u8; 16]>) -> io::Result<bool> {
         if expected.is_some_and(|expected| expected != actual[..16]) {
             return Err(corrupt("hdrmd5 mismatch"));
         }
-        return Ok(false);
+        return Ok((false, main_start, main));
     }
     Err(corrupt("RPM has no supported header checksum"))
+}
+
+fn verify_rpm_identity(
+    reader: &mut BufReader<File>,
+    main_start: u64,
+    main: &RpmHeader,
+    selection: &BuildDependency,
+    filename: &str,
+) -> io::Result<String> {
+    const STRING: u32 = 6;
+    const INT32: u32 = 4;
+    const TAGS: [(u32, u32); 5] = [
+        (1000, STRING), // Name
+        (1001, STRING), // Version
+        (1002, STRING), // Release
+        (1003, INT32),  // Epoch
+        (1022, STRING), // Architecture
+    ];
+    // Bound both the index scan and the declared data store before following offsets.
+    if main.count > 0x000f_ffff || main.size > 0x0fff_ffff {
+        return Err(corrupt("invalid RPM main header size"));
+    }
+    let mut offsets = [None; TAGS.len()];
+    reader.seek(SeekFrom::Start(main_start + 16))?;
+    for _ in 0..main.count {
+        let [tag, kind, offset, count] = read_words(reader)?;
+        let Some(index) = TAGS.iter().position(|&(known, _)| known == tag) else {
+            continue;
+        };
+        let offset = u64::from(offset);
+        let min_size = if kind == INT32 { 4 } else { 1 };
+        if kind != TAGS[index].1
+            || count != 1
+            || offset + min_size > main.size
+            || offsets[index].replace(offset).is_some()
+        {
+            return Err(corrupt("invalid RPM identity entry"));
+        }
+    }
+
+    let store = main_start + 16 + main.count * 16;
+    let mut read_string = |offset: Option<u64>, buffer: &mut [u8]| -> io::Result<usize> {
+        let offset = offset.ok_or_else(|| corrupt("missing RPM identity entry"))?;
+        reader.seek(SeekFrom::Start(store + offset))?;
+        let limit = (main.size - offset).min(buffer.len() as u64) as usize;
+        let mut used = 0;
+        while used < limit {
+            let bytes = reader.fill_buf()?;
+            let bytes = &bytes[..bytes.len().min(limit - used)];
+            if bytes.is_empty() {
+                break;
+            }
+            let end = bytes.iter().position(|&byte| byte == 0);
+            let size = end.unwrap_or(bytes.len());
+            buffer[used..used + size].copy_from_slice(&bytes[..size]);
+            used += size;
+            if end.is_some() {
+                if used != 0 {
+                    return Ok(used);
+                }
+                break;
+            }
+            reader.consume(size);
+        }
+        Err(corrupt("invalid RPM identity string"))
+    };
+    let inferred = if selection.binary.is_none() {
+        filename
+            .strip_suffix(".rpm")
+            .and_then(|stem| stem.rsplit_once('.').map(|(_, arch)| arch))
+    } else {
+        None
+    };
+    let name = selection
+        .name
+        .as_deref()
+        .ok_or_else(|| corrupt("buildinfo RPM selection has no name"))?;
+    let mut buffer = [0; 4096];
+    for (offset, expected, mismatch) in [
+        (offsets[0], Some(name), "RPM name does not match buildinfo"),
+        (
+            offsets[1],
+            selection.version.as_deref(),
+            "RPM version does not match buildinfo",
+        ),
+        (
+            offsets[2],
+            selection
+                .release
+                .as_deref()
+                .filter(|release| !release.is_empty())
+                .or_else(|| selection.binary.is_none().then_some("0")),
+            "RPM release does not match buildinfo",
+        ),
+    ] {
+        let size = read_string(offset, &mut buffer)?;
+        if expected.is_some_and(|expected| expected.as_bytes() != &buffer[..size]) {
+            return Err(corrupt(mismatch));
+        }
+    }
+    let arch_size = read_string(offsets[4], &mut buffer)?;
+    let arch =
+        str::from_utf8(&buffer[..arch_size]).map_err(|_| corrupt("invalid RPM architecture"))?;
+    if matches!(arch, "src" | "nosrc")
+        || selection
+            .arch
+            .as_ref()
+            .map(Arch::as_str)
+            .or(inferred)
+            .is_some_and(|expected| expected != arch)
+    {
+        return Err(corrupt("RPM architecture does not match buildinfo"));
+    }
+    let epoch = if let Some(offset) = offsets[3] {
+        reader.seek(SeekFrom::Start(store + offset))?;
+        let mut epoch = [0; 4];
+        reader.read_exact(&mut epoch)?;
+        u32::from_be_bytes(epoch)
+    } else {
+        0
+    };
+    if effective_epoch(selection.epoch.as_deref()).parse::<u32>() != Ok(epoch) {
+        return Err(corrupt("RPM epoch does not match buildinfo"));
+    }
+    Ok(arch.to_owned())
 }
 
 fn verify_rpm(path: &Path, verify_signatures: bool, verify_payload: bool) -> io::Result<()> {
@@ -1316,8 +1463,25 @@ mod tests {
     }
 
     fn fake_rpm(payload: &[u8]) -> Vec<u8> {
-        let mut main = vec![0x8e, 0xad, 0xe8, 1];
-        main.extend_from_slice(&[0; 12]);
+        rpm_with_entries(&[], payload)
+    }
+
+    fn rpm_with_entries(entries: &[(u32, u32, &[u8])], payload: &[u8]) -> Vec<u8> {
+        let size = entries.iter().map(|entry| entry.2.len() as u32).sum();
+        let mut main = Vec::new();
+        for word in [0x8eade801_u32, 0, entries.len() as u32, size] {
+            main.extend_from_slice(&word.to_be_bytes());
+        }
+        let mut offset = 0;
+        for &(tag, kind, bytes) in entries {
+            for word in [tag, kind, offset, 1] {
+                main.extend_from_slice(&word.to_be_bytes());
+            }
+            offset += bytes.len() as u32;
+        }
+        for &(_, _, bytes) in entries {
+            main.extend_from_slice(bytes);
+        }
         main.extend_from_slice(payload);
         let mut rpm = vec![0; 96];
         rpm[..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
@@ -1531,12 +1695,73 @@ mod tests {
     }
 
     #[test]
+    fn staged_rpm_rejects_wrong_identity_even_with_a_valid_internal_checksum() {
+        let buildinfo = BuildDependencies::parse(
+            br#"<buildinfo><bdep name="tool" epoch="01" version="2" release="3" arch="noarch"
+                 project="Deps" repository="standard" binary="tool-2-3.noarch.rpm" vminstall="1"/>
+                 </buildinfo>"#,
+        )
+        .unwrap();
+        let selection = &buildinfo.info().build_dependencies[0];
+        let package = Package::new(selection, "x86_64", "x86_64", Kind::Rpm).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let prepared = package.prepared(
+            cache
+                .path()
+                .join("absent-cache")
+                .join("tool-2-3.noarch.rpm"),
+            RpmSignature::Skipped,
+        );
+        let staged = cache.path().join("tool-2-3.noarch.rpm");
+        let entries: [(u32, u32, &[u8]); 5] = [
+            (1000, 6, b"tool\0"),
+            (1001, 6, b"2\0"),
+            (1002, 6, b"3\0"),
+            (1003, 4, &[0, 0, 0, 1]),
+            (1022, 6, b"noarch\0"),
+        ];
+        fs::write(&staged, rpm_with_entries(&entries, b"test payload")).unwrap();
+        assert_eq!(prepared.verify_copy(&staged).unwrap(), "noarch");
+        assert_eq!(prepared.selection.vminstall, Some(true));
+        let renamed = cache.path().join("other.rpm");
+        fs::copy(&staged, &renamed).unwrap();
+        assert!(
+            prepared
+                .verify_copy(&renamed)
+                .unwrap_err()
+                .to_string()
+                .contains("filename")
+        );
+        for (index, value, field) in [
+            (0, b"wrong\0".as_slice(), "name"),
+            (1, b"9\0".as_slice(), "version"),
+            (2, b"9\0".as_slice(), "release"),
+            (3, &[0, 0, 0, 2], "epoch"),
+            (4, b"x86_64\0".as_slice(), "architecture"),
+        ] {
+            let mut wrong = entries;
+            wrong[index].2 = value;
+            fs::write(&staged, rpm_with_entries(&wrong, b"test payload")).unwrap();
+            assert!(
+                prepared
+                    .verify_copy(&staged)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(field)
+            );
+        }
+    }
+
+    #[test]
     fn supports_backend_pin_for_rpm_without_legacy_md5() {
         let cache = tempfile::tempdir().expect("dependency cache");
         let path = cache.path().join("dep.rpm");
         let (rpm, checksum) = fake_sha256_rpm(b"test payload");
         std::fs::write(&path, &rpm).expect("write package");
-        let verify = |checksum| rpm_checksum(File::open(&path).expect("open package"), checksum);
+        let verify = |checksum| {
+            let mut input = BufReader::new(File::open(&path).expect("open package"));
+            rpm_checksum(&mut input, checksum).map(|(has_payload_md5, ..)| has_payload_md5)
+        };
         assert!(!verify(Some(checksum)).expect("valid SHA-256 pin"));
         assert_eq!(
             verify(Some([0; 16]))

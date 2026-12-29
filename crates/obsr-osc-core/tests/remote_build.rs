@@ -103,7 +103,7 @@ async fn alpine_dependencies_download_as_one_batch_and_report_offline_cache_dama
               arch="x86_64" version="1.37.0" release="r24" preinstall="1"
               hdrmd5="1a14a4e11916eec2f491772273b6c820"/>
         <bdep name="busybox-binsh" project="Alpine" repository="standard" package="busybox"
-              arch="noarch" version="1.37.0" release="r24"
+              arch="noarch" version="1.37.0" release="r24" vminstall="1"
               hdrmd5="68da2315549125ed1316d027f55e8150"/>
         </buildinfo>"#,
     )
@@ -132,6 +132,7 @@ async fn alpine_dependencies_download_as_one_batch_and_report_offline_cache_dama
     assert_eq!(busybox.selection.preinstall, Some(true));
     assert_eq!(busybox.path.file_name().unwrap(), BUSYBOX);
     assert_eq!(binsh.name, "busybox-binsh");
+    assert_eq!(binsh.selection.vminstall, Some(true));
     assert_eq!(binsh.path.file_name().unwrap(), BINSH);
     let staged = dir.path().join(BINSH);
     std::fs::copy(&binsh.path, &staged).unwrap();
@@ -160,6 +161,21 @@ async fn alpine_dependencies_download_as_one_batch_and_report_offline_cache_dama
     );
     std::fs::remove_file(&busybox.path).unwrap();
     std::fs::write(&binsh.path, b"tampered").unwrap();
+    assert_eq!(
+        binsh
+            .verify_archived_copy(Kind::Alpine, &staged, "x86_64", &digest)
+            .unwrap(),
+        "noarch"
+    );
+    let renamed = dir.path().join("renamed.apk");
+    std::fs::rename(staged, &renamed).unwrap();
+    assert!(
+        binsh
+            .verify_archived_copy(Kind::Alpine, &renamed, "x86_64", &digest)
+            .unwrap_err()
+            .to_string()
+            .contains("filename")
+    );
     let error = deps
         .prepare(offline(), Kind::Alpine)
         .await
