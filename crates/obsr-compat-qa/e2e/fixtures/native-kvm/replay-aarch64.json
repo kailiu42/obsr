@@ -1,7 +1,7 @@
 {
   "version": 3,
   "capture_kind": "replay",
-  "provenance": "Synthetic aarch64 verifier replay authored for OBSR-709; no host, guest, RPM or initrd capture.",
+  "provenance": "Synthetic aarch64 controlled partial-tools replay authored for OBSR-709; no host, guest, RPM or initrd capture.",
   "arch": "aarch64",
   "modprobe_required": true,
   "tools": {

@@ -27,6 +27,7 @@ Release verification checks both architectures. Use a separate native WORK
 per architecture for pool acceptance (x86_64 or aarch64).
 Budget cases use budget_{input,memory,disk,output,files}_{within,over}.
 Use succeeded for within, failed for over, and scheduled for budget_memory_over.
+Use badhost for host_fault; it requires a first-attempt collector receipt.
 See e2e/README.md for the isolated pool, authorization and evidence requirements.
 EOF
 }
@@ -317,12 +318,46 @@ record_budget_target() {
     (set -o noclobber; printf '%s\n' "$target" >"$work/http/$label-target.txt")
 }
 
+capture_host_fault() {
+    local target=$1 receipt="$work/incoming/host-fault-attempt.json"
+    local capture="$work/http/host_fault-first-attempt.json"
+    [[ ! -e $receipt && ! -L $receipt && ! -e $capture ]] ||
+        die 'host_fault requires a fresh first-attempt receipt and capture'
+    command_build "$target" rebuild >"$work/http/host_fault-rebuild.xml"
+    local deadline=$((SECONDS + wait_seconds))
+    while (( SECONDS < deadline )); do
+        if [[ -f $receipt ]]; then
+            jq -e -s --arg target "$target" '
+                def positive_integer: type == "number" and . > 0 and floor == .;
+                length == 1 and (.[0] |
+                    .target == $target and .requeues == 1 and
+                    (.result | .outcome == "badhost" and has("boot_failure") and
+                        .boot_failure == null and (.sequence | positive_integer) and
+                        .id.attempt == 1 and (.id.job_id | positive_integer) and
+                        (.id.lease_id | positive_integer)))
+            ' "$receipt" >/dev/null || die "$target: invalid first-attempt badhost/requeue receipt"
+            cp -- "$receipt" "$capture"
+            # This snapshot can already reflect a later attempt; it is not evidence
+            # of the first attempt or of its requeue.
+            result "$target" >"$work/http/host_fault-result.xml"
+            return
+        fi
+        sleep 2
+    done
+    die "$target: timed out waiting for first-attempt badhost/requeue evidence"
+}
+
 pool_case() {
     (( $# == 3 || $# == 5 )) || die 'case requires LABEL TARGET OUTCOME [ORIGIN RPM]'
     local label=$1 target=$2 outcome=$3 required=
     shift 3
     check_target "$target"
     case $label in
+        host_fault)
+            [[ $# == 0 && $outcome == badhost ]] || die 'host_fault requires badhost and no RPM upload'
+            capture_host_fault "$target"
+            return
+            ;;
         bad_package|corrupt_initrd|missing_vsock|incomplete_handshake|early_exit)
             [[ $# == 2 && $outcome == failed ]] || die "$label requires its locked RPM and a Failed outcome"
             check_origin "$1"
@@ -335,9 +370,9 @@ pool_case() {
         budget_memory_over)
             required=scheduled ;;
         kernel_missing|missing_tool_supplier|kernel_wrong_isa|\
-        agent_bad|agent_wrong_isa|agent_protocol|host_fault|recipe_failure|oom)
+        agent_bad|agent_wrong_isa|agent_protocol|recipe_failure|oom)
             required=failed ;;
-        leap|bootstrap|all_tools|\
+        leap|bootstrap|all_tools|partial_tools|\
         recovery_kernel_missing|recovery_bad_package|recovery_corrupt_initrd|\
         recovery_missing_tool_supplier|recovery_kernel_wrong_isa|\
         recovery_agent_bad|recovery_agent_wrong_isa|recovery_agent_protocol|\
@@ -471,14 +506,16 @@ pool() {
     esac
 }
 
-case ${1:-} in
-    protocol) shift; (( $# <= 1 )) || die 'protocol takes at most REPORT_ROOT'
-        bash "$fixtures/protocol.sh" "${1:-$repo/target/compat/e2e/report/native-kvm}" ;;
-    release) shift; verify_release "$@" ;;
-    initrd-inventory) shift; initrd_inventory "$@" ;;
-    recipe) shift; recipe "$@" ;;
-    kernel-rpm) shift; kernel_rpm "$@" ;;
-    pool) shift; pool "$@" ;;
-    -h|--help) usage ;;
-    *) usage >&2; exit 2 ;;
-esac
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    case ${1:-} in
+        protocol) shift; (( $# <= 1 )) || die 'protocol takes at most REPORT_ROOT'
+            bash "$fixtures/protocol.sh" "${1:-$repo/target/compat/e2e/report/native-kvm}" ;;
+        release) shift; verify_release "$@" ;;
+        initrd-inventory) shift; initrd_inventory "$@" ;;
+        recipe) shift; recipe "$@" ;;
+        kernel-rpm) shift; kernel_rpm "$@" ;;
+        pool) shift; pool "$@" ;;
+        -h|--help) usage ;;
+        *) usage >&2; exit 2 ;;
+    esac
+fi

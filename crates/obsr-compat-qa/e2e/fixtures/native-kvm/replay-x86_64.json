@@ -3,6 +3,7 @@
   "capture_kind": "replay",
   "provenance": "Synthetic x86_64 verifier replay authored for OBSR-709; no host, guest, RPM or initrd capture.",
   "arch": "x86_64",
+  "source_url": "https://example.invalid/leap/kernel-obs-build.rpm",
   "modprobe_required": true,
   "tools": {
     "modprobe": {
