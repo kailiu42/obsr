@@ -55,19 +55,23 @@ heartbeat data from a new connection's own readiness. The persisted attempt,
 not silence on the stream, is the evidence against a new claim. XML is fetched
 from `/build/_workerstatus`, not `osc workerinfo`. An independent gRPC client
 is generated from the wire schema and stages the result log over HTTPS.
-PostgreSQL observations are read-only fixture evidence for the fencing
-boundary and leases/attempts, not a substitute for XML. The status
-oracle counts building and idle *entries* (not unique workers) and rejects any
-target idle entry in every sampled post-fence frame.
+PostgreSQL observations run through read-only `psql` on the owned primary's
+Unix socket. They corroborate the session fence and leases/attempts but do
+not replace XML. The status oracle counts building and idle *entries* (not
+unique workers) and samples from the negative fence, before the first renewal.
+Across replicas the pending probe must stay unclaimed until the replacement
+advertises positive `Ready`, then reach that replacement on its first attempt.
 
 The real-worker cases use a held RPM build to distinguish draining from a
 premature exit. They check the committed result and RPM, exit status/reason,
-and capacity behavior after process replacement. All controls, including
-worker disable via `obsr-admin worker disable` / `enable`, short-lived worker
-tokens, and the disposable slot directory fault, are scoped to the owned kind
-cluster. `OBSR_DRAIN_BASE_ARCHIVE` may
-point to an existing, verified RPM build-root archive instead of fetching the
-fixture inputs again.
+and capacity behavior after process replacement. The exit budget starts at
+the successful final report, not at release of the held build. The real
+worker and the expiry control receive short-lived tokens; ordinary wire
+probes use a distinct service account with a longer lifetime. All controls,
+including worker disable via `obsr-admin worker disable` / `enable` and the
+disposable slot directory fault, are scoped to the owned kind cluster.
+`OBSR_DRAIN_BASE_ARCHIVE` may point to an existing, verified RPM build-root
+archive instead of fetching the fixture inputs again.
 
 The launcher prints a private report directory under
 `target/compat/worker-drain/` (`OBSR_E2E_WORK` can override the parent). Keep

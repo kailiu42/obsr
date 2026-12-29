@@ -8,8 +8,10 @@ umask 077
 
 fixture_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 base=obsr-e2e:drain-base
-ttl=90
+ttl=$OBSR_DRAIN_TOKEN_TTL
+wire_ttl=600
 worker_client=obsr-worker-default
+wire_client=obsr-worker-drain-wire
 worker_namespace=obsr-workers
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -54,7 +56,7 @@ login() {
 }
 
 worker_token_response() (
-    local domain
+    local client=$1 domain
     domain=$(<"$OBSR_DRAIN_STATE/domain")
     # shellcheck source=/dev/null
     source "$OBSR_DRAIN_STATE/credentials.env"
@@ -63,17 +65,23 @@ worker_token_response() (
         curl -q --fail --silent --noproxy '*' --max-time 5 \
             --cacert "$OBSR_DRAIN_CA" --resolve "id.$domain:8443:127.0.0.1" \
             "https://id.$domain:8443/realms/obsr/protocol/openid-connect/token" \
-            --data grant_type=client_credentials --data "client_id=$worker_client" \
+            --data grant_type=client_credentials --data "client_id=$client" \
             --data-binary @- ||
         die 'owned Keycloak worker token endpoint failed'
 )
 
 prepare_idp() {
-    local realm mounted_ttl expires deadline
+    local realm mounted_ttl
     realm=$(kubectl -n obsr-deps get configmap obsr-keycloak-realm -o json |
-        jq -er --arg client "$worker_client" --arg ttl "$ttl" '
+        jq -er --arg client "$worker_client" --arg ttl "$ttl" \
+            --arg wire "$wire_client" --arg wire_ttl "$wire_ttl" '
             .data["obsr-realm.json"] | fromjson
             | select([.clients[] | select(.clientId == $client)] | length == 1)
+            | select([.users[] | select(.serviceAccountClientId == $client)] | length == 1)
+            | .clients += [.clients[] | select(.clientId == $client) | del(.id)
+                           | .clientId = $wire | .attributes["access.token.lifespan"] = $wire_ttl]
+            | .users += [.users[] | select(.serviceAccountClientId == $client) | del(.id)
+                         | .serviceAccountClientId = $wire | .username = ("service-account-" + $wire)]
             | (.clients[] | select(.clientId == $client) | .attributes["access.token.lifespan"]) = $ttl
             | tojson')
     # A new volume reference avoids the kubelet's cached version of the
@@ -92,14 +100,19 @@ prepare_idp() {
     [[ $mounted_ttl == "$ttl" ]] || die "mounted worker token lifespan is $mounted_ttl, expected $ttl seconds"
     # The public gateway may still be converging on the replacement Pod.
     # expires_in can round down a second between minting and the response.
-    deadline=$((SECONDS+20))
+    prove_worker_token_ttl "$worker_client" "$ttl" lifecycle
+    prove_worker_token_ttl "$wire_client" "$wire_ttl" wire
+}
+
+prove_worker_token_ttl() {
+    local client=$1 expected=$2 label=$3 expires deadline=$((SECONDS+20))
     while :; do
-        expires=$(worker_token_response | jq -er '.expires_in | numbers') || expires=0
-        if (( expires == ttl || expires == ttl - 1 )); then break; fi
-        (( SECONDS < deadline )) || die "worker token TTL is $expires, expected about $ttl seconds"
+        expires=$(worker_token_response "$client" | jq -er '.expires_in | numbers') || expires=0
+        if (( expires == expected || expires == expected - 1 )); then break; fi
+        (( SECONDS < deadline )) || die "$label worker token TTL is $expires, expected about $expected seconds"
         sleep 0.25
     done
-    printf '%s\n' "$expires" >"$OBSR_DRAIN_REPORT/lifecycle-worker-token-ttl-seconds"
+    printf '%s\n' "$expires" >"$OBSR_DRAIN_REPORT/$label-worker-token-ttl-seconds"
 }
 
 bootstrap() {
@@ -170,7 +183,7 @@ pod() {
             | ($p.status.containerStatuses // [] | map(select(.name == "worker")) | .[0] // {}) as $c
             | {name: $p.metadata.name, uid: $p.metadata.uid, worker: $p.spec.nodeName,
                container: $c.containerID, restarts: ($c.restartCount // 0),
-               ready: ($c.ready // false), running: ($c.state.running != null),
+               ready: ($c.ready // false), running: ($c.state.running != null), started_at: $c.state.running.startedAt,
                current_exit: $c.state.terminated, last_exit: $c.lastState.terminated}'
 }
 
@@ -215,13 +228,16 @@ esac
 SCRIPT
 }
 
-download() {
-    local path="$OBSR_DRAIN_API/build/$1/standard/x86_64/$2"
+published_rpm() {
+    local path="$OBSR_DRAIN_API/build/$1/standard/x86_64/$2" status
     local list=$OBSR_DRAIN_REPORT/lifecycle-$2-binaries.xml
-    local rpm=$OBSR_DRAIN_REPORT/lifecycle-$2.rpm name
-    login
-    api_curl --fail -o "$list" "$path"
-    name=$(python3 - "$list" "$2" <<'PY'
+    status=$(api_curl -o "$list" -w '%{http_code}' "$path")
+    case $status in
+        404) return 0 ;;
+        200) ;;
+        *) die "binary listing for $1/$2 returned HTTP $status" ;;
+    esac
+    python3 - "$list" "$2" <<'PY'
 import re
 import sys
 from xml.etree import ElementTree
@@ -229,11 +245,20 @@ from xml.etree import ElementTree
 root = ElementTree.parse(sys.argv[1]).getroot()
 assert root.tag == "binarylist", root.tag
 pattern = re.escape(sys.argv[2]) + r"-1-[a-zA-Z0-9._+~^]+\.noarch\.rpm"
-[name] = [entry.attrib["filename"] for entry in root.findall("binary")
-          if re.fullmatch(pattern, entry.attrib["filename"])]
-print(name)
+names = [entry.attrib["filename"] for entry in root.findall("binary")
+         if re.fullmatch(pattern, entry.attrib["filename"])]
+assert len(names) <= 1, names
+if names:
+    print(names[0])
 PY
-    )
+}
+
+download() {
+    local path="$OBSR_DRAIN_API/build/$1/standard/x86_64/$2"
+    local rpm=$OBSR_DRAIN_REPORT/lifecycle-$2.rpm name
+    login
+    name=$(published_rpm "$1" "$2")
+    [[ -n $name ]] || die "RPM for $1/$2 is not published"
     api_curl --fail -o "$rpm" "$path/$name"
     python3 - "$rpm" <<'PY'
 import sys
@@ -246,8 +271,13 @@ PY
 case ${1:-} in
     prepare-idp) [[ $# == 1 ]]; prepare_idp;;
     worker-token)
-        [[ $# == 1 && -p /dev/stdout ]]
-        worker_token_response | jq -er '.access_token | strings | select(length > 0)'
+        [[ $# -le 2 && -p /dev/stdout ]]
+        case ${2:-long} in
+            long) client=$wire_client ;;
+            short) client=$worker_client ;;
+            *) die 'unknown drain worker token lifetime' ;;
+        esac
+        worker_token_response "$client" | jq -er '.access_token | strings | select(length > 0)'
         ;;
     bootstrap) [[ $# == 1 ]]; bootstrap;;
     project)
@@ -279,12 +309,27 @@ case ${1:-} in
         kubectl -n obsr logs -l 'app.kubernetes.io/component=dispatcher' \
             -c dispatcher --prefix --tail=-1
         ;;
+    dispatcher-identities)
+        [[ $# == 1 ]]
+        kubectl -n obsr get pods -l 'app.kubernetes.io/component=dispatcher' -o json |
+            jq -ec '[.items[] | select(.metadata.deletionTimestamp == null)
+                | .metadata as $m | .status.containerStatuses[]?
+                | select(.name == "dispatcher" and .ready and .state.running != null)
+                | {name: $m.name, uid: $m.uid, container: .containerID, restarts: .restartCount}]
+                | select(length == 2) | sort_by(.name)'
+        ;;
     marker|block|unblock|release)
         [[ $# == 3 && $1 == marker || $# == 4 && $1 != marker ]]
         slot "$@"
         ;;
     download)
         [[ $# == 3 ]]; project_name "$2"; package_name "$3"; download "$2" "$3"
+        ;;
+    published)
+        [[ $# == 3 ]]; project_name "$2"; package_name "$3"
+        login
+        name=$(published_rpm "$2" "$3")
+        if [[ -n $name ]]; then printf 'true\n'; else printf 'false\n'; fi
         ;;
     build-log)
         [[ $# == 3 ]]; project_name "$2"; package_name "$3"
