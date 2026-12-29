@@ -82,6 +82,33 @@ chain but not the hostname. `require` encrypts without verifying the server;
 take precedence over driver defaults. If not supplied, the driver may still
 use libpq-style inputs such as `PGPASSWORD`, `.pgpass`, and `PGSSLROOTCERT`.
 
+### Worker administration
+
+From an authorized admin process, use the exact worker ID registered with the
+dispatcher. In an isolated kind cluster, set `cfg` to an admin YAML file whose
+`database.url` targets only that cluster and whose `database.password_file`
+points to its mounted credential. Check `OBSR__DATABASE__*` overrides before
+running either command. Without `--config`, both use `/etc/obsr/admin.yaml`.
+
+```sh
+worker_id='builder:rack-1/host-1'
+cfg=/etc/obsr/isolated-admin.yaml
+obsr-admin worker disable "$worker_id" --reason 'maintenance' --config "$cfg"
+obsr-admin worker enable "$worker_id" --config "$cfg"
+```
+
+Exit `0` prints one line to stdout, `Disabled worker <ID>` or
+`Enabled worker <ID>`, after the database commit. Repeating the same request
+is safe. A new reason replaces the previous one; omitting `--reason` clears
+it. Enable clears both the disable and its reason.
+
+An unknown ID is not registered. Unknown IDs and configuration or database
+errors exit `1`; invalid arguments exit `2`. Errors go to stderr, with no
+success line. These commands leave existing leases alone: success does not
+mean the worker has finished draining or is Ready to take new jobs. The
+dispatcher and worker handle those transitions through their normal session
+flow.
+
 ## Redis and Valkey
 
 The `redis` section is required for `api`, `scheduler`, and `dispatcher`.
