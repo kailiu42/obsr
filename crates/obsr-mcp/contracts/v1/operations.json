@@ -437,6 +437,7 @@
     "obsr-osc-core/src/remote/mod:send": {"source": {"calls": ["path, query", "method, url, &HeaderMap::new(), &body, self.ui"], "methods": []}, "exclusion": "Generic transport prohibited as a tool; typed call sites select routes."},
     "obsr-osc-core/src/remote/person:group": {"source": {"calls": ["MetaTarget::Group(title), MetaRead::default()"], "methods": []}, "routes": ["GET /group/{title}"]},
     "obsr-osc-core/src/remote/person:person": {"source": {"calls": ["MetaTarget::User(login), MetaRead::default()"], "methods": []}, "routes": ["GET /person/{login}"]},
+    "obsr-osc-core/src/remote/scc_policy:scc_policy_request": {"source": {"calls": ["Method::GET, url, &headers, &RequestBody::Empty, self.ui"], "methods": ["PUT", "GET"]}, "routes": ["GET /obsr/v1/projects/{project}/scc-policy", "PUT /obsr/v1/projects/{project}/scc-policy"]},
     "obsr-osc-core/src/remote/search:collection": {"source": {"calls": ["Method::GET, path, &[(\"match\", QueryValue::Text(&predicate.0))], RequestBody::Empty,"], "methods": ["GET"]}, "exclusion": "Internal search helper inventoried at its concrete typed callers."},
     "obsr-osc-core/src/remote/search:search_binaries": {"source": {"calls": ["&[\"search\", \"published\", \"binary\", \"id\"], predicate"], "methods": []}, "routes": ["GET /search/published/binary/id"]},
     "obsr-osc-core/src/remote/search:search_packages": {"source": {"calls": ["&[\"search\", \"package\"], predicate"], "methods": []}, "routes": ["GET /search/package"]},
