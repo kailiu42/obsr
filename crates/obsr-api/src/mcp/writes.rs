@@ -36,7 +36,7 @@ use crate::{
     app::REQUEST_ID,
     auth::AuthPolicy,
     authz::Authz,
-    error::{ApiError, CurrentValidator, ERROR_CODE, ErrorCode},
+    error::{ApiError, ERROR_CODE, ErrorCode},
     middleware::audit::ClientIp,
 };
 
@@ -777,12 +777,7 @@ async fn bounded_response(response: Response, trace: Uuid) -> Response {
             trace,
         );
     }
-    let validator = parts.headers.get(header::ETAG).or_else(|| {
-        parts
-            .extensions
-            .get::<CurrentValidator>()
-            .map(|etag| &etag.0)
-    });
+    let validator = parts.headers.get(header::ETAG);
     let revision = validator.and_then(|value| value.to_str().ok());
     let mime = parts
         .headers

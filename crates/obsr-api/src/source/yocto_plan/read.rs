@@ -1223,7 +1223,7 @@ async fn visible_waves(
                 else {
                     continue;
                 };
-                if !frozen_visible(conn, actor, memo, &plan.context).await? {
+                if !memo.plan(conn, actor, &plan.context).await? {
                     continue;
                 }
             }
@@ -1246,43 +1246,10 @@ async fn authorized_plan(
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(unknown_plan)?;
-    if !frozen_visible(conn, actor, memo, &plan.context).await? {
+    if !memo.plan(conn, actor, &plan.context).await? {
         return Err(references_forbidden());
     }
     Ok(plan)
-}
-
-async fn frozen_visible(
-    conn: &mut PgConnection,
-    actor: &Subject,
-    memo: &mut ReferenceMemo,
-    context: &views::PlanContext,
-) -> Result<bool, ApiError> {
-    let bitbake = &context.bitbake;
-    let core = &context.core_snapshot;
-    let sources = [
-        (&bitbake.project, bitbake.snapshot_id),
-        (&core.project, core.snapshot_id),
-    ];
-    for (name, snapshot) in sources.into_iter().chain(
-        context
-            .layers
-            .iter()
-            .map(|layer| (&layer.project, layer.snapshot_id)),
-    ) {
-        if !memo.frozen(conn, actor, name, snapshot).await? {
-            return Ok(false);
-        }
-    }
-    // The explicit report name also identifies a project and must not expose a second
-    // identity. Scheduler contexts use the owner of the bundled snapshot for both.
-    if let Some(project) = &context.core_project
-        && project != &core.project
-        && !memo.frozen(conn, actor, project, core.snapshot_id).await?
-    {
-        return Ok(false);
-    }
-    Ok(true)
 }
 
 async fn load_unit(
@@ -1322,7 +1289,7 @@ async fn consumer_visible(
     else {
         return Ok(false);
     };
-    frozen_visible(conn, actor, memo, &plan.context).await
+    memo.plan(conn, actor, &plan.context).await
 }
 
 fn unit_detail(

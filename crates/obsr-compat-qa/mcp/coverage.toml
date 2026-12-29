@@ -135,6 +135,16 @@ ref = "api:GET /source/{project}/_yocto/sync"
 entries = ["api:GET /source/{project}/_yocto/sync"]
 
 [[exclusions]]
+reason = "Yocto composition check overrides are served by the HTTP API, not the v1 MCP tool contract."
+ref = "api:GET /source/{project}/_yocto/check/{package}"
+entries = [
+    "api:GET /source/{project}/_yocto/check/{package}",
+    "api:PUT /source/{project}/_yocto/check/{package}",
+    "openapi:GET /ui-api/v1/projects/{project}/yocto/packages/{package}/flags",
+    "openapi:PUT /ui-api/v1/projects/{project}/yocto/packages/{package}/flags",
+]
+
+[[exclusions]]
 reason = "Yocto planning status is part of the HTTP API, not the v1 MCP tool contract."
 ref = "api:GET /source/{project}/_yocto/plan"
 entries = [

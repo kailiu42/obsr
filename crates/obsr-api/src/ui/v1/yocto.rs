@@ -3,7 +3,8 @@
 use axum::{
     Extension, Json,
     extract::{
-        DefaultBodyLimit, FromRequest, Path, Query, Request, State, rejection::QueryRejection,
+        DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+        rejection::{PathRejection, QueryRejection},
     },
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -12,7 +13,10 @@ use obsr_db::yocto::{
     config::{YoctoConfigRevision, YoctoConfigRevisionPage},
     projects,
 };
-use obsr_model::{types::ProjectName, yocto::YoctoRole};
+use obsr_model::{
+    types::{PackageName, ProjectName},
+    yocto::YoctoRole,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -29,12 +33,13 @@ use crate::{
     ui::{UiError, problem::Problem},
 };
 
-use super::{domains, meta::required_if_match};
+use super::{assignments::BuildRules, domains, meta::required_if_match};
 
 const ROLE: &str = "/ui-api/v1/projects/{project}/yocto";
 const DOMAIN: &str = "/ui-api/v1/projects/{project}/yocto/domain";
 const CONFIG: &str = "/ui-api/v1/projects/{project}/yocto/config";
 const REVISIONS: &str = "/ui-api/v1/projects/{project}/yocto/config/revisions";
+const PACKAGE_FLAGS: &str = "/ui-api/v1/projects/{project}/yocto/packages/{package}/flags";
 // JSON can encode each input byte as a six-byte Unicode escape.
 const MAX_EDIT_BYTES: usize = 6 * yocto::MAX_CONFIG_BYTES + 64 * 1024;
 
@@ -44,6 +49,7 @@ pub(in crate::ui) fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(put_domain))
         .routes(routes!(get_config, put_config))
         .routes(routes!(get_revisions))
+        .routes(routes!(get_package_flags, put_package_flags))
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, ToSchema)]
@@ -363,4 +369,89 @@ fn config_response(revision: YoctoConfigRevision) -> Response {
         sha256: revision.sha256.to_string(),
     };
     ([(header::ETAG, tag)], Json(document)).into_response()
+}
+
+/// Read the explicit check rules for a composition's logical package.
+#[utoipa::path(
+    get, path = PACKAGE_FLAGS, operation_id = "getYoctoPackageFlags",
+    security((), ("sessionCookie" = [])),
+    params(("project" = String, Path), ("package" = String, Path, description = "Logical package without a flavor")),
+    responses(
+        (status = 200, body = BuildRules, headers(
+            ("ETag" = String),
+            ("X-OBSR-Check-Unmatched" = bool, description = "Present when saved rules have no unique current logical package mapping")
+        )),
+        (status = 400, description = "The project is not a composition", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, description = "The source or a reference is not readable", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 404, description = "Project or logical package not found", body = Problem<'_>, content_type = "application/problem+json")
+    )
+)]
+async fn get_package_flags(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<(ProjectName, PackageName)>, PathRejection>,
+) -> Result<Response, UiError> {
+    let Path((project, package)) = path.map_err(|_| invalid("project/package"))?;
+    Ok(check_response(
+        yocto::check::read(&state, &principal, &project, &package).await?,
+    ))
+}
+
+/// Replace ordered rules of kind `check` only; an empty list restores inheritance.
+#[utoipa::path(
+    put, path = PACKAGE_FLAGS, operation_id = "putYoctoPackageFlags",
+    security(("sessionCookie" = [])),
+    params(
+        ("project" = String, Path),
+        ("package" = String, Path, description = "Logical package without a flavor"),
+        ("If-Match" = String, Header, description = "The strong ETag from the last read"),
+        ("X-CSRF-Token" = String, Header)
+    ),
+    request_body = BuildRules,
+    responses(
+        (status = 200, body = BuildRules, headers(
+            ("ETag" = String),
+            ("X-OBSR-Check-Unmatched" = bool, description = "Present when saved rules have no unique current logical package mapping")
+        )),
+        (status = 400, description = "Invalid check rules or logical package mapping", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 401, description = "Session required", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, description = "Access, edit permission, lock or CSRF validation failed", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 404, description = "Project or logical package not found", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 409, description = "Check rule changes are disabled", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 412, description = "ETag does not match", body = Problem<'_>, content_type = "application/problem+json", headers(("ETag" = String))),
+        (status = 413, description = "Request body too large", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 428, description = "Missing If-Match", body = Problem<'_>, content_type = "application/problem+json")
+    )
+)]
+async fn put_package_flags(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<(ProjectName, PackageName)>, PathRejection>,
+    mut request: Request,
+) -> Result<Response, UiError> {
+    let Path((project, package)) = path.map_err(|_| invalid("project/package"))?;
+    let expected = yocto::check::required_if_match(request.headers())?;
+    DefaultBodyLimit::max(state.max_body_size).apply(&mut request);
+    let Json(edit) = Json::<BuildRules>::from_request(request, &state)
+        .await
+        .map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                ApiError::body_too_large()
+            } else {
+                invalid("body")
+            }
+        })?;
+    let mut flags = Vec::new();
+    edit.replace_flags(&mut flags);
+    Ok(check_response(
+        yocto::check::write(&state, &principal, &project, &package, &expected, flags).await?,
+    ))
+}
+
+fn check_response(document: yocto::check::Document) -> Response {
+    (
+        document.headers,
+        Json(BuildRules::from_flags(document.flags)),
+    )
+        .into_response()
 }

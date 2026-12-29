@@ -94,6 +94,7 @@ struct SpecEdit<'a, T> {
     comment: Option<&'a str>,
     precondition: Precondition<'a>,
     scmsync: ScmsyncEdit<'a>,
+    schema_v2: bool,
 }
 
 enum ScmsyncEdit<'a> {
@@ -102,12 +103,13 @@ enum ScmsyncEdit<'a> {
 }
 
 impl<'a> ConditionalEdit<'a> {
-    fn with_spec<T>(self, spec: T) -> SpecEdit<'a, T> {
+    fn with_spec<T>(self, spec: T, schema_v2: bool) -> SpecEdit<'a, T> {
         SpecEdit {
             spec,
             comment: self.comment,
             precondition: Precondition::IfMatch(self.expected),
             scmsync: ScmsyncEdit::Preserve,
+            schema_v2,
         }
     }
 }
@@ -127,7 +129,10 @@ pub(crate) fn check_match(expected: &HeaderValue, content: &str) -> Result<(), A
             "precondition_failed",
             "Content has changed; reload before saving",
         )
-        .with_current_validator(HeaderValue::try_from(current).map_err(ApiError::internal)?));
+        .header(
+            header::ETAG,
+            HeaderValue::try_from(current).map_err(ApiError::internal)?,
+        ));
     }
     Ok(())
 }
@@ -149,17 +154,13 @@ async fn get_project(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
     subject: Result<Extension<Subject>, ExtensionRejection>,
-    pure: Option<Extension<crate::mcp::PureRead>>,
 ) -> Result<Response, ApiError> {
     let Path(project) = path.map_err(|_| invalid("project"))?;
     let project = project
         .parse::<ProjectName>()
         .map_err(|_| invalid("project"))?;
     let Extension(subject) = subject.map_err(ApiError::internal)?;
-    mcp_meta_response(
-        read_project_meta(&state, &subject, &project).await?,
-        pure.is_some(),
-    )
+    current_meta_response(read_project_meta(&state, &subject, &project).await?)
 }
 
 pub(crate) async fn read_project_meta(
@@ -179,7 +180,6 @@ async fn get_package(
     query: Result<Query<HistoryQuery>, QueryRejection>,
     uri: Uri,
     headers: HeaderMap,
-    pure: Option<Extension<crate::mcp::PureRead>>,
 ) -> Result<Response, ApiError> {
     let (project, package) = package_path(path)?;
     let Extension(subject) = subject.map_err(ApiError::internal)?;
@@ -213,21 +213,13 @@ async fn get_package(
         );
         return Ok(response);
     }
-    mcp_meta_response(
-        read_package_meta(&state, &project, &package).await?,
-        pure.is_some(),
-    )
+    current_meta_response(read_package_meta(&state, &project, &package).await?)
 }
 
-fn mcp_meta_response(content: String, pure: bool) -> Result<Response, ApiError> {
-    let tag = pure
-        .then(|| HeaderValue::from_str(&etag(&content)))
-        .transpose()
-        .map_err(ApiError::internal)?;
+fn current_meta_response(content: String) -> Result<Response, ApiError> {
+    let tag = HeaderValue::from_str(&etag(&content)).map_err(ApiError::internal)?;
     let mut response = xml_response(content);
-    if let Some(tag) = tag {
-        response.headers_mut().insert(header::ETAG, tag);
-    }
+    response.headers_mut().insert(header::ETAG, tag);
     Ok(response)
 }
 
@@ -264,7 +256,7 @@ async fn put_project(
     path: Result<Path<String>, PathRejection>,
     principal: Result<Extension<Principal>, ExtensionRejection>,
     query: Result<Query<WriteQuery>, QueryRejection>,
-    request: Request,
+    mut request: Request,
 ) -> Result<Response, ApiError> {
     let Path(project) = path.map_err(|_| invalid("project"))?;
     let project = project
@@ -272,6 +264,7 @@ async fn put_project(
         .map_err(|_| invalid("project"))?;
     let Extension(principal) = principal.map_err(ApiError::internal)?;
     let Query(query) = query.map_err(|_| invalid("query"))?;
+    let expected = request.headers_mut().remove(header::IF_MATCH);
     let body = request_body(request, &state).await?;
     write_project_meta(
         &state,
@@ -280,7 +273,9 @@ async fn put_project(
         Edit {
             body: &body,
             comment: query.comment.as_deref(),
-            precondition: Precondition::Unconditional,
+            precondition: expected
+                .as_ref()
+                .map_or(Precondition::Unconditional, Precondition::IfMatch),
         },
     )
     .await?;
@@ -307,6 +302,7 @@ pub(crate) async fn write_project_meta(
         comment: edit.comment,
         precondition: edit.precondition,
         scmsync: ScmsyncEdit::Replace(scm_url.as_deref()),
+        schema_v2: true,
     };
     let (_, xml) =
         write_project_spec(state, principal, login, project, edit, explicit_access).await?;
@@ -326,6 +322,7 @@ async fn write_project_spec(
         comment,
         precondition,
         scmsync,
+        schema_v2,
     } = edit;
 
     let mut tx = write_lock(state, project).await?;
@@ -352,6 +349,12 @@ async fn write_project_spec(
         }
         Err(denial) => return Err(denial.into()),
     };
+    check_flag_write(
+        state.check_writes,
+        schema_v2,
+        previous.as_ref().map(|meta| meta.children.flags.as_slice()),
+        &spec.children.flags,
+    )?;
     validate_layer_repository(role, &spec.children.repositories)?;
     let previous_url = previous.as_mut().and_then(|meta| meta.scmsync.take());
     spec.scmsync = match scmsync {
@@ -390,9 +393,6 @@ async fn write_project_spec(
     )?;
     spec::validate_project(state, &actor, project, &mut spec).await?;
     signing::require_key_admin(state, settings.enforce_project_keys, project).await?;
-    if let (ScmsyncEdit::Replace(_), Some(previous)) = (scmsync, &previous) {
-        preserve_check_flags(&mut spec.children.flags, &previous.children.flags);
-    }
     let xml = render::project(project, &spec)?;
     let update = metadata_update(&spec, &xml, login, comment);
     if previous.is_some() {
@@ -659,6 +659,7 @@ pub(crate) async fn edit_project_spec(
     principal: &Principal,
     project: &ProjectName,
     edit: ConditionalEdit<'_>,
+    schema_v2: bool,
     amend: impl FnOnce(&mut ProjectMetaSpec),
 ) -> Result<(ProjectMetaSpec, String), ApiError> {
     let login = login(principal)?;
@@ -672,7 +673,7 @@ pub(crate) async fn edit_project_spec(
         principal,
         login,
         project,
-        edit.with_spec(spec),
+        edit.with_spec(spec, schema_v2),
         false,
     )
     .await
@@ -694,6 +695,7 @@ pub(crate) async fn replace_project_repositories(
             expected,
             comment: None,
         },
+        true,
         |spec| amend_repositories(&mut spec.children, repositories),
     )
     .await?;
@@ -733,11 +735,12 @@ async fn put_package(
     path: Result<Path<(String, String)>, PathRejection>,
     principal: Result<Extension<Principal>, ExtensionRejection>,
     query: Result<Query<WriteQuery>, QueryRejection>,
-    request: Request,
+    mut request: Request,
 ) -> Result<Response, ApiError> {
     let (project, package) = package_path(path)?;
     let Extension(principal) = principal.map_err(ApiError::internal)?;
     let Query(query) = query.map_err(|_| invalid("query"))?;
+    let expected = request.headers_mut().remove(header::IF_MATCH);
     let body = request_body(request, &state).await?;
     write_package_meta(
         &state,
@@ -747,7 +750,9 @@ async fn put_package(
         Edit {
             body: &body,
             comment: query.comment.as_deref(),
-            precondition: Precondition::Unconditional,
+            precondition: expected
+                .as_ref()
+                .map_or(Precondition::Unconditional, Precondition::IfMatch),
         },
     )
     .await?;
@@ -778,6 +783,7 @@ pub(crate) async fn write_package_meta(
         comment: edit.comment,
         precondition: edit.precondition,
         scmsync: ScmsyncEdit::Replace(scm_url.as_deref()),
+        schema_v2: true,
     };
     let (_, xml) = write_package_spec(state, principal, login, project, package, edit).await?;
     Ok(xml)
@@ -796,6 +802,7 @@ async fn write_package_spec(
         comment,
         precondition,
         scmsync,
+        schema_v2,
     } = edit;
     let mut tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
@@ -824,6 +831,12 @@ async fn write_package_spec(
             }
             Err(denial) => return Err(denial.into()),
         };
+    check_flag_write(
+        state.check_writes,
+        schema_v2,
+        previous.as_ref().map(|meta| meta.children.flags.as_slice()),
+        &spec.children.flags,
+    )?;
     let role = scm::project_role(&mut tx, project_id).await?;
     if role == Some(YoctoRole::Layer)
         && (explicit_visibility
@@ -877,9 +890,6 @@ async fn write_package_spec(
         }
     };
     spec::validate_package(state, &actor, project, package, &mut spec).await?;
-    if let (ScmsyncEdit::Replace(_), Some(previous)) = (scmsync, &previous) {
-        preserve_check_flags(&mut spec.children.flags, &previous.children.flags);
-    }
     let xml = render_package_meta(project, package, &spec)?;
     let update = metadata_update(&spec, &xml, login, comment);
     if previous.is_some() {
@@ -929,6 +939,7 @@ pub(crate) async fn edit_package_spec(
     project: &ProjectName,
     package: &PackageName,
     edit: ConditionalEdit<'_>,
+    schema_v2: bool,
     amend: impl FnOnce(&mut PackageMetaSpec),
 ) -> Result<(PackageMetaSpec, String), ApiError> {
     let login = login(principal)?;
@@ -946,7 +957,7 @@ pub(crate) async fn edit_package_spec(
         login,
         project,
         package,
-        edit.with_spec((spec, false)),
+        edit.with_spec((spec, false), schema_v2),
     )
     .await
 }
@@ -1021,14 +1032,35 @@ pub(crate) async fn set_lock(
     Ok(api_ok())
 }
 
-fn preserve_check_flags(flags: &mut Vec<FlagSpec>, previous: &[FlagSpec]) {
-    // XML replacements cannot write check rules yet, so omission must not clear them.
-    flags.extend(
-        previous
-            .iter()
-            .filter(|flag| flag.kind == FlagKind::Check)
-            .cloned(),
-    );
+fn check_flag_write(
+    check_writes: bool,
+    schema_v2: bool,
+    previous: Option<&[FlagSpec]>,
+    proposed: &[FlagSpec],
+) -> Result<(), ApiError> {
+    if check_writes && schema_v2 {
+        return Ok(());
+    }
+    let previous = previous
+        .unwrap_or_default()
+        .iter()
+        .filter(|flag| flag.kind == FlagKind::Check);
+    let proposed = proposed.iter().filter(|flag| flag.kind == FlagKind::Check);
+    if !schema_v2 && proposed.clone().next().is_none() && previous.clone().next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "flag_schema_outdated",
+            "Refresh before saving build flags to avoid removing check rules",
+        ));
+    }
+    if !check_writes && !previous.eq(proposed) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "check_writes_disabled",
+            "Changes to check rules are disabled",
+        ));
+    }
+    Ok(())
 }
 
 fn change_lock(flags: &mut Vec<FlagSpec>, action: LockAction) -> Result<(), ApiError> {

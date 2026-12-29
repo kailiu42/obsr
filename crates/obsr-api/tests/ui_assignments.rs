@@ -8,6 +8,8 @@ use axum::{
 use serde_json::{Value, json};
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 
+const FLAGS_SCHEMA: &str = "x-obsr-flags-schema";
+
 struct Browser {
     cookie: String,
     csrf: String,
@@ -70,6 +72,14 @@ impl Browser {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .expect("conditional PUT")
+    }
+
+    fn put_flags_v2(&self, path: &str, tag: &str, body: &Value) -> Request<Body> {
+        let mut request = self.put(path, tag, body);
+        request
+            .headers_mut()
+            .insert(FLAGS_SCHEMA, header::HeaderValue::from_static("2"));
+        request
     }
 }
 
@@ -468,6 +478,7 @@ async fn structured_edits_preserve_other_sections_and_share_the_full_meta_tag() 
 }
 
 const CORE_BASELINE: &str = "/ui-api/v1/projects/Core/flag-baseline";
+const PROJECT_FLAGS: &str = "/ui-api/v1/projects/Core/flags";
 const PACKAGE_FLAGS: &str = "/ui-api/v1/projects/Core/packages/pkg/flags";
 
 async fn put_source_fixture(api: &SourceApi, path: &str, content: impl Into<Body>) {
@@ -496,8 +507,141 @@ fn project_flag(state: &str, repository: Option<&str>, arch: Option<&str>) -> Va
 }
 
 #[tokio::test]
-async fn flag_baseline_preserves_target_order_and_resolves_project_and_inherited_flags() {
+async fn check_flags_round_trip_and_guard_legacy_replacements_at_both_scopes() {
+    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
+    let admin = Browser::login(&api, ADMIN).await;
+    let original = json!({"flags": [
+        {"kind": "check", "state": "disable", "repository": "standard", "arch": null},
+        {"kind": "check", "state": "enable", "repository": null, "arch": "aarch64"},
+    ]});
+    let replacement = json!({"flags": [
+        {"kind": "check", "state": "disable", "repository": null, "arch": null},
+        {"kind": "check", "state": "enable", "repository": "standard", "arch": "x86_64"},
+    ]});
+    let empty = json!({"flags": []});
+    for (path, xml_path, document) in [
+        (
+            PROJECT_FLAGS,
+            "/source/Core/_meta",
+            r#"<project><check><disable repository="standard"/><enable arch="aarch64"/></check>
+                <repository name="standard"><arch>x86_64</arch><arch>aarch64</arch></repository>
+            </project>"#,
+        ),
+        (
+            PACKAGE_FLAGS,
+            "/source/Core/pkg/_meta",
+            r#"<package><check><disable repository="standard"/><enable arch="aarch64"/></check></package>"#,
+        ),
+    ] {
+        put_source_fixture(&api, xml_path, document).await;
+        let initial = admin.get(&api, path).await;
+        assert_eq!(json_body(&initial), original);
+
+        let mut missing = admin.put(path, tag(&initial), &empty);
+        missing.headers_mut().remove(header::IF_MATCH);
+        problem(&api.send(missing).await, StatusCode::PRECONDITION_REQUIRED);
+
+        for version in [None, Some("1"), Some("02")] {
+            let mut legacy = admin.put(path, tag(&initial), &empty);
+            if let Some(version) = version {
+                legacy
+                    .headers_mut()
+                    .insert(FLAGS_SCHEMA, header::HeaderValue::from_static(version));
+            }
+            let response = api.send(legacy).await;
+            problem(&response, StatusCode::CONFLICT);
+            assert_eq!(json_body(&response)["code"], "flag_schema_outdated");
+        }
+        let unchanged = api.send(admin.put(path, tag(&initial), &original)).await;
+        unchanged.assert_status(StatusCode::OK);
+        assert_eq!(tag(&unchanged), tag(&initial));
+
+        let changed = api
+            .send(admin.put_flags_v2(path, tag(&initial), &replacement))
+            .await;
+        changed.assert_status(StatusCode::OK);
+        assert_ne!(tag(&changed), tag(&initial));
+        let read = admin.get(&api, path).await;
+        assert_eq!(tag(&read), tag(&changed));
+        assert_eq!(json_body(&read), replacement);
+        assert_eq!(read.body, changed.body);
+
+        let xml = api.call(Method::GET, xml_path, Some(ADMIN), "").await;
+        xml.assert_status(StatusCode::OK);
+        let document = roxmltree::Document::parse(xml.text()).expect("metadata XML");
+        let check = document
+            .root_element()
+            .children()
+            .find(|node| node.has_tag_name("check"))
+            .expect("check rules");
+        let rules: Vec<_> = check
+            .children()
+            .filter(roxmltree::Node::is_element)
+            .map(|node| {
+                (
+                    node.tag_name().name(),
+                    node.attribute("repository"),
+                    node.attribute("arch"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("disable", None, None),
+                ("enable", Some("standard"), Some("x86_64"))
+            ]
+        );
+
+        let weak = format!("W/{}", tag(&changed));
+        for revision in [tag(&initial), weak.as_str()] {
+            let stale = api.send(admin.put(path, revision, &empty)).await;
+            problem(&stale, StatusCode::PRECONDITION_FAILED);
+            assert_eq!(tag(&stale), tag(&changed));
+        }
+
+        let cleared = api
+            .send(admin.put_flags_v2(path, tag(&changed), &empty))
+            .await;
+        cleared.assert_status(StatusCode::OK);
+        assert_eq!(json_body(&cleared), empty);
+        let read = admin.get(&api, path).await;
+        assert_eq!(tag(&read), tag(&cleared));
+        assert_eq!(json_body(&read), empty);
+        assert!(
+            !api.call(Method::GET, xml_path, Some(ADMIN), "")
+                .await
+                .text()
+                .contains("<check>")
+        );
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn schema_v2_does_not_enable_check_writes() {
     let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    put_source_fixture(&api, "/source/Core/_meta", "<project/>").await;
+    put_source_fixture(&api, "/source/Core/pkg/_meta", "<package/>").await;
+    let rules = json!({"flags":[{"kind":"check","state":"disable"}]});
+    for path in [PROJECT_FLAGS, PACKAGE_FLAGS] {
+        let initial = admin.get(&api, path).await;
+        let rejected = api
+            .send(admin.put_flags_v2(path, tag(&initial), &rules))
+            .await;
+        problem(&rejected, StatusCode::CONFLICT);
+        assert_eq!(json_body(&rejected)["code"], "check_writes_disabled");
+        let read = admin.get(&api, path).await;
+        assert_eq!(tag(&read), tag(&initial));
+        assert_eq!(json_body(&read), json!({"flags":[]}));
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn flag_baseline_preserves_target_order_and_resolves_project_and_inherited_flags() {
+    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
     let admin = Browser::login(&api, ADMIN).await;
     for (path, content) in [
         (
@@ -524,6 +668,11 @@ async fn flag_baseline_preserves_target_order_and_resolves_project_and_inherited
                 <publish><enable repository="alpha"/><disable/></publish>
                 <useforbuild><disable arch="i586"/></useforbuild>
                 <debuginfo><enable repository="alpha" arch="aarch64"/></debuginfo>
+                <check>
+                    <disable arch="aarch64"/>
+                    <enable repository="zeta"/>
+                    <disable repository="zeta" arch="x86_64"/>
+                </check>
                 <repository name="zeta">
                     <path project="Base" repository="standard"/>
                     <arch>x86_64</arch><arch>aarch64</arch>
@@ -555,6 +704,7 @@ async fn flag_baseline_preserves_target_order_and_resolves_project_and_inherited
                 "publish": project_flag("disable", None, None),
                 "useforbuild": baseline_flag(Some("enable"), "default"),
                 "debuginfo": baseline_flag(Some("enable"), "config"),
+                "check": project_flag("disable", Some("zeta"), Some("x86_64")),
             },
             {
                 "repository": "zeta", "arch": "aarch64",
@@ -562,6 +712,7 @@ async fn flag_baseline_preserves_target_order_and_resolves_project_and_inherited
                 "publish": project_flag("disable", None, None),
                 "useforbuild": baseline_flag(Some("enable"), "default"),
                 "debuginfo": baseline_flag(Some("disable"), "config"),
+                "check": project_flag("enable", Some("zeta"), None),
             },
             {
                 "repository": "alpha", "arch": "i586",
@@ -569,6 +720,7 @@ async fn flag_baseline_preserves_target_order_and_resolves_project_and_inherited
                 "publish": project_flag("enable", Some("alpha"), None),
                 "useforbuild": project_flag("disable", None, Some("i586")),
                 "debuginfo": baseline_flag(Some("disable"), "default"),
+                "check": baseline_flag(Some("enable"), "default"),
             },
             {
                 "repository": "alpha", "arch": "aarch64",
@@ -576,6 +728,7 @@ async fn flag_baseline_preserves_target_order_and_resolves_project_and_inherited
                 "publish": project_flag("enable", Some("alpha"), None),
                 "useforbuild": baseline_flag(Some("enable"), "default"),
                 "debuginfo": project_flag("enable", Some("alpha"), Some("aarch64")),
+                "check": project_flag("disable", None, Some("aarch64")),
             },
         ])
     );
@@ -597,8 +750,9 @@ async fn flag_baseline_disable_wins_same_scope_in_both_rule_orders() {
     sqlx::raw_sql(
         "ALTER TABLE flags DROP CONSTRAINT flags_scope_key;
          INSERT INTO flags (project_id, kind, state, repository, arch, position)
-         SELECT projects.id, 'build', r.state, 'standard', r.arch, r.position
-         FROM projects CROSS JOIN (VALUES
+         SELECT projects.id, kinds.kind, r.state, 'standard', r.arch, r.position
+         FROM projects CROSS JOIN (VALUES ('build'), ('check')) AS kinds(kind)
+         CROSS JOIN (VALUES
              ('enable', 'x86_64', 0), ('disable', 'x86_64', 1),
              ('disable', 'aarch64', 2), ('enable', 'aarch64', 3)
          ) AS r(state, arch, position)
@@ -611,10 +765,12 @@ async fn flag_baseline_disable_wins_same_scope_in_both_rule_orders() {
     let baseline = read_baseline(&api, &admin, CORE_BASELINE).await;
     for (index, arch) in ["x86_64", "aarch64"].into_iter().enumerate() {
         assert_eq!(baseline["targets"][index]["arch"], arch);
-        assert_eq!(
-            baseline["targets"][index]["build"],
-            project_flag("disable", Some("standard"), Some(arch))
-        );
+        for kind in ["build", "check"] {
+            assert_eq!(
+                baseline["targets"][index][kind],
+                project_flag("disable", Some("standard"), Some(arch))
+            );
+        }
     }
     api.close().await;
 }
@@ -650,6 +806,12 @@ async fn flag_baseline_handles_empty_targets_and_both_maintenance_build_defaults
             ),
         )
         .await;
+        put_source_fixture(
+            &api,
+            "/source/Maintenance/_config",
+            "Type: spec\nBuildFlags: debuginfo check:0\n",
+        )
+        .await;
         let baseline = read_baseline(
             &api,
             &admin,
@@ -661,6 +823,8 @@ async fn flag_baseline_handles_empty_targets_and_both_maintenance_build_defaults
             assert_eq!(row["build"], expected);
             assert_eq!(row["publish"], baseline_flag(Some("enable"), "default"));
             assert_eq!(row["useforbuild"], baseline_flag(Some("enable"), "default"));
+            assert_eq!(row["debuginfo"], baseline_flag(Some("enable"), "config"));
+            assert_eq!(row["check"], baseline_flag(Some("enable"), "default"));
         }
     }
     api.close().await;
@@ -721,6 +885,7 @@ async fn flag_baseline_conceals_hidden_root_and_ignores_hidden_config_revisions(
                 "publish": project_flag("disable", None, None),
                 "useforbuild": baseline_flag(Some("enable"), "default"),
                 "debuginfo": baseline_flag(None, "unavailable"),
+                "check": baseline_flag(Some("enable"), "default"),
             }])
         );
         assert!(!current.to_string().contains("HiddenOrigin"));
@@ -756,6 +921,7 @@ async fn flag_baseline_leaves_only_config_dependent_flags_unavailable() {
                 "publish": baseline_flag(Some("enable"), "default"),
                 "useforbuild": baseline_flag(Some("enable"), "default"),
                 "debuginfo": baseline_flag(None, "unavailable"),
+                "check": baseline_flag(Some("enable"), "default"),
             },
             {
                 "repository": "standard", "arch": "aarch64",
@@ -763,6 +929,7 @@ async fn flag_baseline_leaves_only_config_dependent_flags_unavailable() {
                 "publish": baseline_flag(Some("enable"), "default"),
                 "useforbuild": baseline_flag(Some("enable"), "default"),
                 "debuginfo": project_flag("enable", None, Some("aarch64")),
+                "check": baseline_flag(Some("enable"), "default"),
             },
         ])
     );
@@ -807,7 +974,8 @@ async fn flag_baseline_leaves_only_config_dependent_flags_unavailable() {
 
 #[tokio::test]
 async fn flag_baseline_refreshes_upstream_config_without_affecting_package_etags() {
-    let api = SourceApi::start().await;
+    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
+    let admin = Browser::login(&api, ADMIN).await;
     let alice = Browser::login(&api, ALICE).await;
     for (path, content) in [
         (
@@ -881,5 +1049,16 @@ async fn flag_baseline_refreshes_upstream_config_without_affecting_package_etags
     assert_eq!(tag(&package), tag(&saved));
     assert_eq!(json_body(&package), rules);
     assert_eq!(read_baseline(&api, &alice, CORE_BASELINE).await, baseline);
+    let project = admin.get(&api, PROJECT_FLAGS).await;
+    let check = json!({"flags":[{"kind":"check","state":"disable"}]});
+    api.send(admin.put_flags_v2(PROJECT_FLAGS, tag(&project), &check))
+        .await
+        .assert_status(StatusCode::OK);
+    let changed = read_baseline(&api, &alice, CORE_BASELINE).await;
+    assert_ne!(changed["version"], baseline["version"]);
+    let mut targets = baseline["targets"].clone();
+    targets[0]["check"] = project_flag("disable", None, None);
+    assert_eq!(changed["targets"], targets);
+    assert_eq!(tag(&alice.get(&api, PACKAGE_FLAGS).await), tag(&saved));
     api.close().await;
 }

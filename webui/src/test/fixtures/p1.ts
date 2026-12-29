@@ -40,6 +40,12 @@ export const flagBaseline = {
         repository: null,
         arch: null,
       },
+      check: {
+        state: "enable",
+        source: "default",
+        repository: null,
+        arch: null,
+      },
       useforbuild: {
         state: "enable",
         source: "default",

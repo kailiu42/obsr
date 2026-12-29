@@ -42,6 +42,7 @@ const baseline: Schema["ProjectFlagTarget"] = {
     arch: null,
   },
   publish: { state: "enable", source: "default", repository: null, arch: null },
+  check: { state: "enable", source: "default", repository: null, arch: null },
   useforbuild: {
     state: "enable",
     source: "default",
