@@ -12,6 +12,8 @@ use roxmltree::{Document, Node};
 mod evidence;
 #[path = "native_kvm/install.rs"]
 mod install;
+#[path = "native_kvm/project_boot.rs"]
+mod project_boot;
 #[path = "native_kvm/release.rs"]
 mod release;
 

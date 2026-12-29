@@ -21,6 +21,9 @@ native-kvm.sh pool case WORK LABEL TARGET OUTCOME [ORIGIN RPM]
 native-kvm.sh pool xml WORK ORIGIN INSTALL_ONLY TRACKED MISSING_KERNEL LEAP BOOTSTRAP MISSING_AGENT
 native-kvm.sh pool artifact WORK LABEL TARGET INSTALL_IMAGE_ID GUEST_RELEASE
 native-kvm.sh pool verify WORK
+native-kvm.sh project-boot contract WORK
+native-kvm.sh project-boot capture WORK LABEL TARGET
+native-kvm.sh project-boot verify WORK
 
 ORIGIN = project/repository; TARGET = project/repository/package.
 Release verification checks both architectures. Use a separate native WORK
@@ -506,6 +509,96 @@ pool() {
     esac
 }
 
+project_boot_capture() (
+    local work=$1 label=$2 target=$3 arch=x86_64 osc=${OBSR_QA_KVM_OSC:-}
+    local base capture code file
+    [[ ${OBSR_QA_KVM_ISOLATED:-} == 1 && ${OBSR_QA_KVM_API:-} == https://* ]] ||
+        die 'capture requires an authorized isolated staging slice and HTTPS OBSR_QA_KVM_API'
+    [[ $osc == /* && -f $osc && -x $osc ]] ||
+        die 'set OBSR_QA_KVM_OSC to the absolute path of Rust osc for the deployed revision'
+    [[ $label =~ ^[a-z][a-z0-9_-]*$ ]] || die "invalid project boot capture label: $label"
+    check_origin "${target%/*}"
+    [[ ${target##*/} =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$ ]] ||
+        die "invalid staging package: ${target##*/}"
+    [[ ! -e "$work/$label" && ! -L "$work/$label" ]] || die "capture already exists: $label"
+    capture=$(mktemp -d -- "$work/.project-boot.XXXXXXXX")
+    trap 'rm -rf -- "$capture"' EXIT
+    base=$(build_path "$target")
+    printf '%s\n' "$target" >"$capture/target"
+    result "$target" >"$capture/result.xml"
+    code=$(result_code "$target" "$capture/result.xml")
+    case $code in
+        succeeded|failed|unresolvable) ;;
+        *) die "$target: refusing to capture a nonterminal or unknown result: $code" ;;
+    esac
+    job_history "$target" >"$capture/history.xml"
+    api "/build/${target%/*}/_buildconfig" >"$capture/buildconfig"
+    api "$base/_buildinfo" >"$capture/buildinfo.xml"
+    if [[ $code != unresolvable ]]; then
+        api "$base/_log?nostream=1" >"$capture/build.log"
+    fi
+    api "$base" >"$capture/binaries.xml"
+    if [[ $code == succeeded ]]; then
+        mkdir -- "$capture/artifacts"
+        # Use the XML parser for filenames, never interpret a server-supplied URL.
+        local count i downloaded=0
+        count=$(xmllint --xpath 'count(/binarylist/binary)' "$capture/binaries.xml")
+        for (( i=1; i<=count; i++ )); do
+            file=$(xmllint --xpath \
+                "string(/binarylist/binary[$i]/@filename)" "$capture/binaries.xml")
+            [[ $file =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+~^-]*$ ]] ||
+                die "unsafe staged artifact filename: $file"
+            case $file in
+                *.rpm|*.deb|*.pkg.tar.zst|*.apk)
+                    [[ ! -e "$capture/artifacts/$file" ]] || die "duplicate artifact: $file"
+                    api "$base/$file" >"$capture/artifacts/$file"
+                    [[ -s "$capture/artifacts/$file" ]] || die "empty artifact: $file"
+                    downloaded=1
+                    ;;
+            esac
+        done
+        (( downloaded )) || die "$target: no native artifact"
+    fi
+    result "$target" | cmp -s "$capture/result.xml" - ||
+        die "$target: result changed during capture"
+    job_history "$target" | cmp -s "$capture/history.xml" - ||
+        die "$target: history changed during capture"
+    mv -T --no-clobber -- "$capture" "$work/$label"
+    [[ ! -d $capture ]] || die "capture already exists: $label"
+)
+
+project_boot() {
+    (( $# >= 2 )) || die 'project-boot requires a phase and existing WORK directory'
+    local phase=$1 work
+    work=$(cd -- "$2" && pwd)
+    shift 2
+    case $phase in
+        contract)
+            (( $# == 0 )) || die 'project-boot contract takes only WORK'
+            local fixture_dir="$work/fixtures" driver="$fixtures/project-boot"
+            python3 "$driver/fixtures.py" generate "$fixture_dir"
+            python3 "$driver/fixtures.py" verify "$fixture_dir"
+            cargo build --locked -p obsr-osc --bin osc
+            local target_dir
+            target_dir=$(cargo metadata --locked --no-deps --format-version 1 |
+                jq -er '.target_directory')
+            python3 "$driver/cli-contract.py" "$target_dir/debug/osc" "$fixture_dir"
+            cargo test --locked -p obsr-osc --test local_kvm_parity
+            ;;
+        capture)
+            (( $# == 2 )) || die 'project-boot capture requires WORK LABEL TARGET'
+            project_boot_capture "$work" "$1" "$2"
+            ;;
+        verify)
+            (( $# == 0 )) || die 'project-boot verify takes only WORK'
+            OBSR_QA_PROJECT_BOOT_EVIDENCE="$work" \
+                cargo test --locked -p obsr-compat-qa --test e2e_native_kvm \
+                live_project_boot_evidence -- --ignored --nocapture
+            ;;
+        *) die "unknown project-boot phase: $phase" ;;
+    esac
+}
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     case ${1:-} in
         protocol) shift; (( $# <= 1 )) || die 'protocol takes at most REPORT_ROOT'
@@ -514,6 +607,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
         initrd-inventory) shift; initrd_inventory "$@" ;;
         recipe) shift; recipe "$@" ;;
         kernel-rpm) shift; kernel_rpm "$@" ;;
+        project-boot) shift; project_boot "$@" ;;
         pool) shift; pool "$@" ;;
         -h|--help) usage ;;
         *) usage >&2; exit 2 ;;

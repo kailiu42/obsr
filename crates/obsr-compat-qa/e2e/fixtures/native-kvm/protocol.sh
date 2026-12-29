@@ -69,14 +69,14 @@ run 1 -p obsr-proto --lib -- --exact \
 
 # Welcome negotiation, in-place capability rotation, and fenced commit replay.
 run 3 -p obsr-worker --lib -- --exact \
-    session::tests::native_welcome_refuses_downgrades_but_legacy_still_negotiates \
+    session::tests::native_kvm_welcome_refuses_downgrades \
     session::tests::w2_stale_renewal_cannot_resume_but_same_generation_can_rotate_live_capability \
     upload::tests::project_boot_failure_replays_on_the_current_lease_without_downgrading
 
 # Real PostgreSQL for both binaries; project_boot also uses real Redis/Valkey.
 run 1 -p obsr-dispatcher --features testing --test session_protocol -- --exact \
     project_boot_capability_follows_the_negotiation_of_each_lease
-run 7 -p obsr-dispatcher --features testing --test project_boot
+run 9 -p obsr-dispatcher --features testing --test project_boot
 
 printf '\nPASS: ProjectBoot protocol replay\n' >>"$results"
 printf '%s\n' 'ProjectBoot protocol replay passed.'
