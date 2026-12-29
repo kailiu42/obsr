@@ -39,8 +39,6 @@ pub struct BuildInfoRequest {
     pub internal: bool,
     /// Include the dependency expander's trace in the response.
     pub debug: bool,
-    /// Remove header checksums from non-container build dependencies.
-    pub strip_hdrmd5: bool,
     /// Recipe or cpio data for POST, or `None` to use the package sources.
     pub upload: Option<Vec<u8>>,
 }
@@ -126,19 +124,6 @@ impl BuildInfoService {
             })
             .await
             .map_err(BackendError::buildinfo)?;
-        let mut buildinfo: BuildInfo =
-            xml::from_str(&response).map_err(BackendError::buildinfo_xml)?;
-        if request.strip_hdrmd5 {
-            for dependency in &mut buildinfo.build_dependencies {
-                if dependency
-                    .name
-                    .as_deref()
-                    .is_none_or(|name| !name.starts_with("container:"))
-                {
-                    dependency.hdrmd5 = None;
-                }
-            }
-        }
-        Ok(buildinfo)
+        xml::from_str(&response).map_err(BackendError::buildinfo_xml)
     }
 }
