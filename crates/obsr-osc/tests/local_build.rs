@@ -77,6 +77,7 @@ fn assert_exit(output: &Output, code: i32) {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn legacy_options_report_how_to_migrate() -> Result<()> {
     let server = ScriptedServer::start([]).await;
@@ -121,6 +122,33 @@ async fn legacy_options_report_how_to_migrate() -> Result<()> {
         error.contains("remove custom build-cmd and su-wrapper"),
         "{error}"
     );
+    server
+        .verify()
+        .expect("migration errors must precede API requests");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reusing_a_legacy_vm_target_requires_explicit_kvm() -> Result<()> {
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server)?;
+    for vm_type in ["kvm", "qemu"] {
+        fs::write(
+            dir.path().join(".osc/_last_buildroot"),
+            format!("standard\nx86_64\n{vm_type}\n"),
+        )?;
+        for flags in [&[][..], &["--offline"][..], &["--backend", "podman"][..]] {
+            let output = command(&dir, &["build"]).args(flags).output().await?;
+            let error = String::from_utf8(output.stderr)?;
+            assert!(!output.status.success());
+            assert!(
+                error.contains("previous build used legacy VM type")
+                    && error.contains("rerun with --backend kvm"),
+                "{error}"
+            );
+        }
+    }
     server
         .verify()
         .expect("migration errors must precede API requests");

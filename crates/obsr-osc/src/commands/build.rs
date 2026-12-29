@@ -220,6 +220,14 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     } else {
         None
     };
+    if let Some(vm_type) = previous.as_ref().and_then(|last| last.vm_type.as_deref())
+        && !matches!(vm_type, "" | "chroot")
+        && args.backend != Some(BackendChoice::Kvm)
+    {
+        return Err(wrong_options(format!(
+            "the previous build used legacy VM type {vm_type:?}; rerun with --backend kvm"
+        )));
+    }
     let arch = position
         .arch
         .or_else(|| previous.as_ref().map(|last| last.arch.as_str()))
