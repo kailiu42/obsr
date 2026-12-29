@@ -12,6 +12,9 @@
 }
 
 .quick-access h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
   margin: 0 0 0.375rem;
   padding-inline: 0.625rem;
   color: var(--muted-text);
