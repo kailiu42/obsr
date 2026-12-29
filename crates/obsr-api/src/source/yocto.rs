@@ -1,5 +1,7 @@
 //! Authorization and persistence for project roles and versioned composition YAML.
 
+pub(crate) mod check;
+
 use std::collections::{BTreeSet, HashMap};
 
 use axum::http::{HeaderValue, StatusCode};
@@ -13,6 +15,7 @@ use obsr_db::{
         config::{self, ConfigError, NewYoctoConfig, YoctoConfigRevision, YoctoConfigRevisionPage},
         domains,
         projects::{self, YoctoProject, YoctoProjectError},
+        views::PlanContext,
     },
 };
 use obsr_model::{
@@ -339,6 +342,39 @@ pub(super) struct ReferenceMemo {
 }
 
 impl ReferenceMemo {
+    pub(super) async fn plan(
+        &mut self,
+        conn: &mut PgConnection,
+        actor: &Subject,
+        context: &PlanContext,
+    ) -> Result<bool, ApiError> {
+        let bitbake = &context.bitbake;
+        let core = &context.core_snapshot;
+        let sources = [
+            (&bitbake.project, bitbake.snapshot_id),
+            (&core.project, core.snapshot_id),
+        ];
+        for (name, snapshot) in sources.into_iter().chain(
+            context
+                .layers
+                .iter()
+                .map(|layer| (&layer.project, layer.snapshot_id)),
+        ) {
+            if !self.frozen(conn, actor, name, snapshot).await? {
+                return Ok(false);
+            }
+        }
+        // The explicit report name also identifies a project and must not expose a second
+        // identity. Scheduler contexts use the owner of the bundled snapshot for both.
+        if let Some(project) = &context.core_project
+            && project != &core.project
+            && !self.frozen(conn, actor, project, core.snapshot_id).await?
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     pub(super) async fn access(
         &mut self,
         conn: &mut PgConnection,

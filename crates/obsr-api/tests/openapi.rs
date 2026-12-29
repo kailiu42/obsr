@@ -413,6 +413,10 @@ fn management_operations_document_browser_guards_and_conflicts() {
             write(&path, "put");
         }
     }
+    let yocto_flags = "projects/{project}/yocto/packages/{package}/flags";
+    let yocto_read = operation(yocto_flags, "get");
+    assert!(yocto_read["responses"]["200"]["headers"]["X-OBSR-Check-Unmatched"].is_object());
+    write(yocto_flags, "put");
     operation(
         "projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries",
         "get",
@@ -424,6 +428,47 @@ fn management_operations_document_browser_guards_and_conflicts() {
     operation("resource-options", "get");
     write("resource-capabilities/{name}", "put");
     write("resource-capabilities/{name}", "delete");
+}
+
+#[test]
+fn check_rule_contract_documents_legacy_client_conflicts_and_baseline() {
+    let api = contract();
+    for path in [
+        "/ui-api/v1/projects/{project}/flags",
+        "/ui-api/v1/projects/{project}/packages/{package}/flags",
+    ] {
+        let put = &api["paths"][path]["put"];
+        let schema_header = put["parameters"]
+            .as_array()
+            .expect("flags parameters")
+            .iter()
+            .find(|param| param["name"] == "X-OBSR-Flags-Schema")
+            .expect("flags schema header");
+        assert_eq!(schema_header["in"], "header");
+        assert_ne!(schema_header["required"], true);
+        assert_eq!(
+            put["responses"]["409"]["content"]["application/problem+json"]["schema"]["$ref"],
+            "#/components/schemas/Problem"
+        );
+    }
+    let schemas = &api["components"]["schemas"];
+    assert!(
+        schemas["BuildFlag"]["enum"]
+            .as_array()
+            .expect("build flag kinds")
+            .contains(&json!("check"))
+    );
+    let target = &schemas["ProjectFlagTarget"];
+    assert!(
+        target["required"]
+            .as_array()
+            .expect("required flag target properties")
+            .contains(&json!("check"))
+    );
+    assert_eq!(
+        target["properties"]["check"]["$ref"],
+        "#/components/schemas/InheritedFlag"
+    );
 }
 
 #[test]

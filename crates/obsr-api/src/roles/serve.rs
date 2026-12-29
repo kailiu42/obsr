@@ -19,6 +19,7 @@ const SIGNER_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/signer/token";
 const BUILDINFO_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/buildinfo/token";
 const COMPONENT_TARGETS: &str = "OBSR_COMPONENT_TARGETS";
 const DIAGNOSTICS_METRICS_URL: &str = "OBSR_DIAGNOSTICS_METRICS_URL";
+const CHECK_WRITES: &str = "OBSR_API_CHECK_WRITES";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -36,6 +37,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     obsr_api::Api::check_mcp_environment(&config).context("configure MCP environment")?;
     let component_targets = optional_env(COMPONENT_TARGETS)?;
     let diagnostics_metrics_url = optional_env(DIAGNOSTICS_METRICS_URL)?;
+    let check_writes = match optional_env(CHECK_WRITES)?.as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => anyhow::bail!("{CHECK_WRITES} must be true or false"),
+    };
     let _logging = obsr_telemetry::init_logging(&LogOptions {
         service: "obsr-api",
         format: match config.log.format {
@@ -79,6 +85,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         None => Arc::new(obsr_api::ReadOnlyKeys(SigningKeys::read_only(db.clone()))),
     };
     let mut api = obsr_api::Api::new(&config, pool, cache, sources.clone())?
+        .with_check_writes(check_writes)
         .with_component_targets(component_targets.as_deref())?
         .with_diagnostics_metrics(diagnostics_metrics_url.as_deref())
         .context("configure diagnostics metrics")?

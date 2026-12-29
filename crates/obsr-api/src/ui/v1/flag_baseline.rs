@@ -45,6 +45,8 @@ struct ProjectFlagTarget {
     publish: InheritedFlag,
     useforbuild: InheritedFlag,
     debuginfo: InheritedFlag,
+    /// A matched project rule or the enabled default.
+    check: InheritedFlag,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -164,6 +166,7 @@ async fn get_project_flag_baseline(
                 publish: inherited(FlagKind::Publish, true),
                 useforbuild: inherited(FlagKind::UseForBuild, true),
                 debuginfo,
+                check: inherited(FlagKind::Check, true),
             });
         }
     }

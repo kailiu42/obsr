@@ -9,17 +9,13 @@ use axum::{
 };
 use obsr_db::source::{
     Visibility,
-    meta::FlagSpec,
     packages::{PackageRepository, PgPackages},
     projects::{PgProjects, ProjectRepository},
 };
-use obsr_model::{
-    types::{FlagKind, FlagState},
-    xml::{
-        self, Directory, PackageMeta, ProjectMeta, RevisionList,
-        directory::DirectoryItem,
-        project::{ProjectChild, ReleaseTrigger, RepositoryChild},
-    },
+use obsr_model::xml::{
+    self, Directory, PackageMeta, ProjectMeta, RevisionList,
+    directory::DirectoryItem,
+    project::{ProjectChild, ReleaseTrigger, RepositoryChild},
 };
 use serde_json::Value;
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse, XML_BODY_LIMIT};
@@ -1043,90 +1039,151 @@ async fn commands_distinguish_unsupported_unknown_and_conflicting_operations() {
 }
 
 #[tokio::test]
-async fn metadata_check_rules_are_read_only_and_survive_legacy_replacements() {
+async fn metadata_check_writes_follow_the_gate_and_xml_replacement_semantics() {
     let api = SourceApi::start().await;
+    let enabled = api
+        .replica(&api.trigger_config(None))
+        .with_check_writes(true)
+        .router();
+
+    for (path, root) in [(PROJECT_META, "project"), (PACKAGE_META, "package")] {
+        let check = r#"<check><disable/><enable arch="x86_64"/></check>"#;
+        let input = format!("<{root}>{check}</{root}>");
+        api.call(Method::PUT, path, Some(ADMIN), input.clone())
+            .await
+            .assert_error(StatusCode::CONFLICT, "check_writes_disabled");
+        SourceApi::call_on(&enabled, Method::GET, path, Some(ADMIN), "")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        SourceApi::call_on(&enabled, Method::PUT, path, Some(ADMIN), input)
+            .await
+            .assert_ok();
+
+        let original = api.call(Method::GET, path, Some(ADMIN), "").await;
+        original.assert_status(StatusCode::OK);
+        let tag = &original.headers[header::ETAG];
+        let tag_text = tag.to_str().expect("strong metadata ETag");
+        assert!(tag_text.starts_with('"') && tag_text.ends_with('"'));
+        assert_eq!(tag_text.len(), 45);
+
+        let request = |tag: &axum::http::HeaderValue, body: String| {
+            Request::builder()
+                .method(Method::PUT)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {ADMIN}"))
+                .header(header::IF_MATCH, tag)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let updated = format!(
+            "<{root}><title>Updated</title><binarydownload><enable/></binarydownload>\
+             {check}<useforbuild><enable/></useforbuild></{root}>"
+        );
+        api.send(request(tag, updated)).await.assert_ok();
+        let current = api.call(Method::GET, path, Some(ADMIN), "").await;
+        let current_tag = &current.headers[header::ETAG];
+        assert_ne!(tag, current_tag);
+        let body = current.text();
+        let check_xml = "  <check>\n    <disable/>\n    <enable arch=\"x86_64\"/>\n  </check>";
+        let check_position = body.find(check_xml).expect("check rules in order");
+        assert!(body.contains("<title>Updated</title>"));
+        assert!(body.find("<useforbuild>").expect("useforbuild flag") < check_position);
+        assert!(check_position < body.find("<binarydownload>").expect("binarydownload flag"));
+
+        let omitted = format!("<{root}/>");
+        let stale = api.send(request(tag, omitted.clone())).await;
+        stale.assert_error(StatusCode::PRECONDITION_FAILED, "precondition_failed");
+        assert_eq!(&stale.headers[header::ETAG], current_tag);
+        for check in [
+            "",
+            "<check/>",
+            r#"<check><enable arch="x86_64"/><disable/></check>"#,
+            r#"<check><enable/><enable arch="x86_64"/></check>"#,
+        ] {
+            api.send(request(current_tag, format!("<{root}>{check}</{root}>")))
+                .await
+                .assert_error(StatusCode::CONFLICT, "check_writes_disabled");
+        }
+        let rejected = api.call(Method::GET, path, Some(ADMIN), "").await;
+        assert_eq!(rejected.body, current.body);
+        assert_eq!(&rejected.headers[header::ETAG], current_tag);
+
+        let historical_path = if root == "project" {
+            "/source/Core/_project/_meta?meta=1&rev=2"
+        } else {
+            "/source/Core/sources/_meta?meta=1&rev=2"
+        };
+        SourceApi::call_on(&enabled, Method::PUT, path, Some(ADMIN), omitted)
+            .await
+            .assert_ok();
+        let cleared = api.call(Method::GET, path, Some(ADMIN), "").await;
+        cleared.assert_status(StatusCode::OK);
+        assert!(!cleared.text().contains("<check"));
+        assert!(!cleared.text().contains("<title>Updated</title>"));
+        assert_ne!(&cleared.headers[header::ETAG], current_tag);
+
+        let historical = api
+            .call(Method::GET, historical_path, Some(ADMIN), "")
+            .await;
+        historical.assert_backend_wire_xml(StatusCode::OK);
+        assert_eq!(historical.body, current.body);
+        assert_eq!(historical.headers[header::ETAG].as_bytes().len(), 34);
+    }
+    drop(enabled);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn metadata_rejects_malformed_and_duplicate_check_rules() {
+    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
     create_core(&api).await;
     api.call(Method::PUT, PACKAGE_META, Some(ADMIN), EMPTY_PACKAGE)
         .await
         .assert_ok();
-    let mut tx = api.db().pool().begin().await.expect("begin seeding flags");
-    let project = PgProjects
-        .get_by_name(&mut tx, &"Core".parse().expect("project name"))
-        .await
-        .expect("find the project")
-        .expect("fixture project exists");
-    let package = PgPackages
-        .get_by_name(
-            &mut tx,
-            project.id,
-            &"sources".parse().expect("package name"),
-        )
-        .await
-        .expect("find the package")
-        .expect("fixture package exists");
-    let flags = [
-        FlagSpec {
-            kind: FlagKind::Check,
-            state: FlagState::Disable,
-            repository: None,
-            arch: None,
-        },
-        FlagSpec {
-            kind: FlagKind::Check,
-            state: FlagState::Enable,
-            repository: None,
-            arch: Some("x86_64".parse().expect("architecture name")),
-        },
-    ];
-    let mut project_meta = PgProjects
-        .load_meta(&mut tx, project.id)
-        .await
-        .expect("load fixture project metadata");
-    let mut package_meta = PgPackages
-        .load_meta(&mut tx, package.id)
-        .await
-        .expect("load fixture package metadata");
-    project_meta.children.flags.extend_from_slice(&flags);
-    package_meta.children.flags.extend(flags);
-    PgProjects
-        .replace_meta(&mut tx, project.id, &project_meta)
-        .await
-        .expect("seed project check rules");
-    PgPackages
-        .replace_meta(&mut tx, package.id, &package_meta)
-        .await
-        .expect("seed package check rules");
-    tx.commit().await.expect("commit fixture check rules");
 
     for (path, root) in [(PROJECT_META, "project"), (PACKAGE_META, "package")] {
+        let original = api.call(Method::GET, path, Some(ADMIN), "").await;
+        for check in [
+            "<check/><check/>",
+            r#"<check bogus="attribute"/>"#,
+            "<check>text</check>",
+            "<check><other/></check>",
+            "<check><enable>text</enable></check>",
+            "<check><enable><disable/></enable></check>",
+            r#"<check><enable bogus="attribute"/></check>"#,
+            r#"<check><disable arch=""/></check>"#,
+            r#"<check><enable repository="bad/name"/></check>"#,
+            "<check><enable/><disable/></check>",
+            r#"<check><enable arch="x86_64" repository="standard"/><disable repository="standard" arch="x86_64"/></check>"#,
+        ] {
+            api.call(
+                Method::PUT,
+                path,
+                Some(ADMIN),
+                format!("<{root}>{check}</{root}>"),
+            )
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "validation_failed");
+        }
+        let current = api.call(Method::GET, path, Some(ADMIN), "").await;
+        assert_eq!(current.body, original.body);
+        assert_eq!(
+            current.headers[header::ETAG],
+            original.headers[header::ETAG]
+        );
         api.call(
             Method::PUT,
             path,
             Some(ADMIN),
-            format!("<{root}><check/></{root}>"),
-        )
-        .await
-        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
-        api.call(
-            Method::PUT,
-            path,
-            Some(ADMIN),
-            format!(
-                "<{root}><title>Updated</title><binarydownload><enable/></binarydownload>\
-                 <useforbuild><enable/></useforbuild></{root}>"
-            ),
+            original
+                .text()
+                .replace(&format!("</{root}>"), &format!("<check/></{root}>")),
         )
         .await
         .assert_ok();
-
-        let response = api.call(Method::GET, path, Some(ADMIN), "").await;
-        assert_eq!(response.status, StatusCode::OK);
-        let body = response.text();
-        let check = "  <check>\n    <disable/>\n    <enable arch=\"x86_64\"/>\n  </check>";
-        let check_position = body.find(check).expect("preserved check rules in order");
-        assert!(body.contains("<title>Updated</title>"));
-        assert!(body.find("<useforbuild>").expect("useforbuild flag") < check_position);
-        assert!(check_position < body.find("<binarydownload>").expect("binarydownload flag"));
+        let empty = api.call(Method::GET, path, Some(ADMIN), "").await;
+        assert_eq!(empty.body, original.body);
+        assert_eq!(empty.headers[header::ETAG], original.headers[header::ETAG]);
     }
     api.close().await;
 }
