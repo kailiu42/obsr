@@ -64,7 +64,10 @@ watch the panel for the outcome or choose **Refresh Status**. A successful
 run does not commit its output. Choose **Merge Results** to commit the
 displayed result to a new revision. If the revision changed, review the
 new result before trying again. If an upload is pending, commit or discard
-it with `osc` before merging.
+it with the OBSR Rust CLI (`osc`), then choose **Refresh Status** before
+trying to merge again. Configure `osc` with the XML API origin provided by
+your instance administrator, not the Web UI address or its `/ui-api/v1/`
+browser API.
 
 ### Browsing Yocto sources
 

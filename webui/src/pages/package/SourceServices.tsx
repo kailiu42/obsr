@@ -50,7 +50,7 @@ function actionError(kind: "run" | "merge", error: unknown): string {
   if (error instanceof ProblemError) {
     if (error.status === 409) {
       return error.code === "upload_pending"
-        ? "A source upload is pending. Commit or discard it with osc, then refresh the status before trying again."
+        ? "A source upload is pending. Commit or discard it with the OBSR Rust CLI (osc), then choose Refresh Status before trying again."
         : "The source revision or service inputs changed. Review the latest status before trying again.";
     }
     if (error.status === 401) return "Sign in again to continue.";

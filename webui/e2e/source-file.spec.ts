@@ -296,7 +296,9 @@ for (const code of ["stale_revision", "upload_pending"]) {
     await page.getByRole("button", { name: "Save", exact: true }).click();
     const stale = code === "stale_revision";
     await expect(page.getByRole("alert")).toContainText(
-      stale ? "newer revision" : "osc",
+      stale
+        ? "newer revision"
+        : /commit or discard.*OBSR Rust CLI \(osc\).*try again/i,
     );
     await expect(editor).toHaveText("Name: draft");
     await expect(comment).toHaveValue("Keep my changes");

@@ -173,7 +173,11 @@ test("a partial upload failure preserves the 413 and never attempts to commit", 
 
 test.each([
   { code: "stale_revision", message: /newer revision/i, reloadable: true },
-  { code: "upload_pending", message: /osc/i, reloadable: false },
+  {
+    code: "upload_pending",
+    message: /commit or discard.*OBSR Rust CLI \(osc\).*try again/i,
+    reloadable: false,
+  },
 ])(
   "delete keeps its numbered base and handles $code without replaying",
   async ({ code, message, reloadable }) => {
