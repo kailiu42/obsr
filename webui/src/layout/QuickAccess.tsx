@@ -15,13 +15,7 @@ import "../styles/quick-access.css";
 
 const exactPage = { exact: true, includeSearch: false };
 
-function ProjectLinks({
-  projects,
-  icon: Icon,
-}: {
-  projects: readonly string[];
-  icon: typeof Star;
-}) {
+function ProjectLinks({ projects }: { projects: readonly string[] }) {
   return (
     <ul className="quick-access-projects">
       {projects.map((project) => (
@@ -38,7 +32,6 @@ function ProjectLinks({
                 />
               }
             >
-              <Icon size={14} aria-hidden="true" />
               <span className="quick-access-project-name">{project}</span>
             </TooltipTrigger>
             <TooltipContent
@@ -92,9 +85,12 @@ export function QuickAccess() {
         </Link>
       )}
       <section aria-labelledby={favoritesHeading}>
-        <h2 id={favoritesHeading}>Favorites</h2>
+        <h2 id={favoritesHeading}>
+          <Star size={14} aria-hidden="true" />
+          Favorites
+        </h2>
         {favorites.length ? (
-          <ProjectLinks projects={items} icon={Star} />
+          <ProjectLinks projects={items} />
         ) : (
           <p>Star a project to add it here.</p>
         )}
@@ -103,9 +99,12 @@ export function QuickAccess() {
         )}
       </section>
       <section aria-labelledby={recentHeading}>
-        <h2 id={recentHeading}>Recent</h2>
+        <h2 id={recentHeading}>
+          <Clock size={14} aria-hidden="true" />
+          Recent
+        </h2>
         {recent.length ? (
-          <ProjectLinks projects={recent} icon={Clock} />
+          <ProjectLinks projects={recent} />
         ) : (
           <p>Projects you visit appear here.</p>
         )}
