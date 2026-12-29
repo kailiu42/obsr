@@ -33,6 +33,7 @@ use crate::sign::{SignedFormat, SignedOutputs};
 use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
 
+mod check;
 mod imports;
 mod reads;
 mod retry;
@@ -40,6 +41,7 @@ mod saved;
 mod sysrq;
 mod waiting;
 mod yocto;
+pub use check::{CheckFormat, FrozenCheck};
 pub use imports::{ClaimedImport, ImportKey, ImportOwnership, PrivateImport};
 pub use reads::{
     ActiveJob, BuildingJob, ControlJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants,
@@ -1984,6 +1986,8 @@ pub struct PricedCandidate<P = MultibuildName> {
     pub versrel: String,
     /// Recipe type selected at scheduling time, if known.
     pub recipe_type: Option<String>,
+    /// Check policy frozen in this job's execution inputs.
+    pub check: FrozenCheck,
     /// Recipe-specified parallelism ceiling, if any.
     pub recipe_max_jobs: Option<u32>,
     /// Scheduler order, including its priority and fairness fields.
@@ -2125,6 +2129,7 @@ impl PgBuildJobQueue {
     /// Prices up to 64 eligible candidates at a time and claims the chosen job.
     ///
     /// Pages follow the same order and scan budget as [`Self::claim_matching`].
+    /// Rows with an invalid frozen check policy are skipped before pricing.
     /// The callback must respect fairness boundaries and may choose only a job
     /// from its current page. It runs under row locks and must not block.
     /// The database stamps the grant with the new attempt; the caller's
@@ -2157,6 +2162,7 @@ impl PgBuildJobQueue {
     ///
     /// An active hold is returned even for a different slot architecture or a
     /// temporarily locked job, so normal backfill can respect its start time.
+    /// An invalid frozen check policy also leaves the reservation held.
     /// The callback decides admission and grant under the job row lock; it
     /// must not block or perform database work.
     ///
@@ -2202,7 +2208,8 @@ async fn reserved_in_tx(
         r#"SELECT j.id, repository_id, package_name, versrel, recipe_type, recipe_max_jobs,
                   dispatch_score, ready_at, tail_seconds, resource_retries,
                   resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
-                  (f.job_id IS NOT NULL) AS "pesign_followup!", NULL::bigint AS domain_id
+                  (f.job_id IS NOT NULL) AS "pesign_followup!", j.buildinfo AS "buildinfo?",
+                  NULL::text AS task_spec
            FROM build_jobs j
            LEFT JOIN build_followups f ON f.job_id = j.id
            WHERE j.id = $1 AND arch = $2 AND j.kind = 'package' AND j.state = 'scheduled'
@@ -2224,7 +2231,9 @@ async fn reserved_in_tx(
         return Ok(ReservedClaim::Held(reservation));
     };
     let mut priced = priced_page(tx, &selector.arch, [row]).await?;
-    let candidate = priced.pop().ok_or(BuildError::Fenced)?;
+    let Some(candidate) = priced.pop() else {
+        return Ok(ReservedClaim::Held(reservation));
+    };
     let Some(grant) = price(&reservation, &candidate) else {
         return Ok(ReservedClaim::Held(reservation));
     };
@@ -2322,7 +2331,9 @@ async fn priced_in_tx(
         position = (last.dispatch_score, last.id);
         let page_len = page.len() as i64;
         let candidates = priced_page(tx, &selector.arch, page).await?;
-        if let Some((id, grant)) = price(&candidates) {
+        if !candidates.is_empty()
+            && let Some((id, grant)) = price(&candidates)
+        {
             if !candidates.iter().any(|candidate| candidate.id == id) {
                 return Err(BuildError::InvalidInput);
             }
@@ -2365,7 +2376,8 @@ struct CandidateRow {
     resource_floor: Option<Json<ResourceVector>>,
     retry_jobs_cap: Option<i32>,
     pesign_followup: bool,
-    domain_id: Option<i64>,
+    buildinfo: Option<String>,
+    task_spec: Option<String>,
 }
 
 async fn candidate_page(
@@ -2389,7 +2401,8 @@ async fn candidate_page(
                    CASE WHEN $6 THEN resource_floor END AS resource_floor,
                    CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap,
                    (f.job_id IS NOT NULL) AS pesign_followup,
-                   (j.task_spec #>> '{execution,domain_chain,0}')::bigint AS domain_id
+                   CASE WHEN $6 AND j.kind = 'package' THEN j.buildinfo END AS buildinfo,
+                   CASE WHEN $6 AND j.kind = 'yocto_build' THEN j.task_spec::text END AS task_spec
                FROM build_jobs j
                LEFT JOIN build_followups f ON f.job_id = j.id
                WHERE arch = $1 AND j.kind = $8 AND j.state = 'scheduled'
@@ -2408,7 +2421,8 @@ async fn candidate_page(
                    CASE WHEN $6 THEN resource_floor END AS resource_floor,
                    CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap,
                    (f.job_id IS NOT NULL) AS pesign_followup,
-                   (j.task_spec #>> '{execution,domain_chain,0}')::bigint AS domain_id
+                   CASE WHEN $6 AND j.kind = 'package' THEN j.buildinfo END AS buildinfo,
+                   CASE WHEN $6 AND j.kind = 'yocto_build' THEN j.task_spec::text END AS task_spec
                FROM build_jobs j
                LEFT JOIN build_followups f ON f.job_id = j.id
                WHERE arch = $1 AND j.kind = $8 AND j.state = 'scheduled' AND dispatch_score < $2
@@ -2424,7 +2438,7 @@ async fn candidate_page(
                recipe_max_jobs, dispatch_score AS "dispatch_score!",
                ready_at AS "ready_at!", tail_seconds, resource_retries AS "resource_retries!",
                resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
-               pesign_followup AS "pesign_followup!", domain_id
+               pesign_followup AS "pesign_followup!", buildinfo, task_spec
            FROM tied
            UNION ALL SELECT * FROM lower
            ORDER BY "dispatch_score!" DESC, "id!""#,
@@ -2449,28 +2463,36 @@ async fn priced_page(
 ) -> Result<Vec<PricedCandidate>, BuildError> {
     let rows = page
         .into_iter()
-        .map(|mut row| {
-            let package = std::mem::take(&mut row.package_name).try_into()?;
-            Ok((row, package))
+        .filter_map(|mut row| {
+            let check = check::package(row.buildinfo.take().as_deref(), row.recipe_type.as_deref());
+            (check != FrozenCheck::Invalid).then(|| {
+                let package = std::mem::take(&mut row.package_name).try_into()?;
+                Ok((row, package, check))
+            })
         })
-        .collect::<Result<Vec<(_, MultibuildName)>, BuildError>>()?;
+        .collect::<Result<Vec<(_, MultibuildName, FrozenCheck)>, BuildError>>()?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let policies = policies::load_effective_scopes(
         connection,
         rows.iter()
-            .map(|(row, package)| (row.repository_id, Some(package))),
+            .map(|(row, package, _)| (row.repository_id, Some(package))),
     )
     .await?;
     let profiles = profiles::load_pricing_batch(
         connection,
         arch,
         rows.iter()
-            .map(|(row, package)| (row.repository_id, package.as_str())),
+            .map(|(row, package, _)| (row.repository_id, package.as_str())),
     )
     .await?;
     rows.into_iter()
         .zip(policies)
         .zip(profiles)
-        .map(|(((row, package), policy), profiles)| row.price(package, policy, profiles))
+        .map(|(((row, package, check), policy), profiles)| {
+            row.price(package, check, policy, profiles)
+        })
         .collect()
 }
 
@@ -2478,6 +2500,7 @@ impl CandidateRow {
     fn price<P>(
         self,
         package_name: P,
+        check: FrozenCheck,
         policy: EffectivePolicy,
         (profile, sibling_profile): profiles::PricingProfiles,
     ) -> Result<PricedCandidate<P>, BuildError> {
@@ -2488,6 +2511,7 @@ impl CandidateRow {
             pesign_followup: self.pesign_followup,
             versrel: self.versrel,
             recipe_type: self.recipe_type,
+            check,
             recipe_max_jobs: self
                 .recipe_max_jobs
                 .map(u32::try_from)

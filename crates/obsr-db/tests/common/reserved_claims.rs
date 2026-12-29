@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobSelector, CancelMode, CancelOutcome, MatchCursor, PgBuildJobs,
-    PricedCandidate, ReservedClaim,
+    BuildJobRepository, BuildJobSelector, CancelMode, CancelOutcome, CheckFormat, FrozenCheck,
+    MatchCursor, PgBuildJobs, PricedCandidate, ReservedClaim,
 };
 use obsr_db::build::reservations::{self, ReservationRequest, WorkerReservation};
 use obsr_model::types::{
@@ -11,6 +11,7 @@ use obsr_model::types::{
 use time::{Duration, OffsetDateTime};
 use tokio::time::timeout;
 
+use super::build_dispatch_claims::{RPM_DISABLED, assert_unassigned, set_frozen_payload};
 use super::{DEADLINE, Fixture, LEASE, selector};
 
 const WORKER: &str = "reserved-worker";
@@ -171,6 +172,7 @@ async fn reserved_claim_bypasses_higher_scores_and_publishes_the_attempt_grant()
 async fn declined_reserved_claim_returns_the_hold_and_allows_backfill() {
     let fixture = Fixture::start().await;
     let id = fixture.schedule("reserved", false).await;
+    set_frozen_payload(&fixture, id, Some("spec"), RPM_DISABLED).await;
     let backfill = fixture.schedule("backfill", false).await;
     let hold = reserve(&fixture, id).await;
     let selector = selector("reserved-session");
@@ -182,6 +184,7 @@ async fn declined_reserved_claim_returns_the_hold_and_allows_backfill() {
             priced = true;
             assert_same_hold(actual, &hold);
             assert_eq!(job.id, id);
+            assert_eq!(job.check, FrozenCheck::Disabled(CheckFormat::Rpm));
             None
         })
         .await
@@ -209,7 +212,7 @@ async fn declined_reserved_claim_returns_the_hold_and_allows_backfill() {
         .expect("claim through the ordinary pricing path")
         .expect("the other job can backfill the worker");
     assert_eq!(claim.item.lease.job.id, backfill);
-    assert_eq!(fixture.state(id).await, "scheduled");
+    assert_unassigned(&fixture, &[id.get()]).await;
     let mut conn = fixture
         .test
         .db()
@@ -227,15 +230,42 @@ async fn declined_reserved_claim_returns_the_hold_and_allows_backfill() {
 }
 
 #[tokio::test]
+async fn invalid_frozen_payload_leaves_the_reservation_held_without_pricing() {
+    let fixture = Fixture::start().await;
+    let id = fixture.schedule("invalid-reserved", false).await;
+    set_frozen_payload(&fixture, id, Some("dsc"), RPM_DISABLED).await;
+    let hold = reserve(&fixture, id).await;
+
+    assert_held_without_pricing(&fixture, &selector("reserved-session"), &hold).await;
+    assert_unassigned(&fixture, &[id.get()]).await;
+    let mut conn = fixture
+        .test
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("read the reservation after the rejected claim");
+    let active = reservations::active_for_worker(&mut conn, WORKER)
+        .await
+        .expect("look up the hold")
+        .expect("the invalid payload must not consume the reservation");
+    assert_same_hold(&active, &hold);
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn concurrent_reserved_claims_price_and_assign_only_once() {
     let fixture = Fixture::start().await;
     let id = fixture.schedule("reserved", false).await;
+    set_frozen_payload(&fixture, id, Some("spec"), RPM_DISABLED).await;
     let hold = reserve(&fixture, id).await;
     let pricing_calls = AtomicUsize::new(0);
     let price = |actual: &WorkerReservation, job: &PricedCandidate| {
         pricing_calls.fetch_add(1, Ordering::Relaxed);
         assert_same_hold(actual, &hold);
         assert_eq!(job.id, id);
+        assert_eq!(job.check, FrozenCheck::Disabled(CheckFormat::Rpm));
         Some(grant())
     };
     let first = selector("first-session");
@@ -264,7 +294,26 @@ async fn concurrent_reserved_claims_price_and_assign_only_once() {
     let claim = winner.expect("one of the callers must assign the reserved job");
     assert_eq!(claim.item.lease.job.id, id);
     assert_eq!(claim.item.lease.job.attempt.get(), 1);
+    assert_eq!(claim.item.buildinfo, RPM_DISABLED);
     assert_eq!(pricing_calls.load(Ordering::Relaxed), 1);
+    let mut conn = fixture
+        .test
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("read the concurrent winner's assignment");
+    assert_eq!(
+        PgBuildJobs
+            .resource_grant(&mut conn, claim.item.lease.job)
+            .await
+            .expect("read the winner's grant"),
+        Some(GrantRecord {
+            attempt: 1,
+            ..grant()
+        }),
+    );
+    drop(conn);
     fixture.close().await;
 }
 
