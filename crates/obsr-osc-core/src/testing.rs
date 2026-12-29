@@ -64,6 +64,16 @@ impl ScriptedStep {
         self
     }
 
+    /// Set a response header for this exchange.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the header name or value is invalid.
+    pub fn with_response_header(mut self, name: &str, value: &str) -> Self {
+        self.response = self.response.insert_header(name, value);
+        self
+    }
+
     /// Allow a known redundant GET to be skipped by either client.
     ///
     /// # Panics

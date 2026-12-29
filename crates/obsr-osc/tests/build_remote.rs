@@ -209,23 +209,13 @@ async fn results_report_bad_gateway_without_retries() {
 }
 
 #[tokio::test]
-async fn results_watch_keeps_multibuild_disabled_after_unsupported_response() {
-    let server = ScriptedServer::start([
-        ScriptedStep::new(
-            "GET",
-            "/build/testproject/_result?package=python-MarkupSafe&multibuild=1&locallink=1&repository=one&repository=two&arch=x86_64",
-            400,
-            b"<status code=\"bad_request\"><summary>unsupported multibuild parameter</summary></status>",
-        ),
-        get(
-            "/build/testproject/_result?package=python-MarkupSafe&repository=one&repository=two&arch=x86_64",
-            DIRTY,
-        ),
-        get(
-            &format!("/build/testproject/_result?package=python-MarkupSafe&oldstate={STATE}&repository=one&repository=two&arch=x86_64"),
-            CLEAN,
-        ),
-    ])
+async fn results_watch_reports_multibuild_bad_request_without_resending() {
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "GET",
+        "/build/testproject/_result?package=python-MarkupSafe&multibuild=1&locallink=1&repository=one&repository=two&arch=x86_64",
+        400,
+        b"<status code=\"bad_request\"><summary>unsupported multibuild parameter</summary></status>",
+    )])
     .await;
     let dir = setup(&server, "");
     let output = invoke(
@@ -245,7 +235,12 @@ async fn results_watch_keeps_multibuild_disabled_after_unsupported_response() {
         ],
     )
     .await;
-    assert_output(&output, 0, &[DIRTY, CLEAN].concat(), b"");
+    assert_output(
+        &output,
+        1,
+        b"",
+        b"Server returned an error: HTTP Error 400: Bad Request\nunsupported multibuild parameter\n",
+    );
 }
 
 #[tokio::test]

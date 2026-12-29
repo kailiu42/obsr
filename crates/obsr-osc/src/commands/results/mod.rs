@@ -160,7 +160,7 @@ pub(crate) async fn run(
         }
         None => Vec::new(),
     };
-    let mut multibuild = package.is_some() && !args.no_multibuild;
+    let multibuild = package.is_some() && !args.no_multibuild;
     let mut old_state = None;
     let mut failed = false;
     let mut printed = false;
@@ -174,7 +174,6 @@ pub(crate) async fn run(
         query.repositories = &repositories;
         query.arches = &arches;
         let page = remote.results(&project, &query).await?;
-        multibuild = page.multibuild;
         let mut waiting = args.watch && is_waiting(&page.results);
 
         // Machine-readable output filters statuses and their now-empty targets before

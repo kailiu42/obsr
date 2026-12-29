@@ -42,8 +42,6 @@ pub struct ResultsPage {
     pub results: ResultList,
     /// Original XML response bytes.
     pub xml: Bytes,
-    /// Whether the server accepted multibuild and local-link expansion.
-    pub multibuild: bool,
 }
 
 /// Coordinates of a single package build.
@@ -379,31 +377,29 @@ impl Remote<'_> {
     ) -> Result<ResultsPage, ApiError> {
         use QueryValue::{Bool, Repeated, Text};
 
-        let mut multibuild = filters.multibuild;
-        let mut restarts = 0_u32;
         let mut query = Vec::with_capacity(8);
-        let xml = loop {
-            query.clear();
-            if let Some(package) = filters.package {
-                query.push(("package", Text(package)));
-            }
-            if let Some(old_state) = filters.old_state {
-                query.push(("oldstate", Text(old_state)));
-            }
-            if filters.last_build {
-                query.push(("lastbuild", Bool(true)));
-            }
-            if multibuild {
-                query.extend([("multibuild", Bool(true)), ("locallink", Bool(true))]);
-            }
-            if let Some(code) = filters.code {
-                query.push(("code", Text(code)));
-            }
-            query.extend([
-                ("repository", Repeated(filters.repositories)),
-                ("arch", Repeated(filters.arches)),
-            ]);
+        if let Some(package) = filters.package {
+            query.push(("package", Text(package)));
+        }
+        if let Some(old_state) = filters.old_state {
+            query.push(("oldstate", Text(old_state)));
+        }
+        if filters.last_build {
+            query.push(("lastbuild", Bool(true)));
+        }
+        if filters.multibuild {
+            query.extend([("multibuild", Bool(true)), ("locallink", Bool(true))]);
+        }
+        if let Some(code) = filters.code {
+            query.push(("code", Text(code)));
+        }
+        query.extend([
+            ("repository", Repeated(filters.repositories)),
+            ("arch", Repeated(filters.arches)),
+        ]);
 
+        let mut restarts = 0_u32;
+        let xml = loop {
             match self
                 .send(
                     Method::GET,
@@ -424,29 +420,13 @@ impl Remote<'_> {
                         .backoff(restarts, None, Some(code))
                         .await;
                 }
-                Err(
-                    error @ ApiError::Http {
-                        code: StatusCode::BAD_REQUEST,
-                        ..
-                    },
-                ) if multibuild
-                    && error
-                        .summary()
-                        .is_some_and(|summary| summary.contains("multibuild")) =>
-                {
-                    multibuild = false;
-                }
                 Err(error) => return Err(error),
             }
         };
         let text = std::str::from_utf8(&xml)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let results = xml::from_str(text)?;
-        Ok(ResultsPage {
-            results,
-            xml,
-            multibuild,
-        })
+        Ok(ResultsPage { results, xml })
     }
 
     /// Read distinct build flavors from the base package's expanded source manifest.

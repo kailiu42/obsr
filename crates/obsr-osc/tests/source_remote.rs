@@ -198,7 +198,7 @@ async fn whois_deduplicates_logins_and_reports_missing_optional_profile_fields()
 }
 
 #[tokio::test]
-async fn signkey_selects_modern_public_keys_or_certificates_without_fallback() {
+async fn signkey_displays_server_inherited_material_without_probing() {
     const PUBLIC_KEY: &str = r#"<pubkey userid="OBS &amp; friends" algo="RSA" keysize="2048" expires="1" fingerprint="AB CD">PUBLIC KEY</pubkey>"#;
     const CERT: &str = r#"<sslcert subject="CN=Project" keyid="10" serial="11" issuer="CN=Issuer" algo="RSA" keysize="4096" begins="0" expires="2" fingerprint="EF 01">CERTIFICATE</sslcert>"#;
     let material = format!(r#"<keyinfo project="Parent">{PUBLIC_KEY}{CERT}</keyinfo>"#);
@@ -225,7 +225,7 @@ async fn signkey_selects_modern_public_keys_or_certificates_without_fallback() {
             ),
         ),
         (
-            &["signkey", "--sslcert", "Parent:Child"],
+            &["signkey", "--notraverse", "--sslcert", "Parent:Child"],
             concat!(
                 "Type        : SSL certificate\n",
                 "Subject     : CN=Project\n",
@@ -255,58 +255,34 @@ async fn signkey_selects_modern_public_keys_or_certificates_without_fallback() {
             b"",
         );
     }
-    server.verify().expect("modern signing key requests");
+    server.verify().expect("one keyinfo request per command");
 }
 
 #[tokio::test]
-async fn signkey_legacy_reads_follow_only_404_and_respect_no_traversal() {
-    let missing = |path| ScriptedStep::new("GET", path, 404, b"");
-    let forbidden = |path| ScriptedStep::new("GET", path, 403, b"");
-    let server = ScriptedServer::start([
-        missing("/source/P:C/_keyinfo"),
-        missing("/source/P:C/_pubkey"),
-        get("/source/P/_pubkey", b"PARENT KEY\n"),
-        missing("/source/P:C/_keyinfo"),
-        missing("/source/P:C/_project/_sslcert?meta=1"),
-        get(
-            "/source/P/_project/_sslcert?meta=1",
-            b"PARENT CERTIFICATE\n",
-        ),
-        missing("/source/P:C/_keyinfo"),
-        missing("/source/P:C/_pubkey"),
-        forbidden("/source/P:C/_keyinfo"),
-        missing("/source/P:C/_keyinfo"),
-        forbidden("/source/P:C/_project/_sslcert?meta=1"),
-    ])
-    .await;
-    let denied = b"Server returned an error: HTTP Error 403: Forbidden\n";
-    type KeyCase<'a> = (&'a [&'a str], i32, &'a [u8], &'a [u8]);
-    let cases: &[KeyCase<'_>] = &[
-        (&["signkey", "P:C"], 0, b"PARENT KEY\n\n", b""),
-        (
-            &["signkey", "--sslcert", "P:C"],
-            0,
-            b"PARENT CERTIFICATE\n\n",
-            b"",
-        ),
-        (&["signkey", "--notraverse", "P:C"], 0, b"", b""),
-        (&["signkey", "P:C"], 1, b"", denied),
-        (&["signkey", "--sslcert", "P:C"], 1, b"", denied),
-    ];
-    for (args, code, stdout, stderr) in cases {
-        let (_cwd, mut command) = osc(&server.uri());
-        check(
-            command
-                .args(*args)
-                .output()
-                .await
-                .expect("resolve signing material"),
-            *code,
-            stdout,
-            stderr,
-        );
+async fn signkey_reports_keyinfo_errors_without_probing() {
+    for (status, reason) in [(404, "Not Found"), (403, "Forbidden")] {
+        let stderr = format!("Server returned an error: HTTP Error {status}: {reason}\n");
+        for options in [&[][..], &["--sslcert"][..], &["--notraverse"][..]] {
+            let step = ScriptedStep::new("GET", "/source/P:C/_keyinfo", status, b"");
+            let server = ScriptedServer::start([step]).await;
+            let (_cwd, mut command) = osc(&server.uri());
+            check(
+                command
+                    .arg("signkey")
+                    .args(options)
+                    .arg("P:C")
+                    .output()
+                    .await
+                    .expect("read signing material"),
+                1,
+                b"",
+                stderr.as_bytes(),
+            );
+            server
+                .verify()
+                .expect("only the requested keyinfo endpoint");
+        }
     }
-    server.verify().expect("legacy lookup order");
 }
 
 #[tokio::test]
