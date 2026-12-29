@@ -11,6 +11,7 @@ use prost::Message;
 use thiserror::Error;
 
 use crate::capability::{IssueError, encoded_claims_len, valid_claims};
+use crate::recipe_check::supports_yocto;
 use crate::worker::v1::{
     AssignJob, CacheGrant, CapabilityClaims, LayerGrant, YoctoBitbakeSnapshot, YoctoExecution,
     YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoTask,
@@ -26,6 +27,8 @@ const MAX_TARGETS: usize = 256;
 const MAX_LAYERS: usize = 256;
 const MAX_REVISIONS: usize = 4096;
 const MAX_DOMAINS: usize = 16;
+const TASK_SCHEMA_V1: u32 = 1;
+const TASK_SCHEMA_V2: u32 = 2;
 
 // Allow for the capability token, job identity, resource grant, and protobuf framing.
 const YOCTO_ASSIGN_RESERVE: usize = 16 * 1024;
@@ -57,16 +60,19 @@ impl YoctoTaskTooLarge {
 /// # Errors
 ///
 /// Returns an error if the execution context or a snapshot's storage route is missing,
-/// or if the job has check exclusions not representable by this protocol.
+/// or if check exclusions are duplicated or out of order.
 /// The caller must still validate the resulting task before sending it.
 pub fn task(
     spec: YoctoJobSpec,
     units: impl IntoIterator<Item = String>,
     mut storage_url: impl FnMut(&ProjectName) -> Option<String>,
 ) -> Result<YoctoTask, YoctoTaskError> {
-    if !spec.check_disabled_units.is_empty() {
-        return Err(YoctoTaskError::UnsupportedCheckDisabledUnits);
-    }
+    validate_check_order(&spec.check_disabled_units)?;
+    let schema_version = if spec.check_disabled_units.is_empty() {
+        TASK_SCHEMA_V1
+    } else {
+        TASK_SCHEMA_V2
+    };
     let execution = spec.execution.ok_or(YoctoTaskError::MissingExecution)?;
     let bitbake = execution.bitbake;
     let url = storage_url(&bitbake.project).ok_or(YoctoTaskError::BitbakeStorageUrl)?;
@@ -95,7 +101,7 @@ pub fn task(
         })
         .collect::<Result<_, YoctoTaskError>>()?;
     Ok(YoctoTask {
-        schema_version: spec.version.into(),
+        schema_version,
         plan_id: spec.plan_id,
         mode: match spec.mode {
             YoctoJobMode::Batch => YoctoMode::Batch,
@@ -142,7 +148,30 @@ pub fn task(
             domain_chain: execution.domain_chain,
         }),
         ignore_sstate: spec.ignore_sstate,
+        check_disabled_units: spec
+            .check_disabled_units
+            .into_iter()
+            .map(Into::into)
+            .collect(),
     })
+}
+
+/// Checks that frozen check exclusions belong to the actual execution closure.
+///
+/// Call with the full closure, not just the units reported as job results.
+///
+/// # Errors
+///
+/// Returns an error if any excluded unit is outside the closure.
+pub fn validate_check_disabled_units_in_closure(
+    spec: &YoctoJobSpec,
+    contains: impl FnMut(&MultibuildName) -> bool,
+) -> Result<(), YoctoTaskError> {
+    if spec.check_disabled_units.iter().all(contains) {
+        Ok(())
+    } else {
+        Err(YoctoTaskError::CheckDisabledUnitOutsideClosure)
+    }
 }
 
 /// Checks the task size assuming the largest permitted storage URL for every snapshot.
@@ -151,8 +180,8 @@ pub fn task(
 ///
 /// # Errors
 ///
-/// Returns an error if the execution context is missing, the job has check exclusions
-/// not representable by this protocol, or the estimated task is too large.
+/// Returns an error if the execution context is missing, check exclusions are
+/// duplicated or out of order, or the estimated task is too large.
 pub fn task_budget<'a>(
     spec: &YoctoJobSpec,
     units: impl IntoIterator<Item = &'a MultibuildName>,
@@ -280,9 +309,21 @@ pub enum YoctoTaskError {
     /// An sstate exclusion was listed more than once.
     #[error("duplicate Yocto sstate exclusion")]
     DuplicateIgnoreSstate,
-    /// The job has check exclusions that the worker protocol cannot represent.
-    #[error("the Yocto worker protocol does not support check exclusions")]
-    UnsupportedCheckDisabledUnits,
+    /// The session lacks the revision or capabilities required by the task.
+    #[error("worker session does not support this Yocto task")]
+    UnsupportedSession,
+    /// Check exclusions are present for v1 or absent for v2.
+    #[error("Yocto check exclusions do not match the task schema")]
+    CheckDisabledUnitsVersion,
+    /// A check exclusion is not a valid OBS build unit.
+    #[error("invalid Yocto check exclusion unit")]
+    CheckDisabledUnit,
+    /// Check exclusions are not strictly ascending.
+    #[error("Yocto check exclusions must be unique and sorted")]
+    CheckDisabledUnitOrder,
+    /// A check exclusion is not part of the actual execution closure.
+    #[error("Yocto check exclusion is outside the execution closure")]
+    CheckDisabledUnitOutsideClosure,
     /// The execution context is absent.
     #[error("missing Yocto execution context")]
     MissingExecution,
@@ -410,10 +451,60 @@ pub enum YoctoTaskError {
 /// Returns [`YoctoTaskError`] for an unsupported schema, missing required data,
 /// or a value that violates the task's syntax, bounds, or consistency rules.
 pub fn validate_task(task: &YoctoTask) -> Result<(), YoctoTaskError> {
+    if task.schema_version != TASK_SCHEMA_V1 {
+        return Err(YoctoTaskError::SchemaVersion);
+    }
+    validate_task_payload(task)
+}
+
+/// Validates a decoded Yocto task against the current negotiated session.
+///
+/// Recheck on resume or reassignment with the session's effective capabilities.
+/// This validates structure, not membership in the actual execution closure.
+///
+/// # Errors
+///
+/// Returns a structural [`YoctoTaskError`] for malformed tasks, or
+/// [`YoctoTaskError::UnsupportedSession`] for a valid task the session cannot run.
+pub fn validate_task_for_session(
+    task: &YoctoTask,
+    revision: u32,
+    has_capability: impl Fn(&str) -> bool,
+) -> Result<(), YoctoTaskError> {
+    validate_task_payload(task)?;
+    if supports_yocto(
+        revision,
+        task.schema_version == TASK_SCHEMA_V2,
+        has_capability,
+    ) {
+        Ok(())
+    } else {
+        Err(YoctoTaskError::UnsupportedSession)
+    }
+}
+
+fn validate_check_order(units: &[impl Ord]) -> Result<(), YoctoTaskError> {
+    if units.windows(2).any(|pair| pair[0] >= pair[1]) {
+        Err(YoctoTaskError::CheckDisabledUnitOrder)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_task_payload(task: &YoctoTask) -> Result<(), YoctoTaskError> {
     use YoctoTaskError as E;
 
-    if task.schema_version != 1 {
-        return Err(E::SchemaVersion);
+    let exclusions = &task.check_disabled_units;
+    match (task.schema_version, exclusions.is_empty()) {
+        (TASK_SCHEMA_V1, true) | (TASK_SCHEMA_V2, false) => {}
+        (TASK_SCHEMA_V1 | TASK_SCHEMA_V2, _) => return Err(E::CheckDisabledUnitsVersion),
+        _ => return Err(E::SchemaVersion),
+    }
+    // MultibuildName preserves wire spelling and orders by its inner string.
+    validate_check_order(exclusions)?;
+    for unit in exclusions {
+        unit.parse::<MultibuildName>()
+            .map_err(|_| E::CheckDisabledUnit)?;
     }
     if task.plan_id <= 0 {
         return Err(E::PlanId);
@@ -748,6 +839,7 @@ mod tests {
                 domain_chain: vec![21, 5],
             }),
             ignore_sstate: vec!["linux-yocto".into()],
+            check_disabled_units: Vec::new(),
         }
     }
 
@@ -812,9 +904,10 @@ mod tests {
     }
 
     #[test]
-    fn task_rejects_check_exclusions_that_are_not_on_the_wire() {
+    fn task_keeps_v1_for_legacy_specs_and_freezes_v2_exclusions() {
         let unit: MultibuildName = "sdk".parse().expect("unit");
-        let spec = YoctoJobSpec {
+        let dep: MultibuildName = "lib:native".parse().expect("dependency unit");
+        let mut spec = YoctoJobSpec {
             version: YoctoSchemaVersion::V1,
             plan_id: 49,
             mode: YoctoJobMode::Batch,
@@ -822,15 +915,68 @@ mod tests {
             execution: Some(frozen_execution()),
             inputs: Vec::new(),
             ignore_sstate: Vec::new(),
-            check_disabled_units: vec![unit.clone()],
+            check_disabled_units: Vec::new(),
         };
+        let convert = |spec| {
+            super::task(spec, [unit.as_str().to_owned()], |_| {
+                Some("https://example.test".into())
+            })
+        };
+        let v1 = convert(spec.clone()).expect("legacy task");
+        assert_eq!(validate_task(&v1), Ok(()));
+
+        spec.check_disabled_units = vec![dep.clone(), unit.clone()];
         assert_eq!(
-            task_budget(&spec, [&unit]),
-            Err(E::UnsupportedCheckDisabledUnits)
+            validate_check_disabled_units_in_closure(&spec, |name| name == &unit || name == &dep),
+            Ok(())
         );
         assert_eq!(
-            super::task(spec, [unit.into()], |_| Some("https://example.test".into())).unwrap_err(),
-            E::UnsupportedCheckDisabledUnits
+            validate_check_disabled_units_in_closure(&spec, |name| name == &unit),
+            Err(E::CheckDisabledUnitOutsideClosure)
+        );
+        let v2 = convert(spec.clone()).expect("task with exclusions");
+        assert_eq!(validate_task(&v2), Err(E::SchemaVersion));
+        assert_eq!(validate_task_for_session(&v2, 3, |_| true), Ok(()));
+        assert_eq!(v2.units, ["sdk"]);
+        assert_eq!(v2.check_disabled_units, ["lib:native", "sdk"]);
+        let mut extended = v1.encode_to_vec();
+        assert_eq!(&extended[..2], b"\x08\x01");
+        extended[1] = 2;
+        extended.extend_from_slice(b"\x4a\x0alib:native\x4a\x03sdk");
+        assert_eq!(v2.encode_to_vec(), extended);
+        assert_eq!(YoctoTask::decode(extended.as_slice()).expect("v2 task"), v2);
+
+        spec.check_disabled_units.swap(0, 1);
+        assert_eq!(task_budget(&spec, [&unit]), Err(E::CheckDisabledUnitOrder));
+        assert_eq!(
+            convert(spec).expect_err("out-of-order exclusions"),
+            E::CheckDisabledUnitOrder
+        );
+    }
+
+    #[test]
+    fn session_validation_distinguishes_malformed_policy_from_missing_support() {
+        for (version, names, expected) in [
+            (1, &["sdk"][..], E::CheckDisabledUnitsVersion),
+            (2, &[][..], E::CheckDisabledUnitsVersion),
+            (3, &["sdk"][..], E::SchemaVersion),
+            (2, &["bad/unit"][..], E::CheckDisabledUnit),
+            (2, &["lib", "lib"][..], E::CheckDisabledUnitOrder),
+            (2, &["sdk", "lib"][..], E::CheckDisabledUnitOrder),
+        ] {
+            let mut assignment = task();
+            assignment.schema_version = version;
+            assignment.check_disabled_units = names.iter().map(|name| (*name).into()).collect();
+            assert_eq!(
+                validate_task_for_session(&assignment, 2, |_| false),
+                Err(expected)
+            );
+        }
+        let mut assignment = task();
+        assignment.check_disabled_units.push("sdk".into());
+        assert_eq!(
+            validate_task(&assignment),
+            Err(E::CheckDisabledUnitsVersion)
         );
     }
 
@@ -859,7 +1005,7 @@ mod tests {
                 sha256: "a1".repeat(32).parse().expect("digest"),
             }],
             ignore_sstate: Vec::new(),
-            check_disabled_units: Vec::new(),
+            check_disabled_units: vec!["sdk".parse().expect("unit")],
         };
         let under = super::task(spec.clone(), ["sdk".into()], |_| {
             Some("x".repeat(MAX_STORAGE_URL_BYTES))
@@ -878,6 +1024,8 @@ mod tests {
                 limit: MAX_YOCTO_TASK_BYTES,
             }))
         );
+        spec.check_disabled_units.clear();
+        assert_eq!(task_budget(&spec, &units), Ok(()));
     }
 
     #[test]
@@ -919,7 +1067,9 @@ mod tests {
         let mut reply = SessionResponse {
             message: Some(session_response::Message::AssignJob(AssignJob {
                 yocto_task: Some(YoctoTask {
+                    schema_version: TASK_SCHEMA_V2,
                     units: vec!["x".repeat(MAX_MESSAGE_BYTES - 32)],
+                    check_disabled_units: vec!["sdk".into()],
                     ..Default::default()
                 }),
                 ..Default::default()

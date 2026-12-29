@@ -1,6 +1,6 @@
 //! Durable state machines and their JSON contract for model drift checks.
 
-use obsr_model::types::TransferState;
+use obsr_model::{scc::RunState, types::TransferState};
 use serde::{Deserialize, Serialize};
 
 use crate::build::jobs::BuildJobState;
@@ -32,6 +32,43 @@ pub trait StateMachine: Copy + Eq + 'static {
     /// Returns whether this pair represents a legal state change.
     fn allows(from: Self, to: Self) -> bool {
         Self::TRANSITIONS.contains(&(from, to))
+    }
+}
+
+impl StateMachine for RunState {
+    const MACHINE: &'static str = "scc_run";
+    const STATES: &'static [Self] = &[
+        Self::Running,
+        Self::Stable,
+        Self::Observed,
+        Self::Held,
+        Self::Discarded,
+        Self::Superseded,
+        Self::GraphChanged,
+        Self::Failed,
+    ];
+    const INITIAL: &'static [Self] = &[Self::Running];
+    const TRANSITIONS: &'static [(Self, Self)] = &[
+        (Self::Running, Self::Stable),
+        (Self::Running, Self::Observed),
+        (Self::Running, Self::Held),
+        (Self::Running, Self::Discarded),
+        (Self::Running, Self::Superseded),
+        (Self::Running, Self::GraphChanged),
+        (Self::Running, Self::Failed),
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stable => "stable",
+            Self::Observed => "observed",
+            Self::Held => "held",
+            Self::Discarded => "discarded",
+            Self::Superseded => "superseded",
+            Self::GraphChanged => "graph_changed",
+            Self::Failed => "failed",
+        }
     }
 }
 

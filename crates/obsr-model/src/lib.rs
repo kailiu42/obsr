@@ -6,6 +6,7 @@
 
 pub mod egress;
 pub mod events;
+pub mod scc;
 pub mod scm;
 pub mod search;
 pub mod service;

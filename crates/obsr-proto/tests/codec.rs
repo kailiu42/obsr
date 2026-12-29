@@ -1,5 +1,9 @@
 use std::fmt::Debug;
 
+use obsr_proto::recipe_check::{
+    AssignmentPayload, AssignmentPayloadError, RecipeCheckFormat, assignment_payload,
+    supports_ordinary, supports_yocto,
+};
 use obsr_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, BootFailure, CancelJob,
     CancelMode, CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
@@ -14,7 +18,7 @@ use obsr_proto::worker::v1::{
     YoctoTask, YoctoUnitResult, session_request::Message as RequestMessage,
     session_response::Message as ResponseMessage, yocto_unit_result::Status as UnitStatus,
 };
-use obsr_proto::yocto::{YoctoTaskError, validate_task};
+use obsr_proto::yocto::{YoctoTaskError, validate_task, validate_task_for_session};
 use prost::Message;
 
 const JOB_ID: u64 = 1 << 40;
@@ -451,6 +455,109 @@ fn assign_job_grant_preserves_v1_wire_compatibility() {
 }
 
 #[test]
+fn ordinary_recipe_check_keeps_literal_buildinfo_at_tag_six() {
+    let cases = [
+        (&b"\x32\x0c<buildinfo/>"[..], &b"<buildinfo/>"[..], Ok(None)),
+        (
+            b"\x32\x27<buildinfo><check>0</check></buildinfo>",
+            b"<buildinfo><check>0</check></buildinfo>",
+            Ok(Some(false)),
+        ),
+        (
+            b"\x32\x27<buildinfo><check>1</check></buildinfo>",
+            b"<buildinfo><check>1</check></buildinfo>",
+            Ok(Some(true)),
+        ),
+        (
+            b"\x32\x27<buildinfo><check>2</check></buildinfo>",
+            b"<buildinfo><check>2</check></buildinfo>",
+            Err(AssignmentPayloadError::InvalidBuildInfo),
+        ),
+    ];
+    for (wire, xml, expected) in cases {
+        let old = legacy::AssignJob::decode(wire).expect("old decoder accepts opaque XML");
+        assert_eq!(old.buildinfo, xml);
+        assert_eq!(old.encode_to_vec(), wire);
+
+        let current = AssignJob::decode(wire).expect("current decoder accepts opaque XML");
+        assert_eq!(current.buildinfo, xml);
+        assert_eq!(current.encode_to_vec(), wire);
+        let check = assignment_payload(&current).map(|payload| match payload {
+            AssignmentPayload::Ordinary { check } => check,
+            AssignmentPayload::Yocto(_) => panic!("field 6 must not select Yocto"),
+        });
+        assert_eq!(check, expected);
+    }
+}
+
+#[test]
+fn assignment_requires_exactly_one_payload() {
+    // The same wire envelope can encode both fields: protobuf alone does not
+    // enforce the contract, and a conflicting payload must not prefer either.
+    let empty = AssignJob::decode(&[][..]).expect("empty envelope decodes");
+    assert!(matches!(
+        assignment_payload(&empty),
+        Err(AssignmentPayloadError::Missing)
+    ));
+
+    let yocto = AssignJob::decode(&b"\x4a\x02\x08\x01"[..]).expect("Yocto envelope decodes");
+    assert!(matches!(
+        assignment_payload(&yocto),
+        Ok(AssignmentPayload::Yocto(task)) if task.schema_version == 1
+    ));
+
+    let conflicting = AssignJob::decode(&b"\x32\x0c<buildinfo/>\x4a\x02\x08\x01"[..])
+        .expect("conflicting envelope decodes");
+    assert!(matches!(
+        assignment_payload(&conflicting),
+        Err(AssignmentPayloadError::Conflicting)
+    ));
+}
+
+#[test]
+fn recipe_check_capability_labels_are_exact_and_format_specific() {
+    use RecipeCheckFormat::{Alpine, Arch, Debian, Rpm, Yocto};
+
+    let labels = [
+        (Rpm, "recipe-check-v1:rpm"),
+        (Debian, "recipe-check-v1:debian"),
+        (Arch, "recipe-check-v1:arch"),
+        (Alpine, "recipe-check-v1:alpine"),
+        (Yocto, "recipe-check-v1:yocto"),
+    ];
+    for (format, label) in labels {
+        assert_eq!(format.capability(), label);
+        assert_eq!(RecipeCheckFormat::from_capability(label), Some(format));
+    }
+    for unknown in [
+        "recipe-check-v1",
+        "recipe-check-v1:RPM",
+        "recipe-check-v1:rpm ",
+        "recipe-check-v2:rpm",
+        "recipe-check-v1:*",
+        "yocto",
+    ] {
+        assert_eq!(RecipeCheckFormat::from_capability(unknown), None);
+    }
+
+    for format in [Rpm, Debian, Arch, Alpine] {
+        for check in [None, Some(true), Some(false)] {
+            assert_eq!(
+                supports_ordinary(format, check, |_| false),
+                check != Some(false)
+            );
+            for (advertised_format, label) in labels {
+                assert_eq!(
+                    supports_ordinary(format, check, |capability| capability == label),
+                    check != Some(false) || format == advertised_format,
+                    "{format:?} with {check:?} and only {label}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn yocto_task_is_an_additive_assign_job_field() {
     let legacy = b"\x08\x13\x10\x02\x18\x14\x20\x15\x2a\x01j\x3a\x01t\
                    \x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a";
@@ -490,6 +597,7 @@ fn yocto_task_is_an_additive_assign_job_field() {
             }],
             execution: None,
             ignore_sstate: Vec::new(),
+            check_disabled_units: Vec::new(),
         }),
     };
     let fields = [
@@ -502,6 +610,43 @@ fn yocto_task_is_an_additive_assign_job_field() {
     assert_eq!(
         assignment.encode_to_vec(),
         [&legacy[..], fields.as_slice()].concat()
+    );
+}
+
+#[test]
+fn yocto_recipe_check_schema_versions_have_fixed_wire_layouts() {
+    const V1: &[u8] = b"\x08\x01\x10\x18\x18\x01\x22\x08f:flavor\x22\x01g\
+                        \x3a\x02\x08\x01\x42\x04zlib";
+    const V2: &[u8] = b"\x08\x02\x10\x18\x18\x01\x22\x08f:flavor\x22\x01g\
+                        \x3a\x02\x08\x01\x42\x04zlib\x4a\x08f:flavor\x4a\x01g";
+    let mut task = YoctoTask {
+        schema_version: 1,
+        plan_id: 24,
+        mode: YoctoMode::Batch.into(),
+        units: vec!["f:flavor".into(), "g".into()],
+        execution: Some(YoctoExecution {
+            release: YoctoRelease::Kirkstone.into(),
+            ..Default::default()
+        }),
+        ignore_sstate: vec!["zlib".into()],
+        ..Default::default()
+    };
+    assert_eq!(YoctoTask::decode(V1).expect("decode schema 1"), task);
+    assert_eq!(task.encode_to_vec(), V1);
+
+    task.schema_version = 2;
+    task.check_disabled_units = vec!["f:flavor".into(), "g".into()];
+    assert_eq!(YoctoTask::decode(V2).expect("decode schema 2"), task);
+    assert_eq!(task.encode_to_vec(), V2);
+
+    // An immediately prior reader skips tag 9, but sees schema 2 rather
+    // than silently treating the assignment as runnable schema 1.
+    let mut old = legacy::YoctoTaskBeforeRecipeChecks::decode(V1).expect("old reader decodes v1");
+    assert_eq!(old.encode_to_vec(), V1);
+    old.schema_version = 2;
+    assert_eq!(
+        legacy::YoctoTaskBeforeRecipeChecks::decode(V2).expect("old reader skips tag 9"),
+        old
     );
 }
 
@@ -567,11 +712,10 @@ fn yocto_snapshot_storage_url_is_additive() {
     );
 }
 
-#[test]
-fn yocto_execution_round_trips() {
+fn yocto_execution_fixture() -> YoctoTask {
     const COMMIT: &str = "1234567890abcdef1234567890abcdef12345678";
 
-    let task = YoctoTask {
+    YoctoTask {
         schema_version: 1,
         plan_id: 24,
         mode: YoctoMode::Precise.into(),
@@ -613,7 +757,63 @@ fn yocto_execution_round_trips() {
             domain_chain: vec![8, 7],
         }),
         ignore_sstate: vec!["core-image-minimal".into()],
+        check_disabled_units: Vec::new(),
+    }
+}
+
+#[test]
+fn yocto_recipe_checks_use_the_current_session_on_assignment_and_resume() {
+    const YOCTO: &[&str] = &["yocto"];
+    const CHECKS: &[&str] = &["recipe-check-v1:yocto"];
+    const BOTH: &[&str] = &["yocto", "recipe-check-v1:yocto"];
+    let v1 = yocto_execution_fixture();
+    let v2 = YoctoTask {
+        schema_version: 2,
+        check_disabled_units: vec!["core-image-minimal".into()],
+        ..v1.clone()
     };
+    validate_task_for_session(&v2, 3, |capability| BOTH.contains(&capability))
+        .expect("the original session could start this assignment");
+
+    for (revision, labels, permits_v1, permits_v2) in [
+        (1, BOTH, false, false),
+        (2, BOTH, false, false),
+        (3, &[][..], false, false),
+        (3, CHECKS, false, false),
+        (3, YOCTO, true, false),
+        (3, &["yocto", "recipe-check-v1:rpm"], true, false),
+        (3, &["yocto", "recipe-check-v1:Yocto"], true, false),
+        (3, BOTH, true, true),
+        (4, BOTH, true, true),
+    ] {
+        let has_capability = |capability: &str| labels.contains(&capability);
+        // Apply the same gate to fresh dispatch and to the current Hello and
+        // Welcome when resuming an assignment that passed the original gate.
+        for (checks_disabled, task, allowed) in [(false, &v1, permits_v1), (true, &v2, permits_v2)]
+        {
+            assert_eq!(
+                supports_yocto(revision, checks_disabled, has_capability),
+                allowed,
+                "revision {revision}, labels {labels:?}, schema {}",
+                task.schema_version
+            );
+            assert_eq!(
+                validate_task_for_session(task, revision, has_capability),
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(YoctoTaskError::UnsupportedSession)
+                },
+                "resume at revision {revision}, labels {labels:?}, schema {}",
+                task.schema_version
+            );
+        }
+    }
+}
+
+#[test]
+fn yocto_execution_round_trips() {
+    let task = yocto_execution_fixture();
     validate_task(&task).expect("complete task is valid");
     let mut old = task.clone();
     old.execution = None;
@@ -1174,6 +1374,7 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
     const SECRET: &str = "private yocto value";
     const LAYER_URL: &str = "https://private-layer.example/prefix";
     const BITBAKE_URL: &str = "https://private-bitbake.example/prefix";
+    const CHECK_DISABLED_UNIT: &str = "private-recipe:flavor";
     let layer = YoctoLayerSnapshot {
         project: SECRET.into(),
         commit: SECRET.into(),
@@ -1250,15 +1451,19 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
             }
         ),
     ];
+    let task = YoctoTask {
+        schema_version: 2,
+        units: vec![SECRET.into()],
+        layers: vec![layer],
+        inputs: vec![input],
+        execution: Some(execution),
+        check_disabled_units: vec![CHECK_DISABLED_UNIT.into()],
+        ..Default::default()
+    };
+    let task_debug = format!("{task:?}");
     let assignment = SessionResponse {
         message: Some(ResponseMessage::AssignJob(AssignJob {
-            yocto_task: Some(YoctoTask {
-                units: vec![SECRET.into()],
-                layers: vec![layer],
-                inputs: vec![input],
-                execution: Some(execution),
-                ..Default::default()
-            }),
+            yocto_task: Some(task),
             ..Default::default()
         })),
     };
@@ -1284,11 +1489,12 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
         ..Default::default()
     };
     for debug in leaves.into_iter().chain([
+        task_debug,
         format!("{assignment:?}"),
         format!("{progress:?}"),
         format!("{commit:?}"),
     ]) {
-        for value in [SECRET, LAYER_URL, BITBAKE_URL] {
+        for value in [SECRET, LAYER_URL, BITBAKE_URL, CHECK_DISABLED_UNIT] {
             assert!(!debug.contains(value), "Yocto Debug leaked an input field");
         }
     }
@@ -1299,7 +1505,7 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
 mod legacy {
     use obsr_proto::worker::v1::{
         BootFailure, CrateVersion, Hardware, Heartbeat, JobFinished, JobOutcome, JobStarted, Linux,
-        ResourceTelemetry, ResultFile, ResumeJob, YoctoInputRef, YoctoMode,
+        ResourceTelemetry, ResultFile, ResumeJob, YoctoExecution, YoctoInputRef, YoctoMode,
     };
     use prost::{Message, Oneof};
 
@@ -1354,7 +1560,7 @@ mod legacy {
         #[prost(string, tag = "5")]
         job_name: String,
         #[prost(bytes = "vec", tag = "6")]
-        buildinfo: Vec<u8>,
+        pub(super) buildinfo: Vec<u8>,
         #[prost(string, tag = "7")]
         capability_token: String,
     }
@@ -1373,6 +1579,26 @@ mod legacy {
         layers: Vec<YoctoLayerSnapshot>,
         #[prost(message, repeated, tag = "6")]
         inputs: Vec<YoctoInputRef>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct YoctoTaskBeforeRecipeChecks {
+        #[prost(uint32, tag = "1")]
+        pub(super) schema_version: u32,
+        #[prost(int64, tag = "2")]
+        plan_id: i64,
+        #[prost(enumeration = "YoctoMode", tag = "3")]
+        mode: i32,
+        #[prost(string, repeated, tag = "4")]
+        units: Vec<String>,
+        #[prost(message, repeated, tag = "5")]
+        layers: Vec<obsr_proto::worker::v1::YoctoLayerSnapshot>,
+        #[prost(message, repeated, tag = "6")]
+        inputs: Vec<YoctoInputRef>,
+        #[prost(message, optional, tag = "7")]
+        execution: Option<YoctoExecution>,
+        #[prost(string, repeated, tag = "8")]
+        ignore_sstate: Vec<String>,
     }
 
     #[derive(Clone, PartialEq, Message)]

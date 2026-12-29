@@ -30,8 +30,8 @@ use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
 use serde_json::Value;
 
-pub use self::build::{BuildCancelledV1, BuildFinishedV1};
-pub use self::project::{ProjectChange, ProjectChangedV1};
+pub use self::build::{BuildCancelledV1, BuildFinishedV1, SccRunStoppedV1};
+pub use self::project::{ProjectChange, ProjectChangedV1, SccPolicyChangedV1};
 pub use self::repo::{
     AbortMode, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoAbortV4, RepoFinishedV1,
     RepoFinishedV2, RepoRebuildV1, RepoScanV1, RepoWipeV1,
@@ -56,6 +56,10 @@ pub trait EventPayload: Serialize + DeserializeOwned {
 pub enum Event {
     /// Project change sent by the API to the scheduler.
     ProjectChangedV1(ProjectChangedV1),
+    /// Effective project SCC policy change sent to the scheduler.
+    SccPolicyChangedV1(SccPolicyChangedV1),
+    /// A bounded SCC run exhausted its wave budget without stabilizing.
+    SccRunStoppedV1(SccRunStoppedV1),
     /// Source change sent by the source service to the scheduler.
     SourceChangedV1(SourceChangedV1),
     /// Source service state invalidation sent to the scheduler.
@@ -114,6 +118,12 @@ impl Event {
         match (event_type, version) {
             (ProjectChangedV1::TYPE, ProjectChangedV1::VERSION) => {
                 decode_payload(payload).map(Self::ProjectChangedV1)
+            }
+            (SccPolicyChangedV1::TYPE, SccPolicyChangedV1::VERSION) => {
+                decode_payload(payload).map(Self::SccPolicyChangedV1)
+            }
+            (SccRunStoppedV1::TYPE, SccRunStoppedV1::VERSION) => {
+                decode_payload(payload).map(Self::SccRunStoppedV1)
             }
             (SourceChangedV1::TYPE, SourceChangedV1::VERSION) => {
                 decode_payload(payload).map(Self::SourceChangedV1)

@@ -564,7 +564,6 @@ pub(super) async fn download(
                 })
             }),
             RawQuery(raw),
-            headers,
         )
         .await;
     }

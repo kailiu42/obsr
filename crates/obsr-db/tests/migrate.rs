@@ -15,8 +15,10 @@ async fn check_flags_upgrade_preserves_existing_rules() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
     const BEFORE_CHECK: i64 = 20261228120100;
     const CHECK: i64 = 20261229000100;
+    const SCC_MIGRATIONS: [i64; 3] = [20261229000101, 20261229000200, 20261229000300];
     let fixture = TestDb::empty().await;
-    let pool = fixture.db().pool();
+    let db = fixture.db();
+    let pool = db.pool();
     MIGRATOR
         .run_to(BEFORE_CHECK, pool)
         .await
@@ -85,6 +87,52 @@ async fn check_flags_upgrade_preserves_existing_rules() {
             Some("flags_scope_key")
         );
     }
+
+    let check_checksum = "SELECT checksum FROM _sqlx_migrations WHERE version = $1";
+    let checksum: Vec<u8> = sqlx::query_scalar(check_checksum)
+        .bind(CHECK)
+        .fetch_one(pool)
+        .await
+        .expect("record the deployed check migration checksum");
+    let policy_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('scc_project_policy') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!policy_exists);
+
+    let report = migrate::run(db).await.expect("upgrade to the SCC schema");
+    assert_eq!(report.previously_applied.last(), Some(&CHECK));
+    assert!(report.newly_applied.starts_with(&SCC_MIGRATIONS));
+    let upgraded_checksum: Vec<u8> = sqlx::query_scalar(check_checksum)
+        .bind(CHECK)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(upgraded_checksum, checksum);
+
+    let checks: Vec<(Option<i64>, String, i32)> = sqlx::query_as(
+        "SELECT package_id, state, position FROM flags
+         WHERE project_id = $1 AND kind = 'check' ORDER BY package_id NULLS FIRST",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        checks,
+        [
+            (None, "disable".into(), 3),
+            (Some(package), "disable".into(), 3),
+        ]
+    );
+    sqlx::query("SELECT 1 FROM scc_project_policy, repo_view, scc_generation LIMIT 0")
+        .execute(pool)
+        .await
+        .expect("query the SCC policy, views, and ledger");
+    db.check_schema().await.expect("SCC schema is current");
+    let rerun = migrate::run(db).await.expect("rerun the full migrator");
+    assert!(rerun.newly_applied.is_empty());
     fixture.close().await;
 }
 

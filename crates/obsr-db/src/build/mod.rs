@@ -13,6 +13,7 @@ pub mod profiles;
 pub mod provenance;
 pub mod prpa_state;
 pub mod reservations;
+pub mod scc;
 pub mod scheduling;
 pub mod sizing_pools;
 pub mod success_meta;
