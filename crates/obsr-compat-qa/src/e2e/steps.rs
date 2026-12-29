@@ -257,8 +257,9 @@ type Steps = &'static [(&'static str, &'static [&'static str])];
 
 fn pod_steps(scenario: Scenario, report: &mut Report) -> (Steps, Steps) {
     match scenario {
-        Scenario::PodWorker => (pod_worker::PACKAGE_STEPS, pod_worker::ISOLATION_STEPS),
-        Scenario::PodWorkerVm => (&[], pod_worker::ISOLATION_STEPS),
+        Scenario::PodWorker | Scenario::PodWorkerVm => {
+            (pod_worker::PACKAGE_STEPS, pod_worker::ISOLATION_STEPS)
+        }
         Scenario::PodWorkerLifecycle => {
             report.not_run("pod.isolation", "Independent isolation review: OBSR-518");
             (pod_worker::PACKAGE_STEPS, &[])
@@ -283,7 +284,7 @@ fn pod_worker_lifecycle_never_reports_isolation_as_passed() -> Result<()> {
     assert_eq!(packages, strict_packages);
     assert_eq!(strict_gate, &[("pod.isolation", &["pod.preflight"][..])]);
     let (vm_packages, vm_gate) = pod_steps(Scenario::PodWorkerVm, &mut Report::default());
-    assert!(vm_packages.is_empty());
+    assert_eq!(vm_packages, strict_packages);
     assert_eq!(vm_gate, strict_gate);
     Ok(())
 }

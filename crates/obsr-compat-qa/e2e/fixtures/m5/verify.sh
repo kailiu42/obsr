@@ -17,18 +17,19 @@ file() {
 
 file "$capture/capture.json"
 spec=$(<"$capture/capture.json")
-jq -e '
+jq -es '
     def prefix: "^[A-Za-z0-9][A-Za-z0-9_.+~:-]*$";
     def component: type == "string" and test(prefix);
     def artifact:
         IN("_buildenv","_statistics") or
-        (component and (IN("build.log","attempt.json","worker.log","install.log","install.sh") | not));
+        (component and (IN("build.log","attempt.json","committed.json","worker.log","install.log","install.sh") | not));
     def sha: type == "string" and test("^[a-f0-9]{64}$");
     def image: type == "string" and
         test("^[a-zA-Z0-9./_:-]+@sha256:[a-f0-9]{64}$");
     def positive: type == "number" and . > 0 and . <= 9007199254740991 and floor == .;
     def role: if .backend == "kvm" then "worker" else "pod-worker" end;
-    .schema == 1 and .scope == "staging Verify" and
+    select(length == 1) | .[0] |
+    .schema == 2 and .scope == "staging Verify" and
     (.images | type == "object" and keys == ["pod-worker", "worker"] and all(.[]; image)) and
     .images.worker != .images["pod-worker"] and
     (.images as $images | .cases |
@@ -65,10 +66,23 @@ for format in rpm deb arch apk; do
     [[ -d $dir && ! -L $dir ]] || die "missing attempt directory: $format"
     file "$dir/build.log"
     file "$dir/attempt.json"
-    jq -e --argjson row "$row" '
+    jq -es --argjson row "$row" '
+        select(length == 1) | .[0] |
         {job_id, attempt, source_revision, backend, worker_image, build_log_sha256}
         == ($row | {job_id, attempt, source_revision, backend, worker_image, build_log_sha256})
     ' "$dir/attempt.json" >/dev/null || die "$format: build log capture belongs to another attempt"
+    # The operator exports this from the committed Job, not the artifact tree.
+    # Join it to the same identity as the log, then compare the entire inventory.
+    file "$dir/committed.json"
+    jq -es --argjson row "$row" '
+        def identity:
+            {project, repository, package, arch, job_id, attempt, source_revision, committed, outcome};
+        select(length == 1) | .[0] |
+        identity == ($row | identity)
+    ' "$dir/committed.json" >/dev/null || die "$format: committed Job receipt does not match the capture attempt"
+    jq -es --argjson row "$row" '
+        select(length == 1) | .[0].manifest == $row.manifest
+    ' "$dir/committed.json" >/dev/null || die "$format: artifact manifest does not match the committed Job receipt"
     printf '%s  %s\n' "$(jq -r .build_log_sha256 <<<"$row")" "$dir/build.log" |
         sha256sum --check --status || die "$format: wrong build log bytes"
     backend=$(jq -r .backend <<<"$row")
@@ -146,7 +160,7 @@ for format in rpm deb arch apk; do
             "$format" "$image" "$dir/$name" "$version" "$arch" >"$report/$format/install.log"
     fi
     [[ -s $report/$format/install.log ]] || die "$format: empty install evidence"
-    cp -- "$dir/build.log" "$dir/attempt.json" "$report/$format/"
+    cp -- "$dir/build.log" "$dir/attempt.json" "$dir/committed.json" "$report/$format/"
     [[ $format != rpm || ! -f $dir/worker.log ]] || cp -- "$dir/worker.log" "$report/$format/"
     while IFS= read -r item; do
         cp -- "$dir/$item" "$report/$format/"

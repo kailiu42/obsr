@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -229,24 +230,29 @@ impl Browser {
             "worker policy requires a named pool"
         );
         let browser = Self::login_as(run, "admin", "OBSR_ADMIN_PASSWORD").await?;
-        let result = browser.set_policies(run, projects, isolation, pool).await;
+        let evidence_path = run
+            .artifacts
+            .join(format!("{}.worker-policy.tsv", run.step));
+        let result = browser
+            .set_policies(&evidence_path, projects, isolation, pool)
+            .await;
         let cleanup = browser.logout().await;
         result.and(cleanup)
     }
 
     async fn set_policies(
         &self,
-        run: &Run,
+        evidence_path: &Path,
         projects: &[&str],
         isolation: &str,
         pool: &str,
     ) -> Result<()> {
         use std::io::Write as _;
 
-        let mut evidence = fs::OpenOptions::new().create(true).append(true).open(
-            run.artifacts
-                .join(format!("{}.worker-policy.tsv", run.step)),
-        )?;
+        let mut evidence = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(evidence_path)?;
         for project in projects {
             let path = format!("/ui-api/v1/projects/{project}/resource-policy");
             let current = request(
@@ -996,8 +1002,114 @@ fn parse_event(frame: &[u8]) -> Result<Option<ServiceEvent>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ServiceEvent, login_action, same_endpoint, take_event};
-    use reqwest::Url;
+    use super::*;
+
+    #[tokio::test]
+    async fn package_worker_policy_requires_effective_isolation_and_pool() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{Json, Router, extract::Path as ProjectPath, http::HeaderMap, routing::get};
+
+        let work = tempfile::tempdir()?;
+        fs::write(
+            work.path().join("deploy.env"),
+            "API_URL=https://api.localhost\n\
+             BUILD_NAMESPACE=build\nPOD_WORKER_DEPLOYMENT=worker\n\
+             POD_WORKER_POOL=fixture-pool\nDISK_OVERHEAD_MIB=512\n",
+        )?;
+        let projects = [
+            "obsr-e2e:hello",
+            "obsr-e2e:arch",
+            "obsr-e2e:debian",
+            "obsr-e2e:alpine",
+        ];
+        for (mode, expected, effective) in [
+            ("userns", "any", None),
+            ("kata", "vm", None),
+            ("kata", "vm", Some(("any", "fixture-pool"))),
+            ("kata", "vm", Some(("vm", "other-pool"))),
+        ] {
+            fs::write(work.path().join("mode"), mode)?;
+            let config = crate::e2e::pod_worker::Config::load(work.path())?;
+            let policies = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
+            let read_policies = policies.clone();
+            let app = Router::new().route(
+                "/ui-api/v1/projects/{project}/resource-policy",
+                get(move |ProjectPath(project): ProjectPath<String>| {
+                    let policy = read_policies
+                        .lock()
+                        .expect("read policies")
+                        .get(&project)
+                        .cloned();
+                    async move {
+                        let saved = policy.as_ref().map(|policy| {
+                            effective.map_or_else(
+                                || policy.clone(),
+                                |(isolation, pool)| {
+                                    json!({"isolation_policy": isolation, "worker_pool": pool})
+                                },
+                            )
+                        });
+                        (
+                            [(header::ETAG, "\"policy\"")],
+                            Json(json!({"policy": policy, "effective": saved})),
+                        )
+                    }
+                })
+                .put(
+                    move |ProjectPath(project): ProjectPath<String>,
+                          headers: HeaderMap,
+                          Json(policy): Json<Value>| {
+                        assert_eq!(headers[header::IF_MATCH], "\"policy\"");
+                        assert_eq!(
+                            policy,
+                            json!({"isolation_policy": expected, "worker_pool": "fixture-pool"}),
+                            "{project}"
+                        );
+                        policies
+                            .lock()
+                            .expect("write policy")
+                            .insert(project, policy.clone());
+                        // The write response echoes the request even if effective policy differs.
+                        async move { Json(json!({"policy": policy, "effective": policy})) }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let browser = Browser {
+                client: Client::builder().no_proxy().build()?,
+                ui: Url::parse(&format!("http://{}", listener.local_addr()?))?,
+                cookie: HeaderValue::from_static("fixture=session"),
+                csrf: HeaderValue::from_static("fixture"),
+            };
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            for project in projects {
+                let evidence = work.path().join("policy.tsv");
+                fs::write(&evidence, "")?;
+                let result = browser
+                    .set_policies(&evidence, &[project], config.isolation(), config.pool())
+                    .await;
+                if let Some((isolation, pool)) = effective {
+                    let detail = result
+                        .expect_err("accepted the wrong effective policy")
+                        .to_string();
+                    assert!(
+                        detail.contains(&format!("got {:?}/{:?}", json!(isolation), json!(pool))),
+                        "{detail}"
+                    );
+                    assert_eq!(fs::read_to_string(&evidence)?, "");
+                } else {
+                    result?;
+                    assert_eq!(
+                        fs::read_to_string(&evidence)?,
+                        format!("{project}\t{expected}\tfixture-pool\n"),
+                    );
+                }
+            }
+            server.abort();
+        }
+        Ok(())
+    }
 
     #[test]
     fn sse_keeps_partial_frames_and_ignores_heartbeat_comments() {

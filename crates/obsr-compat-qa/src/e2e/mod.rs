@@ -110,12 +110,26 @@ enum Scenario {
     PodWorker,
     /// Run the Pod lifecycle without claiming independent isolation acceptance.
     PodWorkerLifecycle,
-    /// Run the Kata VM Pod lifecycle and require independent isolation acceptance.
+    /// Run the Kata VM Pod lifecycle and package matrix with independent isolation acceptance.
     PodWorkerVm,
     #[value(skip)]
     P2Source,
     /// Compare XML and Web search on disposable kind without running build scenarios.
     P2Search,
+}
+
+impl Scenario {
+    fn uses_pod_worker(self) -> bool {
+        matches!(
+            self,
+            Self::Arch
+                | Self::Debian
+                | Self::Alpine
+                | Self::PodWorker
+                | Self::PodWorkerLifecycle
+                | Self::PodWorkerVm
+        )
+    }
 }
 
 #[derive(clap::Args)]
@@ -268,31 +282,27 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
             scenario
         );
     }
-    let pod_worker = match scenario {
-        Scenario::Arch
-        | Scenario::Debian
-        | Scenario::Alpine
-        | Scenario::PodWorker
-        | Scenario::PodWorkerLifecycle
-        | Scenario::PodWorkerVm => {
-            let work = std::env::var_os("OBSR_QA_POD_WORK")
-                .context("native Pod scenario requires a disposable runner workspace")?;
-            Some(pod_worker::Config::load(std::path::Path::new(&work))?)
-        }
-        _ => None,
-    };
-    if let Some(config) = &pod_worker {
+    let pod_worker = if scenario.uses_pod_worker() {
+        let work = std::env::var_os("OBSR_QA_POD_WORK")
+            .context("native Pod scenario requires a disposable runner workspace")?;
+        let config = pod_worker::Config::load(std::path::Path::new(&work))?;
         config.check_api(&api)?;
-        let isolation = if matches!(scenario, Scenario::PodWorkerVm) {
-            "vm"
-        } else {
-            "any"
-        };
-        ensure!(
-            config.isolation() == isolation,
-            "{scenario:?} requires Pod isolation {isolation}"
-        );
-    }
+        // The standalone package scenarios use the certified runtime of either deployment.
+        match scenario {
+            Scenario::PodWorkerVm => ensure!(
+                config.isolation() == "vm",
+                "{scenario:?} requires Pod isolation vm"
+            ),
+            Scenario::PodWorker | Scenario::PodWorkerLifecycle => ensure!(
+                config.isolation() == "any",
+                "{scenario:?} requires Pod isolation any"
+            ),
+            _ => {}
+        }
+        Some(config)
+    } else {
+        None
+    };
     let p2_source_url = source_archive(args.p2_source, args.p2_source_url.as_deref())?;
     let ca = args.ca.map(fs::canonicalize).transpose()?;
     let client = obs::client(ca.as_deref())?;

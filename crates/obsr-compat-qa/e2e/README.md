@@ -319,9 +319,9 @@ fresh `OBSR_QA_POD_REPORT` directory for each rerun. The runner keeps
 credentials and verbose logs private and archives only step statuses,
 aggregate Kubernetes/OBS observations and package archive digests.
 
-The userns RPM, Debian, Arch and Alpine fixtures each build one generation and
-install the downloaded binaries in fresh digest-pinned containers with
-networking disabled. A continuous Kubernetes watch starts at the initial
+The userns and Kata RPM, Debian, Arch and Alpine fixtures each build one
+generation and install the downloaded binaries in fresh digest-pinned
+containers with networking disabled. A continuous Kubernetes watch starts at the initial
 list revision and correlates Job owners, Pod UIDs and OBS attempts. OOM and
 disk evidence require native scratch and Kubernetes observations and the
 actual OBS grants. The pinned profile admits one memory size; an OOM must
@@ -358,7 +358,7 @@ a passing isolation review. The review file itself is never published.
 | userns | `external_network`, `storage_network`, `kubernetes_api`, `metadata_service`, `service_account`, `job_ticket`, `worker_credentials`, `pod_network_reentry`, `pod_abstract_socket` | — |
 | Kata | `external_network`, `kubernetes_api`, `metadata_service`, `host`, `worker_credentials` | `guest_root`, `job_ticket`, `storage_network` |
 
-**Kata (human-optional, not a pass when unexecuted).** Provision the two
+**Kata (NOT RUN without a certified runtime).** Provision the two
 VMs with `vm.sh up "$work" kata` (use a private absolute directory created by
 `mktemp -d`). The certified build image for this run must already contain
 the pinned Kata runtime described in
@@ -372,7 +372,15 @@ OBSR_QA_POD_REPORT="$PWD/target/compat/e2e-pod-worker/kata" \
   bash crates/obsr-compat-qa/e2e/pod-worker.sh kata "$work"
 ```
 
-Review the Kata report with the same independent-evidence gate. The runner
+This runs the lifecycle, isolation review and four-format offline install
+matrix. To run the full distro-specific workflow on Kata instead, append
+`--scenario arch`, `--scenario debian`, or `--scenario alpine`. These runs
+cover package compatibility and are not independent isolation reviews.
+Use a fresh VM work directory and report for each invocation. Kata projects
+must read back policy `vm` and the configured native Pod pool; the userns
+lane requires `any`. The run fails if the effective policy differs.
+
+Review the full Kata report with the same independent-evidence gate. The runner
 destroys both VMs on exit; if you stop before invoking it, use
 `vm.sh down "$work"`. Never run the QA overlay on a shared cluster.
 
@@ -1024,12 +1032,24 @@ historical captures; a successful replay is not a live build.
   Do not restore dual running, a release-cycle wait or a rollback gate.
 
 To verify a staging capture after deployment, an authorized operator should
-export the committed attempt for each package from the scheduler/repostore and
-record the selected worker image and native route from that same attempt. Do
-not combine the latest artifact with an earlier job's log; collect before
-another build can replace the public files. Record PESIGN Stage 1 and Stage 2
-separately, with the signed, repacked RPM and signing-service receipt. Keep
-captures private; remove credentials and lease or signing tokens.
+collect the worker identity, image digest and native route for each Job and
+attempt. Export the *committed* manifest independently of the log and artifact
+download. With approved read-only database access, use the `build_jobs` row
+filtered on the exact `id`, `attempt`, `kind = 'package'`, `result = 'succeeded'`
+and non-null `committed_at`; join `repositories` and `projects` for the target
+names and use `srcmd5` for `source_revision`. Project each stored `manifest`
+entry's `name` and `sha256` into the receipt's filename-to-digest map. Do not
+export lease IDs or regenerate the receipt from downloaded files. Collect
+before another build can replace the public files, and do not verify a
+post-signing payload against the worker's pre-signing manifest.
+
+Record PESIGN Stage 1 and Stage 2 separately, with the signed, repacked RPM
+and signing-service receipt. Keep captures private; remove credentials and
+lease or signing tokens. If access is unavailable, ask the authorized operator
+for the four-format capture and PESIGN evidence rather than asking for
+credentials to be posted to an issue. Disposable lab runs additionally need a
+certified userns/Kata scratch bundle, a VM-capable RPM boot fixture, and a
+separate MCP native Debian fixture.
 
 Run `bash crates/obsr-compat-qa/e2e/fixtures/m5/verify.sh CAPTURE REPORT`.
 This reads a private, operator-exported capture; it does not schedule jobs or
@@ -1043,7 +1063,7 @@ inventory and SBOM exclude `build`, `build-mkbaselibs` and `obs-build` (not
 
 `capture.json` contains:
 
-- `schema: 1`, `scope: "staging Verify"`, and `images` with keys `worker`
+- `schema: 2`, `scope: "staging Verify"`, and `images` with keys `worker`
   and `pod-worker` mapped to deployed `name@sha256:…` manifest references.
 - `cases`: one row per `format` (`rpm`, `deb`, `arch`, `apk`), with
   `project`, `repository`, `package`, `source_revision` (source MD5), `arch`,
@@ -1055,8 +1075,13 @@ inventory and SBOM exclude `build`, `build-mkbaselibs` and `obs-build` (not
   and `_statistics`).
 - Each format's directory holds those manifest files, `build.log`, and
   `attempt.json` with `job_id`, `attempt`, `source_revision`, `backend`,
-  `worker_image` and `build_log_sha256` from the log export. For KVM include
-  the redacted `worker.log` showing native boot selection for the same attempt.
+  `worker_image` and `build_log_sha256` from the log export. It also holds
+  `committed.json` with `project`, `repository`, `package`, `arch`, `job_id`,
+  `attempt`, `source_revision`, `committed: true`, `outcome: "succeeded"`,
+  and `manifest` from the independent settlement export. The verifier joins
+  both receipts to the case and requires the two manifest maps to agree
+  before checking artifact bytes. For KVM include the redacted `worker.log`
+  showing native boot selection for the same attempt.
 
 The baseline validator accepts `patch` (RPM, Debian, Alpine) or `which`
 (Arch). For other packages put an operator-reviewed `install.sh` in that
@@ -1066,6 +1091,10 @@ must show the package is absent before installation, then verify version,
 architecture, payload ownership and executable output. An offline pass validates
 bytes, images and installation; mark unavailable hardware or captures **NOT
 RUN**, and mock scenarios **SIMULATED**.
+
+Run `bash crates/obsr-compat-qa/e2e/fixtures/m5/verify-replay.sh` for the
+offline regression that swaps an entire artifact set and manifest between
+attempts. The replay does not start a Worker or install a package.
 
 ## Four-format native project boot (RFC-0010)
 

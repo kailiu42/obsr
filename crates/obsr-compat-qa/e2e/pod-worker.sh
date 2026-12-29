@@ -34,6 +34,7 @@ login_fixture() (
 
 scenario=pod-worker
 scope=with_isolation_review
+usage='usage: pod-worker.sh userns [--lifecycle-only | --scenario arch|debian|alpine] | kata PRIVATE_VM_WORK [--scenario arch|debian|alpine]'
 case ${1:-} in
     admin-login|writer-login|reader-login)
         [[ $# == 3 ]] || die 'internal fixture login arguments'
@@ -48,14 +49,19 @@ case ${1:-} in
             scenario=$3
             scope=package_compatibility
         elif [[ $# != 1 ]]; then
-            die 'usage: pod-worker.sh userns [--lifecycle-only | --scenario arch|debian|alpine]'
+            die "$usage"
         fi
         ;;
     kata)
-        [[ $# == 2 ]] || die 'usage: pod-worker.sh kata PRIVATE_VM_WORK'
         scenario=pod-worker-vm
+        if [[ $# == 4 && $3 == --scenario && ($4 == arch || $4 == debian || $4 == alpine) ]]; then
+            scenario=$4
+            scope=package_compatibility
+        elif [[ $# != 2 ]]; then
+            die "$usage"
+        fi
         ;;
-    *) die 'usage: pod-worker.sh userns [--lifecycle-only | --scenario arch|debian|alpine] | kata PRIVATE_VM_WORK' ;;
+    *) die "$usage" ;;
 esac
 
 mode=$1
