@@ -30,7 +30,9 @@ use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
 use serde_json::Value;
 
-pub use self::build::{BuildCancelledV1, BuildFinishedV1, SccRunStoppedV1};
+pub use self::build::{
+    BuildCancelledV1, BuildFinishedV1, SccRunStoppedV1, SccSlotOutcome, SccSlotSettledV1,
+};
 pub use self::project::{ProjectChange, ProjectChangedV1, SccPolicyChangedV1};
 pub use self::repo::{
     AbortMode, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoAbortV4, RepoFinishedV1,
@@ -60,6 +62,8 @@ pub enum Event {
     SccPolicyChangedV1(SccPolicyChangedV1),
     /// A bounded SCC run exhausted its wave budget without stabilizing.
     SccRunStoppedV1(SccRunStoppedV1),
+    /// Scheduler wake-up to reread a bounded SCC slot in the ledger.
+    SccSlotSettledV1(SccSlotSettledV1),
     /// Source change sent by the source service to the scheduler.
     SourceChangedV1(SourceChangedV1),
     /// Source service state invalidation sent to the scheduler.
@@ -124,6 +128,9 @@ impl Event {
             }
             (SccRunStoppedV1::TYPE, SccRunStoppedV1::VERSION) => {
                 decode_payload(payload).map(Self::SccRunStoppedV1)
+            }
+            (SccSlotSettledV1::TYPE, SccSlotSettledV1::VERSION) => {
+                decode_payload(payload).map(Self::SccSlotSettledV1)
             }
             (SourceChangedV1::TYPE, SourceChangedV1::VERSION) => {
                 decode_payload(payload).map(Self::SourceChangedV1)

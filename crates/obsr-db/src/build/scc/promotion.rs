@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use obsr_model::scc::ViewRevision;
+use obsr_model::scc::{Generation, ViewRevision};
 use obsr_model::types::{MultibuildName, Sha256};
 use sqlx::{PgConnection, PgTransaction, types::Json};
 
@@ -174,18 +174,60 @@ impl ReceiptSource {
     }
 }
 
-pub(super) async fn carry_rebase(
+/// Transfers authorization after reconcile replaces membership under the target writer lock.
+pub(super) async fn carry_members(
     connection: &mut PgConnection,
-    previous: RunVersion,
-    successor: RunVersion,
+    target: &Target,
+    generation: Generation,
+    old_members: &[(String, i64)],
 ) -> Result<(), SccError> {
-    sqlx::query(
-        "UPDATE scc_private_receipt SET authorized_run_id = $2 WHERE authorized_run_id = $1",
+    let mut members = Vec::with_capacity(old_members.len());
+    let mut runs = Vec::with_capacity(old_members.len());
+    for (member, run) in old_members {
+        members.push(member.as_str());
+        runs.push(*run);
+    }
+    // Match receipts through the ledger slots rather than trusting the member
+    // or authorization copied into a receipt. Require the successor's current
+    // candidate, not the receipt's historical candidate, to belong to it.
+    let valid: bool = sqlx::query_scalar(
+        "WITH previous AS (
+             SELECT * FROM unnest($4::text[], $5::bigint[]) AS p(member, run_id)
+         ), handover AS MATERIALIZED (
+             SELECT s.job_id,
+                 CASE WHEN (r.repository_id, r.arch, r.generation, r.member, r.authorized_run_id)
+                         = (s.repository_id, s.arch, s.generation, s.member, p.run_id)
+                      THEN c.run_id END AS run_id
+             FROM previous p
+             JOIN scc_slot s ON s.member = p.member
+             JOIN scc_private_receipt r ON r.job_id = s.job_id
+             LEFT JOIN scc_member m ON (m.repository_id, m.arch, m.generation, m.member)
+                                     = (s.repository_id, s.arch, s.generation, s.member)
+             LEFT JOIN scc_run n ON (n.repository_id, n.arch, n.generation, n.id)
+                                  = (m.repository_id, m.arch, m.generation, m.run_id)
+                                  AND n.state = 'running'
+             LEFT JOIN scc_candidate_owner c
+                 ON (c.repository_id, c.arch, c.generation, c.run_id, c.revision)
+                  = (n.repository_id, n.arch, n.generation, n.id, n.candidate_view)
+             WHERE (s.repository_id, s.arch, s.generation) = ($1, $2, $3)
+         ), validated AS (
+             SELECT NOT EXISTS (SELECT FROM handover WHERE run_id IS NULL) AS ok
+         ), updated AS (
+             UPDATE scc_private_receipt r SET authorized_run_id = h.run_id
+             FROM handover h WHERE r.job_id = h.job_id AND (SELECT ok FROM validated)
+         )
+         SELECT ok FROM validated",
     )
-    .bind(previous.id)
-    .bind(successor.id)
-    .execute(connection)
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(generation.0)
+    .bind(&members)
+    .bind(&runs)
+    .fetch_one(connection)
     .await?;
+    if !valid {
+        return Err(SccError::InvalidInput);
+    }
     Ok(())
 }
 

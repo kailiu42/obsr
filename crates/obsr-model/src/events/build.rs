@@ -138,3 +138,71 @@ impl EventPayload for SccRunStoppedV1 {
     const TYPE: &'static str = "scc.run.stopped";
     const VERSION: u16 = 1;
 }
+
+/// Terminal outcome of a bounded SCC slot, not a public build result.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SccSlotOutcome {
+    /// The build supplied a private result or was unchanged.
+    Succeeded,
+    /// The result failed or the job was cancelled or exhausted.
+    Failed,
+}
+
+impl SccSlotOutcome {
+    /// Stable string used by the ledger and the outbox.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Wakes the scheduler to reread a settled slot in the bounded ledger.
+///
+/// This signal can be replayed and does not authorize dispatch or promotion.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SccSlotSettledV1 {
+    /// Stable repository identity.
+    pub repository_id: i64,
+    /// Target architecture.
+    pub arch: Arch,
+    /// External-input generation owning the logical slot.
+    pub generation: Generation,
+    /// Logical build job occupying the slot.
+    pub job_id: JobId,
+    /// Exact attempt whose completion was accepted (zero if never dispatched).
+    pub attempt: Attempt,
+    /// Terminal slot outcome.
+    pub outcome: SccSlotOutcome,
+}
+
+impl SccSlotSettledV1 {
+    /// Identifies the settled slot and the accepted attempt.
+    #[must_use]
+    pub fn new(
+        repository_id: i64,
+        arch: Arch,
+        generation: Generation,
+        job_id: JobId,
+        attempt: Attempt,
+        outcome: SccSlotOutcome,
+    ) -> Self {
+        Self {
+            repository_id,
+            arch,
+            generation,
+            job_id,
+            attempt,
+            outcome,
+        }
+    }
+}
+
+impl EventPayload for SccSlotSettledV1 {
+    const TYPE: &'static str = "scc.slot.settled";
+    const VERSION: u16 = 1;
+}

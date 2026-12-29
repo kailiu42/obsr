@@ -2,8 +2,9 @@ use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
     LayerSyncedV1, ProjectChange, ProjectChangedV1, RepoAbortJob, RepoAbortV1, RepoAbortV2,
     RepoAbortV3, RepoAbortV4, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1,
-    RepoWipeV1, SccPolicyChangedV1, SccRunStoppedV1, SourceChange, SourceChangedV1,
-    SourceServiceChangedV1, YoctoConfigChangedV1, YoctoPlanRequestedV1,
+    RepoWipeV1, SccPolicyChangedV1, SccRunStoppedV1, SccSlotOutcome, SccSlotSettledV1,
+    SourceChange, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
+    YoctoPlanRequestedV1,
 };
 use obsr_model::scc::{Generation, PolicyRevision, RunState};
 use obsr_model::service::{ServiceMark, ServiceRunId};
@@ -79,6 +80,24 @@ fn scc_run_stopped_v1() {
             RunState::Held,
         ),
         Event::SccRunStoppedV1,
+    );
+}
+
+#[test]
+fn scc_slot_settled_v1() {
+    assert_eq!(SccSlotSettledV1::VERSION, 1);
+    assert_golden(
+        "scc.slot.settled",
+        include_str!("data/events/scc.slot.settled.v1.json"),
+        SccSlotSettledV1::new(
+            19,
+            "x86_64".parse().expect("valid build architecture"),
+            Generation(42),
+            JobId::new(4_294_967_297),
+            Attempt::new(2),
+            SccSlotOutcome::Succeeded,
+        ),
+        Event::SccSlotSettledV1,
     );
 }
 

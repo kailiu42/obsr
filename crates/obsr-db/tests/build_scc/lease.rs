@@ -1,4 +1,6 @@
 use obsr_db::build::jobs::{CancelMode, CancelOutcome, JobAttempt};
+use obsr_db::build::scc::lock_targets;
+use obsr_model::events::{Event, EventPayload, SccSlotOutcome, SccSlotSettledV1};
 use obsr_model::types::{Attempt, LeaseId};
 
 use super::*;
@@ -226,6 +228,169 @@ async fn bounded_worker_download_requires_a_live_assignment_even_without_a_view(
     let mut tx = fixture.begin().await?;
     assert_stale_inputs(&mut tx, &fixture.target, lease, "settled bounded job").await;
     tx.commit().await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_terminal_current_attempts_settle_cancelled_and_exhausted_slots() -> TestResult {
+    let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
+    let names = ["one".parse()?, "two".parse()?];
+    let run = fixture
+        .runs("source:terminal-attempts", &[component("ring", &names)])
+        .await?[0];
+    let actual = artifact("inputs/terminal-attempts");
+    let mut tx = fixture.begin().await?;
+    let Dispatched::New(cancelled, run) = ledger::dispatch(
+        &mut tx,
+        &fixture.epoch,
+        guard(run, None),
+        fixture.dispatch(&names[0], 0, &actual, None),
+    )
+    .await?
+    else {
+        panic!("expected a new bounded job");
+    };
+    tx.commit().await?;
+    let cancelled = fixture.claim_job(cancelled).await?;
+
+    let mut tx = fixture.begin().await?;
+    let cancellation = Completion::Failed(cancelled.job);
+    expire_lease(&mut tx, cancelled.job.id).await?;
+    assert_eq!(
+        ledger::settle(&mut tx, &fixture.target, cancellation).await?,
+        CompletionStatus::Stale,
+        "expiry alone must not settle the slot"
+    );
+    tx.rollback().await?;
+
+    let mut tx = fixture.begin().await?;
+    lock_targets(
+        &mut tx,
+        &fixture.epoch,
+        std::slice::from_ref(&fixture.target),
+    )
+    .await?;
+    assert_eq!(
+        PgBuildJobs
+            .cancel(&mut tx, &fixture.epoch, cancelled.job, CancelMode::Discard)
+            .await?,
+        CancelOutcome::Requested {
+            mode: CancelMode::Discard,
+            changed: true,
+        }
+    );
+    assert_eq!(
+        ledger::settle(&mut tx, &fixture.target, cancellation).await?,
+        CompletionStatus::Stale,
+        "a cancellation request does not terminate the job"
+    );
+    PgBuildJobs.release(&mut tx, cancelled).await?;
+    let CompletionStatus::Accepted(after_cancel) =
+        ledger::settle(&mut tx, &fixture.target, cancellation).await?
+    else {
+        panic!("expected terminal cancellation to settle");
+    };
+    assert_eq!(after_cancel.revision, run.revision + 1);
+    assert_eq!(
+        ledger::settle(&mut tx, &fixture.target, cancellation).await?,
+        CompletionStatus::Duplicate
+    );
+    let Dispatched::New(exhausted, run) = ledger::dispatch(
+        &mut tx,
+        &fixture.epoch,
+        guard(after_cancel, None),
+        fixture.dispatch(&names[1], 1, &actual, None),
+    )
+    .await?
+    else {
+        panic!("expected a new bounded job");
+    };
+    sqlx::query("UPDATE build_jobs SET max_attempts = 2 WHERE id = $1")
+        .bind(exhausted.get())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let previous = fixture.claim_job(exhausted).await?;
+    let mut tx = fixture.begin().await?;
+    PgBuildJobs.release(&mut tx, previous).await?;
+    tx.commit().await?;
+    let current = fixture.claim_job(exhausted).await?;
+    assert_ne!(previous.job.attempt, current.job.attempt);
+    let mut tx = fixture.begin().await?;
+    lock_targets(
+        &mut tx,
+        &fixture.epoch,
+        std::slice::from_ref(&fixture.target),
+    )
+    .await?;
+    PgBuildJobs.release(&mut tx, current).await?;
+    assert_eq!(
+        PgBuildJobs
+            .exhausted(&mut tx, &fixture.target.arch, 10)
+            .await?,
+        [current.job]
+    );
+    let failure = Completion::Failed(current.job);
+    assert_eq!(
+        ledger::settle(&mut tx, &fixture.target, failure).await?,
+        CompletionStatus::Stale,
+        "an exhausted attempt still needs terminal job state"
+    );
+    PgBuildJobs
+        .mark_failed(
+            &mut tx,
+            current.job,
+            FailureStage::Scheduling(&fixture.epoch),
+            "attempt limit reached",
+        )
+        .await?;
+    assert_eq!(
+        ledger::settle(&mut tx, &fixture.target, Completion::Failed(previous.job)).await?,
+        CompletionStatus::Stale,
+        "an older attempt cannot settle a terminal job"
+    );
+    let CompletionStatus::Accepted(after_exhaustion) =
+        ledger::settle(&mut tx, &fixture.target, failure).await?
+    else {
+        panic!("expected the exhausted current attempt to settle");
+    };
+    assert_eq!(after_exhaustion.revision, run.revision + 1);
+    assert_eq!(
+        ledger::settle(&mut tx, &fixture.target, failure).await?,
+        CompletionStatus::Duplicate
+    );
+    tx.commit().await?;
+
+    let mut conn = fixture.pool().acquire().await?;
+    let slots = ledger::spent_slots(&mut conn, &fixture.target, run.generation).await?;
+    let expected = [cancelled.job, current.job];
+    let events: Vec<(String, i16, serde_json::Value)> = sqlx::query_as(
+        "SELECT kind, version, payload FROM events
+         WHERE kind IN ($1, 'build.finished', 'repo.finished') ORDER BY id",
+    )
+    .bind(SccSlotSettledV1::TYPE)
+    .fetch_all(&mut *conn)
+    .await?;
+    assert_eq!(slots.len(), expected.len());
+    assert_eq!(events.len(), expected.len());
+    for ((slot, (kind, version, payload)), job) in slots.into_iter().zip(events).zip(expected) {
+        assert_eq!(slot.job_id, job.id.get());
+        assert_eq!(slot.outcome.as_deref(), Some("failed"));
+        assert_eq!(
+            Event::decode(&kind, u16::try_from(version)?, payload)?,
+            Event::SccSlotSettledV1(SccSlotSettledV1::new(
+                fixture.target.repository_id,
+                fixture.target.arch.clone(),
+                run.generation,
+                job.id,
+                job.attempt,
+                SccSlotOutcome::Failed,
+            )),
+        );
+    }
+    drop(conn);
     fixture.close().await;
     Ok(())
 }

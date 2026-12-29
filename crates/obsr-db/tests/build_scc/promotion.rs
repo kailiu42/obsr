@@ -98,6 +98,7 @@ async fn signed(
     fixture: &Fixture,
     run: RunVersion,
     member: &MultibuildName,
+    input_view: Option<ViewRevision>,
 ) -> TestResult<(Finished, [BinaryFile; 3])> {
     let result = |name: &str, byte: &str| -> TestResult<ResultFile> {
         Ok(ResultFile {
@@ -117,7 +118,7 @@ async fn signed(
         fixture,
         run,
         member,
-        None,
+        input_view,
         BuildOutcome::Succeeded,
         &manifest,
         true,
@@ -238,7 +239,7 @@ async fn signed_receipt_survives_unchanged_wave_source_recreation_and_exact_reba
     let member = &members[0];
     let ring = component("ring", &members);
     let run = fixture.runs("source:signed", &[ring]).await?[0];
-    let (finished, files) = signed(&fixture, run, member).await?;
+    let (finished, files) = signed(&fixture, run, member, None).await?;
     let candidate = fixture.candidate(None, "manifests/signed").await?;
 
     assert!(matches!(
@@ -618,7 +619,282 @@ async fn unchanged_bootstrap_promotes_metadata_without_an_artifact_receipt() -> 
 }
 
 #[tokio::test]
-async fn regroup_cannot_claim_old_receipt_even_for_a_fileless_replacement() -> TestResult {
+async fn signed_receipts_follow_members_through_split_merge_and_provider_changes() -> TestResult {
+    let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
+    let names = [
+        "one:left".parse()?,
+        "one:right".parse()?,
+        "one:added".parse()?,
+    ];
+    let ring = Component {
+        graph_hash: "provider:one:left",
+        ..component("ring", &names[..2])
+    };
+    let initial = fixture.runs("source:split-signed", &[ring]).await?[0];
+    let (left, left_files) = signed(&fixture, initial, &names[0], None).await?;
+    let first = fixture.candidate(None, "manifests/first-signature").await?;
+    let run = settle(&fixture, &left, Some(first), &left_files).await?;
+    let (right, right_files) = signed(&fixture, run, &names[1], Some(first)).await?;
+    let second = fixture.candidate(None, "manifests/both-signatures").await?;
+    let original = settle(&fixture, &right, Some(second), &right_files).await?;
+    let left_candidate = fixture.candidate(None, "manifests/split-left").await?;
+    let right_candidate = fixture.candidate(None, "manifests/split-right").await?;
+    let merged_candidate = fixture.candidate(None, "manifests/rejoined").await?;
+    let split_plan = [
+        Component {
+            graph_hash: "provider:one:right",
+            candidate: Some(left_candidate),
+            ..component("left", &names[..1])
+        },
+        Component {
+            candidate: Some(right_candidate),
+            ..component("right", &names[1..2])
+        },
+    ];
+    let mut tx = fixture.begin().await?;
+    let original_slots = ledger::spent_slots(&mut tx, &fixture.target, original.generation).await?;
+    assert_eq!(original_slots.len(), 2);
+    assert!(matches!(
+        ledger::reconcile(
+            &mut tx,
+            &fixture.epoch,
+            &fixture.target,
+            None,
+            &[initial],
+            &split_plan,
+        )
+        .await,
+        Err(SccError::Conflict)
+    ));
+    assert!(matches!(
+        ledger::reconcile(
+            &mut tx,
+            &fixture.epoch,
+            &fixture.target,
+            None,
+            &[original],
+            &[split_plan[0], component("right", &names[1..2])],
+        )
+        .await,
+        Err(SccError::InvalidInput)
+    ));
+    assert_eq!(
+        receipt_owners(&mut tx).await?,
+        [
+            (original.id, original.id, first.0),
+            (original.id, original.id, second.0)
+        ],
+    );
+
+    let split = ledger::reconcile(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        None,
+        &[original],
+        &split_plan,
+    )
+    .await?;
+    let split_owners = [
+        (original.id, split[0].id, first.0),
+        (original.id, split[1].id, second.0),
+    ];
+    assert_eq!(receipt_owners(&mut tx).await?, split_owners);
+    assert_eq!(
+        ledger::spent_slots(&mut tx, &fixture.target, original.generation).await?,
+        original_slots,
+    );
+    tx.commit().await?;
+
+    let merged_plan = Component {
+        members: &names,
+        candidate: Some(merged_candidate),
+        ..ring
+    };
+    let mut tx = fixture.begin().await?;
+    assert!(matches!(
+        ledger::reconcile(
+            &mut tx,
+            &fixture.epoch,
+            &fixture.target,
+            None,
+            &split,
+            &[Component {
+                candidate: Some(second),
+                ..merged_plan
+            }],
+        )
+        .await,
+        Err(SccError::Conflict)
+    ));
+    assert_eq!(receipt_owners(&mut tx).await?, split_owners);
+    tx.commit().await?;
+
+    let mut tx = fixture.begin().await?;
+    lock_targets(
+        &mut tx,
+        &fixture.epoch,
+        std::slice::from_ref(&fixture.target),
+    )
+    .await?;
+    for (member, owner) in [(&names[1], split[0].id), (&names[0], split[1].id)] {
+        sqlx::query(
+            "UPDATE scc_private_receipt SET member = $2, authorized_run_id = $3 WHERE job_id = $1",
+        )
+        .bind(right.1.job.id.get())
+        .bind(member.as_str())
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+        assert!(matches!(
+            ledger::reconcile(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                None,
+                &split,
+                &[merged_plan],
+            )
+            .await,
+            Err(SccError::InvalidInput)
+        ));
+        assert_eq!(
+            receipt_owners(&mut tx).await?,
+            [split_owners[0], (original.id, owner, second.0)],
+        );
+    }
+    tx.rollback().await?;
+
+    let mut tx = fixture.begin().await?;
+    let merged = ledger::reconcile(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        None,
+        &split,
+        &[merged_plan],
+    )
+    .await?[0];
+    let merged_owners = [
+        (original.id, merged.id, first.0),
+        (original.id, merged.id, second.0),
+    ];
+    assert_eq!(receipt_owners(&mut tx).await?, merged_owners);
+    assert_eq!(
+        ledger::spent_slots(&mut tx, &fixture.target, merged.generation).await?,
+        original_slots,
+    );
+    let merged = ledger::advance(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        guard(merged, None),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let unchanged = finish(
+        &fixture,
+        merged,
+        &names[0],
+        Some(merged_candidate),
+        BuildOutcome::Unchanged,
+        &[],
+        false,
+    )
+    .await?;
+    let current = fixture
+        .candidate(None, "manifests/rejoined-unchanged")
+        .await?;
+    let merged = settle(&fixture, &unchanged, Some(current), &[]).await?;
+    let requests = [
+        PromotionInstall {
+            member: &names[0],
+            job: left.1.job,
+        },
+        PromotionInstall {
+            member: &names[1],
+            job: right.1.job,
+        },
+    ];
+    let wrong_members = [
+        PromotionInstall {
+            member: &names[1],
+            ..requests[0]
+        },
+        PromotionInstall {
+            member: &names[0],
+            ..requests[1]
+        },
+    ];
+    let mut tx = fixture.begin().await?;
+    assert_eq!(receipt_owners(&mut tx).await?, merged_owners);
+    let slots = ledger::spent_slots(&mut tx, &fixture.target, merged.generation).await?;
+    assert_eq!(slots.len(), 3);
+    assert_eq!(slots[0], original_slots[0]);
+    assert_eq!(slots[2], original_slots[1]);
+    assert_eq!(slots[1].member, names[0].as_str());
+    assert_eq!(slots[1].wave, 2);
+    assert_eq!(slots[1].job_id, unchanged.1.job.id.get());
+    assert_eq!(slots[1].outcome.as_deref(), Some("succeeded"));
+    let expected = guard(merged, None);
+    assert!(matches!(
+        ledger::promote(
+            &mut tx,
+            &fixture.epoch,
+            &fixture.target,
+            expected,
+            current,
+            &wrong_members,
+            None,
+        )
+        .await,
+        Err(SccError::InvalidInput)
+    ));
+    let left_ids = install(&fixture, &mut tx, &names[0], &left_files).await?;
+    let right_ids = install(&fixture, &mut tx, &names[1], &right_files).await?;
+    ledger::promote(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        expected,
+        current,
+        &requests,
+        None,
+    )
+    .await?;
+    for (request, ids, files) in [
+        (requests[0], left_ids, &left_files),
+        (requests[1], right_ids, &right_files),
+    ] {
+        assert_eq!(
+            verify(&mut tx, &fixture, request, &ids, files).await?,
+            [ProvenanceMatch::Verified {
+                package_id: fixture.producers[0],
+                job: request.job
+            }; 3],
+        );
+    }
+    tx.commit().await?;
+    let mut reader = fixture.pool().acquire().await?;
+    assert_eq!(stable(&mut reader, &fixture.target).await?, Some(current));
+    drop(reader);
+    fixture.close().await;
+    Ok(())
+}
+
+async fn receipt_owners(connection: &mut PgConnection) -> TestResult<Vec<(i64, i64, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT origin_run_id, authorized_run_id, candidate_revision
+         FROM scc_private_receipt ORDER BY job_id",
+    )
+    .fetch_all(connection)
+    .await?)
+}
+
+#[tokio::test]
+async fn fileless_replacement_requires_receipt_and_can_only_regroup_within_generation() -> TestResult
+{
     let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
     let members = ["one".parse()?];
     let run = fixture
@@ -656,32 +932,6 @@ async fn regroup_cannot_claim_old_receipt_even_for_a_fileless_replacement() -> T
         .await,
         Err(SccError::InvalidInput)
     ));
-    let candidate = fixture.candidate(None, "manifests/regrouping").await?;
-    let regrouped = ledger::reconcile(
-        &mut tx,
-        &fixture.epoch,
-        &fixture.target,
-        None,
-        &[run],
-        &[Component {
-            candidate: Some(candidate),
-            ..component("other-ring", &members)
-        }],
-    )
-    .await?[0];
-    assert!(matches!(
-        ledger::promote(
-            &mut tx,
-            &fixture.epoch,
-            &fixture.target,
-            guard(regrouped, None),
-            candidate,
-            &[request],
-            None,
-        )
-        .await,
-        Err(SccError::InvalidInput)
-    ));
     tx.rollback().await?;
 
     let candidate = fixture.candidate(None, "manifests/next-generation").await?;
@@ -702,6 +952,21 @@ async fn regroup_cannot_claim_old_receipt_even_for_a_fileless_replacement() -> T
     else {
         panic!("expected a new generation");
     };
+    assert!(matches!(
+        ledger::reconcile(
+            &mut tx,
+            &fixture.epoch,
+            &fixture.target,
+            None,
+            &runs,
+            &[Component {
+                candidate: Some(first),
+                ..component("old-ring", &members)
+            }],
+        )
+        .await,
+        Err(SccError::Conflict)
+    ));
     let new_run = ledger::reconcile(
         &mut tx,
         &fixture.epoch,
@@ -729,7 +994,33 @@ async fn regroup_cannot_claim_old_receipt_even_for_a_fileless_replacement() -> T
     ));
     tx.rollback().await?;
 
+    let candidate = fixture.candidate(None, "manifests/regrouping").await?;
     let mut tx = fixture.begin().await?;
+    let regrouped = ledger::reconcile(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        None,
+        &[run],
+        &[Component {
+            candidate: Some(candidate),
+            ..component("other-ring", &members)
+        }],
+    )
+    .await?[0];
+    assert!(matches!(
+        ledger::promote(
+            &mut tx,
+            &fixture.epoch,
+            &fixture.target,
+            guard(regrouped, None),
+            candidate,
+            &[],
+            None,
+        )
+        .await,
+        Err(SccError::InvalidInput)
+    ));
     assert!(
         install(&fixture, &mut tx, &members[0], &[])
             .await?
@@ -739,15 +1030,15 @@ async fn regroup_cannot_claim_old_receipt_even_for_a_fileless_replacement() -> T
         &mut tx,
         &fixture.epoch,
         &fixture.target,
-        guard(run, None),
-        first,
+        guard(regrouped, None),
+        candidate,
         &[request],
         None,
     )
     .await?;
     tx.commit().await?;
     let mut reader = fixture.pool().acquire().await?;
-    assert_eq!(stable(&mut reader, &fixture.target).await?, Some(first));
+    assert_eq!(stable(&mut reader, &fixture.target).await?, Some(candidate));
     drop(reader);
     fixture.close().await;
     Ok(())
