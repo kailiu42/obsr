@@ -332,6 +332,16 @@ pub struct VerifiedCapability {
 }
 
 impl VerifiedCapability {
+    /// Returns the signed job, attempt, and lease identifiers.
+    #[must_use]
+    pub fn lease(&self) -> (u64, u32, u64) {
+        (
+            self.claims.job_id,
+            self.claims.attempt,
+            self.claims.lease_id,
+        )
+    }
+
     /// Checks expiry at Unix time `now` in seconds, including verifier clock skew.
     #[must_use]
     pub fn is_expired(&self, now: u64) -> bool {

@@ -1,0 +1,365 @@
+//! Immutable repository inputs for bounded SCC jobs.
+
+pub(crate) mod gc;
+pub(crate) mod promotion;
+pub use promotion::{Snapshot, SnapshotPackage};
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path, State},
+    http::StatusCode,
+    response::Response,
+    routing::get,
+};
+use futures_util::TryStreamExt as _;
+use obsr_db::{
+    build::scc::roots::{self, PreparePinId},
+    pool::Db,
+};
+use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath};
+use obsr_model::{scc::ArtifactRef, types::Sha256};
+use obsr_storage_client::{
+    ShardId,
+    routes::{SCC_MANIFEST_PATH, SCC_READINESS_PATH},
+    scc::{FixedInput, MAX_INPUT_MANIFEST_BYTES, MAX_VIEW_MANIFEST_BYTES},
+    server::{auth::ServiceCaller, response::ApiError},
+};
+use sha2::{Digest as _, Sha256 as Hash};
+use sqlx::PgTransaction;
+
+use crate::{Repostore, RepostoreHandle, RepostoreState};
+
+pub(crate) struct PrepareGuard {
+    inner: Option<(Db, PreparePinId)>,
+}
+
+impl PrepareGuard {
+    pub(crate) fn id(&self) -> PreparePinId {
+        self.inner.as_ref().expect("live prepare guard").1
+    }
+
+    /// Transfers ownership to a journal that can settle even after a restart.
+    pub(crate) fn persist(mut self) -> PreparePinId {
+        self.inner.take().expect("live prepare guard").1
+    }
+
+    pub(crate) async fn release_in(&self, tx: &mut PgTransaction<'_>) -> Result<()> {
+        roots::release_prepare(tx, self.id()).await?;
+        Ok(())
+    }
+}
+
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        if let Some((db, id)) = self.inner.take() {
+            tokio::spawn(async move {
+                if let Err(error) = release(&db, id).await {
+                    tracing::warn!(prepare_pin = id.0, %error, "SCC prepare pin release deferred");
+                }
+            });
+        }
+    }
+}
+
+pub(crate) async fn prepare(state: &RepostoreState) -> Result<PrepareGuard> {
+    let db = state.db.clone();
+    let shard = state.shard.id;
+    // The Prepare root globally excludes sweeping until exact roots are bound.
+    // It names the operation rather than any one of its as-yet-unknown objects.
+    let pin = ArtifactRef {
+        key: format!("prepare/{shard}/{}", uuid::Uuid::new_v4()),
+        sha256: hex::encode(Hash::digest([])),
+        size_bytes: 0,
+    };
+    // Own registration through completion if the originating request is canceled.
+    Ok(tokio::spawn(async move {
+        let id = roots::begin_prepare(db.pool(), &pin).await?;
+        Ok::<_, obsr_db::build::scc::SccError>(PrepareGuard {
+            inner: Some((db, id)),
+        })
+    })
+    .await??)
+}
+
+async fn release(db: &Db, id: PreparePinId) -> Result<()> {
+    let mut tx = db.pool().begin().await?;
+    roots::release_prepare(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn release_prepare(state: &RepostoreState, id: PreparePinId) -> Result<()> {
+    release(&state.db, id).await
+}
+
+fn path(class: &str, artifact: &ArtifactRef) -> Result<VolumePath> {
+    ensure!(artifact.is_valid(), "invalid SCC artifact reference");
+    let suffix = artifact.key.strip_prefix(class);
+    ensure!(
+        suffix.and_then(|suffix| suffix.strip_prefix('/')) == Some(artifact.sha256.as_str()),
+        "invalid SCC artifact storage class",
+    );
+    Ok(artifact.key.parse()?)
+}
+
+async fn read_manifest(volume: &Volume, reference: &ArtifactRef) -> Result<Vec<FixedInput>> {
+    let path = path("scc/inputs", reference)?;
+    let size = usize::try_from(reference.size_bytes)?;
+    ensure!(
+        size <= MAX_INPUT_MANIFEST_BYTES,
+        "SCC input manifest too large"
+    );
+    let reader = volume.open_object(&path).await?;
+    ensure!(
+        reader.len() == size as u64,
+        "SCC input manifest size mismatch"
+    );
+    let mut body = reader.range(0, size as u64).await?;
+    let mut bytes = Vec::with_capacity(size);
+    while let Some(chunk) = body.try_next().await? {
+        bytes.extend_from_slice(&chunk);
+    }
+    ensure!(
+        hex::encode(Hash::digest(&bytes)) == reference.sha256,
+        "SCC input manifest digest mismatch"
+    );
+    let inputs: Vec<FixedInput> = serde_json::from_slice(&bytes)?;
+    ensure!(
+        inputs.iter().all(FixedInput::is_valid),
+        "invalid SCC input entry"
+    );
+    Ok(inputs)
+}
+
+pub(crate) async fn load_inputs(
+    state: &RepostoreState,
+    shard_id: i64,
+    reference: &ArtifactRef,
+) -> Result<Vec<FixedInput>> {
+    if shard_id == state.shard.id.0 {
+        read_manifest(&state.volume, reference).await
+    } else {
+        Ok(state
+            .scc_storage
+            .get()
+            .context("repository peer client unavailable")?
+            .scc_inputs(ShardId(shard_id), reference)
+            .await?)
+    }
+}
+
+pub(crate) async fn open_input(state: &RepostoreState, input: &FixedInput) -> Result<ObjectReader> {
+    ensure!(
+        input.is_valid() && input.shard == state.shard.id.0,
+        "invalid SCC object route"
+    );
+    open_verified(&state.volume, "scc/objects", &input.artifact).await
+}
+
+async fn open_verified(
+    volume: &Volume,
+    class: &str,
+    reference: &ArtifactRef,
+) -> Result<ObjectReader> {
+    let reader = volume.open_object(&path(class, reference)?).await?;
+    ensure!(
+        i64::try_from(reader.len())? == reference.size_bytes,
+        "SCC object size mismatch"
+    );
+    let (reader, digest) = reader.sha256().await?;
+    ensure!(
+        hex::encode(digest) == reference.sha256,
+        "SCC object digest mismatch"
+    );
+    Ok(reader)
+}
+
+/// Persists the selected bytes as an immutable dependency object.
+///
+/// # Errors
+///
+/// Fails if the bytes differ from the selection or cannot be stored durably.
+pub(crate) async fn store_binary(
+    volume: &Volume,
+    reader: ObjectReader,
+    digest: &Sha256,
+    size: u64,
+) -> Result<ArtifactRef> {
+    ensure!(reader.len() == size, "SCC dependency size mismatch");
+    let reference = ArtifactRef {
+        key: format!("scc/objects/{digest}"),
+        sha256: digest.to_string(),
+        size_bytes: i64::try_from(size)?,
+    };
+    let path = path("scc/objects", &reference)?;
+    let mut writer = volume.writer().await?;
+    let mut stream = reader.range(0, size).await?;
+    while let Some(chunk) = stream.try_next().await? {
+        writer.write_bytes(chunk).await?;
+    }
+    let info = writer.info();
+    ensure!(
+        info.size == size && hex::encode(info.sha256) == digest.as_str(),
+        "SCC dependency bytes mismatch"
+    );
+    writer.commit_verified_sha256(&path, info.sha256).await?;
+    Ok(reference)
+}
+
+pub(super) fn routes() -> Router<RepostoreHandle> {
+    Router::new()
+        .route(SCC_MANIFEST_PATH, get(serve_manifest))
+        .route(SCC_READINESS_PATH, get(readiness))
+}
+
+async fn readiness(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+) -> Result<StatusCode, ApiError> {
+    if state.scc_storage.get().is_none() {
+        return Err(manifest_unavailable(
+            "SCC repository peer client unavailable",
+        ));
+    }
+    if roots::active_sweep(state.db.pool())
+        .await
+        .map_err(manifest_unavailable)?
+        .is_some()
+    {
+        return Err(manifest_unavailable("SCC volume sweep in progress"));
+    }
+    state.volume.writer().await.map_err(manifest_unavailable)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn peer_manifest(
+    state: &RepostoreState,
+    shard: i64,
+    reference: &ArtifactRef,
+) -> Result<Option<Vec<u8>>> {
+    let client = state
+        .scc_storage
+        .get()
+        .context("repository peer client unavailable")?;
+    Ok(client
+        .scc_manifest(ShardId(shard), reference)
+        .await?
+        .map(|bytes| bytes.to_vec()))
+}
+
+async fn serve_manifest(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    Path((class, digest)): Path<(String, Sha256)>,
+) -> Result<Response, ApiError> {
+    let limit = match class.as_str() {
+        "inputs" => MAX_INPUT_MANIFEST_BYTES,
+        "views" => MAX_VIEW_MANIFEST_BYTES,
+        _ => return Err(manifest_missing()),
+    };
+    let path = format!("scc/{class}/{digest}")
+        .parse()
+        .map_err(manifest_unavailable)?;
+    let reader = match state.volume.open_object(&path).await {
+        Ok(reader) => reader,
+        Err(StoreError::NotFound) => return Err(manifest_missing()),
+        Err(error) => return Err(manifest_unavailable(error)),
+    };
+    let size = reader.len();
+    if size > limit as u64 {
+        return Err(manifest_unavailable("SCC input manifest too large"));
+    }
+    let body = Body::from_stream(reader.range(0, size).await.map_err(manifest_unavailable)?);
+    Response::builder()
+        .header("content-type", "application/json")
+        .header("content-length", size)
+        .body(body)
+        .map_err(manifest_unavailable)
+}
+
+fn manifest_missing() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "scc_manifest_missing",
+        "SCC manifest not found",
+    )
+}
+fn manifest_unavailable(error: impl std::fmt::Display) -> ApiError {
+    tracing::warn!(%error, "SCC input manifest unavailable");
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "scc_input_unavailable",
+        "SCC input manifest unavailable",
+    )
+}
+
+/// Durably stores an exact consumption manifest on the consumer's repository volume.
+///
+/// Associate the returned reference with the durable job in the dispatch transaction.
+///
+/// # Errors
+///
+/// Returns an error if the manifest is invalid, exceeds its size limit, or cannot be persisted.
+pub(crate) async fn store_inputs(volume: &Volume, inputs: &[FixedInput]) -> Result<ArtifactRef> {
+    ensure!(
+        inputs.iter().all(FixedInput::is_valid),
+        "invalid SCC input entry"
+    );
+    let bytes = serde_json::to_vec(inputs)?;
+    ensure!(
+        bytes.len() <= MAX_INPUT_MANIFEST_BYTES,
+        "SCC input manifest too large"
+    );
+    let digest = hex::encode(Hash::digest(&bytes));
+    let reference = ArtifactRef {
+        key: format!("scc/inputs/{digest}"),
+        sha256: digest,
+        size_bytes: i64::try_from(bytes.len())?,
+    };
+    let path = path("scc/inputs", &reference)?;
+    let mut writer = volume.writer().await?;
+    writer.write_chunk(&bytes).await?;
+    let info = writer.info();
+    writer.commit_verified_sha256(&path, info.sha256).await?;
+    Ok(reference)
+}
+
+/// Job input manifest held against collection until the caller binds the job root.
+pub struct PreparedInputs {
+    reference: ArtifactRef,
+    pin: PrepareGuard,
+}
+
+impl PreparedInputs {
+    /// Immutable reference for `ledger::dispatch`.
+    pub fn reference(&self) -> &ArtifactRef {
+        &self.reference
+    }
+
+    /// Releases the staging pin in the transaction that binds the input reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the pin cannot be released.
+    pub async fn bind(self, tx: &mut PgTransaction<'_>) -> Result<()> {
+        self.pin.release_in(tx).await
+    }
+}
+
+impl Repostore {
+    /// Persists a job's exact input manifest under a committed preparation pin.
+    ///
+    /// Keep the returned value until the dispatch transaction has bound the
+    /// manifest. Its pin protects cross-repository objects during assembly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the references are invalid or cannot be protected or stored.
+    pub async fn prepare_scc_inputs(&self, inputs: &[FixedInput]) -> Result<PreparedInputs> {
+        let pin = prepare(&self.state).await?;
+        let reference = store_inputs(&self.state.volume, inputs).await?;
+        Ok(PreparedInputs { reference, pin })
+    }
+}

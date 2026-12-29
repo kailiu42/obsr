@@ -54,10 +54,21 @@ pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
             .is_ok_and(|age| age > crate::GC_INTERVAL)
             && let Ok(_guard) = state.staging_lock(entry.name.parse()?).try_lock_owned()
         {
-            volume.remove_tree(&root.join(&entry.name)?).await?;
+            let path = root.join(&entry.name)?;
+            transfer::release_staging_pin(state, &path).await?;
+            volume.remove_tree(&path).await?;
         }
     }
     sweep_incoming(state, now).await
+}
+
+pub(crate) async fn clear_staging(state: &RepostoreState) -> Result<()> {
+    let root = RepoLayout::repository_staging()?;
+    for entry in directories(&state.volume, &root).await? {
+        transfer::release_staging_pin(state, &root.join(&entry.name)?).await?;
+    }
+    state.volume.remove_tree(&root).await?;
+    Ok(())
 }
 
 pub(crate) async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
@@ -81,6 +92,7 @@ pub(crate) async fn repair_unsettled(state: &RepostoreState) {
 }
 
 pub(super) struct Pending {
+    promotion: Option<VolumePath>,
     imports: Vec<Journal>,
     yocto_imports: Vec<YoctoJournal>,
     transfers: Vec<transfer::Journal>,
@@ -94,7 +106,8 @@ impl Pending {
     }
 
     fn has_ordinary_journals(&self) -> bool {
-        !self.imports.is_empty()
+        self.promotion.is_some()
+            || !self.imports.is_empty()
             || !self.transfers.is_empty()
             || self.wipe.is_some()
             || self.repository.is_some()
@@ -130,6 +143,7 @@ pub(crate) async fn replay_target(state: &RepostoreState, target: &Target) -> Re
 
 async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
     let tmp = RepoLayout::tmp(target.repository_id, &target.arch)?;
+    let mut promotion = None;
     let mut imports = Vec::new();
     let mut yocto_imports = Vec::new();
     let mut transfers = Vec::new();
@@ -152,6 +166,10 @@ async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
             continue;
         }
         let path = tmp.join(&entry.name)?;
+        if entry.name == crate::scc::promotion::DIRECTORY {
+            promotion = Some(path);
+            continue;
+        }
         if entry.name == crate::repository::DIRECTORY {
             repository = Some(path);
             continue;
@@ -174,6 +192,7 @@ async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
         });
     }
     Ok(Pending {
+        promotion,
         imports,
         yocto_imports,
         transfers,
@@ -195,6 +214,9 @@ async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Re
     } else {
         None
     };
+    if let Some(path) = pending.promotion {
+        crate::scc::promotion::replay(state, target, &path).await?;
+    }
     for journal in pending.imports {
         let Some(publish) = journal.read(&state.volume).await? else {
             state.volume.remove_tree(&journal.path).await?;

@@ -455,6 +455,7 @@ async fn write_change(
             }
             result => result?.context("missing upload delta")?,
         };
+        crate::scc::promotion::advance_volatile(state, &mut tx, target).await?;
         events::append(
             &mut tx,
             &NewEvent {

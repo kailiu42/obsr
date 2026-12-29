@@ -1,6 +1,21 @@
 //! Attempt-bound requests for the internal artifact transfer protocol.
 
+use obsr_model::scc::{ArtifactRef, ViewRevision};
+use obsr_model::types::Arch;
 use serde::{Deserialize, Serialize};
+
+/// Immutable stable-view replacement prepared by a repository shard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedView {
+    /// Destination repository identity.
+    pub repository_id: i64,
+    /// Destination architecture.
+    pub arch: Arch,
+    /// Revision from which this manifest was prepared.
+    pub expected: ViewRevision,
+    /// Complete immutable destination manifest.
+    pub manifest: ArtifactRef,
+}
 
 /// Identifies a registered transfer and the lease allowed to prepare its receipts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,6 +8,8 @@ use crate::{StoreError, VolumePath};
 
 pub(crate) const PACKAGE_SUCCESS_JOB: &str = ".success-job";
 pub(crate) const PACKAGE_SUCCESS_TRANSFER: &str = ".success-transfer";
+/// Directory of an armed stable SCC projection under a target's journal root.
+pub const SCC_PROMOTION_DIRECTORY: &str = "scc-promotion";
 
 /// Builds paths for worker uploads, sealed attempts, and repository build views.
 ///

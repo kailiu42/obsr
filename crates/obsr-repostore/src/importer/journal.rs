@@ -1,15 +1,21 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, ensure};
 use futures_util::TryStreamExt as _;
 use md5::{Digest as _, Md5 as Md5Digest};
 use obsr_db::build::Target;
 use obsr_db::build::binaries::BinaryFile;
-use obsr_db::build::jobs::{BuildImport, BuildJobRepository as _, JobAttempt, PgBuildJobs};
+use obsr_db::build::jobs::{
+    BuildImport, BuildJobRepository as _, JobAttempt, PgBuildJobs, ResultFile,
+};
 use obsr_db::build::meta::{
     BuildMeta, BuildMetaContents, BuildMetaRepository as _, INLINE_META_LIMIT, PgBuildMeta,
     meta_md5,
 };
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository as _};
-use obsr_db::sign::{FollowupState, PgBuildFollowups, PgSigningKeys, SigningKeyRepository as _};
+use obsr_db::sign::{
+    BuildFollowup, FollowupState, PgBuildFollowups, PgSigningKeys, SigningKeyRepository as _,
+};
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath};
 use obsr_model::types::{BuildOutcome, Md5, MultibuildName, SrcMd5};
@@ -109,57 +115,7 @@ impl Journal {
         let package = &import.package_name;
         let job_meta = import.meta.take().zip(import.meta_md5.take());
         let names = extract::flattened(import)?;
-        let followup = PgBuildFollowups::new(&state.db).get(self.job.id).await?;
-        if import.outcome == BuildOutcome::Succeeded {
-            let intermediates = names.keys().any(|name| pesign_marker(name));
-            let policy_requires_check =
-                state.pesign.is_enabled() && names.keys().any(|name| name.ends_with(".rpm"));
-            if intermediates || policy_requires_check || followup.is_some() {
-                let inputs = PgBuildJobs
-                    .dispatch_inputs(tx, self.job.id)
-                    .await?
-                    .ok_or(InvalidResult("imported pesign build no longer exists"))?;
-                let allowed = state
-                    .pesign
-                    .allows(inputs.prpa.project().as_str(), package.as_str());
-                if intermediates
-                    && (allowed || followup.is_some() || import.key_fingerprint.is_some())
-                {
-                    return Err(InvalidResult("pesign intermediates are not importable").into());
-                }
-                if followup.is_some() && !allowed {
-                    return Err(InvalidResult("pesign policy no longer allows this result").into());
-                }
-                if allowed && policy_requires_check && followup.is_none() {
-                    return Err(
-                        InvalidResult("pesign RPMs require a signed repackage result").into(),
-                    );
-                }
-            }
-        }
-        if let Some(followup) = &followup {
-            match import.outcome {
-                BuildOutcome::Succeeded
-                    if followup.state == FollowupState::Active
-                        && followup.source_attempt < self.job.attempt
-                        && import.key_fingerprint.as_deref()
-                            == Some(&followup.binding.fingerprint) =>
-                {
-                    let key = PgSigningKeys
-                        .public_key(tx, followup.binding.key_id)
-                        .await?;
-                    verify_bound_key(key, &followup.binding).map_err(|_| {
-                        InvalidResult("pesign key or certificate is no longer valid for import")
-                    })?;
-                }
-                BuildOutcome::Failed => {}
-                _ => {
-                    return Err(
-                        InvalidResult("only signed final pesign results can be imported").into(),
-                    );
-                }
-            }
-        }
+        let followup = validate_result(state, tx, import, &names).await?;
         let archive = match &import.outcome {
             BuildOutcome::Succeeded => Archive::Success,
             BuildOutcome::Failed => Archive::Failure,
@@ -196,7 +152,11 @@ impl Journal {
         } else {
             0
         };
-        let meta = self
+        let stage = ResultStage {
+            path: &self.path,
+            job: self.job,
+        };
+        let meta = stage
             .metadata(
                 volume,
                 import,
@@ -205,7 +165,7 @@ impl Journal {
                 failures,
             )
             .await?;
-        let view = self.path.join(VIEW)?;
+        let view = self.staged_view()?;
         let existing = RepoLayout::package(id, arch, package)?;
         let marker = job_marker(self.job);
         let success_marker = view.join(SUCCESS_JOB_MARKER)?;
@@ -226,14 +186,7 @@ impl Journal {
             Vec::new()
         };
         let logfile = view.join(LOG)?;
-        if let Some(followup) = followup.filter(|value| value.source_attempt < self.job.attempt) {
-            let source = RepoLayout::job_file(self.job.id, followup.source_attempt, LOG)?;
-            let final_log = names
-                .get(LOG)
-                .map(|name| extract::sealed_file(self.job, &name.name))
-                .transpose()?;
-            repackage_log(volume, &source, final_log.as_ref(), &logfile).await?;
-        } else if matches!(archive, Archive::Unchanged) {
+        if matches!(archive, Archive::Unchanged) {
             retry_log(
                 volume,
                 &RepoLayout::success_log(id, arch, package)?,
@@ -241,10 +194,10 @@ impl Journal {
                 &logfile,
             )
             .await?;
-        } else if let Some(name) = names.get(LOG) {
-            stage_file(volume, self.job, &name.name, &logfile).await?;
         } else {
-            write(volume, &logfile, b"").await?;
+            stage
+                .log(volume, names.get(LOG).copied(), followup.as_ref(), &logfile)
+                .await?;
         }
         if let Some(log) = names.get(LOG) {
             let slot = match archive {
@@ -270,7 +223,82 @@ impl Journal {
         })
     }
 
-    async fn metadata(
+    /// The staged package tree before publication exchanges it with the current one.
+    pub(super) fn staged_view(&self) -> Result<VolumePath> {
+        Ok(self.path.join(VIEW)?)
+    }
+}
+
+/// Validates the committed result's pesign policy and any repackage binding.
+pub(super) async fn validate_result(
+    state: &RepostoreState,
+    tx: &mut PgTransaction<'_>,
+    import: &BuildImport,
+    names: &BTreeMap<&str, &ResultFile>,
+) -> Result<Option<BuildFollowup>> {
+    let job = import.job;
+    let followup = PgBuildFollowups::new(&state.db).get(job.id).await?;
+    if import.outcome == BuildOutcome::Succeeded {
+        let intermediates = names.keys().any(|name| pesign_marker(name));
+        let policy_requires_check =
+            state.pesign.is_enabled() && names.keys().any(|name| name.ends_with(".rpm"));
+        if intermediates || policy_requires_check || followup.is_some() {
+            let inputs = PgBuildJobs
+                .dispatch_inputs(tx, job.id)
+                .await?
+                .ok_or(InvalidResult("imported pesign build no longer exists"))?;
+            let allowed = state
+                .pesign
+                .allows(inputs.prpa.project().as_str(), import.package_name.as_str());
+            if intermediates && (allowed || followup.is_some() || import.key_fingerprint.is_some())
+            {
+                return Err(InvalidResult("pesign intermediates are not importable").into());
+            }
+            if followup.is_some() && !allowed {
+                return Err(InvalidResult("pesign policy no longer allows this result").into());
+            }
+            if allowed && policy_requires_check && followup.is_none() {
+                return Err(InvalidResult("pesign RPMs require a signed repackage result").into());
+            }
+        }
+    }
+    if let Some(followup) = &followup {
+        match import.outcome {
+            BuildOutcome::Succeeded
+                if followup.state == FollowupState::Active
+                    && followup.source_attempt < job.attempt
+                    && import.key_fingerprint.as_deref() == Some(&followup.binding.fingerprint) =>
+            {
+                let key = PgSigningKeys
+                    .public_key(tx, followup.binding.key_id)
+                    .await?;
+                verify_bound_key(key, &followup.binding).map_err(|_| {
+                    InvalidResult("pesign key or certificate is no longer valid for import")
+                })?;
+            }
+            BuildOutcome::Failed => {}
+            _ => {
+                return Err(
+                    InvalidResult("only signed final pesign results can be imported").into(),
+                );
+            }
+        }
+    }
+    Ok(followup)
+}
+
+/// Scratch files shared by ordinary journal preparation and private result staging.
+/// This never records an ordinary publication intent.
+pub(super) struct ResultStage<'a> {
+    /// Directory containing staged external metadata.
+    pub(super) path: &'a VolumePath,
+    /// Sealed attempt from which to stage files.
+    pub(super) job: JobAttempt,
+}
+
+impl ResultStage<'_> {
+    /// Stages external metadata if needed and returns the corresponding metadata record.
+    pub(super) async fn metadata(
         &self,
         volume: &Volume,
         import: &BuildImport,
@@ -381,6 +409,29 @@ impl Journal {
         Ok(())
     }
 
+    /// Stages a direct log or the combined source and final logs for a repackage.
+    pub(super) async fn log(
+        &self,
+        volume: &Volume,
+        result: Option<&ResultFile>,
+        followup: Option<&BuildFollowup>,
+        destination: &VolumePath,
+    ) -> Result<()> {
+        if let Some(followup) = followup.filter(|value| value.source_attempt < self.job.attempt) {
+            let source = RepoLayout::job_file(self.job.id, followup.source_attempt, LOG)?;
+            let final_log = result
+                .map(|file| extract::sealed_file(self.job, &file.name))
+                .transpose()?;
+            repackage_log(volume, &source, final_log.as_ref(), destination).await
+        } else if let Some(file) = result {
+            stage_file(volume, self.job, &file.name, destination).await
+        } else {
+            write(volume, destination, b"").await
+        }
+    }
+}
+
+impl Journal {
     async fn record(&self, volume: &Volume, publish: &Publish) -> Result<()> {
         write(
             volume,

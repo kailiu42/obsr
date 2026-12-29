@@ -1,0 +1,614 @@
+//! Replays the legacy projection of a committed SCC promotion.
+
+use anyhow::{Context, Result, ensure};
+use obsr_db::{
+    build::{
+        SchedulerEpoch, Target,
+        jobs::JobAttempt,
+        meta::{BuildMeta, BuildMetaRepository as _, PgBuildMeta},
+        prpa_state::{PgPrpaState, PrpaStateRepository as _},
+        scc::{SccError, ledger, promotion::PromotionInstall, views},
+        success_meta::{PgSuccessMeta, SuccessMetaRepository as _},
+    },
+    events::NewEvent,
+};
+use obsr_filestore::{VolumePath, layout::RepoLayout};
+use obsr_model::{
+    scc::{RunState, ViewRevision},
+    types::{MultibuildName, Producer},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::PgTransaction;
+
+use crate::{
+    Repostore, RepostoreState, full,
+    importer::{
+        candidate::{self, Manifest},
+        journal, recovery,
+    },
+};
+
+pub(crate) use obsr_filestore::layout::SCC_PROMOTION_DIRECTORY as DIRECTORY;
+const INTENT: &str = "intent.json";
+
+#[derive(Deserialize, Serialize)]
+struct Intent {
+    run: i64,
+    view: ViewRevision,
+    packages: Vec<MultibuildName>,
+}
+
+async fn load(
+    state: &RepostoreState,
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    revision: ViewRevision,
+) -> Result<Manifest> {
+    let reference = views::read_view(tx, target, revision)
+        .await?
+        .context("SCC view no longer available")?;
+    candidate::load_view(&state.volume, &reference).await
+}
+
+/// A repository snapshot resolved against a single stable and, optionally, private view.
+pub struct Snapshot {
+    /// Stable revision on which the solve is based.
+    pub stable: Option<ViewRevision>,
+    /// Candidate revision for this component, if it has new results.
+    pub candidate: Option<ViewRevision>,
+    /// Changed producers, their immutable artifacts, and their success metadata.
+    pub packages: std::collections::BTreeMap<MultibuildName, SnapshotPackage>,
+}
+
+/// Package data for the scheduler to merge into its normal solver input.
+pub struct SnapshotPackage {
+    /// Indexed files with the immutable bytes that back their entries.
+    pub files: Vec<(
+        obsr_db::build::binaries::BinaryFile,
+        obsr_model::scc::ArtifactRef,
+    )>,
+    /// Success metadata from the same version; a transfer need not have one.
+    pub success: Option<obsr_db::build::success_meta::SuccessMeta>,
+}
+
+pub(crate) async fn stable(
+    state: &RepostoreState,
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+) -> Result<Option<(ViewRevision, Manifest)>> {
+    let Some(pin) = views::pin_stable(tx, target, views::PinKind::Reader).await? else {
+        return Ok(None);
+    };
+    let manifest = load(state, tx, target, pin.revision).await?;
+    views::release_pin(tx, pin.id).await?;
+    Ok(Some((pin.revision, manifest)))
+}
+
+pub(crate) async fn wipe(
+    state: &RepostoreState,
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    packages: &[MultibuildName],
+) -> Result<()> {
+    let Some((revision, mut manifest)) = stable(state, tx, target).await? else {
+        return Ok(());
+    };
+    let pin = super::prepare(state).await?;
+    for package in packages {
+        manifest.packages.remove(package);
+    }
+    let reference = candidate::store_view(&state.volume, &manifest).await?;
+    let new = views::create_view(
+        tx,
+        target,
+        views::ViewKind::Ordinary,
+        Some(revision),
+        &reference,
+    )
+    .await?;
+    views::publish_ordinary_with_writer(tx, target, Some(revision), new).await?;
+    pin.release_in(tx).await?;
+    Ok(())
+}
+
+pub(crate) async fn advance_volatile(
+    state: &RepostoreState,
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+) -> Result<()> {
+    let Some(view) = views::pin_stable(tx, target, views::PinKind::Reader).await? else {
+        return Ok(());
+    };
+    let reference = views::read_view(tx, target, view.revision)
+        .await?
+        .context("stable SCC view has no manifest")?;
+    // Volatile files remain in the ordinary catalog, but changing them
+    // invalidates a component's merge base just like a package update.
+    let pin = super::prepare(state).await?;
+    let base = Some(view.revision);
+    let revision =
+        views::create_view(tx, target, views::ViewKind::Ordinary, base, &reference).await?;
+    views::publish_ordinary_with_writer(tx, target, base, revision).await?;
+    views::release_pin(tx, view.id).await?;
+    pin.release_in(tx).await?;
+    Ok(())
+}
+
+impl Repostore {
+    /// Reattaches a component's private overlay after the scheduler revalidates
+    /// its exact inputs against a newly published stable revision.
+    ///
+    /// Only the private overlay is reused; this never changes the stable
+    /// pointer. The scheduler must rerun solving before calling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scheduler's run or stable revision changed.
+    pub async fn rebase_scc_candidate(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+        run: ledger::RunVersion,
+        expected: Option<ViewRevision>,
+    ) -> Result<ledger::RunVersion> {
+        let state = &self.state;
+        let mut tx = state.db.pool().begin().await?;
+        obsr_db::build::scc::lock_targets(&mut tx, scheduler, std::slice::from_ref(target)).await?;
+        let record = ledger::read_run(&mut tx, target, run.id)
+            .await?
+            .ok_or(SccError::Stale)?;
+        ensure!(
+            record.version == run && record.state == RunState::Running,
+            SccError::Stale
+        );
+        let pin = super::prepare(state).await?;
+        let candidate = if let Some(revision) = record.candidate_view {
+            let reference = views::read_view(&mut tx, target, revision)
+                .await?
+                .ok_or(SccError::Stale)?;
+            Some(
+                views::create_view(
+                    &mut tx,
+                    target,
+                    views::ViewKind::Candidate,
+                    expected,
+                    &reference,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let members = ledger::run_members(&mut tx, target, run.id)
+            .await?
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<MultibuildName>, _>>()?;
+        let [successor]: [ledger::RunVersion; 1] = ledger::reconcile(
+            &mut tx,
+            scheduler,
+            target,
+            expected,
+            &[run],
+            &[ledger::Component {
+                key: &record.component,
+                graph_hash: &record.graph_hash,
+                members: &members,
+                candidate,
+            }],
+        )
+        .await?
+        .try_into()
+        .map_err(|_| SccError::Conflict)?;
+        pin.release_in(&mut tx).await?;
+        tx.commit().await?;
+        Ok(successor)
+    }
+
+    /// Freezes a component without changing its stable publication.
+    ///
+    /// The persisted policy selects whether a wave-limit stop retains or discards
+    /// the candidate. Diagnostic state is retained in either case.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for stale state, premature exhaustion, or failed persistence.
+    pub async fn stop_scc(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+        guard: ledger::Guard,
+        stop: ledger::Stop,
+        diagnostic: &serde_json::Value,
+    ) -> Result<RunState> {
+        let mut tx = self.state.db.pool().begin().await?;
+        let result = ledger::stop(&mut tx, scheduler, target, guard, stop, diagnostic).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Fences runs from the previous policy and repairs the last stable projection.
+    ///
+    /// Switch the project policy before calling. This operation does not restore
+    /// old artifacts or change the stable revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scheduler is fenced or the projection cannot be repaired.
+    pub async fn rollback_scc_policy(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+    ) -> Result<u64> {
+        let state = &self.state;
+        let _import = state.import_lock(target).lock_owned().await;
+        let mut tx = state.db.pool().begin().await?;
+        let retired = ledger::invalidate_policy(&mut tx, scheduler, target).await?;
+        tx.commit().await?;
+        recovery::repair_target(state, target).await?;
+        Ok(retired)
+    }
+
+    /// Captures the exact overlay for a scheduler-authorized component solve.
+    ///
+    /// Producers not in the overlay come from the ordinary catalog, with the
+    /// usual solver generation check. Passing no run never exposes candidates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a fenced scheduler, stale run, or unreadable reference.
+    pub async fn scc_snapshot(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+        run: Option<ledger::RunVersion>,
+    ) -> Result<Snapshot> {
+        let state = &self.state;
+        let _import = state.import_lock(target).lock_owned().await;
+        recovery::repair_target(state, target).await?;
+        let mut tx = state.db.pool().begin().await?;
+        obsr_db::build::scc::lock_targets(&mut tx, scheduler, std::slice::from_ref(target)).await?;
+        let (stable, mut manifest) = match stable(state, &mut tx, target).await? {
+            Some((revision, manifest)) => (Some(revision), manifest),
+            None => (None, Manifest::default()),
+        };
+        let candidate = if let Some(version) = run {
+            let run = ledger::read_run(&mut tx, target, version.id)
+                .await?
+                .ok_or(SccError::Stale)?;
+            ensure!(
+                run.version == version && run.state == RunState::Running,
+                SccError::Stale
+            );
+            ensure!(run.base_view == stable, SccError::Conflict);
+            if let Some(candidate) = run.candidate_view {
+                manifest
+                    .packages
+                    .extend(load(state, &mut tx, target, candidate).await?.packages);
+            }
+            run.candidate_view
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(Snapshot {
+            stable,
+            candidate,
+            packages: manifest
+                .packages
+                .into_iter()
+                .map(|(name, package)| {
+                    (
+                        name,
+                        SnapshotPackage {
+                            files: package
+                                .files
+                                .into_iter()
+                                .map(|file| (file.binary().clone(), file.artifact))
+                                .collect(),
+                            success: package.metadata.map(|meta| meta.success_meta().clone()),
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    /// Installs a solver-confirmed SCC fixed point without replacing other components.
+    ///
+    /// The caller must have revalidated the component's inputs against `guard.stable`.
+    /// Supply a repository-finished event only when the ordinary finish gate also holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixed point has changed, the scheduler was fenced,
+    /// or durable repository publication fails.
+    pub async fn promote_scc(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+        guard: ledger::Guard,
+        repository_finished: Option<NewEvent<'_>>,
+    ) -> Result<ViewRevision> {
+        self.promote_and_project(scheduler, target, guard, repository_finished, replay)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn interrupt_scc_projection(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+        guard: ledger::Guard,
+    ) -> Result<ViewRevision> {
+        self.promote_and_project(scheduler, target, guard, None, async |_, _, _| {
+            anyhow::bail!("interrupted after committing SCC promotion");
+        })
+        .await
+    }
+
+    async fn promote_and_project(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+        guard: ledger::Guard,
+        repository_finished: Option<NewEvent<'_>>,
+        project: impl AsyncFnOnce(&RepostoreState, &Target, &VolumePath) -> Result<()>,
+    ) -> Result<ViewRevision> {
+        let state = &self.state;
+        let _import = state.import_lock(target).lock_owned().await;
+        recovery::repair_target(state, target).await?;
+        let _view = state.view_lock(target).write_owned().await;
+        let mut tx = state.db.pool().begin().await?;
+        obsr_db::build::scc::lock_targets(&mut tx, scheduler, std::slice::from_ref(target)).await?;
+        let run = ledger::read_run(&mut tx, target, guard.run.id)
+            .await?
+            .ok_or(SccError::Stale)?;
+        ensure!(
+            run.version == guard.run && run.base_view == guard.stable,
+            SccError::Conflict
+        );
+        let (expected, mut merged) = match stable(state, &mut tx, target).await? {
+            Some((revision, manifest)) => (Some(revision), manifest),
+            None => (None, Manifest::default()),
+        };
+        ensure!(expected == guard.stable, SccError::Conflict);
+        let mut candidate = match run.candidate_view {
+            Some(revision) => load(state, &mut tx, target, revision).await?,
+            None => Manifest::default(),
+        };
+        let members: Vec<MultibuildName> = ledger::run_members(&mut tx, target, run.version.id)
+            .await?
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        let mut packages = Vec::new();
+        for name in &members {
+            if let Some(package) = candidate.packages.remove(name) {
+                merged.packages.insert(name.clone(), package);
+                packages.push(name.clone());
+            }
+        }
+        let pin = super::prepare(state).await?;
+        let reference = candidate::store_view(&state.volume, &merged).await?;
+        let view = views::create_view(
+            &mut tx,
+            target,
+            views::ViewKind::Candidate,
+            expected,
+            &reference,
+        )
+        .await?;
+        let components = [ledger::Component {
+            key: &run.component,
+            graph_hash: &run.graph_hash,
+            members: &members,
+            candidate: Some(view),
+        }];
+        let [run]: [ledger::RunVersion; 1] = ledger::reconcile(
+            &mut tx,
+            scheduler,
+            target,
+            expected,
+            &[run.version],
+            &components,
+        )
+        .await?
+        .try_into()
+        .map_err(|_| SccError::Conflict)?;
+
+        let intent = Intent {
+            run: run.id,
+            view,
+            packages,
+        };
+        let path = RepoLayout::tmp(target.repository_id, &target.arch)?.join(DIRECTORY)?;
+        journal::write(
+            &state.volume,
+            &path.join(INTENT)?,
+            &serde_json::to_vec(&intent)?,
+        )
+        .await?;
+        state.mark_unsettled(target);
+        update_catalog(&mut tx, target, &merged, &intent.packages).await?;
+        let installs = intent
+            .packages
+            .iter()
+            .map(|member| {
+                let meta = merged
+                    .packages
+                    .get(member)
+                    .and_then(|package| package.metadata.as_ref())
+                    .context("SCC promotion is missing a successful attempt")?
+                    .success_meta();
+                Ok(PromotionInstall {
+                    member,
+                    job: JobAttempt {
+                        id: meta.job_id,
+                        attempt: meta.job_attempt,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if repository_finished.is_none() {
+            PgPrpaState
+                .mark_dirty(&mut tx, scheduler, std::slice::from_ref(target))
+                .await?;
+        }
+        ledger::promote(
+            &mut tx,
+            scheduler,
+            target,
+            ledger::Guard {
+                run,
+                stable: expected,
+            },
+            view,
+            &installs,
+            repository_finished,
+        )
+        .await?;
+        pin.release_in(&mut tx).await?;
+        tx.commit().await?;
+        project(state, target, &path).await?;
+        state.mark_settled(target);
+        Ok(view)
+    }
+}
+
+async fn update_catalog(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    manifest: &Manifest,
+    names: &[MultibuildName],
+) -> Result<()> {
+    let mut files = Vec::with_capacity(names.len());
+    for name in names {
+        let package = manifest
+            .packages
+            .get(name)
+            .context("missing merged SCC package")?;
+        let meta = package
+            .metadata
+            .as_ref()
+            .context("SCC candidate missing success metadata")?
+            .success_meta();
+        PgBuildMeta
+            .put(
+                tx,
+                target,
+                name,
+                &BuildMeta {
+                    srcmd5: meta.srcmd5.clone(),
+                    meta_md5: meta.meta_md5.clone(),
+                    is_fake: false,
+                    contents: meta.contents.clone(),
+                    job_id: meta.job_id,
+                    job_attempt: meta.job_attempt,
+                    consecutive_failures: 0,
+                },
+            )
+            .await?;
+        PgSuccessMeta.put(tx, target, name, meta).await?;
+        files.push((
+            Producer::from(name.clone()),
+            package
+                .files
+                .iter()
+                .map(|file| file.binary().clone())
+                .collect::<Vec<_>>(),
+        ));
+    }
+    let replacements: Vec<_> = files
+        .iter()
+        .map(|(producer, files)| (producer, Some(files.as_slice())))
+        .collect();
+    full::replace_many(tx, target, &replacements).await?;
+    Ok(())
+}
+
+pub(crate) async fn replay(
+    state: &RepostoreState,
+    target: &Target,
+    path: &VolumePath,
+) -> Result<()> {
+    let Some(bytes) = journal::read_small(&state.volume, &path.join(INTENT)?).await? else {
+        state.volume.remove_tree(path).await?;
+        return Ok(());
+    };
+    let intent: Intent = serde_json::from_slice(&bytes)?;
+    let reference = {
+        let mut conn = state.db.pool().acquire().await?;
+        let run = ledger::read_run(&mut conn, target, intent.run).await?;
+        if run.is_none_or(|run| run.state != RunState::Stable) {
+            state.volume.remove_tree(path).await?;
+            return Ok(());
+        }
+        views::read_view(&mut conn, target, intent.view)
+            .await?
+            .context("committed SCC view unavailable")?
+    };
+    let view = candidate::load_view(&state.volume, &reference).await?;
+    for name in &intent.packages {
+        let package = view
+            .packages
+            .get(name)
+            .context("committed SCC package unavailable")?;
+        let metadata = package
+            .metadata
+            .as_ref()
+            .context("committed SCC metadata unavailable")?;
+        let meta = metadata.success_meta();
+        let dir = path.join("package")?;
+        let volume = &state.volume;
+        volume.remove_tree(&dir).await?;
+        volume.ensure_tree(&dir).await?;
+        for file in &package.files {
+            volume
+                .link_replace(
+                    &candidate::object_path(&file.artifact)?,
+                    &dir.join(file.binary().filename.as_str())?,
+                )
+                .await?;
+        }
+        let marker = format!("{}/{}", meta.job_id, meta.job_attempt);
+        journal::write(volume, &dir.join(".job")?, marker.as_bytes()).await?;
+        journal::write(volume, &dir.join(".success-job")?, marker.as_bytes()).await?;
+        if let Some(log) = &package.log {
+            volume
+                .link_replace(&candidate::object_path(log)?, &dir.join("logfile")?)
+                .await?;
+        }
+        let id = target.repository_id;
+        let arch = &target.arch;
+        volume
+            .replace_tree(&dir, &RepoLayout::package(id, arch, name)?)
+            .await?;
+        for destination in [
+            RepoLayout::meta(id, arch, name)?,
+            RepoLayout::success_meta(id, arch, name)?,
+        ] {
+            if let Some(external) = &metadata.external {
+                volume
+                    .link_replace(&candidate::object_path(external)?, &destination)
+                    .await?;
+            } else {
+                volume.remove_file(&destination).await?;
+            }
+        }
+        if let Some(log) = &package.log {
+            volume
+                .link_replace(
+                    &candidate::object_path(log)?,
+                    &RepoLayout::success_log(id, arch, name)?,
+                )
+                .await?;
+        }
+        volume
+            .remove_file(&RepoLayout::failure_log(id, arch, name)?)
+            .await?;
+    }
+    full::ensure(state, target).await?;
+    state.volume.remove_tree(path).await?;
+    Ok(())
+}

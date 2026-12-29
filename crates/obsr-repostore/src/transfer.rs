@@ -16,7 +16,8 @@ use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_filestore::layout::RepoLayout;
 use obsr_model::types::{Arch, MultibuildName, ProjectName, Prpa, RepoName, TransferState};
 use obsr_storage_client::routes::{
-    TRANSFER_FINALIZE_PATH, TRANSFER_INPUT_PATH, TRANSFER_PREPARE_PATH, TRANSFER_VIEW_PATH,
+    TRANSFER_FINALIZE_PATH, TRANSFER_INPUT_PATH, TRANSFER_PREPARE_PATH,
+    TRANSFER_PREPARE_VIEWS_PATH, TRANSFER_VIEW_PATH,
 };
 use obsr_storage_client::server::auth::{CallerAuthenticator, ServiceCaller};
 use obsr_storage_client::server::response::ApiError;
@@ -29,6 +30,7 @@ use crate::download::{local_target, read_view};
 use crate::importer::recovery::repair_target;
 use crate::state::{RepostoreHandle, RepostoreState};
 
+pub(crate) use journal::release_staging_pin;
 pub(crate) use journal::{Journal, Pending, read_marker, replay};
 
 #[derive(Clone)]
@@ -47,6 +49,7 @@ impl FromRef<TransferRouter> for CallerAuthenticator {
 pub(super) fn router(store: RepostoreHandle, storage: StorageClient, signer: SignClient) -> Router {
     Router::new()
         .route(TRANSFER_PREPARE_PATH, post(prepare))
+        .route(TRANSFER_PREPARE_VIEWS_PATH, post(prepare_views))
         .route(TRANSFER_FINALIZE_PATH, post(finalize))
         .route(TRANSFER_INPUT_PATH, post(input))
         .route(TRANSFER_VIEW_PATH, get(view))
@@ -62,6 +65,17 @@ async fn prepare(
     State(state): State<TransferRouter>,
     Json(request): Json<TransferAttempt>,
 ) -> Result<Json<Vec<Receipt>>, ApiError> {
+    stage::prepare(&state, &request)
+        .await
+        .map(|prepared| Json(prepared.receipts))
+        .map_err(api_error)
+}
+
+async fn prepare_views(
+    _caller: ServiceCaller,
+    State(state): State<TransferRouter>,
+    Json(request): Json<TransferAttempt>,
+) -> Result<Json<stage::Prepared>, ApiError> {
     stage::prepare(&state, &request)
         .await
         .map(Json)

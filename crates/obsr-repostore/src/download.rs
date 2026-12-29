@@ -12,8 +12,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response, Result};
 use axum::routing::get;
 use obsr_db::build::binaries::{Binary, BinaryRepository, PgBinaries};
-use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
+use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, JobLease, PgBuildJobs};
 use obsr_db::build::meta::{BuildMetaContents, BuildMetaRepository, PgBuildMeta};
+use obsr_db::build::scc::{SccError, ledger, roots, views};
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository};
 use obsr_db::build::{BuildError, Target, describe_target, resolve_target};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
@@ -106,6 +107,27 @@ async fn worker_binary(
         })
         .map_err(|_| AuthError::Forbidden)?;
     let prpa = Prpa::new(project, repository, arch);
+    let (job, attempt, lease_id) = capability.lease();
+    let lease = JobLease::from_wire(job, attempt, lease_id).map_err(|_| AuthError::Forbidden)?;
+    // The task owns the committed reader pin until the object is open, even if
+    // the HTTP request is cancelled during a database or storage operation.
+    let task = tokio::spawn(fixed_worker_input(
+        state.clone(),
+        lease,
+        prpa.clone(),
+        producer.clone(),
+        name.clone(),
+    ));
+    if let Some((reader, input)) = task.await.map_err(internal_error)?? {
+        return serve_file(
+            reader,
+            &method,
+            &headers,
+            strong_etag(&input.sha256),
+            Some(&input.sha256),
+        )
+        .await;
+    }
     indexed_binary(
         &state,
         &prpa,
@@ -115,6 +137,63 @@ async fn worker_binary(
         &headers,
     )
     .await
+}
+
+async fn fixed_worker_input(
+    state: RepostoreHandle,
+    lease: JobLease,
+    prpa: Prpa,
+    producer: Producer,
+    name: FileName,
+) -> Result<Option<(ObjectReader, obsr_storage_client::scc::FixedInput)>> {
+    let mut tx = state.db.pool().begin().await.map_err(internal_error)?;
+    let location = PgBuildJobs
+        .locate(&mut tx, lease.job.id)
+        .await
+        .map_err(internal_error)?
+        .ok_or(AuthError::Forbidden)?;
+    let inputs = ledger::inputs_for_lease(&mut tx, &location.target, lease)
+        .await
+        .map_err(|error| -> axum::response::ErrorResponse {
+            match error {
+                SccError::Stale | SccError::InvalidInput => AuthError::Forbidden.into(),
+                error => internal_error(error).into(),
+            }
+        })?;
+    let Some(inputs) = inputs else {
+        return Ok(None);
+    };
+    let actual_pin = roots::pin_reader(&mut tx, &inputs.actual)
+        .await
+        .map_err(internal_error)?;
+
+    let result = async {
+        tx.commit().await.map_err(internal_error)?;
+        let inputs = crate::scc::load_inputs(&state, location.repo_shard_id, &inputs.actual)
+            .await
+            .map_err(internal_error)?;
+        let input = inputs
+            .into_iter()
+            .find(|input| {
+                input.prpa == prpa && input.producer == producer && input.filename == name
+            })
+            .ok_or(AuthError::Forbidden)?;
+        let reader = crate::scc::open_input(&state, &input)
+            .await
+            .map_err(internal_error)?;
+        Ok(Some((reader, input)))
+    }
+    .await;
+    let actual_released = roots::release_reader(state.db.pool(), actual_pin)
+        .await
+        .map_err(internal_error);
+    if let Some((_, pin)) = inputs.input_view {
+        let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
+        views::release_pin(&mut conn, pin)
+            .await
+            .map_err(internal_error)?;
+    }
+    result.and_then(|input| actual_released.map(|_| input).map_err(Into::into))
 }
 
 async fn full_binary(
