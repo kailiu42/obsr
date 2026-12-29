@@ -1,8 +1,12 @@
+//! Unlike upstream OBS, `_buildinfo` returns header checksums as provided by
+//! the backend, regardless of `User-Agent`. Clients must omit the retired
+//! `striphdrmd5` parameter; it is rejected as an unknown parameter.
+
 use axum::{
     Extension,
     body::Bytes,
     extract::{FromRequest, Path, RawQuery, Request, State, rejection::PathRejection},
-    http::{HeaderMap, StatusCode, header},
+    http::StatusCode,
     response::Response,
 };
 use obsr_backend::{BuildInfoRequest, BuildInfoSubject};
@@ -23,19 +27,9 @@ pub(super) async fn get(
     Extension(principal): Extension<Principal>,
     path: Result<Path<ListPath>, PathRejection>,
     RawQuery(raw): RawQuery,
-    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let Path(path) = path.map_err(|_| invalid("path"))?;
-    respond(
-        &state,
-        &subject,
-        &principal,
-        path,
-        raw.as_deref(),
-        legacy_osc(&headers),
-        None,
-    )
-    .await
+    respond(&state, &subject, &principal, path, raw.as_deref(), None).await
 }
 
 pub(super) async fn post(
@@ -53,7 +47,6 @@ pub(super) async fn post(
         &principal,
         path,
         raw.as_deref(),
-        legacy_osc(request.headers()),
         Some(request),
     )
     .await
@@ -65,7 +58,6 @@ async fn respond(
     principal: &Principal,
     path: ListPath,
     raw: Option<&str>,
-    legacy: bool,
     upload: Option<Request>,
 ) -> Result<Response, ApiError> {
     let prpa = Prpa::new(path.project, path.repository, path.arch);
@@ -108,9 +100,9 @@ async fn respond(
     };
 
     let flags: &[_] = if upload.is_some() {
-        &["debug", "striphdrmd5"]
+        &["debug"]
     } else {
-        &["internal", "debug", "striphdrmd5"]
+        &["internal", "debug"]
     };
     let mut query = Query::parse(raw, &[], &["add"], flags)?;
     check_target(state, id, &prpa).await?;
@@ -127,7 +119,6 @@ async fn respond(
     options.add = query.take_many("add");
     options.internal = query.flag("internal");
     options.debug = query.flag("debug");
-    options.strip_hdrmd5 = legacy || query.flag("striphdrmd5");
     if let Some(request) = upload {
         let bytes = Bytes::from_request(request, state).await.map_err(|error| {
             if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -164,49 +155,9 @@ fn repository_subject(package: &str) -> Result<BuildInfoSubject, ApiError> {
     })
 }
 
-fn legacy_osc(headers: &HeaderMap) -> bool {
-    let Some(version) = headers
-        .get(header::USER_AGENT)
-        .and_then(|ua| ua.as_bytes().strip_prefix(b"osc/0."))
-    else {
-        return false;
-    };
-    // Ruby String#to_i accepts leading whitespace, a sign and digit separators.
-    // Only the comparison with 175 matters, even for arbitrarily long versions.
-    let version = version.trim_ascii_start();
-    let mut digits = version.strip_prefix(b"+").unwrap_or(version);
-    let mut minor = 0u16;
-    while let [digit @ b'0'..=b'9', rest @ ..] = digits {
-        minor = minor * 10 + u16::from(digit - b'0');
-        if minor >= 175 {
-            return false;
-        }
-        digits = rest.strip_prefix(b"_").unwrap_or(rest);
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn osc_minor_uses_the_leading_integer_without_overflow() {
-        for (ua, legacy) in [
-            ("osc/1.0", false),
-            ("osc/0.174.1", true),
-            ("osc/0.175.0", false),
-            ("osc/0.", true),
-            ("osc/0.foo", true),
-            ("osc/0.-999", true),
-            ("osc/0. +001_75rc", false),
-            ("osc/0.999999999999999999999999", false),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::USER_AGENT, ua.parse().expect("user agent"));
-            assert_eq!(legacy_osc(&headers), legacy, "{ua}");
-        }
-    }
 
     #[test]
     fn repository_flavors_follow_backend_packid_rules() {
