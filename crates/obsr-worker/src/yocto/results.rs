@@ -102,10 +102,8 @@ fn validate_report(
     report: &Report,
     max_artifact_bytes: u64,
 ) -> Result<JobOutcome> {
-    ensure!(
-        u32::from(report.schema_version) == task.schema_version,
-        "Yocto report schema does not match the task"
-    );
+    // YoctoSchemaVersion validates the runner's report independently of the
+    // request version: v2 check policy jobs still produce v1 reports.
     ensure!(
         !task.units.is_empty() && task.units.len() == report.units.len(),
         "Yocto report does not cover the assigned units"
