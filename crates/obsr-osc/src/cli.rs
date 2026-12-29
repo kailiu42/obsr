@@ -115,6 +115,8 @@ pub(crate) enum Command {
     Blame(commands::cat::Args),
     /// Read or edit OBS metadata.
     Meta(commands::meta::Args),
+    /// Inspect or change build policy flags.
+    Flag(commands::flag::Args),
     /// Manage Yocto configuration, synchronization, planning, and attribution.
     Yocto(commands::yocto::Args),
     /// Show or change a project's SCC build policy.

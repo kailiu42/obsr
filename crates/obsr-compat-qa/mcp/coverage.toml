@@ -282,6 +282,13 @@ entries = [
 ]
 
 [[exclusions]]
+reason = "Formats a check rule target URL without sending an HTTP request."
+ref = "osc:obsr-osc-core/src/remote/check:target_url"
+entries = [
+    "osc:obsr-osc-core/src/remote/check:target_url",
+]
+
+[[exclusions]]
 reason = "Formats a package URL, without sending an HTTP request."
 ref = "osc:obsr-osc-core/src/remote/collaboration/copy:package_url"
 entries = [
