@@ -1,5 +1,6 @@
 use obsr_model::events::{EventPayload, SccSlotOutcome, SccSlotSettledV1};
 use obsr_model::scc::{Generation, RunState, ViewRevision};
+use obsr_model::types::JobId;
 use sqlx::{Acquire, PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
@@ -84,6 +85,31 @@ impl Slot {
     }
 }
 
+/// Classifies a durable package job on its source target without taking the writer lock.
+///
+/// Returns `Some(false)` for an ordinary public job, `Some(true)` for a bounded
+/// private job, and `None` for a missing job, a different target, or a
+/// non-package job. This classification does not authorize artifact access.
+///
+/// # Errors
+///
+/// Returns a database error if the lookup fails.
+pub async fn package_job_visibility(
+    connection: &mut PgConnection,
+    target: &Target,
+    job: JobId,
+) -> Result<Option<bool>, SccError> {
+    Ok(sqlx::query_scalar(
+        "SELECT scc_generation IS NOT NULL FROM build_jobs
+         WHERE id = $1 AND repository_id = $2 AND arch = $3 AND kind = 'package'",
+    )
+    .bind(job.get())
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_optional(connection)
+    .await?)
+}
+
 /// Fences import by committed job attempt, lease, target and generation, not scheduler epoch.
 ///
 /// An accepted completion advances the ledger and appends a scheduler outbox
@@ -118,16 +144,7 @@ pub async fn settle(
     let mut tx = tx.begin().await?;
     lock_repository_writer(&mut tx, target).await?;
     let Some(slot) = import_slot(&mut tx, id).await? else {
-        let bounded: Option<bool> = sqlx::query_scalar(
-            "SELECT scc_generation IS NOT NULL FROM build_jobs
-             WHERE id = $1 AND repository_id = $2 AND arch = $3 AND kind = 'package'",
-        )
-        .bind(id)
-        .bind(target.repository_id)
-        .bind(target.arch.as_str())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let status = match bounded {
+        let status = match package_job_visibility(&mut tx, target, job.id).await? {
             Some(false) => CompletionStatus::Untracked,
             Some(true) => {
                 audit_late_completion(&mut tx, id, attempt, lease).await?;

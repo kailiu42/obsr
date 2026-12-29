@@ -398,13 +398,29 @@ for (const visual of visualCases) {
       : page.getByRole("complementary");
     for (const section of ["Favorites", "Recent"]) {
       const group = panel.getByRole("region", { name: section });
+      const heading = group.getByRole("heading", { name: section });
+      await expect(group.locator("svg")).toHaveCount(0);
       const full = group.getByRole("link", { name: long, exact: true });
       const short = group.getByRole("link", { name: "Factory", exact: true });
       await expect(short).toHaveAttribute("aria-current", "page");
+      await expect(short).toHaveCSS("font-weight", "650");
+      await expect(short).toHaveCSS("box-shadow", "none");
       await expect(group.getByRole("listitem").getByRole("button")).toHaveCount(
         0,
       );
       const label = full.getByText(long, { exact: true });
+      expect(
+        await label.evaluate((el) => {
+          const link = el.closest("a")!;
+          const { paddingLeft, paddingRight } = getComputedStyle(link);
+          return (
+            link.clientWidth -
+            parseFloat(paddingLeft) -
+            parseFloat(paddingRight) -
+            el.clientWidth
+          );
+        }),
+      ).toBeCloseTo(0, 0);
       await expect(label).toHaveCSS("white-space", "nowrap");
       await expect(label).toHaveCSS("text-overflow", "ellipsis");
       expect(await label.evaluate((el) => el.scrollWidth)).toBeGreaterThan(
@@ -422,7 +438,7 @@ for (const visual of visualCases) {
       const tooltip = page.getByRole("tooltip");
       await expect(tooltip).toBeVisible();
       await expect(tooltip).toHaveText(long);
-      if (section === "Favorites") await group.getByRole("heading").hover();
+      if (section === "Favorites") await heading.hover();
       else await page.keyboard.press("Escape");
       await expect(tooltip).toBeHidden();
     }

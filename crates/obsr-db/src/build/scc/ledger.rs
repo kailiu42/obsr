@@ -9,7 +9,9 @@ pub use inputs::{
     JobInputs, Suppression, actual_inputs, collect_actual_inputs, inputs_for_lease,
     inputs_for_worker_download, record_actual_inputs, record_suppression, suppressed,
 };
-pub use settlement::{Completion, CompletionStatus, retire_terminal, settle};
+pub use settlement::{
+    Completion, CompletionStatus, package_job_visibility, retire_terminal, settle,
+};
 pub(in crate::build) use settlement::{apply_outcome, audit_late_completion, import_slot};
 
 use obsr_model::events::{EventPayload, SccRunStoppedV1};
