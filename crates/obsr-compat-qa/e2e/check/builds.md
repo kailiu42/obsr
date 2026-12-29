@@ -124,10 +124,10 @@ Use `sh recipes/materialize.sh FORMAT VARIANT NEW_DIRECTORY`; the output is
 the package source checkout, including real Debian `.dsc` and `.tar.xz`.
 Use `dpkg-source` on a pinned host; keep the authored `run-check` and
 `obsr-check-probe` from inside the Debian source archive as separate named
-input descriptors alongside the archive and declaration. For a corrupted
-archive keep the members of the original archive, the original declaration,
-and the actual corrupted archive. Keep dependency packages in a separate
-source package rather than mixing them into the probe's recipe snapshot.
+input descriptors alongside the actual archive and declaration. In
+`bad-digest`, capture the changed `.dsc` and the same readable archive used
+in `enabled-fail`. Keep dependency packages in a separate source package
+rather than mixing them into the probe's recipe snapshot.
 
 `evidence.json` keys are `cell`, `project`, `repository`, `tool_version`,
 `attempts`, and optional `override_off`, `override_on`. `attempts` is a list
@@ -147,12 +147,16 @@ Every ordinary cell must record:
 | `checkroot-disabled` (Alpine) | exact same `checkroot-fail` snapshot | disabled | Success without test or UID marker |
 | `checkroot-pass` (Alpine) | `checkroot-pass` | enabled | Root check runs and package succeeds |
 
-Arch/Alpine corrupt a recipe SHA-256/SHA-512 input; Debian corrupts its
-declared source archive. For RPM stage the unmodified `bad-digest` input files
-against a deliberately bad source manifest or corrupt the transfer after its
-expected digest has been captured. This must reach the normal input integrity
-check; do not construct a failure from package signing or an unavailable
-dependency. Seed the RPM test dependency built with the `testdep` variant;
+Arch and Alpine change `run-check` after recording its recipe SHA-256 or
+SHA-512. Require makepkg's failed SHA-256 validity check for `run-check`
+or abuild's `sha512sum` mismatch for `run-check`. Debian changes only the
+archive's declared SHA-256 in the `.dsc`, not the archive or its declared
+length; require the Debian source verifier's digest mismatch for that
+archive. For RPM, supply a deliberately bad per-file MD5 in the input
+manifest or corrupt the source transfer while preserving its declared length.
+Require the worker or native runner's source MD5 mismatch. An input size
+error, missing source, signing failure, or unavailable dependency is not
+digest evidence. Seed the RPM test dependency built with the `testdep` variant;
 the probe requires it via the unchanged default RPM conditional and executes
 it during `%build`. Only in the `bad-postcheck` case seed the package made by
 `bad-postcheck-package` and configure a fatal postcheck. The separate

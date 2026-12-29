@@ -55,6 +55,21 @@ fn save(dir: &Path, matrix: &Value) -> Result<()> {
 }
 
 #[test]
+fn mixed_trigger_assembles_policy_and_input_events_separately() -> Result<()> {
+    let driver_tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("e2e/check/test_schedule_run.py");
+    let result = Command::new("python3")
+        .arg("-B")
+        .arg(driver_tests)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "schedule assembly regression failed:\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+#[test]
 fn replay_cannot_pass_without_evidence_for_a_complete_matrix() -> Result<()> {
     let archive = tempfile::tempdir()?;
     save(archive.path(), &matrix())?;

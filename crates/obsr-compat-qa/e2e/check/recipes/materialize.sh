@@ -80,7 +80,19 @@ if [ "$variant" = bad-digest ]; then
     case "$format" in
         # The RPM digest is supplied by the OBS input manifest, not the spec.
         rpm) ;;
-        debian) printf '\nwrong source digest\n' >>"$dest/obsr-check-probe_1.0.tar.xz" ;;
+        debian)
+            # Leave size, archive contents, and the other digest fields intact.
+            dsc="$dest/obsr-check-probe_1.0.dsc"
+            awk '
+                /^[^[:space:]]/ { sha256 = ($0 == "Checksums-Sha256:") }
+                sha256 && $3 == "obsr-check-probe_1.0.tar.xz" {
+                    changed += sub(/^ [0-9a-f]/, substr($1, 1, 1) == "0" ? " 1" : " 0")
+                }
+                { print }
+                END { if (changed != 1) exit 1 }
+            ' "$dsc" >"$dsc.tmp"
+            mv "$dsc.tmp" "$dsc"
+            ;;
         *) printf '\n# wrong source digest\n' >>"$dest/run-check" ;;
     esac
 fi
