@@ -149,6 +149,12 @@ pub(crate) async fn replace(
     let Principal::User { user_id, .. } = principal else {
         return Err(Denial::Forbidden.into());
     };
+    let capabilities = match &body {
+        Ok(Json(PolicyEdit(options))) if options.mode.unwrap_or_default() != PolicyMode::Legacy => {
+            state.scc_policy_capabilities.snapshot().await
+        }
+        _ => Default::default(),
+    };
     // Use the same project lock as metadata and prjconf edits. Authorize
     // against fresh account and project facts after waiting for the lock.
     let mut tx = meta::write_lock(state, project).await?;
@@ -203,7 +209,7 @@ pub(crate) async fn replace(
                 "downstream SCC edges require internal-and-downstream scope",
             ));
         }
-        let capabilities = state.scc_policy_capabilities;
+        let capabilities = capabilities.current();
         match new.mode.unwrap_or_default() {
             PolicyMode::Legacy => {}
             PolicyMode::Observe if !capabilities.observe => {

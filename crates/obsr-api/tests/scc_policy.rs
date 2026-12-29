@@ -1,6 +1,12 @@
 #[path = "support/source.rs"]
 pub mod support;
 
+use std::{
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use axum::{
     body::{Body, Bytes},
     http::{Method, Request, StatusCode, header},
@@ -191,16 +197,20 @@ async fn read_meta(api: &SourceApi) -> Bytes {
 
 async fn fixture() -> SourceApi {
     let api = SourceApi::configured(None, |api, _| api.with_scc_policy_capabilities(FULL)).await;
+    seed_project(&api).await;
+    api
+}
+
+async fn seed_project(api: &SourceApi) {
     api.call(Method::GET, "/source", Some(ALICE), "")
         .await
         .assert_status(StatusCode::OK);
     set_meta(
-        &api,
+        api,
         PROJECT,
         r#"<project><title>Demo build policy</title><description>Keep the OBS metadata</description><person userid="alice" role="maintainer"/><repository name="standard"><arch>x86_64</arch></repository></project>"#,
     )
     .await;
-    api
 }
 
 async fn project_id(api: &SourceApi) -> i64 {
@@ -244,6 +254,86 @@ async fn assert_events(api: &SourceApi, project_id: i64, revisions: &[i64]) {
         })
         .collect();
     assert_eq!(events, expected);
+}
+
+fn deployment_evidence() -> Value {
+    let issued_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("UTC clock after Unix epoch")
+        .as_secs();
+    let deployment = "test-scc-deployment";
+    let group = |id: &str, evidence: Value| {
+        json!({
+            "expected": [id],
+            "reports": [{"id": id, "deployment": deployment, "evidence": evidence}],
+        })
+    };
+    json!({
+        "version": 1,
+        "deployment": deployment,
+        "issued_at": issued_at,
+        "expires_at": issued_at + 300,
+        "schedulers": {
+            "expected": ["scheduler-a", "scheduler-b"],
+            "reports": [
+                {
+                    "id": "scheduler-a",
+                    "deployment": deployment,
+                    "evidence": {"observe": true, "bounded": true},
+                },
+                {
+                    "id": "scheduler-b",
+                    "deployment": deployment,
+                    "evidence": {"observe": true, "bounded": true},
+                },
+            ],
+        },
+        "repository_shards": group("repo-a", json!({"status": 204, "scheduler_headers": ["1"]})),
+        "dispatchers": group("dispatcher-a", json!({"private_view_isolation": true})),
+        "publishers": group("publisher-a", json!({"private_view_isolation": true})),
+        "other_isolation": {"expected": [], "reports": []},
+    })
+}
+
+fn write_evidence(path: &Path, evidence: &Value) {
+    let bytes = serde_json::to_vec(evidence).expect("encode SCC evidence");
+    fs::write(path, bytes).expect("write SCC evidence");
+}
+
+async fn assert_unavailable(
+    api: &SourceApi,
+    clients: [Client<'_>; 2],
+    current: &View,
+    proposals: &[&Value],
+) {
+    for client in clients {
+        for options in proposals {
+            let response = api
+                .send(client.put(PROJECT, Some(&current.etag), options))
+                .await;
+            client.assert_error(
+                &response,
+                StatusCode::CONFLICT,
+                "scc_capability_unavailable",
+            );
+        }
+        assert_eq!(current, &View::read(&api.send(client.get(PROJECT)).await));
+    }
+}
+
+async fn projects_snapshot(api: &SourceApi) -> Vec<Value> {
+    sqlx::query_scalar("SELECT to_jsonb(p) FROM projects p ORDER BY p.id")
+        .fetch_all(api.db().pool())
+        .await
+        .expect("read all Project rows")
+}
+
+async fn other_events(api: &SourceApi) -> Vec<i64> {
+    sqlx::query_scalar("SELECT id FROM events WHERE kind <> $1 ORDER BY id")
+        .bind(SccPolicyChangedV1::TYPE)
+        .fetch_all(api.db().pool())
+        .await
+        .expect("read non-SCC outbox events")
 }
 
 #[tokio::test]
@@ -498,6 +588,186 @@ async fn unavailable_capabilities_block_activation_but_not_read_retry_or_retreat
     let id = project_id(&api).await;
     assert_eq!(audit(&api, id).await.len(), 6);
     assert_events(&api, id, &[1, 2, 3, 4, 5, 6]).await;
+    api.close().await;
+}
+
+#[tokio::test]
+async fn deployment_evidence_controls_activation_and_revocation_across_entries() {
+    let evidence_dir = tempfile::tempdir().expect("SCC evidence directory");
+    let path = evidence_dir.path().join("capabilities.json");
+    let api = SourceApi::configured(None, |api, _| {
+        api.with_scc_policy_capabilities_file(Some(path.clone()))
+    })
+    .await;
+    seed_project(&api).await;
+    let maintainer = Browser::login(&api, ALICE).await;
+    let reader = Browser::login(&api, BOB).await;
+    let bearer = Client::Bearer(ALICE);
+    let ui = Client::Ui(&maintainer);
+    let clients = [bearer, ui];
+    let id = project_id(&api).await;
+    let original_meta = read_meta(&api).await;
+    let original_projects = projects_snapshot(&api).await;
+    let original_other_events = other_events(&api).await;
+    let initial = View::read(&api.send(ui.get(PROJECT)).await);
+    let empty = json!({});
+    let default = defaults();
+    initial.assert_policy(0, 0, &empty, &default);
+
+    let observe = json!({"mode": "observe"});
+    let bounded = json!({"mode": "bounded", "equivalence": "meta"});
+    let activation = [&observe, &bounded];
+    assert_unavailable(&api, clients, &initial, &activation).await;
+    fs::write(&path, b"{").expect("write damaged SCC evidence");
+    assert_unavailable(&api, clients, &initial, &activation).await;
+
+    // All subsequent requests hit the same application; changing the file must
+    // affect activation without a restart or a second policy-capabilities setter.
+    let complete = deployment_evidence();
+    let mut expired = complete.clone();
+    expired["issued_at"] = json!(1);
+    expired["expires_at"] = json!(2);
+    let mut mixed_deployments = complete.clone();
+    mixed_deployments["schedulers"]["reports"][1]["deployment"] = json!("previous-deployment");
+    let mut mixed_schedulers = complete.clone();
+    mixed_schedulers["schedulers"]["reports"][1]["evidence"]["observe"] = json!(false);
+    let mut unexpected_scheduler = complete.clone();
+    unexpected_scheduler["schedulers"]["reports"][1]["id"] = json!("unknown-scheduler");
+    let mut unknown_role = complete.clone();
+    unknown_role["unclassified_role"] = json!({"expected": ["unknown"], "reports": []});
+    for rejected in [
+        expired,
+        mixed_deployments,
+        mixed_schedulers,
+        unexpected_scheduler,
+        unknown_role,
+    ] {
+        write_evidence(&path, &rejected);
+        assert_unavailable(&api, clients, &initial, &activation).await;
+    }
+    assert!(audit(&api, id).await.is_empty());
+    assert_events(&api, id, &[]).await;
+
+    let isolation_roles = [
+        "repository_shards",
+        "dispatchers",
+        "publishers",
+        "other_isolation",
+    ];
+    let mut observe_only = complete.clone();
+    let evidence = observe_only.as_object_mut().expect("SCC evidence object");
+    for role in isolation_roles {
+        evidence.remove(role);
+    }
+    write_evidence(&path, &observe_only);
+    assert_unavailable(&api, clients, &initial, &[&bounded]).await;
+    let observed = bearer.replace(&api, &initial, &observe).await;
+    let mut effective = default.clone();
+    effective["mode"] = json!("observe");
+    observed.assert_policy(1, 1, &observe, &effective);
+    assert_ne!(observed.etag, initial.etag);
+    assert_eq!(observed, View::read(&api.send(ui.get(PROJECT)).await));
+
+    let mut mixed_bounded = complete.clone();
+    mixed_bounded["schedulers"]["reports"][1]["evidence"]["bounded"] = json!(false);
+    write_evidence(&path, &mixed_bounded);
+    assert_unavailable(&api, clients, &observed, &[&bounded]).await;
+    for headers in [json!([]), json!(["0"]), json!(["1", "1"])] {
+        let mut invalid_shard = complete.clone();
+        let shard = &mut invalid_shard["repository_shards"]["reports"][0]["evidence"];
+        shard["scheduler_headers"] = headers;
+        write_evidence(&path, &invalid_shard);
+        assert_unavailable(&api, clients, &observed, &[&bounded]).await;
+    }
+    for role in isolation_roles {
+        let mut incomplete = complete.clone();
+        incomplete
+            .as_object_mut()
+            .expect("SCC evidence object")
+            .remove(role);
+        write_evidence(&path, &incomplete);
+        assert_unavailable(&api, clients, &observed, &[&bounded]).await;
+    }
+    let mut incomplete_extra = complete.clone();
+    incomplete_extra["other_isolation"]["expected"] = json!(["extra-worker"]);
+    write_evidence(&path, &incomplete_extra);
+    assert_unavailable(&api, clients, &observed, &[&bounded]).await;
+
+    write_evidence(&path, &complete);
+    let bounded_rpm = json!({"mode": "bounded", "equivalence": "rpm-interface-v1"});
+    let observe_rpm = json!({"mode": "observe", "equivalence": "rpm-interface-v1"});
+    assert_unavailable(&api, clients, &observed, &[&bounded_rpm, &observe_rpm]).await;
+    let active = ui.replace(&api, &observed, &bounded).await;
+    effective["mode"] = json!("bounded");
+    active.assert_policy(2, 2, &bounded, &effective);
+    assert_ne!(active.etag, observed.etag);
+    assert_eq!(active, View::read(&api.send(bearer.get(PROJECT)).await));
+    let active_audit = [
+        (1, "alice".to_owned(), empty.clone(), observe.clone()),
+        (2, "alice".to_owned(), observe.clone(), bounded.clone()),
+    ];
+    assert_eq!(audit(&api, id).await, active_audit);
+    assert_events(&api, id, &[1, 2]).await;
+
+    fs::remove_file(&path).expect("revoke SCC deployment evidence");
+    let bounded_edit = json!({"mode": "bounded", "max_waves": 1, "equivalence": "meta"});
+    for client in clients {
+        assert_eq!(active, View::read(&api.send(client.get(PROJECT)).await));
+        assert_eq!(active, client.replace(&api, &active, &bounded).await);
+        client.assert_error(
+            &api.send(client.put(PROJECT, Some(&observed.etag), &bounded_edit))
+                .await,
+            StatusCode::PRECONDITION_FAILED,
+            "scc_policy_conflict",
+        );
+        client.assert_error(
+            &api.send(client.put(PROJECT, None, &bounded_edit)).await,
+            StatusCode::PRECONDITION_REQUIRED,
+            "precondition_required",
+        );
+    }
+    for client in [Client::Bearer(BOB), Client::Ui(&reader)] {
+        client.assert_error(
+            &api.send(client.put(PROJECT, Some(&observed.etag), &bounded_edit))
+                .await,
+            StatusCode::FORBIDDEN,
+            "update_project_not_authorized",
+        );
+    }
+    let without_csrf = Client::UiWithoutCsrf(&maintainer);
+    without_csrf.assert_error(
+        &api.send(without_csrf.put(PROJECT, Some(&observed.etag), &bounded_edit))
+            .await,
+        StatusCode::FORBIDDEN,
+        "csrf_failed",
+    );
+    assert_unavailable(&api, clients, &active, &[&bounded_edit]).await;
+    assert_eq!(audit(&api, id).await, active_audit);
+    assert_events(&api, id, &[1, 2]).await;
+
+    let legacy = json!({"mode": "legacy"});
+    let rolled_back = bearer.replace(&api, &active, &legacy).await;
+    rolled_back.assert_policy(3, 3, &legacy, &default);
+    assert_ne!(rolled_back.etag, active.etag);
+    assert_eq!(rolled_back, View::read(&api.send(ui.get(PROJECT)).await));
+    let reset = ui.replace(&api, &rolled_back, &empty).await;
+    reset.assert_policy(4, 3, &empty, &default);
+    assert_ne!(reset.etag, rolled_back.etag);
+    assert_unavailable(&api, clients, &reset, &activation).await;
+    let [observe_entry, bounded_entry] = active_audit;
+    assert_eq!(
+        audit(&api, id).await,
+        [
+            observe_entry,
+            bounded_entry,
+            (3, "alice".to_owned(), bounded, legacy.clone()),
+            (4, "alice".to_owned(), legacy, empty),
+        ]
+    );
+    assert_events(&api, id, &[1, 2, 3]).await;
+    assert_eq!(original_other_events, other_events(&api).await);
+    assert_eq!(original_projects, projects_snapshot(&api).await);
+    assert_eq!(original_meta, read_meta(&api).await);
     api.close().await;
 }
 
