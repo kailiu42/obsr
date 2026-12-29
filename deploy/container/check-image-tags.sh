@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Print the existing OBSR targets and their digests. Only a confirmed
-# MANIFEST_UNKNOWN response for an accessible package means a tag is unused.
+# Print the existing OBSR targets and their digests. With --report-missing,
+# report unused tags as "target missing" instead of omitting them.
 set -euo pipefail
 
 namespace=$1
@@ -55,6 +55,9 @@ for target in admin backend publisher api mcp webui service-runner source-servic
     404)
       jq -e '.errors | length > 0 and all(.code == "MANIFEST_UNKNOWN")' "$body" > /dev/null ||
         fail "Could not confirm that $repository:$tag is unused."
+      if [[ ${3:-} == --report-missing ]]; then
+        printf '%s missing\n' "$target"
+      fi
       ;;
     *)
       fail "Could not check $repository:$tag (HTTP $status)."

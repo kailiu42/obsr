@@ -1,5 +1,6 @@
 """Exercise both extracted deployment entrypoints against a local Git repo."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -24,8 +25,12 @@ def read_target_list(path, pattern):
 
 RELEASE_TARGETS = read_target_list(IMAGE_CHECK, r"^for target in ([^;\n]+); do$").split()
 TARGETS = {name: f"sha256:{i:064x}" for i, name in enumerate(RELEASE_TARGETS, start=1)}
-NO_ELIGIBLE = f"No eligible commit has all {len(TARGETS)} images"
+NO_ELIGIBLE = ("No eligible commit has a Staging deployer contract and all required images "
+               "in the first-parent 20-commit window.")
+UNAPPROVED_PESIGN = "Staging pesign policy does not match an approved allowlist"
+CONTRACT = Path("deploy/staging/deployer-contract.json")
 MARKER = Path("deploy/staging/deployer-cronjob.yaml")
+CHECKER = IMAGE_CHECK.relative_to(REPO_ROOT)
 SEED = Path("deploy/staging/seed/seed.sh")
 PESIGN_PREFLIGHT = SEED.with_name("pesign-preflight.sh")
 PESIGN_TARGET = {"project": "openSUSE:Leap:16.0", "package": "kernel"}
@@ -35,6 +40,15 @@ FULL_PESIGN_POLICY = [PESIGN_TARGET] + [
     for package in ("systemd", "kernel-source", "kernel-source:kernel-default", "kernel-source:kernel-azure",
                     "kernel-source:kernel-kvmsmall", "kernel-source:kernel-rt")
 ]
+LEGACY_POLICY = {"packages": [PESIGN_TARGET], "probeProjects": [PESIGN_TARGET["project"]]}
+FULL_POLICY = {"packages": FULL_PESIGN_POLICY, "probeProjects": [PESIGN_TARGET["project"], VERIFY_PROJECT]}
+ROLES = {
+    "migrations": "admin", "api": "api", "mcp": "mcp", "webui": "webui",
+    "publisher": "publisher",
+    "srcstore": "backend", "repostore": "backend", "scheduler": "backend",
+    "dispatcher": "backend", "signer": "backend", "planner": "planner",
+}
+EXPANDED_TARGETS = TARGETS | {"publisher-v2": f"sha256:{len(TARGETS) + 1:064x}"}
 SEED_ASSETS = ("base.lock", "sources.lock", "slfo.xml", "backports.xml", "leap.xml",
                "home.xml", "slfo.prjconf", "backports.prjconf", "prjconf")
 LOCK = "obsr-staging-deploy-lock"
@@ -45,6 +59,23 @@ PVC_NAMES = [
     "data-obsr-postgresql-0", "data-obsr-valkey-0",
     "data-obsr-srcstore-main-0", "data-obsr-repostore-main-0",
 ]
+
+
+def write_contract(repo, *, targets=TARGETS, roles=ROLES, policies=(LEGACY_POLICY, FULL_POLICY)):
+    (repo / CONTRACT).write_text(json.dumps({
+        "version": 1,
+        "targets": list(targets),
+        "roles": [
+            {"role": role, "target": target, "mode": "digest-only" if role == "planner" else "tag-and-digest"}
+            for role, target in roles.items()
+        ],
+        "pesignPolicies": list(policies),
+    }), encoding="utf-8")
+
+
+def write_checker(repo, version, targets):
+    (repo / CHECKER).write_text(f'exec registry {version} {" ".join(targets)} -- "$@"\n', encoding="utf-8")
+
 
 # This stub records what the deployer would send to Helm or GHCR. Unknown
 # commands are errors, including Helm 3's --all (Helm 4 removed it).
@@ -58,8 +89,14 @@ import sys
 
 kind, args = Path(sys.argv[0]).name, sys.argv[1:]
 scenario = json.loads(os.environ["DEPLOYER_TEST_SCENARIO"])
+if kind == "registry":
+    separator = args.index("--")
+    checker_version, *checker_targets = args[:separator]
+    args = args[separator + 1:]
 event = [kind, *args]
-if kind in ("seed", "pesign-preflight") or (kind == "helm" and args[0] == "upgrade"):
+if kind == "registry":
+    event.append(checker_version)
+if kind in ("registry", "seed", "pesign-preflight") or (kind == "helm" and args[0] in ("template", "upgrade")):
     event.append(subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
 log_path = Path(os.environ["DEPLOYER_TEST_LOG"])
 with log_path.open("a") as log:
@@ -69,12 +106,22 @@ if "expected_proxy_env" in scenario:
     if actual != scenario["expected_proxy_env"]:
         sys.exit(f"{kind} received unexpected proxy environment: {actual!r}")
 
-if kind == "registry" and len(args) == 2 and args[0] == "kailiu42":
+if kind == "helm" and args[0] in ("template", "upgrade") and "chart_fixture" in scenario:
+    chart = Path(args[2] if args[0] == "template" else args[3])
+    if (chart / "Chart.yaml").read_text() != scenario["chart_fixture"]:
+        sys.exit("Helm did not use the selected revision's chart")
+
+if kind == "registry" and len(args) == 3 and args[0] == "kailiu42" and args[2] == "--report-missing":
+    raw_reports = scenario["raw_reports"]
+    if args[1] in raw_reports:
+        print(raw_reports[args[1]])
+        sys.exit(0)
     result = scenario["images"].get(args[1], [])
     if result == "error":
         print("registry unavailable", file=sys.stderr)
         sys.exit(17)
-    print("\\n".join(result))
+    reported = {line.split()[0] for line in result}
+    print("\\n".join([*result, *(f"{target} missing" for target in checker_targets if target not in reported)]))
 elif kind == "helm" and args == [
     "list", "--namespace", "obsr-staging", "--filter", "^obsr$", "--output", "json"
 ]:
@@ -227,6 +274,22 @@ else:
 
 class DeployerContract(unittest.TestCase):
     @classmethod
+    def git(cls, repo, *args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True, env=cls.env).strip()
+
+    @classmethod
+    def commit(cls, repo, message):
+        cls.git(repo, "add", "-A")
+        cls.git(repo, "commit", "--quiet", "--allow-empty", "-m", message)
+        return cls.git(repo, "rev-parse", "HEAD")
+
+    @classmethod
+    def configure_repo(cls, repo):
+        cls.git(repo, "config", "user.name", "Deployer Contract")
+        cls.git(repo, "config", "user.email", "deployer@example.invalid")
+        cls.git(repo, "config", "uploadpack.allowFilter", "true")
+
+    @classmethod
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory(prefix="deployer-contract-")
         cls.addClassCleanup(tmp.cleanup)
@@ -251,41 +314,24 @@ class DeployerContract(unittest.TestCase):
             "GIT_CONFIG_VALUE_0": "https://github.com/kailiu42/obsr.git",
         }
 
-        def git(*args):
-            return subprocess.check_output(
-                ["git", "-C", cls.repo, *args], text=True, env=cls.env
-            ).strip()
-
-        def commit(message):
-            git("commit", "--quiet", "--allow-empty", "-m", message)
-            return git("rev-parse", "HEAD")
-
-        git("init", "--quiet", "--initial-branch=main")
-        git("config", "user.name", "Deployer Contract")
-        git("config", "user.email", "deployer@example.invalid")
-        git("config", "uploadpack.allowFilter", "true")
-        checker = cls.repo / "deploy/container/check-image-tags.sh"
-        checker.parent.mkdir(parents=True)
-        checker.write_text('exec registry "$@"\n', encoding="utf-8")
-        git("add", ".")
-        cls.outside_window = commit("outside the 20-commit window")
-        older_candidates = []
+        cls.git(cls.repo, "init", "--quiet", "--initial-branch=main")
+        cls.configure_repo(cls.repo)
+        (cls.repo / CHECKER).parent.mkdir(parents=True)
+        write_checker(cls.repo, "classic", TARGETS)
+        cls.outside_window = cls.commit(cls.repo, "outside the 20-commit window")
         for i in range(18):
-            cls.before_feature = commit(f"before feature {i}")
-            older_candidates.append(cls.before_feature)
-        cls.before_window = older_candidates[0]
+            cls.before_feature = cls.commit(cls.repo, f"before feature {i}")
         marker = cls.repo / MARKER
         marker.parent.mkdir(parents=True)
         marker.touch()
-        git("add", MARKER)
-        cls.feature = commit("introduce staging deployer")
-        git("checkout", "--quiet", "-b", "topic")
+        write_contract(cls.repo)
+        cls.feature = cls.commit(cls.repo, "introduce staging deployer contract")
+        cls.git(cls.repo, "checkout", "--quiet", "-b", "topic")
         leap = cls.repo / SEED.with_name("leap.xml")
         leap.parent.mkdir()
         leap.write_text("fixture\n", encoding="utf-8")
-        git("add", leap)
-        cls.side_commit = commit("topic change")
-        git("checkout", "--quiet", "main")
+        cls.side_commit = cls.commit(cls.repo, "topic change")
+        cls.git(cls.repo, "checkout", "--quiet", "main")
         seed = cls.repo / SEED
         seed.parent.mkdir()
         seed.write_text('exec seed "$@"\n', encoding="utf-8")
@@ -296,15 +342,21 @@ class DeployerContract(unittest.TestCase):
                      *(marker.parent / name for name in ("postgresql.yaml", "valkey.yaml", "keycloak.yaml")),
                      *(seed.parent / name for name in SEED_ASSETS if name != leap.name)):
             path.write_text("fixture\n", encoding="utf-8")
-        git("add", ".")
-        cls.previous = commit("first-parent change")
-        git("merge", "--quiet", "--no-ff", "--no-edit", "topic")
-        cls.head = git("rev-parse", "HEAD")
-        cls.candidates = [cls.head, cls.previous, cls.feature, *reversed(older_candidates[1:])]
+        cls.previous = cls.commit(cls.repo, "first-parent change")
+        cls.git(cls.repo, "merge", "--quiet", "--no-ff", "--no-edit", "topic")
+        cls.head = cls.git(cls.repo, "rev-parse", "HEAD")
+
+    @contextmanager
+    def fixture_repo(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            self.git(scratch, "clone", "--quiet", "--branch", "main", self.repo, ".")
+            repo = Path(scratch)
+            self.configure_repo(repo)
+            yield repo
 
     def deploy(self, *, clean=False, images=None, current=None, status=None,
                upgrade_exit=0, seed_exit=0, seed_secret=True, proxy_env=None,
-               seed_data=None, **scenario):
+               seed_data=None, repo=None, raw_reports=None, **scenario):
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
             scratch_path = Path(scratch)
             log = scratch_path / "calls.jsonl"
@@ -325,6 +377,7 @@ class DeployerContract(unittest.TestCase):
                 cwd=scratch,
                 env={
                     **self.env,
+                    **({"GIT_CONFIG_KEY_0": f"url.{repo.as_uri()}.insteadOf"} if repo else {}),
                     **(proxy_env or {}),
                     "TMPDIR": scratch,
                     "DEPLOY_JOB_NAME": JOB,
@@ -335,6 +388,7 @@ class DeployerContract(unittest.TestCase):
                     "DEPLOYER_TEST_SCENARIO": json.dumps({
                         "status": status if status is not None else ("deployed" if current else None),
                         "current_tag": f"sha-{current}" if current else None,
+                        "raw_reports": {f"sha-{commit}": report for commit, report in (raw_reports or {}).items()},
                         "images": {
                             f"sha-{commit}": (
                                 [f"{target} {digest}" for target, digest in targets.items()]
@@ -357,18 +411,21 @@ class DeployerContract(unittest.TestCase):
             self.calls = [json.loads(line) for line in log.read_text().splitlines()]
         self.result = result
 
-    def assert_checked(self, *commits):
-        tags = [call[2] for call in self.calls if call[0] == "registry"]
-        self.assertEqual(tags, [f"sha-{commit}" for commit in commits])
+    def assert_checked(self, *commits, expanded=None):
+        self.assertEqual([call for call in self.calls if call[0] == "registry"], [
+            ["registry", "kailiu42", f"sha-{commit}", "--report-missing",
+             "expanded" if commit == expanded else "classic", commit]
+            for commit in commits
+        ])
 
-    def assert_deployed(self, commit, *, clean=False):
+    def assert_deployed(self, commit, *, clean=False, roles=ROLES, targets=TARGETS):
         self.assertEqual(self.result.returncode, 0, self.result.stdout + self.result.stderr)
-        self.assert_helm_upgrade(commit)
+        self.assert_helm_upgrade(commit, roles=roles, targets=targets)
         if not clean:
             self.assert_no_cleanup()
             self.assertFalse(any(call[0] == "seed" for call in self.calls))
 
-    def assert_helm_upgrade(self, commit):
+    def assert_helm_upgrade(self, commit, *, roles=ROLES, targets=TARGETS):
         upgrades = [call[2:] for call in self.calls if call[:2] == ["helm", "upgrade"]]
         self.assertEqual(len(upgrades), 1)
         *args, checkout = upgrades[0]
@@ -381,23 +438,19 @@ class DeployerContract(unittest.TestCase):
         self.assertEqual(len(values), 2)
         self.assertEqual(Path(values[1]).name, "site-values.yaml")
         template, = (call[2:] for call in self.calls if call[:2] == ["helm", "template"])
-        self.assertEqual(template[2:-2], args[3:-4])
+        self.assertEqual(template[-1], commit)
+        self.assertEqual(template[:2], ["obsr", "deploy/helm/obsr"])
+        self.assertEqual(template[2:-3], args[3:-4])
         self.assertIn("--reset-values", args)
         self.assertEqual(args[-3:], ["--wait", "--timeout", "10m"])
         self.assertNotIn("--rollback-on-failure", args)
         pins = [args[i + 1] for i, arg in enumerate(args) if arg == "--set-string"]
-        roles = {
-            "migrations": "admin", "api": "api", "mcp": "mcp", "webui": "webui",
-            "publisher": "publisher",
-            "srcstore": "backend", "repostore": "backend", "scheduler": "backend",
-            "dispatcher": "backend", "signer": "backend", "planner": "planner",
-        }
         expected = ["global.image.registry=ghcr.io/kailiu42"]
         for role, target in roles.items():
             expected.append(f"{role}.image.name={target}")
             if role != "planner":
                 expected.append(f"{role}.image.tag=sha-{commit}")
-            expected.append(f"{role}.image.digest={TARGETS[target]}")
+            expected.append(f"{role}.image.digest={targets[target]}")
         self.assertEqual(pins, expected)
 
     def assert_no_cleanup(self):
@@ -420,11 +473,19 @@ class DeployerContract(unittest.TestCase):
         self.assertIn(diagnostic, self.result.stderr)
         self.assertFalse(any(call[:2] == ["helm", "upgrade"] for call in self.calls))
 
+    def assert_pesign_probes(self, commit, *projects):
+        relevant = [call for call in self.calls if call[0] == "pesign-preflight"
+                    or call[:2] == ["helm", "upgrade"]]
+        self.assertEqual([call[0] for call in relevant], ["pesign-preflight"] * len(projects) + ["helm"])
+        paths = relevant[0][-3:-1]
+        for probe, project in zip(relevant[:-1], projects):
+            flags = ["--verify"] if project == VERIFY_PROJECT else []
+            self.assertEqual(probe[1:], [*flags, *paths, commit])
+
     def test_image_targets_match_release_sources(self):
         self.assertEqual(len(RELEASE_TARGETS), len(set(RELEASE_TARGETS)), str(IMAGE_CHECK))
-        common = self.script.with_name("common.sh")
         lists = {
-            "deployer": read_target_list(common, r"^\s*local -a targets=\(([^)\n]+)\)").split(),
+            "deployer contract": json.loads((REPO_ROOT / CONTRACT).read_text(encoding="utf-8"))["targets"],
             "publish tags": read_target_list(IMAGE_WORKFLOW, r"^\s*targets=\(([^)\n]+)\)$").split(),
             "image matrix": [
                 target.strip() for target in read_target_list(
@@ -450,7 +511,7 @@ class DeployerContract(unittest.TestCase):
                 with self.subTest(clean=clean):
                     self.deploy(clean=clean, images={self.head: TARGETS}, current=self.previous)
                     self.assert_deployed(self.head, clean=clean)
-                    argv, = (call[1:] for call in self.calls if call[:2] == ["helm", "template"])
+                    argv, = (call[1:-1] for call in self.calls if call[:2] == ["helm", "template"])
                     _, site_index = (i + 1 for i, arg in enumerate(argv) if arg == "-f")
                     # The actual site snapshot lived in the deployer's temporary checkout.
                     argv[site_index] = site
@@ -517,13 +578,8 @@ class DeployerContract(unittest.TestCase):
                 self.deploy(images={self.head: TARGETS}, current=self.previous, seed_secret=False,
                             pesign_policy=policy)
                 self.assert_deployed(self.head)
-                relevant = [call for call in self.calls if call[0] == "pesign-preflight"
-                            or call[:2] == ["helm", "upgrade"]]
-                probes = ["pesign-preflight"] * (1 if policy == [PESIGN_TARGET] else 2)
-                self.assertEqual([call[0] for call in relevant], [*probes, "helm"])
-                self.assertEqual(len(relevant[0]), 4)
-                if len(probes) == 2:
-                    self.assertEqual(relevant[1][1:], ["--verify", *relevant[0][1:]])
+                contract_policy = LEGACY_POLICY if policy == [PESIGN_TARGET] else FULL_POLICY
+                self.assert_pesign_probes(self.head, *contract_policy["probeProjects"])
 
     def test_nightly_rejects_unready_candidate_before_upgrade(self):
         for overrides, diagnostic in (
@@ -544,17 +600,17 @@ class DeployerContract(unittest.TestCase):
     def test_both_deployers_reject_unsafe_merged_pesign_policy(self):
         for clean in (False, True):
             for overrides, diagnostic in (
-                ({"absent_policy": True}, "policy must be exactly"),
-                ({"pesign_policy": [PESIGN_TARGET, PESIGN_TARGET]}, "policy must be exactly"),
-                ({"pesign_policy": [PESIGN_TARGET | {"package": "kernel:other"}]}, "policy must be exactly"),
-                ({"pesign_policy": FULL_PESIGN_POLICY[:-1]}, "policy must be exactly"),
-                ({"pesign_policy": FULL_PESIGN_POLICY[:-1] + [FULL_PESIGN_POLICY[2]]}, "policy must be exactly"),
+                ({"absent_policy": True}, UNAPPROVED_PESIGN),
+                ({"pesign_policy": [PESIGN_TARGET, PESIGN_TARGET]}, UNAPPROVED_PESIGN),
+                ({"pesign_policy": [PESIGN_TARGET | {"package": "kernel:other"}]}, UNAPPROVED_PESIGN),
+                ({"pesign_policy": FULL_PESIGN_POLICY[:-1]}, UNAPPROVED_PESIGN),
+                ({"pesign_policy": FULL_PESIGN_POLICY[:-1] + [FULL_PESIGN_POLICY[2]]}, UNAPPROVED_PESIGN),
                 ({"pesign_policy": FULL_PESIGN_POLICY[:-1] +
-                  [FULL_PESIGN_POLICY[-1] | {"project": PESIGN_TARGET["project"]}]}, "policy must be exactly"),
+                  [FULL_PESIGN_POLICY[-1] | {"project": PESIGN_TARGET["project"]}]}, UNAPPROVED_PESIGN),
                 ({"pesign_policy": FULL_PESIGN_POLICY[:-1] +
-                  [{"project": VERIFY_PROJECT, "package": "kernel-source:*"}]}, "policy must be exactly"),
+                  [{"project": VERIFY_PROJECT, "package": "kernel-source:*"}]}, UNAPPROVED_PESIGN),
                 ({"pesign_policy": FULL_PESIGN_POLICY +
-                  [{"project": VERIFY_PROJECT, "package": "kernel-source:kernel-obs-build"}]}, "policy must be exactly"),
+                  [{"project": VERIFY_PROJECT, "package": "kernel-source:kernel-obs-build"}]}, UNAPPROVED_PESIGN),
                 ({"dispatcher_container": {"env": [{"name": "OBSR__Dispatcher__PESIGN"}]}},
                  "must not be overridden by the environment"),
                 ({"extra_resources": [{"kind": "ClusterRole", "apiVersion": "rbac.authorization.k8s.io/v1"}]},
@@ -629,6 +685,92 @@ class DeployerContract(unittest.TestCase):
         self.assert_deployed(self.previous)
         self.assert_checked(self.head, self.previous)
 
+    def test_bootstrap_uses_each_candidate_contract_checker_and_chart(self):
+        with self.fixture_repo() as repo:
+            chart = repo / "deploy/helm/obsr/Chart.yaml"
+            write_contract(repo, policies=(LEGACY_POLICY,))
+            chart.write_text("legacy chart\n", encoding="utf-8")
+            older = self.commit(repo, "approve Leap kernel only")
+            roles = ROLES | {"publisher": "publisher-v2"}
+            write_contract(repo, targets=EXPANDED_TARGETS, roles=roles)
+            write_checker(repo, "expanded", EXPANDED_TARGETS)
+            chart.write_text("expanded chart\n", encoding="utf-8")
+            head = self.commit(repo, "add publisher image and seven-package pesign policy")
+
+            self.deploy(repo=repo, current=older, images={head: EXPANDED_TARGETS},
+                        chart_fixture="expanded chart\n", pesign_policy=FULL_PESIGN_POLICY)
+            self.assert_deployed(head, roles=roles, targets=EXPANDED_TARGETS)
+            self.assert_checked(head, expanded=head)
+            self.assert_pesign_probes(head, *FULL_POLICY["probeProjects"])
+
+            # The original targets all exist at HEAD; only the new target is missing there.
+            images = {head: TARGETS, older: TARGETS}
+            self.deploy(repo=repo, current=older, images=images,
+                        chart_fixture="legacy chart\n", pesign_policy=[PESIGN_TARGET])
+            self.assert_deployed(older)
+            self.assert_checked(head, older, expanded=head)
+            self.assert_pesign_probes(older, *LEGACY_POLICY["probeProjects"])
+
+            # Falling back must not retain the newer revision's broader policy.
+            self.deploy(repo=repo, current=older, images=images,
+                        chart_fixture="legacy chart\n", pesign_policy=FULL_PESIGN_POLICY)
+            self.assert_rejected(UNAPPROVED_PESIGN)
+            self.assert_checked(head, older, expanded=head)
+            self.assertFalse(any(call[0] == "pesign-preflight" for call in self.calls))
+
+    def test_missing_contract_skips_candidate_but_not_deployment_floor(self):
+        with self.fixture_repo() as repo:
+            (repo / CONTRACT).unlink()
+            head = self.commit(repo, "omit contract")
+            images = {head: TARGETS, self.head: TARGETS}
+            self.deploy(repo=repo, images=images, current=self.previous)
+            self.assert_deployed(self.head)
+            self.assert_checked(self.head)
+
+            self.deploy(repo=repo, images=images, current=head)
+            self.assert_rejected(f"Current release sha-{head} has no Staging deployer contract; "
+                                 "refusing to deploy an older commit.")
+            self.assert_checked()
+            self.assertFalse(any(call[:2] == ["helm", "template"] for call in self.calls))
+
+    def test_invalid_contract_blocks_fallback(self):
+        with self.fixture_repo() as repo:
+            path = repo / CONTRACT
+            valid = json.loads(path.read_text(encoding="utf-8"))
+            no_api_tag = [role | {"mode": "digest-only"} if role["role"] == "api" else role
+                          for role in valid["roles"]]
+            wrong_dispatcher = [role | {"target": "publisher"} if role["role"] == "dispatcher" else role
+                                for role in valid["roles"]]
+            bad_contracts = {
+                "malformed JSON": "{",
+                "unsupported version": json.dumps(valid | {"version": 2}),
+                "API without a tag": json.dumps(valid | {"roles": no_api_tag}),
+                "dispatcher not bound to backend": json.dumps(valid | {"roles": wrong_dispatcher}),
+            }
+            # Each invalid revision gets a valid, ready first parent, so a silent skip would deploy it.
+            for label, content in bad_contracts.items():
+                with self.subTest(contract=label):
+                    path.write_text(json.dumps(valid), encoding="utf-8")
+                    older = self.commit(repo, "valid contract")
+                    path.write_text(content, encoding="utf-8")
+                    head = self.commit(repo, label)
+                    self.deploy(repo=repo, images={head: TARGETS, older: TARGETS}, current=older)
+                    self.assert_rejected(f"Invalid Staging deployer contract at sha-{head}.")
+                    self.assert_checked()
+                    self.assertFalse(any(call[:2] == ["helm", "template"] for call in self.calls))
+
+    def test_incomplete_checker_output_blocks_fallback(self):
+        partial = "\n".join([
+            *(f"{target} {digest}" for target, digest in TARGETS.items() if target not in ("mcp", "planner")),
+            "planner missing",
+        ])
+        for report, omitted in (("", RELEASE_TARGETS[0]), (partial, "mcp")):
+            with self.subTest(omitted=omitted):
+                self.deploy(images={self.previous: TARGETS}, raw_reports={self.head: report})
+                self.assert_rejected(f"No image readiness result for {omitted} at sha-{self.head}.")
+                self.assert_checked(self.head)
+                self.assertFalse(any(call[:2] == ["helm", "template"] for call in self.calls))
+
     def test_unexpected_target_blocks_nightly_upgrade(self):
         self.deploy(images={self.head: TARGETS | {"bogus": f"sha256:{0:064x}"},
                             self.previous: TARGETS}, current=self.previous)
@@ -656,9 +798,11 @@ class DeployerContract(unittest.TestCase):
         self.assert_checked(self.head)
 
     def test_old_installation_does_not_expand_candidate_window(self):
-        self.deploy(images={self.before_window: TARGETS}, current=self.outside_window)
-        self.assert_rejected(NO_ELIGIBLE)
-        self.assert_checked(*self.candidates)
+        with self.fixture_repo() as repo:
+            newer = [self.commit(repo, f"newer candidate {i}") for i in range(19)]
+            self.deploy(repo=repo, images={self.previous: TARGETS}, current=self.outside_window)
+            self.assert_rejected(NO_ELIGIBLE)
+            self.assert_checked(*reversed(newer), self.head)
 
     def test_ready_head_does_not_bypass_unverified_deployment_floor(self):
         for current in (self.side_commit, "f" * 40):

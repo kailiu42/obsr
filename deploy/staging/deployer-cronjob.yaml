@@ -42,9 +42,12 @@ data:
 
     namespace=obsr-staging
     repository_owner=kailiu42
+    contract_path=deploy/staging/deployer-contract.json
     chart=deploy/helm/obsr
     site_values=/etc/obsr-site/values.yaml
     pesign_preflight=deploy/staging/seed/pesign-preflight.sh
+    leap_project=openSUSE:Leap:16.0
+    verify_project=openSUSE:Leap:16.0:Verify
     candidate_limit=20
     lock=obsr-staging-deploy-lock
     scratch=
@@ -124,7 +127,7 @@ data:
     release_status() {
       local releases
       # Helm 4 lists all statuses by default; filtering can hide a pending release.
-      releases=$(helm list --namespace "$namespace" --filter '^obsr$' --output json) ||
+      releases=$(helm list --namespace "$namespace" --filter '^obsr$' --output json 2>/dev/null) ||
         fail "Could not list the obsr Helm release."
       jq -er --arg namespace "$namespace" '
         if . == [] then "absent"
@@ -138,7 +141,7 @@ data:
     deployment_floor() {
       local values deployed_tag
       # A failed revision may already have migrated the database.
-      values=$(helm get values obsr --namespace "$namespace" --output json) ||
+      values=$(helm get values obsr --namespace "$namespace" --output json 2>/dev/null) ||
         fail "Could not read values for the obsr Helm release."
       deployed_tag=$(jq -er '.api.image.tag | strings' <<< "$values") ||
         fail "The obsr Helm release must have an api.image.tag of sha-<40 hex>."
@@ -147,50 +150,93 @@ data:
       printf '%s\n' "${deployed_tag#sha-}"
     }
 
+    read_deploy_contract() {
+      jq -ces --arg leap "$leap_project" --arg verify "$verify_project" '
+        def matches($pattern): type == "string" and test($pattern);
+        def distinct: length == (unique | length);
+        def valid:
+          keys == ["pesignPolicies", "roles", "targets", "version"] and .version == 1
+          and (.targets | type == "array" and distinct
+            and all(.[]; matches("\\A[a-z0-9]+(-[a-z0-9]+)*\\z")))
+          and (.targets as $targets | .roles | type == "array"
+            and (map(.role) | distinct)
+            and all(.[]; keys == ["mode", "role", "target"]
+              and (.role | matches("\\A[a-z][a-zA-Z0-9]*\\z"))
+              and (.target as $target | $targets | index($target) != null)
+              and (.mode | IN("tag-and-digest", "digest-only")))
+            and any(.[]; .role == "api" and .mode == "tag-and-digest")
+            and any(.[]; .role == "dispatcher" and .target == "backend" and .mode == "tag-and-digest"))
+          and (.pesignPolicies | type == "array"
+            and all(.[]; keys == ["packages", "probeProjects"]
+              and (.packages | type == "array" and length > 0 and distinct
+                and all(.[]; keys == ["package", "project"]
+                  and (.project | IN($leap, $verify))
+                  and (.package | matches("\\A[A-Za-z0-9_+.-]+(:[A-Za-z0-9_+.-]+)*\\z"))))
+              and (.probeProjects | type == "array" and distinct)
+              and (.probeProjects | sort) == ([.packages[].project] | unique))
+            and (map(.packages | sort) | distinct));
+        select(length == 1) | .[0] | select(valid)
+      ' "$contract_path" 2>/dev/null
+    }
+
     select_revision() {
-      local deployed=$1 candidates commit tag report target digest role
-      local -a targets=(admin backend publisher api mcp webui service-runner source-services planner) missing
-      local -A known=() digests
-      for target in "${targets[@]}"; do
-        known[$target]=1
-      done
+      local deployed=$1 head candidates commit tag entry report target digest role mode extra target_rows role_rows
+      local -a targets missing
+      local -A known digests
       scratch=$(mktemp -d)
-      git clone --filter=blob:none --single-branch --branch main --no-tags \
+      git clone --filter=blob:none --no-checkout --single-branch --branch main --no-tags \
         "https://github.com/$repository_owner/obsr.git" "$scratch/obsr"
       cd "$scratch/obsr" || fail "Could not enter the selected checkout."
+      head=$(git rev-parse refs/remotes/origin/main)
 
       # The candidate limit bounds registry checks, not the deployment floor.
       # Read the entire stream so pipefail does not mistake an early match for a Git error.
       if [[ -n "$deployed" ]] &&
-        ! git rev-list --first-parent HEAD | grep -Fx -- "$deployed" > /dev/null; then
+        ! git rev-list --first-parent "$head" | grep -Fx -- "$deployed" > /dev/null; then
         fail "Could not verify current release commit $deployed on main's first-parent history; see deploy/staging/README.md."
       fi
-      candidates=$(git rev-list --first-parent --max-count="$candidate_limit" HEAD)
+      candidates=$(git rev-list --first-parent --max-count="$candidate_limit" "$head")
 
       selected=
       while IFS= read -r commit; do
-        # A new install needs the chart shipped with the staging IdP.
-        if [[ -z "$deployed" ]] &&
-          ! git cat-file -e "$commit:deploy/staging/deployer-cronjob.yaml" 2>/dev/null; then
-          printf 'Skipping pre-deployer commit %s for first install.\n' "$commit"
+        tag=sha-$commit
+        entry=$(git ls-tree "$commit" -- "$contract_path")
+        if [[ -z "$entry" ]]; then
+          [[ "$commit" != "$deployed" ]] ||
+            fail "Current release $tag has no Staging deployer contract; refusing to deploy an older commit."
+          printf 'Skipping %s without a Staging deployer contract.\n' "$tag"
           continue
         fi
 
-        tag=sha-$commit
-        report=$(bash deploy/container/check-image-tags.sh "$repository_owner" "$tag") ||
+        git checkout --detach --quiet "$commit"
+        if [[ ! -f "$contract_path" || -L "$contract_path" ]] ||
+          ! selected_contract=$(read_deploy_contract); then
+          fail "Invalid Staging deployer contract at $tag."
+        fi
+        target_rows=$(jq -r '.targets[]' <<< "$selected_contract")
+        mapfile -t targets <<< "$target_rows"
+        known=()
+        for target in "${targets[@]}"; do
+          known[$target]=1
+        done
+        report=$(bash deploy/container/check-image-tags.sh "$repository_owner" "$tag" --report-missing) ||
           fail "Image readiness check failed for $tag."
         digests=()
-        while read -r target digest; do
+        while read -r target digest extra; do
           [[ -n "$target" ]] || continue
-          [[ -n "${known[$target]:-}" ]] || fail "Unexpected image target $target for $tag."
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && -z "${digests[$target]:-}" ]] ||
+          [[ "$target" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ && -n "${known[$target]:-}" ]] ||
+            fail "Unexpected image target $target for $tag."
+          if [[ -n "$extra" || -n "${digests[$target]:-}" ||
+            ( "$digest" != missing && ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ) ]]; then
             fail "Invalid or duplicate digest for $target at $tag."
+          fi
           digests[$target]=$digest
         done <<< "$report"
 
         missing=()
         for target in "${targets[@]}"; do
-          [[ -n "${digests[$target]:-}" ]] || missing+=("$target")
+          [[ -n "${digests[$target]:-}" ]] || fail "No image readiness result for $target at $tag."
+          [[ "${digests[$target]}" != missing ]] || missing+=("$target")
         done
         if (( ${#missing[@]} == 0 )); then
           selected=$commit
@@ -201,9 +247,9 @@ data:
         fi
         printf '%s is missing images: %s\n' "$tag" "${missing[*]}"
       done <<< "$candidates"
-      [[ -n "$selected" ]] || fail "No eligible commit has all ${#targets[@]} images in the first-parent $candidate_limit-commit window."
+      [[ -n "$selected" ]] ||
+        fail "No eligible commit has a Staging deployer contract and all required images in the first-parent $candidate_limit-commit window."
 
-      git checkout --detach "$selected"
       # A projected ConfigMap can update between preflight and Helm.
       # Render and apply using the same snapshot.
       cp -- "$site_values" "$scratch/site-values.yaml" ||
@@ -215,20 +261,15 @@ data:
         -f "$chart/values-staging.yaml" -f "$scratch/site-values.yaml"
         --set-string "global.image.registry=ghcr.io/$repository_owner"
       )
-      for role in migrations api mcp webui publisher srcstore repostore scheduler dispatcher signer planner; do
-        case "$role" in
-          migrations) target="admin" ;;
-          api|mcp|webui|publisher|planner) target=$role ;;
-          *) target=backend ;;
-        esac
+      role_rows=$(jq -r '.roles[] | [.role, .target, .mode] | @tsv' <<< "$selected_contract")
+      while IFS=$'\t' read -r role target mode; do
         chart_args+=(--set-string "$role.image.name=$target")
         # The chart schema forbids a tag for digest-only images.
-        case "$role" in
-          planner|serviceRunner) ;;
-          *) chart_args+=(--set-string "$role.image.tag=sha-$selected") ;;
-        esac
+        if [[ "$mode" == tag-and-digest ]]; then
+          chart_args+=(--set-string "$role.image.tag=sha-$selected")
+        fi
         chart_args+=(--set-string "$role.image.digest=${digests[$target]}")
-      done
+      done <<< "$role_rows"
       dispatcher_image="ghcr.io/$repository_owner/obsr-backend:sha-$selected@${digests[backend]}"
     }
 
@@ -274,9 +315,8 @@ data:
     }
 
     preflight_pesign() {
-      local mode=$1 config=$scratch/dispatcher-config.json deployment=$scratch/dispatcher.json policy project report
-      local leap=openSUSE:Leap:16.0 verify=openSUSE:Leap:16.0:Verify
-      local -a projects probe_args
+      local mode=$1 config=$scratch/dispatcher-config.json deployment=$scratch/dispatcher.json policy projects project report
+      local -a probe_args
       jq -es '
         def resources: if .kind == "List" then .items[] | resources else . end;
         [ .[] | resources ] | all(.[];
@@ -286,21 +326,15 @@ data:
         fail "Staging requires externally managed RBAC and NetworkPolicies."
       rendered_object ConfigMap obsr-dispatcher-config > "$config" ||
         fail "The selected Staging release must render ConfigMap obsr-dispatcher-config."
-      policy=$(jq -er --arg leap "$leap" --arg verify "$verify" '
-        [{project: $leap, package: "kernel"}] as $legacy
-        | ($legacy + [
-            ("systemd", "kernel-source", "kernel-source:kernel-default",
-             "kernel-source:kernel-azure", "kernel-source:kernel-kvmsmall", "kernel-source:kernel-rt")
-            | {project: $verify, package: .}
-          ] | sort) as $full
-        |
-        .metadata.annotations["obsr.io/pesign-allowed-packages"] | fromjson
-        | if . == [] then "disabled"
-          elif . == $legacy then "legacy"
-          elif type == "array" and sort == $full then "full"
-          else error("invalid Staging pesign allowlist") end
+      policy=$(jq -ec --argjson contract "$selected_contract" '
+        (.metadata.annotations["obsr.io/pesign-allowed-packages"] | fromjson) as $packages
+        | if $packages == [] then []
+          else $contract.pesignPolicies[]
+            | select((.packages | sort) == ($packages | sort))
+            | .probeProjects
+          end
       ' "$config" 2>/dev/null) ||
-        fail "Staging pesign policy must be exactly [], Leap kernel only, or the full seven-package allowlist; see deploy/staging/README.md."
+        fail "Staging pesign policy does not match an approved allowlist; see deploy/staging/README.md."
 
       jq -es '
         def resources: if .kind == "List" then .items[] | resources else . end;
@@ -311,13 +345,13 @@ data:
             and all(.env[]?; .name | startswith("OBSR__") | not))
       ' "$chart_json" > /dev/null ||
         fail "Staging pesign service policy and database settings must not be overridden by the environment."
-      if [[ "$policy" != disabled ]]; then
+      if [[ "$policy" != '[]' ]]; then
         case "$mode" in
           first-install) fail "First install requires pesign.allowedPackages: []; enable pesign separately after bootstrap." ;;
           clean|clean-init) fail "Clean deploy requires pesign.allowedPackages: []; enable pesign separately after bootstrap." ;;
         esac
       fi
-      [[ "$policy" != disabled || "$mode" == clean-init ]] || return 0
+      [[ "$policy" != '[]' || "$mode" == clean-init ]] || return 0
       [[ -s "$pesign_preflight" ]] || fail "The selected revision lacks the Staging pesign preflight."
       rendered_object Deployment obsr-dispatcher > "$deployment" ||
         fail "The selected Staging release must render Deployment obsr-dispatcher."
@@ -330,25 +364,29 @@ data:
           fail "Staging pesign preflight permissions are unavailable; refusing to reset Staging."
         return 0
       fi
-      projects=("$leap")
-      if [[ "$policy" == full ]]; then
-        projects+=("$verify")
-      fi
-      for project in "${projects[@]}"; do
+      projects=$(jq -r '.[]' <<< "$policy")
+      while IFS= read -r project; do
         probe_args=("$deployment" "$config")
-        if [[ "$project" == "$verify" ]]; then
+        if [[ "$project" == "$verify_project" ]]; then
           probe_args=(--verify "${probe_args[@]}")
         fi
         report=$(bash "$pesign_preflight" "${probe_args[@]}") ||
           fail "The selected dispatcher failed the read-only Staging pesign preflight for $project."
         jq -es 'length == 1 and .[0].status == "ready"' <<< "$report" > /dev/null ||
           fail "Staging pesign requires an active project-owned key with a matching certificate for $project; see deploy/staging/README.md."
-      done
+      done <<< "$projects"
     }
 
     install_obsr() {
       printf 'Deploying %s to %s.\n' "$selected" "$namespace"
-      helm upgrade --install obsr "$chart" "${chart_args[@]}" --reset-values --wait --timeout 10m
+      if helm upgrade --install obsr "$chart" "${chart_args[@]}" --reset-values --wait --timeout 10m \
+        >/dev/null 2>&1; then
+        printf 'Deployed %s to %s.\n' "$selected" "$namespace"
+      else
+        local status=$?
+        printf 'Helm could not install or upgrade the Staging release (exit %s); see deploy/staging/README.md.\n' "$status" >&2
+        return "$status"
+      fi
     }
 ---
 apiVersion: batch/v1

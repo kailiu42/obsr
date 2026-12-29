@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "targets": ["admin", "backend", "publisher", "api", "mcp", "webui", "service-runner", "source-services", "planner"],
+  "roles": [
+    {"role": "migrations", "target": "admin", "mode": "tag-and-digest"},
+    {"role": "api", "target": "api", "mode": "tag-and-digest"},
+    {"role": "mcp", "target": "mcp", "mode": "tag-and-digest"},
+    {"role": "webui", "target": "webui", "mode": "tag-and-digest"},
+    {"role": "publisher", "target": "publisher", "mode": "tag-and-digest"},
+    {"role": "srcstore", "target": "backend", "mode": "tag-and-digest"},
+    {"role": "repostore", "target": "backend", "mode": "tag-and-digest"},
+    {"role": "scheduler", "target": "backend", "mode": "tag-and-digest"},
+    {"role": "dispatcher", "target": "backend", "mode": "tag-and-digest"},
+    {"role": "signer", "target": "backend", "mode": "tag-and-digest"},
+    {"role": "planner", "target": "planner", "mode": "digest-only"}
+  ],
+  "pesignPolicies": [
+    {
+      "packages": [
+        {"project": "openSUSE:Leap:16.0", "package": "kernel"}
+      ],
+      "probeProjects": ["openSUSE:Leap:16.0"]
+    },
+    {
+      "packages": [
+        {"project": "openSUSE:Leap:16.0", "package": "kernel"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "systemd"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source:kernel-default"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source:kernel-azure"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source:kernel-kvmsmall"},
+        {"project": "openSUSE:Leap:16.0:Verify", "package": "kernel-source:kernel-rt"}
+      ],
+      "probeProjects": ["openSUSE:Leap:16.0", "openSUSE:Leap:16.0:Verify"]
+    }
+  ]
+}
