@@ -7,7 +7,8 @@ use obsr_osc_core::testing::{ScriptedServer, ScriptedStep};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
-use super::{command, setup};
+use super::{configure_command, setup};
+use tokio::process::Command;
 
 #[path = "cpio.rs"]
 mod cpio;
@@ -114,7 +115,25 @@ fn workspace(server: &ScriptedServer, recipe: &str, body: &[u8]) -> Result<TempD
 }
 
 async fn build(dir: &TempDir, offline: bool) -> Result<String> {
-    let mut run = command(
+    // Cargo can pass jobserver descriptors into the integration test. Start
+    // osc with only stdio, as the restricted boot extractor expects.
+    let mut launcher = Command::new("/bin/bash");
+    launcher.args([
+        "-c",
+        r#"
+            for entry in /proc/self/fd/*; do
+                fd=${entry##*/}
+                if (( fd > 2 )); then
+                    exec {fd}>&-
+                fi
+            done
+            exec "$@"
+        "#,
+        "osc-kvm-test",
+        env!("CARGO_BIN_EXE_osc"),
+    ]);
+    let mut run = configure_command(
+        launcher,
         dir,
         &[
             "build",
