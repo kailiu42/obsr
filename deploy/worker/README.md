@@ -1,11 +1,11 @@
 # Run an OBSR worker with systemd
 
-Use a dedicated Linux build host. The worker runs as root because obs-build
-sets up an isolated build environment. Install `obsr-worker`, obs-build
-(usually the `build` package on openSUSE), and the host tools for your
-chosen backend. For official Linux packages, follow the
+Use a dedicated Linux build host. Install `obsr-worker` and the host tools
+for your chosen backend. The systemd examples run as root. Legacy builds
+also require obs-build (usually the `build` package on openSUSE). For
+official Linux packages, follow the
 [release verification and installation guide](../release/README.md) before
-installing the worker or native KVM runner. The only supported `build.vm_type`
+installing the worker. The only supported `build.vm_type`
 values are `kvm` for production and `podman` for development and end-to-end
 testing. For KVM,
 enable host virtualization, make `/dev/kvm` available, and install native
@@ -57,7 +57,7 @@ the marker and with all packages), and successful enabled build (with the
 marker) as separate, reviewable runs of the exact profile. Record their IDs
 as `enabled_failure_run`, `disabled_success_run`, and `enabled_success_run`.
 The record also needs `capability` (`recipe-check-v1:rpm`), `architecture`,
-`isolation`, `profile`, and `image`. For pinned-only KVM, use `kvm` and the
+`isolation`, `profile`, and `image`. For native KVM, use `kvm` and the
 rollout boot-composition SHA-256 for both `profile` and `image`. For native
 Kubernetes, use the native runtime name, `profile_digest`, and the exact
 digest-pinned build image. The record is an operator sign-off on the evidence,
@@ -249,11 +249,129 @@ do not support this directive. The file is not part of the stored source
 snapshot; recipes that request it must not supply a source of the same name.
 
 Upgrade the dispatcher before enabling the directive on upgraded workers.
-For native KVM, also roll out a builder bundle that supports the injected
-file. Builds not using the directive do not call the certificate RPC.
+For native KVM, the guest agent must support the injected file; the worker
+ships a matching embedded agent. Ordinary builds not using the directive
+do not call the certificate RPC.
 If a requesting build fails, check for dispatcher support and that the
 effective project signing key has a current, valid certificate. The build
 log reports certificate failures without printing the PEM.
+
+## Native KVM PESIGN
+
+Native-only RPM/KVM workers can run both rounds of the Leap PESIGN flow
+without obs-build. Configure `build.native_kvm` and omit `build.obs_build`
+and `rollout`. Upgrade the dispatcher and workers before enabling PESIGN
+for the project or package. Each round independently uses its own frozen
+project boot inputs under its own lease. The worker checks the required
+PESIGN feature over the authenticated vsock session before starting that
+round. It does not boot a guest at startup to decide whether to advertise
+PESIGN or retry with another boot chain.
+
+In the first build, request the project certificate and install the
+distribution's `pesign-obs-integration` and its dependencies in the
+resolved build root. The `brp-99-pesign` hook produces
+`pesign-repackage.spec`, `pesign-repackage.changes` and the `.cpio.rsasign`
+request. The OBS signer runs outside the worker. For the follow-up, the
+dispatcher supplies the BRP recipe, the original RPMs and the matched
+request and signature archives under a new lease. The embedded certificate
+must match the public certificate for that lease. The follow-up publishes
+only the final RPM set and result metadata, preserving source and exempt
+RPMs byte for byte. Do not install signing credentials on workers.
+
+Size each slot for the larger round:
+
+* `input_mib` covers the staged inputs, immutable guest input disk, and
+  temporary boot files at their combined peak. Include the frozen boot
+  RPMs and tools, build-root dependencies, configuration and sources.
+  In the follow-up, also include every first-round RPM and both archives.
+* `output_mib` and `max_output_files` must cover all exported RPMs and,
+  in the first round, the BRP files. `filesystem_mib` provides separate
+  space for logfile, staging metadata and filesystem overhead.
+* The job's disk grant must fit the installed root, build tree and
+  outputs. Allow space for expanded payloads in the follow-up,
+  even when its input RPMs are small. Add `input_mib + output_mib +
+  filesystem_mib` to the disk grant for worker admission, and leave room
+  for the cache and host overhead. Add guest system memory, VM overhead,
+  and project boot preparation memory to the recipe memory grant as
+  described under [build capacity](#build-capacity-and-cgroup-delegation).
+  Budget for every concurrent slot.
+
+### Run the two-stage acceptance test
+
+Use a disposable Linux x86-64 KVM host with QEMU, `/dev/kvm` and
+`/dev/vhost-vsock` accessible to QEMU, and a dedicated writable cgroup v2
+directory with `cpu` and `memory` enabled in its `cgroup.subtree_control`.
+The test launches each daemon in a separate child of that directory.
+Install the workspace's Rust toolchain and `protoc`, and make static
+linking available for the embedded guest agent. On the host install RPM
+tools (`rpm`, `rpm2cpio`), GNU cpio, OpenSSL, Perl, xz, and `sbverify`
+from sbsigntools. Allow at least 5 GiB of available RAM and 16 GiB of free
+temporary storage, apart from workspace build artifacts. The test uses
+one slot at a time with 2 GiB of recipe RAM, 4 GiB of recipe disk, 4 GiB
+of input allowance, and 128 MiB for artifacts. It needs no obs-build
+executable, host boot files, prebuilt fixture RPMs or presigned archives.
+
+Prepare the fixture directory:
+
+```text
+project-cert.pem           Public PEM for the isolated test OBS signer
+modsign-verify             Unmodified script from pesign-obs-integration c99462c
+stage1-buildinfo.xml       Expanded Leap 16.0 RPM resolution for the fixture spec
+stage1-native_boot.sha256  SHA-256 pins for Stage1's tagged boot inputs
+stage2-buildinfo.xml       Expanded Leap 16.0 RPM resolution for repackaging
+stage2-native_boot.sha256  SHA-256 pins for Stage2's tagged boot inputs
+rpms/<bdep binary>         Exact resolved RPMs from both resolutions
+```
+
+Use the [fixture spec and sources](../../crates/obsr-compat-qa/fixtures/pesign)
+included from the checkout. Start with an OBS `_buildinfo` resolution for
+`obsr-pesign-fixture` on `x86_64`. Preserve the project/repository, expanded
+RPM configuration and full dependency closure, including the ordered
+`bdep` entries, preinstall/vminstall/runscripts flags and `hdrmd5` pins.
+Each `bdep` needs `name`, `project`, `repository`, `repoarch`, `package`
+and `binary` (the RPM basename). The test sets the recipe filenames,
+release `1` and source checksums.
+
+For **each** stage, supply one x86-64 `kernel-obs-build` RPM tagged
+`vminstall="1"` in that stage's buildinfo, with matching NEVRA and header
+digest. It must contain a kernel and matching initrd that boot via
+virtio-vsock. Do not assume the
+[inspected stock Leap RPM](kernel-obs-build-initrd.md) is sufficient.
+Supply native `modprobe` and `mkfs.ext4` in the initrd or as resolvable
+tagged project inputs with their loader, libraries and configuration.
+Do not tag an `obsr-guest-agent` RPM for VM install in this fixture:
+the test exercises the embedded agent. Each `*-native_boot.sha256`
+lists one `sha256  RPM-basename` row per `vminstall` or `preinstall`
+entry in that stage. These whole-file digests must match the exact RPMs
+served by ResolveInputs; they do not replace the buildinfo header pins.
+
+Both roots must contain the `pesign-obs-integration` RPM pinned in the
+fixture's `toolchain.lock`, along with `rpm-build`, `rpm-config-SUSE`,
+pesign, OpenSSL, NSS tools, cpio and their dependencies. For Stage1,
+resolve the compiler, binutils, make, and matching `kernel-default-devel`
+and `kernel-devel` required by the spec. For Stage2, include Perl and xz
+for the repackage recipe. A complete resolution for both rounds may
+provide identical buildinfo and boot-lock contents under both stage
+filenames; each daemon still resolves and boots independently.
+
+Set `OBSR_NATIVE_PESIGN_SIGN` to the executable OBS sign client configured
+for an isolated test signing service whose key matches `project-cert.pem`.
+The test calls it with `-O -h sha256 --bulk-cpio REQUEST` and expects
+`REQUEST.sig` alongside the unchanged request. Keep signer configuration
+and credentials outside the fixture. From the workspace root:
+
+```sh
+OBSR_NATIVE_PESIGN_KVM_FIXTURE=/absolute/path/to/fixture \
+OBSR_NATIVE_KVM_CGROUP=/sys/fs/cgroup/path/to/delegated-test-subtree \
+OBSR_NATIVE_PESIGN_SIGN=/absolute/path/to/configured/test-sign \
+  cargo test --locked -p obsr-worker --test native_pesign_kvm -- --ignored --nocapture
+```
+
+The test checks project boot selection and lease-authenticated inputs in
+each round. It signs the BRP request from the first commit, passes the
+verified uploads to the second daemon, and checks the exact final commit.
+It verifies the signatures in the repackaged kernel module and EFI image
+and compares the source and exempt RPMs byte for byte.
 
 ## Upgrade from a removed backend
 

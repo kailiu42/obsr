@@ -450,7 +450,7 @@ impl WorkerConfig {
                 .capabilities
                 .iter()
                 .any(|label| label == pesign::CAPABILITY),
-            "worker.capabilities must not override the probed pesign followup capability"
+            "worker.capabilities must not override the automatic pesign followup capability"
         );
         ensure!(
             !self
@@ -1155,7 +1155,7 @@ cache: {dir: /var/cache/obsr-worker}
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("probed pesign followup capability")
+                .contains("automatic pesign followup capability")
         );
         Ok(())
     }

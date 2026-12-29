@@ -129,11 +129,12 @@ pub(super) fn non_rpm_package(name: &[u8]) -> bool {
             .is_some_and(|stem| stem.ends_with(b".pkg.tar"))
 }
 
-/// Leap BRP embeds the first round's public certificate in the recipe. If
-/// present, it takes precedence over the injected file inside the guest.
+/// Leap BRP embeds the first round's public certificate in the recipe. Native
+/// follow-up requires it because it does not inject a second certificate.
 pub(crate) async fn check_certificate(
     path: &Path,
     certificate: &ProjectCertificate,
+    require_embedded: bool,
 ) -> Result<(), RecipeError> {
     let mut recipe = String::new();
     File::open(path)
@@ -147,12 +148,13 @@ pub(crate) async fn check_certificate(
         recipe.len() as u64 <= MAX_RECIPE_BYTES,
         "pesign repackage recipe exceeds 16 MiB",
     )?;
-    check_embedded_certificate(&recipe, certificate)
+    check_embedded_certificate(&recipe, certificate, require_embedded)
 }
 
 fn check_embedded_certificate(
     recipe: &str,
     certificate: &ProjectCertificate,
+    require_embedded: bool,
 ) -> Result<(), RecipeError> {
     let Some((_, rest)) = recipe.split_once("\ncat >cert.crt <<EOF\n") else {
         return Err(RecipeError(
@@ -168,6 +170,10 @@ fn check_embedded_certificate(
     RecipeError::check(
         !following.lines().any(|line| line == CERT_START),
         "duplicate pesign recipe certificate block",
+    )?;
+    RecipeError::check(
+        !require_embedded || !embedded.is_empty(),
+        "native pesign recipe lacks an embedded project certificate",
     )?;
     if !embedded.is_empty() {
         RecipeError::check(
@@ -260,12 +266,13 @@ mod tests {
         let pem = include_str!("../../tests/fixtures/project-certificate.pem");
         let cert = ProjectCertificate::parse(pem.as_bytes().to_vec())?;
         let recipe = |body: &str| format!("Name: pesign-repackage\n{CERT_START}\n{body}EOF\n");
-        check_embedded_certificate(&recipe(pem), &cert)?;
-        check_embedded_certificate(&recipe(""), &cert)?;
+        check_embedded_certificate(&recipe(pem), &cert, true)?;
+        check_embedded_certificate(&recipe(""), &cert, false)?;
+        assert!(check_embedded_certificate(&recipe(""), &cert, true).is_err());
         let before = "-----BEGIN CERTIFICATE-----\n";
         let replacement = format!("{before}Z{}", &pem[before.len() + 1..]);
-        assert!(check_embedded_certificate(&recipe(&replacement), &cert).is_err());
-        assert!(check_embedded_certificate("Name: pesign-repackage\n", &cert).is_err());
+        assert!(check_embedded_certificate(&recipe(&replacement), &cert, true).is_err());
+        assert!(check_embedded_certificate("Name: pesign-repackage\n", &cert, true).is_err());
         Ok(())
     }
 }

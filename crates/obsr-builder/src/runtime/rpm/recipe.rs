@@ -10,13 +10,29 @@ use obsr_proto::builder::v1::BuildSpec;
 
 const MAX_SPEC_BYTES: u64 = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub(super) enum BuildMode {
+    Build,
+    Repackage,
+}
+
+impl BuildMode {
+    pub(super) fn arg(self) -> &'static str {
+        match self {
+            Self::Build => "-ba",
+            Self::Repackage => "-bb",
+        }
+    }
+}
+
 pub(super) fn rpmbuild_argv(
     command: &mut Command,
     spec: &BuildSpec,
     jobs: u32,
     recipe: &str,
+    mode: BuildMode,
 ) -> bool {
-    command.args(["-ba", "--target", &spec.target_arch]);
+    command.args([mode.arg(), "--target", &spec.target_arch]);
     command.env("RPM_BUILD_NCPUS", jobs.to_string());
     if let Some(options) = &spec.options {
         for definition in &options.macros {
@@ -48,6 +64,23 @@ pub(super) fn rpmbuild_argv(
     define(command, "_smp_build_ncpus", &jobs.to_string());
     define(command, "jobs", &jobs.to_string());
     define(command, "_smp_mflags", &format!("-j{jobs}"));
+    if matches!(mode, BuildMode::Repackage) {
+        define(command, "debug_package", "%{nil}");
+        define(command, "_buildshell", "/bin/bash");
+        // Use the PIN created by the upstream recipe for its own NSS database
+        // on detached imports instead of prompting on a TTY.
+        command.env(
+            "BASH_FUNC_pesign%%",
+            r#"() { local arg; for arg; do
+    if [[ $arg == -R ]]; then
+        /usr/bin/pesign --pinfile "$PWD/nss-db/passwd" "$@"
+        return
+    fi
+done
+/usr/bin/pesign "$@"
+}"#,
+        );
+    }
     let suppress_checks =
         spec.checks.as_ref().and_then(|checks| checks.recipe_checks) == Some(false);
     if suppress_checks {
@@ -243,7 +276,13 @@ mod tests {
             ..Default::default()
         };
         let mut default = Command::new("rpmbuild");
-        assert!(!rpmbuild_argv(&mut default, &spec, 2, "checks.spec"));
+        assert!(!rpmbuild_argv(
+            &mut default,
+            &spec,
+            2,
+            "checks.spec",
+            BuildMode::Build
+        ));
         let normal: Vec<_> = default.get_args().collect();
         assert!(normal.contains(&OsStr::new("_with_tests 1")));
         assert!(!normal.contains(&OsStr::new("--nocheck")));
@@ -255,7 +294,7 @@ mod tests {
             let mut command = Command::new("rpmbuild");
             let suppress = recipe_checks == Some(false);
             assert_eq!(
-                rpmbuild_argv(&mut command, &spec, 2, "checks.spec"),
+                rpmbuild_argv(&mut command, &spec, 2, "checks.spec", BuildMode::Build),
                 suppress
             );
             let mut expected = normal.clone();

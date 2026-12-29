@@ -572,6 +572,7 @@ impl Supervisor {
                         && crate::executor::native::supports(
                             &assign.buildinfo,
                             &self.runtime.config.worker.hostarch,
+                            false,
                         )));
             self.slots
                 .recover(index, assign, charge, start, disabled_checks, |assign| {
@@ -1313,7 +1314,11 @@ impl Slots {
         if !sink.sends_resources() {
             assign.grant = None;
         }
-        if !yocto && let Err(reason) = resources.check_assignment(&assign, sink.host_arch) {
+        let pesign_admitted = sink.admits_pesign();
+        if !yocto
+            && let Err(reason) =
+                resources.check_assignment(&assign, sink.host_arch, pesign_admitted)
+        {
             return self.reject(sink, resources, mode, id, reason);
         }
         let check_route = (disabled_checks && sink.persistence.is_none())
@@ -1467,7 +1472,7 @@ impl Slots {
                 shadow: compare.filter(|_| shadow_charge.is_some()),
                 deadline: expiry.deadline,
                 revision: sink.revision,
-                pesign_admitted: sink.admits_pesign(),
+                pesign_admitted,
                 yocto: yocto_task
                     .as_ref()
                     .map(|task| (Arc::clone(task), sink.yocto_session())),

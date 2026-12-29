@@ -352,7 +352,8 @@ async fn check_native_terminal(scenario: Scenario, drain_reason: Option<&str>) -
     config.worker.hostarch = "x86_64".into();
     assert!(crate::executor::native::supports(
         BUILDINFO,
-        &config.worker.hostarch
+        &config.worker.hostarch,
+        false,
     ));
     let mut controller = api
         .controller(config.kubernetes.as_ref().context("settings")?, root.path())

@@ -61,8 +61,10 @@ fn validate_assignment<'a>(
         (None, None | Some(0)) => Mode::Normal,
         (Some(PESIGN_SPEC), Some(1)) => {
             ensure!(
-                pesign_admitted && execution == Execution::Legacy && vm_type == VmType::Kvm,
-                "pesign followup requires a capable obs-build KVM session"
+                pesign_admitted
+                    && matches!(execution, Execution::Legacy | Execution::NativeKvm)
+                    && vm_type == VmType::Kvm,
+                "pesign followup requires a capable KVM session"
             );
             Mode::Followup
         }
@@ -178,7 +180,7 @@ impl<'a> BuildPlan<'a> {
         Self::with_mode(info, Mode::Normal)
     }
 
-    fn with_mode(info: &'a BuildInfo, mode: Mode) -> Result<Self> {
+    pub(super) fn with_mode(info: &'a BuildInfo, mode: Mode) -> Result<Self> {
         let (name, kind) = recipe(info)?;
         let arch = info.arch.as_ref().context("missing build architecture")?;
         let text = info
@@ -195,7 +197,7 @@ impl<'a> BuildPlan<'a> {
                     && matches!(config.recipe_type.as_slice(), b"UNDEFINED" | b"spec")
                     && matches!(config.binarytype.as_slice(), b"UNDEFINED" | b"rpm")
                     && matches!(effective_engine(kind, &config), None | Some(b"build")),
-                "pesign followup requires an RPM recipe, RPM configuration and the obs-build RPM engine"
+                "pesign followup requires an RPM recipe, RPM configuration and the standard RPM engine"
             );
             ensure!(
                 info.build_dependencies.iter().all(|dep| {
@@ -1079,18 +1081,27 @@ mod tests {
     }
 
     #[test]
-    fn followup_requires_an_admitted_legacy_kvm_assignment() -> Result<()> {
+    fn followup_requires_an_admitted_kvm_assignment() -> Result<()> {
         let mut info = job();
-        for (admitted, execution, vm_type) in [
-            (false, Execution::Legacy, VmType::Kvm),
-            (true, Execution::NativeKvm, VmType::Kvm),
-            (true, Execution::Legacy, VmType::Podman),
-            (true, Execution::Legacy, VmType::Kube),
+        for (admitted, execution, vm_type, allowed) in [
+            (false, Execution::Legacy, VmType::Kvm, false),
+            (false, Execution::NativeKvm, VmType::Kvm, false),
+            (true, Execution::Legacy, VmType::Kvm, true),
+            (true, Execution::NativeKvm, VmType::Kvm, true),
+            (true, Execution::Legacy, VmType::Podman, false),
+            (true, Execution::Legacy, VmType::Kube, false),
+            (true, Execution::Yocto, VmType::Kvm, false),
         ] {
             info.followupfile = Some(PESIGN_SPEC.parse()?);
             info.followupsteps = Some(1);
-            let invalid = validate_assignment("x86_64", &info, admitted, execution, vm_type);
-            assert!(invalid.is_err(), "{execution:?} {vm_type:?}");
+            let followup = validate_assignment("x86_64", &info, admitted, execution, vm_type);
+            if allowed {
+                let plan = followup?;
+                assert!(plan.mode.is_followup());
+                assert_eq!(plan.name, PESIGN_SPEC);
+            } else {
+                assert!(followup.is_err(), "{execution:?} {vm_type:?}");
+            }
             info.followupfile = None;
             info.followupsteps = Some(0);
             let plan = validate_assignment("x86_64", &info, admitted, execution, vm_type)?;

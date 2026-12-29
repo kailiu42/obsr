@@ -286,7 +286,7 @@ impl Controller {
         if let Some(native) = &self.cfg.native {
             ensure!(
                 native.accepts(grant)
-                    && crate::executor::native::supports(xml, &config.worker.hostarch),
+                    && crate::executor::native::supports(xml, &config.worker.hostarch, false),
                 "assignment does not match the native RPM profile"
             );
         }

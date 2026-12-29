@@ -599,7 +599,7 @@ fn select(state: &mut store::State, group: Option<&Group>, jobs: u32) -> Result<
 }
 
 fn assignment_key(assign: &AssignJob, architecture: &str) -> Option<AssignmentKey> {
-    if !crate::executor::native::supports(&assign.buildinfo, architecture) {
+    if !crate::executor::native::supports(&assign.buildinfo, architecture, false) {
         return None;
     }
     let info: BuildInfo = xml::from_str(std::str::from_utf8(&assign.buildinfo).ok()?).ok()?;

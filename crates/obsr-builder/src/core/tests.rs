@@ -244,7 +244,7 @@ fn local_build_cannot_claim_internal_provenance() {
     ));
 }
 
-fn project_material_spec(names: &[&str]) -> (v1::BuildSpec, TrustedProfile) {
+pub(crate) fn project_material_spec(names: &[&str]) -> (v1::BuildSpec, TrustedProfile) {
     use md5::Md5;
 
     let mut spec = spec();
@@ -334,6 +334,87 @@ fn only_exact_worker_project_material_is_excluded_from_the_pinned_source_manifes
             assert!(validate_material(&tracked).is_ok());
         }
     }
+}
+
+#[test]
+fn pesign_requires_primary_kvm_and_the_handoff_certificate_is_worker_material() {
+    let (mut spec, profile) = project_material_spec(&["_projectcert.crt"]);
+    spec.required_features.push(PESIGN_HANDOFF_FEATURE.into());
+    let validate_spec = |spec: &v1::BuildSpec, profile: &TrustedProfile| {
+        validate(&start(spec.encode_to_vec()), RUN, profile, 32)
+    };
+    assert!(validate_spec(&spec, &profile).is_ok());
+
+    let mut container = profile.clone();
+    container.isolation = v1::IsolationClass::Container;
+    let mut wrong_isolation = spec.clone();
+    wrong_isolation.profile.as_mut().unwrap().isolation = container.isolation.into();
+    assert!(validate_spec(&wrong_isolation, &container).is_err());
+
+    let mut shadow = spec.clone();
+    let Some(v1::build_spec::Identity::Server(identity)) = &mut shadow.identity else {
+        panic!("test needs server identity");
+    };
+    identity.lane = v1::BuildLane::Shadow as i32;
+    assert!(validate_spec(&shadow, &profile).is_err());
+
+    let inputs = spec.inputs.as_mut().unwrap();
+    inputs.verifymd5 = None;
+    inputs.sources.as_mut().unwrap().entries[1].origin = None;
+    assert!(validate_spec(&spec, &profile).is_err());
+    spec.required_features.pop();
+    assert!(validate_spec(&spec, &profile).is_ok());
+}
+
+pub(crate) fn pesign_repackage_spec() -> (v1::BuildSpec, TrustedProfile) {
+    let (mut spec, profile) = project_material_spec(&[]);
+    spec.recipe = super::validate::PESIGN_RECIPE.into();
+    spec.required_features.push(PESIGN_REPACKAGE_FEATURE.into());
+    let inputs = spec.inputs.as_mut().unwrap();
+    inputs.verifymd5 = None;
+    let entries = &mut inputs.sources.as_mut().unwrap().entries;
+    entries[0].name.clone_from(&spec.recipe);
+    for (object_id, name) in [
+        (2, "demo-1-1.x86_64.rpm"),
+        (3, "demo.cpio.rsasign"),
+        (4, "demo.cpio.rsasign.sig"),
+    ] {
+        inputs.objects.push(object(object_id));
+        entries.push(v1::Source {
+            object_id,
+            name: name.into(),
+            ..Default::default()
+        });
+    }
+    (spec, profile)
+}
+
+#[test]
+fn pesign_repackage_admits_only_paired_pinned_signing_sources() {
+    let (mut spec, profile) = pesign_repackage_spec();
+    let validate_spec =
+        |spec: &v1::BuildSpec| validate(&start(spec.encode_to_vec()), RUN, &profile, 32);
+    assert!(validate_spec(&spec).is_ok());
+    for bad in [
+        "different.cpio.rsasign.sig",
+        "_service:input:demo.cpio.rsasign.sig",
+        "demo.p12",
+        "unexpected.spec",
+    ] {
+        let mut bad_spec = spec.clone();
+        bad_spec
+            .inputs
+            .as_mut()
+            .unwrap()
+            .sources
+            .as_mut()
+            .unwrap()
+            .entries[3]
+            .name = bad.into();
+        assert!(validate_spec(&bad_spec).is_err(), "accepted {bad}");
+    }
+    spec.required_features.push(PESIGN_HANDOFF_FEATURE.into());
+    assert!(validate_spec(&spec).is_err());
 }
 
 #[test]

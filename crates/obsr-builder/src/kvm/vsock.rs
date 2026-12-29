@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 
 use super::qemu::BootStage;
 use crate::{
-    core::{SUPPORTED_FEATURES, ValidatedSpec},
+    core::{BASE_FEATURES, SUPPORTED_FEATURES, ValidatedSpec},
     driver::envelope,
     local::{LocalMode, LocalStart},
 };
@@ -89,12 +89,16 @@ pub(crate) fn guest_connect(mut auth: File) -> Result<GuestConnection> {
             .finalize()
             .into_bytes()
             .to_vec(),
-        supported_features: SUPPORTED_FEATURES
-            .iter()
-            .copied()
-            .chain(local.map(|_| LOCAL_ROOT_FEATURE))
-            .map(str::to_owned)
-            .collect(),
+        supported_features: if local.is_some() {
+            BASE_FEATURES
+        } else {
+            SUPPORTED_FEATURES
+        }
+        .iter()
+        .copied()
+        .chain(local.map(|_| LOCAL_ROOT_FEATURE))
+        .map(str::to_owned)
+        .collect(),
         architecture: std::env::consts::ARCH.into(),
     };
     let mut encoded = Vec::new();
@@ -239,6 +243,21 @@ impl Boot<'_> {
             Self::Local { start, .. } => Some(start.mode),
         }
     }
+
+    fn require_features(&self, features: &[String]) -> Result<()> {
+        let has_feature = |name: &str| features.iter().any(|feature| feature == name);
+        ensure!(
+            match self {
+                Self::Service(spec) => spec.spec().required_features.iter().all(|f| has_feature(f)),
+                Self::Local { .. } => {
+                    has_feature(LOCAL_ROOT_FEATURE)
+                        && BASE_FEATURES.iter().copied().all(has_feature)
+                }
+            },
+            "guest does not support the required builder features"
+        );
+        Ok(())
+    }
 }
 
 impl Listeners {
@@ -320,22 +339,7 @@ impl Listeners {
             capabilities.architecture == architecture,
             "guest architecture mismatch"
         );
-        let has_feature = |name: &str| {
-            capabilities
-                .supported_features
-                .iter()
-                .any(|feature| feature == name)
-        };
-        ensure!(
-            match &session {
-                Boot::Service(spec) => spec.spec().required_features.iter().all(|f| has_feature(f)),
-                Boot::Local { .. } => {
-                    has_feature(LOCAL_ROOT_FEATURE)
-                        && SUPPORTED_FEATURES.iter().copied().all(has_feature)
-                }
-            },
-            "guest does not support the required builder features"
-        );
+        session.require_features(&capabilities.supported_features)?;
         if let Boot::Local { start, .. } = session {
             stage.set(BootStage::Start);
             encoded.clear();
@@ -712,9 +716,15 @@ impl Frame {
 mod tests {
     use std::os::unix::net::UnixStream;
 
-    use obsr_proto::builder::v1::{Accepted, Finished, Heartbeat, Log};
+    use obsr_proto::builder::v1::{Accepted, BuildSpec, Finished, Heartbeat, Log};
+    use prost::Message as _;
 
     use super::*;
+    use crate::core::{
+        PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE,
+        tests::{RUN, pesign_repackage_spec, project_material_spec, start},
+        validate,
+    };
 
     #[test]
     fn local_mode_is_explicit_and_unambiguous() -> Result<()> {
@@ -740,6 +750,34 @@ mod tests {
         check_handshake(&hello, "run")?;
         hello.minor = PROTOCOL_MINOR.wrapping_add(1);
         assert!(check_handshake(&hello, "run").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_guest_can_run_baseline_rpm_but_neither_pesign_stage() -> Result<()> {
+        let (mut handoff, profile) = project_material_spec(&["_projectcert.crt"]);
+        let old_guest = ["input-v1".to_owned()];
+        let validate_spec =
+            |spec: &BuildSpec| validate(&start(spec.encode_to_vec()), RUN, &profile, 32);
+        let baseline = validate_spec(&handoff)?;
+        Boot::Service(&baseline).require_features(&old_guest)?;
+
+        handoff
+            .required_features
+            .push(PESIGN_HANDOFF_FEATURE.into());
+        let (repackage, _) = pesign_repackage_spec();
+        for (spec, required, other) in [
+            (handoff, PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE),
+            (repackage, PESIGN_REPACKAGE_FEATURE, PESIGN_HANDOFF_FEATURE),
+        ] {
+            let spec = validate_spec(&spec)?;
+            let boot = Boot::Service(&spec);
+            assert!(boot.require_features(&old_guest).is_err());
+            let mut advertised = vec![old_guest[0].clone(), other.into()];
+            assert!(boot.require_features(&advertised).is_err());
+            advertised[1] = required.into();
+            boot.require_features(&advertised)?;
+        }
         Ok(())
     }
 

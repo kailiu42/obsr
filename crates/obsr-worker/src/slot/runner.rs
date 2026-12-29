@@ -494,6 +494,7 @@ impl Job {
                     runtime: self.runtime.clone(),
                     root: self.root.clone(),
                     info,
+                    mode: *mode,
                     inputs,
                     identity: ServerIdentity {
                         job_id: self.id,
@@ -509,7 +510,11 @@ impl Job {
             )
             .await);
         }
-        if self.shadow.is_some() && !inputs.sources.is_empty() {
+        if self.shadow.is_some()
+            && !plan.mode.is_followup()
+            && !inputs.recipe.needs_project_certificate
+            && !inputs.sources.is_empty()
+        {
             let prepared = Arc::new((info, inputs));
             if let (Some(profile), Some(cgroups)) =
                 (&self.runtime.native_kvm, &self.runtime.cgroups)
@@ -726,19 +731,23 @@ impl Job {
                 Err(error) => return Err(PrepareError::input(&error)),
             }
         };
+        let native_followup = plan.mode.is_followup() && self.execution == Execution::NativeKvm;
         if plan.mode.is_followup() || prepared.recipe.needs_project_certificate {
             let certificate = self.project_certificate(plan.mode).await?;
             if plan.mode.is_followup() {
                 executor::pesign::check_certificate(
                     &self.root.join(inputs::SOURCES).join(plan.name),
                     &certificate,
+                    native_followup,
                 )
                 .await
                 .map_err(|error| {
                     PrepareError::new("pesign_certificate", error.0, Some(JobOutcome::Failed))
                 })?;
             }
-            prepared.project_certificate = Some(certificate);
+            if !native_followup {
+                prepared.project_certificate = Some(certificate);
+            }
         }
         if prepared.recipe.needs_project_public_key {
             prepared.project_public_key = Some(self.project_public_key(plan.mode).await?);
