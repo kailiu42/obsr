@@ -1,5 +1,6 @@
 //! Build scheduling entry point (RFC-0001 §7; OBSR-19).
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -30,6 +31,7 @@ use super::{Component, serve_management_with_status};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+const SITE_JOB_TIMEOUT_ENV: &str = "OBSR_SCHEDULER_SITE_JOB_TIMEOUT_SECS";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -42,10 +44,26 @@ pub struct Args {
     /// Read the storage service token from this file instead of the projected token path.
     #[arg(long, value_name = "PATH")]
     storage_token_file: Option<PathBuf>,
+    /// Bounded SCC stall warning threshold. Match the site's worker build.timeout.
+    /// Defaults to OBSR_SCHEDULER_SITE_JOB_TIMEOUT_SECS, then 86400 (the worker default).
+    #[arg(long, value_name = "SECONDS")]
+    site_job_timeout_secs: Option<NonZeroU64>,
 }
 
 pub async fn run(args: Args) -> Result<()> {
     let started_at = super::started_at();
+    let site_job_timeout = match args.site_job_timeout_secs {
+        Some(timeout) => Some(timeout),
+        None => std::env::var_os(SITE_JOB_TIMEOUT_ENV)
+            .map(|value| {
+                value
+                    .to_str()
+                    .context("site job timeout must contain a positive integer")?
+                    .parse()
+                    .with_context(|| format!("{SITE_JOB_TIMEOUT_ENV} must be a positive integer"))
+            })
+            .transpose()?,
+    };
     let config = load::<SchedulerConfig>(&LoadOptions {
         file: args.config.map_or(FileSource::Default, FileSource::Path),
         ..LoadOptions::default()
@@ -124,6 +142,10 @@ pub async fn run(args: Args) -> Result<()> {
             biased;
             () = shutdown.cancelled() => return Ok(()),
             result = prepare => result?,
+        };
+        let scheduler = match site_job_timeout {
+            Some(timeout) => scheduler.with_scc_job_timeout(timeout),
+            None => scheduler,
         };
         let status = scheduler.status();
         let _ = queue_status.set(status.clone());

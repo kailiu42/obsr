@@ -88,6 +88,7 @@ pub struct Checked {
     pub created: usize,
     pub(crate) scc_recheck: bool,
     pub(crate) scc_held: usize,
+    pub(crate) scc_stall_due: Option<Duration>,
 }
 
 pub struct Checker {
@@ -97,6 +98,7 @@ pub struct Checker {
     metadata: Metadata,
     durations: Cache<DurationKey, u64>,
     sizing: SizingParams,
+    scc_job_timeout: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -606,7 +608,13 @@ impl Checker {
                 .time_to_live(DURATION_CACHE_TTL)
                 .build(),
             sizing: SizingParams::default(),
+            scc_job_timeout: crate::runtime::DEFAULT_SCC_JOB_TIMEOUT,
         }
+    }
+
+    pub(crate) fn with_scc_job_timeout(mut self, timeout: Duration) -> Self {
+        self.scc_job_timeout = timeout;
+        self
     }
 
     async fn pending_durations(
@@ -736,6 +744,7 @@ impl Checker {
             created: 0,
             scc_recheck: false,
             scc_held: 0,
+            scc_stall_due: None,
         })
     }
     pub async fn check(
@@ -1637,6 +1646,7 @@ impl Checker {
         for reason in scc_reasons {
             metrics::counter!("scc_jobs_total", "reason" => reason).increment(1);
         }
+        let scc_stall_due = scc.scc_stall_due;
         let (scc_recheck, scc_held) = scc.finish(self, epoch, &prepared.target, promotion).await?;
         for work in imports.work.into_values() {
             work.execute(&self.pool, &self.storage, epoch).await?;
@@ -1655,6 +1665,7 @@ impl Checker {
             created,
             scc_recheck,
             scc_held,
+            scc_stall_due,
         })
     }
 }
