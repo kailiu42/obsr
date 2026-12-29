@@ -447,8 +447,7 @@ body {
 }
 
 .search-controls,
-.search-categories,
-.search-pagination {
+.search-categories {
   display: flex;
   align-items: center;
   gap: 0.5rem;
@@ -484,8 +483,7 @@ body {
   font-weight: 700;
 }
 
-.search-status,
-.search-pagination {
+.search-status {
   margin-block: 1rem;
 }
 

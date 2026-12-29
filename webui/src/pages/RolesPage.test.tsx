@@ -6,6 +6,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -63,6 +64,51 @@ async function addUser(user: ReturnType<typeof userEvent.setup>, name: string) {
   await user.type(screen.getByRole("combobox", { name: /User login/ }), name);
   await user.click(screen.getByRole("button", { name: "Add role" }));
 }
+
+test("paginates users and groups together and removes only the selected later-page binding", async () => {
+  const bindings: Schema["RoleBindings"] = {
+    users: Array.from({ length: 49 }, (_, index) => ({
+      login: `member-${index + 1}`,
+      role: "maintainer",
+    })),
+    groups: [
+      { title: "first-team", role: "reader" },
+      { title: "second-team", role: "reader" },
+      { title: "third-team", role: "reader" },
+    ],
+  };
+  const requests: Schema["RoleBindings"][] = [];
+  server.use(
+    http.get(rolesPath, () =>
+      HttpResponse.json(bindings, { headers: { ETag: '"v1"' } }),
+    ),
+    http.put(rolesPath, async ({ request }) => {
+      const body = (await request.json()) as Schema["RoleBindings"];
+      requests.push(body);
+      return HttpResponse.json(body, { headers: { ETag: '"v2"' } });
+    }),
+  );
+  const { user } = open();
+  await user.click(await screen.findByRole("button", { name: "Edit roles" }));
+  expect(screen.getByRole("rowheader", { name: "member-49" })).toBeVisible();
+  expect(screen.getByRole("rowheader", { name: "first-team" })).toBeVisible();
+  expect(screen.queryByRole("rowheader", { name: "second-team" })).toBeNull();
+  const pager = within(
+    screen.getByRole("navigation", { name: "Users & Roles pagination" }),
+  );
+  await user.click(pager.getByRole("button", { name: "Next" }));
+  await user.click(
+    screen.getByRole("button", {
+      name: "Remove Reader from group second-team",
+    }),
+  );
+  await user.click(screen.getByRole("button", { name: "Save roles" }));
+  await waitFor(() =>
+    expect(requests).toEqual([
+      { ...bindings, groups: bindings.groups.toSpliced(1, 1) },
+    ]),
+  );
+});
 
 test("drops stale role suggestions while typing and when switching principal kind", async () => {
   const requests: Record<string, string>[] = [];

@@ -372,3 +372,49 @@ test("does not ask for either snapshot for a signed-in non-admin", async () => {
   expect(getPools).not.toHaveBeenCalled();
   expect(getStatistics).not.toHaveBeenCalled();
 });
+
+test("changing the statistics window resets the page of merged pools", async () => {
+  const names = Array.from(
+    { length: 51 },
+    (_, index) => `pool-${String(index + 1).padStart(2, "0")}`,
+  );
+  server.use(
+    http.get(poolPath, () =>
+      HttpResponse.json({
+        pools: names.map((pool) => ({ ...emptyPool, pool })),
+      }),
+    ),
+    http.get(statisticsPath, ({ request }) => {
+      const pools =
+        new URL(request.url).searchParams.get("days") === "30"
+          ? [
+              {
+                pool: "pool-01",
+                latest_observed_mode: "shadow",
+                modes: [shadow],
+              },
+            ]
+          : [];
+      return HttpResponse.json({ ...statisticsSnapshot, pools });
+    }),
+  );
+  const user = userEvent.setup();
+  start();
+  const pages = within(
+    await screen.findByRole("navigation", { name: "Pools pagination" }),
+  );
+
+  await user.click(pages.getByRole("button", { name: "Next" }));
+  expect(screen.getByRole("region", { name: "Pool pool-51" })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Pool pool-01" })).toBeNull();
+
+  await user.selectOptions(screen.getByLabelText("Statistics window"), "30");
+  const first = within(screen.getByRole("region", { name: "Pool pool-01" }));
+  expect(
+    await first.findByRole("table", { name: "shadow rollout metrics" }),
+  ).toBeVisible();
+  expect(
+    first.getByRole("table", { name: "Capacity and in-flight jobs" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Pool pool-51" })).toBeNull();
+});

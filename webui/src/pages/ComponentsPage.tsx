@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import { useId } from "react";
+import { useId, useMemo } from "react";
 import type { Schema } from "../api/client";
 import { componentsOptions } from "../api/queries/instance";
 import { ArchitectureReadiness } from "../components/ArchitectureReadiness";
+import { Pagination } from "../components/Pagination";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import {
@@ -12,6 +13,7 @@ import {
   TableHead,
   TableHeader,
 } from "../components/ui/table";
+import { useClientPagination } from "../pagination/usePagination";
 
 declare const __OBSR_VERSION__: string;
 declare const __OBSR_GIT_COMMIT__: string;
@@ -54,6 +56,11 @@ export function ComponentsPage() {
   const captionId = useId();
   const query = useQuery(componentsOptions());
   const data = query.data;
+  const components = useMemo(
+    () => [undefined, ...(data?.snapshot.components ?? [])],
+    [data],
+  );
+  const { items, pagination } = useClientPagination(components);
   return (
     <div className="tw:grid tw:min-w-0 tw:grid-cols-1 tw:gap-4">
       <div className="tw:flex tw:flex-wrap tw:items-center tw:justify-between tw:gap-3">
@@ -122,16 +129,20 @@ export function ComponentsPage() {
             </tr>
           </TableHeader>
           <TableBody>
-            <ComponentRow />
-            {data?.snapshot.components.map((component) => (
-              <ComponentRow
-                key={`${component.role}:${component.id}${component.role === "worker" ? `:${data.revision}` : ""}`}
-                component={component}
-              />
-            ))}
+            {items.map((component) =>
+              component ? (
+                <ComponentRow
+                  key={`${component.role}:${component.id}${component.role === "worker" ? `:${data?.revision}` : ""}`}
+                  component={component}
+                />
+              ) : (
+                <ComponentRow key="browser" />
+              ),
+            )}
           </TableBody>
         </table>
       </div>
+      <Pagination {...pagination} label="Components" />
       {(data || query.isError) && (
         <ArchitectureReadiness
           architectureReadiness={data?.snapshot.architecture_readiness}

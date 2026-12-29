@@ -28,7 +28,13 @@ import {
 } from "../../api/queries/yoctoPlans";
 import { useSession } from "../../auth";
 import { useYoctoBuildStream } from "../../build/useYoctoBuildStream";
+import { Pagination } from "../../components/Pagination";
 import { Button, buttonVariants } from "../../components/ui/button";
+import { pageSizes } from "../../pagination/pageSizePreference";
+import {
+  useClientPagination,
+  useCursorPagination,
+} from "../../pagination/usePagination";
 import { kirkstoneAdvisory } from "../project/yoctoRelease";
 
 const targetsRoute = "/projects/$project/yocto-builds";
@@ -216,6 +222,10 @@ function Targets({
     },
   });
   const accessError = query.error;
+  const targets = useClientPagination(
+    query.data ?? [],
+    JSON.stringify([project, sessionKey]),
+  );
   useEffect(() => {
     if (!denial && accessError && isYoctoAccessError(accessError))
       deny(accessError);
@@ -259,7 +269,7 @@ function Targets({
             <p role="alert">{problemMessage(mutation.error)}</p>
           )}
           <ul className="tw:divide-y tw:rounded-md tw:border">
-            {query.data.map((target) => {
+            {targets.items.map((target) => {
               const request = requests.find((item) => sameTarget(item, target));
               return (
                 <li
@@ -287,6 +297,7 @@ function Targets({
               );
             })}
           </ul>
+          <Pagination {...targets.pagination} label="Build targets" />
         </>
       )}
     </div>
@@ -448,6 +459,9 @@ function PlanSummary({
 }) {
   const { context } = plan;
   const cache = snapshot?.cache;
+  const layers = useClientPagination(context.layers);
+  const roots = useClientPagination(plan.root_groups);
+  const waves = useClientPagination(plan.waves);
   const jobs = useMemo(
     () =>
       new Map(
@@ -488,13 +502,22 @@ function PlanSummary({
           <dd>Revision {context.config_rev}</dd>
         </dl>
         <h4 className="tw:font-semibold">Layers in plan order</h4>
-        <ol className="tw:list-decimal tw:space-y-1 tw:pl-6">
-          {context.layers.map((layer, index) => (
-            <li key={`${index}:${layer.project}`} className="tw:break-all">
+        <ol
+          className="tw:list-decimal tw:space-y-1 tw:pl-6"
+          start={(layers.page - 1) * layers.pageSize + 1}
+        >
+          {layers.items.map((layer) => (
+            <li
+              key={JSON.stringify([layer.project, layer.commit])}
+              className="tw:break-all"
+            >
               {layer.project} <code className="tw:text-sm">{layer.commit}</code>
             </li>
           ))}
         </ol>
+        {context.layers.length > pageSizes[0] && (
+          <Pagination {...layers.pagination} label="Plan layers" />
+        )}
         {plan.status_counts && (
           <p>
             Unit status:{" "}
@@ -507,7 +530,7 @@ function PlanSummary({
           <div className="tw:space-y-1">
             <h4 className="tw:font-semibold">Root causes</h4>
             <ul className="tw:list-disc tw:pl-6">
-              {plan.root_groups.map(({ root_unit, origin, affected }) => (
+              {roots.items.map(({ root_unit, origin, affected }) => (
                 <li
                   className="tw:break-words"
                   key={JSON.stringify([root_unit, origin])}
@@ -517,6 +540,9 @@ function PlanSummary({
                 </li>
               ))}
             </ul>
+            {plan.root_groups.length > pageSizes[0] && (
+              <Pagination {...roots.pagination} label="Root causes" />
+            )}
           </div>
         )}
       </section>
@@ -536,7 +562,7 @@ function PlanSummary({
             : "unknown (no cache samples available)"}
         </p>
         {plan.waves.length === 0 && <p>No build waves reported.</p>}
-        {plan.waves.map((wave) => (
+        {waves.items.map((wave) => (
           <div
             key={wave.plan_id}
             className="tw:space-y-1 tw:rounded-md tw:border tw:p-3"
@@ -556,25 +582,47 @@ function PlanSummary({
                   : "Some or all job records were pruned."}
               </p>
             )}
-            <ul className="tw:list-disc tw:pl-5 tw:text-sm">
-              {wave.jobs.map((job) => {
-                const live =
-                  wave.plan_id === snapshot?.plan_id
-                    ? jobs.get(`${job.job_id}:${job.attempt}`)
-                    : undefined;
-                return (
-                  <li key={`${job.job_id}:${job.attempt}`}>
-                    Job {job.job_id}, attempt {job.attempt}: {job.mode}
-                    {job.mode_reason && ` (${job.mode_reason})`} ·{" "}
-                    {live?.state ?? job.state}
-                    {live?.cancel_requested && " · Cancellation requested"}
-                  </li>
-                );
-              })}
-            </ul>
+            <WaveJobs
+              wave={wave}
+              liveJobs={wave.plan_id === snapshot?.plan_id ? jobs : undefined}
+            />
           </div>
         ))}
+        {plan.waves.length > pageSizes[0] && (
+          <Pagination {...waves.pagination} label="Build waves" />
+        )}
       </section>
+    </>
+  );
+}
+
+function WaveJobs({
+  wave,
+  liveJobs,
+}: {
+  wave: Schema["YoctoPlanDetail"]["waves"][number];
+  liveJobs?: ReadonlyMap<string, Jobs[number]>;
+}) {
+  const { items, pagination } = useClientPagination(wave.jobs);
+  return (
+    <>
+      <ul className="tw:list-disc tw:pl-5 tw:text-sm">
+        {items.map((job) => {
+          const key = `${job.job_id}:${job.attempt}`;
+          const live = liveJobs?.get(key);
+          return (
+            <li key={key}>
+              Job {job.job_id}, attempt {job.attempt}: {job.mode}
+              {job.mode_reason && ` (${job.mode_reason})`} ·{" "}
+              {live?.state ?? job.state}
+              {live?.cancel_requested && " · Cancellation requested"}
+            </li>
+          );
+        })}
+      </ul>
+      {wave.jobs.length > pageSizes[0] && (
+        <Pagination {...pagination} label={`Wave ${wave.plan_id} jobs`} />
+      )}
     </>
   );
 }
@@ -675,13 +723,22 @@ function InstalledPlan({
 }) {
   const client = useQueryClient();
   const [all, setAll] = useState(false);
-  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
+  const { cursor, pageSize, getPagination } = useCursorPagination(
+    JSON.stringify([
+      target.project,
+      target.repository,
+      target.arch,
+      sessionKey,
+      planId,
+      all,
+    ]),
+  );
   const [confirm, setConfirm] = useState<UnitAction>();
   const [accepted, setAccepted] = useState<PendingControl[]>([]);
   const id = useId();
   const details = useQuery(yoctoPlanOptions(target, sessionKey, planId));
   const units = useQuery({
-    ...yoctoUnitsOptions(target, sessionKey, planId, cursors.at(-1)),
+    ...yoctoUnitsOptions(target, sessionKey, planId, cursor, pageSize),
     enabled: details.isSuccess && !details.data.failure,
   });
   const jobs = snapshot?.jobs;
@@ -790,7 +847,8 @@ function InstalledPlan({
     return () => window.clearInterval(timer);
   }, [pending, readError, refresh]);
 
-  if (readError) return <p role="alert">{problemMessage(readError)}</p>;
+  if (details.error || isYoctoAccessError(units.error))
+    return <p role="alert">{problemMessage(readError)}</p>;
   if (!details.data) return <p role="status">Loading installed plan…</p>;
   const rows = all
     ? units.data?.units
@@ -847,7 +905,18 @@ function InstalledPlan({
                 : "Waiting for a build update."}
             </p>
           )}
-          {!rows ? (
+          {units.isError ? (
+            <div className="core-toolbar">
+              <p role="alert">{problemMessage(units.error)}</p>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void units.refetch()}
+              >
+                Retry units
+              </Button>
+            </div>
+          ) : !rows ? (
             <p role="status">Loading units…</p>
           ) : rows.length === 0 ? (
             <p role="status">
@@ -953,25 +1022,13 @@ function InstalledPlan({
               </table>
             </div>
           )}
-          <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-2">
-            <Button
-              variant="outline"
-              disabled={cursors.length === 1}
-              onClick={() => setCursors(cursors.slice(0, -1))}
-            >
-              Previous page
-            </Button>
-            <span role="status">Page {cursors.length}</span>
-            <Button
-              variant="outline"
-              disabled={units.data?.next_cursor == null}
-              onClick={() =>
-                setCursors([...cursors, units.data?.next_cursor ?? undefined])
-              }
-            >
-              Next page
-            </Button>
-          </div>
+          <Pagination
+            {...getPagination(
+              units.isError ? undefined : units.data?.units.length,
+              units.isError ? undefined : units.data?.next_cursor,
+            )}
+            label="Build units"
+          />
           {confirm &&
             confirmAllowed &&
             currentConfirmation &&

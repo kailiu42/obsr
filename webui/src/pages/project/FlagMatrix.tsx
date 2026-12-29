@@ -10,6 +10,7 @@ import {
   useReplacePackageFlags,
 } from "../../api/queries/assignments";
 import { AssignmentEditor } from "../../components/AssignmentEditor";
+import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
 import {
   TableBody,
@@ -19,6 +20,7 @@ import {
   TableHeader,
   TableRow,
 } from "../../components/ui/table";
+import { useClientPagination } from "../../pagination/usePagination";
 import { flagCells, type FlagChoice, setFlagRule } from "./flagRules";
 
 const columns = [
@@ -102,10 +104,14 @@ function FlagTables({
     otherTargets.add(key);
   }
 
-  function table(scopes: Scope[], byTarget: boolean) {
-    const caption = byTarget
-      ? `${level} build flag overrides by target`
-      : `${level} build flag overrides by scope`;
+  const exactPage = useClientPagination(exact);
+  const widePage = useClientPagination(wide);
+
+  const targetCaption = `${level} build flag overrides by target`;
+  const scopeCaption = `${level} build flag overrides by scope`;
+
+  function table(scopes: readonly Scope[], byTarget: boolean) {
+    const caption = byTarget ? targetCaption : scopeCaption;
     return (
       <div
         className="tw:max-w-full tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
@@ -152,7 +158,7 @@ function FlagTables({
                     const inheritLabel = configured
                       ? `Inherit (${labels[inherited].toLowerCase()})`
                       : labels.inherit;
-                    const effectiveId = `${helpId}-${index}-${kind}`;
+                    const effectiveId = `${helpId}-${byTarget}-${index}-${kind}`;
                     return (
                       <TableCell key={kind} className="tw:px-3">
                         {update ? (
@@ -229,13 +235,19 @@ function FlagTables({
           : settings.maintenanceRelease &&
             " Changing the first or last exact Build rule may add rules to keep other targets unchanged."}
       </p>
-      {exact.length > 0 && table(exact, true)}
+      {exact.length > 0 && (
+        <>
+          {table(exactPage.items, true)}
+          <Pagination {...exactPage.pagination} label={targetCaption} />
+        </>
+      )}
       {targets.size === 0 && (
         <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
           No build targets are configured. You can still set rules by scope.
         </p>
       )}
-      {table(wide, false)}
+      {table(widePage.items, false)}
+      <Pagination {...widePage.pagination} label={scopeCaption} />
     </>
   );
 }

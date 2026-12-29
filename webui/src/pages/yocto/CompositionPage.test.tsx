@@ -106,7 +106,7 @@ test("follows the server cursor through a filtered-empty page and keeps variants
     "Zulu zulu-commit",
     "Alpha alpha-commit",
   ]);
-  const next = screen.getByRole("button", { name: "Next page" });
+  const next = screen.getByRole("button", { name: "Next" });
   expect(next).toBeEnabled();
   await user.click(next);
   const table = within(
@@ -118,7 +118,7 @@ test("follows the server cursor through a filtered-empty page and keeps variants
     expect(decodeURIComponent(href ?? "")).toBe(`${targetUrl}/units/${name}`);
   }
   expect(cursors).toEqual([null, "next&safe"]);
-  await user.click(screen.getByRole("button", { name: "Previous page" }));
+  await user.click(screen.getByRole("button", { name: "Previous" }));
   await user.click(screen.getByRole("checkbox", { name: "Show all units" }));
   expect(await screen.findByRole("link", { name: "hello:sdk" })).toBeVisible();
 });
@@ -205,7 +205,7 @@ test("fences units read through an old cursor and hides cached units after acces
   const { user } = browse();
   try {
     await screen.findByRole("link", { name: "generation-4:target" });
-    await user.click(screen.getByRole("button", { name: "Next page" }));
+    await user.click(screen.getByRole("button", { name: "Next" }));
     await waitFor(() => expect(fenceStarted).toHaveBeenCalled());
     expect(
       screen.queryByRole("link", { name: "generation-5:wrong-page" }),
@@ -224,9 +224,7 @@ test("fences units read through an old cursor and hides cached units after acces
     expect(
       screen.queryByRole("link", { name: /^generation-(4|5:wrong-page)/ }),
     ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Previous page" }),
-    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Previous" })).toBeDisabled();
 
     forbidden = true;
     await act(() =>
@@ -293,6 +291,7 @@ test.each([
       sessionKey,
       4,
       undefined,
+      50,
     );
     if (!chooser) {
       keepCached.push(

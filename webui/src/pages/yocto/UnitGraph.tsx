@@ -3,7 +3,10 @@ import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { api, unwrap, type Schema } from "../../api/client";
 import { problemMessage } from "../../api/problemMessage";
+import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
+import { pageSizes } from "../../pagination/pageSizePreference";
+import { useClientPagination } from "../../pagination/usePagination";
 
 const graphPath =
   "/ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/graph";
@@ -56,6 +59,32 @@ function mergeUnitGraphs(graphs: Iterable<Schema["YoctoGraph"]>) {
   return { nodes, truncated };
 }
 
+function KnownDependencies({
+  target,
+  node,
+  dependencies,
+}: {
+  target: Target;
+  node: string;
+  dependencies: ReadonlySet<string>;
+}) {
+  const { items, pagination } = useClientPagination(Array.from(dependencies));
+  return (
+    <>
+      <ul>
+        {items.map((dependency) => (
+          <li key={dependency}>
+            <UnitLink target={target} unit={dependency} />
+          </li>
+        ))}
+      </ul>
+      {dependencies.size > pageSizes[0] && (
+        <Pagination {...pagination} label={`Dependencies of ${node}`} />
+      )}
+    </>
+  );
+}
+
 export function UnitGraph({ target, unit, scope, read }: Props) {
   const [expansions, setExpansions] = useState<Expansion[]>([
     { unit, direction: "both" },
@@ -88,6 +117,7 @@ export function UnitGraph({ target, unit, scope, read }: Props) {
   const { nodes, truncated } = mergeUnitGraphs(
     results.flatMap((result) => (result.isSuccess ? [result.data] : [])),
   );
+  const graph = useClientPagination(Array.from(nodes), JSON.stringify(scope));
   const byUnit = new Map<
     string,
     Map<Direction, (typeof results)[number] | undefined>
@@ -139,7 +169,7 @@ export function UnitGraph({ target, unit, scope, read }: Props) {
               </tr>
             </thead>
             <tbody>
-              {Array.from(nodes, ([node, dependencies]) => (
+              {graph.items.map(([node, dependencies]) => (
                 <tr key={node}>
                   <th scope="row">
                     {node === unit ? (
@@ -152,13 +182,11 @@ export function UnitGraph({ target, unit, scope, read }: Props) {
                     {dependencies.size === 0 ? (
                       "None shown"
                     ) : (
-                      <ul>
-                        {Array.from(dependencies, (dependency) => (
-                          <li key={dependency}>
-                            <UnitLink target={target} unit={dependency} />
-                          </li>
-                        ))}
-                      </ul>
+                      <KnownDependencies
+                        target={target}
+                        node={node}
+                        dependencies={dependencies}
+                      />
                     )}
                   </td>
                   <td>
@@ -209,6 +237,9 @@ export function UnitGraph({ target, unit, scope, read }: Props) {
             </tbody>
           </table>
         </div>
+      )}
+      {nodes.size > 0 && (
+        <Pagination {...graph.pagination} label="Dependency graph units" />
       )}
     </section>
   );

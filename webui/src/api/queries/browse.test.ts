@@ -4,7 +4,7 @@ import { files } from "../../test/fixtures/p1";
 import { server } from "../../test/server";
 import { queryClient, type Schema } from "../client";
 import { filesOptions } from "./packages";
-import { projectsOptions } from "./projects";
+import { projectPageOptions } from "./projects";
 
 test("historical files never replace the package's latest committed source in the cache", async () => {
   server.use(
@@ -32,33 +32,38 @@ test("historical files never replace the package's latest committed source in th
   );
 });
 
-test("a project cursor is opaque and scoped to the current query and visibility", async () => {
+test("project pages preserve opaque cursors and cache visibility, search and page size separately", async () => {
   server.use(
     http.get("/ui-api/v1/projects", ({ request }) => {
       const params = new URL(request.url).searchParams;
       const q = params.get("q");
       const all = params.get("all") === "true";
       const next = params.get("cursor") === "home:alice+tools";
-      const name = next ? "home:bob" : "home:alice+tools";
+      const name = next
+        ? `home:bob-${params.get("limit")}`
+        : "home:alice+tools";
       return HttpResponse.json({
         items: all && q === "home:" ? [{ name, title: "" }] : [],
         next_cursor: all && q === "home:" && !next ? name : null,
       } satisfies Schema["ProjectPage"]);
     }),
   );
-  const limited = await queryClient.ensureInfiniteQueryData(
-    projectsOptions("home:"),
+  const limited = await queryClient.ensureQueryData(
+    projectPageOptions("home:", false, 25),
   );
-  expect(limited.pages[0]?.items).toEqual([]);
-  const all = await queryClient.fetchInfiniteQuery({
-    ...projectsOptions("home:", true),
-    pages: 2,
-  });
-  expect(
-    all.pages.flatMap((page) => page.items.map((item) => item.name)),
-  ).toEqual(["home:alice+tools", "home:bob"]);
-  const other = await queryClient.ensureInfiniteQueryData(
-    projectsOptions("base", true),
+  expect(limited.items).toEqual([]);
+  const first = await queryClient.ensureQueryData(
+    projectPageOptions("home:", true, 25),
   );
-  expect(other.pages[0]?.items).toEqual([]);
+  expect(first.items.map(({ name }) => name)).toEqual(["home:alice+tools"]);
+  for (const limit of [25, 50]) {
+    const next = await queryClient.ensureQueryData(
+      projectPageOptions("home:", true, limit, first.next_cursor!),
+    );
+    expect(next.items.map(({ name }) => name)).toEqual([`home:bob-${limit}`]);
+  }
+  const other = await queryClient.ensureQueryData(
+    projectPageOptions("base", true, 25),
+  );
+  expect(other.items).toEqual([]);
 });

@@ -1,7 +1,10 @@
 import { Link } from "@tanstack/react-router";
 import type { ComponentProps, ReactNode } from "react";
 import type { Schema } from "../api/client";
+import { Pagination } from "../components/Pagination";
 import { Badge } from "../components/ui/badge";
+import { pageSizes } from "../pagination/pageSizePreference";
+import { useClientPagination } from "../pagination/usePagination";
 import { BuildControls } from "./BuildControls";
 import { BuildLogBadge, BuildTargetBadge } from "./BuildStatusBadge";
 import {
@@ -110,6 +113,11 @@ function ResultsPanel({
     rowKey: string,
   ) => ReactNode;
 }) {
+  const { items, page, pageSize, pagination } = useClientPagination(
+    targets ?? [],
+    JSON.stringify([project, pkg]),
+  );
+  const offset = (page - 1) * pageSize;
   return (
     <section className="core-build-results">
       <ResultsHeading title="Build Results" results={stream} />
@@ -119,7 +127,7 @@ function ResultsPanel({
             <p className="core-muted">No build targets configured.</p>
           ) : (
             <dl>
-              {targets.map((target, column) => {
+              {items.map((target, index) => {
                 const rowKey = targetDetailsKey(target);
                 return (
                   <div className="build-target" key={rowKey}>
@@ -133,7 +141,7 @@ function ResultsPanel({
                         />
                       </span>
                     </dt>
-                    <dd>{renderTarget(target, column, rowKey)}</dd>
+                    <dd>{renderTarget(target, offset + index, rowKey)}</dd>
                     <InlineBuildDetails
                       rowKey={rowKey}
                       wrap={wrapTargetDetails}
@@ -142,6 +150,9 @@ function ResultsPanel({
                 );
               })}
             </dl>
+          )}
+          {targets.length > pageSizes[0] && (
+            <Pagination {...pagination} label="Build targets" />
           )}
         </div>
       )}

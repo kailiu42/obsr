@@ -1,4 +1,6 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { Pagination } from "../../components/Pagination";
+import { useClientPagination } from "../../pagination/usePagination";
 import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { Download, File, Folder, Link2 } from "lucide-react";
 import { Fragment } from "react";
@@ -173,6 +175,10 @@ function LayerTree({
   path?: string;
 }) {
   const tree = useQuery(layerTreeOptions(project, snapshot, path));
+  const page = useClientPagination(
+    tree.data?.entries ?? [],
+    JSON.stringify([project, snapshot, path]),
+  );
   const entry =
     tree.data?.entries.length === 1 ? tree.data.entries[0] : undefined;
   return (
@@ -193,7 +199,7 @@ function LayerTree({
           )}
           <VirtualTable
             label="Layer files"
-            data={tree.data.entries}
+            data={page.items}
             minWidth="24rem"
             columns={[
               {
@@ -230,6 +236,7 @@ function LayerTree({
               },
             ]}
           />
+          <Pagination {...page.pagination} label="Layer files" />
         </>
       ) : (
         <p className="core-muted">This directory is empty.</p>

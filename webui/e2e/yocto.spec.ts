@@ -240,7 +240,10 @@ test("revision history paginates, shows comments as text, and opens historical Y
   await page.getByRole("link", { name: "Revision history" }).click();
   await expect(page.getByText(revision.comment)).toBeVisible();
   await expect(page.getByText(revision.user)).toBeVisible();
-  await page.getByRole("button", { name: "Load more" }).click();
+  await page
+    .getByRole("navigation", { name: "Revisions pagination" })
+    .getByRole("button", { name: "Next", exact: true })
+    .click();
   await page.getByRole("link", { name: "Revision 1", exact: true }).click();
   await expect(page).toHaveURL(/\/yocto\?rev=1$/u);
   await expect(editor(page)).toHaveText(kirkstone, { useInnerText: true });

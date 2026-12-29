@@ -305,8 +305,12 @@ test("Layer recipe links to visible composition builds and an inherited unit", a
   await expect(
     page.getByRole("heading", { name: "Composition builds" }),
   ).toBeVisible();
+  await expect(page.getByText("2 matches", { exact: true })).toBeVisible();
+  const compositionPagination = page.getByRole("navigation", {
+    name: "Composition builds pagination",
+  });
   await expect(
-    page.getByText("2 matches · Page 1", { exact: true }),
+    compositionPagination.getByText("Page 1", { exact: true }),
   ).toBeVisible();
   const targetLabel = `(${scope.repository} / ${scope.arch})`;
   const compositionLink = page.getByRole("link", {
@@ -320,7 +324,9 @@ test("Layer recipe links to visible composition builds and an inherited unit", a
       exact: true,
     }),
   ).toHaveAttribute("href", unitPath);
-  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await compositionPagination
+    .getByRole("button", { name: "Next", exact: true })
+    .click();
   await expect(
     page.getByRole("link", {
       name: `${otherComposition} ${targetLabel}`,
@@ -328,7 +334,7 @@ test("Layer recipe links to visible composition builds and an inherited unit", a
     }),
   ).toBeVisible();
   await expect(
-    page.getByText("2 matches · Page 2", { exact: true }),
+    compositionPagination.getByText("Page 2", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText(forbidden, { exact: true })).toHaveCount(0);
   await expect(
@@ -336,11 +342,24 @@ test("Layer recipe links to visible composition builds and an inherited unit", a
   ).toHaveCount(0);
   expect(layerCursors).toEqual([null, "visible-second"]);
   expect(accessedPrivateProject).toEqual([]);
-  await page.getByRole("button", { name: "Previous", exact: true }).click();
+  await compositionPagination
+    .getByRole("button", { name: "Previous", exact: true })
+    .click();
   await compositionLink.click();
   await expect(page).toHaveURL(targetPath);
 
   const table = page.getByRole("table", { name: "Build units" });
+  const unitPagination = page.getByRole("navigation", {
+    name: "Build units pagination",
+  });
+  const nextUnits = unitPagination.getByRole("button", {
+    name: "Next",
+    exact: true,
+  });
+  const previousUnits = unitPagination.getByRole("button", {
+    name: "Previous",
+    exact: true,
+  });
   const selected = table.getByRole("link", { name: unit, exact: true });
   const all = page.getByRole("checkbox", { name: "Show all units" });
   await expect(selected).toBeVisible();
@@ -358,7 +377,7 @@ test("Layer recipe links to visible composition builds and an inherited unit", a
   const nextUnit = firstPage && units[firstPage.end];
   if (!firstPage || !nextUnit) throw new Error("Expected a bounded first page");
   await expect(table.getByRole("row")).toHaveCount(firstPage.end + 1);
-  await page.getByRole("button", { name: "Next page", exact: true }).click();
+  await nextUnits.click();
   await expect(
     table.getByRole("link", { name: nextUnit.unit, exact: true }),
   ).toBeVisible();
@@ -372,15 +391,14 @@ test("Layer recipe links to visible composition builds and an inherited unit", a
   expect(mock.unitReads).toEqual([]);
   expect(mock.graphs).toEqual([]);
   await all.uncheck();
+  await expect(selected).toBeVisible();
+  await expect(previousUnits).toBeDisabled();
+  await nextUnits.click();
   await expect(
     page.getByText("No units with a root cause or a failure on this page."),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Next page", exact: true }),
-  ).toBeEnabled();
-  await page
-    .getByRole("button", { name: "Previous page", exact: true })
-    .click();
+  await expect(nextUnits).toBeEnabled();
+  await previousUnits.click();
   await selected.click();
   await expect(page).toHaveURL(unitPath);
   await expect(

@@ -294,6 +294,69 @@ test("saves a new repository with path defaults after resolving a duplicate name
   ]);
 });
 
+test("blocks saving an invalid off-page repository and submits the whole corrected draft", async () => {
+  signIn();
+  const repositories = Array.from({ length: 50 }, (_, index) => ({
+    name: `repo-${index + 1}`,
+    archs: [],
+    paths: [],
+  }));
+  const requests: Schema["ReplaceRepositories"][] = [];
+  server.use(
+    http.get(projectPath, () =>
+      HttpResponse.json({ ...project, repositories }),
+    ),
+    http.put(`${projectPath}/repositories`, async ({ request }) => {
+      const body = (await request.json()) as Schema["ReplaceRepositories"];
+      requests.push(body);
+      return HttpResponse.json({ ...project, ...body, meta_etag: '"v2"' });
+    }),
+  );
+  const user = open("/repositories/Factory");
+  await user.click(await screen.findByRole("button", { name: "Edit" }));
+  const row = (number: number) =>
+    within(screen.getByRole("group", { name: `Repository ${number}` }));
+  await user.click(row(50).getByRole("button", { name: "Add path" }));
+  await user.click(screen.getByRole("button", { name: "Add repository" }));
+  await user.type(
+    row(51).getByRole("textbox", { name: "Repository name" }),
+    "release",
+  );
+  const save = screen.getByRole("button", { name: "Save" });
+  await user.click(save);
+  expect(
+    screen.getByText("Repository 50, path 1: enter a project name."),
+  ).toBeVisible();
+  expect(requests).toEqual([]);
+
+  const pages = within(
+    screen.getByRole("navigation", { name: "Repository settings pagination" }),
+  );
+  await user.click(pages.getByRole("button", { name: "Previous" }));
+  await user.type(
+    row(50).getByRole("combobox", { name: "Path project" }),
+    "Base",
+  );
+  await user.type(
+    row(50).getByRole("combobox", { name: "Path repository" }),
+    "standard",
+  );
+  await user.click(save);
+  expect(await screen.findByText("Changes saved")).toBeVisible();
+  expect(requests).toEqual([
+    {
+      repositories: [
+        ...repositories.slice(0, 49),
+        {
+          ...repositories[49],
+          paths: [{ project: "Base", repository: "standard" }],
+        },
+        { name: "release", archs: [], paths: [] },
+      ],
+    },
+  ]);
+});
+
 test("a forbidden repository save refreshes edit permission and keeps the draft readable", async () => {
   signIn();
   let canEdit = true;

@@ -1,5 +1,5 @@
 import {
-  createRootRouteWithContext,
+  createRootRoute,
   createRoute,
   createRouter,
   lazyRouteComponent,
@@ -18,14 +18,10 @@ import { NewPackagePage } from "./pages/package/NewPackagePage";
 import { UploadFilesPage } from "./pages/package/UploadFilesPage";
 import {
   projectOptions,
-  projectsOptions,
+  projectPageOptions,
   packagesOptions,
 } from "./api/queries/projects";
-import {
-  packageOptions,
-  filesOptions,
-  revisionsOptions,
-} from "./api/queries/packages";
+import { packageOptions, filesOptions } from "./api/queries/packages";
 import { resultsOptions } from "./api/queries/results";
 import { binariesOptions } from "./api/queries/binaries";
 import { rolesOptions } from "./api/queries/assignments";
@@ -52,10 +48,7 @@ import {
   packageListRequest,
   validatePackageListSearch,
 } from "./pages/project/packageListSearch";
-import {
-  readPackagePageSize,
-  type PackagePageSize,
-} from "./pages/project/packagePageSizePreference";
+import { readPageSize } from "./pagination/pageSizePreference";
 import { ProjectRepositoriesPage } from "./pages/project/ProjectRepositoriesPage";
 import { ProjectMonitorPage } from "./pages/project/ProjectMonitorPage";
 import { PackageFlagsPage } from "./pages/package/PackageFlagsPage";
@@ -65,11 +58,7 @@ import { LiveBuildLogPage } from "./pages/package/LiveBuildLogPage";
 import { withTabs } from "./components/ScrollableTabs";
 import { isLayerProject } from "./pages/project/isLayerProject";
 
-type AppRouterContext = {
-  packagePagination: { unsaved?: { pathname: string; size: PackagePageSize } };
-};
-
-const rootRoute = createRootRouteWithContext<AppRouterContext>()({
+const rootRoute = createRootRoute({
   component: AppShell,
   notFoundComponent: NotFoundPage,
   errorComponent: RootErrorPage,
@@ -381,8 +370,12 @@ const routes = [
     validateSearch: (search): { all?: unknown } => ({ all: search.all }),
     loaderDeps: ({ search }) => ({ all: parseProjectListAll(search.all) }),
     loader: async ({ deps: { all } }) => {
-      await queryClient.ensureInfiniteQueryData(
-        projectsOptions("", all ?? readProjectListPreference()),
+      await queryClient.ensureQueryData(
+        projectPageOptions(
+          "",
+          all ?? readProjectListPreference(),
+          readPageSize(),
+        ),
       );
     },
   }),
@@ -391,7 +384,7 @@ const routes = [
     path: "/project/show/$project",
     component: withTabs(ProjectOverviewPage),
     validateSearch: validatePackageListSearch,
-    beforeLoad: async ({ location, params, search, context }) => {
+    beforeLoad: async ({ location, params, search }) => {
       if (Object.hasOwn(location.search, "pageSize")) {
         throw redirect({
           to: "/project/show/$project",
@@ -402,14 +395,7 @@ const routes = [
         });
       }
       const { project } = params;
-      const { unsaved } = context.packagePagination;
-      // Resolve the visit preference for each navigation, even at the same URL.
-      const request = packageListRequest(
-        search,
-        unsaved?.pathname === location.pathname
-          ? unsaved.size
-          : readPackagePageSize(),
-      );
+      const request = packageListRequest(search, readPageSize());
       const [, , , role] = await Promise.all([
         queryClient.ensureQueryData(projectOptions(project)),
         queryClient.ensureQueryData(packagesOptions(project, request)),
@@ -502,20 +488,15 @@ const routes = [
         search.orev === 0 || search.orev === "0" ? 0 : snapshotId(search.orev);
       return { rev, orev };
     },
-    loaderDeps: ({ search }) => ({ comparing: search.rev !== undefined }),
-    loader: async ({ params, deps }) => {
-      const { project, package: pkg } = params;
-      const { data, role } = await loadPackage(params);
+    loader: async ({ params }) => {
+      const { project } = params;
+      const { role } = await loadPackage(params);
       if (isLayerProject(role)) {
         throw redirect({
           to: "/projects/$project/layer/snapshots",
           params: { project },
         });
       }
-      if (data.permissions.source_access && !deps.comparing)
-        await queryClient.ensureInfiniteQueryData(
-          revisionsOptions(project, pkg),
-        );
     },
   }),
   createRoute({
@@ -707,22 +688,14 @@ const routes = [
 const routeTree = rootRoute.addChildren(routes);
 
 export function createAppRouter(history?: RouterHistory) {
-  const packagePagination: AppRouterContext["packagePagination"] = {};
-  const router = createRouter({
+  return createRouter({
     routeTree,
     history,
-    context: { packagePagination },
     notFoundMode: "root",
     pathParamsAllowedCharacters: [":"],
     defaultErrorComponent: RouteErrorPage,
     scrollRestoration: true,
   });
-  router.subscribe("onBeforeNavigate", ({ toLocation }) => {
-    if (packagePagination.unsaved?.pathname !== toLocation.pathname) {
-      delete packagePagination.unsaved;
-    }
-  });
-  return router;
 }
 declare module "@tanstack/react-router" {
   interface Register {

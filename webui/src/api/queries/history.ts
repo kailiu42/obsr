@@ -7,8 +7,9 @@ const jobsPath = "/ui-api/v1/projects/{project}/job-history";
 const buildsPath =
   "/ui-api/v1/projects/{project}/packages/{package}/build-history";
 
-export type HistorySearch = NonNullable<
-  paths[typeof jobsPath]["get"]["parameters"]["query"]
+export type HistorySearch = Omit<
+  NonNullable<paths[typeof jobsPath]["get"]["parameters"]["query"]>,
+  "limit"
 > & { mode?: "jobs" };
 
 function text(value: unknown) {
@@ -59,21 +60,23 @@ export function historyQuery(
   project: string,
   packageName: string | undefined,
   { mode, package: packageFilter, ...query }: HistorySearch,
+  limit: number,
   login?: string,
 ) {
   const pkg = packageName ?? packageFilter;
   const builds = packageName !== undefined && mode !== "jobs";
+  const page = { ...query, limit };
   return queryOptions({
-    queryKey: keys.history(project, pkg, builds, query, login),
+    queryKey: keys.history(project, pkg, builds, page, login),
     queryFn: async ({ signal }) =>
       unwrap(
         builds
           ? await api.GET(buildsPath, {
-              params: { path: { project, package: packageName }, query },
+              params: { path: { project, package: packageName }, query: page },
               signal,
             })
           : await api.GET(jobsPath, {
-              params: { path: { project }, query: { ...query, package: pkg } },
+              params: { path: { project }, query: { ...page, package: pkg } },
               signal,
             }),
       ),

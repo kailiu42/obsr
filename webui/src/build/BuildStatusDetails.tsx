@@ -11,7 +11,10 @@ import {
   type ReactNode,
 } from "react";
 import type { Schema } from "../api/client";
+import { Pagination } from "../components/Pagination";
 import { Button } from "../components/ui/button";
+import { pageSizes } from "../pagination/pageSizePreference";
+import { useClientPagination } from "../pagination/usePagination";
 import { diagnosticGroups, groupDiagnostics } from "./diagnostics";
 import { buildDiagnostic, getBuildStatus } from "./status";
 
@@ -293,29 +296,57 @@ function StatusDiagnostic({
       {groups.map(
         (items, index) =>
           items.length > 0 && (
-            <div key={index}>
-              <h4 id={`${id}-${index}`} tabIndex={-1}>
-                {diagnosticGroups[index]}
-              </h4>
-              <ul>
-                {items.map((item, index) => (
-                  <li key={index}>
-                    <span>{item}</span>{" "}
-                    <CopyDetails
-                      key={item}
-                      text={item}
-                      label={`Copy item ${index + 1}`}
-                    />
-                  </li>
-                ))}
-              </ul>
-            </div>
+            <DiagnosticGroup
+              key={index}
+              id={`${id}-${index}`}
+              label={diagnosticGroups[index]!}
+              items={items}
+            />
           ),
       )}
       <h4>Original details</h4>
       <pre>{details}</pre>
       <CopyDetails key={details} text={details} label="Copy original details" />
     </article>
+  );
+}
+
+function DiagnosticGroup({
+  id,
+  label,
+  items,
+}: {
+  id: string;
+  label: string;
+  items: string[];
+}) {
+  const {
+    items: visible,
+    page,
+    pageSize,
+    pagination,
+  } = useClientPagination(items);
+  return (
+    <div>
+      <h4 id={id} tabIndex={-1}>
+        {label}
+      </h4>
+      <ul>
+        {visible.map((item, index) => (
+          <li key={(page - 1) * pageSize + index}>
+            <span>{item}</span>{" "}
+            <CopyDetails
+              key={item}
+              text={item}
+              label={`Copy item ${(page - 1) * pageSize + index + 1}`}
+            />
+          </li>
+        ))}
+      </ul>
+      {items.length > pageSizes[0] && (
+        <Pagination {...pagination} label={label} />
+      )}
+    </div>
   );
 }
 
@@ -365,6 +396,10 @@ export function BuildStatusDetails({
   children: (diagnostics: ReactNode) => ReactNode;
 }) {
   const { selection } = active;
+  const { items, pagination } = useClientPagination(
+    diagnostics,
+    JSON.stringify(selection),
+  );
   const heading = useRef<HTMLHeadingElement>(null);
   const title = useId();
   useLayoutEffect(() => {
@@ -410,7 +445,7 @@ export function BuildStatusDetails({
         )}
       </dl>
       {children(
-        diagnostics.map((diagnostic) => (
+        items.map((diagnostic) => (
           <StatusDiagnostic
             key={targetDetailsKey(diagnostic.target)}
             {...diagnostic}
@@ -418,6 +453,9 @@ export function BuildStatusDetails({
             pkg={selection.package}
           />
         )),
+      )}
+      {diagnostics.length > pageSizes[0] && (
+        <Pagination {...pagination} label="Build diagnostics" />
       )}
     </section>
   );

@@ -3,11 +3,7 @@ import { api, sessionOptions, type Schema, unwrap } from "../client";
 import { keys } from "../keys";
 import { ProblemError } from "../problem";
 import { invalidateAssignments } from "./assignments";
-import {
-  readYoctoConfig,
-  writeYoctoConfig,
-  yoctoRevisionsOptions,
-} from "./yocto";
+import { readYoctoConfig, writeYoctoConfig, yoctoRevisionsKey } from "./yocto";
 
 type Kind = "meta" | "prjconf" | "yocto";
 export type SourceDocument = Schema["MetaDocument"] & { etag: string };
@@ -115,7 +111,7 @@ export function useSaveDocument(
         await client.cancelQueries({ queryKey, exact: true });
         client.setQueryData(queryKey, saved);
         await client.invalidateQueries({
-          queryKey: yoctoRevisionsOptions(project).queryKey,
+          queryKey: yoctoRevisionsKey(project),
         });
         return;
       }

@@ -26,22 +26,22 @@ import { InlineBuildDetails } from "../../build/InlineBuildDetails";
 import { RebuildButton } from "../../build/RebuildButton";
 import { useProjectResultsStream } from "../../build/useResultsStream";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
+import { Pagination } from "../../components/Pagination";
 import { Badge } from "../../components/ui/badge";
 import { Button, buttonVariants } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import { Input } from "../../components/ui/input";
 import { VirtualTable } from "../../components/VirtualTable";
 import { useProjectShortcuts } from "../../layout/projectShortcuts";
+import {
+  usePageSize,
+  writePageSize,
+} from "../../pagination/pageSizePreference";
 import { ScmsyncStatus } from "../../scmsync/ScmsyncStatus";
 import { useCreationReturnFocus } from "../CreationDialog";
 import { isLayerProject } from "./isLayerProject";
 import { PackageBuildStatus } from "./PackageBuildStatus";
 import { packageListUrl, readPackageListSearch } from "./packageListSearch";
-import {
-  packagePageSizes,
-  parsePackagePageSize,
-  writePackagePageSize,
-} from "./packagePageSizePreference";
 import { isKirkstone, kirkstoneAdvisory } from "./yoctoRelease";
 
 type PackageItem = Schema["SourceSummary"];
@@ -57,10 +57,11 @@ function Packages({
   project: string;
   results: ReturnType<typeof useProjectResultsStream>["data"];
 }) {
-  const { packagePagination, packageRequest: search } = useRouteContext({
+  const { packageRequest: search } = useRouteContext({
     from: overview,
   });
   const { q, page, pageSize } = search;
+  const preferredPageSize = usePageSize();
   const location = useLocation();
   const navigate = useNavigate({ from: overview });
   const router = useRouter();
@@ -101,26 +102,28 @@ function Packages({
 
   const lastPage = Math.max(1, Math.ceil(total / pageSize));
   useEffect(() => {
-    if (page > lastPage && !navigating) {
+    if (navigating) return;
+    if (preferredPageSize !== pageSize || page > lastPage) {
       void navigate({
-        search: packageListUrl({ q, page: lastPage }),
+        search: packageListUrl({
+          q,
+          page: preferredPageSize !== pageSize ? 1 : lastPage,
+        }),
         replace: true,
         resetScroll: false,
       });
     }
-  }, [lastPage, navigate, navigating, page, q]);
+  }, [lastPage, navigate, navigating, page, pageSize, preferredPageSize, q]);
 
   function goToPage(next: number) {
     clearTimeout(timer.current);
+    if (next === page) return;
     void navigate({
       search: packageListUrl({ ...search, page: next }),
       resetScroll: false,
     });
   }
 
-  const pages = [...new Set([1, page - 1, page, page + 1, lastPage])].filter(
-    (number) => number >= 1 && number <= lastPage,
-  );
   const hasStatus = !!results?.targets.length;
   const columns = useMemo(
     () => [
@@ -205,6 +208,29 @@ function Packages({
           <p className="core-muted browse-empty">No matching packages.</p>
         )}
       </div>
+      {page <= lastPage && (
+        <div className="browse-pagination">
+          <Pagination
+            label="Packages"
+            page={page}
+            pageCount={lastPage}
+            total={total}
+            start={items.length ? (page - 1) * pageSize + 1 : 0}
+            end={items.length ? (page - 1) * pageSize + items.length : 0}
+            onPageChange={goToPage}
+            onPrevious={page > 1 ? () => goToPage(page - 1) : undefined}
+            onNext={page < lastPage ? () => goToPage(page + 1) : undefined}
+            onPageSizeChange={(size) => {
+              clearTimeout(timer.current);
+              writePageSize(size);
+              void navigate({
+                search: packageListUrl(readPackageListSearch({ q: filter })),
+                resetScroll: false,
+              });
+            }}
+          />
+        </div>
+      )}
       {items.length > 0 && (
         <VirtualTable
           key={JSON.stringify([q, page, pageSize])}
@@ -231,74 +257,6 @@ function Packages({
               : undefined
           }
         />
-      )}
-      {projectTotal > 0 && page <= lastPage && (
-        <div className="core-toolbar browse-pager">
-          <label className="core-toolbar">
-            Packages per page
-            <select
-              value={pageSize}
-              onChange={(event) => {
-                const size = parsePackagePageSize(event.currentTarget.value);
-                if (size === undefined) return;
-                clearTimeout(timer.current);
-                if (writePackagePageSize(size))
-                  delete packagePagination.unsaved;
-                else
-                  packagePagination.unsaved = {
-                    pathname: location.pathname,
-                    size,
-                  };
-                void navigate({
-                  search: packageListUrl(readPackageListSearch({ q: filter })),
-                  resetScroll: false,
-                });
-              }}
-            >
-              {packagePageSizes.map((size) => (
-                <option key={size} value={size}>
-                  {size}
-                </option>
-              ))}
-            </select>
-          </label>
-          <nav className="core-toolbar" aria-label="Package pages">
-            <Button
-              type="button"
-              variant="outline"
-              disabled={page === 1}
-              onClick={() => goToPage(page - 1)}
-            >
-              Previous page
-            </Button>
-            {pages.map((number, index) => (
-              <span key={number} className="browse-page-number">
-                {index > 0 && number - pages[index - 1]! > 1 && (
-                  <span aria-hidden="true">…</span>
-                )}
-                <Button
-                  type="button"
-                  variant={page === number ? "default" : "outline"}
-                  aria-label={`Page ${number}`}
-                  aria-current={page === number ? "page" : undefined}
-                  onClick={() => {
-                    if (number !== page) goToPage(number);
-                  }}
-                >
-                  {number}
-                </Button>
-              </span>
-            ))}
-            <Button
-              type="button"
-              variant="outline"
-              disabled={page === lastPage}
-              onClick={() => goToPage(page + 1)}
-            >
-              Next page
-            </Button>
-          </nav>
-        </div>
       )}
     </section>
   );

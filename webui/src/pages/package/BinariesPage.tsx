@@ -9,6 +9,7 @@ import {
   problemMessage,
 } from "../../api/problemMessage";
 import { binariesOptions, fetchBinary } from "../../api/queries/binaries";
+import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import {
@@ -19,6 +20,7 @@ import {
   TableHeader,
   TableRow,
 } from "../../components/ui/table";
+import { useClientPagination } from "../../pagination/usePagination";
 
 const from = "/package/binaries/$project/$package/$repository/$arch";
 const bytes = new Intl.NumberFormat();
@@ -108,7 +110,7 @@ function BinaryList({
   binaries,
 }: {
   target: BuildTarget;
-  binaries: Schema["BuildBinary"][];
+  binaries: readonly Schema["BuildBinary"][];
 }) {
   const captionId = useId();
   return (
@@ -146,6 +148,8 @@ export function BinariesPage() {
   const target = useParams({ from });
   const options = binariesOptions(target);
   const { data: binaries } = useSuspenseQuery(options);
+  const scope = JSON.stringify(options.queryKey);
+  const { items, pagination } = useClientPagination(binaries, scope);
   return (
     <section className="tw:grid tw:min-w-0 tw:gap-4 tw:text-foreground">
       <header>
@@ -173,11 +177,10 @@ export function BinariesPage() {
         </div>
       </dl>
       {binaries.length ? (
-        <BinaryList
-          key={JSON.stringify(options.queryKey)}
-          target={target}
-          binaries={binaries}
-        />
+        <>
+          <BinaryList key={scope} target={target} binaries={items} />
+          <Pagination {...pagination} label="Binaries" />
+        </>
       ) : (
         <Card size="sm">
           <CardContent>

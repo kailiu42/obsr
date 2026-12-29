@@ -73,21 +73,35 @@ test("carries monitor scope, restores a cursor page, and scrolls history locally
     .toBe(true);
   await checkA11y(page);
 
-  await page.getByRole("button", { name: /next page/i }).click();
+  const pagination = page.getByRole("navigation", {
+    name: "History pagination",
+  });
+  await pagination.getByRole("button", { name: "Next" }).click();
   await expect(page).toHaveURL(/cursor=older-page/);
   await expect(table.getByText("worker-13")).toBeVisible();
   await page.goBack();
   await expect(page).not.toHaveURL(/cursor=/);
+  await expect(table.getByText("worker-17")).toBeVisible();
+  await page.goForward();
+  await expect(table.getByText("worker-13")).toBeVisible();
+  await pagination.getByRole("button", { name: "Previous" }).click();
+  await expect(table.getByText("worker-17")).toBeVisible();
+  await pagination.getByRole("button", { name: "Next" }).click();
+  await expect(page).toHaveURL(/cursor=older-page/);
+  await pagination.getByLabel("Per page").selectOption("25");
+  await expect(page).not.toHaveURL(/cursor=|pageSize=/);
   await expect(table.getByText("worker-17")).toBeVisible();
 });
 
 test("opens the exact source revision and archive, never the current log implicitly", async ({
   page,
 }) => {
-  await page.route("**/Factory/packages/hello/build-history", (route) =>
-    route.fulfill({
-      json: { items: [{ ...item, code: "succeeded" }], next_cursor: null },
-    }),
+  await page.route(
+    /\/Factory\/packages\/hello\/build-history(?:\?|$)/,
+    (route) =>
+      route.fulfill({
+        json: { items: [{ ...item, code: "succeeded" }], next_cursor: null },
+      }),
   );
   const archivedText = "Output from the first attempt only\n";
   const current = /\/hello\/repositories\/standard\/x86_64\/log(?:[/?]|$)/;
@@ -172,7 +186,14 @@ test("a late history response cannot replace a newer filter", async ({
   await expect(table.getByText("initial", { exact: true })).toBeVisible();
   const worker = page.getByLabel("Worker ID");
   const apply = page.getByRole("button", { name: "Apply filters" });
-  const started = page.waitForRequest(/job-history\?worker=older$/);
+  const started = page.waitForRequest((request) => {
+    const { pathname, searchParams } = new URL(request.url());
+    return (
+      pathname.endsWith("/job-history") &&
+      searchParams.get("worker") === "older" &&
+      searchParams.get("limit") === "50"
+    );
+  });
   await worker.fill("older");
   await apply.click();
   await started;

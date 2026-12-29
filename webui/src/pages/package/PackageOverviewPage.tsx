@@ -9,8 +9,10 @@ import { BuildResultsBox } from "../../build/BuildResultsBox";
 import { RebuildButton } from "../../build/RebuildButton";
 import { sourcePackageName } from "../../build/sourcePackage";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
+import { Pagination } from "../../components/Pagination";
 import { buttonVariants } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
+import { useClientPagination } from "../../pagination/usePagination";
 import { PackageScmsync } from "../../scmsync/PackageScmsync";
 import { isLayerProject } from "../project/isLayerProject";
 import { LayerCompositions } from "../yocto/LayerCompositions";
@@ -44,6 +46,10 @@ function SourceFiles({
   const { rev } = useSearch({ from });
   const { data } = useSuspenseQuery(
     filesOptions(params.project, params.package, rev),
+  );
+  const { items: files, pagination } = useClientPagination(
+    data.files,
+    JSON.stringify([params.project, params.package, rev]),
   );
   // The listing and package can refetch independently. Never delete a
   // version the user hasn't seen.
@@ -97,7 +103,7 @@ function SourceFiles({
               </tr>
             </thead>
             <tbody>
-              {data.files.map((file) => (
+              {files.map((file) => (
                 <tr key={file.name}>
                   <th scope="row">
                     <Link
@@ -140,6 +146,9 @@ function SourceFiles({
         <p className="core-muted browse-empty browse-files-empty">
           No files in this revision.
         </p>
+      )}
+      {data.files.length > 0 && (
+        <Pagination {...pagination} label="Source files" />
       )}
     </>
   );

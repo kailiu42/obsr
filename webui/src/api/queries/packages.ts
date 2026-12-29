@@ -1,8 +1,4 @@
-import {
-  infiniteQueryOptions,
-  queryOptions,
-  type QueryClient,
-} from "@tanstack/react-query";
+import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { api, unwrap } from "../client";
 import { keys } from "../keys";
 
@@ -58,25 +54,28 @@ export function filesOptions(project: string, pkg: string, rev = "latest") {
   });
 }
 
-export function revisionsOptions(project: string, pkg: string) {
-  return infiniteQueryOptions({
-    queryKey: keys.revisions(project, pkg),
-    initialPageParam: undefined as number | undefined,
-    async queryFn({ pageParam: before, signal }) {
+export function revisionsOptions(
+  project: string,
+  pkg: string,
+  limit: number,
+  before?: number,
+) {
+  return queryOptions({
+    queryKey: [...keys.revisions(project, pkg), limit, before],
+    async queryFn({ signal }) {
       return unwrap(
         await api.GET(
           "/ui-api/v1/projects/{project}/packages/{package}/revisions",
           {
             params: {
               path: { project, package: pkg },
-              query: { before, limit: 25 },
+              query: { before, limit },
             },
             signal,
           },
         ),
       );
     },
-    getNextPageParam: (page) => page.next_before,
     staleTime: 30_000,
     retry: false,
   });

@@ -241,6 +241,10 @@ for (const width of [390, 1365]) {
       );
       await page.setViewportSize({ width, height: 800 });
       await page.goto(path);
+      await page
+        .getByRole("navigation", { name: `${caption} pagination` })
+        .getByRole("combobox")
+        .selectOption("100");
       const table = page.getByRole("table", { name: caption });
       const first = table.getByRole("rowheader", {
         name: names[0]!,
@@ -312,14 +316,20 @@ test("uses the loaded current snapshot or pins the newest fallback and keeps Git
   await expect(page.getByText(`Subject ${sample}`)).toBeVisible();
   await expect(page.getByText(`Author ${sample}`)).toBeVisible();
   await expect(page.getByText("Current", { exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "Load older snapshots" }).click();
+  await page
+    .getByRole("navigation", { name: "Snapshots pagination" })
+    .getByRole("button", { name: "Next", exact: true })
+    .click();
   const currentRow = page
     .getByRole("listitem")
     .filter({ has: page.getByRole("link", { name: "Snapshot 11" }) });
   await expect(currentRow.getByText("Current", { exact: true })).toBeVisible();
+  await expect(
+    currentRow.getByRole("link", { name: "Compare 11 with 12" }),
+  ).toHaveAttribute("href", /from=11&to=12/);
   await expect(page.locator("img[data-layer-mark]")).toHaveCount(0);
   await views.getByRole("link", { name: "Browse layer" }).click();
-  await expect(page.getByText(/Current snapshot 11/)).toBeVisible();
+  await expect(page.getByText(/Newest available snapshot .*12/)).toBeVisible();
 });
 
 test("virtualizes wide directories and downloads oversized or invalid UTF-8 without rendering links as targets", async ({

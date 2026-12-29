@@ -238,3 +238,80 @@ test("keeps stale worker data only until the API denies access", async () => {
     ),
   ).toBeVisible();
 });
+
+test("pages current jobs without treating a worker as a unique assignment", async () => {
+  const jobs = Array.from({ length: 51 }, (_, index) => ({
+    worker_id: index < 49 ? `worker-${index + 1}` : "shared-worker",
+    host_arch: "x86_64",
+    arch: "x86_64",
+    start_time: 1790000000,
+    target: {
+      project: "Factory",
+      package: `package-${index + 1}`,
+      repository: "standard",
+    },
+  }));
+  const snapshot: Schema["WorkerOverview"] = {
+    workers: {
+      online: 50,
+      building: 50,
+      available: 0,
+      down: 0,
+      dead: 0,
+      away: 0,
+    },
+    building_job_count: jobs.length,
+    building_jobs: jobs,
+    waiting: [{ arch: "x86_64", jobs: 7 }],
+    blocked: [],
+    schedulers: [],
+    architecture_readiness: null,
+  };
+  server.use(
+    http.get(sessionPath, () =>
+      HttpResponse.json({
+        ...authenticated,
+        user: { ...authenticated.user, is_admin: true },
+      }),
+    ),
+    http.get("/ui-api/v1/workerstatus", () => HttpResponse.json(snapshot)),
+  );
+  const router = createAppRouter(
+    createMemoryHistory({ initialEntries: ["/admin/workers"] }),
+  );
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+
+  const table = within(
+    await screen.findByRole("table", { name: "Current build jobs" }),
+  );
+  const pages = within(
+    screen.getByRole("navigation", { name: "Current build jobs pagination" }),
+  );
+  expect(
+    table.getByRole("link", { name: "Factory / package-50" }),
+  ).toBeVisible();
+  expect(
+    table.queryByRole("link", { name: "Factory / package-51" }),
+  ).toBeNull();
+
+  await user.click(pages.getByRole("button", { name: "Next" }));
+  expect(
+    table.getByRole("link", { name: "Factory / package-51" }),
+  ).toBeVisible();
+  expect(
+    table.queryByRole("link", { name: "Factory / package-50" }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("heading", { name: "Current jobs (51)" }),
+  ).toBeVisible();
+  expect(
+    within(
+      screen.getByRole("table", { name: "Jobs by architecture" }),
+    ).getByRole("rowheader", { name: "x86_64" }),
+  ).toBeVisible();
+});
