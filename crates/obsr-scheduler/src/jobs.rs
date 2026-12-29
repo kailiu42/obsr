@@ -4,7 +4,8 @@ use std::{fmt::Write as _, io, num::NonZeroU32};
 use crate::{
     buildinfo,
     core::{flags, score::dispatch_score},
-    meta::{JobMeta, REBUILD_OBJECT_PREFIX},
+    expand::is_boot_package,
+    meta::JobMeta,
     sources::{Prepared, PreparedPackage, recipe_format},
 };
 use anyhow::{Context, Result, anyhow};
@@ -109,6 +110,15 @@ impl QueuedConfig {
         };
         let mut writer = HashWriter(Sha256::new());
         writer.0.update(self.digest);
+        if info
+            .arch
+            .as_ref()
+            .is_some_and(|arch| arch.as_str() == "x86_64")
+            && info.package.as_ref().is_some_and(is_boot_package)
+        {
+            // Older jobs fingerprinted the pins but did not persist them in XML.
+            writer.0.update(b"\0persisted-rebuild-pins\0");
+        }
         serde_json::to_writer(&mut writer, &inputs)?;
         let mut fingerprint = String::with_capacity(67);
         fingerprint.push_str("v1:");
@@ -217,15 +227,6 @@ impl Writer<'_> {
             // Keep the target project attribute for binaries/results. The
             // project element names the owner of the pinned source tree.
             info.legacy_project = Some(package.origin_project.clone());
-        }
-        for dep in &mut info.build_dependencies {
-            if dep
-                .annotation
-                .as_deref()
-                .is_some_and(|annotation| annotation.starts_with(REBUILD_OBJECT_PREFIX))
-            {
-                dep.annotation = None;
-            }
         }
         let buildinfo = xml::to_string(info)?;
         info.config = None;

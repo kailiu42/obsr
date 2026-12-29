@@ -31,6 +31,7 @@ use crate::{Gateway, pesign, unavailable};
 
 const RPM_SHA256_ANNOTATION: &str = "obsr-buildtime-rpm-sha256:";
 const BOOTSTRAP_SHA256_ANNOTATION: &str = "obsr-bootstrap-sha256:";
+const REBUILD_SHA256_ANNOTATION: &str = "obsr-rebuild-sha256:";
 const BOOTSTRAP_PACKAGE: &str = "kernel-obs-build";
 
 fn rpm_sha256_annotation(dep: &BuildDependency) -> Option<&str> {
@@ -47,6 +48,31 @@ fn bootstrap_annotation(dep: &BuildDependency) -> Option<&str> {
     dep.annotation
         .as_deref()?
         .strip_prefix(BOOTSTRAP_SHA256_ANNOTATION)
+}
+
+fn rebuild_annotation(dep: &BuildDependency) -> Option<&str> {
+    dep.annotation
+        .as_deref()?
+        .strip_prefix(REBUILD_SHA256_ANNOTATION)
+}
+
+fn tracks_rebuild_objects(info: &BuildInfo, arch: &Arch) -> bool {
+    arch.as_str() == "x86_64"
+        && info
+            .package
+            .as_ref()
+            .is_some_and(|package| package.as_str().split(':').next() == Some(BOOTSTRAP_PACKAGE))
+}
+
+pub(crate) fn missing_rebuild_pins(info: &BuildInfo, arch: &Arch) -> bool {
+    tracks_rebuild_objects(info, arch)
+        && info.build_dependencies.iter().any(|dep| {
+            capability::is_binary_dependency(dep)
+                && dep.notmeta != Some(true)
+                && rebuild_annotation(dep)
+                    .or_else(|| rpm_sha256_annotation(dep))
+                    .is_none()
+        })
 }
 
 pub(crate) fn bootstrap_evidence(
@@ -125,6 +151,11 @@ impl<'info> BinaryContext<'info> {
         format: RepositoryFormat,
         required: bool,
     ) -> Result<Self, Status> {
+        if missing_rebuild_pins(info, arch) {
+            return Err(Status::failed_precondition(
+                "kernel-obs-build has unfrozen build dependencies",
+            ));
+        }
         let bootstrap = if required {
             Some(bootstrap_binding(info, arch, format).ok_or_else(|| {
                 Status::failed_precondition(
@@ -232,28 +263,33 @@ pub(crate) async fn prepare_offer(
 ) -> Result<(), Status> {
     let context = BinaryContext::for_offer(info, require_bootstrap, followup)?;
     let fixed = fixed_inputs(g, lease, None).await?;
-    let strip_rpm = context.format == RepositoryFormat::Rpm
-        && info.build_dependencies.iter().any(is_pinned_rpm_dependency);
+    let rpm = context.format == RepositoryFormat::Rpm;
+    let has_offer_pin = |dep: &BuildDependency| {
+        (rpm && is_pinned_rpm_dependency(dep))
+            || bootstrap_annotation(dep).is_some()
+            || rebuild_annotation(dep).is_some()
+    };
+    let has_pins = info.build_dependencies.iter().any(has_offer_pin);
     if let Some(fixed) = fixed {
         match_fixed_binaries(&context, &fixed, |_, _, _| Ok(()))?;
-    } else if strip_rpm || context.bootstrap.is_some() {
+    } else if has_pins {
         let shards = shards(g).await?;
         resolve_binary_dependencies(
             g,
             &shards,
             &context,
-            info.build_dependencies.iter().filter(|dep| {
-                context.bootstrap_pin(dep).is_some() || (strip_rpm && is_pinned_rpm_dependency(dep))
-            }),
+            info.build_dependencies
+                .iter()
+                .filter(|dep| has_offer_pin(dep)),
             |_, _, _| Ok(()),
         )
         .await?;
     }
-    if !strip_rpm && context.bootstrap.is_none() {
+    if !has_pins {
         return Ok(());
     }
     for dep in &mut info.build_dependencies {
-        if (strip_rpm && is_pinned_rpm_dependency(dep)) || bootstrap_annotation(dep).is_some() {
+        if has_offer_pin(dep) {
             dep.annotation = None;
         }
     }
@@ -469,7 +505,8 @@ struct Dependency<'info> {
     origin: Option<Prp>,
     producer: Option<&'info str>,
     pin: Option<DigestPin<'info>>,
-    bootstrap: bool,
+    exact_object: bool,
+    pin_kind: &'static str,
 }
 
 impl<'info> Dependency<'info> {
@@ -489,18 +526,35 @@ impl<'info> Dependency<'info> {
             return Err(Status::internal("APK build dependency lacks a header pin"));
         }
         let bootstrap_pin = context.bootstrap_pin(info);
-        let bootstrap = bootstrap_pin.is_some();
-        let pin = if bootstrap {
+        let rebuild = tracks_rebuild_objects(job, build_arch) && info.notmeta != Some(true);
+        let rebuild_digest = rebuild_annotation(info);
+        if rebuild_digest.is_some() && (!rebuild || !capability::is_binary_dependency(info)) {
+            return Err(Status::failed_precondition("unexpected rebuild object pin"));
+        }
+        let exact_object = bootstrap_pin.is_some() || rebuild;
+        let pin_kind = if bootstrap_pin.is_some() {
+            "project boot"
+        } else if rebuild {
+            "kernel rebuild"
+        } else {
+            "RPM"
+        };
+        let sha256 = rebuild_digest.or_else(|| {
+            (format == RepositoryFormat::Rpm)
+                .then(|| rpm_sha256_annotation(info))
+                .flatten()
+        });
+        let pin = if bootstrap_pin.is_some() {
             bootstrap_pin
-        } else if format == RepositoryFormat::Rpm
-            && let Some(sha256) = rpm_sha256_annotation(info)
-        {
+        } else if let Some(sha256) = sha256 {
             let hdrmd5 = info.hdrmd5.as_ref().ok_or_else(|| {
-                Status::internal(format!("pinned RPM build dependency '{name}' lacks hdrmd5"))
+                Status::internal(format!(
+                    "pinned {pin_kind} build dependency '{name}' lacks hdrmd5"
+                ))
             })?;
             if !is_sha256(sha256) {
                 return Err(Status::internal(format!(
-                    "pinned RPM build dependency '{name}' has an invalid SHA-256 pin"
+                    "pinned {pin_kind} build dependency '{name}' has an invalid SHA-256 pin"
                 )));
             }
             Some(DigestPin { hdrmd5, sha256 })
@@ -514,7 +568,19 @@ impl<'info> Dependency<'info> {
         };
         let arch = info.repoarch.as_ref().unwrap_or(build_arch);
         // Remote RPM bdeps carry the header source, not the OBS producer.
-        let remote_rpm = !bootstrap
+        if rebuild
+            && (pin.is_none()
+                || origin.is_none()
+                || info.repoarch.is_none()
+                || info.binary.is_none()
+                || info.arch.is_none()
+                || info.version.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(Status::failed_precondition(format!(
+                "kernel rebuild input '{name}' lacks frozen binary identity"
+            )));
+        }
+        let remote_rpm = !exact_object
             && format == RepositoryFormat::Rpm
             && (arch != build_arch
                 || origin.as_ref().is_some_and(|prp| {
@@ -539,7 +605,8 @@ impl<'info> Dependency<'info> {
             origin,
             producer,
             pin,
-            bootstrap,
+            exact_object,
+            pin_kind,
         })
     }
 
@@ -555,7 +622,7 @@ impl<'info> Dependency<'info> {
             .filter(|candidate| {
                 // Boot uses the exact current object, not a :full alias
                 // read earlier than the catalog snapshot.
-                (!self.bootstrap || !candidate.selected)
+                (!self.exact_object || !candidate.selected)
                     && self
                         .producer
                         .is_none_or(|producer| producer == candidate.package.as_str())
@@ -572,13 +639,10 @@ impl<'info> Dependency<'info> {
         if let Some(pin) = self.pin {
             return pin.hdrmd5 == &candidate.hdrmd5
                 && pin.sha256 == candidate.sha256.as_str()
-                && (!self.bootstrap
+                && (!self.exact_object
                     || (Some(&candidate.arch) == self.info.arch.as_ref()
                         && candidate.size > 0
-                        && candidate
-                            .boot_version
-                            .as_ref()
-                            .is_some_and(|version| version.matches(self.info))));
+                        && candidate.version.matches(self.info)));
         }
         // Without a pin, keep normal repository path precedence.
         self.info
@@ -592,20 +656,20 @@ struct Candidate {
     package: Producer,
     filename: FileName,
     arch: Arch,
-    boot_version: Option<BootVersion>,
+    version: BinaryVersion,
     hdrmd5: Md5,
     sha256: Sha256,
     size: u64,
     selected: bool,
 }
 
-struct BootVersion {
+struct BinaryVersion {
     epoch: u32,
     version: String,
     release: String,
 }
 
-impl BootVersion {
+impl BinaryVersion {
     fn matches(&self, dep: &BuildDependency) -> bool {
         dep.version.as_deref() == Some(self.version.as_str())
             && dep.release.as_deref().unwrap_or_default() == self.release
@@ -664,7 +728,7 @@ fn match_fixed_binaries<T>(
             || dep
                 .pin
                 .is_some_and(|pin| pin.sha256 != record.sha256.as_str())
-            || (dep.bootstrap && !record.is_valid())
+            || (dep.exact_object && !record.is_valid())
         {
             return Err(missing());
         }
@@ -781,11 +845,11 @@ async fn resolve_binary_dependencies<'info, T>(
                 fallback.get_or_insert((repo, candidate));
             }
             if let Some(DigestPin { hdrmd5, sha256 }) = dep.pin {
-                let kind = if dep.bootstrap { "project boot" } else { "RPM" };
+                let kind = dep.pin_kind;
                 return Err(match fallback {
-                    Some((repo, candidate)) if dep.bootstrap => {
+                    Some((repo, candidate)) if dep.exact_object => {
                         Status::failed_precondition(format!(
-                            "pinned project boot binary {}/{}/{} does not match the frozen \
+                            "pinned {kind} binary {}/{}/{} does not match the frozen \
                          version, architecture, header digest or SHA-256 {}",
                             repo.target, candidate.package, candidate.filename, sha256,
                         ))
@@ -877,11 +941,11 @@ async fn load_repository<'info>(
                 package: binary.package,
                 filename: binary.file.filename,
                 arch: header.arch,
-                boot_version: (name == BOOTSTRAP_PACKAGE).then_some(BootVersion {
+                version: BinaryVersion {
                     epoch: header.epoch,
                     version: header.version,
                     release: header.release,
-                }),
+                },
                 hdrmd5: header.hdrmd5,
                 sha256: binary.file.sha256,
                 size: binary.file.size,

@@ -311,7 +311,10 @@ impl Expanded {
                     dep.binary = origin.file.as_ref().map(|file| file.filename.clone());
                     match &origin.producer {
                         Producer::Package(owner)
-                            if (boot || origin.local || self.format != RepositoryFormat::Rpm)
+                            if (boot
+                                || rebuild_input
+                                || origin.local
+                                || self.format != RepositoryFormat::Rpm)
                                 && dep.package.as_ref() != Some(owner) =>
                         {
                             let source = dep.package.replace(owner.clone());
