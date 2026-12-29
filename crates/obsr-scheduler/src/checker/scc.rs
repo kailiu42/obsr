@@ -2,6 +2,9 @@
 //! inputs cross into the ordinary queue transaction; private solves are never
 //! used to publish a repository or evaluate packages outside their run.
 
+mod observe;
+mod progress;
+
 use super::*;
 use crate::{
     core::{
@@ -23,6 +26,7 @@ use obsr_db::build::scc::{
 use obsr_db::transitions::StateMachine;
 use obsr_model::scc::{Equivalence, PolicyMode, RunState, ViewRevision};
 use obsr_storage_client::{ClientError, PreparedInputs, ShardId, scc as wire};
+use progress::{Progress, Stalled};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgTransaction;
@@ -42,6 +46,8 @@ pub(super) struct Plan {
     held: usize,
     started: usize,
     stopped: Vec<(RunState, u16)>,
+    stalled: Vec<Stalled>,
+    pub(super) scc_stall_due: Option<Duration>,
 }
 
 struct PlannedJob {
@@ -61,7 +67,23 @@ struct Checkpoint {
     repositories: BTreeMap<i64, u64>,
     #[serde(default)]
     outputs: BTreeMap<MultibuildName, RecentOutputs>,
+    #[serde(default)]
+    pending: BTreeMap<MultibuildName, Causes>,
+    #[serde(default)]
+    shadow: observe::Shadow,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    progress: BTreeMap<i64, Progress>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CauseKind {
+    Source,
+    External,
+    Operator,
+}
+
+type Causes = BTreeMap<CauseKind, String>;
 
 #[derive(Deserialize, Serialize)]
 struct RecentOutputs {
@@ -382,7 +404,7 @@ fn digest_checkpoint(
         mode: PolicyMode::Bounded,
         external,
         repositories,
-        outputs: BTreeMap::new(),
+        ..Checkpoint::default()
     })
 }
 
@@ -390,23 +412,21 @@ fn genuine_changes(
     before: &Checkpoint,
     after: &Checkpoint,
     components: &[Component],
-) -> Result<(Vec<Component>, Vec<String>)> {
-    let mut affected = Vec::new();
-    let mut causes = Vec::new();
+) -> Result<BTreeMap<MultibuildName, Causes>> {
+    let mut changes = BTreeMap::new();
     for component in components {
-        let mut changed = false;
         for name in &component.members {
             let Some(now) = after.external.get(name) else {
                 continue;
             };
             let previous = before.external.get(name);
+            let mut causes = Causes::new();
             if before.policy != after.policy || previous.is_none_or(|old| old.source != now.source)
             {
-                causes.push(format!(
-                    "policy-source:{}:{name}:{}",
-                    after.policy, now.source
-                ));
-                changed = true;
+                causes.insert(
+                    CauseKind::Source,
+                    format!("policy-source:{}:{name}:{}", after.policy, now.source),
+                );
             }
             if let Some(old) = previous
                 && ((old.unresolved && !now.unresolved) || old.supplied != now.supplied)
@@ -421,23 +441,24 @@ fn genuine_changes(
                     })
                     .collect();
                 if !revisions.is_empty() {
-                    causes.push(format!("external:{name}:{}", digest(&revisions)?));
-                    changed = true;
+                    causes.insert(
+                        CauseKind::External,
+                        format!("external:{name}:{}", digest(&revisions)?),
+                    );
                 }
             }
             if let Some(operation) = now
                 .operation
                 .filter(|id| previous.and_then(|old| old.operation) != Some(*id))
             {
-                causes.push(format!("operator:{operation}:{name}"));
-                changed = true;
+                causes.insert(CauseKind::Operator, format!("operator:{operation}:{name}"));
+            }
+            if !causes.is_empty() {
+                changes.insert(name.clone(), causes);
             }
         }
-        if changed {
-            affected.push(component.clone());
-        }
     }
-    Ok((affected, causes))
+    Ok(changes)
 }
 
 impl Checker {
@@ -483,22 +504,20 @@ impl Checker {
                     .rollback_scc_policy(&prepared.target, &epoch_wire(epoch))
                     .await?;
             }
-            let triggered = components
-                .iter()
-                .flat_map(|component| &component.members)
-                .filter(|name| matches!(result.decisions.get(*name), Some(Decision::Build(_))))
-                .count();
-            if triggered != 0 {
-                metrics::counter!("scc_runs_total", "mode" => "observe", "outcome" => "counterfactual")
-                    .increment(components.len() as u64);
-                tracing::debug!(target = %prepared.target, triggered, components = components.len(),
-                    wave_limit = policy.effective.max_waves.get(), "counterfactual SCC check");
-            }
-            plan.checkpoint = Some(Checkpoint {
-                policy: policy.effective_revision.0,
-                mode,
-                ..Checkpoint::default()
-            });
+            let mut checkpoint =
+                digest_checkpoint(evaluation, path, &components, policy.effective_revision.0)?;
+            let changes = genuine_changes(&previous, &checkpoint, &components)?;
+            checkpoint.mode = mode;
+            checkpoint.shadow = observe::evaluate(
+                previous.shadow,
+                &components,
+                result,
+                policy.effective.max_waves,
+                evaluation,
+                &changes,
+                policy_changed || previous.mode != PolicyMode::Observe,
+            );
+            plan.checkpoint = Some(checkpoint);
             return Ok(plan);
         }
         let mut active = Vec::new();
@@ -546,12 +565,15 @@ impl Checker {
                 metrics::counter!("scc_equivalence_total", "result" => "outside_coverage")
                     .increment(1);
             }
-            plan.checkpoint = Some(digest_checkpoint(
-                evaluation,
-                path,
-                &components,
-                policy.effective_revision.0,
-            )?);
+            let mut checkpoint =
+                digest_checkpoint(evaluation, path, &components, policy.effective_revision.0)?;
+            if !policy_changed {
+                previous
+                    .pending
+                    .retain(|name, _| checkpoint.external.contains_key(name));
+                checkpoint.pending = previous.pending;
+            }
+            plan.checkpoint = Some(checkpoint);
             return Ok(plan);
         }
         let supported = policy.effective.equivalence == Equivalence::Meta;
@@ -588,17 +610,49 @@ impl Checker {
         }
         let mut checkpoint =
             digest_checkpoint(evaluation, path, &candidates, policy.effective_revision.0)?;
-        let (affected, mut causes) = genuine_changes(&previous, &checkpoint, &candidates)?;
-        let mut dirty: Vec<_> = affected
-            .into_iter()
-            .filter(|component| {
-                component.members.iter().any(|name| {
-                    matches!(result.decisions.get(name), Some(Decision::Build(_)))
-                        || active.iter().any(|entry| entry.members.contains(name))
-                        || frozen.iter().any(|member| member.member == name.as_str())
-                })
-            })
-            .collect();
+        let changes = genuine_changes(&previous, &checkpoint, &candidates)?;
+        if !policy_changed {
+            previous
+                .pending
+                .retain(|name, _| checkpoint.external.contains_key(name));
+            checkpoint.pending = previous.pending;
+        }
+        // The observation checkpoint advances every check. A cause belongs to
+        // the concrete member until a build becomes possible, not to one scan
+        // or one topology fingerprint. New observations supersede older causes
+        // for that member while the repository is blocked.
+        for (name, causes) in changes {
+            checkpoint.pending.entry(name).or_default().extend(causes);
+        }
+        let mut dirty = Vec::new();
+        let mut causes = Vec::new();
+        for component in candidates {
+            let pending = component
+                .members
+                .iter()
+                .filter_map(|name| checkpoint.pending.get(name))
+                .flat_map(Causes::values);
+            if pending.clone().next().is_none() {
+                continue;
+            }
+            if component.members.iter().any(|name| {
+                matches!(result.decisions.get(name), Some(Decision::Build(_)))
+                    || active.iter().any(|entry| entry.members.contains(name))
+                    || frozen.iter().any(|member| member.member == name.as_str())
+            }) {
+                causes.extend(pending.cloned());
+                dirty.push(component);
+            } else if component.members.iter().all(|name| {
+                matches!(
+                    result.decisions.get(name),
+                    Some(Decision::Status(status)) if status.code == PackageCode::Succeeded
+                )
+            }) {
+                for name in &component.members {
+                    checkpoint.pending.remove(name);
+                }
+            }
+        }
         let mut replaced = Vec::new();
         let mut replacing: BTreeSet<_> = dirty
             .iter()
@@ -644,6 +698,12 @@ impl Checker {
                 })
         });
         checkpoint.outputs = previous.outputs;
+        previous.progress.retain(|id, _| {
+            active
+                .iter()
+                .any(|entry| entry.run.version.id == *id && !replaced.contains(&entry.run.version))
+        });
+        checkpoint.progress = previous.progress;
         plan.checkpoint = Some(checkpoint);
         if active.is_empty() && dirty.is_empty() && frozen.is_empty() {
             plan.gate_unowned(result, evaluation.expanded, &components);
@@ -1119,7 +1179,25 @@ impl Checker {
             .map(|file| file.size)
             .fold(0_u64, u64::saturating_add);
         let diagnostic = || json!({"members": members.len(), "first_difference": first_difference, "candidate_bytes": candidate_bytes});
-        match wave::decide(wave_number, limit, &member_inputs) {
+        let decision = wave::decide(wave_number, limit, &member_inputs);
+        if let Some(checkpoint) = &mut plan.checkpoint {
+            if decision == wave::Decision::Wait {
+                let observed =
+                    Progress::observe(&mut checkpoint.progress, run, now, self.scc_job_timeout);
+                if let Some(stalled) = observed.stalled {
+                    plan.stalled.push(stalled);
+                }
+                if let Some(remaining) = observed.remaining {
+                    plan.scc_stall_due = Some(
+                        plan.scc_stall_due
+                            .map_or(remaining, |due| due.min(remaining)),
+                    );
+                }
+            } else {
+                checkpoint.progress.remove(&run.version.id);
+            }
+        }
+        match decision {
             wave::Decision::Dispatch(indices) => {
                 plan.runs.insert(run.version.id, run.version);
                 for index in indices {
@@ -1249,7 +1327,10 @@ impl Plan {
     }
 
     pub(super) fn has_changes(&self) -> bool {
-        self.activate.is_some() || !self.followups.is_empty() || !self.jobs.is_empty()
+        self.activate.is_some()
+            || !self.followups.is_empty()
+            || !self.jobs.is_empty()
+            || !self.stalled.is_empty()
     }
 
     pub(super) fn promotion_basis(
@@ -1322,6 +1403,7 @@ impl Plan {
             );
             if let Some(version) = version {
                 self.runs.insert(job.run, version);
+                self.recheck = true;
             }
         }
         Ok(())
@@ -1333,6 +1415,11 @@ impl Plan {
         epoch: &SchedulerEpoch,
         target: &SchedulingTarget,
     ) -> Result<()> {
+        for stalled in &self.stalled {
+            let current = ledger::read_run(tx, &target.target, stalled.run.id).await?;
+            anyhow::ensure!(current.is_some_and(|run| run.version == stalled.run && run.state == RunState::Running),
+                CheckConflict::new(ConflictCause::Snapshot));
+        }
         if let Some(activate) = self.activate.take() {
             let events: Vec<_> = activate.causes.iter().map(String::as_str).collect();
             let components: Vec<_> = activate
@@ -1362,6 +1449,17 @@ impl Plan {
             if let ledger::Started::New(_, runs) = result {
                 self.started = runs.len();
                 self.recheck = true;
+            }
+            // A duplicate was already durably accepted. Conflicts abort the
+            // surrounding transaction and keep the previous checkpoint.
+            if let Some(checkpoint) = &mut self.checkpoint {
+                for name in activate
+                    .components
+                    .iter()
+                    .flat_map(|component| &component.members)
+                {
+                    checkpoint.pending.remove(name);
+                }
             }
         }
         let mut remote = Vec::new();
@@ -1397,6 +1495,9 @@ impl Plan {
         target: &Prpa,
         promotion: Option<wire::Promotion>,
     ) -> Result<(bool, usize)> {
+        for stalled in self.stalled {
+            stalled.emit(target);
+        }
         if self.started > 0 {
             metrics::counter!("scc_runs_total", "mode" => "bounded", "outcome" => "started")
                 .increment(self.started as u64);

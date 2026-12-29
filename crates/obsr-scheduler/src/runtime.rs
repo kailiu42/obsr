@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -44,6 +44,8 @@ const SCORE_INTERVAL: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const CHECK_RETRY: Duration = Duration::from_secs(15);
 const YOCTO_RECOVERY: Duration = Duration::from_secs(10);
+// Match the worker's build.timeout default when the site does not override it.
+pub(crate) const DEFAULT_SCC_JOB_TIMEOUT: Duration = Duration::from_secs(86_400);
 const EXHAUSTED_LIMIT: u32 = 64;
 const DIAGNOSTICS_PRUNE_BATCH: NonZeroU32 =
     NonZeroU32::new(1024).expect("diagnostics maintenance needs a nonzero batch");
@@ -58,6 +60,7 @@ pub struct Scheduler {
     sources: Sources,
     pod: String,
     yocto: Option<YoctoOptions>,
+    scc_job_timeout: Duration,
     status: watch::Sender<SchedulerStatus>,
 }
 
@@ -72,8 +75,17 @@ impl Scheduler {
             arch,
             pod,
             yocto: None,
+            scc_job_timeout: DEFAULT_SCC_JOB_TIMEOUT,
             status: watch::Sender::new(SchedulerStatus::Standby),
         }
+    }
+
+    /// Sets the site job timeout used for bounded SCC no-progress warnings.
+    /// This does not change the execution timeout configured on workers.
+    #[must_use]
+    pub fn with_scc_job_timeout(mut self, seconds: NonZeroU64) -> Self {
+        self.scc_job_timeout = Duration::from_secs(seconds.get());
+        self
     }
 
     /// Enables Yocto composition planning with an authenticated artifact reader.
@@ -138,7 +150,8 @@ impl Scheduler {
         let scc_consumer = events::scc_consumer(pool, &self.arch).await?;
         let yocto_consumer = events::yocto_consumer(pool, &self.arch).await?;
         let checker =
-            Checker::with_sources(pool.clone(), self.storage.clone(), self.sources.clone());
+            Checker::with_sources(pool.clone(), self.storage.clone(), self.sources.clone())
+                .with_scc_job_timeout(self.scc_job_timeout);
         checker.invalidate_links();
         let mut state = ArchState::default();
         {
@@ -151,6 +164,7 @@ impl Scheduler {
 
         let mut queue = Lookat::default();
         let mut yocto_due = BTreeMap::new();
+        let mut scc_due = BTreeMap::new();
         let mut held_components = BTreeMap::new();
         let held_metric = metrics::gauge!("scc_held", "arch" => self.arch.as_str().to_owned());
         held_metric.set(0.0);
@@ -178,7 +192,9 @@ impl Scheduler {
             report.update(&queue, &state, &buildavg);
             tokio::select! {
                 _ = poll.tick() => {
-                    enqueue_due_yocto(&mut yocto_due, &mut queue, origin.elapsed());
+                    let now = origin.elapsed();
+                    enqueue_due(&mut yocto_due, &mut queue, now, Priority::Low);
+                    enqueue_due(&mut scc_due, &mut queue, now, Priority::Med);
                     events_pending = true;
                     service_events_pending = true;
                     transfer_events_pending = true;
@@ -193,6 +209,7 @@ impl Scheduler {
                     state.reload(&mut conn, &self.arch).await.context("reload scheduling targets")?;
                     conflicts.retain(|id| state.targets.contains_key(&id));
                     yocto_due.retain(|&id, _| is_composition(&state, id));
+                    scc_due.retain(|id, _| state.targets.contains_key(id) && !is_composition(&state, *id));
                     held_components.retain(|id, _| state.targets.contains_key(id));
                     held_metric.set(held_components.values().sum::<u32>());
                     checker.invalidate_links();
@@ -240,6 +257,7 @@ impl Scheduler {
                     events_pending = events::process_batch(&consumer, epoch, &mut state, &mut queue, &checker, &mut buildavg).await?;
                     conflicts.retain(|id| state.targets.contains_key(&id));
                     yocto_due.retain(|&id, _| is_composition(&state, id));
+                    scc_due.retain(|id, _| state.targets.contains_key(id) && !is_composition(&state, *id));
                     checks_pending = true;
                 }
                 () = async {}, if service_events_pending => {
@@ -276,6 +294,7 @@ impl Scheduler {
                         continue;
                     };
                     yocto_due.remove(&id);
+                    scc_due.remove(&id);
                     let Some(target) = state.targets.get(&id) else {
                         continue;
                     };
@@ -316,6 +335,9 @@ impl Scheduler {
                         (&target.project, &target.repository, &target.target.arch);
                     match result {
                         Ok(checked) => {
+                            if let Some(remaining) = checked.scc_stall_due {
+                                scc_due.insert(id, started.duration_since(origin).saturating_add(remaining));
+                            }
                             if checked.scc_held == 0 {
                                 held_components.remove(&id);
                             } else {
@@ -506,12 +528,17 @@ fn wake_yocto_after_resync(state: &ArchState, queue: &mut Lookat) {
     }
 }
 
-fn enqueue_due_yocto(due: &mut BTreeMap<i64, Duration>, queue: &mut Lookat, now: Duration) {
+fn enqueue_due(
+    due: &mut BTreeMap<i64, Duration>,
+    queue: &mut Lookat,
+    now: Duration,
+    priority: Priority,
+) {
     due.retain(|&id, ready| {
         if *ready > now {
             return true;
         }
-        queue.push(id, Priority::Low);
+        queue.push(id, priority);
         false
     });
 }
@@ -899,7 +926,7 @@ mod tests {
     use super::fixtures::{Fixture, META, SRCMD5, empty_storage};
     use super::{
         ArchState, CheckRetry, Lookat, Priority, Scheduler, complete_check, empty_dirty_state,
-        enqueue_due_yocto, settle_exhausted, wake_yocto_after_resync, wake_yocto_hint,
+        enqueue_due, settle_exhausted, wake_yocto_after_resync, wake_yocto_hint,
     };
 
     #[test]
@@ -908,11 +935,16 @@ mod tests {
         let mut due = BTreeMap::from([(17, ready)]);
         let mut queue = Lookat::default();
 
-        enqueue_due_yocto(&mut due, &mut queue, ready - Duration::from_millis(1));
+        enqueue_due(
+            &mut due,
+            &mut queue,
+            ready - Duration::from_millis(1),
+            Priority::Low,
+        );
         assert!(queue.oldest_queued_at().is_none());
-        enqueue_due_yocto(&mut due, &mut queue, ready);
+        enqueue_due(&mut due, &mut queue, ready, Priority::Low);
         assert_eq!(queue.pop(0), Some(17));
-        enqueue_due_yocto(&mut due, &mut queue, ready);
+        enqueue_due(&mut due, &mut queue, ready, Priority::Low);
         assert_eq!(queue.pop(0), None);
     }
 

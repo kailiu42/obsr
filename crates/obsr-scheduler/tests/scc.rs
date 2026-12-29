@@ -3,6 +3,8 @@
     reason = "the other scheduler scenarios use additional fixture helpers"
 )]
 mod common;
+#[path = "scc/progress.rs"]
+mod progress;
 
 use std::{collections::VecDeque, sync::Mutex, time::Duration};
 
@@ -77,7 +79,11 @@ fn artifact(kind: &str) -> ArtifactRef {
 }
 
 async fn fixture(limit: u8, on_limit: OnLimit) -> Result<Fixture> {
-    let f = Fixture::start_inline(RING).await?;
+    fixture_for(RING, limit, on_limit).await
+}
+
+async fn fixture_for(graph: &str, limit: u8, on_limit: OnLimit) -> Result<Fixture> {
+    let f = Fixture::start_inline(graph).await?;
     let mut tx = f.pool().begin().await?;
     for project in [BOUNDED, PEER] {
         write_policy(
@@ -122,6 +128,7 @@ async fn active(f: &Fixture, project: &str) -> Result<Run> {
 
 async fn check(f: &mut Fixture, project: &str, run: Option<&Run>, jobs: usize) -> Result<Checked> {
     let shard = ShardId(f.target(project).repo_shard_id);
+    let has_seed = !f.target(project).paths.is_empty();
     let prpa = format!("{project}/{REPO}/{ARCH}");
     let epoch = json!({"arch": f.epoch.arch, "epoch": f.epoch.epoch});
     let snapshot = |candidate| Snapshot {
@@ -187,9 +194,26 @@ async fn check(f: &mut Fixture, project: &str, run: Option<&Run>, jobs: usize) -
                     else {
                         return false;
                     };
-                    request.prpa.to_string() == prpa
-                        && matches!(request.selections.as_slice(), [InputSelection::Legacy(input)]
-                            if input.prpa == request.prpa && matches!(input.name.as_str(), "a-lib" | "b-lib"))
+                    let mut local = 0;
+                    let mut seeds = 0;
+                    for selection in request.selections {
+                        match selection {
+                            InputSelection::Legacy(input)
+                                if input.prpa == request.prpa
+                                    && matches!(input.name.as_str(), "a-lib" | "b-lib") =>
+                            {
+                                local += 1
+                            }
+                            InputSelection::Legacy(input)
+                                if input.prpa.project().as_str() == "Inputs"
+                                    && input.name == "seed-lib" =>
+                            {
+                                seeds += 1
+                            }
+                            _ => return false,
+                        }
+                    }
+                    request.prpa.to_string() == prpa && local == 1 && seeds == usize::from(has_seed)
                 })
                 .respond_with(move |_: &Request| {
                     let body = preparations
@@ -401,6 +425,64 @@ async fn checker_discards_at_two_waves() -> Result<()> {
 #[tokio::test]
 async fn checker_never_schedules_a_seventeenth_wave() -> Result<()> {
     run_limit(16, OnLimit::Held, RunState::Held).await
+}
+
+#[tokio::test]
+async fn external_cause_survives_wait_for_unchanged_upstream_binaries() -> Result<()> {
+    let graph = RING
+        .replace("block: never", "block: all\n    paths: [Inputs]")
+        .replace(r#"b-lib\n"#, r#"b-lib seed-lib\n"#)
+        .replace(r#"a-lib\n"#, r#"a-lib seed-lib\n"#)
+        + r#"
+  Inputs:
+    config: "Type: spec"
+    packages:
+      seed:
+        files: { seed.spec: "Name: seed\nVersion: 1\nRelease: 1\n" }
+    binaries:
+      seed-lib: { source: seed }
+"#;
+    let mut f = fixture_for(&graph, 2, OnLimit::Held).await?;
+    let upstream = f.target("Inputs").target.repository_id;
+    assert_eq!(f.check("Inputs").await?.created, 1);
+    let target = f.target(BOUNDED).target.clone();
+    let blocked = check(&mut f, BOUNDED, None, 0).await?;
+    assert!(
+        blocked
+            .state
+            .packstatus
+            .packages
+            .values()
+            .all(|status| status.code == PackageCode::Blocked)
+    );
+    {
+        let mut conn = f.pool().acquire().await?;
+        assert!(ledger::active_runs(&mut conn, &target).await?.is_empty());
+    }
+    // The upstream scheduler only clears its readiness barrier; its binary
+    // catalogue and the consumer's source and policy snapshots do not change.
+    f.states
+        .get_mut(&upstream)
+        .context("upstream scheduler state")?
+        .lastcheck
+        .as_mut()
+        .context("upstream checkpoint")?["notready"] = json!([]);
+    f.restart_checker();
+    let ready = f.check(LEGACY).await?.created;
+    assert_eq!(ready, 1, "block=all allows only the first cycle member");
+    check(&mut f, BOUNDED, None, 0).await?;
+    let first = active(&f, BOUNDED).await?;
+    check(&mut f, BOUNDED, Some(&first), ready).await?;
+    let dispatched = active(&f, BOUNDED).await?;
+    check(&mut f, BOUNDED, Some(&dispatched), 0).await?;
+    assert_eq!(active(&f, BOUNDED).await?.version, dispatched.version);
+    let mut conn = f.pool().acquire().await?;
+    let slots = ledger::spent_slots(&mut conn, &target, first.version.generation).await?;
+    assert_eq!(slots.len(), ready);
+    assert!(slots.iter().all(|slot| slot.wave == 1));
+    drop(conn);
+    f.close().await;
+    Ok(())
 }
 
 #[tokio::test]
