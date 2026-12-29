@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::{collections::HashMap, fs::File, io::Write, os::unix::fs::FileExt};
+use std::{collections::HashMap, fs::File, io::Write, os::unix::fs::FileExt, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use obsr_proto::builder::v1;
@@ -8,7 +8,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempPath};
 
-use super::{LocalBudget, LocalMode, LocalProfile, Session, root};
+use super::{LocalBudget, LocalCancellation, LocalMode, Session, root};
 use crate::core::{self, TrustedProfile};
 
 /// Checked size and digest of one opened regular input object.
@@ -124,10 +124,21 @@ pub(super) struct Inputs {
     install_objects: usize,
 }
 
+#[derive(Debug)]
 pub(super) struct Prepared {
+    pub(super) spec: LaunchSpec,
+    pub(super) disk: ObjectDisk,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LaunchSpec {
     pub(super) run_id: String,
     pub(super) start: v1::Start,
-    pub(super) objects: File,
+}
+
+#[derive(Debug)]
+pub(super) struct ObjectDisk {
+    pub(super) file: File,
     pub(super) path: TempPath,
 }
 
@@ -197,12 +208,13 @@ fn start(body: &[u8], run_id: &String) -> v1::Start {
 }
 
 impl Inputs {
-    pub(super) fn new(
+    pub(super) fn new<T>(
         inputs: PublicInputs,
-        profile: &LocalProfile,
+        trusted: &TrustedProfile,
         budget: LocalBudget,
         recipe_checks: bool,
-    ) -> Result<Self> {
+        resolve_profile: impl FnOnce(&[u8], &[InputObject]) -> Result<([u8; 32], T)>,
+    ) -> Result<(Self, T)> {
         let format = core::recipe_format(&inputs.recipe).context("unsupported local recipe")?;
         let run_id = format!("local-{}", hex::encode(root::nonce()?));
         let mut table = Table::default();
@@ -255,7 +267,6 @@ impl Inputs {
             .transpose()?;
         let config = inputs.config.map(|config| table.push(config)).transpose()?;
         let install_objects = table.inputs.len();
-        let trusted = &profile.trusted;
         let mut wire = spec(
             trusted,
             budget,
@@ -289,17 +300,6 @@ impl Inputs {
             }),
             ..Default::default()
         };
-        let mut digest = Sha256::new();
-        if format == v1::RecipeFormat::Rpm {
-            digest.update(b"obsr-install-key-v1\0");
-        } else {
-            digest.update(b"obsr-install-key-v2\0");
-            digest.update(wire.format.to_le_bytes());
-        }
-        digest.update(profile.fingerprint);
-        digest.update(budget.root_bytes.to_le_bytes());
-        digest.update(build_inputs.encode_to_vec());
-        let key = digest.finalize().into();
         wire.identity = Some(v1::build_spec::Identity::Local(v1::LocalIdentity {
             local_id: inputs.local_id,
         }));
@@ -307,6 +307,7 @@ impl Inputs {
         let install = wire.encode_to_vec();
         core::validate_install_start(&start(&install, &run_id), &run_id, trusted, table.len)?;
         build_inputs = wire.inputs.take().context("missing local inputs")?;
+        let install_key_inputs = build_inputs.encode_to_vec();
         table.blobs = std::mem::take(&mut build_inputs.objects);
 
         let mut sources = Vec::with_capacity(inputs.sources.len());
@@ -332,31 +333,57 @@ impl Inputs {
         });
         let build = wire.encode_to_vec();
         core::validate(&start(&build, &run_id), &run_id, trusted, table.len)?;
-        Ok(Self {
-            key,
-            format,
-            install,
-            build,
-            objects: table.inputs,
-            install_objects,
-        })
+
+        let (fingerprint, selection) = resolve_profile(&install, &table.inputs[..install_objects])?;
+        let mut digest = Sha256::new();
+        if format == v1::RecipeFormat::Rpm {
+            digest.update(b"obsr-install-key-v1\0");
+        } else {
+            digest.update(b"obsr-install-key-v2\0");
+            digest.update(wire.format.to_le_bytes());
+        }
+        digest.update(fingerprint);
+        digest.update(budget.root_bytes.to_le_bytes());
+        digest.update(install_key_inputs);
+        Ok((
+            Self {
+                key: digest.finalize().into(),
+                format,
+                install,
+                build,
+                objects: table.inputs,
+                install_objects,
+            },
+            selection,
+        ))
     }
 
     pub(super) fn prepare(&self, mode: LocalMode, session: &Session<'_>) -> Result<Prepared> {
-        session.cancellation.check()?;
         let (objects, body) = if mode == LocalMode::Install {
             (&self.objects[..self.install_objects], &self.install)
         } else {
             (self.objects.as_slice(), &self.build)
         };
-        let mut spool = NamedTempFile::new_in(session.staging)?;
+        Prepared::freeze(body, objects, session.staging, session.cancellation)
+    }
+}
+
+impl Prepared {
+    pub(super) fn freeze(
+        body: &[u8],
+        objects: &[InputObject],
+        staging: &Path,
+        cancel: &LocalCancellation,
+    ) -> Result<Self> {
+        cancel.check()?;
+        let mut spool = NamedTempFile::new_in(staging)?;
         let mut total = 0;
         let mut buffer = [0; 32 * 1024];
         for object in objects {
             let mut hash = Sha256::new();
             let mut offset = 0;
             while offset < object.size_bytes {
-                session.cancellation.check()?;
+                cancel.check()?;
                 let count = (object.size_bytes - offset).min(buffer.len() as u64) as usize;
                 object.file.read_exact_at(&mut buffer[..count], offset)?;
                 spool.write_all(&buffer[..count])?;
@@ -380,10 +407,14 @@ impl Inputs {
         drop(file);
         let run_id = format!("local-{}", hex::encode(root::nonce()?));
         Ok(Prepared {
-            start: start(body, &run_id),
-            run_id,
-            objects: readonly,
-            path: unlink,
+            spec: LaunchSpec {
+                start: start(body, &run_id),
+                run_id,
+            },
+            disk: ObjectDisk {
+                file: readonly,
+                path: unlink,
+            },
         })
     }
 }

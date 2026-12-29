@@ -78,6 +78,33 @@ impl ContainerLauncher for MustNotLaunch {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn local_kvm_requires_a_frozen_project_kernel() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let staging = tempfile::tempdir()?;
+    let source = directory.path().join("patch.spec");
+    let recipe = b"Name: patch\n";
+    fs::write(&source, recipe)?;
+    let mut inputs = public_inputs(&source, recipe)?;
+    inputs.architecture = std::env::consts::ARCH.into();
+    let error = LocalRun::new_kvm(
+        inputs,
+        budget(),
+        staging.path(),
+        &LocalCancellation::default(),
+        &[],
+    )
+    .expect_err("missing project boot input must fail before launch");
+    assert!(error.is::<kvm::SelectionError>(), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("kernel-obs-build"),
+        "{error:#}"
+    );
+    assert!(fs::read_dir(staging.path())?.next().is_none());
+    Ok(())
+}
+
 #[test]
 fn recipe_check_policy_applies_to_builds_without_affecting_installation() -> Result<()> {
     let staging = tempfile::tempdir()?;
@@ -117,19 +144,19 @@ fn recipe_check_policy_applies_to_builds_without_affecting_installation() -> Res
         assert_eq!(run.install_key(), default.install_key());
         let install = run.inputs.prepare(LocalMode::Install, &session)?;
         let spec = crate::core::validate_install_start(
-            &install.start,
-            &install.run_id,
+            &install.spec.start,
+            &install.spec.run_id,
             &profile.trusted,
-            install.objects.metadata()?.len(),
+            install.disk.file.metadata()?.len(),
         )?;
         assert_eq!(spec.spec().checks, None);
 
         let build = run.inputs.prepare(LocalMode::Build, &session)?;
         let spec = crate::core::validate(
-            &build.start,
-            &build.run_id,
+            &build.spec.start,
+            &build.spec.run_id,
             &profile.trusted,
-            build.objects.metadata()?.len(),
+            build.disk.file.metadata()?.len(),
         )?;
         assert_eq!(
             spec.spec()
@@ -161,16 +188,25 @@ fn changing_recipe_checks_in_the_build_payload_invalidates_its_digest() -> Resul
         staging: staging.path(),
     };
     let mut build = run.inputs.prepare(LocalMode::Build, &session)?;
-    let object_len = build.objects.metadata()?.len();
-    let validated =
-        crate::core::validate(&build.start, &build.run_id, &profile.trusted, object_len)?;
+    let object_len = build.disk.file.metadata()?.len();
+    let validated = crate::core::validate(
+        &build.spec.start,
+        &build.spec.run_id,
+        &profile.trusted,
+        object_len,
+    )?;
     let mut spec = validated.spec().clone();
     let checks = spec.checks.as_mut().expect("missing recipe check policy");
     assert_eq!(checks.recipe_checks, Some(true));
     checks.recipe_checks = Some(false);
-    build.start.spec = spec.encode_to_vec();
+    build.spec.start.spec = spec.encode_to_vec();
     assert!(matches!(
-        crate::core::validate(&build.start, &build.run_id, &profile.trusted, object_len),
+        crate::core::validate(
+            &build.spec.start,
+            &build.spec.run_id,
+            &profile.trusted,
+            object_len
+        ),
         Err(crate::core::ValidationError::SpecDigest)
     ));
     Ok(())
@@ -216,10 +252,10 @@ fn local_runscripts_preserve_default_empty_and_partial_selections() -> Result<()
         };
         let prepared = run.inputs.prepare(LocalMode::Install, &session)?;
         let spec = crate::core::validate_install_start(
-            &prepared.start,
-            &prepared.run_id,
+            &prepared.spec.start,
+            &prepared.spec.run_id,
             &profile.trusted,
-            prepared.objects.metadata()?.len(),
+            prepared.disk.file.metadata()?.len(),
         )?;
         assert_eq!(spec.bootstrap().preinstall, [1, 2]);
         assert_eq!(spec.bootstrap().runscripts, expected);
@@ -254,10 +290,10 @@ fn prefixed_dsc_selects_debian_before_build_sources_are_omitted_for_install() ->
     };
     let install = debian.inputs.prepare(LocalMode::Install, &session)?;
     let spec = crate::core::validate_install_start(
-        &install.start,
-        &install.run_id,
+        &install.spec.start,
+        &install.spec.run_id,
         &profile.trusted,
-        install.objects.metadata()?.len(),
+        install.disk.file.metadata()?.len(),
     )?;
     assert_eq!(
         spec.spec().format(),

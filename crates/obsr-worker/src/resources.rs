@@ -85,7 +85,6 @@ impl Resources {
         config: &WorkerConfig,
         cache_growth: u64,
         delegated: bool,
-        native_boot: Option<&obsr_builder::kvm::BootPlan>,
     ) -> Result<Self> {
         if let Some(kube) = &config.kubernetes {
             let explicit = config
@@ -195,14 +194,12 @@ impl Resources {
         let native = build
             .native_kvm
             .as_ref()
-            .zip(native_boot)
-            .map(|(profile, boot)| -> Result<_> {
+            .map(|profile| -> Result<_> {
                 let disk_overhead = (u64::from(profile.input_mib)
                     + u64::from(profile.output_mib)
                     + u64::from(profile.filesystem_mib))
                     * MIB;
-                let memory_overhead =
-                    crate::executor::native::memory_overhead(config, profile, boot)?;
+                let memory_overhead = crate::executor::native::memory_overhead(config, profile);
                 Ok(NativeCharge {
                     disk_overhead,
                     memory_overhead,
@@ -223,10 +220,16 @@ impl Resources {
             .map(|native| native.static_charge(capacity.disk_bytes));
         let worst = native_static
             .and_then(Result::ok)
-            .map_or(static_charge, |native| ResourceVector {
-                disk_bytes: native.disk_bytes.max(static_charge.disk_bytes),
-                memory_bytes: native.memory_bytes.max(static_charge.memory_bytes),
-                ..static_charge
+            .map_or(static_charge, |native| {
+                if config.native_only() {
+                    native
+                } else {
+                    ResourceVector {
+                        disk_bytes: native.disk_bytes.max(static_charge.disk_bytes),
+                        memory_bytes: native.memory_bytes.max(static_charge.memory_bytes),
+                        ..static_charge
+                    }
+                }
             });
         if config.yocto.is_none()
             && (native_static.is_some_and(|charge| charge.is_err())
@@ -260,7 +263,7 @@ impl Resources {
             native_pod: None,
             vm: build.vm_type,
             delegated,
-            rollout: Rollout::load(config, native_boot)?,
+            rollout: Rollout::load(config)?,
         })
     }
 
@@ -271,7 +274,14 @@ impl Resources {
     ) -> Result<T> {
         match &self.rollout {
             Some(rollout) => rollout.admit(assign, decide),
-            None => decide(assign, Route::Legacy, 0, &mut || Ok(())),
+            None => {
+                let route = if self.native.is_some() {
+                    Route::Native
+                } else {
+                    Route::Legacy
+                };
+                decide(assign, route, 0, &mut || Ok(()))
+            }
         }
     }
 
@@ -297,7 +307,7 @@ impl Resources {
     pub(crate) fn native_active(&self) -> Result<bool> {
         self.rollout
             .as_ref()
-            .map_or(Ok(false), Rollout::native_active)
+            .map_or(Ok(self.native.is_some()), Rollout::native_active)
     }
 
     pub(crate) fn check_route(&self, assign: &AssignJob) -> Option<crate::rollout::CheckRoute> {
@@ -360,11 +370,6 @@ impl Resources {
             return None;
         }
         let shadow = self.charge(grant, Execution::NativeKvm).ok()?;
-        let reserved_cpu = shadow.cpu_millis.max(grant.cpu_limit_millis);
-        let shadow = ResourceVector {
-            cpu_millis: reserved_cpu,
-            ..shadow
-        };
         (fits(shadow, rollout.shadow_budget) && fits(shadow, subtract(remaining, primary)))
             .then_some(shadow)
     }
@@ -374,7 +379,8 @@ impl Resources {
         assign: &AssignJob,
         arch: &str,
     ) -> Result<(), RejectReason> {
-        if self.native_pod.is_some() && !crate::executor::native::supports(&assign.buildinfo, arch)
+        if (self.native_pod.is_some() || (self.native.is_some() && self.rollout.is_none()))
+            && !crate::executor::native::supports(&assign.buildinfo, arch)
         {
             return Err(RejectReason::InvalidGrant);
         }
@@ -470,6 +476,7 @@ impl Resources {
             },
             Execution::NativeKvm => {
                 let native = self.native.as_ref().ok_or(RejectReason::ExceedsCapacity)?;
+                charge.cpu_millis = charge.cpu_millis.max(grant.cpu_limit_millis);
                 charge.disk_bytes = native
                     .disk_charge(charge.disk_bytes, self.capacity.disk_bytes)
                     .ok_or(RejectReason::ExceedsCapacity)?;
@@ -505,16 +512,19 @@ impl Resources {
     }
 
     pub(crate) fn advertised(&self, remaining: ResourceVector) -> ResourceVector {
-        // Wire quantities are the largest grant we can still accept, excluding
-        // overhead. The next assignment may still route to legacy.
+        // Wire quantities are the largest grant we can still accept, excluding overhead.
         let mut available = subtract(remaining, self.overhead);
         if let Some(native) = &self.native {
+            let native_disk =
+                native.advertised_disk(remaining.disk_bytes, self.capacity.disk_bytes);
             available.memory_bytes = remaining
                 .memory_bytes
-                .saturating_sub(native.memory_overhead.max(self.overhead.memory_bytes));
-            available.disk_bytes = available
-                .disk_bytes
-                .min(native.advertised_disk(remaining.disk_bytes, self.capacity.disk_bytes));
+                .saturating_sub(native.memory_overhead);
+            available.disk_bytes = if self.rollout.is_some() {
+                available.disk_bytes.min(native_disk)
+            } else {
+                native_disk
+            };
         }
         if let Some(native) = &self.native_pod {
             available.disk_bytes = native.advertised_disk(available.disk_bytes);
@@ -830,7 +840,7 @@ mod tests {
             .expect("fits an idle host");
         assert_eq!(legacy.disk_bytes, 22 * MIB);
         assert!(!fits(legacy, resources.remaining([static_native])));
-        assert_eq!(resources.advertised(capacity).disk_bytes, 20 * MIB);
+        assert_eq!(resources.advertised(capacity).disk_bytes, 23 * MIB);
         assert_eq!(resources.advertised(capacity).memory_bytes, 7424 * MIB);
         let oversized = ResourceGrant {
             charged: Some(vector(1000, 7424 * MIB + 1, MIB)),
@@ -855,7 +865,7 @@ mod tests {
             Ok(static_charge)
         );
         let remaining = resources.remaining([static_charge; 23]);
-        assert_eq!(resources.advertised(remaining).disk_bytes, 12 * MIB);
+        assert_eq!(resources.advertised(remaining).disk_bytes, 18 * MIB);
         assert!(fits(static_charge, remaining));
         assert_eq!(
             resources.remaining([static_charge; 24]),
@@ -925,8 +935,12 @@ mod tests {
     }
 
     #[test]
-    fn mixed_advertising_accepts_the_same_full_grant_on_either_route() {
-        let resources = native_resources(vector(8000, 16 * MIB, 100 * MIB));
+    fn mixed_advertising_accepts_the_same_full_grant_on_either_route() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let resources = Resources {
+            rollout: Some(Rollout::fixture(&state.path().join("pool"))?),
+            ..native_resources(vector(8000, 16 * MIB, 100 * MIB))
+        };
         for (disk_left, advertised_disk, limiting_route) in
             [(20, 16, Execution::Legacy), (8, 2, Execution::NativeKvm)]
         {
@@ -946,6 +960,39 @@ mod tests {
                 .unwrap();
             assert!(!fits(too_large, remaining));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_only_rejects_other_recipes_and_routes_rpms_without_rollout() -> Result<()> {
+        let resources = native_resources(vector(4000, 16 * MIB, 100 * MIB));
+        let mut assign = AssignJob {
+            buildinfo: b"<buildinfo><arch>x86_64</arch><file>example.dsc</file><config>Type: dsc</config></buildinfo>".to_vec(),
+            ..AssignJob::default()
+        };
+        assert_eq!(
+            resources.check_assignment(&assign, "x86_64"),
+            Err(RejectReason::InvalidGrant)
+        );
+        assign.buildinfo = b"<buildinfo><arch>x86_64</arch><file>example.spec</file><config>Type: spec</config></buildinfo>".to_vec();
+        assert_eq!(resources.check_assignment(&assign, "x86_64"), Ok(()));
+        let route = resources.admit(assign, |_, route, _, accept| {
+            accept()?;
+            Ok(route)
+        })?;
+        assert_eq!(route, Route::Native);
+        let burst = ResourceGrant {
+            cpu_limit_millis: 1500,
+            ..root_grant(12 * MIB)
+        };
+        assert_eq!(
+            resources
+                .charge(&burst, Execution::NativeKvm)
+                .unwrap()
+                .cpu_millis,
+            1500
+        );
+        Ok(())
     }
 
     #[test]

@@ -31,28 +31,16 @@ storage:
   # client_identity_file: /etc/obsr/secrets/storage/identity.pem
 
 build:
-  obs_build: /usr/bin/build
+  obs_build: /usr/bin/build  # Omit for native-only KVM workers; required for an executor rollout.
   root_dir: /var/lib/obsr-worker/roots
   # Supported backends: kvm for production, podman for development and end-to-end testing.
   vm_type: kvm
   vm:
     overhead: 512  # MiB reserved per KVM build for QEMU
-  # Optional native RPM runner; omit this whole block for legacy obs-build.
-  # Minimal multi-tenant configuration (uses default /usr/lib/obsr/native-runner.cpio
-  # and dedicated /boot/kernel.obs.guest + /boot/initrd.obs.guest):
+  # Enable native RPM/KVM execution with native_kvm: {} and supply
+  # kernel-obs-build in the project's frozen VMinstall list. Without this
+  # block, the worker runs obs-build. The budget overrides below are optional.
   # native_kvm:
-  #   policy: pinned-only
-  #
-  # Minimal trusted-pool configuration (defaults to policy: project-first when
-  # trusted_pool exactly matches worker.pool):
-  # native_kvm:
-  #   trusted_pool: default
-  #
-  # Optional overrides (all default to the values shown; fallback_kernel and
-  # fallback_initrd must be set together or both omitted):
-  #   runner: /usr/lib/obsr/native-runner.cpio
-  #   fallback_kernel: /boot/kernel.obs.guest
-  #   fallback_initrd: /boot/initrd.obs.guest
   #   input_mib: 4096
   #   output_mib: 2048
   #   filesystem_mib: 1024

@@ -9,8 +9,11 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::process::Stdio;
 
 use anyhow::{Context as _, Result, ensure};
-use obsr_builder::kvm::BootPlan;
-use obsr_proto::RESOURCE_PROTOCOL_REVISION;
+use obsr_builder::kvm::{
+    BootPlan, PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES, PROJECT_BOOT_OVERLAY_MAX_BYTES,
+    PROJECT_BOOT_PAIR_MAX_BYTES,
+};
+use obsr_proto::PROJECT_BOOT_PROTOCOL_REVISION;
 use obsr_proto::builder::v1::{Manifest, Outcome};
 use obsr_proto::worker::v1::{
     BinaryInput, ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
@@ -23,6 +26,7 @@ use crate::fixture::{
     ARCH, DISK, IMAGE, LOCK, MEMORY, docker, has_log_line, install_and_apply, log_tail,
     mount_readonly,
 };
+use crate::{BOOT_FILENAME, BOOT_NAME, FrozenBoot};
 
 const PROJECT_CERTIFICATE: &[u8] = include_bytes!("../fixtures/project-certificate.pem");
 const CERTIFICATE_SPEC: &str = include_str!("../fixtures/native-project-certificate.spec");
@@ -50,7 +54,7 @@ const MAX_SHADOW_LOG: u64 = 64 * 1024;
 const RPM_MAGIC: [u8; 4] = [0xed, 0xab, 0xee, 0xdb];
 const LEGACY_BOOT_LOCK: &str = include_str!("../fixtures/legacy-kvm-rpms.lock");
 
-pub(super) async fn check_native_project_certificate(bundle: &BootPlan) -> Result<()> {
+pub(super) async fn check_native_project_certificate(boot: &FrozenBoot) -> Result<()> {
     static RECIPE: OnceLock<String> = OnceLock::new();
     static SOURCES: OnceLock<[(&str, &[u8]); 1]> = OnceLock::new();
     let sources = SOURCES.get_or_init(|| {
@@ -59,7 +63,7 @@ pub(super) async fn check_native_project_certificate(bundle: &BootPlan) -> Resul
         [(CERTIFICATE_FILENAME, recipe.as_bytes())]
     });
     check_compare(
-        bundle,
+        boot,
         CompareCase {
             package: CERTIFICATE_PACKAGE,
             job: 41,
@@ -75,13 +79,13 @@ pub(super) async fn check_native_project_certificate(bundle: &BootPlan) -> Resul
     .await
 }
 
-pub(super) async fn check_native_project_public_key(bundle: &BootPlan) -> Result<()> {
+pub(super) async fn check_native_project_public_key(boot: &FrozenBoot) -> Result<()> {
     static RECIPE: OnceLock<String> = OnceLock::new();
     static SOURCES: OnceLock<[SourceView; 1]> = OnceLock::new();
     let key = project_public_key_armor();
     let recipe = RECIPE.get_or_init(|| PUBLIC_KEY_SPEC.replace("@SHA256@", &hex_sha256(key)));
     check_compare(
-        bundle,
+        boot,
         CompareCase {
             package: PUBLIC_KEY_PACKAGE,
             job: 43,
@@ -97,10 +101,10 @@ pub(super) async fn check_native_project_public_key(bundle: &BootPlan) -> Result
     .await
 }
 
-pub(super) async fn check_rpm_compare(bundle: &BootPlan) -> Result<()> {
+pub(super) async fn check_rpm_compare(boot: &FrozenBoot) -> Result<()> {
     let (baseline, version_release, sources) = patch_sources()?;
     check_compare(
-        bundle,
+        boot,
         CompareCase {
             package: PATCH_PACKAGE,
             job: 42,
@@ -130,7 +134,7 @@ struct CompareCase<'a> {
     recipe_log: &'a [&'a str],
 }
 
-async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
+async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
     const LEASE: u64 = 11;
     let CompareCase {
         package,
@@ -144,7 +148,8 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
         recipe_log,
     } = case;
     let revision = source_revision(sources);
-    let (binaries, dependencies) = native_rpms()?;
+    let bundle = boot.comparison_plan()?;
+    let (binaries, dependencies) = native_rpms(boot)?;
     let capture = if package == PATCH_PACKAGE {
         std::env::var_os("OBSR_NATIVE_KVM_RAW_CAPTURE")
             .map(tempfile::tempdir_in)
@@ -189,7 +194,7 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
         cpu_limit_millis: 1_000,
     };
     let (mut worker, group) = native_worker(
-        bundle,
+        &bundle,
         ReplayInputs { sources, binaries },
         &grant,
         baseline,
@@ -203,7 +208,6 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
         worker.gateway.project_public_key(key.to_vec());
     }
     worker.storage.require_lease(LEASE);
-    // The host-managed guest startup probe has its own 30-second deadline.
     let session = tokio::select! {
         session = worker.gateway.accept_within(Duration::from_secs(45)) => session,
         _ = worker.child.wait() => None,
@@ -212,6 +216,7 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
         session.with_context(|| format!("compare worker did not connect: {}", worker.output()))?;
     ensure!(
         session.hello.execution_class() == ExecutionClass::Kvm
+            && session.hello.protocol_revision == PROJECT_BOOT_PROTOCOL_REVISION
             && !session
                 .hello
                 .capabilities
@@ -220,7 +225,9 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
         "an unpromoted compare worker must not advertise native primary: {:?}",
         session.hello
     );
-    session.welcome_revision(RESOURCE_PROTOCOL_REVISION).await;
+    session
+        .welcome_revision(PROJECT_BOOT_PROTOCOL_REVISION)
+        .await;
     ensure!(
         session.ready().await.free_slots == 1,
         "compare worker was not ready"
@@ -284,7 +291,7 @@ async fn check_compare(bundle: &BootPlan, case: CompareCase<'_>) -> Result<()> {
             format!("{package}-debugsource-{version_release}.{ARCH}.rpm"),
         ]);
     }
-    let shadow_log = check_shadow(&sample, bundle, job, &group, recipe_log, &artifacts)
+    let shadow_log = check_shadow(&sample, &bundle, job, &group, recipe_log, &artifacts)
         .with_context(|| worker.output())?;
     let primary = capture
         .as_ref()
@@ -531,7 +538,7 @@ fn check_shadow(
             && observation["outcome"] == Outcome::Success.as_str_name()
             && observation["composition_sha256"]
                 == hex::encode(bundle.identity().composition_sha256),
-        "shadow observation did not report success for this attempt and host-managed boot: {observation}\n{}",
+        "shadow observation did not report success for this attempt and frozen project boot: {observation}\n{}",
         log_tail(&log)
     );
     ensure!(
@@ -625,40 +632,20 @@ async fn native_worker(
     write_private(&key, &pki.client_key);
     write_private(&secret, SECRET);
 
-    let mut native_overrides = String::new();
-    if let Some(runner) = std::env::var_os("OBSR_NATIVE_KVM_RUNNER") {
-        let runner = PathBuf::from(runner);
-        writeln!(&mut native_overrides, "    runner: {runner:?}")?;
-    }
-    match (
-        std::env::var_os("OBSR_NATIVE_KVM_FALLBACK_KERNEL"),
-        std::env::var_os("OBSR_NATIVE_KVM_FALLBACK_INITRD"),
-    ) {
-        (Some(kernel), Some(initrd)) => {
-            let kernel = PathBuf::from(kernel);
-            let initrd = PathBuf::from(initrd);
-            writeln!(&mut native_overrides, "    fallback_kernel: {kernel:?}")?;
-            writeln!(&mut native_overrides, "    fallback_initrd: {initrd:?}")?;
-        }
-        (None, None) => {}
-        _ => anyhow::bail!(
-            "set both OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD or omit both"
-        ),
-    }
     let config = root.path().join("worker.yaml");
     let capture_dir = root.path().join("capture");
     let evidence_dir = root.path().join("evidence");
     for dir in [&capture_dir, &evidence_dir] {
         fs::DirBuilder::new().mode(0o700).create(dir)?;
     }
-    let manifest = hex::encode(bundle.composition_sha256());
+    let manifest = hex::encode(bundle.identity().composition_sha256);
     let configuration = hex_sha256(BUILD_CONFIG.as_bytes());
     let quota = hex_sha256(&grant.encode_to_vec());
     fs::write(
         &config,
         format!(
             r#"
-capacity: {{cpu_millis: 2000, memory: 6912, disk: 4096}}
+capacity: {{cpu_millis: 2000, memory: 8192, disk: 4096}}
 worker:
   id: integration-worker
   pool: integration
@@ -689,8 +676,7 @@ build:
   kill_grace: 3s
   vm: {{memory: {memory}, disk: {disk}, swap: 128, overhead: {HOST_OVERHEAD_MIB}, filesystem: ext4}}
   native_kvm:
-    policy: pinned-only
-{native_overrides}    input_mib: {INPUT_MIB}
+    input_mib: {INPUT_MIB}
     output_mib: {MAX_OUTPUT_MIB}
     filesystem_mib: {FILESYSTEM_MIB}
     guest_reserved_mib: {GUEST_RESERVED_MIB}
@@ -736,7 +722,11 @@ telemetry:
             // Test-local group labels only; the empty evidence directory never permits promotion.
             legacy_image = hex_sha256(b"acceptance:obs-build"),
             candidate_image = hex_sha256(b"acceptance:native"),
-            shadow_memory = MEMORY + (GUEST_RESERVED_MIB + HOST_OVERHEAD_MIB) * MIB,
+            shadow_memory = MEMORY
+                + (GUEST_RESERVED_MIB + HOST_OVERHEAD_MIB) * MIB
+                + (INPUT_MIB * MIB)
+                    .min(PROJECT_BOOT_PAIR_MAX_BYTES + PROJECT_BOOT_OVERLAY_MAX_BYTES + 3)
+                + PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES,
             shadow_disk = DISK + (INPUT_MIB + FILESYSTEM_MIB + 2 * MAX_OUTPUT_MIB + 3) * MIB,
         ),
     )?;
@@ -780,12 +770,13 @@ async fn rollout(config: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn native_rpms() -> Result<(Vec<storage::LockedBinary>, String)> {
+fn native_rpms(boot: &FrozenBoot) -> Result<(Vec<storage::LockedBinary>, String)> {
     let cache = fs::canonicalize(
         std::env::var_os("OBSR_LEAP_PATCH_FIXTURE").context("set OBSR_LEAP_PATCH_FIXTURE")?,
     )?;
     let mut container = docker();
     mount_readonly(&mut container, &cache, "/rpms")?;
+    mount_readonly(&mut container, &boot.path, "/project-boot.rpm")?;
     container.args([
         "--entrypoint",
         "/usr/bin/rpm",
@@ -818,7 +809,18 @@ fn native_rpms() -> Result<(Vec<storage::LockedBinary>, String)> {
         container.arg(format!("/rpms/{filename}"));
         rpms.push((sha256, name, epoch, version, release, arch, filename));
     }
-    // The whole-file SHA-256 pins come from the checked-in lock; RPM supplies
+    let boot_sha256 = hex::encode(boot.sha256);
+    container.arg("/project-boot.rpm");
+    rpms.push((
+        boot_sha256.as_str(),
+        BOOT_NAME,
+        "-",
+        "1",
+        "1",
+        ARCH,
+        BOOT_FILENAME.into(),
+    ));
+    // The whole-file SHA-256 pins come from the lock and test input; RPM supplies
     // just the separate OBS header identifiers needed in buildinfo.
     let headers = container
         .output()
@@ -844,7 +846,11 @@ fn native_rpms() -> Result<(Vec<storage::LockedBinary>, String)> {
             "invalid OBS header identifier for {filename}"
         );
         let hdrmd5 = header[..32].to_ascii_lowercase();
-        let path = cache.join(&filename);
+        let path = if name == BOOT_NAME {
+            boot.path.clone()
+        } else {
+            cache.join(&filename)
+        };
         let size = path.metadata()?.len();
         let mut digest = [0; 32];
         hex::decode_to_slice(sha256, &mut digest)?;
@@ -854,6 +860,9 @@ fn native_rpms() -> Result<(Vec<storage::LockedBinary>, String)> {
         )?;
         if epoch != "-" {
             write!(&mut dependencies, r#" epoch="{epoch}""#)?;
+        }
+        if name == BOOT_NAME {
+            dependencies.push_str(r#" vminstall="1""#);
         }
         // obs-build must boot and initialize the RPM database before installing
         // the normal dependency set. The native replay sees the same directives.

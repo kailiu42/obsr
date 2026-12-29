@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::{
-    env,
-    ffi::OsString,
-    fmt,
+    borrow::Cow,
+    env, fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -22,12 +21,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_builder::{
-    kvm::{
-        BootPlan, DEFAULT_FALLBACK_INITRD_PATH, DEFAULT_FALLBACK_KERNEL_PATH, DEFAULT_RUNNER_PATH,
-    },
+    kvm::BootPlan,
     local::{
-        self, ContainerConnection, ContainerLaunch, ContainerLauncher, LocalBudget,
-        LocalCancellation, LocalProfile, PtyInput, PtyIo, ReapError,
+        self, ContainerConnection, ContainerLaunch, ContainerLauncher, LocalBudget, LocalProfile,
+        PtyInput, PtyIo, ReapError,
     },
 };
 use rustix::{
@@ -38,12 +35,6 @@ use rustix::{
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-
-use super::BackendChoice;
-use crate::context::Context as CliContext;
-
-#[cfg(test)]
-mod tests;
 
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 const MIB: u64 = 1024 * 1024;
@@ -63,133 +54,72 @@ impl fmt::Display for ProfileMismatch {
 impl std::error::Error for ProfileMismatch {}
 
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one inline runtime per local command"
+)]
 pub(super) enum Runtime {
-    Kvm(Kvm),
+    Kvm(BootPlan),
     Podman(Podman),
 }
 
 impl Runtime {
-    pub(super) async fn load(
-        context: &CliContext,
-        backend: BackendChoice,
-        arch: &str,
-        expected: Option<(String, &'static str)>,
-    ) -> Result<Self> {
-        Self::load_for_profile(context, backend, arch, expected, false).await
+    pub(super) fn kvm(plan: BootPlan, expected: &str, mismatch: &'static str) -> Result<Self> {
+        ensure!(
+            expected.strip_prefix("kvm:").is_some_and(|digest| {
+                let mut expected = [0; 32];
+                hex::decode_to_slice(digest, &mut expected).is_ok()
+                    && expected == plan.composition_sha256()
+            }),
+            ProfileMismatch(mismatch)
+        );
+        Ok(Self::Kvm(plan))
     }
 
-    /// Reenter a registered root whose profile may predate four-format bootstrap.
-    pub(super) async fn load_registered(
-        context: &CliContext,
-        backend: BackendChoice,
+    pub(super) fn podman(
         arch: &str,
-        expected_profile: String,
-        mismatch: &'static str,
-    ) -> Result<Self> {
-        Self::load_for_profile(
-            context,
-            backend,
-            arch,
-            Some((expected_profile, mismatch)),
-            true,
-        )
-        .await
-    }
-
-    async fn load_for_profile(
-        context: &CliContext,
-        backend: BackendChoice,
-        arch: &str,
-        expected: Option<(String, &'static str)>,
+        expected: Option<(&str, &'static str)>,
         allow_legacy_bootstrap: bool,
     ) -> Result<Self> {
-        let host_arch = super::host_arch();
-        ensure!(
-            arch == host_arch,
-            "the native local builder requires the host architecture {host_arch} (requested {arch})"
-        );
-        match backend {
-            BackendChoice::Kvm => {
-                context
-                    .with_local_interrupt(async |interrupt| {
-                        super::run_local_with_interrupt(
-                            move |cancel| {
-                                let kvm = Kvm::load_for_profile(
-                                    |name| env::var_os(name),
-                                    host_arch,
-                                    expected
-                                        .as_ref()
-                                        .map(|(id, message)| (id.as_str(), *message)),
-                                    cancel,
-                                )?;
-                                kvm.probe(cancel)?;
-                                Ok(Self::Kvm(kvm))
-                            },
-                            async {
-                                let _ = interrupt.await;
-                            },
-                        )
-                        .await
-                    })
-                    .await
-            }
-            BackendChoice::Podman => {
-                let legacy_profile = if allow_legacy_bootstrap {
-                    expected.as_ref().map(|(id, _)| id.as_str())
-                } else {
-                    None
-                };
-                let podman = Podman::load(arch, legacy_profile)?;
-                if let Some((id, message)) = expected {
-                    ensure!(podman.id == id, ProfileMismatch(message));
-                }
-                Ok(Self::Podman(podman))
-            }
+        check_arch(arch)?;
+        let legacy_profile = expected
+            .filter(|_| allow_legacy_bootstrap)
+            .map(|(id, _)| id);
+        let podman = Podman::load(arch, legacy_profile)?;
+        if let Some((id, mismatch)) = expected {
+            ensure!(podman.id == id, ProfileMismatch(mismatch));
         }
+        Ok(Self::Podman(podman))
     }
 
     pub(super) fn is_kvm(&self) -> bool {
         matches!(self, Self::Kvm(_))
     }
 
-    pub(super) fn profile_id(&self) -> &str {
+    pub(super) fn profile_id(&self) -> Cow<'_, str> {
         match self {
-            Self::Kvm(kvm) => &kvm.id,
-            Self::Podman(podman) => &podman.id,
+            Self::Kvm(plan) => format!("kvm:{}", hex::encode(plan.composition_sha256())).into(),
+            Self::Podman(podman) => podman.id.as_str().into(),
         }
     }
 
     pub(super) fn profile(&self) -> LocalProfile {
         match self {
-            Self::Kvm(kvm) => LocalProfile::kvm(&kvm.bundle),
+            Self::Kvm(plan) => LocalProfile::kvm(plan),
             Self::Podman(podman) => podman.profile.clone(),
         }
     }
 
     pub(super) fn budget(&self) -> LocalBudget {
-        let (memory_bytes, disk_bytes, root_bytes) = match self {
-            Self::Kvm(_) => (3 * GIB + 128 * MIB, 4 * GIB, 4 * GIB + 256 * MIB),
-            Self::Podman(podman) => (3 * GIB, podman.capacity, podman.capacity),
-        };
-        LocalBudget {
-            cpu_millis: 2_000,
-            memory_bytes,
-            disk_bytes,
-            root_bytes,
-            jobs: 2,
-            wall_timeout: Duration::from_secs(3600),
-            handshake_timeout: Duration::from_secs(30),
-            heartbeat_timeout: Duration::from_secs(30),
-            log_idle_timeout: Duration::from_secs(180),
-            max_log_bytes: 64 * MIB,
-            max_output_bytes: GIB,
-            max_output_files: 256,
+        match self {
+            Self::Kvm(_) => kvm_budget(),
+            Self::Podman(podman) => budget(3 * GIB, podman.capacity, podman.capacity),
         }
     }
 
     pub(super) fn backend(&mut self) -> local::Backend<'_> {
         match self {
-            Self::Kvm(kvm) => local::Backend::Kvm(&kvm.bundle),
+            Self::Kvm(plan) => local::Backend::Kvm(plan),
             Self::Podman(podman) => local::Backend::Container(podman),
         }
     }
@@ -274,83 +204,33 @@ impl Runtime {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct Kvm {
-    bundle: BootPlan,
-    id: String,
+pub(super) fn check_arch(arch: &str) -> Result<()> {
+    let host_arch = super::host_arch();
+    ensure!(
+        arch == host_arch,
+        "the native local builder requires the host architecture {host_arch} (requested {arch})"
+    );
+    Ok(())
 }
 
-impl Kvm {
-    fn load_fixed(
-        runner: Option<&Path>,
-        fallback: Option<(&Path, &Path)>,
-        arch: &str,
-    ) -> Result<Self> {
-        let bundle = BootPlan::load(runner, fallback).map_err(|error| {
-            let runner_source = if runner.is_some() {
-                format!("explicit {KVM_RUNNER}")
-            } else {
-                format!("default {DEFAULT_RUNNER_PATH}")
-            };
-            let fallback_source = if fallback.is_some() {
-                format!("explicit {KVM_KERNEL} and {KVM_INITRD}")
-            } else {
-                format!(
-                    "dedicated {DEFAULT_FALLBACK_KERNEL_PATH} + {DEFAULT_FALLBACK_INITRD_PATH}; \
-                     generic host kernels are not auto-discovered. To use one, set {KVM_KERNEL} \
-                     and {KVM_INITRD} together (host initrds can contain secrets)"
-                )
-            };
-            let diagnostic = format!(
-                "local KVM boot materials are invalid (runner: {runner_source}; \
-                 fallback: {fallback_source}). Invalid explicit paths never fall back to \
-                 automatic discovery: {error:#}"
-            );
-            error.context(diagnostic)
-        })?;
-        let identity = bundle.identity();
-        ensure!(
-            identity.architecture == arch,
-            "host-managed KVM boot materials do not match architecture {arch}"
-        );
-        let id = format!("kvm:{}", hex::encode(identity.composition_sha256));
-        Ok(Self { bundle, id })
-    }
+pub(super) fn kvm_budget() -> LocalBudget {
+    budget(3 * GIB + 128 * MIB, 4 * GIB, 4 * GIB + 256 * MIB)
+}
 
-    fn load_for_profile(
-        lookup: impl Fn(&str) -> Option<OsString>,
-        arch: &str,
-        expected: Option<(&str, &'static str)>,
-        cancel: &LocalCancellation,
-    ) -> Result<Self> {
-        ensure!(
-            cancel.as_driver().reason().is_none(),
-            "local operation canceled"
-        );
-        let paths = KvmBootSelection::from_lookup(lookup)?;
-        let fallback = paths
-            .fallback
-            .as_ref()
-            .map(|(kernel, initrd)| (kernel.as_path(), initrd.as_path()));
-        let loaded = Self::load_fixed(paths.runner.as_deref(), fallback, arch);
-        ensure!(
-            cancel.as_driver().reason().is_none(),
-            "local operation canceled"
-        );
-        let kvm = loaded?;
-        if let Some((id, message)) = expected {
-            ensure!(kvm.id == id, ProfileMismatch(message));
-        }
-        Ok(kvm)
-    }
-
-    fn probe(&self, cancel: &LocalCancellation) -> Result<()> {
-        self.bundle
-            .probe_with_cancellation(cancel.as_driver())
-            .map_err(|error| {
-                let diagnostic = format!("local KVM startup probe failed: {error:#}");
-                error.context(diagnostic)
-            })
+fn budget(memory_bytes: u64, disk_bytes: u64, root_bytes: u64) -> LocalBudget {
+    LocalBudget {
+        cpu_millis: 2_000,
+        memory_bytes,
+        disk_bytes,
+        root_bytes,
+        jobs: 2,
+        wall_timeout: Duration::from_secs(3600),
+        handshake_timeout: Duration::from_secs(30),
+        heartbeat_timeout: Duration::from_secs(30),
+        log_idle_timeout: Duration::from_secs(180),
+        max_log_bytes: 64 * MIB,
+        max_output_bytes: GIB,
+        max_output_files: 256,
     }
 }
 
@@ -493,46 +373,6 @@ impl Podman {
         let mut command = podman_command(self.tooling.path(), None);
         command.arg("unshare");
         command
-    }
-}
-
-const KVM_RUNNER: &str = "OBSR_NATIVE_KVM_RUNNER";
-const KVM_KERNEL: &str = "OBSR_NATIVE_KVM_FALLBACK_KERNEL";
-const KVM_INITRD: &str = "OBSR_NATIVE_KVM_FALLBACK_INITRD";
-
-#[derive(Debug)]
-struct KvmBootSelection {
-    runner: Option<PathBuf>,
-    fallback: Option<(PathBuf, PathBuf)>,
-}
-
-impl KvmBootSelection {
-    fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
-        if lookup("OBSR_NATIVE_KVM_BUNDLE").is_some()
-            || lookup("OBSR_NATIVE_KVM_PUBLIC_KEY").is_some()
-        {
-            bail!(
-                "OBSR_NATIVE_KVM_BUNDLE and OBSR_NATIVE_KVM_PUBLIC_KEY were removed; use the \
-                 host-managed runner (default {DEFAULT_RUNNER_PATH} or {KVM_RUNNER}) and dedicated \
-                 {DEFAULT_FALLBACK_KERNEL_PATH} + {DEFAULT_FALLBACK_INITRD_PATH} (or {KVM_KERNEL} \
-                 and {KVM_INITRD})"
-            );
-        }
-        let path = |name| {
-            let Some(raw) = lookup(name) else {
-                return Ok(None);
-            };
-            let path = PathBuf::from(raw);
-            ensure!(path.is_absolute(), "{name} must be an absolute path");
-            Ok(Some(path))
-        };
-        let runner = path(KVM_RUNNER)?;
-        let fallback = match (path(KVM_KERNEL)?, path(KVM_INITRD)?) {
-            (Some(kernel), Some(initrd)) => Some((kernel, initrd)),
-            (None, None) => None,
-            _ => bail!("{KVM_KERNEL} and {KVM_INITRD} must be set together or both omitted"),
-        };
-        Ok(Self { runner, fallback })
     }
 }
 

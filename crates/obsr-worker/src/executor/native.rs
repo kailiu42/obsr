@@ -1,6 +1,6 @@
 //! Native KVM is chosen before admission; this executor never publishes a result.
 
-mod boot;
+pub(crate) mod boot;
 
 use std::{
     cell::Cell,
@@ -8,19 +8,20 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use md5::{Digest, Md5};
 use obsr_builder::{
+    core::TrustedProfile,
     driver::{Cancellation, RunRequest, RunResult},
-    kvm::{self, BootPlan, VmBudget},
+    kvm::{self, VmBudget},
 };
 use obsr_buildrecipe::recipe::RecipeType;
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::{
-    builder::v1::{self as wire, Outcome, Phase, Sample, StopReason, envelope::Body},
+    builder::v1::{self as wire, Outcome, Phase, StopReason, envelope::Body},
     worker::v1::{BootFailure, CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry},
 };
 use tokio::sync::watch;
@@ -31,7 +32,7 @@ use super::{
 };
 use crate::{
     Runtime,
-    config::{NativeBootPolicy, NativeKvm, WorkerConfig},
+    config::{NativeKvm, WorkerConfig},
     inputs::PreparedInputs,
     resources::MIB,
     slot::DrainCause,
@@ -47,21 +48,21 @@ const HEARTBEAT_MS: u64 = 15_000;
 #[error("creating native KVM job cgroup")]
 struct CgroupSetup;
 
-pub(crate) fn load(config: &WorkerConfig) -> Result<Option<BootPlan>> {
-    let Some(native) = &config.build.native_kvm else {
+#[derive(Debug, thiserror::Error)]
+#[error("{}", crate::recipe_checks::NATIVE_REQUIRED)]
+struct RecipeChecksUnavailable;
+
+pub(crate) fn load(config: &WorkerConfig) -> Result<Option<TrustedProfile>> {
+    if config.build.native_kvm.is_none() {
         return Ok(None);
-    };
-    let bundle = BootPlan::load(Some(&native.runner), native.fallback_pair())?;
+    }
+    let profile = kvm::trusted_profile();
     ensure!(
-        bundle.profile().architecture == config.worker.hostarch,
+        profile.architecture == config.worker.hostarch,
         "native KVM profile does not match this worker architecture"
     );
-    ensure!(
-        fs_allowance(native, config.build.logsizelimit).is_some(),
-        "native KVM filesystem allowance does not cover log and staging metadata"
-    );
-    bundle.probe()?;
-    Ok(Some(bundle))
+    kvm::check_host()?;
+    Ok(Some(profile))
 }
 
 pub(crate) fn supports(buildinfo: &[u8], architecture: &str) -> bool {
@@ -92,20 +93,12 @@ pub(crate) fn input_stage_cap(config: &NativeKvm) -> u64 {
     u64::from(config.input_mib) * MIB
 }
 
-pub(crate) fn memory_overhead(
-    config: &WorkerConfig,
-    native: &NativeKvm,
-    fixed: &BootPlan,
-) -> Result<u64> {
-    let vm = (u64::from(config.build.vm.overhead) + u64::from(native.guest_reserved_mib)) * MIB;
-    let project = if config.native_boot_policy() == Some(NativeBootPolicy::ProjectFirst) {
-        boot::memory_reservation(input_stage_cap(native), fixed.overlay_bytes())
-            .context("native boot memory reservation exceeds accounting")?
-    } else {
-        0
-    };
-    vm.checked_add(project)
-        .context("native KVM memory exceeds accounting")
+pub(crate) fn memory_overhead(config: &WorkerConfig, native: &NativeKvm) -> u64 {
+    host_memory_overhead(config, native) + u64::from(native.guest_reserved_mib) * MIB
+}
+
+pub(crate) fn host_memory_overhead(config: &WorkerConfig, native: &NativeKvm) -> u64 {
+    u64::from(config.build.vm.overhead) * MIB + boot::memory_reservation(input_stage_cap(native))
 }
 
 pub(crate) struct Attempt {
@@ -166,22 +159,21 @@ pub(crate) async fn execute(
                         )
                         .await
                     } else {
-                        let stats = if observed.project {
-                            ObsStatistics::default()
-                        } else {
-                            observed.guest.statistics()
-                        };
-                        match collect(attempt, report, stats).await {
+                        match collect(attempt, report).await {
                             Ok(result) => result,
                             Err(error) => {
-                                let settlement = boot::classify(&error, false);
+                                let settlement = boot::classify(&error);
                                 failure(&root, error, settlement).await
                             }
                         }
                     }
                 }
                 Err(error) => {
-                    let mut settlement = boot::classify(&error, observed.project);
+                    let mut settlement = if error.is::<RecipeChecksUnavailable>() {
+                        boot::Settlement::plain(JobOutcome::Failed)
+                    } else {
+                        boot::classify(&error)
+                    };
                     if observed.oom_kills.is_some() {
                         settlement.outcome = JobOutcome::Failed;
                         settlement.stage = None;
@@ -280,14 +272,10 @@ fn rejected_report(run: &RunResult, observed: &Observed) -> Option<boot::Settlem
     if observed.oom_kills.is_some() {
         Some(boot::Settlement::plain(JobOutcome::Failed))
     } else if matches!(outcome, Outcome::InfrastructureFailure | Outcome::Capacity)
-        || (observed.project && outcome == Outcome::Timeout && observed.guest.started.is_none())
+        || (outcome == Outcome::Timeout && !observed.guest_started)
     {
         // A guest report is not independent evidence of a host fault or sizing error.
-        Some(if observed.project {
-            boot::Settlement::project(BootFailure::Session)
-        } else {
-            boot::Settlement::plain(JobOutcome::Failed)
-        })
+        Some(boot::Settlement::project(BootFailure::Session))
     } else {
         None
     }
@@ -305,13 +293,10 @@ fn build(
         .native_kvm
         .as_ref()
         .context("missing native KVM configuration")?;
-    let fixed = runtime
+    let profile = runtime
         .native_kvm
-        .as_ref()
-        .context("missing probed native KVM bundle")?;
-    let policy = config
-        .native_boot_policy()
-        .context("missing native KVM boot policy")?;
+        .as_deref()
+        .context("missing native KVM profile")?;
     let plan = BuildPlan::new(&attempt.info)?;
     let run_id = format!(
         "{}.{}.{}",
@@ -326,7 +311,7 @@ fn build(
         &plan,
         &attempt.inputs,
         (&run_id, attempt.identity, cancellation),
-        fixed.profile(),
+        profile,
         limits,
         object_budget,
     )?;
@@ -339,21 +324,13 @@ fn build(
     // vm.memory_bytes already includes the guest-side boot reservation.
     let host_memory = vm
         .memory_bytes
-        .checked_add(
-            memory_overhead(config, native, fixed)? - u64::from(native.guest_reserved_mib) * MIB,
-        )
+        .checked_add(host_memory_overhead(config, native))
         .context("native cgroup limit exceeds admitted memory")?;
     let group = runtime
         .cgroups
         .as_ref()
-        .map(|groups| {
-            groups.create(
-                attempt.slot,
-                Some(cpu_limit),
-                groups.has_memory().then_some(host_memory),
-            )
-        })
-        .transpose()
+        .context(CgroupSetup)?
+        .create(attempt.slot, Some(cpu_limit), Some(host_memory))
         .context(CgroupSetup)?;
     let mut log = OpenOptions::new()
         .append(true)
@@ -363,41 +340,33 @@ fn build(
         run_id: &run_id,
         start: packed.start,
         objects: packed.objects.as_file(),
-        profile: fixed.profile(),
+        profile,
         staging: &attempt.root,
         cancellation,
     };
-    let project = Cell::new(false);
     let qemu_oom_before = Cell::new(None);
-    let group_path = group.as_ref().map(crate::cgroup::JobCgroup::path);
+    let group_path = Some(group.path());
     let result = kvm::execute_selected_in_cgroup(
-        fixed,
+        profile,
         vm,
         &attempt.root,
         group_path,
         request,
         |objects, spec| {
-            if attempt.info.check == Some(false) {
-                ensure!(
-                    crate::recipe_checks::accepted(runtime)
-                        && runtime
-                            .resources
-                            .check_native_launch(&attempt.info, attempt.grant.as_ref())?,
-                    crate::recipe_checks::NATIVE_REQUIRED
-                );
+            let selected = boot::select(spec, objects, remaining, cancellation, group_path)?;
+            if attempt.info.check == Some(false)
+                && !(crate::recipe_checks::accepted_native_boot(
+                    runtime,
+                    &selected.identity().composition_sha256,
+                ) && runtime
+                    .resources
+                    .check_native_launch(&attempt.info, attempt.grant.as_ref())
+                    .context(RecipeChecksUnavailable)?)
+            {
+                return Err(RecipeChecksUnavailable.into());
             }
-            let selected = boot::select(
-                fixed,
-                policy,
-                spec,
-                objects,
-                remaining,
-                cancellation,
-                group_path,
-            )?;
-            project.set(selected.is_some());
-            boot::record(&run_id, policy, selected.as_ref().unwrap_or(fixed));
-            qemu_oom_before.set(group.as_ref().and_then(crate::cgroup::JobCgroup::oom_kills));
+            boot::record(&run_id, &selected);
+            qemu_oom_before.set(group.oom_kills());
             Ok(selected)
         },
         |body| {
@@ -408,21 +377,20 @@ fn build(
                 log_error = Some(error);
                 cancellation.stop(StopReason::Canceled);
             }
-            observed.guest.event(body);
+            if matches!(body, Body::PhaseStarted(event) if event.phase == Phase::Prepare as i32) {
+                observed.guest_started = true;
+            }
         },
     );
-    observed.project = project.get();
-    if let Some(group) = group {
-        // Host accounting is kept separate from the guest measurements.
-        if let Some(peak) = read_counter(&group.path().join("memory.peak")) {
-            metrics::gauge!("obsr_worker_native_qemu_memory_peak_bytes").set(peak as f64);
-        }
-        observed.oom_kills = qemu_oom_before
-            .get()
-            .zip(group.oom_kills())
-            .and_then(|(before, after)| after.checked_sub(before))
-            .filter(|&count| count != 0);
+    // Host accounting is kept separate from the guest measurements.
+    if let Some(peak) = read_counter(&group.path().join("memory.peak")) {
+        metrics::gauge!("obsr_worker_native_qemu_memory_peak_bytes").set(peak as f64);
     }
+    observed.oom_kills = qemu_oom_before
+        .get()
+        .zip(group.oom_kills())
+        .and_then(|(before, after)| after.checked_sub(before))
+        .filter(|&count| count != 0);
     observed.log_failed = log_error.is_some();
     let result = result?;
     if let Some(error) = log_error {
@@ -533,11 +501,7 @@ pub(crate) fn limits(
     ))
 }
 
-async fn collect(
-    attempt: Attempt,
-    run: RunResult,
-    mut stats: ObsStatistics,
-) -> Result<BuildResult> {
+async fn collect(attempt: Attempt, run: RunResult) -> Result<BuildResult> {
     let report = run.report;
     let outcome = match Outcome::try_from(report.outcome)? {
         Outcome::Success => JobOutcome::Succeeded,
@@ -579,7 +543,7 @@ async fn collect(
             attempt.identity.job_id,
             attempt.clock,
         )?
-        .write(&attempt.root, &mut result, &mut stats)
+        .write(&attempt.root, &mut result, &mut ObsStatistics::default())
         .await?;
     } else if outcome == JobOutcome::Failed && !report.unmet_dynamic_requirements.is_empty() {
         let bytes = generated(&report.unmet_dynamic_requirements)?;
@@ -640,139 +604,46 @@ fn generated(requirements: &[String]) -> Result<Vec<u8>> {
 
 #[derive(Default)]
 struct Observed {
-    project: bool,
     log_failed: bool,
     oom_kills: Option<u32>,
-    guest: GuestObservations,
+    guest_started: bool,
 }
 
-/// Read-only observations of protocol events; no runtime or publication state.
+/// Untrusted guest measurements for private shadow evidence only.
 #[derive(Default)]
 pub(crate) struct GuestObservations {
-    last: Sample,
-    pressure: [Option<u64>; 3],
-    count: u32,
-    started: Option<Instant>,
-    main_start: Option<Instant>,
-    main_end: Option<Instant>,
-    finished: Option<Instant>,
-    setup_cpu: Option<u64>,
-    post_cpu: Option<u64>,
-    final_cpu: Option<u64>,
+    memory_bytes: Option<u64>,
+    root_bytes: Option<u64>,
 }
 
 impl Observed {
     fn publication_telemetry(&self) -> Option<ResourceTelemetry> {
-        if let Some(oom_kills) = self.oom_kills {
-            return Some(ResourceTelemetry {
-                oom_kills: Some(oom_kills),
-                ..Default::default()
-            });
-        }
-        if self.project {
-            return None;
-        }
-        self.guest.telemetry()
+        self.oom_kills.map(|oom_kills| ResourceTelemetry {
+            oom_kills: Some(oom_kills),
+            ..Default::default()
+        })
     }
 }
 
 impl GuestObservations {
     pub(crate) fn event(&mut self, body: &Body) {
-        let now = Instant::now();
-        self.finished = Some(now);
-        match body {
-            Body::PhaseStarted(phase) if phase.phase == Phase::Prepare as i32 => {
-                self.started = Some(now);
-            }
-            Body::PhaseStarted(phase) if phase.phase == Phase::Build as i32 => {
-                self.main_start = Some(now);
-            }
-            Body::PhaseEnded(phase) if phase.phase == Phase::Build as i32 => {
-                self.main_end = Some(now);
-            }
-            _ => {}
-        }
         if let Body::Sample(sample) = body {
-            self.count = self.count.saturating_add(1);
-            self.last.memory_peak_bytes = self.last.memory_peak_bytes.max(sample.memory_peak_bytes);
-            self.last.memory_working_set_bytes = self
-                .last
-                .memory_working_set_bytes
-                .max(sample.memory_working_set_bytes);
-            self.last.root_used_peak_bytes = self
-                .last
-                .root_used_peak_bytes
-                .max(sample.root_used_peak_bytes);
-            self.last.oom_kills = self.last.oom_kills.max(sample.oom_kills);
-            if let Some(psi) = sample.psi.as_ref() {
-                let pressure = [psi.cpu, psi.memory, psi.io].map(|value| value?.some_usec);
-                for (last, value) in self.pressure.iter_mut().zip(pressure) {
-                    *last = value.or(*last);
-                }
-            }
-            if let Some(cpu) = sample.cpu_usage_usec {
-                let phase = sample.phase.and_then(|value| Phase::try_from(value).ok());
-                let kind = wire::SampleKind::try_from(sample.kind).ok();
-                match (kind, phase) {
-                    (Some(wire::SampleKind::PhaseBoundary), Some(Phase::Build)) => {
-                        self.setup_cpu = Some(cpu);
-                    }
-                    (Some(wire::SampleKind::PhaseBoundary), Some(Phase::Check)) => {
-                        self.post_cpu = Some(cpu);
-                    }
-                    (Some(wire::SampleKind::Final), _) => self.final_cpu = Some(cpu),
-                    _ => {}
-                }
-            }
+            self.memory_bytes = self.memory_bytes.max(sample.memory_peak_bytes);
+            self.root_bytes = self.root_bytes.max(sample.root_used_peak_bytes);
         }
     }
 
     pub(crate) fn peaks(&self) -> (Option<u64>, Option<u64>) {
-        (self.last.memory_peak_bytes, self.last.root_used_peak_bytes)
+        (self.memory_bytes, self.root_bytes)
     }
 
     pub(crate) fn statistics(&self) -> ObsStatistics {
-        let mut stats = ObsStatistics::default();
-        stats.disk_size = self
-            .last
-            .root_used_peak_bytes
-            .map(|bytes| bytes.div_ceil(MIB));
-        stats.memory_size = self.last.memory_peak_bytes.map(|bytes| bytes.div_ceil(MIB));
-        stats
+        ObsStatistics::from_sample(Some(&ResourceTelemetry {
+            disk_peak_bytes: self.root_bytes,
+            memory_peak_bytes: self.memory_bytes,
+            ..Default::default()
+        }))
     }
-
-    fn telemetry(&self) -> Option<ResourceTelemetry> {
-        if self.count == 0 && self.started.is_none() {
-            return None;
-        }
-        let sample = &self.last;
-        let [cpu_pressure_us, memory_pressure_us, io_pressure_us] = self.pressure;
-        Some(ResourceTelemetry {
-            setup_wall_ms: elapsed_ms(self.started, self.main_start),
-            setup_cpu_ms: self.setup_cpu.map(|usec| usec / 1000),
-            main_wall_ms: elapsed_ms(self.main_start, self.main_end),
-            main_cpu_ms: cpu_ms(self.setup_cpu, self.post_cpu),
-            post_wall_ms: elapsed_ms(self.main_end, self.finished),
-            post_cpu_ms: cpu_ms(self.post_cpu, self.final_cpu),
-            working_set_peak_bytes: sample.memory_working_set_bytes,
-            memory_peak_bytes: sample.memory_peak_bytes,
-            disk_peak_bytes: sample.root_used_peak_bytes,
-            oom_kills: sample.oom_kills.and_then(|count| u32::try_from(count).ok()),
-            cpu_pressure_us,
-            memory_pressure_us,
-            io_pressure_us,
-            sample_count: (self.count != 0).then_some(self.count),
-            ..ResourceTelemetry::default()
-        })
-    }
-}
-
-fn elapsed_ms(start: Option<Instant>, end: Option<Instant>) -> Option<u64> {
-    u64::try_from(end?.checked_duration_since(start?)?.as_millis()).ok()
-}
-
-fn cpu_ms(start: Option<u64>, end: Option<u64>) -> Option<u64> {
-    Some(end?.checked_sub(start?)? / 1000)
 }
 
 #[cfg(test)]
@@ -780,7 +651,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_rpm_is_limited_to_the_signed_native_architecture() {
+    fn native_rpm_is_limited_to_the_native_architecture() {
         const BUILDINFO: &str = "<buildinfo><arch>x86_64</arch><file>patch.spec</file><config>Type: spec</config></buildinfo>";
         assert!(supports(BUILDINFO.as_bytes(), "x86_64"));
         for arch in ["aarch64", "s390x", "ppc64le"] {
@@ -811,44 +682,12 @@ mod tests {
     #[test]
     fn disconnect_keeps_the_last_guest_measurement_without_inventing_a_final_value() {
         let mut observed = GuestObservations::default();
-        observed.event(&Body::Sample(Sample {
+        observed.event(&Body::Sample(wire::Sample {
             memory_peak_bytes: Some(900),
-            ..Sample::default()
+            ..Default::default()
         }));
-        observed.event(&Body::Sample(Sample::default()));
-        let telemetry = observed.telemetry().expect("has an observation");
-        assert_eq!(telemetry.memory_peak_bytes, Some(900));
-        assert_eq!(telemetry.disk_peak_bytes, None);
-        assert_eq!(telemetry.oom_kills, None);
-    }
-
-    #[test]
-    fn guest_oom_kill_counter_preserves_missing_zero_and_kills() {
-        let mut observed = GuestObservations::default();
-        observed.event(&Body::Sample(Sample {
-            oom_events: Some(3),
-            ..Sample::default()
-        }));
-        assert_eq!(observed.telemetry().and_then(|value| value.oom_kills), None);
-        observed.event(&Body::Sample(Sample {
-            oom_events: Some(3),
-            oom_kills: Some(0),
-            ..Sample::default()
-        }));
-        assert_eq!(
-            observed.telemetry().and_then(|value| value.oom_kills),
-            Some(0)
-        );
-        observed.event(&Body::Sample(Sample {
-            oom_events: Some(4),
-            oom_kills: Some(2),
-            ..Sample::default()
-        }));
-        observed.event(&Body::Sample(Sample::default()));
-        assert_eq!(
-            observed.telemetry().and_then(|value| value.oom_kills),
-            Some(2)
-        );
+        observed.event(&Body::Sample(wire::Sample::default()));
+        assert_eq!(observed.peaks(), (Some(900), None));
     }
 
     #[test]
@@ -856,18 +695,15 @@ mod tests {
         let run = RunResult {
             report: wire::BuildReport {
                 outcome: Outcome::Capacity.into(),
+                observations: vec![wire::Sample {
+                    oom_kills: Some(5),
+                    ..Default::default()
+                }],
                 ..Default::default()
             },
             artifacts: None,
         };
-        let mut observed = Observed {
-            project: true,
-            ..Default::default()
-        };
-        observed.guest.event(&Body::Sample(Sample {
-            oom_kills: Some(5),
-            ..Default::default()
-        }));
+        let mut observed = Observed::default();
         let rejected = rejected_report(&run, &observed).expect("not a host resource failure");
         assert_eq!(rejected.outcome, JobOutcome::Failed);
         assert_eq!(rejected.stage, Some(BootFailure::Session));
@@ -883,61 +719,5 @@ mod tests {
                 .and_then(|sample| sample.oom_kills),
             Some(1)
         );
-    }
-
-    #[test]
-    fn guest_pressure_keeps_missing_totals_unknown() {
-        let mut observed = GuestObservations::default();
-        observed.event(&Body::Sample(Sample {
-            psi: Some(wire::PressureStall {
-                memory: Some(wire::Pressure {
-                    some_usec: None,
-                    full_usec: Some(30),
-                }),
-                ..wire::PressureStall::default()
-            }),
-            ..Sample::default()
-        }));
-        let telemetry = observed.telemetry().expect("has an observation");
-        assert_eq!(telemetry.cpu_pressure_us, None);
-        assert_eq!(telemetry.memory_pressure_us, None);
-        assert_eq!(telemetry.io_pressure_us, None);
-    }
-
-    #[test]
-    fn guest_pressure_keeps_last_some_total_per_resource() {
-        let mut observed = GuestObservations::default();
-        observed.event(&Body::Sample(Sample {
-            psi: Some(wire::PressureStall {
-                cpu: Some(wire::Pressure {
-                    some_usec: Some(0),
-                    full_usec: None,
-                }),
-                memory: Some(wire::Pressure {
-                    some_usec: Some(220),
-                    full_usec: Some(30),
-                }),
-                io: None,
-            }),
-            ..Sample::default()
-        }));
-        observed.event(&Body::Sample(Sample {
-            psi: Some(wire::PressureStall {
-                cpu: None,
-                memory: Some(wire::Pressure {
-                    some_usec: None,
-                    full_usec: Some(40),
-                }),
-                io: Some(wire::Pressure {
-                    some_usec: Some(420),
-                    full_usec: Some(32),
-                }),
-            }),
-            ..Sample::default()
-        }));
-        let telemetry = observed.telemetry().expect("has an observation");
-        assert_eq!(telemetry.cpu_pressure_us, Some(0));
-        assert_eq!(telemetry.memory_pressure_us, Some(220));
-        assert_eq!(telemetry.io_pressure_us, Some(420));
     }
 }

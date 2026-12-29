@@ -169,7 +169,7 @@ async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Resu
         (&[][..], "vm", "kvm"),
         (&["--backend", "kvm"][..], "any", "kvm"),
     ] {
-        let server = ScriptedServer::start([
+        let mut steps = vec![
             ScriptedStep::new("GET", "/build/P/standard/_buildconfig", 200, "Type: spec\n"),
             ScriptedStep::new(
                 "GET",
@@ -177,17 +177,31 @@ async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Resu
                 200,
                 format!(r#"{{"isolation_policy":"{policy}"}}"#),
             ),
-        ])
-        .await;
+        ];
+        if backend == "kvm" {
+            let arch = std::env::consts::ARCH;
+            steps.push(
+                ScriptedStep::new(
+                    "POST",
+                    &format!("/build/P/standard/{arch}/pkg/_buildinfo"),
+                    200,
+                    format!(r#"<buildinfo project="P" repository="standard" package="pkg"><arch>{arch}</arch></buildinfo>"#),
+                )
+                .with_body(SPEC, false),
+            );
+        }
+        let server = ScriptedServer::start(steps).await;
         let dir = setup(&server)?;
         let output = command(&dir, &["build", "standard", std::env::consts::ARCH])
             .args(options)
             .env("OSC_ACCESS_TOKEN", "account-a")
-            .env("OBSR_NATIVE_KVM_RUNNER", dir.path().join("missing-runner"))
             .output()
             .await?;
         let error = String::from_utf8(output.stderr)?;
         assert!(!output.status.success());
+        server.verify().unwrap_or_else(|mismatch| {
+            panic!("{options:?}: {mismatch}\n{error}");
+        });
         if backend == "podman" {
             assert!(
                 error.contains("OBSR_LOCAL_PODMAN_ROOTS") || error.contains("must run rootless"),
@@ -195,13 +209,10 @@ async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Resu
             );
         } else {
             assert!(
-                error.contains("OBSR_NATIVE_KVM_RUNNER") && error.contains("missing-runner"),
+                error.contains("kernel-obs-build") && error.contains("VMinstall"),
                 "{error}"
             );
         }
-        server
-            .verify()
-            .expect("failed backend preflight must stop before buildinfo");
     }
     Ok(())
 }
@@ -251,13 +262,6 @@ async fn native_chroot_rejects_work_registered_for_a_different_credential() -> R
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-#[path = "fixtures/kvm/support.rs"]
-mod kvm_fixture;
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[tokio::test]
 async fn kvm_chroot_rejects_invalid_options_before_entry() -> Result<()> {
     let server = ScriptedServer::start([]).await;
@@ -279,93 +283,6 @@ async fn kvm_chroot_rejects_invalid_options_before_entry() -> Result<()> {
     assert!(error.contains("existing"), "{error}");
     check_unchanged()?;
 
-    // Legacy env vars report migration error without echoing values.
-    for (env_name, secret_val) in [
-        (
-            "OBSR_NATIVE_KVM_BUNDLE",
-            "/secret/legacy/bundle/RECOGNIZABLE",
-        ),
-        ("OBSR_NATIVE_KVM_PUBLIC_KEY", "RECOGNIZABLE_KEY_VALUE"),
-    ] {
-        let output = chroot().env(env_name, secret_val).output().await?;
-        assert!(!output.status.success());
-        let error = String::from_utf8(output.stderr)?;
-        for hint in [
-            "OBSR_NATIVE_KVM_BUNDLE",
-            "OBSR_NATIVE_KVM_PUBLIC_KEY",
-            "removed",
-        ] {
-            assert!(error.contains(hint), "{error}");
-        }
-        assert!(!error.contains("RECOGNIZABLE"), "{error}");
-        check_unchanged()?;
-    }
-
-    // Half-pair env vars are rejected without echoing values.
-    for (env_name, val) in [
-        (
-            "OBSR_NATIVE_KVM_FALLBACK_KERNEL",
-            "/boot/RECOGNIZABLE_KERNEL",
-        ),
-        (
-            "OBSR_NATIVE_KVM_FALLBACK_INITRD",
-            "/boot/RECOGNIZABLE_INITRD",
-        ),
-    ] {
-        let output = chroot().env(env_name, val).output().await?;
-        assert!(!output.status.success());
-        let error = String::from_utf8(output.stderr)?;
-        assert!(
-            error.contains("must be set together or both omitted"),
-            "{error}"
-        );
-        assert!(!error.contains("RECOGNIZABLE"), "{error}");
-        check_unchanged()?;
-    }
-
-    for explicit_fallback in [false, true] {
-        let mut cmd = chroot();
-        cmd.env("OBSR_NATIVE_KVM_RUNNER", dir.path().join("missing-runner"));
-        if explicit_fallback {
-            cmd.env(
-                "OBSR_NATIVE_KVM_FALLBACK_KERNEL",
-                dir.path().join("missing-kernel"),
-            )
-            .env(
-                "OBSR_NATIVE_KVM_FALLBACK_INITRD",
-                dir.path().join("missing-initrd"),
-            );
-        }
-        let output = cmd.output().await?;
-        assert!(!output.status.success());
-        let error = String::from_utf8(output.stderr)?;
-        for hint in [
-            "explicit OBSR_NATIVE_KVM_RUNNER",
-            "missing-runner",
-            "never fall back",
-        ] {
-            assert!(error.contains(hint), "{error}");
-        }
-        if explicit_fallback {
-            assert!(
-                error.contains("explicit OBSR_NATIVE_KVM_FALLBACK_KERNEL"),
-                "{error}"
-            );
-            assert!(error.contains("OBSR_NATIVE_KVM_FALLBACK_INITRD"), "{error}");
-            assert!(!error.contains("dedicated /boot/"), "{error}");
-        } else {
-            assert!(
-                error.contains("dedicated /boot/kernel.obs.guest"),
-                "{error}"
-            );
-            assert!(
-                error.contains("generic host kernels are not auto-discovered"),
-                "{error}"
-            );
-        }
-        check_unchanged()?;
-    }
-
     server.verify().expect("chroot must not send a request");
     Ok(())
 }
@@ -375,71 +292,20 @@ async fn kvm_chroot_rejects_invalid_options_before_entry() -> Result<()> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[tokio::test]
-async fn kvm_chroot_rejects_missing_fallback_and_changed_profile_before_entry() -> Result<()> {
-    // Production requires root-owned, non-writable boot ancestors. The fixture does not boot.
-    if !rustix::process::geteuid().is_root() {
-        return Ok(());
-    }
+async fn kvm_chroot_tells_old_roots_to_rebuild_without_touching_the_registry() -> Result<()> {
     let server = ScriptedServer::start([]).await;
     let dir = setup(&server)?;
     let arch = std::env::consts::ARCH;
     let profile = format!("kvm:{}", "aa".repeat(32));
     let root = register_native_root(&dir, "kvm", &profile, arch)?;
     let check_unchanged = check_native_registry_unchanged(&dir, &root)?;
-    let boot = tempfile::tempdir_in("/")?;
-    let (runner, kernel, initrd) = kvm_fixture::install(boot.path(), arch, "fixture", 1, None)?;
-    let chroot = || {
-        let mut cmd = command(&dir, &["chroot", "--backend", "kvm"]);
-        cmd.env("OSC_ACCESS_TOKEN", "account-a")
-            .env("OBSR_NATIVE_KVM_RUNNER", &runner);
-        cmd
-    };
-
-    // Do not touch the host /boot; exercise omission when the dedicated pair is absent.
-    if [
-        obsr_builder::kvm::DEFAULT_FALLBACK_KERNEL_PATH,
-        obsr_builder::kvm::DEFAULT_FALLBACK_INITRD_PATH,
-    ]
-    .iter()
-    .any(|path| {
-        fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    }) {
-        let output = chroot().output().await?;
-        assert!(!output.status.success());
-        let error = String::from_utf8(output.stderr)?;
-        for hint in [
-            "explicit OBSR_NATIVE_KVM_FALLBACK_KERNEL",
-            "OBSR_NATIVE_KVM_FALLBACK_INITRD",
-            "/boot/",
-        ] {
-            assert!(error.contains(hint), "{error}");
-        }
-        check_unchanged()?;
-    }
-
-    let enter_with = |kernel: &Path| {
-        let mut cmd = chroot();
-        cmd.env("OBSR_NATIVE_KVM_FALLBACK_KERNEL", kernel)
-            .env("OBSR_NATIVE_KVM_FALLBACK_INITRD", &initrd);
-        cmd
-    };
-    let output = enter_with(&boot.path().join("missing-kernel"))
+    let output = command(&dir, &["chroot", "--backend", "kvm"])
+        .env("OSC_ACCESS_TOKEN", "account-a")
         .output()
         .await?;
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr)?;
-    assert!(
-        error.contains("explicit OBSR_NATIVE_KVM_FALLBACK_KERNEL"),
-        "{error}"
-    );
-    assert!(error.contains("OBSR_NATIVE_KVM_FALLBACK_INITRD"), "{error}");
-    assert!(!error.contains("/boot/"), "{error}");
-    check_unchanged()?;
-
-    let output = enter_with(&kernel).output().await?;
-    assert!(!output.status.success());
-    let error = String::from_utf8(output.stderr)?;
-    assert!(error.contains("profile changed"), "{error}");
+    assert!(error.contains("frozen project KVM boot inputs"), "{error}");
     assert!(
         error.contains("osc build --backend kvm --clean online"),
         "{error}"
@@ -447,6 +313,22 @@ async fn kvm_chroot_rejects_missing_fallback_and_changed_profile_before_entry() 
     check_unchanged()?;
 
     server.verify().expect("chroot must not send a request");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn kvm_extractor_dispatches_before_cli_parsing() -> Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_osc"))
+        .arg(obsr_builder::kvm::extract::CHILD_ARG)
+        .output()
+        .await?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }
 

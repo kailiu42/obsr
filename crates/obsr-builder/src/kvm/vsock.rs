@@ -218,10 +218,6 @@ pub(super) struct Listeners([Socket; 3]);
 
 pub(super) enum Boot<'a> {
     Service(&'a ValidatedSpec),
-    Probe {
-        run_id: &'a str,
-        architecture: &'a str,
-    },
     Local {
         start: LocalStart,
         run_id: &'a str,
@@ -233,13 +229,13 @@ impl Boot<'_> {
     pub(super) fn run_id(&self) -> &str {
         match self {
             Self::Service(spec) => &spec.spec().run_id,
-            Self::Probe { run_id, .. } | Self::Local { run_id, .. } => run_id,
+            Self::Local { run_id, .. } => run_id,
         }
     }
 
     pub(super) fn mode(&self) -> Option<LocalMode> {
         match self {
-            Self::Service(_) | Self::Probe { .. } => None,
+            Self::Service(_) => None,
             Self::Local { start, .. } => Some(start.mode),
         }
     }
@@ -253,6 +249,7 @@ impl Listeners {
             socket.bind(&address)?;
             Ok(socket)
         })
+        .context("listen on three private AF_VSOCK ports")
     }
 
     pub(super) fn bind_each(mut bind: impl FnMut(usize) -> Result<Socket>) -> Result<Self> {
@@ -317,7 +314,7 @@ impl Listeners {
             .map_err(|_| anyhow::anyhow!("invalid guest challenge proof"))?;
         let architecture = match &session {
             Boot::Service(spec) => spec.spec().build_arch.as_str(),
-            Boot::Local { architecture, .. } | Boot::Probe { architecture, .. } => architecture,
+            Boot::Local { architecture, .. } => architecture,
         };
         ensure!(
             capabilities.architecture == architecture,
@@ -332,7 +329,6 @@ impl Listeners {
         ensure!(
             match &session {
                 Boot::Service(spec) => spec.spec().required_features.iter().all(|f| has_feature(f)),
-                Boot::Probe { .. } => SUPPORTED_FEATURES.iter().copied().all(has_feature),
                 Boot::Local { .. } => {
                     has_feature(LOCAL_ROOT_FEATURE)
                         && SUPPORTED_FEATURES.iter().copied().all(has_feature)

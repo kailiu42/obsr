@@ -14,8 +14,9 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use obsr_builder::{
-    driver::{Cancellation, ReapError, RunRequest},
-    kvm::{self, BootIdentity, BootPlan, BootSource, VmBudget},
+    core::TrustedProfile,
+    driver::{Cancellation, RunRequest},
+    kvm::{self, BootIdentity, VmBudget},
 };
 use obsr_model::xml::BuildInfo;
 use obsr_proto::{
@@ -38,7 +39,6 @@ use crate::{
     config::WorkerConfig,
     executor::{BuildClock, BuildPlan, native, native_inputs},
     inputs::PreparedInputs,
-    resources::MIB,
     slot::{DrainCause, OWNER},
 };
 
@@ -200,15 +200,11 @@ impl Drop for Shadow {
 /// The caller must reserve `request.slot` exclusively outside the primary slot range.
 pub(crate) fn start(
     config: &WorkerConfig,
-    boot: Arc<BootPlan>,
+    profile: Arc<TrustedProfile>,
     cgroups: Arc<Cgroups>,
     request: Request,
     mut stop: watch::Receiver<CancelMode>,
 ) -> Result<Shadow> {
-    ensure!(
-        matches!(boot.source(), BootSource::Fixed),
-        "shadow requires the pinned KVM boot pair"
-    );
     let native = config
         .build
         .native_kvm
@@ -218,7 +214,7 @@ pub(crate) fn start(
         native::limits(config, native, &request.inputs.0, request.grant.as_ref())?;
     let host_memory = vm
         .memory_bytes
-        .checked_add(u64::from(config.build.vm.overhead) * MIB)
+        .checked_add(native::host_memory_overhead(config, native))
         .context("shadow cgroup limit exceeds admitted memory")?;
     let settings = Settings {
         workerid: config.worker.id.clone(),
@@ -226,11 +222,7 @@ pub(crate) fn start(
         vm,
         cpu,
         host_memory,
-        // The primary pays for the existing source/package staging; this
-        // separate input reservation pays only for the immutable object disk.
-        objects: native::input_stage_cap(native)
-            .checked_sub(request.inputs.1.native_staged_bytes)
-            .context("shadow input staging exceeds its budget")?,
+        input_bytes: native::input_stage_cap(native),
     };
     let root = create_root(&config.build.root_dir, request.slot)?;
     let grace = config.build.kill_grace;
@@ -251,7 +243,7 @@ pub(crate) fn start(
             replay(
                 request,
                 &worker_root,
-                &boot,
+                &profile,
                 &groups,
                 settings,
                 &worker_signal,
@@ -289,7 +281,7 @@ struct Settings {
     vm: VmBudget,
     cpu: u64,
     host_memory: u64,
-    objects: u64,
+    input_bytes: u64,
 }
 
 fn create_root(parent: &Path, slot: u32) -> Result<PathBuf> {
@@ -310,7 +302,7 @@ fn create_root(parent: &Path, slot: u32) -> Result<PathBuf> {
 fn replay(
     request: Request,
     root: &Path,
-    boot: &BootPlan,
+    profile: &TrustedProfile,
     cgroups: &Cgroups,
     settings: Settings,
     cancellation: &Cancellation,
@@ -334,6 +326,7 @@ fn replay(
     );
     let jobid = identity.job_id;
     let root_metadata = fs::metadata(root)?;
+    let staged = inputs.1.native_staged_bytes;
     let packed = (|| {
         let (info, prepared) = &*inputs;
         let plan = BuildPlan::new(info)?;
@@ -342,9 +335,9 @@ fn replay(
             &plan,
             prepared,
             (&run_id, identity, cancellation),
-            boot.profile(),
+            profile,
             settings.limits,
-            settings.objects,
+            native::boot::object_budget(settings.input_bytes, staged)?,
         )?;
         // Packing checks reserved source paths in the primary root. Move the
         // resulting read-only disk out before the primary can touch that root.
@@ -356,7 +349,7 @@ fn replay(
             let metadata = native::metadata(
                 &plan,
                 prepared,
-                (boot.profile().architecture.as_str(), &settings.workerid),
+                (profile.architecture.as_str(), &settings.workerid),
                 jobid,
                 clock,
             )?;
@@ -381,16 +374,14 @@ fn replay(
     let (start, objects, metadata) = packed?;
     let spec_sha256 = start.spec_sha256.as_slice().try_into()?;
     let object_bytes = objects.metadata()?.len();
-    let group = cgroups.create(
-        slot,
-        Some(settings.cpu),
-        cgroups.has_memory().then_some(settings.host_memory),
-    )?;
+    let remaining = native::boot::input_remaining(settings.input_bytes, staged, object_bytes)
+        .context("shadow object disk exceeds the admitted input budget")?;
+    let group = cgroups.create(slot, Some(settings.cpu), Some(settings.host_memory))?;
     let request = RunRequest {
         run_id: &run_id,
         start,
         objects: &objects,
-        profile: boot.profile(),
+        profile,
         staging: root,
         cancellation,
     };
@@ -401,13 +392,23 @@ fn replay(
     let mut first_event_host_apparent_bytes = None;
     let mut running_host_disk_bytes = None;
     let mut first_event = true;
-    let oom_before = group.oom_kills();
-    let run = kvm::execute_in_cgroup(
-        boot,
+    let mut boot = None;
+    let mut oom_before = None;
+    let group_path = Some(group.path());
+    let run = kvm::execute_selected_in_cgroup(
+        profile,
         settings.vm,
         root,
-        Some(group.path()),
+        group_path,
         request,
+        |objects, spec| {
+            let selected =
+                native::boot::select(spec, objects, remaining, cancellation, group_path)?;
+            boot = Some(selected.identity().clone());
+            native::boot::record(&run_id, &selected);
+            oom_before = group.oom_kills();
+            Ok(selected)
+        },
         |body| {
             observed.event(body);
             if let Body::Log(entry) = body {
@@ -445,7 +446,7 @@ fn replay(
             dir.path(),
             &manifest,
             RecipeFormat::Rpm,
-            boot.profile().architecture.as_str(),
+            profile.architecture.as_str(),
         )?;
         let staged_artifact_bytes = disk_usage(dir.path())?.0;
         let (buildenv, statistics) = metadata?;
@@ -474,7 +475,7 @@ fn replay(
         metadata,
         log,
         log_truncated,
-        boot: boot.identity().clone(),
+        boot: boot.context("shadow session did not select boot inputs")?,
         spec_sha256,
         vm_budget: settings.vm,
         cpu_limit_millis: settings.cpu,
@@ -558,7 +559,7 @@ async fn cleanup(
     root: PathBuf,
 ) -> Completion {
     let mut evidence = match joined {
-        Ok(Err(error)) if error.is::<ReapError>() => {
+        Ok(Err(error)) if native::boot::needs_retention(&error) => {
             return Err(ReplayFailure::RetainRoot(DrainCause::with_error(
                 "unreaped_process",
                 error,

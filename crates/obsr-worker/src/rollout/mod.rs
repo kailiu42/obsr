@@ -14,7 +14,6 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use obsr_builder::kvm::BootPlan;
 use obsr_model::{xml, xml::BuildInfo};
 use obsr_proto::worker::v1::{AssignJob, ResourceGrant, ResourceVector};
 use prost::Message as _;
@@ -23,7 +22,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::config::{NativeBootPolicy, WorkerConfig};
+use crate::config::WorkerConfig;
 use gate::GroupKey;
 use store::Mode;
 
@@ -53,10 +52,14 @@ struct ShadowBudget {
 }
 
 impl Config {
+    pub(crate) fn comparison_composition(&self) -> &str {
+        &self.kvm_manifest_sha256
+    }
+
     pub(crate) fn validate(&self, worker: &WorkerConfig) -> Result<()> {
         ensure!(
-            worker.native_boot_policy() == Some(NativeBootPolicy::PinnedOnly),
-            "KVM rollout requires the pinned-only boot policy"
+            worker.build.native_kvm.is_some(),
+            "KVM rollout requires build.native_kvm for native comparison"
         );
         let directories = [&self.state_dir, &self.evidence_dir, &self.capture_dir];
         ensure!(
@@ -152,6 +155,7 @@ pub(crate) struct Rollout {
     _capture_lock: File,
     evidence_ttl_secs: u64,
     architecture: String,
+    composition_sha256: [u8; 32],
     groups: BTreeMap<(String, String), Group>,
     pub(crate) shadow_budget: ResourceVector,
 }
@@ -189,15 +193,12 @@ pub(crate) struct CheckRoute {
 }
 
 impl Rollout {
-    pub(crate) fn load(config: &WorkerConfig, boot: Option<&BootPlan>) -> Result<Option<Self>> {
+    pub(crate) fn load(config: &WorkerConfig) -> Result<Option<Self>> {
         let Some(settings) = &config.rollout else {
             return Ok(None);
         };
-        let boot = boot.context("rollout requires a verified KVM boot composition")?;
-        ensure!(
-            hex::encode(boot.composition_sha256()) == settings.kvm_manifest_sha256,
-            "rollout manifest pin does not match the probed boot composition"
-        );
+        let mut composition_sha256 = [0; 32];
+        hex::decode_to_slice(&settings.kvm_manifest_sha256, &mut composition_sha256)?;
         let mut groups = BTreeMap::new();
         for key in &settings.groups {
             let quota = key.quota.as_ref().context("missing rollout quota")?;
@@ -273,6 +274,7 @@ impl Rollout {
             _capture_lock: capture_lock,
             evidence_ttl_secs: settings.evidence_ttl_secs,
             architecture: config.worker.hostarch.clone(),
+            composition_sha256,
             groups,
             shadow_budget: ResourceVector {
                 cpu_millis: settings.shadow.cpu_millis,
@@ -446,6 +448,7 @@ impl Rollout {
             _capture_lock: File::open(state_dir)?,
             evidence_ttl_secs: 600,
             architecture: "x86_64".into(),
+            composition_sha256: [0; 32],
             groups: BTreeMap::new(),
             shadow_budget: ResourceVector::default(),
         })
@@ -457,6 +460,10 @@ impl Rollout {
         id: (u64, u32),
         evidence: &shadow::Evidence,
     ) -> Result<()> {
+        ensure!(
+            evidence.boot.composition_sha256 == self.composition_sha256,
+            "shadow selected a project boot composition outside the comparison group pin"
+        );
         let destination = self.capture_dir.join("sample");
         ensure!(
             !destination.try_exists()?,

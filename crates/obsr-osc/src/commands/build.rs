@@ -355,45 +355,43 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
             local_name.to_owned()
         }
     };
-    let (config, recipe, package, policy, backend, mut runtime, cache) =
-        if let Some(remote) = &remote {
-            let config = remote.build_config(project, repo).await?;
-            let recipe = select_recipe(recipes, &config)?;
-            let package = package_name(&recipe);
-            check_component("package", &package)?;
-            // Use source-package policy, not the uploaded recipe's flavor.
-            let policy = remote
-                .build_isolation(project, &package)
-                .await
-                .context("read the current source package build isolation policy")?;
-            let backend = select_backend(args.backend, policy)?;
-            let runtime = session::Runtime::load(
-                context,
-                backend,
-                native::architecture(recipe.kind(), arch),
-                None,
-            )
-            .await?;
-            let cache = NativeCache::open(&client, &base, &snapshot_key, true).await?;
-            (config, recipe, package, policy, backend, runtime, cache)
-        } else {
-            let cache = NativeCache::open(&client, &base, &snapshot_key, false).await?;
-            let (backend, runtime, metadata) = cache
-                .offline_runtime(context, &recipes, args.backend, arch)
-                .await?;
-            let recipe = select_recipe(recipes, &metadata.config)?;
-            let package = package_name(&recipe);
-            check_component("package", &package)?;
-            (
-                metadata.config.into(),
-                recipe,
-                package,
-                metadata.policy,
-                backend,
-                runtime,
-                cache,
-            )
+    let (config, recipe, package, policy, backend, podman, cache) = if let Some(remote) = &remote {
+        let config = remote.build_config(project, repo).await?;
+        let recipe = select_recipe(recipes, &config)?;
+        let package = package_name(&recipe);
+        check_component("package", &package)?;
+        // Use source-package policy, not the uploaded recipe's flavor.
+        let policy = remote
+            .build_isolation(project, &package)
+            .await
+            .context("read the current source package build isolation policy")?;
+        let backend = select_backend(args.backend, policy)?;
+        let normalized_arch = native::architecture(recipe.kind(), arch);
+        let podman = match backend {
+            BackendChoice::Kvm => {
+                session::check_arch(normalized_arch)?;
+                None
+            }
+            BackendChoice::Podman => Some(session::Runtime::podman(normalized_arch, None, false)?),
         };
+        let cache = NativeCache::open(&client, &base, &snapshot_key, true).await?;
+        (config, recipe, package, policy, backend, podman, cache)
+    } else {
+        let cache = NativeCache::open(&client, &base, &snapshot_key, false).await?;
+        let (backend, podman, metadata) = cache.offline_runtime(&recipes, args.backend, arch)?;
+        let recipe = select_recipe(recipes, &metadata.config)?;
+        let package = package_name(&recipe);
+        check_component("package", &package)?;
+        (
+            metadata.config.into(),
+            recipe,
+            package,
+            metadata.policy,
+            backend,
+            podman,
+            cache,
+        )
+    };
     let local_flavor = with_flavor(&package);
     variables[3].1 = local_flavor.as_deref().unwrap_or(&package);
     let root = resolve_path(
@@ -411,34 +409,17 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         root
     };
     let (root, lock) = lock_root(&root, &cwd, false)?;
-    runtime.check_root_location(&root)?;
+    if let Some(runtime) = &podman {
+        runtime.check_root_location(&root)?;
+    }
     let format = native::format(recipe.kind());
-    let domain = native_key(
-        host,
-        target,
-        &cwd,
-        &package,
-        runtime.profile_id(),
-        Some(format),
-    )?;
+    let cache_profile = podman
+        .as_ref()
+        .map_or(KVM_CACHE_PROFILE.into(), session::Runtime::profile_id);
+    let domain = native_key(host, target, &cwd, &package, &cache_profile, Some(format))?;
     let verify = !(args.no_verify || general.no_verify);
-    let key = scoped_root_key(&domain, &cache.scope, verify);
-    let snapshot = cache.snapshot(format, runtime.profile_id());
-    let entry = NativeEntry {
-        backend,
-        profile: runtime.profile_id().into(),
-        api_url: host.apiurl.to_string(),
-        project: project.into(),
-        package: package.clone(),
-        repo: repo.into(),
-        arch: arch.into(),
-        format: Some(format.into()),
-        flavor: flavor.map(str::to_owned),
-        checkout: cwd.clone(),
-        root: root.clone(),
-        key: key.clone(),
-        verify_signatures: verify,
-    };
+    let input_key = scoped_root_key(&domain, &cache.scope, verify);
+    let snapshot = cache.snapshot(format, &cache_profile);
     let inputs = native::inputs(native::InputRequest {
         target,
         checkout: &cwd,
@@ -454,16 +435,66 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         snapshot: &snapshot,
         authenticator: cache.authenticator,
         auth_scope: &cache.scope,
-        local_id: &key,
-        profile_id: runtime.profile_id(),
+        local_id: &input_key,
+        profile_id: &cache_profile,
         policy,
         package: &package,
         flavor,
     })
     .await?;
-    let run = obsr_builder::local::LocalRun::new(inputs, runtime.profile(), runtime.budget())?;
-    run_local(move |cancel| {
+    use obsr_builder::local::LocalRun;
+
+    let (mut runtime, run, staging) = match podman {
+        Some(runtime) => {
+            let run = LocalRun::new(inputs, runtime.profile(), runtime.budget())?;
+            (runtime, run, None)
+        }
+        None => {
+            let staging = roots::private_temp(
+                ".osc-kvm-inputs-",
+                root.parent().context("missing build root parent")?,
+            )?;
+            run_local(context, move |cancel| {
+                let (run, plan) = LocalRun::new_kvm(
+                    inputs,
+                    session::kvm_budget(),
+                    staging.path(),
+                    cancel,
+                    EMBEDDED_AGENT,
+                )
+                .context("select the frozen project KVM boot inputs")?;
+                obsr_builder::kvm::check_host()?;
+                Ok((session::Runtime::Kvm(plan), run, Some(staging)))
+            })
+            .await?
+        }
+    };
+    let profile = runtime.profile_id().into_owned();
+    let key = match backend {
+        BackendChoice::Podman => input_key,
+        BackendChoice::Kvm => {
+            let domain = native_key(host, target, &cwd, &package, &profile, Some(format))?;
+            scoped_root_key(&domain, &cache.scope, verify)
+        }
+    };
+    let entry = NativeEntry {
+        backend,
+        profile,
+        api_url: host.apiurl.to_string(),
+        project: project.into(),
+        package,
+        repo: repo.into(),
+        arch: arch.into(),
+        format: Some(format.into()),
+        flavor: flavor.map(str::to_owned),
+        checkout: cwd,
+        root: root.clone(),
+        key: key.clone(),
+        verify_signatures: verify,
+    };
+    run_local(context, move |cancel| {
         let _lock = lock;
+        let _staging = staging;
         roots::build(&root, &mut runtime, run, &key, args.clean, cancel, || {
             entry.save(&root.join(NATIVE_ENTRY))?;
             if let Some(store) = store {
@@ -485,6 +516,14 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
 
 #[cfg(target_os = "linux")]
 const NATIVE_ENTRY: &str = "_obsr_native_root_v1";
+
+#[cfg(target_os = "linux")]
+const EMBEDDED_AGENT: &[u8] = include_bytes!(env!("OBSR_EMBEDDED_AGENT"));
+
+// Input locks locate the frozen dependency selection before its boot composition is known.
+// Working roots use the selected composition instead.
+#[cfg(target_os = "linux")]
+const KVM_CACHE_PROFILE: &str = "kvm:project-v1";
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -633,21 +672,24 @@ async fn enter_native(
         }
         BackendChoice::Podman => "native root profile changed; rebuild before entering",
     };
-    let arch = native::architecture(kind, &entry.arch);
-    let mut runtime = if entry.format.is_none() {
-        session::Runtime::load_registered(context, entry.backend, arch, entry.profile, mismatch)
-            .await?
-    } else {
-        session::Runtime::load(
-            context,
-            entry.backend,
-            arch,
-            Some((entry.profile, mismatch)),
-        )
-        .await?
-    };
-    let status = run_local(move |cancel| {
+    let arch = native::architecture(kind, &entry.arch).to_owned();
+    let status = run_local(context, move |cancel| {
         let _lock = lock;
+        let mut runtime = match entry.backend {
+            BackendChoice::Kvm => {
+                session::check_arch(&arch)?;
+                let plan = roots::load_kvm_boot(&root, &key, cancel, EMBEDDED_AGENT)
+                    .context("cannot load the root's frozen project KVM boot inputs; run osc build --backend kvm --clean online for the same target, then retry osc chroot")?;
+                let runtime = session::Runtime::kvm(plan, &entry.profile, mismatch)?;
+                obsr_builder::kvm::check_host()?;
+                runtime
+            }
+            BackendChoice::Podman => session::Runtime::podman(
+                &arch,
+                Some((&entry.profile, mismatch)),
+                entry.format.is_none(),
+            )?,
+        };
         runtime.check_root_location(&root)?;
         let mut tty = session::Terminal::open()?;
         roots::enter(&root, &mut runtime, &key, cancel, &mut tty)
@@ -761,13 +803,16 @@ impl<'a> NativeCache<'a> {
         profile_snapshot(&self.target_dir, format, profile)
     }
 
-    async fn offline_runtime(
+    fn offline_runtime(
         &self,
-        context: &Context,
         recipes: &recipe::Recipes,
         explicit: Option<BackendChoice>,
         arch: &str,
-    ) -> Result<(BackendChoice, session::Runtime, native::OfflineMetadata)> {
+    ) -> Result<(
+        BackendChoice,
+        Option<session::Runtime>,
+        native::OfflineMetadata,
+    )> {
         let (kind, locks) = offline_locks(&self.target_dir, recipes, arch)?;
         // A previously recorded VM requirement must not silently become a
         // container build just because its KVM profile is now unavailable.
@@ -779,7 +824,7 @@ impl<'a> NativeCache<'a> {
         let backend = select_backend(explicit, policy)?;
         let mut locks = locks.into_iter().filter(|lock| match backend {
             BackendChoice::Podman => lock.profile_id.starts_with("podman:"),
-            BackendChoice::Kvm => lock.profile_id.starts_with("kvm:"),
+            BackendChoice::Kvm => lock.profile_id == KVM_CACHE_PROFILE,
         });
         let mismatch = match backend {
             BackendChoice::Kvm => {
@@ -791,23 +836,34 @@ impl<'a> NativeCache<'a> {
         };
         let first = locks.next().context(mismatch)?;
         let second = locks.next();
-        let expected = second
-            .is_none()
-            .then(|| (first.profile_id.clone(), mismatch));
-        let runtime =
-            session::Runtime::load(context, backend, native::architecture(kind, arch), expected)
-                .await?;
+        let arch = native::architecture(kind, arch);
+        let podman = match backend {
+            BackendChoice::Kvm => {
+                session::check_arch(arch)?;
+                None
+            }
+            BackendChoice::Podman => Some(session::Runtime::podman(
+                arch,
+                second
+                    .is_none()
+                    .then_some((first.profile_id.as_str(), mismatch)),
+                false,
+            )?),
+        };
+        let profile = podman
+            .as_ref()
+            .map_or(KVM_CACHE_PROFILE.into(), session::Runtime::profile_id);
         let metadata = [Some(first), second]
             .into_iter()
             .flatten()
             .chain(locks)
-            .find(|lock| lock.profile_id == runtime.profile_id())
+            .find(|lock| lock.profile_id == profile.as_ref())
             .context(mismatch)?;
         ensure!(
             select_backend(explicit, metadata.policy)? == backend,
             "--offline: cached isolation policies disagree; rerun without --offline"
         );
-        Ok((backend, runtime, metadata))
+        Ok((backend, podman, metadata))
     }
 }
 
@@ -946,14 +1002,17 @@ fn select_backend(
 
 #[cfg(target_os = "linux")]
 async fn run_local<T: Send + 'static>(
+    context: &Context,
     operation: impl FnOnce(&obsr_builder::local::LocalCancellation) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    run_local_with_interrupt(operation, async {
-        interrupt.recv().await;
-    })
-    .await
+    context
+        .with_local_interrupt(async |interrupt| {
+            run_local_with_interrupt(operation, async {
+                let _ = interrupt.await;
+            })
+            .await
+        })
+        .await
 }
 
 #[cfg(target_os = "linux")]
@@ -1225,20 +1284,20 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn interrupted_blocking_probe_waits_for_cleanup() -> Result<()> {
+    async fn interrupted_local_operation_waits_for_cleanup() -> Result<()> {
         use std::{future::poll_fn, sync::mpsc, task::Poll, time::Duration};
         use tokio::sync::oneshot;
 
         let (started, wait_started) = oneshot::channel();
         let (interrupt, wait_interrupt) = oneshot::channel();
         let (release, wait_release) = mpsc::channel();
-        let probe = run_local_until_signal(
+        let operation = run_local_until_signal(
             move |cancel| -> Result<()> {
-                started.send(()).expect("probe start receiver dropped");
+                started.send(()).expect("start receiver dropped");
                 wait_release.recv_timeout(Duration::from_secs(5))?;
                 ensure!(
                     cancel.as_driver().reason().is_some(),
-                    "probe did not receive cancellation"
+                    "local operation did not receive cancellation"
                 );
                 Err(obsr_builder::local::ReapError::new(anyhow::anyhow!("cleanup failed")).into())
             },
@@ -1247,26 +1306,24 @@ mod tests {
                 2
             },
         );
-        tokio::pin!(probe);
+        tokio::pin!(operation);
         tokio::select! {
             started = wait_started => started?,
-            result = &mut probe => panic!("probe returned before interruption: {result:?}"),
+            result = &mut operation => panic!("operation returned before interruption: {result:?}"),
         }
 
-        interrupt
-            .send(())
-            .expect("probe interrupt receiver dropped");
+        interrupt.send(()).expect("interrupt receiver dropped");
         poll_fn(|cx| {
             assert!(
-                probe.as_mut().poll(cx).is_pending(),
-                "interrupted probe returned before cleanup finished"
+                operation.as_mut().poll(cx).is_pending(),
+                "interrupted operation returned before cleanup finished"
             );
             Poll::Ready(())
         })
         .await;
         release.send(())?;
 
-        let error = probe.await.expect_err("probe cleanup failure was lost");
+        let error = operation.await.expect_err("local cleanup failure was lost");
         assert!(error.is::<obsr_builder::local::ReapError>(), "{error:#}");
         Ok(())
     }

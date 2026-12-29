@@ -16,14 +16,22 @@ pub use root::{CleanInstall, FreshRoot, RootIdentity, WorkRoot};
 pub use session::{PtyInput, PtyIo, PtySignal, ShellExit};
 
 use std::{
+    fs::{File, OpenOptions},
     io::{Read, Write},
+    os::unix::fs::OpenOptionsExt as _,
     path::Path,
     str::FromStr,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use obsr_proto::builder::v1::{self, Outcome, RecipeFormat, StopReason, envelope::Body};
+use obsr_proto::builder::{
+    MAX_FRAME_BYTES,
+    v1::{self, Outcome, RecipeFormat, StopReason, envelope::Body},
+};
+use prost::Message as _;
+use rustix::fs::{Mode, OFlags, open};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -188,7 +196,7 @@ impl LocalBudget {
 pub struct LocalCancellation(Cancellation);
 
 impl LocalCancellation {
-    /// Borrow the same stop signal for a fixed-pair health probe.
+    /// Borrow the same stop signal for host-side preparation.
     #[must_use]
     pub fn as_driver(&self) -> &Cancellation {
         &self.0
@@ -285,10 +293,11 @@ pub struct LocalRun {
     profile: LocalProfile,
     budget: LocalBudget,
     check_source: &'static str,
+    kvm_install: Option<inputs::Prepared>,
 }
 
 impl LocalRun {
-    /// Validate the public metadata against the selected native profile with recipe checks enabled.
+    /// Validate local container inputs with recipe checks enabled.
     ///
     /// # Errors
     /// Rejects unsupported inputs, wrong profiles or invalid resource limits.
@@ -312,17 +321,113 @@ impl LocalRun {
         override_checks: Option<bool>,
     ) -> Result<Self> {
         budget.validate()?;
-        let recipe_checks = override_checks.or(snapshot_checks).unwrap_or(true);
+        ensure!(
+            profile.trusted.isolation == v1::IsolationClass::Container,
+            "KVM requires project boot selection from the frozen local inputs"
+        );
+        let (recipe_checks, check_source) = resolve_checks(snapshot_checks, override_checks);
+        let (inputs, ()) = Inputs::new(inputs, &profile.trusted, budget, recipe_checks, |_, _| {
+            Ok((profile.fingerprint, ()))
+        })?;
         Ok(Self {
-            inputs: Inputs::new(inputs, &profile, budget, recipe_checks)?,
+            inputs,
             profile,
             budget,
-            check_source: match (override_checks, snapshot_checks) {
-                (Some(_), _) => "override",
-                (None, Some(_)) => "buildinfo",
-                (None, None) => "default",
-            },
+            check_source,
+            kvm_install: None,
         })
+    }
+
+    /// Select the project boot plan from the frozen installation inputs.
+    ///
+    /// The same plan binds the clean installation and builds from that root.
+    ///
+    /// # Errors
+    /// Rejects invalid inputs or budgets, failed boot selection, or cancellation.
+    pub fn new_kvm(
+        inputs: PublicInputs,
+        budget: LocalBudget,
+        staging: &Path,
+        cancel: &LocalCancellation,
+        agent: &[u8],
+    ) -> Result<(Self, BootPlan)> {
+        Self::new_kvm_with_checks(inputs, budget, staging, cancel, agent, None, None)
+    }
+
+    /// Select frozen project boot inputs and apply the recipe check policy.
+    ///
+    /// Recipe check overrides do not change the boot plan or installation key.
+    ///
+    /// # Errors
+    /// Rejects invalid inputs or budgets, failed boot selection, or cancellation.
+    pub fn new_kvm_with_checks(
+        inputs: PublicInputs,
+        budget: LocalBudget,
+        staging: &Path,
+        cancel: &LocalCancellation,
+        agent: &[u8],
+        snapshot_checks: Option<bool>,
+        override_checks: Option<bool>,
+    ) -> Result<(Self, BootPlan)> {
+        budget.validate()?;
+        let (recipe_checks, check_source) = resolve_checks(snapshot_checks, override_checks);
+        let trusted = kvm::trusted_profile();
+        let (inputs, (plan, prepared)) =
+            Inputs::new(inputs, &trusted, budget, recipe_checks, |body, objects| {
+                let prepared = inputs::Prepared::freeze(body, objects, staging, cancel)?;
+                let plan = select_local_boot(
+                    &prepared.spec,
+                    &prepared.disk.file,
+                    &trusted,
+                    cancel,
+                    agent,
+                )?;
+                Ok((plan.composition_sha256(), (plan, prepared)))
+            })?;
+        Ok((
+            Self {
+                inputs,
+                profile: LocalProfile::kvm(&plan),
+                budget,
+                check_source,
+                kvm_install: Some(prepared),
+            },
+            plan,
+        ))
+    }
+
+    /// Move the frozen inputs to an unpublished KVM working root for later entry.
+    ///
+    /// # Errors
+    /// Rejects a run without frozen KVM inputs or failure to write the records.
+    pub fn persist_kvm_inputs(&mut self, directory: &Path) -> Result<()> {
+        let prepared = self
+            .kvm_install
+            .take()
+            .context("missing frozen KVM inputs")?;
+        let mut spec = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join(KVM_SPEC))?;
+        spec.write_all(&prepared.spec.start.encode_to_vec())?;
+        spec.sync_all()?;
+        prepared.disk.file.sync_all()?;
+        let destination = directory.join(KVM_OBJECTS);
+        if let Err(error) = prepared.disk.path.persist_noclobber(&destination) {
+            if error.error.raw_os_error() != Some(Errno::XDEV.raw_os_error()) {
+                return Err(error.into());
+            }
+            // An explicit build root may be a mount point on another filesystem.
+            let mut target = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(destination)?;
+            std::io::copy(&mut File::open(&error.path)?, &mut target)?;
+            target.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Key for finding a matching clean installation, independent of source contents.
@@ -340,9 +445,18 @@ impl LocalRun {
     pub fn install(&self, root: FreshRoot<'_>, session: Session<'_>) -> Result<CleanInstall> {
         self.profile.check(self.budget, &session.backend)?;
         session.cancellation.check()?;
-        let prepared = self.inputs.prepare(LocalMode::Install, &session)?;
+        let (spec, disk, owned);
+        if let Some(prepared) = &self.kvm_install {
+            spec = prepared.spec.clone();
+            disk = &prepared.disk;
+        } else {
+            let prepared = self.inputs.prepare(LocalMode::Install, &session)?;
+            spec = prepared.spec;
+            owned = prepared.disk;
+            disk = &owned;
+        }
         let identity = root.prepare(&self.profile, self.budget, self.inputs.key)?;
-        self.run(root.0, identity, LocalMode::Install, session, prepared)?;
+        self.run(root.0, identity, LocalMode::Install, session, spec, disk)?;
         Ok(CleanInstall(identity))
     }
 
@@ -363,7 +477,8 @@ impl LocalRun {
             root.identity,
             LocalMode::Build,
             session,
-            prepared,
+            prepared.spec,
+            &prepared.disk,
         )?;
         let staging = result.artifacts.context("missing verified output")?;
         let manifest = result
@@ -385,14 +500,10 @@ impl LocalRun {
         identity: RootIdentity,
         mode: LocalMode,
         session: Session<'_>,
-        prepared: inputs::Prepared,
+        spec: inputs::LaunchSpec,
+        disk: &inputs::ObjectDisk,
     ) -> Result<driver::RunResult> {
-        let inputs::Prepared {
-            run_id,
-            start,
-            objects,
-            path,
-        } = prepared;
+        let inputs::LaunchSpec { run_id, start } = spec;
         let run_id = &run_id;
         if mode == LocalMode::Build {
             let message = format!(
@@ -404,7 +515,7 @@ impl LocalRun {
         let request = RunRequest {
             run_id,
             start,
-            objects: &objects,
+            objects: &disk.file,
             profile: &self.profile.trusted,
             staging: session.staging,
             cancellation: &session.cancellation.0,
@@ -446,7 +557,7 @@ impl LocalRun {
                         header,
                         run_id,
                         root,
-                        Some(&path),
+                        Some(&disk.path),
                         mode == LocalMode::Install && self.inputs.format == RecipeFormat::Arch,
                         &session.cancellation.0,
                     )
@@ -466,7 +577,86 @@ impl LocalRun {
     }
 }
 
-/// Reenter an existing local working root without a recipe, object table or network.
+fn resolve_checks(snapshot: Option<bool>, override_checks: Option<bool>) -> (bool, &'static str) {
+    match (override_checks, snapshot) {
+        (Some(enabled), _) => (enabled, "override"),
+        (None, Some(enabled)) => (enabled, "buildinfo"),
+        (None, None) => (true, "default"),
+    }
+}
+
+const KVM_SPEC: &str = "boot-start.pb";
+const KVM_OBJECTS: &str = "boot-objects.raw";
+
+fn select_local_boot(
+    spec: &inputs::LaunchSpec,
+    objects: &File,
+    trusted: &TrustedProfile,
+    cancel: &LocalCancellation,
+    agent: &[u8],
+) -> Result<BootPlan> {
+    let validated = crate::core::validate_install_start(
+        &spec.start,
+        &spec.run_id,
+        trusted,
+        objects.metadata()?.len(),
+    )?;
+    Ok(BootPlan::select(
+        &validated,
+        objects,
+        validated.budget().memory_bytes,
+        cancel.as_driver(),
+        None,
+        agent,
+        true,
+    )?)
+}
+
+/// Reselect a registered KVM root's boot plan without checkout, API or cache access.
+///
+/// # Errors
+/// Rejects missing, malformed or incompatible frozen inputs, or cancellation.
+pub fn load_kvm_boot(
+    directory: &Path,
+    cancel: &LocalCancellation,
+    agent: &[u8],
+) -> Result<BootPlan> {
+    cancel.check()?;
+    let open_record = |name| -> Result<File> {
+        let path = directory.join(name);
+        let file = File::from(open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        ensure!(
+            file.metadata()?.is_file(),
+            "invalid frozen KVM record: {}",
+            path.display()
+        );
+        Ok(file)
+    };
+    let bound = MAX_FRAME_BYTES as u64 + 64;
+    let mut bytes = Vec::new();
+    open_record(KVM_SPEC)?
+        .take(bound + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= bound,
+        "frozen KVM start record is too large"
+    );
+    let start = v1::Start::decode(bytes.as_slice())?;
+    let run_id = v1::BuildSpec::decode(start.spec.as_slice())?.run_id;
+    select_local_boot(
+        &inputs::LaunchSpec { start, run_id },
+        &open_record(KVM_OBJECTS)?,
+        &kvm::trusted_profile(),
+        cancel,
+        agent,
+    )
+}
+
+/// Reenter an existing local working root without mounting a recipe or object table.
 ///
 /// # Errors
 /// Rejects an invalid root, cancellation, malformed terminal traffic or failed cleanup.

@@ -32,10 +32,9 @@
 //! directories on a writable tmpfs with `exec`. No downloads occur in the tests.
 
 use super::{
-    ARCH, CheckCase, Command, Dependency, File, Harness, ID_MAP, InputObject, InstallFlags,
-    LocalBudget, LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin, Root, Session,
-    ShellExit, Source, TerminalAction, bind, budget, checked, fingerprint, log_tail,
-    podman_unshare, required_path, source_bytes, terminal,
+    ARCH, Command, Dependency, File, Harness, ID_MAP, InputObject, InstallFlags, LocalBudget,
+    LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin, Root, Session, Source, bind,
+    budget, checked, log_tail, podman_unshare, required_path,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use obsr_builder::local::VerifiedOutputs;
@@ -452,6 +451,8 @@ exit $?
 #[test]
 #[ignore = "requires a capped reflink filesystem, rootless Podman and the pinned Arch which fixture"]
 fn builds_which_twice_on_fresh_roots_and_installs_offline() -> Result<()> {
+    use super::{ShellExit, TerminalAction, terminal};
+
     let mut test = Setup::new()?;
     let run = test.run("which", which_sources(&test.fixture, true)?, test.budget)?;
     for attempt in 0..2 {
@@ -506,6 +507,8 @@ fn builds_which_twice_on_fresh_roots_and_installs_offline() -> Result<()> {
 #[test]
 #[ignore = "requires the pinned Arch roots and native makepkg/pacman for negative cases"]
 fn rejects_missing_source_over_budget_outputs_and_failed_transaction_hook() -> Result<()> {
+    use super::{CheckCase, fingerprint, source_bytes};
+
     let mut test = Setup::new()?;
     let budget = test.budget;
     let missing = test.run("which", which_sources(&test.fixture, false)?, budget)?;

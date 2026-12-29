@@ -372,7 +372,7 @@ pub(super) fn build<'a>(
             hostarch: &cfg.worker.hostarch,
             jobs: cfg.worker.jobs,
             threads: cfg.worker.threads,
-            obs_build: &cfg.build.obs_build,
+            obs_build: cfg.build.obs_build()?,
             vm_type: cfg.build.vm_type,
             memory: cfg.build.vm.memory,
             disk: cfg.build.vm.disk,
