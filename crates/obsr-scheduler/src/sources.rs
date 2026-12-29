@@ -492,6 +492,13 @@ pub(crate) struct JobSources<'a> {
 }
 
 impl<'a> JobSources<'a> {
+    pub(crate) fn promotion_heads(&self) -> BTreeMap<i64, (Rev, SrcMd5)> {
+        self.heads
+            .iter()
+            .filter_map(|(&id, head)| head.map(|(rev, digest)| (id, (rev, digest.clone()))))
+            .collect()
+    }
+
     fn expect_head(&mut self, id: i64, rev: Option<(Rev, &'a SrcMd5)>) -> Result<()> {
         if self.heads.insert(id, rev).is_some_and(|old| old != rev) {
             return Err(CheckConflict::new(ConflictCause::Source).into());

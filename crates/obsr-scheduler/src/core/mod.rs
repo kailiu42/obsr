@@ -7,6 +7,7 @@ pub mod flags;
 pub mod lookat;
 pub mod rebuild;
 pub mod repo_state;
+pub(crate) mod scc;
 pub mod score;
 
 use std::collections::{BTreeMap, BTreeSet};

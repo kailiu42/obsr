@@ -11,14 +11,15 @@ use obsr_buildrecipe::prjconf::RepositoryFormat;
 use obsr_db::build::diagnostics::prune_decisions;
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, FailureStage, PgBuildJobs};
 use obsr_db::build::prpa_state::{
-    PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
+    PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
 };
+use obsr_db::build::scc::ledger::{self, Completion, CompletionStatus};
 use obsr_db::build::scheduling::{SchedulingTarget, TargetJob, list_target_jobs};
-use obsr_db::build::{BuildError, SchedulerEpoch};
+use obsr_db::build::{BuildError, SchedulerEpoch, lock_repository_writer};
 use obsr_db::pool::Db;
 use obsr_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
 use obsr_db::yocto::tasks::parse_planner_hint;
-use obsr_model::types::{Arch, PackageCode, RepoStateCode};
+use obsr_model::types::{Arch, PackageCode};
 use obsr_model::yocto::YoctoRole;
 use obsr_storage_client::StorageClient;
 use serde_json::{Value, json};
@@ -33,7 +34,7 @@ use crate::core::lookat::{Lookat, Priority};
 use crate::leader::{Election, Exit, build_error};
 use crate::meta::read_job_format;
 use crate::sources::Sources;
-use crate::state::ArchState;
+use crate::state::{ArchState, empty_dirty_state};
 use crate::status::{BuildAverage, LeaderStatus, SchedulerStatus};
 use crate::yocto::{self, YoctoOptions};
 use crate::{events, score};
@@ -134,6 +135,7 @@ impl Scheduler {
         let consumer = events::consumer(pool, &self.arch).await?;
         let service_consumer = events::service_consumer(pool, &self.arch).await?;
         let transfer_consumer = events::transfer_consumer(pool, &self.arch).await?;
+        let scc_consumer = events::scc_consumer(pool, &self.arch).await?;
         let yocto_consumer = events::yocto_consumer(pool, &self.arch).await?;
         let checker =
             Checker::with_sources(pool.clone(), self.storage.clone(), self.sources.clone());
@@ -149,6 +151,9 @@ impl Scheduler {
 
         let mut queue = Lookat::default();
         let mut yocto_due = BTreeMap::new();
+        let mut held_components = BTreeMap::new();
+        let held_metric = metrics::gauge!("scc_held", "arch" => self.arch.as_str().to_owned());
+        held_metric.set(0.0);
         enqueue_sweep(&state, &mut queue);
         let mut conflicts = ConflictStreaks::new();
         let origin = Instant::now();
@@ -160,6 +165,7 @@ impl Scheduler {
         let mut events_pending = true;
         let mut service_events_pending = true;
         let mut transfer_events_pending = true;
+        let mut scc_events_pending = true;
         let mut yocto_events_pending = true;
         let mut exhausted_pending = settle_exhausted(pool, epoch, &mut state, &mut queue).await?;
         let mut yocto_settlement_pending = true;
@@ -176,6 +182,7 @@ impl Scheduler {
                     events_pending = true;
                     service_events_pending = true;
                     transfer_events_pending = true;
+                    scc_events_pending = true;
                     yocto_events_pending = true;
                     exhausted_pending = true;
                     yocto_settlement_pending = true;
@@ -186,6 +193,8 @@ impl Scheduler {
                     state.reload(&mut conn, &self.arch).await.context("reload scheduling targets")?;
                     conflicts.retain(|id| state.targets.contains_key(&id));
                     yocto_due.retain(|&id, _| is_composition(&state, id));
+                    held_components.retain(|id, _| state.targets.contains_key(id));
+                    held_metric.set(held_components.values().sum::<u32>());
                     checker.invalidate_links();
                     enqueue_sweep(&state, &mut queue);
                     checks_pending = true;
@@ -201,6 +210,7 @@ impl Scheduler {
                         events_pending = true;
                         service_events_pending = true;
                         transfer_events_pending = true;
+                        scc_events_pending = true;
                         yocto_events_pending = true;
                     }
                     Some(Wakeup::Hint { topic: Topic::Dispatch, hint }) => {
@@ -216,6 +226,7 @@ impl Scheduler {
                         events_pending = true;
                         service_events_pending = true;
                         transfer_events_pending = true;
+                        scc_events_pending = true;
                         yocto_events_pending = true;
                         exhausted_pending = true;
                         yocto_settlement_pending = true;
@@ -237,6 +248,10 @@ impl Scheduler {
                 }
                 () = async {}, if transfer_events_pending => {
                     transfer_events_pending = events::process_transfer_batch(&transfer_consumer, epoch, &mut state, &mut queue, &checker, &mut buildavg).await?;
+                    checks_pending = true;
+                }
+                () = async {}, if scc_events_pending => {
+                    scc_events_pending = events::process_scc_batch(&scc_consumer, epoch, &mut state, &mut queue, &checker, &mut buildavg).await?;
                     checks_pending = true;
                 }
                 () = async {}, if yocto_events_pending => {
@@ -301,6 +316,12 @@ impl Scheduler {
                         (&target.project, &target.repository, &target.target.arch);
                     match result {
                         Ok(checked) => {
+                            if checked.scc_held == 0 {
+                                held_components.remove(&id);
+                            } else {
+                                held_components.insert(id, u32::try_from(checked.scc_held)?);
+                            }
+                            held_metric.set(held_components.values().sum::<u32>());
                             let policy_changed = checked.stale.contains(&ConflictCause::Policy);
                             complete_check(
                                 &mut queue,
@@ -309,6 +330,9 @@ impl Scheduler {
                                 format_args!("{project}/{repository}/{arch}"),
                                 &checked.stale,
                             );
+                            if checked.scc_recheck {
+                                queue.push(id, Priority::Med);
+                            }
                             if notready_packages(state.state(id)) != notready_packages(Some(&checked.state)) {
                                 for dependent in state.path_dependents(id) {
                                     queue.push(dependent, Priority::Next);
@@ -523,11 +547,14 @@ async fn settle_exhausted(
     }
 
     let attempts: HashSet<_> = attempts.into_iter().collect();
-    let mut tx = pool.begin().await?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     epoch.fence(&mut tx).await?;
     let at = crate::clock(&mut tx).await?.unix_timestamp();
     let mut changes = BTreeMap::new();
     for (id, target) in targets {
+        lock_repository_writer(&mut tx, &target).await?;
         for job in list_target_jobs(&mut tx, &target).await? {
             if job.state != BuildJobState::Scheduled || !attempts.contains(&job.job) {
                 continue;
@@ -544,6 +571,13 @@ async fn settle_exhausted(
                 // A concurrent cancellation can settle the attempt after the scan.
                 Err(BuildError::InvalidTransition) => continue,
                 result => result.context("settle exhausted build job")?,
+            }
+            if ledger::settle(&mut tx, &target, Completion::Failed(job.job)).await?
+                != CompletionStatus::Untracked
+            {
+                // A bounded job's terminal outcome is private. The durable slot
+                // event wakes its owner without changing the public checkpoint.
+                continue;
             }
             if state.targets.contains_key(&id) {
                 let format = read_job_format(&mut tx, job.job.id).await?;
@@ -568,19 +602,6 @@ async fn settle_exhausted(
         }
     }
     Ok(has_more)
-}
-
-fn empty_dirty_state() -> PrpaStateUpdate {
-    PrpaStateUpdate {
-        state: RepoStateCode::Building,
-        details: None,
-        dirty: true,
-        packstatus: PackStatusSnapshot {
-            format: 1,
-            packages: BTreeMap::new(),
-        },
-        lastcheck: None,
-    }
 }
 
 fn record_exhaustion(

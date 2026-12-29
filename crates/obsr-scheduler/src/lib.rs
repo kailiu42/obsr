@@ -36,3 +36,13 @@ pub use yocto::{ExecutorImage, ExecutorImages, YoctoOptions};
 async fn clock(conn: &mut sqlx::PgConnection) -> anyhow::Result<time::OffsetDateTime> {
     Ok(obsr_db::build::scheduling::database_time(conn).await?)
 }
+
+fn sha256_hex(digest: [u8; 32]) -> [u8; 64] {
+    let mut hex = [0; 64];
+    let digits = b"0123456789abcdef";
+    for (byte, pair) in digest.into_iter().zip(hex.as_chunks_mut::<2>().0) {
+        pair[0] = digits[(byte >> 4) as usize];
+        pair[1] = digits[(byte & 0x0f) as usize];
+    }
+    hex
+}

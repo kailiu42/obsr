@@ -2,6 +2,7 @@
 //! starts only after source, repository, and metadata reads are complete.
 
 mod projection;
+mod scc;
 
 use crate::{
     aggregate,
@@ -85,6 +86,8 @@ pub struct Checked {
     /// A deferred package check has no new link inventory.
     pub(crate) preserve_links: bool,
     pub created: usize,
+    pub(crate) scc_recheck: bool,
+    pub(crate) scc_held: usize,
 }
 
 pub struct Checker {
@@ -390,6 +393,7 @@ struct Evaluation<'a, 'imports> {
     refresh: &'a BTreeMap<&'a MultibuildName, Refresh>,
     deps: BTreeMap<MultibuildName, Vec<Dependency<'a>>>,
     imports: &'imports BTreeMap<MultibuildName, PackageStatus>,
+    candidate: Option<&'a obsr_storage_client::scc::Snapshot>,
 }
 impl Evaluation<'_, '_> {
     async fn decide(
@@ -402,7 +406,11 @@ impl Evaluation<'_, '_> {
         let expanded = self.expanded;
         let (excluded, only) = crate::expand::build_filters(&prepared.config);
         let summaries = &self.metadata.summaries;
-        let previous: QuickChecks = match self.previous.get("quick") {
+        let previous: QuickChecks = match self
+            .previous
+            .get("quick")
+            .filter(|_| self.candidate.is_none())
+        {
             Some(value) => serde::Deserialize::deserialize(value)?,
             None => QuickChecks::new(),
         };
@@ -519,21 +527,28 @@ impl Evaluation<'_, '_> {
             if requests.is_empty() {
                 return Ok((result, compared, blockers));
             }
-            let batch = checker
-                .metadata
-                .compare(
-                    &checker.pool,
-                    target,
-                    MetaBatch {
-                        requests: &requests,
-                        previous: &previous,
-                        summaries,
-                        formats: &self.metadata.formats,
-                        now,
-                        format: self.expanded.format,
-                    },
-                )
-                .await?;
+            let batch = MetaBatch {
+                requests: &requests,
+                previous: &previous,
+                summaries,
+                formats: &self.metadata.formats,
+                now,
+                format: self.expanded.format,
+            };
+            let batch = match self.candidate {
+                Some(candidate) => {
+                    checker
+                        .metadata
+                        .compare_candidate(&checker.pool, target, batch, candidate)
+                        .await?
+                }
+                None => {
+                    checker
+                        .metadata
+                        .compare(&checker.pool, target, batch)
+                        .await?
+                }
+            };
             anyhow::ensure!(
                 requests.keys().eq(batch.keys()),
                 "incomplete metadata comparison"
@@ -719,6 +734,8 @@ impl Checker {
             link_projects: vec![],
             preserve_links,
             created: 0,
+            scc_recheck: false,
+            scc_held: 0,
         })
     }
     pub async fn check(
@@ -918,6 +935,7 @@ impl Checker {
             refresh: &refresh,
             deps: dependencies(&expanded, &path, states),
             imports: &imports.statuses,
+            candidate: None,
         };
         let (mut result, mut compared, mut blockers) = evaluation.decide(self, now).await?;
         let mut released = BTreeMap::new();
@@ -985,10 +1003,27 @@ impl Checker {
                 refresh: &refresh,
                 deps,
                 imports: &imports.statuses,
+                candidate: None,
             };
             (result, compared, blockers) = evaluation.decide(self, now).await?;
             evaluation.deps
         };
+        let evaluation = Evaluation {
+            target,
+            prepared: &prepared,
+            expanded: &expanded,
+            previous,
+            metadata: &metadata,
+            current_jobs: &current_jobs,
+            refresh: &refresh,
+            deps,
+            imports: &imports.statuses,
+            candidate: None,
+        };
+        let mut scc = self
+            .plan_scc(epoch, &evaluation, &path, states, &mut result, now)
+            .await?;
+        let Evaluation { deps, .. } = evaluation;
         let tails = if jobs.iter().any(|job| job.state == BuildJobState::Scheduled)
             || result
                 .decisions
@@ -1001,6 +1036,7 @@ impl Checker {
             HashMap::new()
         };
         drop(deps);
+        refresh.retain(|name, _| !scc.manages(name));
         imports.work.retain(|name, _| {
             matches!(result.decisions.get(name), Some(Decision::Status(status)) if imports.statuses.get(name) == Some(status))
             && !jobs.iter().any(|job| &job.package_name == name)
@@ -1012,7 +1048,11 @@ impl Checker {
                     .decisions
                     .iter()
                     .filter(|(name, decision)| {
-                        matches!(decision, Decision::Build(_)) || refresh.contains_key(*name)
+                        matches!(decision, Decision::Build(_))
+                            || refresh.contains_key(*name)
+                            || (scc.has_changes()
+                                && scc.manages(name)
+                                && prepared.packages[*name].revision.is_some())
                     })
                     .map(|(name, _)| (name, &prepared.packages[name]))
                     .chain(
@@ -1023,6 +1063,7 @@ impl Checker {
                     ),
             )
             .await?;
+        let promotion = scc.promotion_basis(&prepared, &path, &job_sources);
         // Packstatus is ordered, so the wipe list is also binary-searchable.
         let mut obsolete = Vec::new();
         if let Some(old) = old {
@@ -1065,6 +1106,10 @@ impl Checker {
             self.invalidate_links();
             return Err(error);
         }
+        if scc.has_changes() {
+            let locks: Vec<_> = path.iter().map(|repo| repo.target.clone()).collect();
+            obsr_db::build::scc::lock_targets(&mut tx, epoch, &locks).await?;
+        }
         let current = list_target_jobs(&mut tx, &target.target).await?;
         // Dispatch, start and completion do not invalidate a scheduling
         // decision. A settled job may disappear; its outbox event queues a
@@ -1084,7 +1129,10 @@ impl Checker {
             .decisions
             .values()
             .any(|decision| matches!(decision, Decision::Build(_)));
-        if (needs_build || expected_config.is_some() || !imports.work.is_empty())
+        if (needs_build
+            || expected_config.is_some()
+            || !imports.work.is_empty()
+            || scc.has_changes())
             && policy::live_inputs(&mut tx, &path, &prepared)
                 .await?
                 .is_none()
@@ -1123,6 +1171,16 @@ impl Checker {
             sign,
             now: now.unix_timestamp(),
         };
+        if scc.has_changes() {
+            for (repo, snapshot) in path.iter().zip(&prepared.solv) {
+                if u64::try_from(PgBinaries.full_generation(&mut tx, &repo.target).await?)?
+                    != snapshot.generation
+                {
+                    return Err(CheckConflict::new(ConflictCause::PathGeneration).into());
+                }
+            }
+            scc.apply(&mut tx, epoch, target).await?;
+        }
         let mut reserved = BTreeMap::new();
         let mut job_tails = Vec::new();
         let mut observed_jobs = BTreeMap::new();
@@ -1135,6 +1193,19 @@ impl Checker {
         let mut pending_refreshes = refresh.keys().filter(|name| refresh_only(name)).count();
         for job in &current {
             let name = &job.package_name;
+            if scc.keeps_job(job.job.id) {
+                observed_jobs.insert(name, job.job);
+                if let Some(fingerprint) = queued_fingerprint(previous, name, job.job.id) {
+                    queued_inputs.insert(
+                        name,
+                        QueuedInput {
+                            job_id: job.job.id,
+                            fingerprint: Cow::Borrowed(fingerprint),
+                        },
+                    );
+                }
+                continue;
+            }
             let refreshing = refresh.get(name);
             if let Some(entry) =
                 refreshing.filter(|entry| entry.job.id == job.job.id && refresh_only(name))
@@ -1161,10 +1232,11 @@ impl Checker {
                     .get(name)
                     .is_some_and(|package| package.srcmd5.as_ref() != Some(&job.srcmd5))
             };
-            let cancel = prepared
-                .packages
-                .get(name)
-                .is_some_and(crate::sources::PreparedPackage::is_aggregate)
+            let cancel = scc.retires_job(job.job.id)
+                || prepared
+                    .packages
+                    .get(name)
+                    .is_some_and(crate::sources::PreparedPackage::is_aggregate)
                 || released.contains_key(name)
                 || other_formats.contains(&job.job.id)
                 || (job.state == BuildJobState::Scheduled
@@ -1254,6 +1326,7 @@ impl Checker {
         let mut digests = BTreeMap::new();
         let mut exhausted = BTreeMap::new();
         let mut reasons = Vec::new();
+        let mut scc_reasons = Vec::new();
         for (name, decision) in result.decisions {
             let status = match decision {
                 Decision::Status(status) => {
@@ -1264,7 +1337,7 @@ impl Checker {
                     match status.code {
                         PackageCode::Scheduled => {
                             if let Some(digest) = previous["jobs"][name.as_str()].as_str() {
-                                digests.insert(name.clone(), digest);
+                                digests.insert(name.clone(), Cow::Borrowed(digest));
                             }
                             if let Some(&job) = current_jobs.get(&name) {
                                 observed_jobs.entry(prepared_name).or_insert(job);
@@ -1298,15 +1371,18 @@ impl Checker {
                 }
                 Decision::Build(request) => {
                     if !reserved.contains_key(&name) {
-                        let info = expanded
-                            .packages
-                            .get_mut(&name)
-                            .and_then(|r| r.as_mut().ok())
-                            .context("buildinfo missing")?;
-                        let meta = compared[&name]
-                            .job_meta
-                            .as_ref()
-                            .context("job meta missing")?;
+                        let mut private = scc.take_job_info(&name);
+                        let (info, comparison) = if let Some((info, candidate)) = &mut private {
+                            (info, &*candidate)
+                        } else {
+                            let info = expanded
+                                .packages
+                                .get_mut(&name)
+                                .and_then(|r| r.as_mut().ok())
+                                .context("buildinfo missing")?;
+                            (info, &compared[&name])
+                        };
+                        let meta = comparison.job_meta.as_ref().context("job meta missing")?;
                         let fingerprint = match refresh.remove(&name).and_then(|r| r.fingerprint) {
                             Some(fingerprint) => fingerprint,
                             None => config.fingerprint(
@@ -1317,7 +1393,14 @@ impl Checker {
                             )?,
                         };
                         let reason = request.reason.as_str();
-                        let id = writer.enqueue(&mut tx, &name, info, meta, reason).await?;
+                        let bounded = scc.bounded_job(&name);
+                        let (id, revision) = writer
+                            .enqueue(&mut tx, &name, info, meta, reason, bounded)
+                            .await?;
+                        scc.bind(&mut tx, &name, revision).await?;
+                        if revision.is_some() {
+                            scc_reasons.push(reason);
+                        }
                         let job = JobAttempt {
                             id,
                             attempt: Attempt::new(0),
@@ -1336,7 +1419,7 @@ impl Checker {
                         );
                         job_tails.push((job, Some(tails[&name])));
                         reasons.push(reason);
-                        digests.insert(name.clone(), meta.md5.as_str());
+                        digests.insert(name.clone(), Cow::Owned(meta.md5.as_str().to_owned()));
                         if !request.packagechange.is_empty() {
                             changes.insert(name.clone(), request.packagechange);
                         }
@@ -1433,6 +1516,7 @@ impl Checker {
             .collect();
         release_rebuild.retain(|name, _| prepared.packages.contains_key(name));
         let mut lastcheck = json!({"notready":result.notready,"quick":quick,"import_formats":metadata.formats,"published_generation":published,"reserved":reserved,"jobs":digests,"exhausted":exhausted,"packagechange":changes});
+        scc.checkpoint(previous, &mut lastcheck)?;
         if !queued_inputs.is_empty() {
             lastcheck["queued_inputs"] = json!(queued_inputs);
         }
@@ -1535,7 +1619,7 @@ impl Checker {
                 .map(|row| row.generation.try_into())
                 .transpose()?;
             let payload = serde_json::to_value(RepoFinishedV2::new(
-                prepared.target,
+                prepared.target.clone(),
                 repository_id.try_into()?,
                 publication_generation,
             ))?;
@@ -1550,6 +1634,10 @@ impl Checker {
             .await?;
         }
         tx.commit().await?;
+        for reason in scc_reasons {
+            metrics::counter!("scc_jobs_total", "reason" => reason).increment(1);
+        }
+        let (scc_recheck, scc_held) = scc.finish(self, epoch, &prepared.target, promotion).await?;
         for work in imports.work.into_values() {
             work.execute(&self.pool, &self.storage, epoch).await?;
             stale.insert(ConflictCause::Generation);
@@ -1565,6 +1653,8 @@ impl Checker {
             link_projects: prepared.link_projects,
             preserve_links: false,
             created,
+            scc_recheck,
+            scc_held,
         })
     }
 }

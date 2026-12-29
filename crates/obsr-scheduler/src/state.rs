@@ -2,16 +2,107 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use obsr_db::build::Target;
-use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate};
+use obsr_db::build::prpa_state::{
+    PackStatusSnapshot, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
+};
 use obsr_db::build::scheduling::{SchedulingTarget, list_scheduling_targets};
 use obsr_db::source::meta::RepositoryPathKind;
-use obsr_model::types::{Arch, PackageCode, PackageName, ProjectName, RepoName};
+use obsr_model::types::{
+    Arch, MultibuildName, PackageCode, PackageName, ProjectName, RepoName, RepoStateCode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 type RepositoryIds = BTreeSet<i64>;
 type LinkTarget = (ProjectName, PackageName);
+
+const SCC_OPERATOR_EVENTS: &str = "scc_operator_events";
+
+// A durable local sequence preserves outbox order: its event IDs can
+// interleave across transactions and need not increase in delivery order.
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct OperatorEvent {
+    sequence: u64,
+    id: i64,
+}
+
+pub(crate) fn scc_operator_event<'a>(
+    checkpoint: &Value,
+    members: impl IntoIterator<Item = &'a MultibuildName>,
+) -> Option<i64> {
+    let events = checkpoint.get(SCC_OPERATOR_EVENTS)?;
+    let target = events.get("target").and_then(operator_position);
+    let packages = events.get("packages");
+    target
+        .into_iter()
+        .chain(
+            members
+                .into_iter()
+                .filter_map(|member| packages?.get(member.as_str()).and_then(operator_position)),
+        )
+        .max()
+        .map(|event| event.id)
+}
+
+fn operator_position(value: &Value) -> Option<OperatorEvent> {
+    OperatorEvent::deserialize(value).ok()
+}
+
+pub(crate) fn record_scc_operator_event(
+    checkpoint: &mut Option<Value>,
+    package: Option<&MultibuildName>,
+    event_id: i64,
+) -> Result<bool> {
+    let events = checkpoint
+        .get_or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("invalid scheduler lastcheck")?
+        .entry(SCC_OPERATOR_EVENTS)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("invalid SCC operator checkpoint")?;
+    let sequence = events.get("sequence").and_then(Value::as_u64).unwrap_or(0) + 1;
+    let event = OperatorEvent {
+        sequence,
+        id: event_id,
+    };
+    if let Some(package) = package {
+        let packages = events
+            .entry("packages")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .context("invalid SCC package operator checkpoint")?;
+        if packages
+            .get(package.as_str())
+            .and_then(operator_position)
+            .is_some_and(|previous| previous.id == event_id)
+        {
+            return Ok(false);
+        }
+        packages.insert(package.to_string(), json!(event));
+    } else {
+        events.insert("target".into(), json!(event));
+        events.remove("packages");
+    }
+    events.insert("sequence".into(), json!(sequence));
+    Ok(true)
+}
+
+pub(crate) fn empty_dirty_state() -> PrpaStateUpdate {
+    PrpaStateUpdate {
+        state: RepoStateCode::Building,
+        details: None,
+        dirty: true,
+        packstatus: PackStatusSnapshot {
+            format: 1,
+            packages: BTreeMap::new(),
+        },
+        lastcheck: None,
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct LinkTargets {

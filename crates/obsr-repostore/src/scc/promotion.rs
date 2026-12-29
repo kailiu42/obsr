@@ -1,27 +1,37 @@
 //! Replays the legacy projection of a committed SCC promotion.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Context, Result, ensure};
 use obsr_db::{
     build::{
         SchedulerEpoch, Target,
+        binaries::{BinaryRepository as _, PgBinaries},
         jobs::JobAttempt,
         meta::{BuildMeta, BuildMetaRepository as _, PgBuildMeta},
         prpa_state::{PgPrpaState, PrpaStateRepository as _},
         scc::{SccError, ledger, promotion::PromotionInstall, views},
         success_meta::{PgSuccessMeta, SuccessMetaRepository as _},
     },
-    events::NewEvent,
+    events::{self, NewEvent},
+    source::{
+        prjconf::{PgProjectConfigs, ProjectConfigRepository as _},
+        projects::{PgProjects, ProjectRepository as _},
+        revisions::{PgSources, SourceRepository as _},
+    },
 };
 use obsr_filestore::{StoreError, Volume, VolumePath, layout::RepoLayout};
 use obsr_model::{
+    events::{EventPayload, RepoScanV1},
     scc::{ArtifactRef, RunState, ViewRevision},
-    types::{MultibuildName, Producer},
+    types::{MultibuildName, Producer, Prpa},
 };
+use obsr_storage_client::scc::Promotion;
 use serde::{Deserialize, Serialize};
 use sqlx::PgTransaction;
 
 use crate::{
-    Repostore, RepostoreState, full,
+    Repostore, RepostoreHandle, RepostoreState, full,
     importer::{
         candidate::{self, Manifest},
         journal, recovery,
@@ -30,6 +40,12 @@ use crate::{
 
 pub(crate) use obsr_filestore::layout::SCC_PROMOTION_DIRECTORY as DIRECTORY;
 const INTENT: &str = "intent.json";
+
+enum PromotionNotice<'a> {
+    None,
+    Finished(NewEvent<'a>),
+    Rescan(&'a Prpa, &'a Promotion),
+}
 
 #[derive(Deserialize, Serialize)]
 struct Intent {
@@ -72,6 +88,61 @@ pub struct SnapshotPackage {
     )>,
     /// Success metadata from the same version; a transfer need not have one.
     pub success: Option<obsr_db::build::success_meta::SuccessMeta>,
+}
+
+pub(super) struct SnapshotViews {
+    pub(super) stable: Option<ViewRevision>,
+    pub(super) candidate: Option<ViewRevision>,
+    pub(super) packages: BTreeMap<MultibuildName, candidate::Package>,
+    pub(super) changed: BTreeSet<MultibuildName>,
+    pub(super) last: BTreeMap<MultibuildName, candidate::Unchanged>,
+}
+
+pub(super) async fn snapshot_views(
+    state: &RepostoreState,
+    scheduler: &SchedulerEpoch,
+    target: &Target,
+    run: Option<ledger::RunVersion>,
+) -> Result<SnapshotViews> {
+    let _import = state.import_lock(target).lock_owned().await;
+    recovery::repair_target(state, target).await?;
+    let mut tx = state.db.pool().begin().await?;
+    obsr_db::build::scc::lock_targets(&mut tx, scheduler, std::slice::from_ref(target)).await?;
+    let (stable, mut manifest) = match stable(state, &mut tx, target).await? {
+        Some((revision, manifest)) => (Some(revision), manifest),
+        None => (None, Manifest::default()),
+    };
+    let candidate = if let Some(version) = run {
+        let run = ledger::read_run(&mut tx, target, version.id)
+            .await?
+            .ok_or(SccError::Stale)?;
+        ensure!(
+            run.version == version && run.state == RunState::Running,
+            SccError::Stale
+        );
+        run.candidate_view
+    } else {
+        None
+    };
+    let mut changed = BTreeSet::new();
+    let mut last = BTreeMap::new();
+    if let Some(revision) = candidate {
+        let overlay = load(state, &mut tx, target, revision).await?;
+        // The solve must see current stable siblings even when its candidate
+        // was built from a previous base. Rebase independently checks that
+        // the current stable pointer still matches what that solve saw.
+        changed.extend(overlay.packages.keys().cloned());
+        manifest.packages.extend(overlay.packages);
+        last = overlay.unchanged;
+    }
+    tx.commit().await?;
+    Ok(SnapshotViews {
+        stable,
+        candidate,
+        packages: manifest.packages,
+        changed,
+        last,
+    })
 }
 
 pub(crate) async fn stable(
@@ -138,7 +209,7 @@ pub(crate) async fn advance_volatile(
     Ok(())
 }
 
-impl Repostore {
+impl RepostoreHandle {
     /// Reattaches a component's private overlay after the scheduler revalidates
     /// its exact inputs against a newly published stable revision.
     ///
@@ -148,14 +219,14 @@ impl Repostore {
     /// # Errors
     ///
     /// Returns an error if the scheduler's run or stable revision changed.
-    pub async fn rebase_scc_candidate(
+    pub(super) async fn rebase_scc_candidate(
         &self,
         scheduler: &SchedulerEpoch,
         target: &Target,
         run: ledger::RunVersion,
         expected: Option<ViewRevision>,
     ) -> Result<ledger::RunVersion> {
-        let state = &self.state;
+        let state = self;
         let mut tx = state.db.pool().begin().await?;
         obsr_db::build::scc::lock_targets(&mut tx, scheduler, std::slice::from_ref(target)).await?;
         let record = ledger::read_run(&mut tx, target, run.id)
@@ -209,6 +280,56 @@ impl Repostore {
         Ok(successor)
     }
 
+    pub(super) async fn rollback_scc_policy(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+    ) -> Result<u64> {
+        let _import = self.import_lock(target).lock_owned().await;
+        let mut tx = self.db.pool().begin().await?;
+        let retired = ledger::invalidate_policy(&mut tx, scheduler, target).await?;
+        tx.commit().await?;
+        recovery::repair_target(self, target).await?;
+        Ok(retired)
+    }
+
+    pub(super) async fn promote_scc_for_scheduler(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+        guard: ledger::Guard,
+        prpa: &Prpa,
+        promotion: &Promotion,
+    ) -> Result<ViewRevision> {
+        self.promote_and_project(
+            scheduler,
+            target,
+            guard,
+            PromotionNotice::Rescan(prpa, promotion),
+            replay,
+        )
+        .await
+    }
+}
+
+impl Repostore {
+    /// Reattaches the exact run after solving against `expected`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scheduler is fenced or the run or stable revision changed.
+    pub async fn rebase_scc_candidate(
+        &self,
+        scheduler: &SchedulerEpoch,
+        target: &Target,
+        run: ledger::RunVersion,
+        expected: Option<ViewRevision>,
+    ) -> Result<ledger::RunVersion> {
+        self.state
+            .rebase_scc_candidate(scheduler, target, run, expected)
+            .await
+    }
+
     /// Freezes a component without changing its stable publication.
     ///
     /// The persisted policy selects whether a wave-limit stop retains or discards
@@ -244,13 +365,7 @@ impl Repostore {
         scheduler: &SchedulerEpoch,
         target: &Target,
     ) -> Result<u64> {
-        let state = &self.state;
-        let _import = state.import_lock(target).lock_owned().await;
-        let mut tx = state.db.pool().begin().await?;
-        let retired = ledger::invalidate_policy(&mut tx, scheduler, target).await?;
-        tx.commit().await?;
-        recovery::repair_target(state, target).await?;
-        Ok(retired)
+        self.state.rollback_scc_policy(scheduler, target).await
     }
 
     /// Captures the exact overlay for a scheduler-authorized component solve.
@@ -267,38 +382,11 @@ impl Repostore {
         target: &Target,
         run: Option<ledger::RunVersion>,
     ) -> Result<Snapshot> {
-        let state = &self.state;
-        let _import = state.import_lock(target).lock_owned().await;
-        recovery::repair_target(state, target).await?;
-        let mut tx = state.db.pool().begin().await?;
-        obsr_db::build::scc::lock_targets(&mut tx, scheduler, std::slice::from_ref(target)).await?;
-        let (stable, mut manifest) = match stable(state, &mut tx, target).await? {
-            Some((revision, manifest)) => (Some(revision), manifest),
-            None => (None, Manifest::default()),
-        };
-        let candidate = if let Some(version) = run {
-            let run = ledger::read_run(&mut tx, target, version.id)
-                .await?
-                .ok_or(SccError::Stale)?;
-            ensure!(
-                run.version == version && run.state == RunState::Running,
-                SccError::Stale
-            );
-            ensure!(run.base_view == stable, SccError::Conflict);
-            if let Some(candidate) = run.candidate_view {
-                manifest
-                    .packages
-                    .extend(load(state, &mut tx, target, candidate).await?.packages);
-            }
-            run.candidate_view
-        } else {
-            None
-        };
-        tx.commit().await?;
+        let snapshot = snapshot_views(&self.state, scheduler, target, run).await?;
         Ok(Snapshot {
-            stable,
-            candidate,
-            packages: manifest
+            stable: snapshot.stable,
+            candidate: snapshot.candidate,
+            packages: snapshot
                 .packages
                 .into_iter()
                 .map(|(name, package)| {
@@ -308,9 +396,9 @@ impl Repostore {
                             files: package
                                 .files
                                 .into_iter()
-                                .map(|file| (file.binary().clone(), file.artifact))
+                                .map(candidate::File::into_parts)
                                 .collect(),
-                            success: package.metadata.map(|meta| meta.success_meta().clone()),
+                            success: package.metadata.map(|meta| meta.into_parts().0),
                         },
                     )
                 })
@@ -334,7 +422,14 @@ impl Repostore {
         guard: ledger::Guard,
         repository_finished: Option<NewEvent<'_>>,
     ) -> Result<ViewRevision> {
-        self.promote_and_project(scheduler, target, guard, repository_finished, replay)
+        self.state
+            .promote_and_project(
+                scheduler,
+                target,
+                guard,
+                repository_finished.map_or(PromotionNotice::None, PromotionNotice::Finished),
+                replay,
+            )
             .await
     }
 
@@ -345,26 +440,38 @@ impl Repostore {
         target: &Target,
         guard: ledger::Guard,
     ) -> Result<ViewRevision> {
-        self.promote_and_project(scheduler, target, guard, None, async |_, _, _| {
-            anyhow::bail!("interrupted after committing SCC promotion");
-        })
-        .await
+        self.state
+            .promote_and_project(
+                scheduler,
+                target,
+                guard,
+                PromotionNotice::None,
+                async |_, _, _| anyhow::bail!("interrupted after committing SCC promotion"),
+            )
+            .await
     }
+}
 
+impl RepostoreHandle {
     async fn promote_and_project(
         &self,
         scheduler: &SchedulerEpoch,
         target: &Target,
         guard: ledger::Guard,
-        repository_finished: Option<NewEvent<'_>>,
+        notice: PromotionNotice<'_>,
         project: impl AsyncFnOnce(&RepostoreState, &Target, &VolumePath) -> Result<()>,
     ) -> Result<ViewRevision> {
-        let state = &self.state;
+        let state = self;
         let _import = state.import_lock(target).lock_owned().await;
         recovery::repair_target(state, target).await?;
         let _view = state.view_lock(target).write_owned().await;
         let mut tx = state.db.pool().begin().await?;
-        obsr_db::build::scc::lock_targets(&mut tx, scheduler, std::slice::from_ref(target)).await?;
+        if let PromotionNotice::Rescan(_, basis) = &notice {
+            validate_basis(&mut tx, scheduler, target, basis).await?;
+        } else {
+            obsr_db::build::scc::lock_targets(&mut tx, scheduler, std::slice::from_ref(target))
+                .await?;
+        }
         let run = ledger::read_run(&mut tx, target, guard.run.id)
             .await?
             .ok_or(SccError::Stale)?;
@@ -464,11 +571,14 @@ impl Repostore {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if repository_finished.is_none() {
+        let repository_finished = if let PromotionNotice::Finished(event) = notice {
+            Some(event)
+        } else {
             PgPrpaState
                 .mark_dirty(&mut tx, scheduler, std::slice::from_ref(target))
                 .await?;
-        }
+            None
+        };
         ledger::promote(
             &mut tx,
             scheduler,
@@ -482,12 +592,74 @@ impl Repostore {
             repository_finished,
         )
         .await?;
+        if let PromotionNotice::Rescan(prpa, _) = notice {
+            let payload = serde_json::to_value(RepoScanV1::new(prpa.clone()))?;
+            events::append(
+                &mut tx,
+                &NewEvent {
+                    kind: RepoScanV1::TYPE,
+                    version: RepoScanV1::VERSION.try_into()?,
+                    payload: &payload,
+                },
+            )
+            .await?;
+        }
         pin.release_in(&mut tx).await?;
         tx.commit().await?;
         project(state, target, &path).await?;
         state.mark_settled(target);
         Ok(view)
     }
+}
+
+async fn validate_basis(
+    tx: &mut PgTransaction<'_>,
+    scheduler: &SchedulerEpoch,
+    target: &Target,
+    basis: &Promotion,
+) -> Result<()> {
+    ensure!(
+        basis.repositories.contains_key(&target.repository_id),
+        SccError::InvalidInput
+    );
+    scheduler.fence(tx).await?;
+    for (&project, config) in &basis.configs {
+        PgProjects.lock(tx, project).await?;
+        let live = PgProjectConfigs.get(tx, project, None).await?;
+        ensure!(
+            live.as_ref()
+                .map(|revision| revision.content.as_str())
+                .filter(|text| !text.is_empty())
+                == config.as_deref(),
+            SccError::Conflict
+        );
+    }
+    for (&id, (rev, content)) in &basis.source_heads {
+        let actual = PgSources.lock_for_commit(tx, id).await?;
+        ensure!(
+            actual
+                .as_ref()
+                .is_some_and(|head| head.rev == *rev && &head.srcmd5 == content),
+            SccError::Conflict
+        );
+    }
+    let targets: Vec<_> = basis
+        .repositories
+        .keys()
+        .map(|&repository_id| Target {
+            repository_id,
+            arch: target.arch.clone(),
+        })
+        .collect();
+    obsr_db::build::scc::lock_targets(tx, scheduler, &targets).await?;
+    for repo in targets {
+        let generation = PgBinaries.full_generation(tx, &repo).await?;
+        ensure!(
+            u64::try_from(generation)? == basis.repositories[&repo.repository_id],
+            SccError::Conflict
+        );
+    }
+    Ok(())
 }
 
 async fn update_catalog(

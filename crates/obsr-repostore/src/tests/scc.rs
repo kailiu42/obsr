@@ -4,15 +4,72 @@ use obsr_db::build::scc::{
     policy,
 };
 use obsr_model::{
-    scc::{ArtifactRef, PolicyMode, PolicyOptions, PolicyRevision},
+    scc::{ArtifactRef, PolicyMode, PolicyOptions, PolicyRevision, ViewRevision},
     types::{FileName, Producer},
 };
-use obsr_storage_client::scc::FixedInput;
+use obsr_storage_client::{routes::SCC_RECONCILE_PATH, scc as wire, scc::FixedInput};
 
 use super::*;
 
 mod freeze;
 mod unchanged;
+
+fn successor(key: &str, members: &[&MultibuildName]) -> wire::Component {
+    wire::Component {
+        key: key.to_owned(),
+        graph_hash: format!("{key}-graph"),
+        members: members.iter().map(ToString::to_string).collect(),
+    }
+}
+
+async fn reconcile_http(
+    f: &Fixture,
+    scheduler: &SchedulerEpoch,
+    stable: Option<ViewRevision>,
+    predecessors: &[ledger::RunVersion],
+    successors: &[wire::Component],
+) -> anyhow::Result<Response> {
+    let request = wire::ReconcileRequest {
+        prpa: format!("{PROJECT}/{REPO}/{ARCH}").parse::<Prpa>()?,
+        epoch: wire::SchedulerEpoch {
+            arch: scheduler.arch.clone(),
+            epoch: scheduler.epoch,
+        },
+        stable,
+        predecessors: predecessors
+            .iter()
+            .map(|run| wire::RunVersion {
+                id: run.id,
+                generation: run.generation,
+                revision: run.revision,
+            })
+            .collect::<Vec<_>>(),
+        successors,
+    };
+    Ok(send(
+        &f.app,
+        Method::POST,
+        SCC_RECONCILE_PATH,
+        SERVICE,
+        &[("content-type", "application/json")],
+        serde_json::to_vec(&request)?,
+    )
+    .await)
+}
+
+async fn reconciled<const N: usize>(response: Response) -> anyhow::Result<[ledger::RunVersion; N]> {
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 16 * 1024).await?;
+    anyhow::ensure!(status == StatusCode::OK, "{status}: {body:?}");
+    let runs: [wire::RunVersion; N] = serde_json::from_slice::<Vec<_>>(&body)?
+        .try_into()
+        .expect("one version per successor");
+    Ok(runs.map(|run| ledger::RunVersion {
+        id: run.id,
+        generation: run.generation,
+        revision: run.revision,
+    }))
+}
 
 #[tokio::test]
 async fn restart_reclaims_an_unbound_local_prepare() -> anyhow::Result<()> {
@@ -214,6 +271,17 @@ async fn bounded_import_is_private_until_promoted_and_worker_input_stays_fixed()
         anyhow::bail!("expected a fresh run");
     };
     tx.commit().await?;
+    let [without_candidate] = reconciled(
+        reconcile_http(
+            &f,
+            &scheduler,
+            None,
+            &runs[..1],
+            &[successor("concrete-ring", &[&f.package])],
+        )
+        .await?,
+    )
+    .await?;
     let volume = &f.store.state.volume;
     let input_pin = crate::scc::prepare(&f.store.state).await?;
     // Install input bytes of the same filename from before this build. These need not
@@ -242,7 +310,15 @@ async fn bounded_import_is_private_until_promoted_and_worker_input_stays_fixed()
     let actual = crate::scc::store_inputs(volume, &[input]).await?;
     let independent_inputs = crate::scc::store_inputs(volume, &[]).await?;
     let mut tx = f.db().pool().begin().await?;
-    let run = dispatch(&mut tx, &f, &scheduler, runs[0], &f.package, &actual).await?;
+    let run = dispatch(
+        &mut tx,
+        &f,
+        &scheduler,
+        without_candidate,
+        &f.package,
+        &actual,
+    )
+    .await?;
     let independent = dispatch(
         &mut tx,
         &f,
@@ -311,10 +387,92 @@ async fn bounded_import_is_private_until_promoted_and_worker_input_stays_fixed()
         .version;
     drop(conn);
 
+    let predecessors = [current.version, independent];
+    let newcomer: MultibuildName = format!("{PACKAGE}:new").parse()?;
+    let combined = successor("combined", &[&f.package, &other, &newcomer]);
+    let first_only = successor("first", &[&f.package]);
+    let rejected = reconcile_http(
+        &f,
+        &scheduler,
+        None,
+        &predecessors,
+        std::slice::from_ref(&first_only),
+    )
+    .await?;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let stale = reconcile_http(
+        &f,
+        &scheduler,
+        Some(ViewRevision(1)),
+        &predecessors,
+        std::slice::from_ref(&combined),
+    )
+    .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let [merged] =
+        reconciled(reconcile_http(&f, &scheduler, None, &predecessors, &[combined]).await?).await?;
+    let merged_snapshot = f
+        .store
+        .scc_snapshot(&scheduler, &f.target, Some(merged))
+        .await?;
+    assert!(merged_snapshot.stable.is_none());
+    assert!(merged_snapshot.packages.contains_key(&f.package));
+    assert!(merged_snapshot.packages.contains_key(&other));
+    assert!(!merged_snapshot.packages.contains_key(&newcomer));
+    let mut conn = f.db().pool().acquire().await?;
+    assert!(
+        ledger::run_members(&mut conn, &f.target, merged.id)
+            .await?
+            .contains(&newcomer.to_string())
+    );
+    assert!(
+        ledger::spent_slots(&mut conn, &f.target, merged.generation)
+            .await?
+            .iter()
+            .all(|slot| slot.member != newcomer.as_str())
+    );
+    drop(conn);
+    let [first, independent] = reconciled(
+        reconcile_http(
+            &f,
+            &scheduler,
+            None,
+            &[merged],
+            &[first_only, successor("second", &[&other, &newcomer])],
+        )
+        .await?,
+    )
+    .await?;
+    let first_snapshot = f
+        .store
+        .scc_snapshot(&scheduler, &f.target, Some(first))
+        .await?;
+    assert!(first_snapshot.packages.contains_key(&f.package));
+    assert!(!first_snapshot.packages.contains_key(&other));
+
     let expected = Guard {
-        run: current.version,
+        run: first,
         stable: None,
     };
+    let rejected = send(
+        &f.app,
+        Method::POST,
+        obsr_storage_client::routes::SCC_PROMOTE_PATH,
+        SERVICE,
+        &[("content-type", "application/json")],
+        serde_json::to_vec(&serde_json::json!({
+            "prpa": format!("{PROJECT}/{REPO}/{ARCH}"),
+            "epoch": {"arch": ARCH, "epoch": scheduler.epoch},
+            "operation": {
+                "guard": {"run": {"id": first.id, "generation": first.generation, "revision": first.revision}, "stable": null},
+                "repositories": {(f.target.repository_id.to_string()): u64::MAX},
+                "source_heads": {},
+                "configs": {}
+            }
+        }))?,
+    ).await;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert_eq!(f.download(&public).await.status(), StatusCode::NOT_FOUND);
     let interrupted = f
         .store
         .interrupt_scc_projection(&scheduler, &f.target, expected)

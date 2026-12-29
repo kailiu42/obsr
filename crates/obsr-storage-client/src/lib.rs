@@ -21,7 +21,8 @@ pub mod v1;
 pub mod worker;
 
 pub use client::{
-    ClientError, HttpError, LayerUploadError, RunnerClient, ScmsyncUploadError, StorageClient,
+    ClientError, HttpError, LayerUploadError, PreparedInputs, RunnerClient, ScmsyncUploadError,
+    StorageClient,
 };
 pub use credentials::{ServiceToken, ServiceTokenError};
 pub mod scc;

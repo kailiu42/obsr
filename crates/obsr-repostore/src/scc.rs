@@ -3,6 +3,8 @@
 mod freeze;
 pub(crate) mod gc;
 pub(crate) mod promotion;
+mod scheduler;
+mod topology;
 pub use promotion::{Snapshot, SnapshotPackage};
 
 use anyhow::{Context, Result, ensure};
@@ -11,7 +13,7 @@ use axum::{
     body::Body,
     extract::{Path, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use futures_util::TryStreamExt as _;
@@ -24,7 +26,10 @@ use obsr_model::{scc::ArtifactRef, types::Sha256};
 use obsr_storage_client::{
     ShardId,
     routes::{SCC_MANIFEST_PATH, SCC_READINESS_PATH},
-    scc::{FixedInput, MAX_INPUT_MANIFEST_BYTES, MAX_VIEW_MANIFEST_BYTES},
+    scc::{
+        FixedInput, MAX_INPUT_MANIFEST_BYTES, MAX_VIEW_MANIFEST_BYTES, SCC_SCHEDULER_VERSION,
+        SCC_SCHEDULER_VERSION_HEADER,
+    },
     server::{auth::ServiceCaller, response::ApiError},
 };
 use sha2::{Digest as _, Sha256 as Hash};
@@ -79,6 +84,25 @@ impl Drop for PrepareGuard {
 }
 
 pub(crate) async fn prepare(state: &RepostoreState) -> Result<PrepareGuard> {
+    prepare_owned(state, PrepareOwner::Local).await
+}
+
+#[derive(Clone, Copy)]
+enum PrepareOwner {
+    Local,
+    Scheduler,
+}
+
+impl PrepareOwner {
+    const fn marker(self) -> &'static [u8] {
+        match self {
+            Self::Local => b"local-v1",
+            Self::Scheduler => b"scheduler-v1",
+        }
+    }
+}
+
+async fn prepare_owned(state: &RepostoreState, owner: PrepareOwner) -> Result<PrepareGuard> {
     let db = state.db.clone();
     let shard = state.shard.id;
     let volume = state.volume.clone();
@@ -88,8 +112,8 @@ pub(crate) async fn prepare(state: &RepostoreState) -> Result<PrepareGuard> {
             &db,
             format!("prepare/{shard}/{}", uuid::Uuid::new_v4()),
             async |id| {
-                let marker: VolumePath = format!("{PREPARE_JOURNAL}/{}", id.0).parse()?;
-                crate::importer::journal::write(&volume, &marker, b"local-v1").await?;
+                let marker = prepare_marker(id)?;
+                crate::importer::journal::write(&volume, &marker, owner.marker()).await?;
                 Ok(marker)
             },
         )
@@ -107,6 +131,10 @@ pub(crate) async fn prepare(state: &RepostoreState) -> Result<PrepareGuard> {
 }
 
 const PREPARE_JOURNAL: &str = "scc/local-prepares";
+
+fn prepare_marker(id: PreparePinId) -> Result<VolumePath> {
+    Ok(format!("{PREPARE_JOURNAL}/{}", id.0).parse()?)
+}
 
 /// Commits a prepare pin only after its owner durably records the assigned ID.
 /// A lost COMMIT response is safe because the owner can replay its release.
@@ -142,7 +170,9 @@ pub(super) async fn recover_prepares(state: &RepostoreState) -> Result<()> {
         let marker = dir.join(&file)?;
         let kind = crate::importer::journal::read_small(&state.volume, &marker).await?;
         ensure!(
-            kind.as_deref() == Some(b"local-v1"),
+            [PrepareOwner::Local, PrepareOwner::Scheduler]
+                .iter()
+                .any(|owner| kind.as_deref() == Some(owner.marker())),
             "invalid SCC prepare journal"
         );
         release_prepare(state, PreparePinId(id)).await?;
@@ -279,6 +309,7 @@ pub(crate) async fn store_binary(
 pub(super) fn routes() -> Router<RepostoreHandle> {
     Router::new()
         .merge(freeze::routes())
+        .merge(scheduler::routes())
         .route(SCC_MANIFEST_PATH, get(serve_manifest))
         .route(SCC_READINESS_PATH, get(readiness))
 }
@@ -286,7 +317,7 @@ pub(super) fn routes() -> Router<RepostoreHandle> {
 async fn readiness(
     _caller: ServiceCaller,
     State(state): State<RepostoreHandle>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     if state.scc_storage.get().is_none() {
         return Err(manifest_unavailable(
             "SCC repository peer client unavailable",
@@ -300,7 +331,10 @@ async fn readiness(
         return Err(manifest_unavailable("SCC volume sweep in progress"));
     }
     state.volume.writer().await.map_err(manifest_unavailable)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(SCC_SCHEDULER_VERSION_HEADER, SCC_SCHEDULER_VERSION)],
+    ))
 }
 
 pub(crate) async fn peer_manifest(
@@ -323,9 +357,10 @@ async fn serve_manifest(
     State(state): State<RepostoreHandle>,
     Path((class, digest)): Path<(String, Sha256)>,
 ) -> Result<Response, ApiError> {
-    let limit = match class.as_str() {
-        "inputs" => MAX_INPUT_MANIFEST_BYTES,
-        "views" => MAX_VIEW_MANIFEST_BYTES,
+    let (limit, content_type) = match class.as_str() {
+        "inputs" => (Some(MAX_INPUT_MANIFEST_BYTES), "application/json"),
+        "views" => (Some(MAX_VIEW_MANIFEST_BYTES), "application/json"),
+        "objects" => (None, "application/octet-stream"),
         _ => return Err(manifest_missing()),
     };
     let path = format!("scc/{class}/{digest}")
@@ -337,12 +372,21 @@ async fn serve_manifest(
         Err(error) => return Err(manifest_unavailable(error)),
     };
     let size = reader.len();
-    if size > limit as u64 {
+    if limit.is_some_and(|limit| size > limit as u64) {
         return Err(manifest_unavailable("SCC input manifest too large"));
     }
+    let reader = if class == "objects" {
+        let (reader, actual) = reader.sha256().await.map_err(manifest_unavailable)?;
+        if hex::encode(actual) != digest.as_str() {
+            return Err(manifest_unavailable("SCC object digest mismatch"));
+        }
+        reader
+    } else {
+        reader
+    };
     let body = Body::from_stream(reader.range(0, size).await.map_err(manifest_unavailable)?);
     Response::builder()
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .header("content-length", size)
         .body(body)
         .map_err(manifest_unavailable)
@@ -464,14 +508,21 @@ impl Repostore {
         &self,
         selections: Vec<obsr_storage_client::scc::InputSelection>,
     ) -> Result<PreparedInputs> {
-        let state = self.state.clone();
-        tokio::spawn(async move {
-            let pin = prepare(&state).await?;
-            let inputs = freeze::resolve(&state, selections).await?;
-            let bytes = encode_inputs(&inputs)?;
-            let reference = store_input_bytes(&state.volume, &bytes).await?;
-            Ok(PreparedInputs { reference, pin })
-        })
-        .await?
+        prepare_selections(self.state.clone(), selections, PrepareOwner::Local).await
     }
+}
+
+async fn prepare_selections(
+    state: RepostoreHandle,
+    selections: Vec<obsr_storage_client::scc::InputSelection>,
+    owner: PrepareOwner,
+) -> Result<PreparedInputs> {
+    tokio::spawn(async move {
+        let pin = prepare_owned(&state, owner).await?;
+        let inputs = freeze::resolve(&state, selections).await?;
+        let bytes = encode_inputs(&inputs)?;
+        let reference = store_input_bytes(&state.volume, &bytes).await?;
+        Ok(PreparedInputs { reference, pin })
+    })
+    .await?
 }

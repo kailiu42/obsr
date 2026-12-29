@@ -40,11 +40,13 @@ mod collaboration;
 mod layers;
 mod repository;
 mod runner;
+mod scc;
 mod scmsync;
 mod transfer;
 
 pub use layers::LayerUploadError;
 pub use runner::RunnerClient;
+pub use scc::PreparedInputs;
 pub use scmsync::ScmsyncUploadError;
 
 // Error documents, shard descriptions, and blob upload metadata have a smaller limit.
@@ -95,6 +97,9 @@ pub enum ClientError {
     /// An SCC input or freeze response did not match the exact selection.
     #[error("invalid SCC input selection")]
     InvalidSccInput,
+    /// The route does not implement the scheduler SCC storage contract.
+    #[error("scheduler SCC storage is not supported by this shard")]
+    SccUnsupported,
     /// A conditional repository mutation returned no unique, valid version ETag.
     #[error("missing or invalid repository upload version ETag")]
     InvalidRepositoryVersion,
@@ -917,7 +922,15 @@ impl StorageClient {
                 None,
             )
             .await?;
-        expect_status(response, &[StatusCode::NO_CONTENT]).await?;
+        let response = expect_status(response, &[StatusCode::NO_CONTENT])
+            .await
+            .map_err(scc::scheduler_capability_error)?;
+        if single_header(response.headers(), crate::scc::SCC_SCHEDULER_VERSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            != Some(crate::scc::SCC_SCHEDULER_VERSION)
+        {
+            return Err(ClientError::SccUnsupported);
+        }
         Ok(())
     }
 
@@ -1472,7 +1485,7 @@ fn is_directory_listing(response: &Response) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
-async fn expect_status(
+pub(crate) async fn expect_status(
     response: Response,
     expected: &[StatusCode],
 ) -> Result<Response, ClientError> {
@@ -1506,7 +1519,7 @@ fn repository_version(response: &Response) -> Option<RepositoryVersion> {
     value.to_str().ok()?.parse().ok()
 }
 
-async fn decode_json<T: DeserializeOwned>(
+pub(crate) async fn decode_json<T: DeserializeOwned>(
     mut response: Response,
     limit: usize,
 ) -> Result<T, ClientError> {

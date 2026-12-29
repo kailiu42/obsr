@@ -11,6 +11,7 @@ use obsr_db::build::jobs::{
     cancel_package_job, kill_building_job,
 };
 use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate};
+use obsr_db::build::scc::ledger::{self, Completion, CompletionStatus};
 use obsr_db::build::scheduling::list_target_jobs;
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::events::{Event as OutboxEvent, EventConsumer};
@@ -20,8 +21,8 @@ use obsr_db::yocto::rebuilds::request_rebuild;
 use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
     LayerSyncedV1, ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoAbortV4,
-    RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChangedV1, SourceServiceChangedV1,
-    YoctoConfigChangedV1, YoctoPlanRequestedV1,
+    RepoRebuildV1, RepoScanV1, RepoWipeV1, SccPolicyChangedV1, SccRunStoppedV1, SccSlotSettledV1,
+    SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1, YoctoPlanRequestedV1,
 };
 use obsr_model::types::{
     Arch, MultibuildName, PackageCode, PackageName, ProjectName, Prpa, RepoName,
@@ -32,7 +33,7 @@ use time::OffsetDateTime;
 
 use crate::checker::Checker;
 use crate::core::lookat::{Lookat, Priority};
-use crate::state::ArchState;
+use crate::state::{ArchState, empty_dirty_state, record_scc_operator_event};
 use crate::status::BuildAverage;
 
 const BATCH_SIZE: NonZeroU32 = NonZeroU32::new(64).expect("event batch size is nonzero");
@@ -50,6 +51,11 @@ const KINDS: [&str; 8] = [
 ];
 const SERVICE_KINDS: [&str; 1] = [SourceServiceChangedV1::TYPE];
 const TRANSFER_KINDS: [&str; 1] = [ArtifactTransferredV1::TYPE];
+const SCC_KINDS: [&str; 3] = [
+    SccPolicyChangedV1::TYPE,
+    SccSlotSettledV1::TYPE,
+    SccRunStoppedV1::TYPE,
+];
 const YOCTO_KINDS: [&str; 3] = [
     LayerSyncedV1::TYPE,
     YoctoConfigChangedV1::TYPE,
@@ -79,6 +85,11 @@ pub(crate) async fn transfer_consumer(pool: &PgPool, arch: &Arch) -> Result<Even
         Some(&kinds),
     )
     .await?)
+}
+
+pub(crate) async fn scc_consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
+    let kinds = SCC_KINDS.map(str::to_owned);
+    Ok(EventConsumer::register(pool, &format!("scheduler:{arch}:scc:v1"), Some(&kinds)).await?)
 }
 
 pub(crate) async fn yocto_consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
@@ -136,6 +147,17 @@ pub(crate) async fn process_transfer_batch(
         TRANSFER_KINDS,
     )
     .await
+}
+
+pub(crate) async fn process_scc_batch(
+    consumer: &EventConsumer,
+    epoch: &SchedulerEpoch,
+    state: &mut ArchState,
+    queue: &mut Lookat,
+    checker: &Checker,
+    buildavg: &mut BuildAverage,
+) -> Result<bool> {
+    process(consumer, epoch, state, queue, checker, buildavg, SCC_KINDS).await
 }
 
 pub(crate) async fn process_yocto_batch(
@@ -261,6 +283,7 @@ async fn process<const N: usize>(
         .context("read scheduler outbox")?;
     let mut counts = [0_u64; N];
     let mut jobtimes = Vec::new();
+    let mut stopped = Vec::new();
     let has_more = batch.events().len() == BATCH_SIZE.get() as usize;
     {
         let (records, conn) = batch.parts();
@@ -289,7 +312,7 @@ async fn process<const N: usize>(
                 }
                 _ => {}
             }
-            decoded.push((event, record.created_at));
+            decoded.push((event, record.created_at, record.id));
         }
         if links_changed {
             checker.invalidate_links();
@@ -344,8 +367,18 @@ async fn process<const N: usize>(
                 }
                 continue;
             }
-            if let Some(seconds) = apply(event, epoch, state, queue, &mut dirty, &mut tx).await? {
-                jobtimes.push(seconds);
+            match event {
+                (Event::SccRunStoppedV1(run), _, id) if run.arch == epoch.arch => {
+                    wake_scc_target(state, queue, &mut dirty, run.repository_id);
+                    stopped.push((id, run));
+                }
+                event => {
+                    if let Some(seconds) =
+                        apply(event, epoch, state, queue, &mut dirty, &mut tx).await?
+                    {
+                        jobtimes.push(seconds);
+                    }
+                }
             }
         }
         if !dirty.is_empty() {
@@ -362,6 +395,20 @@ async fn process<const N: usize>(
         .commit()
         .await
         .context("acknowledge scheduler outbox")?;
+    // The ledger emits one stop record per exhausted run. Acknowledge the
+    // architecture's cursor before logging so failover does not repeat it.
+    for (event_id, run) in stopped {
+        tracing::warn!(
+            event_id,
+            repository_id = run.repository_id,
+            arch = %run.arch,
+            generation = run.generation.0,
+            run_id = run.run_id,
+            wave = run.wave,
+            outcome = ?run.state,
+            "bounded SCC run exhausted its wave budget"
+        );
+    }
     for seconds in jobtimes {
         buildavg.record(seconds);
     }
@@ -499,7 +546,7 @@ async fn wake_aggregates(
 }
 
 async fn apply(
-    (event, created_at): (Event, OffsetDateTime),
+    (event, created_at, event_id): (Event, OffsetDateTime, i64),
     epoch: &SchedulerEpoch,
     state: &mut ArchState,
     queue: &mut Lookat,
@@ -514,6 +561,17 @@ async fn apply(
             // Completion may be for a superseded run. Wake checks, but don't
             // install any revision or status from the event payload.
             source_changed(state, queue, dirty, &event.project, &event.package);
+        }
+        Event::SccPolicyChangedV1(event) => {
+            for (&id, target) in &state.targets {
+                if target.project_id == event.project_id {
+                    wake_scc_target(state, queue, dirty, id);
+                }
+            }
+        }
+        Event::SccSlotSettledV1(event) if event.arch == epoch.arch => {
+            // A private settlement changes the owner ledger, not any public input.
+            wake_scc_target(state, queue, dirty, event.repository_id);
         }
         Event::BuildFinishedV1(event) => {
             if let Some(source) = source_target(
@@ -538,7 +596,7 @@ async fn apply(
                 return completed_jobtime(tx, created_at, event).await;
             }
         }
-        Event::BuildCancelledV1(event) => {
+        Event::BuildCancelledV1(event) if event.arch == epoch.arch => {
             if let Some(source) = source_target(
                 tx,
                 state,
@@ -549,9 +607,15 @@ async fn apply(
             )
             .await?
             {
-                wake_aggregates(tx, epoch, queue, dirty, &source, &event.package).await?;
-                if source.arch == epoch.arch {
+                let completion = Completion::Failed(JobAttempt {
+                    id: event.job_id,
+                    attempt: event.attempt,
+                });
+                if ledger::settle(tx, &source, completion).await? == CompletionStatus::Untracked {
+                    wake_aggregates(tx, epoch, queue, dirty, &source, &event.package).await?;
                     queue.push(source.repository_id, Priority::Med);
+                } else {
+                    wake_scc_target(state, queue, dirty, source.repository_id);
                 }
             }
         }
@@ -574,19 +638,14 @@ async fn apply(
                 }
                 queue.push(id, Priority::High);
                 dirty.insert(id);
-                let changed = state.update_state(id, |previous| {
-                    let changed = clear_exhaustion(previous, &event)
+                store_operator_update(tx, epoch, state, id, |previous| {
+                    let reset = record_rebuild(previous, &event, event_id)?;
+                    Ok(clear_exhaustion(previous, &event)
                         | rebuild_release(previous, &event)
-                        | clear_queued_inputs(previous, &event);
-                    previous.dirty |= changed;
-                    changed
-                });
-                if changed == Some(true) {
-                    let previous = state.state(id).expect("changed rebuild state");
-                    PgPrpaState
-                        .store_if_changed(tx, epoch, &state.targets[&id].target, previous)
-                        .await?;
-                }
+                        | clear_queued_inputs(previous, &event)
+                        | reset)
+                })
+                .await?;
             }
         }
         Event::RepoWipeV1(event) => {
@@ -605,6 +664,7 @@ async fn apply(
                             wake_aggregates(tx, epoch, queue, dirty, &target.target, package)
                                 .await?;
                         }
+                        record_wipe(tx, epoch, state, repository_id, &event, event_id).await?;
                     }
                 } else if let (Some(repo), Some(arch), Some(package)) =
                     (&event.repository, &event.arch, &event.package)
@@ -617,9 +677,13 @@ async fn apply(
                 return Ok(None);
             }
             if matches_arch(event.arch.as_ref(), &epoch.arch) {
-                for id in state.repositories(&event.project, event.repository.as_ref()) {
+                let ids: Vec<_> = state
+                    .repositories(&event.project, event.repository.as_ref())
+                    .collect();
+                for id in ids {
                     queue.push(id, Priority::High);
                     dirty.insert(id);
+                    record_wipe(tx, epoch, state, id, &event, event_id).await?;
                 }
             }
             // Broad wipes do not enumerate the producers that disappeared.
@@ -671,6 +735,96 @@ async fn apply(
 
 fn matches_arch(filter: Option<&Arch>, arch: &Arch) -> bool {
     filter.is_none_or(|filter| filter == arch)
+}
+
+fn wake_scc_target(state: &ArchState, queue: &mut Lookat, dirty: &mut BTreeSet<i64>, id: i64) {
+    if state.targets.contains_key(&id) {
+        queue.wake(id, Priority::High);
+        dirty.insert(id);
+    }
+}
+
+async fn store_operator_update(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    state: &mut ArchState,
+    id: i64,
+    update: impl FnOnce(&mut PrpaStateUpdate) -> Result<bool>,
+) -> Result<()> {
+    let update = |previous: &mut PrpaStateUpdate| {
+        let changed = update(previous)?;
+        previous.dirty |= changed;
+        Ok::<_, anyhow::Error>(changed)
+    };
+    match state.state(id) {
+        Some(_) => {
+            if state.update_state(id, update).transpose()? == Some(true) {
+                let previous = state.state(id).context("missing changed operator state")?;
+                PgPrpaState
+                    .store_if_changed(tx, epoch, &state.targets[&id].target, previous)
+                    .await?;
+            }
+        }
+        None => {
+            let mut previous = empty_dirty_state();
+            if update(&mut previous)? {
+                PgPrpaState
+                    .store_if_changed(tx, epoch, &state.targets[&id].target, &previous)
+                    .await?;
+                state.set_state(id, previous);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_rebuild(
+    previous: &mut PrpaStateUpdate,
+    scope: &RepoRebuildV1,
+    event_id: i64,
+) -> Result<bool> {
+    let Some(code) = &scope.code else {
+        return record_scc_operator_event(
+            &mut previous.lastcheck,
+            scope.package.as_ref(),
+            event_id,
+        );
+    };
+    if let Some(package) = &scope.package {
+        let reported = previous
+            .packstatus
+            .packages
+            .get(package)
+            .map_or(&PackageCode::Unknown, |status| &status.code);
+        if reported != code {
+            return Ok(false);
+        }
+        return record_scc_operator_event(&mut previous.lastcheck, Some(package), event_id);
+    }
+    let mut changed = false;
+    for (name, status) in &previous.packstatus.packages {
+        if &status.code == code {
+            changed |= record_scc_operator_event(&mut previous.lastcheck, Some(name), event_id)?;
+        }
+    }
+    Ok(changed)
+}
+
+async fn record_wipe(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    state: &mut ArchState,
+    id: i64,
+    event: &RepoWipeV1,
+    event_id: i64,
+) -> Result<()> {
+    if state.targets[&id].yocto_role.is_none() {
+        store_operator_update(tx, epoch, state, id, |previous| {
+            record_scc_operator_event(&mut previous.lastcheck, event.package.as_ref(), event_id)
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 async fn rebuild_composition(
@@ -990,9 +1144,11 @@ mod tests {
     use obsr_model::events::{
         AbortMode, BuildFinishedV1, Event, EventPayload, LayerSyncedV1, ProjectChange,
         ProjectChangedV1, RepoAbortJob, RepoAbortV1, RepoAbortV2, RepoAbortV3, RepoAbortV4,
-        RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1,
-        SourceServiceChangedV1, YoctoConfigChangedV1, YoctoPlanRequestedV1,
+        RepoRebuildV1, RepoScanV1, RepoWipeV1, SccPolicyChangedV1, SccRunStoppedV1, SccSlotOutcome,
+        SccSlotSettledV1, SourceChange, SourceChangedV1, SourceServiceChangedV1,
+        YoctoConfigChangedV1, YoctoPlanRequestedV1,
     };
+    use obsr_model::scc::{Generation, PolicyRevision, RunState};
     use obsr_model::service::{ServiceMark, ServiceRunId};
     use obsr_model::types::{
         Attempt, BuildOutcome, FlagKind, FlagState, JobId, MultibuildName, PackageCode,
@@ -1010,14 +1166,139 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     use super::{
-        apply, clear_exhaustion, consumer, process_batch, process_service_batch,
-        process_yocto_batch, service_consumer, yocto_consumer,
+        apply, clear_exhaustion, consumer, process_batch, process_scc_batch, process_service_batch,
+        process_yocto_batch, scc_consumer, service_consumer, yocto_consumer,
     };
     use crate::checker::Checker;
     use crate::core::lookat::{Lookat, Priority};
     use crate::runtime::fixtures::{Fixture, SRCMD5, empty_storage};
-    use crate::state::ArchState;
+    use crate::state::{ArchState, scc_operator_event};
     use crate::status::BuildAverage;
+
+    #[tokio::test]
+    async fn scc_events_only_wake_owner_and_do_not_replay_an_acknowledged_stop() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let id = fixture.target.repository_id;
+        let mut tx = pool.begin().await?;
+        let dependent: i64 = sqlx::query_scalar(
+            "WITH project AS (
+                 INSERT INTO projects (name, src_shard_id, repo_shard_id)
+                 SELECT 'Dependent', p.src_shard_id, p.repo_shard_id
+                 FROM projects p JOIN repositories r ON r.project_id = p.id WHERE r.id = $1
+                 RETURNING id
+             ), repository AS (
+                 INSERT INTO repositories (project_id, name)
+                 SELECT id, 'standard' FROM project RETURNING id
+             )
+             INSERT INTO repository_architectures (repository_id, arch, position)
+             SELECT id, $2, 0 FROM repository RETURNING repository_id",
+        )
+        .bind(id)
+        .bind(fixture.epoch.arch.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO repository_paths (repository_id, kind, position, target_repository_id)
+             VALUES ($1, 'path', 0, $2)",
+        )
+        .bind(dependent)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        let project_id = state.targets[&id].project_id;
+        let project = state.targets[&id].project.clone();
+        tx.commit().await?;
+
+        let temp = tempfile::tempdir()?;
+        let checker = Checker::new(
+            pool.clone(),
+            empty_storage(temp.path())?,
+            temp.path().into(),
+        );
+        let consumer = scc_consumer(pool, &fixture.epoch.arch).await?;
+        let mut queue = Lookat::default();
+        let mut average = BuildAverage::default();
+        let wrong_arch = "aarch64".parse()?;
+        // The consumer uses the stable project ID, not a potentially reused name.
+        let stale = SccPolicyChangedV1::new(project_id + 50, project.clone(), PolicyRevision(1));
+        let current = SccPolicyChangedV1::new(project_id, project, PolicyRevision(2));
+
+        // Deliver separately so a wrongly routed event cannot be hidden by coalescing.
+        let assert_queue = |queue: &mut Lookat, wakes: bool| {
+            assert_eq!(queue.pop(0), wakes.then_some(id));
+            assert_eq!(queue.pop(0), None);
+        };
+        for (arch, wakes) in [(&wrong_arch, false), (&fixture.epoch.arch, true)] {
+            let event = SccSlotSettledV1::new(
+                id,
+                arch.clone(),
+                Generation(1),
+                JobId::new(1),
+                Attempt::new(1),
+                SccSlotOutcome::Succeeded,
+            );
+            append_event(pool, &consumer, &event).await?;
+            process_scc_batch(
+                &consumer,
+                &fixture.epoch,
+                &mut state,
+                &mut queue,
+                &checker,
+                &mut average,
+            )
+            .await?;
+            assert_queue(&mut queue, wakes);
+        }
+        for (event, wakes) in [(stale, false), (current, true)] {
+            append_event(pool, &consumer, &event).await?;
+            process_scc_batch(
+                &consumer,
+                &fixture.epoch,
+                &mut state,
+                &mut queue,
+                &checker,
+                &mut average,
+            )
+            .await?;
+            assert_queue(&mut queue, wakes);
+        }
+        let stop = SccRunStoppedV1::new(
+            id,
+            fixture.epoch.arch.clone(),
+            Generation(1),
+            9,
+            2,
+            RunState::Held,
+        );
+        append_event(pool, &consumer, &stop).await?;
+        process_scc_batch(
+            &consumer,
+            &fixture.epoch,
+            &mut state,
+            &mut queue,
+            &checker,
+            &mut average,
+        )
+        .await?;
+        assert_queue(&mut queue, true);
+        process_scc_batch(
+            &consumer,
+            &fixture.epoch,
+            &mut state,
+            &mut queue,
+            &checker,
+            &mut average,
+        )
+        .await?;
+        assert_queue(&mut queue, false);
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn yocto_plan_requests_wake_only_matching_composition_targets() -> Result<()> {
@@ -1688,7 +1969,7 @@ mod tests {
         Ok(())
     }
 
-    async fn append_finish(conn: &mut PgConnection, job: i64, attempt: u32) -> Result<()> {
+    async fn append_finish(conn: &mut PgConnection, job: i64, attempt: u32) -> Result<i64> {
         let event = BuildFinishedV1::new(
             "Project/standard/x86_64".parse()?,
             "pkg".parse()?,
@@ -1696,7 +1977,7 @@ mod tests {
             Attempt::new(attempt),
             BuildOutcome::Succeeded,
         );
-        append(
+        Ok(append(
             conn,
             &NewEvent {
                 kind: BuildFinishedV1::TYPE,
@@ -1704,8 +1985,7 @@ mod tests {
                 payload: &serde_json::to_value(event)?,
             },
         )
-        .await?;
-        Ok(())
+        .await?)
     }
 
     #[tokio::test]
@@ -1739,8 +2019,9 @@ mod tests {
         .execute(&mut *tx)
         .await?;
         append_finish(&mut tx, 11, 2).await?;
-        append_finish(&mut tx, 12, 1).await?;
+        let event_id = append_finish(&mut tx, 12, 1).await?;
         tx.commit().await?;
+        wait_for_event(&consumer, event_id).await?;
 
         process_batch(
             &consumer,
@@ -1782,8 +2063,9 @@ mod tests {
         .bind(SRCMD5)
         .execute(&mut *tx)
         .await?;
-        append_finish(&mut tx, 13, 1).await?;
+        let event_id = append_finish(&mut tx, 13, 1).await?;
         tx.commit().await?;
+        wait_for_event(&consumer, event_id).await?;
         let error = process_batch(
             &consumer,
             &fixture.epoch,
@@ -2234,7 +2516,7 @@ mod tests {
             (Event::RepoAbortV2(v2), v2_job, unaffected),
         ] {
             apply(
-                (event, OffsetDateTime::UNIX_EPOCH),
+                (event, OffsetDateTime::UNIX_EPOCH, 1),
                 &fixture.epoch,
                 &mut state,
                 &mut queue,
@@ -2301,7 +2583,7 @@ mod tests {
                 }],
             );
             apply(
-                (Event::RepoAbortV3(event), OffsetDateTime::UNIX_EPOCH),
+                (Event::RepoAbortV3(event), OffsetDateTime::UNIX_EPOCH, 1),
                 &fixture.epoch,
                 &mut state,
                 &mut queue,
@@ -2526,7 +2808,7 @@ mod tests {
     ) -> Result<()> {
         let mut queue = Lookat::default();
         apply(
-            (Event::RepoAbortV4(event), OffsetDateTime::UNIX_EPOCH),
+            (Event::RepoAbortV4(event), OffsetDateTime::UNIX_EPOCH, 1),
             &fixture.epoch,
             state,
             &mut queue,
@@ -2607,6 +2889,7 @@ mod tests {
                 (
                     Event::RepoRebuildV1(rebuild.clone()),
                     OffsetDateTime::UNIX_EPOCH,
+                    1,
                 ),
                 &fixture.epoch,
                 &mut state,
@@ -2655,11 +2938,14 @@ mod tests {
             wipe.arch = rebuild.arch.clone();
             wipe.package = rebuild.package.clone();
             wipe.repository_id = rebuild.repository_id;
-            for event in [Event::RepoRebuildV1(rebuild), Event::RepoWipeV1(wipe)] {
+            for (event_id, event) in [
+                (9, Event::RepoRebuildV1(rebuild)),
+                (4, Event::RepoWipeV1(wipe)),
+            ] {
                 let mut queue = Lookat::default();
                 let mut dirty = BTreeSet::new();
                 apply(
-                    (event, OffsetDateTime::UNIX_EPOCH),
+                    (event, OffsetDateTime::UNIX_EPOCH, event_id),
                     &fixture.epoch,
                     &mut state,
                     &mut queue,
@@ -2669,6 +2955,19 @@ mod tests {
                 .await?;
                 assert_eq!(queue.pop(0), (id == repository_id).then_some(id));
                 assert_eq!(dirty.contains(&id), id == repository_id);
+                let stored = PgPrpaState.load(&mut tx, &fixture.target).await?;
+                if id == repository_id {
+                    let lastcheck = stored
+                        .and_then(|row| row.content.lastcheck)
+                        .context("persisted operator checkpoint")?;
+                    assert_eq!(
+                        scc_operator_event(&lastcheck, [&"selected".parse()?]),
+                        Some(event_id)
+                    );
+                    assert_eq!(scc_operator_event(&lastcheck, [&"other".parse()?]), None);
+                } else {
+                    assert!(stored.is_none());
+                }
             }
         }
         tx.commit().await?;

@@ -14,9 +14,11 @@ use obsr_db::build::{
     SchedulerEpoch,
     history::next_bcnt,
     jobs::{NewBuildJob, PgBuildJobs},
+    scc::ledger::{self, Dispatched, Guard},
     scheduling::{SchedulingTarget, load_check_rules},
 };
 use obsr_model::{
+    scc::{ArtifactRef, ViewRevision},
     types::{JobId, MultibuildName, ProjectName, Prp, RevSpec, SrcMd5},
     xml::{
         self, BuildInfo,
@@ -155,6 +157,13 @@ pub(crate) struct Writer<'a> {
     pub sign: bool,
     pub now: i64,
 }
+
+pub(super) struct BoundedJob<'a> {
+    pub guard: Guard,
+    pub input_view: Option<ViewRevision>,
+    pub actual: &'a ArtifactRef,
+}
+
 impl Writer<'_> {
     pub async fn enqueue(
         &self,
@@ -163,7 +172,8 @@ impl Writer<'_> {
         info: &mut BuildInfo,
         meta: &JobMeta,
         reason: &str,
-    ) -> Result<JobId> {
+        bounded: Option<BoundedJob<'_>>,
+    ) -> Result<(JobId, Option<ledger::RunVersion>)> {
         let package = &self.prepared.packages[name];
         // The checker has already locked the prepared source project and base package.
         let producer_id = package.producer_id()?;
@@ -210,32 +220,46 @@ impl Writer<'_> {
         }
         let buildinfo = xml::to_string(info)?;
         info.config = None;
-        let id = PgBuildJobs
-            .create_with_producer(
+        let job = NewBuildJob {
+            recipe_type: recipe_format(recipe.kind).map(RepositoryFormat::recipe),
+            recipe_max_jobs: self.config.max_jobs,
+            target: &self.target.target,
+            package_name: name,
+            job_name: &job,
+            srcmd5,
+            verifymd5: info.verifymd5.as_ref(),
+            rev: info.rev.as_ref(),
+            versrel,
+            bcnt,
+            reason: Some(reason),
+            buildinfo: &buildinfo,
+            meta: &meta.text,
+            meta_md5: &meta.md5,
+            sign: self.sign,
+            dispatch_score: dispatch_score(0, 0, reason == "source change", 0, 0),
+        };
+        if let Some(bounded) = bounded {
+            let result = ledger::dispatch(
                 tx,
                 self.epoch,
-                NewBuildJob {
-                    recipe_type: recipe_format(recipe.kind).map(RepositoryFormat::recipe),
-                    recipe_max_jobs: self.config.max_jobs,
-                    target: &self.target.target,
-                    package_name: name,
-                    job_name: &job,
-                    srcmd5,
-                    verifymd5: info.verifymd5.as_ref(),
-                    rev: info.rev.as_ref(),
-                    versrel,
-                    bcnt,
-                    reason: Some(reason),
-                    buildinfo: &buildinfo,
-                    meta: &meta.text,
-                    meta_md5: &meta.md5,
-                    sign: self.sign,
-                    dispatch_score: dispatch_score(0, 0, reason == "source change", 0, 0),
+                bounded.guard,
+                ledger::Dispatch {
+                    job,
+                    producer_id,
+                    actual: bounded.actual,
+                    input_view: bounded.input_view,
                 },
-                producer_id,
             )
             .await?;
-        Ok(id)
+            return Ok(match result {
+                Dispatched::New(id, version) => (id, Some(version)),
+                Dispatched::Existing(id) => (id, None),
+            });
+        }
+        let id = PgBuildJobs
+            .create_with_producer(tx, self.epoch, job, producer_id)
+            .await?;
+        Ok((id, None))
     }
 }
 
