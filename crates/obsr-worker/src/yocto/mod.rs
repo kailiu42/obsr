@@ -21,11 +21,13 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use obsr_model::types::{MultibuildName, ProjectName};
 use obsr_proto::{
+    YOCTO_CAPABILITY,
+    recipe_check::RecipeCheckFormat,
     worker::v1::{
         AssignJob, CancelMode, JobOutcome, RejectReason, ResourceGrant, ResourceTelemetry,
         YoctoBuildOutput, YoctoExecution, YoctoRelease, YoctoTask,
     },
-    yocto::validate_task,
+    yocto::{YoctoTaskError, validate_task_for_session},
 };
 use obsr_storage_client::{
     layer_tree::{LayerCache, LayerCacheError, LayerTree},
@@ -52,11 +54,15 @@ use crate::{
 pub(crate) use kvm::MEMORY_OVERHEAD as KVM_MEMORY_OVERHEAD;
 use kvm::{Channels, Kvm};
 use podman::Podman;
+#[cfg(test)]
+pub(crate) use tests::task as test_task;
 
 const CACHE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GC_PERIOD: Duration = Duration::from_secs(600);
 const PROGRESS_LINE_BYTES: usize = 4096;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+const ACCEPTANCE_LIMIT: u64 = 64 * 1024;
+pub(crate) const CHECK_CAPABILITY: &str = RecipeCheckFormat::Yocto.capability();
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +82,8 @@ pub(crate) struct Settings {
     cachestore_url: String,
     cachestore_ca_file: Option<PathBuf>,
     executors: BTreeMap<Release, Image>,
+    /// Absolute path to protected JSON acceptance records for the exact v2 executor tuples.
+    recipe_check_acceptance: Option<PathBuf>,
     #[serde(default = "disk_reserve")]
     pub(crate) disk_reserve_bytes: u64,
     #[serde(default = "free_inodes")]
@@ -139,6 +147,87 @@ struct Image {
     image: Option<String>,
     manifest: Option<PathBuf>,
     digest: String,
+    /// Exact BitBake snapshot commits routed to this release for schema 2 only.
+    #[serde(default)]
+    check_bitbake_commits: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum CheckBackend {
+    Kvm,
+    Podman,
+}
+
+impl CheckBackend {
+    fn from_vm(vm: VmType) -> Option<Self> {
+        match vm {
+            VmType::Kvm => Some(Self::Kvm),
+            VmType::Podman => Some(Self::Podman),
+            VmType::Kube => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckAcceptance {
+    release: Release,
+    executor_image: String,
+    bitbake_commit: String,
+    backend: CheckBackend,
+    enabled_failure_run: String,
+    disabled_success_run: String,
+    enabled_success_run: String,
+}
+
+impl CheckAcceptance {
+    fn matches(&self, release: Release, image: &str, commit: &str, backend: CheckBackend) -> bool {
+        let failed = self.enabled_failure_run.trim();
+        let skipped = self.disabled_success_run.trim();
+        let passed = self.enabled_success_run.trim();
+        self.release == release
+            && self.executor_image == image
+            && self.bitbake_commit == commit
+            && self.backend == backend
+            && [failed, skipped, passed]
+                .into_iter()
+                .all(|id| !id.is_empty())
+            && failed != skipped
+            && failed != passed
+            && skipped != passed
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Session {
+    pub(crate) revision: u32,
+    pub(crate) yocto: bool,
+    pub(crate) checks: bool,
+}
+
+impl Session {
+    pub(crate) fn validate(self, task: &YoctoTask) -> Result<(), YoctoTaskError> {
+        validate_task_for_session(task, self.revision, |label| match label {
+            YOCTO_CAPABILITY => self.yocto,
+            CHECK_CAPABILITY => self.checks,
+            _ => false,
+        })
+    }
+}
+
+pub(crate) fn same_check_policy(old: &YoctoTask, new: &YoctoTask) -> bool {
+    if old.check_disabled_units != new.check_disabled_units {
+        return false;
+    }
+    if old.check_disabled_units.is_empty() {
+        return true;
+    }
+    matches!((&old.execution, &new.execution), (Some(old), Some(new))
+        if old.release == new.release
+            && old.executor_image == new.executor_image
+            && matches!((&old.bitbake, &new.bitbake), (Some(old), Some(new))
+                if old.commit == new.commit))
 }
 
 impl Settings {
@@ -177,6 +266,19 @@ impl Settings {
                     .all(|image| valid_digest(&image.digest)),
             "yocto.executors requires sha256 OCI manifest digests"
         );
+        ensure!(
+            self.recipe_check_acceptance
+                .as_ref()
+                .is_none_or(|path| path.is_absolute() && path.file_name().is_some()),
+            "yocto.recipe_check_acceptance must be an absolute file path"
+        );
+        ensure!(
+            self.executors.values().all(|image| image
+                .check_bitbake_commits
+                .iter()
+                .all(|commit| valid_hex(commit, 40))),
+            "yocto.executors.check_bitbake_commits requires 40 lowercase hex digits"
+        );
         match vm {
             VmType::Podman => ensure!(
                 self.executors.values().all(|image| image.manifest.is_none()
@@ -212,6 +314,46 @@ impl Settings {
             "invalid Yocto workspace or cache limits"
         );
         Ok(())
+    }
+
+    pub(crate) fn checks_qualified(&self, vm: VmType) -> bool {
+        let (Some(path), Some(backend)) =
+            (&self.recipe_check_acceptance, CheckBackend::from_vm(vm))
+        else {
+            return false;
+        };
+        let records: Vec<CheckAcceptance> =
+            match crate::recipe_checks::load_protected(path, ACCEPTANCE_LIMIT) {
+                Ok(records) => records,
+                Err(error) => {
+                    tracing::warn!(%error, "Yocto recipe check qualification unavailable");
+                    return false;
+                }
+            };
+        !self.executors.is_empty()
+            && self.executors.iter().all(|(&release, image)| {
+                !image.check_bitbake_commits.is_empty()
+                    && image.check_bitbake_commits.iter().all(|commit| {
+                        records
+                            .iter()
+                            .any(|record| record.matches(release, &image.digest, commit, backend))
+                    })
+            })
+    }
+
+    fn allows_checks(&self, context: &YoctoExecution) -> bool {
+        Release::from_wire(context.release)
+            .and_then(|release| self.executors.get(&release))
+            .is_some_and(|image| {
+                image.digest == context.executor_image
+                    && context.bitbake.as_ref().is_some_and(|bitbake| {
+                        image.check_bitbake_commits.contains(&bitbake.commit)
+                    })
+            })
+    }
+
+    fn task_checks_qualified(&self, context: &YoctoExecution, vm: VmType) -> bool {
+        self.allows_checks(context) && self.checks_qualified(vm)
     }
 
     pub(crate) fn clients(
@@ -315,12 +457,16 @@ impl Backend {
 }
 
 fn valid_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|digest| {
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|digest| valid_hex(digest, 64))
+}
+
+fn valid_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 pub(crate) struct Host {
@@ -472,7 +618,7 @@ impl Host {
         if !assignment.buildinfo.is_empty() {
             return Err(invalid);
         }
-        let execution = validate_context(task, &self.trust).map_err(|_| invalid)?;
+        let execution = task.execution.as_ref().ok_or(invalid)?;
         let backend = self.executor(execution).ok_or(invalid)?;
         if matches!(backend, Backend::Kvm(_)) {
             kvm::Budget::from_grant(assignment.grant.as_ref().ok_or(invalid)?)
@@ -487,6 +633,25 @@ impl Host {
             Ok(true) => Ok(()),
             Ok(false) | Err(_) => Err(RejectReason::InsufficientResources),
         }
+    }
+
+    pub(crate) fn validate(
+        &self,
+        task: &YoctoTask,
+        config: &WorkerConfig,
+        session: Session,
+    ) -> Result<()> {
+        let context = validate_context(task, &self.trust, session)?;
+        ensure!(self.executor(context).is_some(), "missing Yocto executor");
+        if !task.check_disabled_units.is_empty() {
+            ensure!(
+                config.yocto.as_ref().is_some_and(|settings| {
+                    settings.task_checks_qualified(context, config.build.vm_type)
+                }),
+                "Yocto executor is not qualified to disable recipe checks"
+            );
+        }
+        Ok(())
     }
 
     fn executor(&self, context: &YoctoExecution) -> Option<&Backend> {
@@ -585,8 +750,9 @@ fn trusted_url(raw: &str, trust: &HashSet<Origin>) -> Result<Url> {
 fn validate_context<'a>(
     task: &'a YoctoTask,
     trust: &HashSet<Origin>,
+    session: Session,
 ) -> Result<&'a YoctoExecution> {
-    validate_task(task)?;
+    session.validate(task)?;
     for unit in &task.units {
         MultibuildName::try_from(unit.as_str())?;
     }
@@ -615,6 +781,8 @@ struct Request<'a> {
     revisions: &'a BTreeMap<String, String>,
     layers: Vec<Layer<'a>>,
     units: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    check_disabled_units: &'a [String],
     jobs: u32,
     cache: RelayConfig,
 }
@@ -675,6 +843,7 @@ fn request(
             })
             .collect(),
         units: &task.units,
+        check_disabled_units: &task.check_disabled_units,
         jobs,
         cache: match ports {
             Some([sstate, hashserv, prserv]) => RelayConfig {
@@ -697,6 +866,7 @@ pub(crate) struct Completion {
     pub(crate) files: BTreeMap<String, PathBuf>,
     pub(crate) telemetry: Option<ResourceTelemetry>,
     pub(crate) drain: Option<DrainCause>,
+    pub(crate) qualification_lost: bool,
 }
 
 impl Completion {
@@ -707,6 +877,7 @@ impl Completion {
             files: BTreeMap::new(),
             telemetry: None,
             drain: None,
+            qualification_lost: false,
         }
     }
 }
@@ -724,8 +895,8 @@ fn backend_completion(finish: &mut RunResult, cleanup: Result<()>) -> Completion
     completion
 }
 
-pub(crate) async fn execute(job: &Job, task: YoctoTask, progress: Option<Progress>) -> Completion {
-    match execute_job(job, &task, progress).await {
+pub(crate) async fn execute(job: &Job, task: &YoctoTask, progress: Option<Progress>) -> Completion {
+    match execute_job(job, task, progress).await {
         Ok(result) => result,
         Err(failure) => {
             let _ = executor::note(&job.root, failure.message).await;
@@ -824,6 +995,16 @@ async fn execute_job(
                 return Ok(completion);
             }
         };
+        // Input preparation can take time. Do not enter the backend if the
+        // check evidence was withdrawn since the slot reported its start.
+        if !task.check_disabled_units.is_empty()
+            && !settings.task_checks_qualified(context, config.build.vm_type)
+        {
+            return Ok(Completion {
+                qualification_lost: true,
+                ..Completion::failure(JobOutcome::Failed)
+            });
+        }
         let sockets = directory.join("sockets");
         let spool = directory.join("spool");
         let relays = cache::relays(
@@ -1441,7 +1622,7 @@ mod tests {
         Ok(())
     }
 
-    fn task() -> YoctoTask {
+    pub(crate) fn task() -> YoctoTask {
         YoctoTask {
             schema_version: 1,
             plan_id: 7,
@@ -1476,13 +1657,19 @@ mod tests {
         }
     }
 
+    const V1_SESSION: Session = Session {
+        revision: obsr_proto::YOCTO_PROTOCOL_REVISION,
+        yocto: true,
+        checks: false,
+    };
+
     #[test]
     fn each_source_shard_must_be_authorized_before_mapping_request() -> Result<()> {
         let mut task = task();
         let mut origins = HashSet::from([Url::parse("https://tools.example")?.origin()]);
-        assert!(validate_context(&task, &origins).is_err());
+        assert!(validate_context(&task, &origins, V1_SESSION).is_err());
         origins.insert(Url::parse("https://layers.example")?.origin());
-        let execution = validate_context(&task, &origins)?;
+        let execution = validate_context(&task, &origins, V1_SESSION)?;
         let json: serde_json::Value = serde_json::from_slice(&request(&task, execution, 5, None)?)?;
         assert_eq!(
             json,
@@ -1504,9 +1691,108 @@ mod tests {
             })
         );
         task.layers[0].storage_url = "https://layers.example:444/shard-1".into();
-        assert!(validate_context(&task, &origins).is_err());
+        assert!(validate_context(&task, &origins, V1_SESSION).is_err());
         task.execution = None;
-        assert!(validate_context(&task, &origins).is_err());
+        assert!(validate_context(&task, &origins, V1_SESSION).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn schema_v2_serializes_only_the_exact_check_policy_addition() -> Result<()> {
+        let mut task = task();
+        let origins = HashSet::from([
+            Url::parse("https://tools.example")?.origin(),
+            Url::parse("https://layers.example")?.origin(),
+        ]);
+        let v1 = validate_context(&task, &origins, V1_SESSION)?;
+        let mut expected: serde_json::Value =
+            serde_json::from_slice(&request(&task, v1, 3, Some([4321, 4322, 4323]))?)?;
+
+        task.schema_version = 2;
+        task.check_disabled_units = vec!["hello".into(), "lib:native".into()];
+        assert_eq!(
+            V1_SESSION.validate(&task),
+            Err(YoctoTaskError::UnsupportedSession)
+        );
+        let session = Session {
+            checks: true,
+            ..V1_SESSION
+        };
+        let v2 = validate_context(&task, &origins, session)?;
+        let actual: serde_json::Value =
+            serde_json::from_slice(&request(&task, v2, 3, Some([4321, 4322, 4323]))?)?;
+        expected["schema_version"] = 2.into();
+        expected["check_disabled_units"] = serde_json::json!(["hello", "lib:native"]);
+        assert_eq!(actual, expected);
+
+        task.check_disabled_units.swap(0, 1);
+        assert_eq!(
+            session.validate(&task),
+            Err(YoctoTaskError::CheckDisabledUnitOrder)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_check_qualification_requires_all_configured_exact_tuples() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("acceptance.json");
+        let image = format!("sha256:{}", "a".repeat(64));
+        let other_image = format!("sha256:{}", "b".repeat(64));
+        let commit = "2".repeat(40);
+        let other_commit = "3".repeat(40);
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "workspace_dir": root.path().join("work"),
+            "cache_dir": root.path().join("cache"),
+            "trusted_origins": ["https://layers.example"],
+            "cachestore_url": "https://cache.example",
+            "recipe_check_acceptance": path,
+            "executors": {
+                "scarthgap": {"digest": image, "check_bitbake_commits": [commit, other_commit]},
+                "kirkstone": {"digest": other_image, "check_bitbake_commits": [commit]},
+            }
+        }))?;
+        let entry = |release: &str, image: &str, commit: &str| {
+            serde_json::json!({
+                "release": release,
+                "executor_image": image,
+                "bitbake_commit": commit,
+                "backend": "kvm",
+                "enabled_failure_run": "fail",
+                "disabled_success_run": "skip",
+                "enabled_success_run": "pass"
+            })
+        };
+        let mut records = vec![
+            entry("scarthgap", &image, &commit),
+            entry("scarthgap", &image, &other_commit),
+            entry("kirkstone", &other_image, &commit),
+        ];
+        fs::write(&path, serde_json::to_vec(&records[..2])?)?;
+        assert!(!settings.checks_qualified(VmType::Kvm));
+        records[1]["bitbake_commit"] = serde_json::json!(commit);
+        fs::write(&path, serde_json::to_vec(&records)?)?;
+        assert!(!settings.checks_qualified(VmType::Kvm));
+        records[1]["bitbake_commit"] = serde_json::json!(other_commit);
+        records[2]["executor_image"] = serde_json::json!(image);
+        fs::write(&path, serde_json::to_vec(&records)?)?;
+        assert!(!settings.checks_qualified(VmType::Kvm));
+        records[2]["executor_image"] = serde_json::json!(other_image);
+        records[2]["enabled_success_run"] = serde_json::json!("skip");
+        fs::write(&path, serde_json::to_vec(&records)?)?;
+        assert!(!settings.checks_qualified(VmType::Kvm));
+        records[2]["enabled_success_run"] = serde_json::json!("pass");
+        fs::write(&path, serde_json::to_vec(&records)?)?;
+
+        let mut execution = task().execution.context("missing test execution")?;
+        assert!(settings.task_checks_qualified(&execution, VmType::Kvm));
+        assert!(!settings.task_checks_qualified(&execution, VmType::Podman));
+        let bitbake = execution.bitbake.as_mut().context("missing test BitBake")?;
+        bitbake.commit = "4".repeat(40);
+        assert!(!settings.task_checks_qualified(&execution, VmType::Kvm));
+
+        fs::remove_file(&path)?;
+        assert!(!settings.checks_qualified(VmType::Kvm));
         Ok(())
     }
 

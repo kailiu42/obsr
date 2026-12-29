@@ -26,7 +26,7 @@ use obsr_proto::{
     worker::v1::{
         CancelMode, JobOutcome, JobProgress, ResourceGrant, ResourceVector, YoctoBitbakeSnapshot,
         YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease,
-        YoctoTask,
+        YoctoTask, yocto_unit_result::Status,
     },
 };
 use tempfile::TempDir;
@@ -266,7 +266,62 @@ impl Suite<'_> {
             "fresh attempts failed to reuse the host download blob"
         );
         workspace::cleanup(warm.path())?;
+        self.check_policy(root, task).await?;
         Ok(expected)
+    }
+
+    async fn check_policy(&self, root: &Path, mut task: YoctoTask) -> Result<()> {
+        let probe = "obsr-worker-probe";
+        targets(
+            &mut task,
+            &[("obsr-deploy", "deploy"), (probe, "check_workflow")],
+        );
+        let (enabled, run, _) = self.run(root, &task, false).await?;
+        let result = collect_attempt(&task, &enabled, &run).await?;
+        let signature = result
+            .output
+            .units
+            .iter()
+            .find(|unit| unit.unit == probe)
+            .and_then(|unit| match unit.status.as_ref()? {
+                Status::Failed(failed)
+                    if failed
+                        .details
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("do_check failed")) =>
+                {
+                    failed.actual_signature.clone()
+                }
+                _ => None,
+            })
+            .with_context(|| {
+                format!(
+                    "enabled check did not fail:\n{}",
+                    build_log(&enabled).unwrap_or_default()
+                )
+            })?;
+        workspace::cleanup(enabled.path())?;
+
+        task.schema_version = 2;
+        task.check_disabled_units.push(probe.into());
+        let (disabled, run, _) = self.run(root, &task, false).await?;
+        let result = collect_attempt(&task, &disabled, &run).await?;
+        ensure!(
+            result.outcome == JobOutcome::Succeeded
+                && result.output.units.iter().any(|unit| unit.unit == probe
+                    && matches!(unit.status.as_ref(), Some(Status::Succeeded(ok))
+                        if ok.actual_signature == signature)),
+            "disabled check failed or changed the actual signature:\n{}",
+            build_log(&disabled)?
+        );
+        let log = fs::read_to_string(disabled.path().join("work/logs/obsr-worker-probe.log"))?;
+        ensure!(log.contains("[do_check] skipped_by_policy"), "{log}");
+        ensure!(
+            build_log(&disabled)?.contains("do_deploy_setscene: Succeeded"),
+            "v2 attempt did not reuse the native deployment cache"
+        );
+        workspace::cleanup(disabled.path())?;
+        Ok(())
     }
 
     async fn run(
@@ -510,16 +565,7 @@ async fn collected_deploy(
         run.telemetry,
         build_log(dir)?
     );
-    let result = results::collect(
-        task,
-        &dir.path().join("work"),
-        dir.path(),
-        &run.stdout,
-        LOG_LIMIT,
-        LOG_LIMIT,
-        DISK_LIMIT,
-    )
-    .await?;
+    let result = collect_attempt(task, dir, run).await?;
     ensure!(
         result.outcome == JobOutcome::Succeeded,
         "failed build units:\n{}",
@@ -536,4 +582,21 @@ async fn collected_deploy(
     );
     ensure!(fs::read(path)? == b"deploy payload\n");
     Ok(result.output.artifacts)
+}
+
+async fn collect_attempt(
+    task: &YoctoTask,
+    dir: &TempDir,
+    run: &RunResult,
+) -> Result<results::Collected> {
+    results::collect(
+        task,
+        &dir.path().join("work"),
+        dir.path(),
+        &run.stdout,
+        LOG_LIMIT,
+        LOG_LIMIT,
+        DISK_LIMIT,
+    )
+    .await
 }

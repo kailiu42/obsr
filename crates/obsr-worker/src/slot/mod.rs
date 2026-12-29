@@ -9,7 +9,9 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use obsr_proto::{
     RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION,
     capability::CapabilityToken,
-    worker::v1::{AssignJob, CancelMode, JobFinished, JobOutcome, JobProgress, ResourceGrant},
+    worker::v1::{
+        AssignJob, CancelMode, JobFinished, JobOutcome, JobProgress, ResourceGrant, YoctoTask,
+    },
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -25,6 +27,7 @@ pub(crate) enum Event {
     Finished(u32, JobFinished),
     Started(u32, u64, u32),
     Unschedulable(u32, u64, u32),
+    InvalidGrant(u32, u64, u32),
     Drain(HostDrain),
 }
 
@@ -228,6 +231,7 @@ pub(crate) struct Launch {
     pub(super) revision: u32,
     pub(super) deadline: Instant,
     pub(super) pesign_admitted: bool,
+    pub(super) yocto: Option<(Arc<YoctoTask>, crate::yocto::Session)>,
 }
 
 pub(super) fn spawn(
@@ -285,7 +289,7 @@ fn start(
         Some(kube) if accepted.is_some() => kube.initialize(slot, &assign),
         _ => Ok(()),
     };
-    let (cap, lease, execution, shadow, pesign_admitted) = match accepted {
+    let (cap, lease, execution, shadow, pesign_admitted, yocto) = match accepted {
         Some((token, launch)) => (
             token,
             Some(LeaseConnection {
@@ -296,6 +300,7 @@ fn start(
             launch.execution,
             launch.shadow,
             launch.pesign_admitted,
+            launch.yocto,
         ),
         // The recovery task must not consume this value. No gateway or storage
         // call is allowed before the session confirms a fresh lease.
@@ -306,6 +311,7 @@ fn start(
             Execution::Legacy,
             None,
             false,
+            None,
         ),
     };
     let (cap, cap_rx) = watch::channel(cap);
@@ -348,7 +354,7 @@ fn start(
             );
             runner::Disposition::not_committed(JobOutcome::Badhost, "assignment_persistence")
         })
-    } else if let Some(task) = assign.yocto_task {
+    } else if let Some((task, session)) = yocto {
         tokio::spawn(async move {
             let progress = updates.map(|updates| Progress {
                 slot,
@@ -359,7 +365,8 @@ fn start(
                 cancel: job.cancel.clone(),
                 updates,
             });
-            job.run_yocto(task, control, notifications, progress).await
+            job.run_yocto(&task, session, control, notifications, progress)
+                .await
         })
     } else {
         tokio::spawn(async move {
@@ -376,6 +383,10 @@ fn start(
             }
             Ok(runner::Disposition::Unschedulable) => {
                 let _ = events.send(Event::Unschedulable(slot, report.job_id, report.attempt));
+                return;
+            }
+            Ok(runner::Disposition::InvalidGrant) => {
+                let _ = events.send(Event::InvalidGrant(slot, report.job_id, report.attempt));
                 return;
             }
             Err(error) => {
