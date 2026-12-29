@@ -803,6 +803,18 @@ projects:
         .find(|dep| dep.name.as_deref() == Some("system-tool"))
         .context("the system-only tool must still be installed")?;
     assert_eq!(system.notmeta, Some(true));
+    let image = info
+        .build_dependencies
+        .iter()
+        .find(|dep| dep.name.as_deref() == Some("kernel-image"))
+        .context("kernel metapackage must expand to the actual image")?;
+    assert_eq!(
+        image
+            .annotation
+            .as_deref()
+            .and_then(|pin| pin.strip_prefix("obsr-rebuild-sha256:")),
+        Some(old_kernel.as_str())
+    );
     f.import_binary(ROOT, bootstrap, boot_binary("1"), RepositoryFormat::Debian)
         .await?;
     f.import(f.claim(ROOT, APP).await?, BuildOutcome::Succeeded)

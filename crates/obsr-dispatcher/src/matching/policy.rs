@@ -79,6 +79,7 @@ pub(crate) struct PackageRoute {
     recipe_matches: bool,
     declares_bootstrap: bool,
     pinned_bootstrap: bool,
+    unfrozen_rebuild: bool,
 }
 
 impl PackageRoute {
@@ -106,6 +107,7 @@ impl PackageRoute {
             recipe_matches,
             declares_bootstrap: evidence.is_some_and(|(_, declared, _)| declared),
             pinned_bootstrap: evidence.is_some_and(|(_, _, pinned)| pinned),
+            unfrozen_rebuild: inputs::missing_rebuild_pins(info, target),
         }
     }
 
@@ -120,6 +122,9 @@ impl PackageRoute {
         requires_kvm: bool,
         worker: &WorkerHello,
     ) -> Result<bool, RouteError> {
+        if self.unfrozen_rebuild {
+            return Err(RouteError::UnfrozenBootstrap);
+        }
         if execution_class(worker) != ExecutionClass::Kvm {
             return if requires_kvm {
                 Err(RouteError::Unsupported)

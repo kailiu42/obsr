@@ -8,7 +8,9 @@ use obsr_db::build::binaries::{
     BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, FullChange,
     FullEntry, PgBinaries,
 };
-use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, NewBuildJob, PgBuildJobs};
+use obsr_db::build::jobs::{
+    BuildJobRepository, BuildJobState, CancelMode, JobLease, NewBuildJob, PgBuildJobs,
+};
 use obsr_db::build::{Target, resolve_target};
 use obsr_db::pool::Db;
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
@@ -31,7 +33,7 @@ use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::recipe_check::RecipeCheckFormat;
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use obsr_proto::worker::v1::{
-    BeginUploadRequest, BinaryInput, ExecutionClass, Hello, Ready, ResolveInputsRequest,
+    AssignJob, BeginUploadRequest, BinaryInput, ExecutionClass, Hello, Ready, ResolveInputsRequest,
     ResourceVector, SourceInput, session_request, session_response,
 };
 use obsr_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
@@ -439,6 +441,184 @@ VMinstall: {BOOT}</config>
     Ok(())
 }
 
+#[tokio::test]
+async fn deb_kernel_rebuild_binds_expanded_dependencies() -> anyhow::Result<()> {
+    const BOOT: &str = "kernel-obs-build";
+    const META: &str = "kernel-meta";
+    const META_FILE: &str = "kernel-meta_1-1_all.deb";
+    const IMAGE: &str = "kernel-image";
+    const IMAGE_FILE: &str = "kernel-image_1-1_amd64.deb";
+    const META_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn digests(inputs: &[BinaryInput]) -> Vec<(&str, &str)> {
+        inputs
+            .iter()
+            .map(|input| (input.name.as_str(), input.sha256.as_str()))
+            .collect()
+    }
+
+    let db = TestDb::start().await;
+    let jobs = JobFixture::seed(db.db()).await?;
+    jobs.set_policy(&ResourcePolicy {
+        isolation_policy: Some(IsolationPolicy::Any),
+        ..ResourcePolicy::default()
+    })
+    .await?;
+    store_package_source(db.db(), BOOT, "kernel-obs-build.dsc", false).await?;
+    let repo = repository(db.db(), "Repo:Far", "https://far.test/cache/far/").await?;
+    let mut meta = file(META, META_FILE, CURRENT, META_SHA)?;
+    let BinaryKind::Package(header) = &mut meta.kind else {
+        anyhow::bail!("expected a kernel metapackage");
+    };
+    header.arch = "all".parse()?;
+    header.deps.requires.push(IMAGE.into());
+    index(db.db(), &repo, META, &[meta], true).await?;
+    let image = |sha256| -> anyhow::Result<BinaryFile> {
+        let mut binary = file(IMAGE, IMAGE_FILE, PIN, sha256)?;
+        let BinaryKind::Package(header) = &mut binary.kind else {
+            anyhow::bail!("expected a kernel image package");
+        };
+        header.arch = "amd64".parse()?;
+        Ok(binary)
+    };
+    index(db.db(), &repo, IMAGE, &[image(PIN_SHA)?], true).await?;
+
+    // The fixture enqueues a non-SCC job from a Debian solve whose recipe
+    // depends on the metapackage and whose expansion brings in the image.
+    let solved = |image_sha| {
+        format!(
+            r#"<buildinfo project="Source:Upstream" repository="standard" package="{BOOT}">
+            <arch>x86_64</arch>
+            <srcmd5>{TREE}</srcmd5>
+            <file>kernel-obs-build.dsc</file>
+            <config>Type: dsc</config>
+            <path project="Repo:Far" repository="standard"/>
+            <bdep name="{META}" arch="all" repoarch="x86_64" project="Repo:Far"
+                repository="standard" package="{META}" version="1" release="1"
+                binary="{META_FILE}" hdrmd5="{CURRENT}" annotation="obsr-rebuild-sha256:{META_SHA}"/>
+            <bdep name="{IMAGE}" arch="amd64" repoarch="x86_64" project="Repo:Far"
+                repository="standard" package="{IMAGE}" version="1" release="1"
+                binary="{IMAGE_FILE}" hdrmd5="{PIN}" annotation="obsr-rebuild-sha256:{image_sha}"/>
+        </buildinfo>"#
+        )
+    };
+    let buildinfo = solved(PIN_SHA);
+    let job_id = enqueue_buildinfo(db.db(), &jobs, &buildinfo).await?;
+    index(db.db(), &repo, IMAGE, &[image(CURRENT_SHA)?], true).await?;
+
+    let loopback = Loopback::start(
+        gateway(
+            db.db().clone(),
+            None,
+            settings(),
+            Arc::new(ManualClock::new(OffsetDateTime::now_utc())),
+            Arc::new(FaultLiveness::new()),
+            CancellationToken::new(),
+        )
+        .await?,
+    )
+    .await?;
+    let mut client = loopback.client();
+    let profile = |id| Hello {
+        sandbox: "podman".into(),
+        protocol_revision: RESOURCE_PROTOCOL_REVISION,
+        execution_class: ExecutionClass::Container.into(),
+        ..hello(id, 1)
+    };
+    let mut stale = ready_profile(&mut client, profile("stale-kernel-rebuild")).await?;
+    released_claim(db.db(), job_id, 0)
+        .await
+        .context("dispatcher did not release the claim with a replaced kernel image")?;
+    assert!(
+        timeout(Duration::from_millis(100), stale.recv())
+            .await
+            .is_err(),
+        "stale kernel rebuild was offered"
+    );
+    drop(stale);
+
+    index(db.db(), &repo, IMAGE, &[image(PIN_SHA)?], true).await?;
+    let mut worker = ready_profile(&mut client, profile("exact-kernel-rebuild")).await?;
+    let Some(session_response::Message::AssignJob(assigned)) =
+        timeout(Duration::from_secs(5), worker.recv()).await??
+    else {
+        anyhow::bail!("expected the kernel rebuild with its original image");
+    };
+    assert_eq!(assigned.job_id, u64::try_from(job_id.get())?);
+    let offer: BuildInfo = xml::from_str(std::str::from_utf8(&assigned.buildinfo)?)?;
+    let mut expected_offer: BuildInfo = xml::from_str(&buildinfo)?;
+    for dep in &mut expected_offer.build_dependencies {
+        dep.annotation = None;
+    }
+    assert_eq!(offer, expected_offer);
+    {
+        let mut conn = db.db().pool().acquire().await?;
+        let queued = PgBuildJobs
+            .dispatch_inputs(&mut conn, job_id)
+            .await?
+            .context("fixture job is missing")?;
+        assert_eq!(queued.buildinfo, buildinfo);
+    }
+
+    let request = |assignment: &AssignJob| {
+        rpc_request(
+            ResolveInputsRequest {
+                job_id: assignment.job_id,
+                attempt: assignment.attempt,
+            },
+            WORKER_BEARER,
+            Some(assignment.capability_token.as_str()),
+        )
+    };
+    let resolved = client
+        .resolve_inputs(request(&assigned)?)
+        .await?
+        .into_inner();
+    assert_eq!(
+        digests(&resolved.binaries),
+        [(META, META_SHA), (IMAGE, PIN_SHA)]
+    );
+
+    index(db.db(), &repo, IMAGE, &[image(CURRENT_SHA)?], true).await?;
+    let error = client
+        .resolve_inputs(request(&assigned)?)
+        .await
+        .expect_err("the image changed without any header, version, or filename change");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains(IMAGE_FILE));
+    assert!(error.message().contains(PIN_SHA));
+
+    // Retire the stale attempt and simulate a fresh scheduler solve.
+    let lease = JobLease::from_wire(assigned.job_id, assigned.attempt, assigned.lease_id)?;
+    let mut tx = db.db().pool().begin().await?;
+    PgBuildJobs
+        .cancel(&mut tx, &jobs.epoch, lease.job, CancelMode::Discard)
+        .await?;
+    PgBuildJobs.release(&mut tx, lease).await?;
+    tx.commit().await?;
+    drop(worker);
+    let fresh = enqueue_buildinfo(db.db(), &jobs, &solved(CURRENT_SHA)).await?;
+    let mut worker = ready_profile(&mut client, profile("fresh-kernel-rebuild")).await?;
+    let Some(session_response::Message::AssignJob(assigned)) =
+        timeout(Duration::from_secs(5), worker.recv()).await??
+    else {
+        anyhow::bail!("expected the newly solved kernel rebuild");
+    };
+    assert_eq!(assigned.job_id, u64::try_from(fresh.get())?);
+    let resolved = client
+        .resolve_inputs(request(&assigned)?)
+        .await?
+        .into_inner();
+    assert_eq!(
+        digests(&resolved.binaries),
+        [(META, META_SHA), (IMAGE, CURRENT_SHA)]
+    );
+
+    drop((worker, loopback, jobs));
+    db.close().await;
+    Ok(())
+}
+
 async fn released_claim(db: &Db, job: JobId, after: u32) -> anyhow::Result<u32> {
     timeout(Duration::from_secs(5), async {
         loop {
@@ -757,6 +937,21 @@ async fn update_job_shard(db: &Db) -> anyhow::Result<()> {
 }
 
 async fn store_source(db: &Db, inherited_service: bool) -> anyhow::Result<&'static str> {
+    let source_file = if inherited_service {
+        "_service:generate:demo#1.spec"
+    } else {
+        "demo#1.spec"
+    };
+    store_package_source(db, "demo", source_file, inherited_service).await?;
+    Ok(source_file)
+}
+
+async fn store_package_source(
+    db: &Db,
+    package: &str,
+    source_file: &str,
+    inherited_service: bool,
+) -> anyhow::Result<()> {
     let mut tx = db.pool().begin().await?;
     PgStorageShards
         .register_shard(
@@ -774,9 +969,9 @@ async fn store_source(db: &Db, inherited_service: bool) -> anyhow::Result<&'stat
         .create(&mut tx, &"Source:Upstream".parse()?)
         .await?;
     let package = PgPackages
-        .create(&mut tx, project.id, &"demo".parse()?)
+        .create(&mut tx, project.id, &package.parse()?)
         .await?;
-    let (marker, source_file) = if inherited_service {
+    let marker = if inherited_service {
         // Advance the source package before assignment. This newer marked
         // tree has no generated recipe and is not the worker input.
         let actor = "source-user".parse()?;
@@ -810,9 +1005,9 @@ async fn store_source(db: &Db, inherited_service: bool) -> anyhow::Result<&'stat
                 )
                 .await?;
         }
-        (PseudoEntry::LService, "_service:generate:demo#1.spec")
+        PseudoEntry::LService
     } else {
-        (PseudoEntry::Link, "demo#1.spec")
+        PseudoEntry::Link
     };
     PgSources
         .put_tree(
@@ -834,7 +1029,7 @@ async fn store_source(db: &Db, inherited_service: bool) -> anyhow::Result<&'stat
         )
         .await?;
     tx.commit().await?;
-    Ok(source_file)
+    Ok(())
 }
 
 async fn repository(db: &Db, project: &str, external_url: &str) -> anyhow::Result<Target> {
@@ -981,6 +1176,8 @@ async fn enqueue(
 }
 
 async fn enqueue_buildinfo(db: &Db, jobs: &JobFixture, buildinfo: &str) -> anyhow::Result<JobId> {
+    let info: BuildInfo = xml::from_str(buildinfo)?;
+    let package = info.package.context("fixture buildinfo needs a package")?;
     let mut tx = db.pool().begin().await?;
     let id = PgBuildJobs
         .create(
@@ -990,7 +1187,7 @@ async fn enqueue_buildinfo(db: &Db, jobs: &JobFixture, buildinfo: &str) -> anyho
                 recipe_type: None,
                 recipe_max_jobs: None,
                 target: &jobs.target,
-                package_name: &"demo:feature".parse()?,
+                package_name: &package,
                 job_name: "input-resolution",
                 srcmd5: &TREE.parse()?,
                 verifymd5: None,
