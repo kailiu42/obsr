@@ -5,7 +5,6 @@ use std::{io::Read as _, path::Path};
 
 use anyhow::{Context as _, Result, ensure};
 use obsr_proto::worker::v1::SourceInput;
-use regex::bytes::{Regex, RegexBuilder};
 use sha2::{Digest as _, Sha256};
 use tokio::{fs::File, io::AsyncReadExt as _};
 use x509_parser::pem::parse_x509_pem;
@@ -25,7 +24,7 @@ const CERT_START: &str = "cat >cert.crt <<EOF";
 
 /// The pinned Leap BRP template assigns this filter as a shell word. Read
 /// its static assignment, not shell or spec expansions, on the worker.
-pub(super) fn repackage_filter(source: &PreparedSource) -> Result<Option<Regex>> {
+pub(super) fn repackage_filter(source: &PreparedSource) -> Result<String> {
     let mut file = std::fs::File::open(&source.path)?.take(MAX_RECIPE_BYTES + 1);
     let mut recipe = String::new();
     file.read_to_string(&mut recipe)?;
@@ -34,45 +33,45 @@ pub(super) fn repackage_filter(source: &PreparedSource) -> Result<Option<Regex>>
             && digest_eq(&Sha256::digest(recipe.as_bytes()), &source.sha256),
         "PESIGN filter recipe differs from the verified handoff"
     );
-    parse_filter(&recipe)
+    Ok(parse_filter(&recipe)?.to_owned())
 }
 
-fn parse_filter(recipe: &str) -> Result<Option<Regex>> {
+fn parse_filter(recipe: &str) -> Result<&str> {
     let mut assignments = recipe
-        .lines()
+        .split('\n')
         .filter_map(|line| line.trim_start().strip_prefix("rpms_filter="));
     let value = assignments
         .next()
         .context("missing Leap PESIGN RPM filter")?;
     ensure!(assignments.next().is_none(), "duplicate PESIGN RPM filter");
-    let quoted = value
-        .strip_prefix('\'')
-        .and_then(|value| value.strip_suffix('\''));
-    let pattern = quoted.unwrap_or(value);
-    if pattern.is_empty() {
-        return Ok(None);
-    }
-    // POSIX ERE subset shared with Rust's regex engine. Reject shell/RPM
-    // expansions and regex extensions rather than guessing which RPMs to copy.
-    ensure!(
-        pattern.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || b"_~+.,^$*?[]:-/".contains(&byte)
-                || (quoted.is_some() && b"|(){}".contains(&byte))
-        }) && !pattern.contains("(?")
-            && !pattern.contains("--")
-            && !pattern.contains("~~")
-            && !pattern.contains("[[.")
-            && !pattern.contains("[[=")
-            && (quoted.is_some()
-                || (!pattern.starts_with('~')
-                    && !pattern.strip_suffix('$').unwrap_or(pattern).contains('$'))),
-        "unsupported Leap PESIGN RPM filter"
-    );
-    Ok(Some(RegexBuilder::new(pattern).unicode(false).build()?))
+    // Only accept assignments that can be read without either RPM macro
+    // expansion or a shell. The quoted shell forms represent literal words.
+    let static_value = match value.as_bytes().first() {
+        Some(&quote @ (b'\'' | b'"')) => {
+            let quote_char = char::from(quote);
+            value
+                .strip_prefix(quote_char)
+                .and_then(|value| value.strip_suffix(quote_char))
+                .filter(|word| {
+                    word.bytes().all(|byte| {
+                        (byte.is_ascii_graphic() || byte == b' ')
+                            && byte != quote
+                            && byte != b'%'
+                            && (quote == b'\'' || !b"$`\\".contains(&byte))
+                    })
+                })
+        }
+        _ => (!value.starts_with('~')
+            && !value.contains(":~")
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_~+.,^*?[]:-/".contains(&byte)))
+        .then_some(value),
+    };
+    static_value.context("unsupported Leap PESIGN RPM filter")
 }
 
-pub(super) fn is_passthrough_rpm(name: &str, filter: Option<&Regex>) -> bool {
+pub(super) fn is_passthrough_rpm(name: &str, filter: &str) -> bool {
     if name.ends_with(".src.rpm")
         || name.ends_with(".nosrc.rpm")
         || name.contains("-debuginfo-")
@@ -92,7 +91,8 @@ pub(super) fn is_passthrough_rpm(name: &str, filter: Option<&Regex>) -> bool {
     }) {
         return true;
     }
-    filter.is_some_and(|filter| !filter.is_match(format!("/obsr-build/SOURCES/{name}").as_bytes()))
+    // The template quotes "$rpms_filter" on the RHS of Bash's =~.
+    !filter.is_empty() && !format!("/obsr-build/SOURCES/{name}").contains(filter)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -277,35 +277,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leap_filter_classifies_static_exemptions_without_running_the_recipe() -> Result<()> {
-        let filter = parse_filter("rpms_filter='(kernel|shim)-1-1[.]x86_64[.]rpm$'\n")?;
-        assert!(!is_passthrough_rpm(
-            "kernel-1-1.x86_64.rpm",
-            filter.as_ref()
-        ));
-        assert!(!is_passthrough_rpm("shim-1-1.x86_64.rpm", filter.as_ref()));
-        assert!(is_passthrough_rpm(
-            "kernel-doc-1-1.noarch.rpm",
-            filter.as_ref()
-        ));
+    fn leap_filter_matches_bash_quoted_condition() -> Result<()> {
+        let filter = parse_filter("rpms_filter=demo-1+git-1.x86_64.rpm\n")?;
+        for (name, passthrough) in [
+            ("demo-1+git-1.x86_64.rpm", false),
+            ("demo-11git-1.x86_64.rpm", true),
+            ("demo-doc-1+git-1.noarch.rpm", true),
+        ] {
+            let status = std::process::Command::new("/bin/bash")
+                .env_clear()
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r#"rpms_filter=$1; rpm=$2; [[ -n "$rpms_filter" && ! "$rpm" =~ "$rpms_filter" ]]"#,
+                    "pesign-filter",
+                    filter,
+                    &format!("/obsr-build/SOURCES/{name}"),
+                ])
+                .status()?;
+            assert_eq!(status.code(), Some(i32::from(!passthrough)), "{name}");
+            assert_eq!(is_passthrough_rpm(name, filter), passthrough, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn leap_filter_rejects_expansions_and_keeps_fixed_exemptions() -> Result<()> {
         for name in [
             "kernel-1-1.nosrc.rpm",
             "kernel-debuginfo-1-1.x86_64.rpm",
             "kernel-debugsource-1-1.x86_64.rpm",
             "kernel-32bit-1-1.x86_64.rpm",
         ] {
-            assert!(is_passthrough_rpm(name, None), "{name}");
+            assert!(is_passthrough_rpm(name, ""), "{name}");
         }
         assert!(!is_passthrough_rpm(
             "kernel-doc-1-1.noarch.rpm",
-            parse_filter("rpms_filter=\n")?.as_ref()
+            parse_filter("rpms_filter=\n")?
         ));
+        assert_eq!(parse_filter("rpms_filter='a|b$'\n")?, "a|b$");
+        assert_eq!(parse_filter("rpms_filter=\"demo+1\"\n")?, "demo+1");
         for recipe in [
             "",
             "rpms_filter=one\nrpms_filter=two\n",
             "rpms_filter=$rpm_pattern\n",
             "rpms_filter='%{_target_cpu}'\n",
-            "rpms_filter='(?i:kernel)'\n",
+            "rpms_filter=\"$rpm_pattern\"\n",
+            "rpms_filter=\"$(printf demo)\"\n",
+            "rpms_filter=one;two\n",
+            "rpms_filter='é'\n",
+            "rpms_filter=\"é\n",
+            "rpms_filter=a:~\n",
         ] {
             assert!(parse_filter(recipe).is_err(), "{recipe:?}");
         }
