@@ -2,9 +2,10 @@ use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
     LayerSyncedV1, ProjectChange, ProjectChangedV1, RepoAbortJob, RepoAbortV1, RepoAbortV2,
     RepoAbortV3, RepoAbortV4, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1,
-    RepoWipeV1, SourceChange, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
-    YoctoPlanRequestedV1,
+    RepoWipeV1, SccPolicyChangedV1, SccRunStoppedV1, SourceChange, SourceChangedV1,
+    SourceServiceChangedV1, YoctoConfigChangedV1, YoctoPlanRequestedV1,
 };
+use obsr_model::scc::{Generation, PolicyRevision, RunState};
 use obsr_model::service::{ServiceMark, ServiceRunId};
 use obsr_model::types::{
     Attempt, BuildOutcome, JobId, PackageCode, ProjectName, Prpa, PublicationGeneration,
@@ -49,6 +50,35 @@ fn project_changed_v1() {
         include_str!("data/events/project.changed.v1.json"),
         ProjectChangedV1::new(project(), ProjectChange::Config),
         Event::ProjectChangedV1,
+    );
+}
+
+#[test]
+fn scc_policy_changed_v1() {
+    assert_eq!(SccPolicyChangedV1::VERSION, 1);
+    assert_golden(
+        "project.scc_policy.changed",
+        include_str!("data/events/project.scc_policy.changed.v1.json"),
+        SccPolicyChangedV1::new(19, project(), PolicyRevision(42)),
+        Event::SccPolicyChangedV1,
+    );
+}
+
+#[test]
+fn scc_run_stopped_v1() {
+    assert_eq!(SccRunStoppedV1::VERSION, 1);
+    assert_golden(
+        "scc.run.stopped",
+        include_str!("data/events/scc.run.stopped.v1.json"),
+        SccRunStoppedV1::new(
+            19,
+            "x86_64".parse().expect("valid build architecture"),
+            Generation(42),
+            73,
+            2,
+            RunState::Held,
+        ),
+        Event::SccRunStoppedV1,
     );
 }
 

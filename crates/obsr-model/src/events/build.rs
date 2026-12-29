@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::scc::{Generation, RunState};
 use crate::types::{
     Arch, Attempt, BuildOutcome, JobId, MultibuildName, ProjectName, Prpa, RepoName,
 };
@@ -90,5 +91,50 @@ impl BuildCancelledV1 {
 
 impl EventPayload for BuildCancelledV1 {
     const TYPE: &'static str = "build.cancelled";
+    const VERSION: u16 = 1;
+}
+
+/// Reports that a bounded SCC run exhausted its budget without stabilizing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SccRunStoppedV1 {
+    /// Stable repository identity.
+    pub repository_id: i64,
+    /// Target architecture.
+    pub arch: Arch,
+    /// External-input generation whose feedback was stopped.
+    pub generation: Generation,
+    /// Durable component run identity.
+    pub run_id: i64,
+    /// Last wave of the stopped run.
+    pub wave: i16,
+    /// Whether the private candidate is held or discarded.
+    pub state: RunState,
+}
+
+impl SccRunStoppedV1 {
+    /// Identifies the stopped run and its candidate disposition.
+    #[must_use]
+    pub fn new(
+        repository_id: i64,
+        arch: Arch,
+        generation: Generation,
+        run_id: i64,
+        wave: i16,
+        state: RunState,
+    ) -> Self {
+        Self {
+            repository_id,
+            arch,
+            generation,
+            run_id,
+            wave,
+            state,
+        }
+    }
+}
+
+impl EventPayload for SccRunStoppedV1 {
+    const TYPE: &'static str = "scc.run.stopped";
     const VERSION: u16 = 1;
 }
