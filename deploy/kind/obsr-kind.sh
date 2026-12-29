@@ -463,8 +463,6 @@ quickstart_rollout() {
 quickstart_seed() (
     local api=$1 download_url=$2 archive=$3 boot_rpm=$4 boot_name=$5 scratch token
     local project=obsr-quickstart:base
-    # shellcheck source=../../crates/obsr-compat-qa/scripts/kind-login.sh
-    source "$repo/crates/obsr-compat-qa/scripts/kind-login.sh"
     scratch=$(mktemp -d "$state/login.XXXXXXXX")
     trap 'rm -rf -- "$scratch"' EXIT
     trap 'exit 130' INT
@@ -767,7 +765,12 @@ case ${1:-} in
     deploy-worker) shift; deploy_worker "$@" ;;
     build-images) shift; build_images "$@" ;;
     load-image) shift; [[ $# -gt 0 ]] || die 'supply at least one image'; load_image "$@" ;;
-    quickstart) shift; quickstart "$@" ;;
+    quickstart)
+        shift
+        # shellcheck source=../../crates/obsr-compat-qa/scripts/kind-login.sh
+        source "$repo/crates/obsr-compat-qa/scripts/kind-login.sh"
+        quickstart "$@"
+        ;;
     allow-containers) shift; allow_containers "$@" ;;
     image-smoke) [[ $# == 2 ]] || die 'use image-smoke ADMIN_IMAGE'; image_smoke "$2" ;;
     creds)
