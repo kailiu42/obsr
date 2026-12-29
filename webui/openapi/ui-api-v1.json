@@ -4728,13 +4728,6 @@
           },
           "412": {
             "description": "Stale or weak ETag",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            },
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6215,13 +6208,6 @@
           },
           "412": {
             "description": "Stale or weak ETag",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            },
             "content": {
               "application/problem+json": {
                 "schema": {
