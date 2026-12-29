@@ -30,6 +30,10 @@ use tokio::process::Command;
 
 const SPEC: &[u8] = b"Name: pkg\nVersion: 1\nRelease: 1\nSummary: Local build test\nLicense: MIT\n";
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "fixtures/multiformat/local_kvm.rs"]
+mod local_kvm;
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

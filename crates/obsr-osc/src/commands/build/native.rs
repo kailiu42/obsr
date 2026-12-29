@@ -174,6 +174,8 @@ pub(super) struct BootLock {
 
 impl BootLock {
     pub(super) fn verify(&self, actual: [u8; 32]) -> Result<()> {
+        // The builder's versioned composition covers the selected object,
+        // format, final boot bytes, profile, agent, and protocol version.
         ensure!(
             self.expected.is_none_or(|expected| expected == actual),
             "--offline: project KVM boot composition differs from the trusted lock"
@@ -661,26 +663,11 @@ fn stage_package(
     let file = open_regular(&package.path)?;
     let content = hash_file(&file, None, File::create(&staged)?)
         .with_context(|| format!("stage native dependency {binary}"))?;
-    let verify = || -> Result<String> {
-        if kind != recipe::Kind::Rpm {
-            return Ok(package.verify_archived_copy(kind, &staged, arch, &content.sha256)?);
-        }
-        let binary_arch = binary
-            .strip_suffix(".rpm")
-            .and_then(|stem| stem.rsplit_once('.').map(|(_, arch)| arch))
-            .context("native dependency filename has no RPM architecture")?;
-        ensure!(
-            selection
-                .arch
-                .as_ref()
-                .is_none_or(|declared| declared.as_str() == binary_arch),
-            "RPM filename and buildinfo architecture disagree"
-        );
-        package.verify_copy(&staged)?;
-        Ok(binary_arch.to_owned())
-    };
-    let declared_arch =
-        verify().with_context(|| format!("verify staged native dependency {binary}"))?;
+    let declared_arch = match kind {
+        recipe::Kind::Rpm => package.verify_copy(&staged),
+        _ => package.verify_archived_copy(kind, &staged, arch, &content.sha256),
+    }
+    .with_context(|| format!("verify staged native dependency {binary}"))?;
     ensure!(
         compatible_arch(kind, &declared_arch, arch),
         "dependency {binary} is incompatible with native architecture {arch}"
