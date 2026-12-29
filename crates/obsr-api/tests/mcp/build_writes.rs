@@ -1,4 +1,9 @@
+use std::collections::BTreeMap;
+
+use obsr_backend::{BuildInfoService, BuildInfoSubject, testing::TestBuildInfoServer};
 use obsr_model::events::{EventPayload, RepoRebuildV1};
+use obsr_model::xml::{self, BuildInfo};
+use tokio::sync::mpsc::{self, error::TryRecvError};
 use uuid::Uuid;
 
 use super::*;
@@ -7,6 +12,135 @@ const PROJECT_META: &str =
     r#"<project><repository name="standard"><arch>x86_64</arch></repository></project>"#;
 const EXPANDED_META: &str = r#"<project><repository name="standard"><arch>x86_64</arch><arch>aarch64</arch></repository></project>"#;
 const MAINTAINED_PACKAGE: &str = r#"<package><person userid="alice" role="maintainer"/></package>"#;
+
+#[tokio::test]
+async fn buildinfo_validates_options_and_target_before_evaluating_without_confirmation() {
+    const RECIPE: &str = "Name: pkg\nVersion: 1\nRelease: 1\n";
+    let expected: BuildInfo = xml::from_str(
+        r#"<buildinfo project="Example" package="pkg" repository="standard">
+            <arch>x86_64</arch>
+            <file>pkg.spec</file>
+            <bdep name="zlib" hdrmd5="0123456789abcdef0123456789abcdef"/>
+        </buildinfo>"#,
+    )
+    .expect("scheduler buildinfo XML");
+    let (send, mut calls) = mpsc::unbounded_channel();
+    let scheduler = TestBuildInfoServer::start({
+        let expected = expected.clone();
+        move |call| {
+            send.send(call).expect("record scheduler RPC");
+            Ok(expected.clone())
+        }
+    })
+    .await
+    .expect("start buildinfo scheduler");
+    let reads = BuildInfoService::new(
+        BTreeMap::from([("x86_64".into(), scheduler.endpoint().clone())]),
+        scheduler.token_path(),
+    )
+    .expect("configure buildinfo scheduler");
+    let fixture = Fixture::start_on(TestDb::start().await, true, None, |api, _| {
+        api.with_buildinfo(Arc::new(reads))
+    })
+    .await;
+    for (path, meta) in [
+        ("/source/Example/_meta", PROJECT_META),
+        ("/source/Example/pkg/_meta", MAINTAINED_PACKAGE),
+        (
+            "/source/Hidden/_meta",
+            r#"<project><access><disable/></access><repository name="standard"><arch>x86_64</arch></repository></project>"#,
+        ),
+        ("/source/Hidden/pkg/_meta", "<package/>"),
+    ] {
+        fixture.put_project_as_admin(path, meta).await;
+    }
+    let client = fixture.tls.client(Some(fixture.tls.identity()));
+    let token = fixture.token(json!(RW_AUDIENCE));
+    let evaluate = |args: &Value| {
+        client
+            .post(format!(
+                "{}/internal/mcp/v1/rw/write/obsr_build_evaluate/buildinfo",
+                fixture.url
+            ))
+            .bearer_auth(&token)
+            .json(args)
+            .send()
+    };
+    let args = json!({
+        "action": "buildinfo", "project": "Example", "repository": "standard",
+        "arch": "x86_64", "package": "pkg", "body": RECIPE,
+    });
+    for (field, value) in [
+        ("striphdrmd5", "0"),
+        ("striphdrmd5", "1"),
+        ("unexpected", "1"),
+    ] {
+        let mut invalid = args.clone();
+        invalid[field] = json!(value);
+        let response = evaluate(&invalid)
+            .await
+            .expect("invalid buildinfo response");
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{field}={value}"
+        );
+        let body: Value = response.json().await.expect("invalid buildinfo envelope");
+        assert_eq!(body["data"]["code"], "invalid_params", "{field}={value}");
+        let call = calls.try_recv();
+        assert!(
+            matches!(call, Err(TryRecvError::Empty)),
+            "{field}={value} reached the scheduler: {call:?}"
+        );
+    }
+
+    let mut hidden = args.clone();
+    hidden["project"] = json!("Hidden");
+    let response = evaluate(&hidden).await.expect("hidden buildinfo response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: Value = response.json().await.expect("hidden buildinfo envelope");
+    assert_eq!(body["data"]["code"], "unknown_project");
+    let call = calls.try_recv();
+    assert!(
+        matches!(call, Err(TryRecvError::Empty)),
+        "hidden project reached the scheduler: {call:?}"
+    );
+
+    let cases: [(&[&str], bool); 2] = [(&[], false), (&["zlib", "gcc+c++", "zlib"], true)];
+    let mut args = args;
+    for (add, debug) in cases {
+        if debug {
+            args["add"] = json!(add);
+            args["debug"] = json!("1");
+        }
+        let response = evaluate(&args).await.expect("buildinfo response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.expect("buildinfo envelope");
+        assert_eq!(body["truncated"], false);
+        assert!(body["data"].get("confirmation").is_none());
+        let text = body["data"]["text"]
+            .as_str()
+            .expect("buildinfo XML payload");
+        let info: BuildInfo = xml::from_str(text).expect("valid buildinfo XML");
+        assert_eq!(info, expected);
+
+        let call = calls.try_recv().expect("buildinfo scheduler RPC");
+        assert_eq!(call.prpa.to_string(), "Example/standard/x86_64");
+        assert_eq!(
+            call.subject,
+            BuildInfoSubject::Package("pkg".parse().expect("package name"))
+        );
+        assert_eq!(call.add.as_slice(), add);
+        assert_eq!(call.debug, debug);
+        assert!(!call.internal);
+        assert_eq!(call.upload.as_deref(), Some(RECIPE.as_bytes()));
+    }
+    let call = calls.try_recv();
+    assert!(
+        matches!(call, Err(TryRecvError::Empty)),
+        "unexpected additional scheduler RPC: {call:?}"
+    );
+}
 
 #[tokio::test]
 async fn confirmations_classify_a_target_removed_after_preview() {

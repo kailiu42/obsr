@@ -504,6 +504,48 @@ mod tests {
     use crate::catalog::Catalog;
 
     #[test]
+    fn buildinfo_exposes_add_and_debug_but_rejects_removed_and_unknown_inputs() {
+        let catalog = Catalog::new(true).expect("write catalog");
+        let name = "obsr_build_evaluate";
+        let tool = catalog
+            .tools_for(false, false, true)
+            .find(|tool| tool.name == name)
+            .expect("build evaluation tool");
+        for schema in [
+            tool.input_schema.as_ref(),
+            tool.input_schema["oneOf"][0]
+                .as_object()
+                .expect("buildinfo branch"),
+        ] {
+            let properties = schema["properties"].as_object().expect("buildinfo fields");
+            assert!(!properties.contains_key("striphdrmd5"));
+            assert_eq!(properties["add"]["type"], "array");
+            assert_eq!(properties["add"]["items"]["type"], "string");
+            assert_eq!(properties["debug"]["type"], "string");
+            assert_eq!(schema["additionalProperties"], false);
+        }
+
+        let Value::Object(mut args) = json!({
+            "action": "buildinfo", "project": "Example", "repository": "standard",
+            "arch": "x86_64", "package": "pkg", "body": "Name: pkg\n",
+        }) else {
+            panic!("fixture arguments must be an object");
+        };
+        assert!(catalog.resolve_write(name, args.clone()).is_some());
+        args.insert("add".into(), json!(["zlib", "gcc+c++", "zlib"]));
+        args.insert("debug".into(), json!("1"));
+        assert!(catalog.resolve_write(name, args.clone()).is_some());
+        for (field, value) in [("striphdrmd5", "0"), ("striphdrmd5", "1"), ("unknown", "1")] {
+            let mut invalid = args.clone();
+            invalid.insert(field.into(), json!(value));
+            assert!(
+                catalog.resolve_write(name, invalid).is_none(),
+                "buildinfo accepted {field}={value}"
+            );
+        }
+    }
+
+    #[test]
     fn token_handoff_branches_accept_only_public_selectors_and_an_optional_uuid() {
         let catalog = Catalog::new(true).expect("write catalog");
         let tool = catalog
