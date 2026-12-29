@@ -363,7 +363,20 @@ const routes = [
   }),
   createRoute({
     getParentRoute,
-    path: "/project",
+    path: places.allProjects.to,
+    validateSearch: (search): { all?: unknown } => ({ all: search.all }),
+    beforeLoad: ({ search, location }) => {
+      throw redirect({
+        to: places.projects.to,
+        search,
+        hash: location.hash,
+        replace: true,
+      });
+    },
+  }),
+  createRoute({
+    getParentRoute,
+    path: places.projects.to,
     component: ProjectListPage,
     validateSearch: (search): { all?: unknown } => ({ all: search.all }),
     loaderDeps: ({ search }) => ({ all: parseProjectListAll(search.all) }),

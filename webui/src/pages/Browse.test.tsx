@@ -728,15 +728,32 @@ test("orders nonempty summaries per target and removes old targets on refresh", 
   const links = await screen.findAllByRole("link", {
     name: /, standard \/ x86_64$/,
   });
-  expect(links.map((link) => link.textContent)).toEqual([
-    "Succeeded: 12",
-    "Building: 1",
-    "Scheduled: 1",
-    "Failed: 1",
-    "Dispatching: 1",
-    "a-future: 1",
-    "z-future: 1",
-  ]);
+  const expected = [
+    ["Succeeded", "12", "succeeded"],
+    ["Building", "1", "building"],
+    ["Scheduled", "1", "scheduled"],
+    ["Failed", "1", "failed"],
+    ["Dispatching", "1", "dispatching"],
+    ["a-future", "1", "a-future"],
+    ["z-future", "1", "z-future"],
+  ] as const;
+  expect(links).toHaveLength(expected.length);
+  for (const [index, [label, count, status]] of expected.entries()) {
+    const link = links[index]!;
+    expect(link).toHaveAccessibleName(`${label}: ${count}, standard / x86_64`);
+    expect(within(link).getByText(label, { exact: true })).toBeVisible();
+    expect(within(link).getByText(count, { exact: true })).toBeVisible();
+    const url = new URL(link.getAttribute("href")!, "http://localhost");
+    expect(url.pathname).toBe("/project/monitor/Factory");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      repository: "standard",
+      arch: "x86_64",
+      status,
+    });
+  }
+  expect(links.at(-1)).toHaveAccessibleDescription(
+    "Unrecognized build status.",
+  );
   expect(screen.getByText("No results", { exact: true })).toBeVisible();
   targets = [];
   await userEvent.click(screen.getByRole("button", { name: "Refresh" }));

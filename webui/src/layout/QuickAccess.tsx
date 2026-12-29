@@ -1,5 +1,5 @@
-import { Link } from "@tanstack/react-router";
-import { House, X } from "lucide-react";
+import { Link, useLinkProps, useLocation } from "@tanstack/react-router";
+import { Folders, House, X } from "lucide-react";
 import { useId } from "react";
 import { Button } from "../components/ui/button";
 import { homeProjectName, places } from "./places";
@@ -11,11 +11,27 @@ const exactPage = { exact: true, includeSearch: false };
 export function QuickAccess() {
   const { identity, favorites, recent, removeFavorite } = useProjectShortcuts();
   const login = identity?.startsWith("user:") ? identity.slice(5) : undefined;
+  const onProjectList = useLocation({
+    select: ({ pathname }) => pathname === places.projects.to,
+  });
+  const allProjectsLink = useLinkProps({
+    to: places.allProjects.to,
+    activeOptions: exactPage,
+    preload: false,
+  });
   const favoritesHeading = useId();
   const recentHeading = useId();
 
   return (
     <div className="quick-access">
+      <a
+        {...allProjectsLink}
+        aria-current={onProjectList ? "page" : undefined}
+        data-status={onProjectList ? "active" : undefined}
+      >
+        <Folders size={17} aria-hidden="true" />
+        {places.allProjects.label}
+      </a>
       {login && (
         <Link
           to={places.homeProject.to}

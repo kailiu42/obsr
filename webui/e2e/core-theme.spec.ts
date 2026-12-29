@@ -296,6 +296,128 @@ for (const visual of visualCases) {
       });
     });
 
+    test("project build summary pills stay legible and aligned", async ({
+      page,
+    }) => {
+      const longCode = `future${"extension".repeat(16)}`;
+      await page.route(
+        (url) =>
+          url.pathname === "/ui-api/v1/projects/Factory/results" &&
+          url.searchParams.get("view") === "matrix",
+        (route) =>
+          route.fulfill({
+            json: {
+              ...matrix,
+              rows: [
+                ...matrix.rows,
+                ...[
+                  "failed",
+                  "broken",
+                  "blocked",
+                  "unresolvable",
+                  "scheduled",
+                  "excluded",
+                  longCode,
+                ].map((code) => ({
+                  package: `extra-${code}`,
+                  codes: [code, null, null, null],
+                  details: {},
+                })),
+              ],
+            },
+          }),
+      );
+      await page.goto("/project/show/Factory");
+      const row = (label: string, count: number) =>
+        page.getByRole("link", {
+          name: `${label}: ${count}, standard / x86_64`,
+          exact: true,
+        });
+      await expect(row(longCode, 1)).toBeVisible();
+      const { surface, border, focus } = await computedColors(page, {
+        surface: "--card",
+        border: "--border",
+        focus: "--focus",
+      });
+      for (const [label, count, tone] of [
+        ["Succeeded", 4999, "status-success"],
+        ["Building", 1, "status-active"],
+        ["Scheduled", 1, "status-active"],
+        ["Failed", 1, "status-failure"],
+        ["Broken", 1, "status-failure"],
+        ["Blocked", 1, "status-warning"],
+        ["Unresolvable", 1, "status-warning"],
+        ["Excluded", 1, "muted"],
+        [longCode, 1, "muted"],
+      ] as const) {
+        const badge = row(label, count).locator('[data-slot="badge"]');
+        const tokens = await computedColors(page, {
+          background: `--${tone}`,
+          foreground: `--${tone}-text`,
+        });
+        await expect(badge).toHaveText(label);
+        await expect(badge).toHaveCSS("background-color", tokens.background);
+        await expect(badge).toHaveCSS("color", tokens.foreground);
+        await expect(badge).toHaveCSS("border-top-color", border);
+        await expect(badge).toHaveCSS("border-top-width", "1px");
+        await expect(badge).toHaveCSS("border-top-left-radius", "9999px");
+        expect(
+          await contrastRatio(
+            page,
+            tokens.foreground,
+            tokens.background,
+            surface,
+          ),
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+
+      const longRow = row(longCode, 1);
+      const longBadge = longRow.locator('[data-slot="badge"]');
+      const count = longRow.getByText("1", { exact: true });
+      const wideCount = row("Succeeded", 4999).getByText("4999", {
+        exact: true,
+      });
+      await expect(count).toHaveCSS("font-variant-numeric", "tabular-nums");
+      const shortBounds = await wideCount.boundingBox();
+      const longBounds = await count.boundingBox();
+      expect(shortBounds!.x + shortBounds!.width).toBeCloseTo(
+        longBounds!.x + longBounds!.width,
+      );
+      expect(
+        await longBadge.evaluate((badge) => {
+          const text = document.createRange();
+          text.selectNodeContents(badge);
+          const lines = Array.from(text.getClientRects());
+          const bounds = badge.getBoundingClientRect();
+          return (
+            lines.length > 1 &&
+            lines.every(
+              (line) => line.left >= bounds.left && line.right <= bounds.right,
+            )
+          );
+        }),
+      ).toBe(true);
+      const badgeBounds = (await longBadge.boundingBox())!;
+      expect(badgeBounds.x + badgeBounds.width).toBeLessThan(longBounds!.x);
+
+      await longRow.hover();
+      await expect(longRow).toHaveCSS("text-decoration-line", "none");
+      await row("Excluded", 1).focus();
+      await page.keyboard.press("Tab");
+      await expect(longRow).toBeFocused();
+      await expect(longRow).toHaveCSS("outline-color", focus);
+      await expect(longRow).toHaveCSS("outline-style", "solid");
+      await checkA11y(page);
+      await longRow.press("Enter");
+      await expect(page).toHaveURL(
+        (url) =>
+          url.pathname === "/project/monitor/Factory" &&
+          url.searchParams.get("repository") === "standard" &&
+          url.searchParams.get("arch") === "x86_64" &&
+          url.searchParams.get("status") === longCode,
+      );
+    });
+
     test("package overview and source services", async ({ page }, info) => {
       await page.route(
         "/ui-api/v1/projects/Factory/packages/hello/services",
