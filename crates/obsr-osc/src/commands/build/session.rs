@@ -53,6 +53,29 @@ impl fmt::Display for ProfileMismatch {
 
 impl std::error::Error for ProfileMismatch {}
 
+pub(super) fn reject_retired_kvm_environment() -> Result<()> {
+    let names: Vec<_> = [
+        "OBSR_NATIVE_KVM_RUNNER",
+        "OBSR_NATIVE_KVM_FALLBACK_KERNEL",
+        "OBSR_NATIVE_KVM_FALLBACK_INITRD",
+        "OBSR_NATIVE_KVM_BUNDLE",
+        "OBSR_NATIVE_KVM_PUBLIC_KEY",
+    ]
+    .into_iter()
+    .filter(|name| std::env::var_os(name).is_some())
+    .collect();
+    ensure!(
+        names.is_empty(),
+        "retired native KVM settings; unset {} (KVM now uses project boot inputs)",
+        names.join(" ")
+    );
+    Ok(())
+}
+
+pub(super) fn announce_kvm() {
+    eprintln!("KVM boots a guest controlled by the build project; use only projects you trust.");
+}
+
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,

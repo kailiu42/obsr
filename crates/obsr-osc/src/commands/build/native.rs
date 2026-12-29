@@ -99,7 +99,7 @@ pub(super) struct InputRequest<'a> {
     pub auth_scope: &'a str,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Snapshot {
     identity: [u8; 32],
     config: String,
@@ -108,21 +108,23 @@ struct Snapshot {
     recipe: String,
     sources: Vec<SourcePin>,
     packages: Vec<PackagePin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_composition: Option<[u8; 32]>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Content {
     size: u64,
     sha256: [u8; 32],
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SourcePin {
     name: String,
     content: Content,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PackagePin {
     name: String,
     epoch: Option<String>,
@@ -162,8 +164,39 @@ pub(super) fn offline_metadata(path: &Path) -> Result<OfflineMetadata> {
     })
 }
 
+#[derive(Default, Debug)]
+pub(super) struct BootLock {
+    pending: Option<Snapshot>,
+    expected: Option<[u8; 32]>,
+}
+
+impl BootLock {
+    pub(super) fn verify(&self, actual: [u8; 32]) -> Result<()> {
+        ensure!(
+            self.expected.is_none_or(|expected| expected == actual),
+            "--offline: project KVM boot composition differs from the trusted lock"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn publish(
+        self,
+        path: &Path,
+        composition: [u8; 32],
+        authenticator: &Authenticator,
+        scope: &str,
+    ) -> Result<()> {
+        if let Some(mut snapshot) = self.pending {
+            snapshot.boot_composition = Some(composition);
+            check_auth_scope(authenticator, scope).await?;
+            save_lock(path, &snapshot)?;
+        }
+        Ok(())
+    }
+}
+
 /// Resolve ordered, public build inputs without granting remote execution authority.
-pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
+pub(super) async fn inputs(request: InputRequest<'_>) -> Result<(PublicInputs, BootLock)> {
     let target = request.target;
     let kind = request.recipe.kind();
     let arch = architecture(kind, target.arch);
@@ -191,6 +224,8 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
     }
     .object(config_file);
 
+    let kvm = request.profile_id == super::KVM_CACHE_PROFILE;
+    let mut boot_lock = BootLock::default();
     let (dependencies, runscripts) = if let Some(remote) = request.options.remote {
         let upload = recipe_upload(kind, target, &recipe_name, &sources)?;
         let info = remote.build_info(target, Some(upload)).await?;
@@ -228,18 +263,21 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
             if !pins.is_empty() {
                 File::open(&objects)?.sync_all()?;
             }
-            save_lock(
-                request.snapshot,
-                &Snapshot {
-                    identity,
-                    config: config.to_owned(),
-                    policy: request.policy,
-                    profile_id: request.profile_id.to_owned(),
-                    recipe: recipe_name.clone(),
-                    sources: sources.iter().map(SourcePin::from).collect(),
-                    packages: pins,
-                },
-            )?;
+            let snapshot = Snapshot {
+                identity,
+                config: config.to_owned(),
+                policy: request.policy,
+                profile_id: request.profile_id.to_owned(),
+                recipe: recipe_name.clone(),
+                sources: sources.iter().map(SourcePin::from).collect(),
+                packages: pins,
+                boot_composition: None,
+            };
+            if kvm {
+                boot_lock.pending = Some(snapshot);
+            } else {
+                save_lock(request.snapshot, &snapshot)?;
+            }
         }
         (dependencies, runscripts)
     } else {
@@ -270,12 +308,19 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
             snapshot.packages.len() < MAX_INPUTS - sources.len(),
             "--offline: too many native input objects in the lock; rerun without --offline"
         );
+        if kvm {
+            boot_lock.expected = Some(
+                snapshot
+                    .boot_composition
+                    .context("--offline: native KVM input lock has no boot composition")?,
+            );
+        }
         let inputs = open_cached_packages(&objects, snapshot.packages)?;
         check_auth_scope(request.authenticator, request.auth_scope).await?;
         inputs
     };
 
-    Ok(PublicInputs {
+    let inputs = PublicInputs {
         local_id: request.local_id.to_owned(),
         project: target.project.to_owned(),
         repository: target.repository.to_owned(),
@@ -287,7 +332,8 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
         sources,
         dependencies,
         runscripts: Some(runscripts),
-    })
+    };
+    Ok((inputs, boot_lock))
 }
 
 async fn check_auth_scope(authenticator: &Authenticator, expected: &str) -> Result<()> {
@@ -908,6 +954,7 @@ mod tests {
                         recipe: "pkg.spec".into(),
                         sources: Vec::new(),
                         packages: Vec::new(),
+                        boot_composition: None,
                     },
                 )?;
             }
@@ -992,6 +1039,7 @@ mod tests {
             recipe: "pkg.spec".into(),
             sources: Vec::new(),
             packages: Vec::new(),
+            boot_composition: None,
         };
         let mut value = serde_json::to_value(snapshot)?;
         let fields = value.as_object_mut().context("lock must be an object")?;
@@ -1096,13 +1144,41 @@ mod tests {
             recipe: name,
             sources: sources.iter().map(SourcePin::from).collect(),
             packages: Vec::new(),
+            boot_composition: None,
         };
         save_lock(&lock, &snapshot)?;
         let metadata = offline_metadata(&lock)?;
         assert_eq!(metadata.config.as_slice(), config);
         assert_eq!(metadata.policy, IsolationPolicy::Vm);
         assert_eq!(metadata.profile_id, "test-profile");
-        assert_eq!(inputs(request()).await?.recipe, "pkg.spec");
+        assert_eq!(inputs(request()).await?.0.recipe, "pkg.spec");
+
+        let kvm_request = || InputRequest {
+            profile_id: super::super::KVM_CACHE_PROFILE,
+            ..request()
+        };
+        let mut kvm_snapshot = load_lock(&lock)?;
+        kvm_snapshot.profile_id = kvm_request().profile_id.into();
+        kvm_snapshot.identity = identity(&kvm_request());
+        save_lock(&lock, &kvm_snapshot)?;
+        let error = inputs(kvm_request())
+            .await
+            .expect_err("legacy KVM locks have no trusted composition");
+        assert!(error.to_string().contains("has no boot composition"));
+
+        let composition = [42; 32];
+        BootLock {
+            pending: Some(kvm_snapshot),
+            expected: None,
+        }
+        .publish(&lock, composition, &authenticator, &auth_scope)
+        .await?;
+        let (_, boot_lock) = inputs(kvm_request()).await?;
+        boot_lock.verify(composition)?;
+        let error = boot_lock
+            .verify([43; 32])
+            .expect_err("a different KVM composition cannot use the lock");
+        assert!(error.to_string().contains("differs from the trusted lock"));
 
         snapshot.policy = IsolationPolicy::Any;
         save_lock(&lock, &snapshot)?;

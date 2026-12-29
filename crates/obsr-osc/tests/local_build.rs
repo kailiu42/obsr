@@ -30,6 +30,18 @@ use tokio::process::Command;
 
 const SPEC: &[u8] = b"Name: pkg\nVersion: 1\nRelease: 1\nSummary: Local build test\nLicense: MIT\n";
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const LEGACY_KVM_ENV: [&str; 5] = [
+    "OBSR_NATIVE_KVM_RUNNER",
+    "OBSR_NATIVE_KVM_FALLBACK_KERNEL",
+    "OBSR_NATIVE_KVM_FALLBACK_INITRD",
+    "OBSR_NATIVE_KVM_BUNDLE",
+    "OBSR_NATIVE_KVM_PUBLIC_KEY",
+];
+
 fn setup(server: &ScriptedServer) -> Result<TempDir> {
     let dir = tempfile::tempdir()?;
     let path = dir.path();
@@ -160,6 +172,49 @@ async fn reusing_a_legacy_vm_target_requires_explicit_kvm() -> Result<()> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[tokio::test]
+async fn explicit_kvm_rejects_each_legacy_override_even_when_empty() -> Result<()> {
+    const RETIRED_PATH: &str = "/retired/kvm-override";
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server)?;
+    for action in ["build", "chroot"] {
+        for variable in LEGACY_KVM_ENV {
+            for value in ["", RETIRED_PATH] {
+                let output = command(
+                    &dir,
+                    &[
+                        action,
+                        "--backend",
+                        "kvm",
+                        "standard",
+                        std::env::consts::ARCH,
+                    ],
+                )
+                .env(variable, value)
+                .output()
+                .await?;
+                let error = String::from_utf8(output.stderr)?;
+                assert!(
+                    !output.status.success()
+                        && error.contains(variable)
+                        && error.contains("unset")
+                        && !error.contains(RETIRED_PATH),
+                    "{action} with {variable}={value:?}: {}: {error}",
+                    output.status
+                );
+            }
+        }
+    }
+    server
+        .verify()
+        .expect("explicit KVM migration errors must precede API requests");
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
 async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Result<()> {
     for (options, policy, backend) in [
         (&[][..], "any", "podman"),
@@ -192,11 +247,12 @@ async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Resu
         }
         let server = ScriptedServer::start(steps).await;
         let dir = setup(&server)?;
-        let output = command(&dir, &["build", "standard", std::env::consts::ARCH])
-            .args(options)
-            .env("OSC_ACCESS_TOKEN", "account-a")
-            .output()
-            .await?;
+        let mut build = command(&dir, &["build", "standard", std::env::consts::ARCH]);
+        build.args(options).env("OSC_ACCESS_TOKEN", "account-a");
+        if backend == "podman" {
+            build.envs(LEGACY_KVM_ENV.map(|variable| (variable, "")));
+        }
+        let output = build.output().await?;
         let error = String::from_utf8(output.stderr)?;
         assert!(!output.status.success());
         server.verify().unwrap_or_else(|mismatch| {
@@ -205,6 +261,12 @@ async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Resu
         if backend == "podman" {
             assert!(
                 error.contains("OBSR_LOCAL_PODMAN_ROOTS") || error.contains("must run rootless"),
+                "{options:?}: {error}"
+            );
+            assert!(
+                LEGACY_KVM_ENV
+                    .iter()
+                    .all(|&variable| !error.contains(variable)),
                 "{options:?}: {error}"
             );
         } else {
@@ -247,12 +309,19 @@ async fn native_chroot_rejects_work_registered_for_a_different_credential() -> R
     }
     let owner = command(&dir, &explicit)
         .env("OSC_ACCESS_TOKEN", "account-a")
+        .envs(LEGACY_KVM_ENV.map(|variable| (variable, "")))
         .output()
         .await?;
     let error = String::from_utf8(owner.stderr)?;
     assert!(
         error.contains("OBSR_LOCAL_PODMAN_ROOTS") || error.contains("must run rootless"),
         "the original credential should reach backend preflight: {error}"
+    );
+    assert!(
+        LEGACY_KVM_ENV
+            .iter()
+            .all(|&variable| !error.contains(variable)),
+        "{error}"
     );
     server.verify().expect("chroot must not send a request");
     Ok(())
