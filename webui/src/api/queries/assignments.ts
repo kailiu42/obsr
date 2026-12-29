@@ -316,14 +316,20 @@ export function useReplaceCompositionCheck(
     packageName,
     "compositionCheck",
     keys.compositionCheck(project, packageName),
-    async ({ flags }, header) =>
-      readCompositionCheck(
+    async ({ flags, unmatched }, header) => {
+      const saved = readCompositionCheck(
         await api.PUT(compositionCheckPath, {
           params: { path: { project, package: packageName }, header },
           headers: flagsSchema,
           body: { flags: flags.filter(({ kind }) => kind === "check") },
         }),
-      ),
+      );
+      // An empty replacement drops the unmatched header, not proof that
+      // this name has returned to the composition. Only a GET can confirm it.
+      if (unmatched && saved.body.flags.length === 0)
+        saved.body.unmatched = true;
+      return saved;
+    },
   );
 }
 
