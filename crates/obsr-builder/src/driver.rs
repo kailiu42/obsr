@@ -196,8 +196,18 @@ impl RunPlan {
 pub(crate) fn execute_plan<T: Transport>(
     request: RunRequest<'_>,
     launch: impl FnOnce(&FsFile, &ValidatedSpec) -> Result<T>,
+    events: impl FnMut(&Body),
+    plan: RunPlan,
+) -> Result<RunResult> {
+    execute_with_clock(request, launch, events, plan, &Instant::now)
+}
+
+fn execute_with_clock<T: Transport>(
+    request: RunRequest<'_>,
+    launch: impl FnOnce(&FsFile, &ValidatedSpec) -> Result<T>,
     mut events: impl FnMut(&Body),
     plan: RunPlan,
+    now: &dyn Fn() -> Instant,
 ) -> Result<RunResult> {
     let RunRequest {
         run_id,
@@ -224,7 +234,7 @@ pub(crate) fn execute_plan<T: Transport>(
     if let Some(reason) = cancellation.reason() {
         return Ok(stopped(reason));
     }
-    let started = Instant::now();
+    let started = now();
     let mut transport = match launch(objects, &spec) {
         Ok(transport) => transport,
         Err(error) if !error.is::<ReapError>() => {
@@ -240,7 +250,7 @@ pub(crate) fn execute_plan<T: Transport>(
         &spec,
         (staging, plan),
         cancellation,
-        started,
+        (started, now),
         &mut events,
     );
     let result = ReapError::after(result, transport.reap());
@@ -267,7 +277,7 @@ fn supervise(
     spec: &ValidatedSpec,
     (staging, plan): (&Path, RunPlan),
     cancellation: &Cancellation,
-    started: Instant,
+    (started, now): (Instant, &dyn Fn() -> Instant),
     events: &mut impl FnMut(&Body),
 ) -> Result<RunResult> {
     let run_id = &spec.spec().run_id;
@@ -277,6 +287,7 @@ fn supervise(
         run_id,
         seq: prefix,
         cancel_sent: false,
+        now,
     };
     let result = receive_run(
         &mut control,
@@ -327,17 +338,17 @@ fn receive_run(
         control: control.seq,
         ..Receive::default()
     };
-    if let Some(reason) = deadlines.stop(Instant::now(), cancellation)? {
+    if let Some(reason) = deadlines.stop((control.now)(), cancellation)? {
         return Ok(stopped(reason));
     }
     if let Err(error) = control.send(Body::Start(start), deadlines.next()) {
-        return match deadlines.stop(Instant::now(), cancellation)? {
+        return match deadlines.stop((control.now)(), cancellation)? {
             Some(reason) => Ok(stopped(reason)),
             None => Err(error),
         };
     }
     loop {
-        let now = Instant::now();
+        let now = (control.now)();
         if let Some(reason) = deadlines.stop(now, cancellation)? {
             if reason == StopReason::Canceled && receive.accepted {
                 stopped_sample(control, &mut receive, None, deadlines.wall, events);
@@ -347,7 +358,7 @@ fn receive_run(
         let message = control
             .transport
             .receive(deadlines.next().min(now + Duration::from_millis(25)));
-        let now = Instant::now();
+        let now = (control.now)();
         if let Some(reason) = deadlines.stop(now, cancellation)? {
             if reason == StopReason::Canceled
                 && receive.accepted
@@ -480,7 +491,7 @@ fn receive_run(
                     );
                     None
                 };
-                if let Some(reason) = deadlines.stop(Instant::now(), cancellation)? {
+                if let Some(reason) = deadlines.stop((control.now)(), cancellation)? {
                     return Ok(stopped(reason));
                 }
                 return Ok(RunResult { report, artifacts });
@@ -571,8 +582,8 @@ fn stopped_sample(
     }
     // Publication was already closed. Give PID 1 a bounded chance to report
     // the last measurement, without crediting or staging any more data.
-    let deadline = wall.min(Instant::now() + Duration::from_secs(1));
-    while Instant::now() < deadline {
+    let deadline = wall.min((control.now)() + Duration::from_secs(1));
+    while (control.now)() < deadline {
         let frame = match pending.take() {
             Some(frame) => frame,
             None => match control.transport.receive(deadline) {
@@ -660,6 +671,7 @@ struct Control<'a, T> {
     run_id: &'a str,
     seq: u64,
     cancel_sent: bool,
+    now: &'a dyn Fn() -> Instant,
 }
 
 impl<T: Transport> Control<'_, T> {
@@ -669,7 +681,7 @@ impl<T: Transport> Control<'_, T> {
             Body::Cancel(Cancel {
                 reason: reason.into(),
             }),
-            Instant::now() + Duration::from_millis(100),
+            (self.now)() + Duration::from_millis(100),
         )
     }
 
@@ -876,7 +888,6 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         collections::VecDeque,
-        thread,
         time::{Duration, Instant},
     };
 
@@ -887,8 +898,8 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        Body, Cancellation, Deadlines, ReapError, RunRequest, RunResult, Stage, StartTimeout,
-        Transport, envelope, execute,
+        Body, Cancellation, Deadlines, ReapError, RunPlan, RunRequest, RunResult, Stage,
+        StartTimeout, Transport, envelope, execute_with_clock,
     };
     use crate::core::tests::{RUN, profile, spec, start};
 
@@ -913,6 +924,7 @@ mod tests {
         trace: &'a Trace,
         queue: VecDeque<(Duration, v1::Envelope)>,
         started: Instant,
+        clock: &'a Cell<Instant>,
         cancellation: &'a Cancellation,
     }
 
@@ -941,7 +953,7 @@ mod tests {
                 && self.started + *delay <= deadline
                 && let Some((delay, message)) = self.queue.pop_front()
             {
-                thread::sleep(delay.saturating_sub(self.started.elapsed()));
+                self.clock.set(self.clock.get().max(self.started + delay));
                 if self.trace.lease_on_finish && matches!(message.body, Some(Body::Finished(_))) {
                     self.cancellation.stop(StopReason::LeaseExpired);
                 }
@@ -953,7 +965,7 @@ mod tests {
             if self.trace.disconnect && self.queue.is_empty() {
                 anyhow::bail!("runner disconnected");
             }
-            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            self.clock.set(deadline);
             Ok(None)
         }
 
@@ -1059,6 +1071,7 @@ mod tests {
         let limits = candidate.limits.as_mut().context("missing test limits")?;
         limits.handshake_timeout_ms = 1_000;
         limits.heartbeat_timeout_ms = 350;
+        limits.log_idle_timeout_ms = 500;
         limits.wall_timeout_ms = 2_000;
         let start = start(candidate.encode_to_vec());
         let mut run = RunFrames::new(start.spec_sha256.clone(), trace.prefix);
@@ -1069,7 +1082,9 @@ mod tests {
         let objects = tempfile::tempfile()?;
         objects.set_len(1)?;
         let cancellation = Cancellation::default();
-        execute(
+        let started = Instant::now();
+        let clock = Cell::new(started);
+        execute_with_clock(
             RunRequest {
                 run_id: RUN,
                 start,
@@ -1082,7 +1097,8 @@ mod tests {
                 Ok(Replay {
                     trace,
                     queue: run.frames,
-                    started: Instant::now(),
+                    started,
+                    clock: &clock,
                     cancellation: &cancellation,
                 })
             },
@@ -1091,6 +1107,8 @@ mod tests {
                     trace.logs.set(trace.logs.get() + log.data.len());
                 }
             },
+            RunPlan::Service,
+            &|| clock.get(),
         )
     }
 
@@ -1131,6 +1149,32 @@ mod tests {
         assert!(result.artifacts.is_some());
         assert_eq!(trace.cancel.get(), None);
         assert!(trace.reaped.get());
+        Ok(())
+    }
+
+    #[test]
+    fn heartbeats_do_not_extend_the_log_idle_deadline() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        for (finish_at, outcome, cancel) in [
+            (499, v1::Outcome::Success, None),
+            (500, v1::Outcome::Timeout, Some(StopReason::Timeout)),
+        ] {
+            let trace = Trace::default();
+            let result = execute_replay(staging.path(), &trace, |run| {
+                for ms in [100, 200, 300, 400] {
+                    run.delay = Duration::from_millis(ms);
+                    run.push(Body::Heartbeat(v1::Heartbeat {}));
+                }
+                run.delay = Duration::from_millis(finish_at);
+                run.end(v1::Phase::Bootstrap);
+                let manifest = run.artifacts();
+                run.success(manifest);
+            })?;
+            assert_eq!(result.report.outcome(), outcome);
+            assert_eq!(result.artifacts.is_some(), outcome == v1::Outcome::Success);
+            assert_eq!(trace.cancel.get(), cancel);
+            assert!(trace.reaped.get());
+        }
         Ok(())
     }
 
