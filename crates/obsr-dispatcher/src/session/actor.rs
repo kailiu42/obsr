@@ -15,6 +15,8 @@ use obsr_db::lease::Claim;
 use obsr_db::wakeup::{Topic, WakeupBus};
 use obsr_db::yocto::results;
 use obsr_model::types::{ExecutionClass, JobId, ResourceGrant, ResourceVector, SizingMode};
+use obsr_model::xml::BuildInfo;
+use obsr_proto::recipe_check;
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Response;
 use obsr_proto::worker::v1::{
@@ -850,6 +852,13 @@ impl Actor<'_> {
         let Some(phase) = Phase::from_active_state(inputs.state) else {
             return Ok(Err(CancelMode::Discard));
         };
+        let buildinfo = match inputs::buildinfo_for_session(&inputs.buildinfo, &self.profile) {
+            Ok(buildinfo) => buildinfo,
+            Err(reason) => {
+                tracing::warn!(job = ?previous.job, %reason, "cannot resume package job");
+                return Ok(Err(CancelMode::Discard));
+            }
+        };
         let handed = PgBuildJobs
             .hand_over(
                 &mut tx,
@@ -902,7 +911,7 @@ impl Actor<'_> {
         let Some(grants) = self.grants(
             handed.lease,
             handed.lease_expires_at,
-            &inputs.buildinfo,
+            &buildinfo,
             project_boot_capable,
             followup,
         ) else {
@@ -956,6 +965,13 @@ impl Actor<'_> {
         ) else {
             return Ok(Err(CancelMode::Discard));
         };
+        if !recipe_check::supports_yocto(
+            self.profile.protocol_revision,
+            !job.task_spec.check_disabled_units.is_empty(),
+            |cap| self.profile.capabilities.contains(cap),
+        ) {
+            return Ok(Err(CancelMode::Discard));
+        }
         let Some(context) = PgBuildJobs
             .retry_context(&mut tx, previous.job)
             .await
@@ -1030,7 +1046,7 @@ impl Actor<'_> {
         &self,
         lease: JobLease,
         deadline: OffsetDateTime,
-        buildinfo: &str,
+        buildinfo: &BuildInfo,
         project_boot_capable: bool,
         followup: bool,
     ) -> Option<capability::Grants> {
@@ -1066,11 +1082,12 @@ impl Actor<'_> {
             let followup =
                 pesign::prepare_offer(self.gateway, &self.profile, lease, &mut buildinfo).await?;
             inputs::prepare_offer(self.gateway, &mut buildinfo).await?;
-            Ok::<_, Status>(followup)
+            let info = inputs::buildinfo_for_session(&buildinfo, &self.profile)?;
+            Ok::<_, Status>((followup, info))
         }
         .await;
-        let followup = match prepared {
-            Ok(followup) => followup,
+        let (followup, info) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
                 tracing::warn!(job = ?lease.job, %error, "could not prepare job offer");
                 self.release(lease, Some(RejectReason::InvalidGrant))
@@ -1081,7 +1098,7 @@ impl Actor<'_> {
         let Some(grants) = self.grants(
             lease,
             deadline,
-            &buildinfo,
+            &info,
             self.supports_project_boot(),
             followup,
         ) else {
@@ -1137,16 +1154,17 @@ impl Actor<'_> {
         };
         let prepared = match view {
             Ok(Some(view)) => (|| {
+                let execution = view.task_spec.execution.as_ref()?;
                 let grants = capability::Grants::yocto(
                     self.gateway,
                     &self.profile.worker_id,
                     lease,
                     deadline,
-                    view.task_spec.execution.as_ref()?,
+                    execution,
                 )
                 .ok()?;
+                let task = yocto::assemble(view, &self.profile).ok()?;
                 let token = grants.issue(self.gateway).ok()?;
-                let task = yocto::assemble(view).ok()?;
                 Some((task, grants, token))
             })(),
             Ok(None) => return Ok(()),

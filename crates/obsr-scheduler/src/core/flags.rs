@@ -1,7 +1,7 @@
 //! OBS flag specificity and inheritance.
 
 use obsr_db::source::meta::FlagSpec;
-use obsr_model::types::{Arch, FlagKind, FlagState, RepoName};
+use obsr_model::types::{Arch, FlagKind, FlagState, Prpa, RepoName};
 
 /// Resolve a project or package flag for this repository and architecture.
 ///
@@ -25,6 +25,21 @@ pub fn enabled(
         }),
         default == FlagState::Enable,
     )
+}
+
+/// Resolve recipe checks independently of prjconf and build eligibility.
+#[must_use]
+pub(crate) fn check(target: &Prpa, project: &[FlagSpec], package: &[FlagSpec]) -> bool {
+    let repository = target.repository();
+    let arch = target.arch();
+    let inherited = enabled(
+        project,
+        FlagKind::Check,
+        repository,
+        arch,
+        FlagState::Enable,
+    );
+    enabled(package, FlagKind::Check, repository, arch, state(inherited))
 }
 
 // An absent scope is a wildcard, not an unsuccessful comparison.

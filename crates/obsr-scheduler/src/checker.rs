@@ -1117,7 +1117,7 @@ impl Checker {
         };
         let writer = Writer {
             epoch,
-            target: &target.target,
+            target,
             prepared: &prepared,
             config: &config,
             sign,
