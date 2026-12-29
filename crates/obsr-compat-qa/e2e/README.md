@@ -180,9 +180,12 @@ destroys both VMs on exit; if you stop before invoking it, use
 ### kind
 
 Use the prerequisites from [kind](../../../deploy/kind/README.md), Docker,
-Rust, `xmllint`, `cpio`, `rpmkeys`, GNU coreutils and Python 3.12 with venv
-and Ubuntu's `python3-rpm`. The tooling and wheel hashes target Ubuntu 24.04
-amd64. Ensure `api.obsr.localhost`, `id.obsr.localhost`, `storage.obsr.localhost`
+Rust, `xmllint`, `cpio`, `rpmkeys`, GNU coreutils, Python 3.12 and Ubuntu's
+`python3-rpm` for the independent verifiers. `env.sh tools` installs only
+the pinned amd64 `kind`, `kubectl`, and `helm` binaries. No Python `osc`
+installation is needed: live OBS/OBSR comparisons use direct HTTP, and
+client runs use OBSR's Rust `osc`. Ensure
+`api.obsr.localhost`, `id.obsr.localhost`, `storage.obsr.localhost`
 and `download.obsr.localhost` resolve to `127.0.0.1`. Use a clean checkout with
 no existing `obsr-dev` cluster or `deploy/kind/.state` directory.
 
@@ -202,7 +205,7 @@ target/debug/obsr-compat-qa --report-dir "$work/report" e2e run \
   --download-url https://download.obsr.localhost:8443/repositories \
   --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
   --secret-file "$work/private/client-secret" --ca deploy/kind/.state/ca.crt \
-  --cache "$work/cache" --osc target/debug/osc
+  --cache "$work/cache" --osc "$PWD/target/debug/osc"
 ```
 
 Trust `deploy/kind/.state/ca.crt` in the disposable runner's system trust
@@ -697,8 +700,16 @@ Mount the evidence archive read-only in QA.
 
 Import the locked binary snapshots into build-disabled base projects,
 commit the sample sources to linked test projects, and verify the resolved
-inputs. With `OBSR_QA_OSCRC` pointing at the disposable instance's osc
-configuration, use
+inputs. Set `OBSR_QA_OSCRC` to the disposable instance's Rust osc configuration
+and `OBSR_QA_EXPORT_OSC` to the absolute path of a built or released OBSR Rust
+`osc`. From the repository root, a checkout build can be selected with:
+
+```sh
+cargo build --locked -p obsr-osc
+export OBSR_QA_EXPORT_OSC="$PWD/target/debug/osc"
+```
+
+Use
 `scripts/builder-worker-export.sh dispatch FORMAT PROJECT REPOSITORY`
 for Leap `patch` (`rpm`), Debian `patch` (`deb`), Arch `which` (`arch`),
 and Alpine `patch` (`apk`), one at a time. The project name must start
@@ -877,8 +888,16 @@ stops the worker. Do not reuse evidence across deployments or generations.
 The lab host needs Docker, Kind, KVM and delegated cgroup v2, sudo/systemd,
 scratch capacity for two isolated VM builds and loopback-only
 `api/id/worker/storage.obsr.localhost` endpoints. Provision the pinned
-native boot composition, legacy build tools and a real `osc`
-(`OBSR_QA_ROLLOUT_OSC`). The default host QA and worker binaries are
+native boot composition and legacy build tools. Set `OBSR_QA_ROLLOUT_OSC`
+to the absolute path of a built or released OBSR Rust `osc` before `kind run`
+or `drill`, for example:
+
+```sh
+cargo build --locked -p obsr-osc
+export OBSR_QA_ROLLOUT_OSC="$PWD/target/debug/osc"
+```
+
+The default host QA and worker binaries are
 `target/debug/obsr-compat-qa` and `target/debug/obsr-worker`. The runner uses
 `OBSR_QA_ROLLOUT_BUILD_TIMEOUT` (default 900 seconds per build) and
 `OBSR_QA_ROLLOUT_TTL` (default 3600 seconds).
@@ -926,7 +945,7 @@ canonical API URL (`https://example.test/` for a bare host):
 file. `osc` rechecks executable identity, target scope, expiry, backend
 profile and performance before it permits a native build. Do not fabricate
 an activation record to collect bootstrap measurements: capture them from
-independent replays of the pinned engines, then use real `osc build` to
+independent replays of the pinned engines, then use OBSR's Rust `osc build` to
 exercise consumption, auto-selection and revocation. After revocation, repair
 the backend and collect new replays before issuing another record; extending
 the expiry on the old bundle is not new evidence.
@@ -1123,11 +1142,13 @@ Use a private Rust osc config against the authorized HTTPS instance. The
 identity used for binary import needs test-instance Admin; do not include
 its configuration, tokens or capability-bearing traffic in reports. The
 driver performs real repository uploads and rebuilds; it does not provision
-the test instance or alter routing. Configure `OBSR_QA_KVM_OSC` to the absolute
-Rust osc binary path if it is not the `osc` on `PATH`.
+the test instance or alter routing. Set `OBSR_QA_KVM_OSC` to the absolute
+path of a built or released OBSR Rust `osc` for the online pool commands.
 
 ```sh
 runner=crates/obsr-compat-qa/e2e/native-kvm.sh
+cargo build --locked -p obsr-osc
+export OBSR_QA_KVM_OSC="$PWD/target/debug/osc"
 export OBSR_QA_KVM_ISOLATED=1 OBSR_QA_KVM_API="$disposable_api"
 # Upload these single-file sources to their matching disposable packages.
 bash "$runner" recipe qa-kvm-a hold >"$WORK/qa-kvm-a.spec"
@@ -1274,7 +1295,7 @@ actually advertises, and the job's requested memory; the advert must equal
 
 ### Local fixed boot
 
-Run local `osc build` from a checkout of the tracked probe recipe. By default
+Run OBSR's Rust `osc build` locally from a checkout of the tracked probe recipe. By default
 `osc` uses `/usr/lib/obsr/native-runner.cpio` and the dedicated
 `/boot/kernel.obs.guest` + `/boot/initrd.obs.guest` pair; override with
 `OBSR_NATIVE_KVM_RUNNER` and paired `OBSR_NATIVE_KVM_FALLBACK_KERNEL` /

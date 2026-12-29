@@ -15,7 +15,6 @@ worker=${OBSR_QA_WORKER_BINARY:-$repo/target/debug/obsr-worker}
 input=${OBSR_QA_ROLLOUT_INPUT:-}
 build_timeout=${OBSR_QA_ROLLOUT_BUILD_TIMEOUT:-900}
 ttl=${OBSR_QA_ROLLOUT_TTL:-3600}
-osc=${OBSR_QA_ROLLOUT_OSC:-osc}
 pool='qa-builder-rollout'
 archive_root=/qa-evidence/archive
 data_root=/var/lib/obsr/data
@@ -613,6 +612,9 @@ drill() {
 }
 
 run() {
+    local osc=${OBSR_QA_ROLLOUT_OSC:-}
+    [[ $osc == /* && -f $osc && -x $osc ]] ||
+        die 'set OBSR_QA_ROLLOUT_OSC to the absolute path of the executable obsr-osc file; build it with: cargo build --locked -p obsr-osc'
     preflight
     stage=lab-setup
     trap cleanup EXIT
@@ -622,7 +624,6 @@ run() {
     owned_cluster
     [[ -x $qa && $qa == /* && -x $worker && $worker == /* ]] ||
         die 'build the checkout obsr-worker and obsr-compat-qa binaries or supply their absolute paths'
-    command -v "$osc" >/dev/null || die 'install real osc or set OBSR_QA_ROLLOUT_OSC'
     [[ $ttl =~ ^[1-9][0-9]{1,5}$ && $build_timeout =~ ^[1-9][0-9]{0,4}$ ]] ||
         die 'TTL and build timeout must be positive seconds (TTL >= 10)'
     export OBSR_QA_ROLLOUT_PRIVATE=$private OBSR_QA_ROLLOUT_CA=$state/ca.crt \
