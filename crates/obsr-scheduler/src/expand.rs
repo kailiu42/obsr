@@ -22,7 +22,8 @@ use obsr_db::build::diagnostics::SchedulerReason;
 use obsr_db::build::scheduling::SchedulingTarget;
 use obsr_model::{
     types::{
-        FileName, FlagKind, FlagState, LinkedBuildMode, MultibuildName, Producer, Prpa, Sha256,
+        Arch, FileName, FlagKind, FlagState, LinkedBuildMode, Md5, MultibuildName, Producer, Prpa,
+        Sha256,
     },
     xml::BuildInfo,
 };
@@ -109,25 +110,34 @@ impl Expanded {
             for entry in full {
                 let (id, binary) = &binaries[&entry.name];
                 let stored = entry.binary;
-                let matched = stored.id == *id;
-                if !matched {
+                let file = if stored.id == *id {
+                    let BinaryKind::Package(header) = stored.file.kind else {
+                        return Err(CheckConflict::new(ConflictCause::Producers).into());
+                    };
+                    if &header.name != binary
+                        || !self
+                            .format
+                            .binary_suffixes()
+                            .iter()
+                            .any(|&suffix| stored.file.filename.as_str().ends_with(suffix))
+                    {
+                        return Err(CheckConflict::new(ConflictCause::Producers).into());
+                    }
+                    Some(BinaryObject {
+                        filename: stored.file.filename,
+                        arch: header.arch,
+                        hdrmd5: header.hdrmd5,
+                        sha256: stored.file.sha256,
+                    })
+                } else {
                     // Only a local in-flight build can explain a changed selection.
                     // Repository uploads have no in-flight job.
                     if !local || !stored.package.as_package().is_some_and(&in_flight) {
                         return Err(CheckConflict::new(ConflictCause::Producers).into());
                     }
                     replaced.insert(binary.clone());
-                }
-                if matched
-                    && (!matches!(&stored.file.kind, BinaryKind::Package(p) if &p.name == binary)
-                        || !self
-                            .format
-                            .binary_suffixes()
-                            .iter()
-                            .any(|&suffix| stored.file.filename.as_str().ends_with(suffix)))
-                {
-                    return Err(CheckConflict::new(ConflictCause::Producers).into());
-                }
+                    None
+                };
                 if !local && let Producer::Package(package) = &stored.package {
                     self.remote_producers
                         .insert(binary.clone(), (repo.target.repository_id, package.clone()));
@@ -135,23 +145,48 @@ impl Expanded {
                 origins.insert(
                     binary.as_str(),
                     BinaryOrigin {
-                        file: matched.then_some(stored.file.filename),
-                        sha256: stored.file.sha256,
+                        target: prpa,
+                        file,
                         producer: stored.package,
                         local,
                     },
                 );
             }
         }
-        if origins.is_empty() && self.buildtime.is_empty() {
+        if origins.is_empty() && self.buildtime.is_empty() && self.format != RepositoryFormat::Rpm {
             return Ok(replaced);
         }
-        for info in self.packages.values_mut().filter_map(|r| r.as_mut().ok()) {
+        for result in self.packages.values_mut() {
+            let Ok(info) = result else { continue };
+            let mut missing = BTreeSet::new();
             for dep in &mut info.build_dependencies {
-                if let Some(name) = dep.name.as_deref()
-                    && let Some(origin) = origins.get(name)
+                let Some(name) = dep.name.as_deref() else {
+                    continue;
+                };
+                let origin = origins.get(name);
+                if self.format == RepositoryFormat::Rpm
+                    && (dep.preinstall == Some(true) || dep.vminstall == Some(true))
                 {
-                    dep.binary.clone_from(&origin.file);
+                    let Some(origin) = origin else {
+                        missing.insert(name);
+                        continue;
+                    };
+                    // Never add the digest of a newer selection to an older solve.
+                    let Some(file) = &origin.file else {
+                        return Err(CheckConflict::new(ConflictCause::Producers).into());
+                    };
+                    if dep.project.as_ref() != Some(origin.target.project())
+                        || dep.repository.as_ref() != Some(origin.target.repository())
+                        || dep.repoarch.as_ref() != Some(origin.target.arch())
+                        || dep.hdrmd5.as_ref() != Some(&file.hdrmd5)
+                        || dep.arch.as_ref() != Some(&file.arch)
+                    {
+                        return Err(CheckConflict::new(ConflictCause::Producers).into());
+                    }
+                    dep.annotation = Some(buildtime::rpm_pin_annotation(&file.sha256));
+                }
+                if let Some(origin) = origin {
+                    dep.binary = origin.file.as_ref().map(|file| file.filename.clone());
                     match &origin.producer {
                         Producer::Package(owner)
                             if (origin.local || self.format != RepositoryFormat::Rpm)
@@ -173,6 +208,12 @@ impl Expanded {
                     }
                 }
             }
+            if !missing.is_empty() {
+                *result = Err(format!(
+                    "pre/vminstall RPMs have no indexed object: {}",
+                    missing.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
         }
         for (package, selected) in &self.buildtime {
             if self.build_errors.contains_key(package) {
@@ -182,8 +223,9 @@ impl Expanded {
                 continue;
             };
             if let Ok(info) = result
-                && let Err(error) =
-                    selected.check_assignment(info, |name| origins.get(name).map(|row| &row.sha256))
+                && let Err(error) = selected.check_assignment(info, |name| {
+                    origins.get(name)?.file.as_ref().map(|file| &file.sha256)
+                })
             {
                 *result = Err(error);
             }
@@ -192,11 +234,18 @@ impl Expanded {
     }
 }
 
-struct BinaryOrigin {
-    file: Option<FileName>,
-    sha256: Sha256,
+struct BinaryOrigin<'a> {
+    target: &'a Prpa,
+    file: Option<BinaryObject>,
     producer: Producer,
     local: bool,
+}
+
+struct BinaryObject {
+    filename: FileName,
+    arch: Arch,
+    hdrmd5: Md5,
+    sha256: Sha256,
 }
 
 #[derive(Debug)]
@@ -320,7 +369,8 @@ struct Pending {
 
 struct CheckedInstalls {
     lists: InstallLists,
-    missing: Option<InstallFailure>,
+    system_error: Option<InstallFailure>,
+    missing_declared: Option<InstallFailure>,
 }
 
 struct InstallFailure {
@@ -388,10 +438,17 @@ fn expand_package(
             runscripts: env.get_runscripts().to_vec(),
             system,
         };
-        let missing = error.or_else(|| missing_installs(hashes, &lists));
-        CheckedInstalls { lists, missing }
+        CheckedInstalls {
+            missing_declared: missing_installs(hashes, &lists),
+            lists,
+            system_error: error,
+        }
     });
-    let build = if let Some(missing) = &installs.missing {
+    let build = if let Some(missing) = installs
+        .system_error
+        .as_ref()
+        .or(installs.missing_declared.as_ref())
+    {
         if let Some(observed) = state.observed {
             observed.borrow_mut().extend_from_slice(&missing.reasons);
         }
@@ -549,15 +606,18 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
                 buildtime.insert(name.clone(), recipe.buildtime);
             }
             let result = result.and_then(|pending| {
-                let installs = &state
+                let installs = state
                     .installs
                     .as_ref()
-                    .expect("dependencies resolved after install checks")
-                    .lists;
-                let build_dependencies = match pending
-                    .build
-                    .and_then(|build| binaries.dependencies(installs, &pending.tracked, &build))
+                    .expect("dependencies resolved after install checks");
+                if format == RepositoryFormat::Rpm
+                    && let Some(missing) = &installs.missing_declared
                 {
+                    return Err(missing.details.clone());
+                }
+                let build_dependencies = match pending.build.and_then(|build| {
+                    binaries.dependencies(&installs.lists, &pending.tracked, &build)
+                }) {
                     Ok(dependencies) => dependencies,
                     Err(error) => {
                         let tracked =

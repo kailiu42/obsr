@@ -361,30 +361,51 @@ mod tests {
     }
 
     #[test]
-    fn followup_sets_source_verification_without_rewriting_binary_dependencies()
-    -> anyhow::Result<()> {
-        let mut info: BuildInfo = xml::from_str(
-            r#"<buildinfo><file>kernel.spec</file><bdep name="rpm"/><bdep name="kernel"/></buildinfo>"#,
+    fn followup_sets_source_verification_without_losing_startup_rpm_pins() -> anyhow::Result<()> {
+        let original: BuildInfo = xml::from_str(
+            r#"<buildinfo project="Kernel" repository="standard" package="kernel">
+                <arch>x86_64</arch>
+                <file>kernel.spec</file>
+                <path project="Repo:Far" repository="standard"/>
+                <bdep name="obs-service-tar" preinstall="1" arch="noarch"
+                    project="Repo:Far" repository="standard" repoarch="x86_64"
+                    package="obs-service-tar" binary="obs-service-tar#1.rpm"
+                    hdrmd5="5d41402abc4b2a76b9719d911017c592"
+                    annotation="obsr-buildtime-rpm-sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"/>
+                <bdep name="xz" vminstall="1" arch="x86_64"
+                    project="Repo:Far" repository="standard" repoarch="x86_64"
+                    package="xz" binary="xz-5.4-1.x86_64.rpm"
+                    hdrmd5="fedcba9876543210fedcba9876543210"
+                    annotation="obsr-buildtime-rpm-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>
+                <bdep name="rpm"/>
+                <bdep name="container:image" annotation="container-metadata"/>
+            </buildinfo>"#,
         )?;
-        let original = xml::to_string(&info)?;
+        let mut info = original.clone();
         let digests = BTreeMap::from([
+            ("kernel.cpio.rsasign.sig".parse()?, "c".repeat(32).parse()?),
             ("kernel.rpm".parse()?, "b".repeat(32).parse()?),
             ("pesign-repackage.spec".parse()?, "a".repeat(32).parse()?),
         ]);
         annotate(&mut info, "pesign-repackage.spec".into(), 1, &digests)?;
+        // The offer path serializes the annotated info before exact input
+        // validation; all binary dependencies must survive that handoff.
+        let mut info: BuildInfo = xml::from_str(&xml::to_string(&info)?)?;
         assert_eq!(
             info.followupfile.take().expect("offer recipe").as_str(),
             "pesign-repackage.spec"
         );
         assert_eq!(info.followupsteps.take(), Some(1));
         let expected = Md5Digest::digest(
-            b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  kernel.rpm\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  pesign-repackage.spec\n",
+            b"cccccccccccccccccccccccccccccccc  kernel.cpio.rsasign.sig\n\
+              bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  kernel.rpm\n\
+              aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  pesign-repackage.spec\n",
         );
         assert_eq!(
             info.verifymd5.take().expect("offer source hash").as_str(),
             format!("{:032x}", u128::from_be_bytes(expected.into()))
         );
-        assert_eq!(xml::to_string(&info)?, original);
+        assert_eq!(info, original);
         Ok(())
     }
 

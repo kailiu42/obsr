@@ -99,7 +99,7 @@ impl QueuedConfig {
             nouseforbuild: info.nouseforbuild,
             paths: &info.paths,
             // The full ordered records include install flags, binary identity
-            // and any verified buildtime RPM SHA-256 pin in the annotation.
+            // and any RPM SHA-256 pin in the annotation.
             dependencies: &info.build_dependencies,
             sign,
         };
