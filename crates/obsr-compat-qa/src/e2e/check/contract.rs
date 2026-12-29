@@ -8,7 +8,8 @@ use super::{Matrix, read_json};
 
 const VECTORS: &str = include_str!("../../../e2e/check/contract/rules.txt");
 const PROJECT: &str = "/ui-api/v1/projects/{project}";
-const KINDS: [&str; 5] = ["build", "publish", "useforbuild", "debuginfo", "check"];
+const OPENAPI_KINDS: [&str; 5] = ["build", "publish", "useforbuild", "debuginfo", "check"];
+const XML_KINDS: [&str; 5] = ["build", "publish", "debuginfo", "useforbuild", "check"];
 
 #[derive(Deserialize, PartialEq, Debug)]
 struct Reply {
@@ -59,10 +60,16 @@ impl Reply {
 }
 
 #[derive(Deserialize, PartialEq, Debug)]
+struct StoredRule {
+    position: u32,
+    rule: Value,
+}
+
+#[derive(Deserialize, PartialEq, Debug)]
 struct Snapshot {
     xml: Reply,
     flags: Reply,
-    pg: Vec<Value>,
+    pg: Vec<StoredRule>,
 }
 
 impl Snapshot {
@@ -81,16 +88,25 @@ impl Snapshot {
             xml_flags(&self.xml.body, root)? == *expected,
             "unexpected XML flags or order"
         );
-        ensure!(
-            self.pg.as_slice()
-                == expected
-                    .as_array()
-                    .context("expected flags array")?
-                    .as_slice(),
-            "unexpected stored flags or order"
-        );
-        Ok(())
+        verify_stored(&self.pg, expected)
     }
+}
+
+fn verify_stored(stored: &[StoredRule], expected: &Value) -> Result<()> {
+    ensure!(
+        stored
+            .iter()
+            .map(|row| &row.rule)
+            .eq(expected.as_array().context("expected flags array")?),
+        "unexpected stored flags or order"
+    );
+    ensure!(
+        stored.windows(2).all(|pair| {
+            pair[0].rule["kind"] != pair[1].rule["kind"] || pair[0].position < pair[1].position
+        }),
+        "stored flag positions do not preserve within-kind order"
+    );
+    Ok(())
 }
 
 fn xml_flags(body: &str, root: &str) -> Result<Value> {
@@ -101,7 +117,7 @@ fn xml_flags(body: &str, root: &str) -> Result<Value> {
     let mut flags = Vec::new();
     for node in element.children().filter(roxmltree::Node::is_element) {
         let name = node.tag_name().name();
-        if root != "check" && !KINDS.contains(&name) {
+        if root != "check" && !XML_KINDS.contains(&name) {
             continue;
         }
         let kind = if root == "check" { root } else { name };
@@ -149,6 +165,10 @@ fn rule(code: &str) -> Result<(&'static str, Option<&'static str>, Option<&'stat
 }
 
 fn flags(codes: &str) -> Result<Value> {
+    flags_of_kind("check", codes)
+}
+
+fn flags_of_kind(kind: &str, codes: &str) -> Result<Value> {
     if codes == "-" {
         return Ok(json!([]));
     }
@@ -156,7 +176,7 @@ fn flags(codes: &str) -> Result<Value> {
         .split(',')
         .map(|code| {
             let (state, repository, arch) = rule(code)?;
-            Ok(json!({"kind":"check","state":state,"repository":repository,"arch":arch}))
+            Ok(json!({"kind":kind,"state":state,"repository":repository,"arch":arch}))
         })
         .collect::<Result<Vec<_>>>()
         .map(Value::Array)
@@ -213,9 +233,56 @@ fn osc_effective(command: &Command, expected: &Value) -> Result<()> {
 #[derive(Deserialize)]
 struct Vector {
     id: String,
+    project_name: String,
+    package_name: String,
+    repository: String,
+    arch: String,
     project: Snapshot,
     package: Snapshot,
     baseline: Reply,
+    osc: Command,
+    head: Reply,
+    job_floor: u64,
+    job: FrozenJob,
+    browser: VectorBrowser,
+    before_removal: Option<Snapshot>,
+}
+
+#[derive(Deserialize)]
+struct FrozenJob {
+    id: u64,
+    project: String,
+    package: String,
+    repository: String,
+    arch: String,
+    rev: String,
+    srcmd5: String,
+    buildinfo: String,
+}
+
+#[derive(Deserialize)]
+struct VectorBrowser {
+    id: String,
+    repository: String,
+    arch: String,
+    project: BrowserCell,
+    package: BrowserCell,
+}
+
+#[derive(Deserialize)]
+struct BrowserCell {
+    path: String,
+    effective: String,
+}
+
+#[derive(Deserialize)]
+struct RawConflict {
+    id: String,
+    repository: String,
+    arch: String,
+    project_xml: String,
+    package_xml: String,
+    reads: Vec<String>,
     osc: Command,
 }
 
@@ -231,11 +298,135 @@ fn baseline(response: &Reply) -> Result<Value> {
     Ok(value)
 }
 
+fn target_pair(target: &str) -> Result<(&'static str, &'static str)> {
+    match target {
+        "z/x" => Ok(("zeta", "x86_64")),
+        "a/y" => Ok(("alpha", "aarch64")),
+        _ => bail!("unknown rule vector target: {target}"),
+    }
+}
+
+fn browser_cell(cell: &BrowserCell, path: &str, expected: &Value) -> Result<()> {
+    let state = match expected["state"].as_str() {
+        Some("enable") => "Enabled",
+        Some("disable") => "Disabled",
+        _ => bail!("bad fixture state"),
+    };
+    let scope = match (expected["repository"].as_str(), expected["arch"].as_str()) {
+        (Some(repo), Some(arch)) => format!("{repo} / {arch}"),
+        (Some(repo), None) => format!("Repository {repo}"),
+        (None, Some(arch)) => format!("Architecture {arch}"),
+        (None, None) => "All".to_owned(),
+    };
+    let source = match expected["source"].as_str() {
+        Some("project") => format!("Project · {scope}"),
+        Some("package") => format!("Package · {scope}"),
+        Some("default") => "Default".to_owned(),
+        _ => bail!("bad fixture source"),
+    };
+    let rendered = format!("Final: {state} ({source})");
+    ensure!(
+        cell.path == path && cell.effective == rendered,
+        "wrong browser route, Check value or source: expected {path} {rendered}"
+    );
+    Ok(())
+}
+
+fn verify_frozen(observation: &Vector, expected: &Value) -> Result<()> {
+    let job = &observation.job;
+    ensure!(
+        job.id > observation.job_floor
+            && job.project == observation.project_name
+            && job.package == observation.package_name
+            && job.repository == observation.repository
+            && job.arch == observation.arch,
+        "not a fresh frozen job for the vector's declared target"
+    );
+    observation.head.ok()?;
+    let head = roxmltree::Document::parse(&observation.head.body)?;
+    let head = head.root_element();
+    ensure!(
+        head.has_tag_name("directory")
+            && head.attribute("rev") == Some(job.rev.as_str())
+            && head.attribute("srcmd5") == Some(job.srcmd5.as_str())
+            && job.rev == "1"
+            && job.srcmd5.len() == 32
+            && job.srcmd5.bytes().all(|b| b.is_ascii_hexdigit())
+            && head
+                .children()
+                .any(|node| node.has_tag_name("entry")
+                    && node.attribute("name") == Some("probe.spec")),
+        "frozen job does not use the committed probe source revision"
+    );
+    let info = roxmltree::Document::parse(&job.buildinfo)?;
+    let info = info.root_element();
+    ensure!(
+        info.has_tag_name("buildinfo")
+            && info.attribute("project") == Some(job.project.as_str())
+            && info.attribute("repository") == Some(job.repository.as_str())
+            && info.attribute("package") == Some(job.package.as_str()),
+        "frozen buildinfo identifies a different job target"
+    );
+    let check = if expected["state"] == "enable" {
+        "1"
+    } else {
+        "0"
+    };
+    for (tag, value) in [
+        ("arch", job.arch.as_str()),
+        ("rev", job.rev.as_str()),
+        ("srcmd5", job.srcmd5.as_str()),
+        ("file", "probe.spec"),
+        ("check", check),
+    ] {
+        let mut nodes = info.children().filter(|node| node.has_tag_name(tag));
+        ensure!(
+            nodes.next().and_then(|node| node.text()) == Some(value) && nodes.next().is_none(),
+            "unexpected frozen buildinfo {tag}: expected {value}"
+        );
+    }
+    Ok(())
+}
+
 fn verify_vector(observation: &Vector, fixture: &[&str; 6]) -> Result<()> {
     let [id, target, project, package, inherited, effective] = *fixture;
-    ensure!(observation.id == id, "wrong rule vector: expected {id}");
+    let (repo, arch) = target_pair(target)?;
+    let browser = &observation.browser;
+    ensure!(
+        observation.id == id
+            && browser.id == id
+            && observation.repository == repo
+            && observation.arch == arch
+            && browser.repository == repo
+            && browser.arch == arch
+            && observation.project_name.starts_with("QA-Check-")
+            && observation.project_name.ends_with(&format!("-vector-{id}"))
+            && observation.package_name == "probe",
+        "wrong rule vector or target: expected {id} on {repo}/{arch}"
+    );
     observation.project.verify("project", &flags(project)?)?;
     observation.package.verify("package", &flags(package)?)?;
+    if id == "package-remove-project-fallback" {
+        let before = observation
+            .before_removal
+            .as_ref()
+            .context("missing package override before removal")?;
+        before.verify("package", &flags("eg")?)?;
+        ensure!(
+            before.xml.tag()? != observation.package.xml.tag()?,
+            "package rule removal did not advance the ETag"
+        );
+    }
+    let p = &observation.project_name;
+    let k = &observation.package_name;
+    let project_xml = roxmltree::Document::parse(&observation.project.xml.body)?;
+    let package_xml = roxmltree::Document::parse(&observation.package.xml.body)?;
+    ensure!(
+        project_xml.root_element().attribute("name") == Some(p.as_str())
+            && package_xml.root_element().attribute("project") == Some(p.as_str())
+            && package_xml.root_element().attribute("name") == Some(k.as_str()),
+        "metadata XML is not for the vector's project and package"
+    );
     let value = baseline(&observation.baseline)?;
     let targets = value["targets"].as_array().context("baseline targets")?;
     let target_order: Vec<_> = targets
@@ -251,8 +442,10 @@ fn verify_vector(observation: &Vector, fixture: &[&str; 6]) -> Result<()> {
         "baseline lost or reordered declared targets"
     );
     let index = usize::from(target == "a/y");
+    let inherited = resolve_fixture(inherited)?;
+    let effective = resolve_fixture(effective)?;
     ensure!(
-        targets[index]["check"] == resolve_fixture(inherited)?,
+        targets[index]["check"] == inherited,
         "incorrect project provenance"
     );
     if id.starts_with("maintenance-") {
@@ -261,13 +454,23 @@ fn verify_vector(observation: &Vector, fixture: &[&str; 6]) -> Result<()> {
             targets[index]["debuginfo"] == config,
             "maintenance control did not read the effective prjconf"
         );
-        let xml = roxmltree::Document::parse(&observation.project.xml.body)?;
         ensure!(
-            xml.root_element().attribute("kind") == Some("maintenance"),
+            project_xml.root_element().attribute("kind") == Some("maintenance"),
             "not a maintenance project"
         );
     }
-    osc_effective(&observation.osc, &resolve_fixture(effective)?)
+    verify_frozen(observation, &effective)?;
+    browser_cell(
+        &browser.project,
+        &format!("/repositories/{p}#flags"),
+        &inherited,
+    )?;
+    browser_cell(
+        &browser.package,
+        &format!("/package/flags/{p}/{k}"),
+        &effective,
+    )?;
+    osc_effective(&observation.osc, &effective)
 }
 
 #[derive(Deserialize)]
@@ -448,8 +651,33 @@ fn verify_edit(edit: &Edit, scope: &str, maintainer: &str, reader: &str) -> Resu
 struct Migration {
     before_xml: Reply,
     after_xml: Reply,
-    before_pg: Vec<Value>,
-    after_pg: Vec<Value>,
+    before_pg: Vec<StoredRule>,
+    after_pg: Vec<StoredRule>,
+}
+
+fn verify_migration(migration: &Migration, root: &str) -> Result<()> {
+    migration.before_xml.ok()?;
+    migration.after_xml.ok()?;
+    ensure!(
+        migration.before_xml.tag()? == migration.after_xml.tag()?
+            && migration.before_xml.body == migration.after_xml.body
+            && migration.before_pg == migration.after_pg,
+        "migration changed old {root} XML, ETag, or stored rules and positions"
+    );
+    let (debug, useforbuild) = match root {
+        "project" => ("da,eg", "er"),
+        "package" => ("eg,dt", "da"),
+        _ => bail!("unexpected migration root {root}"),
+    };
+    let debug = flags_of_kind("debuginfo", debug)?;
+    let useforbuild = flags_of_kind("useforbuild", useforbuild)?;
+    let expected = json!([debug[0], debug[1], useforbuild[0]]);
+    verify_stored(&migration.before_pg, &expected)?;
+    ensure!(
+        xml_flags(&migration.before_xml.body, root)? == expected,
+        "migration control does not preserve {root} XML kind and rule order"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -660,8 +888,8 @@ fn verify_browser(ui: &Browser) -> Result<()> {
 fn verify_openapi(old: &Value, new: &Value) -> Result<()> {
     let enum_path = "/components/schemas/BuildFlag/enum";
     ensure!(
-        old.pointer(enum_path) == Some(&json!(&KINDS[..4]))
-            && new.pointer(enum_path) == Some(&json!(KINDS)),
+        old.pointer(enum_path) == Some(&json!(&OPENAPI_KINDS[..4]))
+            && new.pointer(enum_path) == Some(&json!(OPENAPI_KINDS)),
         "unexpected flag OpenAPI enum"
     );
     for path in [
@@ -756,6 +984,7 @@ struct Evidence {
     maintainer: String,
     reader: String,
     vectors: Vec<Vector>,
+    raw_conflicts: Vec<RawConflict>,
     edits: [Edit; 2],
     migration: [Migration; 2],
     migration_versions: [Vec<i64>; 2],
@@ -766,26 +995,63 @@ struct Evidence {
     mcp_rw: [Vec<Value>; 2],
 }
 
-pub(super) fn verify(root: &Path, _matrix: &Matrix) -> Result<()> {
-    let evidence: Evidence = read_json(root, "contract.json")?;
-    let fixtures: Vec<[&str; 6]> = VECTORS
+fn fixtures(raw: bool) -> Result<Vec<[&'static str; 6]>> {
+    VECTORS
         .lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .filter_map(|line| match (raw, line.strip_prefix("@raw ")) {
+            (true, Some(row)) => Some(row),
+            (false, None) => Some(line),
+            _ => None,
+        })
         .map(|line| {
             line.split_ascii_whitespace()
                 .collect::<Vec<_>>()
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid rule fixture: {line}"))
         })
-        .collect::<Result<_>>()?;
-    ensure!(
-        fixtures.len() == evidence.vectors.len(),
-        "missing or extra rule vectors"
-    );
-    for (observation, fixture) in evidence.vectors.iter().zip(&fixtures) {
+        .collect()
+}
+
+fn verify_vectors(vectors: &[Vector], conflicts: &[RawConflict]) -> Result<()> {
+    let live = fixtures(false)?;
+    ensure!(live.len() == vectors.len(), "missing or extra rule vectors");
+    let mut job_ids = BTreeSet::new();
+    for (observation, fixture) in vectors.iter().zip(&live) {
         verify_vector(observation, fixture)
             .with_context(|| format!("rule vector {}", fixture[0]))?;
+        ensure!(job_ids.insert(observation.job.id), "reused frozen job ID");
     }
+    let raw = fixtures(true)?;
+    ensure!(
+        raw.len() == conflicts.len(),
+        "missing or extra raw conflicts"
+    );
+    for (observation, [id, target, project, package, _, effective]) in conflicts.iter().zip(raw) {
+        let (repo, arch) = target_pair(target)?;
+        let mut reads = vec![format!("/source/{id}/probe/_meta")];
+        if package == "-" {
+            reads.push(format!("/source/{id}/_meta"));
+        }
+        ensure!(
+            observation.id == id
+                && observation.repository == repo
+                && observation.arch == arch
+                && observation.reads == reads
+                && xml_flags(&observation.project_xml, "project")? == flags(project)?
+                && xml_flags(&observation.package_xml, "package")? == flags(package)?,
+            "incorrect raw duplicate input or target for {id}"
+        );
+        osc_effective(&observation.osc, &resolve_fixture(effective)?)
+            .with_context(|| format!("raw conflict {id}"))?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify(root: &Path, _matrix: &Matrix) -> Result<()> {
+    let evidence: Evidence = read_json(root, "contract.json")?;
+    verify_vectors(&evidence.vectors, &evidence.raw_conflicts)?;
     ensure!(
         evidence.reader != evidence.maintainer
             && !evidence.reader.is_empty()
@@ -810,19 +1076,7 @@ pub(super) fn verify(root: &Path, _matrix: &Matrix) -> Result<()> {
     {
         verify_edit(edit, root, &evidence.maintainer, &evidence.reader)
             .with_context(|| format!("{root} metadata edits"))?;
-        migration.before_xml.ok()?;
-        migration.after_xml.ok()?;
-        ensure!(
-            migration.before_xml.tag()? == migration.after_xml.tag()?
-                && migration.before_xml.body == migration.after_xml.body
-                && migration.before_pg == migration.after_pg
-                && !migration.before_pg.is_empty(),
-            "migration changed old {root} XML, ETag, or stored rules"
-        );
-        ensure!(
-            xml_flags(&migration.before_xml.body, root)? == json!(migration.before_pg),
-            "migration control does not contain matching existing {root} rules"
-        );
+        verify_migration(migration, root)?;
     }
     verify_combo(&evidence.combo)?;
     verify_browser(&evidence.browser)?;
@@ -839,6 +1093,220 @@ pub(super) fn verify(root: &Path, _matrix: &Matrix) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reply(body: &str, tag: &str) -> Value {
+        json!({"status":200,"etag":format!("\"{tag}\""),"body":body})
+    }
+
+    fn metadata(element: &str, codes: &str, tag: &str) -> Result<Value> {
+        use std::fmt::Write as _;
+        let root = element
+            .split_ascii_whitespace()
+            .next()
+            .context("XML root")?;
+        let mut xml = format!("<{element}>");
+        if codes != "-" {
+            xml.push_str("<check>");
+            for code in codes.split(',') {
+                let (state, repo, arch) = rule(code)?;
+                write!(xml, "<{state}")?;
+                if let Some(repo) = repo {
+                    write!(xml, " repository='{repo}'")?;
+                }
+                if let Some(arch) = arch {
+                    write!(xml, " arch='{arch}'")?;
+                }
+                xml.push_str("/>");
+            }
+            xml.push_str("</check>");
+        }
+        write!(xml, "</{root}>")?;
+        let flags = flags(codes)?;
+        let rows = flags
+            .as_array()
+            .context("fixture flags")?
+            .iter()
+            .enumerate()
+            .map(|(position, rule)| json!({"position":position,"rule":rule}))
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "xml":reply(&xml, tag),
+            "flags":reply(&json!({"flags":flags}).to_string(),tag),
+            "pg":rows
+        }))
+    }
+
+    fn displays(code: &str) -> (String, String) {
+        let (state, label) = if code.as_bytes()[1] == b'e' {
+            ("enable", "Enabled")
+        } else {
+            ("disable", "Disabled")
+        };
+        let (cli_source, ui_source) = match code.as_bytes()[0] {
+            b'p' => ("project", "Project"),
+            b'k' => ("package", "Package"),
+            _ => ("default", "Default"),
+        };
+        let (cli_scope, ui_scope) = match code.as_bytes()[2] {
+            b'r' => ("repo=zeta", "Repository zeta"),
+            b'a' => ("arch=x86_64", "Architecture x86_64"),
+            b't' => ("repo=zeta arch=x86_64", "zeta / x86_64"),
+            _ => ("global", "All"),
+        };
+        let ui_reason = if ui_source == "Default" {
+            ui_source.to_owned()
+        } else {
+            format!("{ui_source} · {ui_scope}")
+        };
+        (
+            format!("effective: {state} ({cli_source}, {cli_scope})\n"),
+            format!("Final: {label} ({ui_reason})"),
+        )
+    }
+
+    fn vector_record(
+        [
+            id,
+            target,
+            project_rules,
+            package_rules,
+            project_policy,
+            package_policy,
+        ]: [&str; 6],
+        job: usize,
+    ) -> Result<Value> {
+        let (repo, arch) = target_pair(target)?;
+        let name = format!("QA-Check-test-vector-{id}");
+        let kind = if id.starts_with("maintenance-") {
+            " kind='maintenance'"
+        } else {
+            ""
+        };
+        let package = format!("package project='{name}' name='probe'");
+        let before_removal = if id == "package-remove-project-fallback" {
+            metadata(&package, "eg", "before")?
+        } else {
+            Value::Null
+        };
+        let mut baseline = json!({"version":"tag","targets":[
+            {"repository":"zeta","arch":"x86_64"},
+            {"repository":"alpha","arch":"aarch64"}
+        ]});
+        let cell = &mut baseline["targets"][usize::from(target == "a/y")];
+        cell["check"] = resolve_fixture(project_policy)?;
+        cell["debuginfo"] =
+            json!({"state":"enable","source":"config","repository":null,"arch":null});
+        let (stdout, package_final) = displays(package_policy);
+        let (_, project_final) = displays(project_policy);
+        let digest = format!("{job:032x}");
+        let bit = u8::from(package_policy.as_bytes()[1] == b'e');
+        Ok(json!({
+            "id":id, "project_name":name, "package_name":"probe", "repository":repo, "arch":arch,
+            "project":metadata(&format!("project name='{name}'{kind}"),project_rules,"project")?,
+            "package":metadata(&package,package_rules,"package")?,
+            "before_removal":before_removal,
+            "baseline":reply(&baseline.to_string(),"baseline"),
+            "osc":{"status":0,"stdout":stdout},
+            "head":reply(&format!("<directory rev='1' srcmd5='{digest}'><entry name='probe.spec'/></directory>"),"head"),
+            "job_floor":job - 1,
+            "job":{"id":job,"project":name,"package":"probe","repository":repo,"arch":arch,
+                "rev":"1","srcmd5":digest,
+                "buildinfo":format!("<buildinfo project='{name}' package='probe' repository='{repo}'><arch>{arch}</arch><rev>1</rev><srcmd5>{digest}</srcmd5><file>probe.spec</file><check>{bit}</check></buildinfo>")},
+            "browser":{"id":id,"repository":repo,"arch":arch,
+                "project":{"path":format!("/repositories/{name}#flags"),"effective":project_final},
+                "package":{"path":format!("/package/flags/{name}/probe"),"effective":package_final}}
+        }))
+    }
+
+    #[test]
+    fn complete_vector_replay_rejects_stale_jobs_and_wrong_policy_or_provenance() -> Result<()> {
+        let mut vectors = fixtures(false)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, fixture)| vector_record(fixture, i + 1))
+            .collect::<Result<Vec<_>>>()?;
+        let mut raw = fixtures(true)?
+            .into_iter()
+            .map(|[id, target, project, package, _, effective]| {
+                let (repo, arch) = target_pair(target)?;
+                let mut reads = vec![format!("/source/{id}/probe/_meta")];
+                if package == "-" {
+                    reads.push(format!("/source/{id}/_meta"));
+                }
+                Ok(json!({
+                    "id":id,"repository":repo,"arch":arch,"reads":reads,
+                    "project_xml":metadata("project",project,"raw")?["xml"]["body"],
+                    "package_xml":metadata("package",package,"raw")?["xml"]["body"],
+                    "osc":{"status":0,"stdout":displays(effective).0}
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let conflicts: Vec<RawConflict> = serde_json::from_value(json!(raw))?;
+        let mut observations: Vec<Vector> = serde_json::from_value(json!(vectors))?;
+        verify_vectors(&observations, &conflicts)?;
+
+        let package_override = observations
+            .iter()
+            .position(|vector| vector.id == "package-global-enable")
+            .context("package-global-enable fixture")?;
+        let miss = observations
+            .iter()
+            .position(|vector| vector.id == "one-repo-miss")
+            .context("one-repo-miss fixture")?;
+        let vector = &mut vectors[package_override];
+        let buildinfo = vector["job"]["buildinfo"].as_str().context("buildinfo")?;
+        let wrong_bit = buildinfo.replace("<check>1</check>", "<check>0</check>");
+        for (pointer, wrong, expected_error) in [
+            ("/job/id", vector["job_floor"].clone(), "fresh frozen job"),
+            ("/job/buildinfo", json!(wrong_bit), "frozen buildinfo check"),
+            ("/job/rev", json!("2"), "committed probe source revision"),
+            (
+                "/browser/package/effective",
+                json!("Final: Enabled (Project · All)"),
+                "browser route",
+            ),
+        ] {
+            let exact = vector.pointer_mut(pointer).context("mutation target")?;
+            let saved = std::mem::replace(exact, wrong);
+            observations[package_override] = serde_json::from_value(vector.clone())?;
+            let error =
+                verify_vectors(&observations, &conflicts).expect_err("accepted mismatched witness");
+            assert!(format!("{error:#}").contains(expected_error));
+            *vector.pointer_mut(pointer).context("mutation target")? = saved;
+        }
+        observations[package_override] = serde_json::from_value(vector.clone())?;
+        observations[miss].browser.arch = "x86_64".to_owned();
+        assert!(verify_vectors(&observations, &conflicts).is_err());
+        observations[miss] = serde_json::from_value(vectors[miss].clone())?;
+
+        raw[1]["project_xml"] = raw[0]["project_xml"].clone();
+        let wrong_order = serde_json::from_value::<Vec<RawConflict>>(json!(raw))?;
+        assert!(verify_vectors(&observations, &wrong_order).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_replay_requires_xml_kind_order_and_preserved_positions() -> Result<()> {
+        let debug = "<debuginfo><disable arch='x86_64'/><enable/></debuginfo>";
+        let useforbuild = "<useforbuild><enable repository='zeta'/></useforbuild>";
+        let xml = reply(&format!("<project>{debug}{useforbuild}</project>"), "same");
+        let rows = json!([
+            {"position":1,"rule":{"kind":"debuginfo","state":"disable","repository":null,"arch":"x86_64"}},
+            {"position":2,"rule":{"kind":"debuginfo","state":"enable","repository":null,"arch":null}},
+            {"position":0,"rule":{"kind":"useforbuild","state":"enable","repository":"zeta","arch":null}}
+        ]);
+        let mut evidence =
+            json!({"before_xml":xml,"after_xml":xml,"before_pg":rows,"after_pg":rows});
+        verify_migration(&serde_json::from_value(evidence.clone())?, "project")?;
+        evidence["after_pg"][0]["position"] = json!(2);
+        assert!(verify_migration(&serde_json::from_value(evidence.clone())?, "project").is_err());
+        evidence["after_pg"] = rows;
+        let wrong = reply(&format!("<project>{useforbuild}{debug}</project>"), "same");
+        evidence["before_xml"] = wrong.clone();
+        evidence["after_xml"] = wrong;
+        assert!(verify_migration(&serde_json::from_value(evidence)?, "project").is_err());
+        Ok(())
+    }
 
     #[test]
     fn xml_preserves_rule_scope_order_and_rejects_unknown_attributes() -> Result<()> {

@@ -35,8 +35,10 @@ cargo run --locked -p obsr-compat-qa -- e2e check live --lab "$LAB" --out "$RUN"
 cargo run --locked -p obsr-compat-qa -- e2e check replay --input "$RUN"
 ```
 
-`LAB` holds a reviewed, executable `collector` and `matrix.json`. `RUN` must
-not already exist. The matrix has `schema_version: 1`, `obsr_revision` and
+`LAB` holds `matrix.json`, `browser-config.json`, and the reviewed
+`schedule-lab` and `builds-lab` executables that connect to the disposable
+services. `RUN` must not already exist. The matrix has `schema_version: 1`,
+`obsr_revision` and
 `upgraded_from` (distinct full Git commits), and a `builds` array. Each row has
 `format`, `version`, `arch`, `backend`, `mode`, `wave`, and `cache`:
 
@@ -51,20 +53,23 @@ not already exist. The matrix has `schema_version: 1`, `obsr_revision` and
   cannot discover an omitted deployment. A cell identifier joins those seven
   values in order with `--`.
 
-The runner invokes `collector SLICE ABSOLUTE_RUN_DIR` once each for `contract`,
-`schedule`, and `builds`, with `OBSR_QA_CHECK_MATRIX` pointing to the archived
-matrix and `OBSR_QA_CHECK_FIXTURES` pointing to the suite's fixture directory.
-Provisioning, authentication, log export and backend control are the lab
-adapter's responsibility. Use the step and capture contracts for
+The runner invokes the checked-in `contract-run.py`, `schedule-run.py`, and
+`builds-run.py` once each with `ABSOLUTE_RUN_DIR`, from `LAB`.
+`OBSR_QA_CHECK_LAB` points to the lab, `OBSR_QA_CHECK_MATRIX` points to the
+archived matrix, and `OBSR_QA_CHECK_FIXTURES` points to the fixture directory.
+The drivers own the scenario sequence and evidence assembly; provisioning,
+authentication, and deployment-specific observation/control remain with the
+lab adapters. See the inputs and capture contracts for
 [metadata/clients](check/contract.md), [scheduling/upgrade](check/schedule.md),
 and [builds](check/builds.md). Pin the candidate server, worker, UI and Rust
 `osc`, the pre-RFC reader/worker, image/base digests, and the native BitBake
 reference. Collect from fresh isolated projects and pools and retain each
 run/attempt identifier. No upstream `osc` support for `<check>` is assumed.
 
-Live collection is bounded by `--timeout` seconds per slice. The runner
-suppresses collector output; record private diagnostics and set cleanup
-traps in the adapter. Stop workers and remove test instances, projects, DB
+Live collection is bounded by `--timeout` seconds per slice. Command output
+is kept out of the evidence archive. A failing driver leaves a log in a
+private subdirectory of `LAB`; remove it after triage. Use cleanup traps in
+the adapters. Stop workers and remove test instances, projects, DB
 snapshots and temporary isolation roots when done; never use destructive
 cleanup against a reused environment. Store credentials, browser sessions
 and unredacted logs privately. Export only reviewed evidence and use restrictive

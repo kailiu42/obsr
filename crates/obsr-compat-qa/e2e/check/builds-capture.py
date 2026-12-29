@@ -25,26 +25,38 @@ def describe(path):
     return {"name": path.name, "bytes": size, "sha256": digest.hexdigest()}
 
 
+def capture(path, id, boundary, end=None):
+    file = describe(path)
+    if end is not None and end != file["bytes"]:
+        raise ValueError(f"captured log length does not match observed EOF: {path}")
+    return {
+        "id": id,
+        "first_byte": 0,
+        "end_byte": file["bytes"],
+        "boundary": boundary,
+        "file": file,
+    }
+
+
+def run_process(id, output, command, **kwargs):
+    if not command:
+        raise ValueError("missing observed command")
+    with output.open("xb") as log:
+        result = subprocess.run(
+            command, stdout=log, stderr=subprocess.STDOUT, check=False, **kwargs
+        )
+    return {
+        "exit_code": result.returncode,
+        "command": command,
+        "log": capture(output, id, "process_eof"),
+    }
+
+
 def process(args):
     command = args.command
     if command and command[0] == "--":
         command = command[1:]
-    if not command:
-        raise ValueError("missing observed command")
-    with args.output.open("xb") as log:
-        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
-    file = describe(args.output)
-    return {
-        "exit_code": result.returncode,
-        "command": command,
-        "log": {
-            "id": args.id,
-            "first_byte": 0,
-            "end_byte": file["bytes"],
-            "boundary": "process_eof",
-            "file": file,
-        },
-    }
+    return run_process(args.id, args.output, command)
 
 
 def tar_member(stream, name):
@@ -59,19 +71,19 @@ def tar_member(stream, name):
     raise ValueError(f"missing archive member: {name}")
 
 
-def package(args):
-    path = args.package.resolve()
+def extract_package(format, package_path, output):
+    path = package_path.resolve()
     probe = "usr/bin/obsr-check-probe"
-    if args.format == "debian" or args.format == "yocto":
-        name = "opt/obsr-check-a/ptest/run-ptest" if args.format == "yocto" else probe
+    if format in ("debian", "yocto"):
+        name = "opt/obsr-check-a/ptest/run-ptest" if format == "yocto" else probe
         tar = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(path)])
         payload = tar_member(io.BytesIO(tar), name)
-    elif args.format == "rpm":
+    elif format == "rpm":
         cpio = subprocess.check_output(["rpm2cpio", str(path)])
         payload = subprocess.check_output(
             ["cpio", "--quiet", "-i", "--to-stdout", "./" + probe, probe], input=cpio
         )
-    elif args.format == "arch":
+    elif format == "arch":
         members = subprocess.check_output(["bsdtar", "-tf", str(path)], text=True)
         name = next((name for name in members.splitlines()
                      if name.removeprefix("./") == probe), None)
@@ -83,9 +95,13 @@ def package(args):
             payload = tar_member(stream, probe)
     if not payload or len(payload) > 4096:
         raise ValueError("missing fixture payload or unexpected payload length")
-    with args.output.open("xb") as target:
+    with output.open("xb") as target:
         target.write(payload)
-    return {"file": describe(args.package), "payload": describe(args.output)}
+    return {"file": describe(package_path), "payload": describe(output)}
+
+
+def package(args):
+    return extract_package(args.format, args.package, args.output)
 
 
 def main():

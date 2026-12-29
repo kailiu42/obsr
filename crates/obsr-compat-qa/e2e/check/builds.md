@@ -1,13 +1,76 @@
-# RFC-0009 build evidence (`collector builds`)
+# RFC-0009 build evidence
 
-The reviewed lab collector receives `builds` and the absolute run directory.
-Read the exact deployment cells from `$OBSR_QA_CHECK_MATRIX`; fixture and
-capture helpers are under `$OBSR_QA_CHECK_FIXTURES`. Do not record a
-pass for an unavailable worker, toolchain, target or fixture. Provisioning,
-build requests, sstate service and scheduler watermarks are lab-specific. The
-checked-in recipes and verifier do not establish that a lab has run.
+The live runner invokes `python3 builds-run.py RUN_DIRECTORY`. The script
+reads `$OBSR_QA_CHECK_MATRIX`, materializes the fixtures, executes the attempts
+below, and assembles the evidence consumed by replay. It runs local `osc` and
+native BitBake directly. For deployment controls and observations it calls
+`$OBSR_QA_CHECK_LAB/builds-lab`. The workflow and replay tests do not establish
+that a lab has run.
 
-For each cell, write `builds/<cell-id>/evidence.json`, where `<cell-id>` joins
+## Disposable lab interface
+
+The executable `builds-lab ACTION` reads one JSON object from stdin and
+writes one JSON object to stdout (logs to stderr). Exit nonzero if a
+primitive cannot complete. Requests include `cell` (unchanged matrix row),
+`cell_id` and `scratch` (private absolute cell directory). After `provision`,
+requests also include `target` (the returned object, unchanged). Return `{}`
+for successful actions with no result. Save unique regular capture files
+readable by the driver; keep credentials out of argv, target fields and
+evidence bytes. Install the host package readers listed below.
+
+| Action | Additional request | Result and effect |
+|---|---|---|
+| `provision` | — | Allocate an isolated target; return `project`, `repository`, and measured `tool_version` (ordinary) or `bitbake_version` (Yocto). Pin arch, backend and scheduler mode. Ordinary Debian uses effective job budget 2 with no optional Debian tool fields. |
+| `release` | — | Tear down target resources without removing files in `scratch`. |
+| `install-dependency` | `source` | Build and publish that dependency fixture as a separate package ready for target dependency resolution. |
+| `set-postcheck` | `fatal` | Arm/disarm a QA-only injection of the fatal RPM `Postcheck` rule at the typed native `BuildSpec` launcher boundary, scoped to this target. Neither worker nor `osc` carries such a rule from project settings. The instrumented lab must support the tested isolation backend; do not bypass runtime validation or claim ordinary project configuration enables it. |
+| `stage-source` | `source`, `corrupt_source_digest` | Stage this source snapshot for the probe package and any local checkout. With corruption requested, fault the actual input manifest or transfer, not the recipe file. Local `osc` pins the checkout bytes itself; inject after pinning and before native input integrity verification, not by just changing the checkout. |
+| `set-check` | `enabled` (ordinary) or `disabled` (Yocto logical package names) | Write scoped policy. For Yocto replace the disabled set, letting normal policy processing expand variants; return the change `event` when a write occurs. |
+| `submit` | Ordinary: none. Yocto: `workspace`, `targets`, `ignore_sstate` | Request one server job with the supplied target/force parameters; return `{"id": "<actual job ID>"}`. |
+| `collect-job` | `id` | Wait for terminal state and fetch the correlated observation described below. |
+| `prepare-local` | `id` | Return `osc` (pinned executable), `cwd` (checkout), optional `env` and `global_args` (e.g. config path). Set up observation without invalidating cached build metadata, changing policy, or contacting the blocked API. The driver supplies `build --backend BACKEND --clean`, target, recipe and flags. |
+| `collect-local` | `id` | Return the raw local observation described below. Read the metadata actually consumed and only output produced by this process. |
+| `local-settings` | — | Return `meta` and `local_settings` as absolute paths to actual remote `_meta` and local policy settings/checkout state captures. Do not include build output caches as policy settings. |
+| `set-local-api` | `available` | Disconnect/reconnect the checkout's endpoint without deleting its metadata or packages. Local process tracking and capture must still be available. |
+| `prepare-buildspec` | `source`, `id` (ordinary enabled-pass) | Return `seed`, the raw input directory for the separate [configured Debian trial](debian-configured.md). |
+| `stage-yocto` | `layer`, `fragment` (basename under `conf/`) | Publish the layer, activate its scenario config; do not enable native `[noexec]` controls. |
+| `fresh-yocto-workspace` | `runtime` (`worker` or `native`), `layer`, `fragment`, `baseline` | Return a workspace handle (JSON object) selecting an empty private execution workspace/TMPDIR and a separate cache namespace. Establish any requested scheduler baseline first; it is not the measured attempt. |
+| `clear-sstate` | `workspace` | Clear both local and reachable mirror execution sstate for this workspace. |
+| `restore-sstate-seed` | `workspace`, `runtime`, `layer`, `fragment`, `scenario`, `config` (native postread file path or `null`) | Populate the trial's cache namespace with real compatible sstate archives from a known-good seed. Do not restore a TMPDIR. Keep worker/native, failed QA, forced and successful trial caches separate. |
+| `prepare-bitbake` | `id`, `workspace` | Return `bitbake` (pinned executable), `cwd` and optional `env` for the native run. Load the layer and workspace/cache settings; the driver checks `--version` against the worker and supplies the scenario postread file and target. |
+| `collect-runqueue` | `id`, `workspace` | Return the native run's raw queue observation. |
+| `snapshot` | — | Read current scheduler/publication state in the toggle snapshot shape below. |
+| `wait-evaluation` | `event` | Wait for policy consumption, quick evaluation and full evaluation to reach this event; return `consumed_event`, `quick_event`, `full_event`. |
+
+The driver sets `OBSR_QA_CHECK_ATTEMPT_ID` in the child process environment
+for observation correlation. `collect-local` and `collect-job` return `id`,
+`arch`, `backend` (`null` before local execution), `inputs`, `artifacts`
+(arrays of absolute file paths), and `buildinfo` (absolute XML path or
+`null`). Capture the actual consumed inputs, not only what was staged.
+Unconsumed inputs and unpublished artifacts are empty. Yocto inputs
+include the layer/scenario snapshot; artifacts include actual receipt files
+and the same run's A `-ptest` package. For a server job also return `outcome`
+(from terminal state) and `log` with `id`, `path`, `first_byte` and the
+authoritative `end_byte`. For offline `osc`, return `offline_lock` (absolute
+path to the actual consumed `OSCNATIVE` lock) and `buildinfo: null`. The
+driver keeps the lock and projects its decoded check value and dependencies
+onto the selected target's buildinfo evidence. This projection is not an
+XML response from the disabled API.
+
+Yocto jobs also return `frozen` and `receipt` (absolute paths to correlated
+assignment and receipt JSON; `receipt` may be `null`), `queue` (object or
+`null`), and `unit_logs` (unit ID to terminal log in the same shape as `log`).
+The raw queue object returned by `collect-job` or `collect-runqueue` contains
+`id`, `tasks` and `sstate_responses`. Task observations retain `key`,
+`logical`, `deps`, `taskhash`, `unihash` and `result` as described below,
+with `log` in place of `output` (complete file/offset observation or `null`).
+Each cache response contains `unit`, `task` (without `_setscene`), `unihash`,
+`request`, `response` and an `archive` boolean distinguishing archive traffic
+from metadata. The driver joins successful archive responses to actual
+completed setscene tasks. Identify native noexec and OBSR policy skip from
+their actual disposition, not absence of logs.
+
+The driver writes `builds/<cell-id>/evidence.json`, where `<cell-id>` joins
 `format`, `version`, `arch`, `backend`, `mode`, `wave`, `cache` with `--`.
 Use a separate `<case>` subdirectory for each attempt, `native/` underneath
 each native comparison case, and `toggle/` for Yocto quiet-window snapshots.
@@ -50,9 +113,9 @@ observed worker or local runtime target (backend `null` on pre-execution CLI
 rejection). `outcome` is `succeeded`, `failed`, or `rejected`, from the
 terminal job or observed process, not from the verifier's expectations.
 `inputs` is a list of descriptors for the actual fixture snapshot.
-`artifacts` is a list of artifact objects. `buildinfo` is the frozen job XML,
-the consumed online local XML or the buildinfo from the actual offline lock
-as a file descriptor; use `null` when inapplicable. `command` is actual argv
+`artifacts` is a list of artifact objects. `buildinfo` describes the frozen job
+XML, consumed online local XML, or XML projected from the decoded offline
+lock; use `null` when inapplicable. `command` is actual argv
 for local `osc build`, or `null` for a server job.
 
 ## Ordinary formats
@@ -92,10 +155,10 @@ check; do not construct a failure from package signing or an unavailable
 dependency. Seed the RPM test dependency built with the `testdep` variant;
 the probe requires it via the unchanged default RPM conditional and executes
 it during `%build`. Only in the `bad-postcheck` case seed the package made by
-`bad-postcheck-package` and configure a fatal postcheck. Set the Debian job
-budget to 2 and explicitly configure `noopt`, `terse`, and the profiles
-`stage1 pkg.obsr.probe` in the tested runtime; verify values printed by the
-actual rules. Enable ordinary `check` in native package tool configuration
+`bad-postcheck-package` and configure a fatal postcheck. The separate
+[configured Debian trial](debian-configured.md) checks injected parallel
+budget, `noopt`, `terse` and profiles `stage1 pkg.obsr.probe` at the typed
+builder boundary. Enable ordinary `check` in native package tool configuration
 where the tool's defaults require it, including ordinary Alpine in non-root
 mode. Use real target packages and runtime output for both server and local.
 

@@ -21,15 +21,15 @@ const CACHES: [&str; 2] = ["cold", "warm"];
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// Run the reviewed collector against an isolated lab and validate its captures.
+    /// Run the QA workflows against an isolated lab and validate their captures.
     Live {
         /// Fresh output directory; never reused.
         #[arg(long)]
         out: PathBuf,
-        /// Lab directory containing matrix.json and an executable collector.
+        /// Lab directory containing matrix.json, browser configuration and lab adapters.
         #[arg(long)]
         lab: PathBuf,
-        /// Limit in seconds per collector slice.
+        /// Limit in seconds per workflow slice.
         #[arg(long, default_value_t = 14400, value_parser = clap::value_parser!(u32).range(1..=86400))]
         timeout: u32,
     },
@@ -216,12 +216,34 @@ pub(super) async fn execute(command: Command, root: &Path) -> Result<ExitCode> {
             let lab = lab.canonicalize().context("open isolated lab directory")?;
             let matrix: Matrix = read_json(&lab, "matrix.json")?;
             matrix.validate()?;
-            let collector = lab.join("collector");
-            ensure!(
-                collector.is_file(),
-                "UNVERIFIED: no reviewed collector at {}",
-                collector.display()
-            );
+            for (name, executable) in [
+                ("browser-config.json", false),
+                ("schedule-lab", true),
+                ("builds-lab", true),
+            ] {
+                let path = lab.join(name);
+                ensure!(
+                    path.is_file(),
+                    "UNVERIFIED: missing lab input {}",
+                    path.display()
+                );
+                #[cfg(unix)]
+                if executable {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    ensure!(
+                        path.metadata()?.permissions().mode() & 0o111 != 0,
+                        "UNVERIFIED: lab adapter is not executable: {}",
+                        path.display()
+                    );
+                }
+                #[cfg(not(unix))]
+                let _ = executable;
+            }
+            let fixtures = root.canonicalize()?.join("e2e/check");
+            for (name, _) in SLICES {
+                let driver = fixtures.join(format!("{name}-run.py"));
+                ensure!(driver.is_file(), "missing QA workflow {}", driver.display());
+            }
             let mut dir = fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -232,7 +254,7 @@ pub(super) async fn execute(command: Command, root: &Path) -> Result<ExitCode> {
                 .context("create fresh check evidence directory")?;
             let archive = out.canonicalize()?;
             fs::copy(lab.join("matrix.json"), archive.join("matrix.json"))?;
-            (archive, Some((lab, collector, timeout)))
+            (archive, Some((lab, fixtures, timeout)))
         }
     };
     let matrix: Matrix = read_json(&archive, "matrix.json")?;
@@ -245,33 +267,38 @@ pub(super) async fn execute(command: Command, root: &Path) -> Result<ExitCode> {
     );
     let mut success = true;
     for (name, verify) in SLICES {
-        if let Some((lab, collector, timeout)) = &live {
+        if let Some((lab, fixtures, timeout)) = &live {
+            let diagnostics = tempfile::Builder::new()
+                .prefix(&format!("check-{name}-"))
+                .tempdir_in(lab)?;
+            let log = File::create(diagnostics.path().join("driver.log"))?;
             let result = tokio::process::Command::new("timeout")
                 .arg("--kill-after=10s")
                 .arg(timeout.to_string())
-                .arg(collector)
-                .arg(name)
+                .arg("python3")
+                .arg(fixtures.join(format!("{name}-run.py")))
                 .arg(&archive)
                 .current_dir(lab)
+                .env("OBSR_QA_CHECK_LAB", lab)
                 .env("OBSR_QA_CHECK_MATRIX", archive.join("matrix.json"))
-                .env(
-                    "OBSR_QA_CHECK_FIXTURES",
-                    root.canonicalize()?.join("e2e/check"),
-                )
+                .env("OBSR_QA_CHECK_FIXTURES", fixtures)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(Stdio::from(log.try_clone()?))
+                .stderr(Stdio::from(log))
                 .status()
                 .await;
             match result {
                 Ok(status) if status.success() => (),
                 Ok(status) => {
-                    eprintln!("{name}: UNVERIFIED (collector exited with {status})");
+                    eprintln!(
+                        "{name}: UNVERIFIED (workflow exited with {status}); private log: {}",
+                        diagnostics.keep().join("driver.log").display()
+                    );
                     success = false;
                     continue;
                 }
                 Err(error) => {
-                    eprintln!("{name}: UNVERIFIED (cannot launch collector: {error})");
+                    eprintln!("{name}: UNVERIFIED (cannot launch workflow: {error})");
                     success = false;
                     continue;
                 }

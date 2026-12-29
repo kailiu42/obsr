@@ -24,6 +24,114 @@ worker capability tokens, credentials, storage URLs with credentials or private
 BitBake configuration. Use a fixture whose XML/Yocto task fields are safe to
 export or redact secrets consistently without editing the policy or identifiers.
 
+### Driver and lab adapter
+
+The compatibility command runs the checked-in `schedule-run.py` in the lab
+directory. To collect only this slice, use the same invocation from that
+directory (use absolute paths for `RUN` and `CHECK_FIXTURES`):
+
+```sh
+export OBSR_QA_CHECK_LAB="$PWD"
+export OBSR_QA_CHECK_MATRIX="$RUN/matrix.json"
+export OBSR_QA_CHECK_FIXTURES="$CHECK_FIXTURES"
+# Supply OBSR_QA_SCHEDULE_TOKEN through the lab's secret environment.
+python3 "$OBSR_QA_CHECK_FIXTURES/schedule-run.py" "$RUN"
+```
+
+`RUN` is an existing private directory without `schedule.json`.
+`OBSR_QA_SCHEDULE_TIMEOUT` is a positive per-operation deadline in seconds
+(default 180); the compatibility command also has an overall slice deadline.
+The driver sends a bearer token directly to the isolated API, never to a
+redirect target. `OBSR_QA_SCHEDULE_PSQL` defaults to `psql`; if DB routing
+needs a wrapper, it must accept the same arguments and SQL on stdin, select
+the cell's current **read-only** connection using `-v cell=ID`, and print
+only the single JSON result. Plain `psql` is suitable if its connection
+remains bound to the active isolated cell throughout rollover.
+
+Supply an executable `$OBSR_QA_CHECK_LAB/schedule-lab`. The driver calls
+`schedule-lab OP` once per primitive with a JSON object on stdin containing
+`cell` (canonical matrix cell ID), `case` (scenario), and the keys below.
+Return a single JSON object on stdout; put diagnostics on stderr. Exit
+nonzero on failure or an unmet deadline. Commands with no result fields can
+return `{}`. The adapter operates the real lab and returns observations, not
+a completed report. Retain cell-wide traces across case labels and service
+restarts. Allow another operation while an HTTP request or guard is held.
+
+**Platform operations** (`mutate`, input `action`):
+
+| Action | Input beyond `action` | Operation/result |
+| --- | --- | --- |
+| `deploy_previous` | `revision`, `matrix_cell` | Boot the pinned previous release with writes closed, isolate traffic and bind DB routing. |
+| `install_fixture` | `materializer` | Run `sh MATERIALIZER FORMAT NEW_DEST`. Install the marked passing sources, configure the actual provider edge and pinned runner, and return `project`, `repository`, `package`, `dependency_project`, `consumer_layer` (null for ordinary). For Yocto use a logical package that is also a rebuildable unit in the installed plan. |
+| `block_dispatch`, `allow_dispatch` | — | Hold/release new leases for the consumer repository/arch only. Leave the scheduler, an in-flight build, and dependency jobs able to progress. |
+| `migrate_forward` | `revision` | Run the candidate migration while retaining the old job, prior reader compatibility and the closed check-write gate. |
+| `roll_service` | `service`, `revision` | Roll `readers` (including capability-aware dispatch) or `consumers_clients` at the pinned revision. Observe completion separately. |
+| `set_check_writes` | `enabled` | Change the real API write gate only. Do not change compatible reader versions or migrate down. |
+| `connect_worker` | `identity`, `recipe_check` | Connect `legacy` using the previous executable or `candidate` using the new executable. Set the requested capability without dropping baseline protocol support; return the actual new `session`. |
+| `disconnect_worker`, `disconnect_all_workers` | `session` for one | Withdraw that session or all consumer sessions without rewriting the job, attempt or history. |
+| `expire_lease` | `job_id`, `lease_id` | Expire that lease through the real recovery path; the driver waits for durable requeue. |
+| `scan` | — | Issue a target non-rebuilding scan after the Yocto package write; return the committed outbox `cursor`. |
+| `wake_full_evaluation` | `cursor`, `epoch` | Wake the real full path after quick completion in the same epoch. |
+| `change_input` | `role` = `source` or `dependency` | Commit actual new input bytes and return the causal outbox `cursor`. |
+| `close_cell` | — | Release guards and shut down the cell, retaining private evidence. |
+
+`access` returns `api`, a bare isolated `http` or `https` origin. HTTP
+writes and rebuilds carry an `X-OBSR-QA-Trace` ticket to correlate with the
+real server trace. `files` returns already downloaded or captured files in
+private scratch, not paths exported in the report:
+
+| `view` | Other inputs | Result |
+| --- | --- | --- |
+| `published` | `snapshot` | `artifacts` and `served`, maps of artifact/metadata names to files downloaded for that published pointer. |
+| `inputs` | — | `source` and `dependency`, maps of names to concrete installed input files, excluding volatile or private config. |
+| `build_meta` | `group`, `package_name`, `srcmd5`, `meta_md5` | `path` for external metadata when the durable row has no inline content. |
+| `check_log` | `job_id`, `attempt` | `path` for that assignment's completed native check-phase log. Only the exact marker line is exported. |
+
+**Guards**: `arm` takes `point` and returns `gate`; `release` takes `gate`.
+`execution_after_start` additionally takes `job_id` and pauses the real
+executor after Start, before it can finish. `enqueue_before_policy` pauses
+the open enqueue transaction before policy reads and conflicting locks;
+`enqueue_after_policy` holds it after its actual read and before commit.
+`write_before_mutation` pauses the metadata transaction once begun, before
+it locks or changes policy, so the enqueue can reach its snapshot.
+`evaluation_before_mixed_inputs` parks consumer-target evaluation while
+permitting both real input events to be consumed and the concrete inputs to
+settle. Do not park the consumer transaction itself for a mixed case.
+
+**Observations** (`wait`, input `point`): wait for the named transition or
+return its retained observation if it already occurred. Match the request
+keys against the actual trace subject. A `cursor` is a JSON `[tx_id, id]`
+pair. IDs and stamps are positive JSON integers. `stamp` samples the same
+monotone observation sequence after the driver's synchronous reads.
+
+| Point | Input beyond `point` | Result |
+| --- | --- | --- |
+| `stamp` | — | `observed` |
+| `paused` | `gate` | Guard reached; no result fields. |
+| `write_committed` | `ticket` | `began`, `committed`, `tx_id` of the HTTP write. |
+| `rebuild_committed` | `ticket` | Committed rebuild event `cursor`. |
+| `event_consumed` | `cursor` | `observed` (event visibility), `consumer`, `cursor_before`, `cursor_after`, `consumed` (ack). |
+| `evaluation` | `cursor`, `branch`, `epoch` only for the full pass | `started`, `completed`, `repository_id`, `epoch`, `branch`, `trace`. |
+| `legacy_enqueued` | `cursor` | Prior release's actual `job_id` for the rebuild, without the new policy snapshot probe. |
+| `enqueue_committed` | `cursors` | Consumer `job_id`, `tx_id`, `began`, `policy_read`, `committed`; for mixed input, correlate both events. |
+| `write_commit_or_lock` | `ticket`, `enqueue_gate` | `outcome` = `committed` or `blocked`. If blocked include `observed`, `blocked_write_tx_id`, `blocking_enqueue_tx_id`, `writer_pid`, `enqueue_pid`, `trace` for the real waiter. The driver also checks `pg_blocking_pids`. |
+| `input_installed` | `role`, `cursor` | Concrete input available to the target; no result fields. |
+| `job_state` | `job_id`, `state` | Current durable state reached; no result fields. The driver re-reads the row. |
+| `assignment` | `job_id`, `lease_id` | `job_id`, `attempt`, `lease_id`, `session`, and `buildinfo` or `schema`, `disabled` from the actual wire capture. |
+| `task_closure` | `job_id`, `plan_id` | `units` in the retained task's execution closure, not the current plan's root list. |
+| `published` | optional `job_id` | `status` from the successful target and completed publication. If given a job, wait for its own result, not a prior pointer. |
+| `cancellation_records` | — | `records`, stable chronological cancellation observations for this target since cell setup, including `job_id` for each. |
+| `legacy_release` | — | `legacy_reader_revision`, `legacy_worker_revision`: running artifacts' full source revision pins, matching matrix `upgraded_from`. |
+| `deployment` | `stage`; also `session` for `readers_and_capability_ready`, or `job_id`, `after` for `preserved` | `observed`, `record` proving stage completion with that session or job. |
+| `worker_ready` | `session` | `worker`, negotiated `revision`, `capabilities`, `ready`. |
+| `dispatch_decision` | `session`, `job_id` | `job_id`, `decision`, `offered_lease` (null if refused), `dispatch_receipt` for the exact evaluated job and session. |
+| `reader_versions` | — | `components`, a name-to-version map of the active compatible readers. |
+
+Correlate traces with real commits, build/plan identities and worker sessions,
+not request order. If a probe cannot observe an operation, fail the cell.
+
+### Fixture and capture requirements
+
 For each cell keep an ordinary **single, unflavored** consumer package and a
 separate dependency project feeding exactly that consumer, or a Yocto
 composition with two distinct source layers (consumer and dependency), pinned
@@ -163,7 +271,8 @@ Additionally run `commit_before_snapshot` and `commit_after_snapshot` for each
 scope/direction; trigger these with one targeted explicit rebuild and no
 source/dependency changes. Delay the actual enqueue before reading policy in
 the first scenario; let the policy write commit before releasing that read.
-For the second, begin the write but stop it before commit. Let the enqueue
+For the second, begin the write but stop it before taking locks that would
+prevent the enqueue from reaching its policy read. Let the enqueue
 read policy, hold the enqueue after the read and allow the write to proceed.
 If the scheduler holds a conflicting lock, record `write_lock_wait` with
 the blocked writer and blocking enqueue transaction IDs and the actual
@@ -193,8 +302,9 @@ migration but before enabling writes, claim a retained old assignment with
 old XML/task_spec (no `check` element/field), and capture the old engine
 running the fixture's `OBSR_QA_CHECK_LEGACY_EXECUTED` line in its real recipe
 check phase. Capture the project XML with no `check` container. Preserve the
-actual old executable versions with those observations. Record completion of
-`migrated`, `readers_and_capability_ready`, `consumers_and_clients_ready`, and
+actual previous reader and worker revision pins with those observations.
+Record completion of `migrated`, `readers_and_capability_ready` (with a real
+capable Ready session), `consumers_and_clients_ready`, and
 `writes_opened` from live deployment status/feature configuration. Do not
 allow an old parser to handle an already-written new enum.
 
@@ -217,11 +327,11 @@ for the disabled job itself.
 Before closing the gate capture both explicit disabled global rules, frozen
 job, migration head and the version pins of compatible readers. Stop writes
 and attempt real enable writes at both scopes with otherwise valid
-permissions and fresh conditional headers. Require the actual HTTP 409
-`check_writes_disabled`. Drain eligible work or leave only compatible workers
-able to run it; record completion. Re-read both raw XML documents and the
-frozen data from the **same job ID**, using the compatible readers and the
-same migration head. Do not issue a down migration, delete flags, rewrite a
+permissions and fresh conditional headers. Require the actual HTTP 409 and
+OBS XML `<status code="check_writes_disabled">`. Drain eligible work or leave
+only compatible workers able to run it; record completion. Re-read both raw
+XML documents and the frozen data from the **same job ID**, using the same
+compatible readers and migration head. Do not issue a down migration, delete flags, rewrite a
 job policy or switch to an incompatible writer as a rollback action.
 
 ### Malformed Yocto tasks (`malformed`)
@@ -258,7 +368,7 @@ psql -X -q -A -t --set=ON_ERROR_STOP=1 \
 
 Use the read-only lab connection from the current deployment. This exports
 raw target DB observations; it does not open writes, create controls, observe
-scheduler completion, fetch artifacts, or replace the lab adapter that drives
-the tests, redacts sensitive fields and writes `schedule.json`. Keep that raw
+scheduler completion, fetch artifacts, or replace the lab adapter and checked-in
+driver that collect the observations and write `schedule.json`. Keep that raw
 file private. Missing stage, deadline, lane, trace, or a mismatched observation
 is a failure, not a waived run. Replay alone never authorizes rollout.

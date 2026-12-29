@@ -182,9 +182,55 @@ export async function capture(config) {
   }
 }
 
+async function captureVectors(config, targets) {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      baseURL: config.base_url,
+      storageState: config.storage_state,
+    });
+    page.setDefaultTimeout(15_000);
+    const observed = [];
+    for (const { id, project_name, package_name, repository, arch } of targets) {
+      const target = view(page, `${repository} / ${arch}`).final;
+      const read = async (route) => {
+        const response = await page.goto(route);
+        if (!response?.ok()) throw new Error(`failed browser navigation for ${id}`);
+        await expect(target).toHaveText(/^Final: (Enabled|Disabled) \(/);
+        const url = new URL(page.url());
+        return {
+          path: decodeURIComponent(url.pathname) + url.hash,
+          effective: await target.innerText(),
+        };
+      };
+      observed.push({
+        id,
+        repository,
+        arch,
+        project: await read(projectRoute(project_name)),
+        package: await read(packageRoute(project_name, package_name)),
+      });
+    }
+    return observed;
+  } finally {
+    await browser.close();
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [configFile, ...extra] = process.argv.slice(2);
-  if (!configFile || extra.length) throw new Error("usage: node browser.mjs LAB_BROWSER_CONFIG.json");
+  const [configFile, mode, ...extra] = process.argv.slice(2);
+  if (!configFile || extra.length || (mode !== undefined && mode !== "vectors")) {
+    throw new Error("usage: node browser.mjs LAB_BROWSER_CONFIG.json [vectors < TARGETS.json]");
+  }
   const config = JSON.parse(await readFile(configFile, "utf8"));
-  console.log(JSON.stringify(await capture(config)));
+  let result;
+  if (mode === "vectors") {
+    process.stdin.setEncoding("utf8");
+    let input = "";
+    for await (const chunk of process.stdin) input += chunk;
+    result = await captureVectors(config, JSON.parse(input));
+  } else {
+    result = await capture(config);
+  }
+  console.log(JSON.stringify(result));
 }

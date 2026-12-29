@@ -104,14 +104,38 @@ fn duplicate_cells_cannot_replace_missing_cells() -> Result<()> {
 }
 
 #[test]
-fn live_refuses_to_claim_evidence_without_a_lab_collector() -> Result<()> {
+fn live_refuses_to_claim_evidence_without_lab_inputs() -> Result<()> {
     let lab = tempfile::tempdir()?;
     let output = lab.path().join("output");
     save(lab.path(), &matrix())?;
+    fs::write(lab.path().join("collector"), "#!/bin/sh\nexit 0\n")?;
     let result = cli("live", &[&output, lab.path()])?;
     assert!(!result.status.success());
-    assert!(String::from_utf8(result.stderr)?.contains("UNVERIFIED: no reviewed collector"));
+    let stderr = String::from_utf8(result.stderr)?;
+    assert!(stderr.contains("UNVERIFIED: missing lab input"));
+    assert!(stderr.contains("browser-config.json"));
     assert!(!output.exists(), "preflight must not create an archive");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn live_does_not_start_if_a_lab_adapter_cannot_execute() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let lab = tempfile::tempdir()?;
+    let output = lab.path().join("output");
+    save(lab.path(), &matrix())?;
+    fs::write(lab.path().join("browser-config.json"), "{}")?;
+    let adapter = lab.path().join("schedule-lab");
+    fs::write(&adapter, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o600))?;
+    let result = cli("live", &[&output, lab.path()])?;
+    assert!(!result.status.success());
+    let stderr = String::from_utf8(result.stderr)?;
+    assert!(stderr.contains("lab adapter is not executable"));
+    assert!(stderr.contains("schedule-lab"));
+    assert!(!output.exists());
     Ok(())
 }
 

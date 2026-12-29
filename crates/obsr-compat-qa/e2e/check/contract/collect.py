@@ -2,11 +2,16 @@
 """Live disposable-lab contract driver; replay assertions are in contract.rs."""
 
 import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import ssl
 import subprocess
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,6 +19,7 @@ from xml.etree import ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 BUILD = {"kind": "build", "state": "disable", "repository": "zeta", "arch": None}
+TARGETS = {"z/x": ("zeta", "x86_64"), "a/y": ("alpha", "aarch64")}
 SCOPES = {
     "g": (None, None),
     "r": ("zeta", None),
@@ -49,6 +55,15 @@ def section(document, kind, flags):
         ET.SubElement(block, flag["state"], {
             key: flag[key] for key in ("repository", "arch") if flag[key] is not None
         })
+
+
+def cases():
+    for line in (HERE / "rules.txt").read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if fields and not fields[0].startswith("#"):
+            raw = fields[0] == "@raw"
+            name, target, project, package, _, _ = fields[1:] if raw else fields
+            yield raw, name, target, project, package
 
 
 def xml(document):
@@ -107,18 +122,20 @@ class Lab:
             return dict(status=response.code, body=data.decode("utf-8"),
                         etag=response.headers.get("ETag"), content_type=content_type)
 
-    def source(self, method, path, body=None, match=None):
+    def source(self, method, path, body=None, match=None, *, content_type="application/xml"):
         headers = {"Authorization": f"Bearer {self.token}"}
         if body is not None:
-            headers["Content-Type"] = "application/xml"
+            headers["Content-Type"] = content_type
         if match is not None:
             headers["If-Match"] = match
         return self.request(self.api, method, path, headers, None if body is None else body.encode())
 
-    def pg(self, sql, project, package=None):
+    def pg(self, sql, project, package=None, **variables):
+        variables.update(project=project, package=package or "")
         result = subprocess.run(
-            [self.psql, "-XAtq", "-v", "ON_ERROR_STOP=1", "-v", f"project={project}",
-             "-v", f"package={package or ''}"], input="BEGIN READ ONLY;\n" + sql + "\nCOMMIT;\n",
+            [self.psql, "-XAtq", "-v", "ON_ERROR_STOP=1",
+             *(arg for k, v in variables.items() for arg in ("-v", f"{k}={v}"))],
+            input="BEGIN READ ONLY;\n" + sql + "\nCOMMIT;\n",
             text=True, check=True, stdout=subprocess.PIPE, timeout=30,
         )
         return json.loads(result.stdout)
@@ -126,8 +143,9 @@ class Lab:
     def metadata_pg(self, project, package=None):
         return self.pg("""
 SELECT coalesce(json_agg(json_build_object(
-    'kind', f.kind, 'state', f.state, 'repository', f.repository, 'arch', f.arch)
-    ORDER BY array_position(ARRAY['build','publish','useforbuild','debuginfo','check']::text[], f.kind),
+    'position', f.position, 'rule', json_build_object(
+        'kind', f.kind, 'state', f.state, 'repository', f.repository, 'arch', f.arch))
+    ORDER BY array_position(ARRAY['build','publish','debuginfo','useforbuild','check']::text[], f.kind),
     f.position), '[]'::json)
 FROM flags AS f JOIN projects AS p ON p.id = f.project_id
 LEFT JOIN packages AS k ON k.id = f.package_id
@@ -135,6 +153,25 @@ WHERE p.name = :'project' AND p.deleted_at IS NULL
  AND ((:'package' = '' AND f.package_id IS NULL) OR (k.name = :'package' AND k.deleted_at IS NULL))
  AND f.kind IN ('build','publish','useforbuild','debuginfo','check');
 """, project, package)
+
+    def job_floor(self):
+        return self.pg("SELECT coalesce(max(id), 0) FROM build_jobs;", "")
+
+    def frozen_job(self, case):
+        return self.pg("""
+SELECT coalesce((SELECT json_build_object(
+    'id', j.id, 'project', p.name, 'package', j.package_name,
+    'repository', r.name, 'arch', j.arch, 'rev', j.rev, 'srcmd5', j.srcmd5,
+    'buildinfo', j.buildinfo)
+FROM build_jobs j JOIN repositories r ON j.repository_id = r.id
+JOIN projects p ON r.project_id = p.id
+WHERE p.name = :'project' AND p.deleted_at IS NULL AND r.name = :'repository'
+  AND j.arch = :'arch' AND j.package_name = :'package'
+  AND j.id > :'floor'::bigint AND (j.rev, j.srcmd5) = (:'rev', :'srcmd5')
+ORDER BY j.id LIMIT 1), 'null'::json);
+""", case["project_name"], case["package_name"], repository=case["repository"],
+                       arch=case["arch"], floor=case["job_floor"], rev=case["revision"],
+                       srcmd5=case["srcmd5"])
 
     def named(self, project, package=None):
         source = f"/source/{encode(project)}"
@@ -236,8 +273,8 @@ def ok(reply):
     return reply
 
 
-def command(exe, *argv):
-    result = subprocess.run([exe, *argv], text=True, capture_output=True, timeout=35)
+def command(exe, *argv, env=None):
+    result = subprocess.run([exe, *argv], text=True, capture_output=True, timeout=35, env=env)
     return dict(status=result.returncode, stdout=result.stdout)
 
 
@@ -248,26 +285,125 @@ def osc(*argv):
 
 def vectors(lab, actor):
     output = []
-    for line in (HERE / "rules.txt").read_text(encoding="utf-8").splitlines():
-        if not line.strip() or line.startswith("#"):
+    navigation = []
+    for raw, name, target, project_rules, package_rules in cases():
+        if raw:
             continue
-        name, target, project_rules, package_rules, _, _ = line.split()
         maintenance = name.startswith("maintenance-")
-        project = lab.prefix + ("-maintenance" if maintenance else "-vectors")
+        project = f"{lab.prefix}-vector-{name}"
         args = (project, "probe")
-        repo, arch = {"z/x": ("zeta", "x86_64"), "a/y": ("alpha", "aarch64")}[target]
+        repo, arch = TARGETS[target]
         lab.scope_fixture(project, None, rules(project_rules), actor.name,
                           kind="maintenance" if maintenance else None)
-        lab.scope_fixture(*args, rules(package_rules), actor.name)
-        if maintenance:
-            ok(lab.source("PUT", f"/source/{encode(project)}/_config",
-                          "Type: spec\nBuildFlags: debuginfo\n"))
+        before_removal = None
+        if name == "package-remove-project-fallback":
+            lab.scope_fixture(*args, rules("eg"), actor.name)
+            before_removal = lab.snapshot(actor, *args)
+            _, package_web = lab.named(*args)
+            ok(actor.put(package_web + "/flags", {"flags": []},
+                         before_removal["flags"]["etag"], schema="2"))
+        else:
+            lab.scope_fixture(*args, rules(package_rules), actor.name)
         _, project_web = lab.named(project)
-        output.append(dict(id=name, project=lab.snapshot(actor, project),
+        config = "Type: spec\n" + ("BuildFlags: debuginfo\n" if maintenance else "")
+        ok(lab.source("PUT", f"/source/{encode(project)}/_config", config, content_type="text/plain"))
+        source = f"/source/{encode(project)}/{encode(args[1])}"
+        floor = lab.job_floor()
+        spec = (f"# contract vector {name}\nName: probe\nVersion: 1\nRelease: 1\n"
+                "Summary: Check flag scheduler probe\nLicense: MIT\n"
+                "%description\nProbe\n%check\ntrue\n%files\n")
+        ok(lab.source("PUT", source + "/probe.spec", spec, content_type="application/octet-stream"))
+        head = ok(lab.source("GET", source + "?rev=latest"))
+        revision = ET.fromstring(head["body"]).attrib
+        identities = dict(id=name, project_name=project, package_name=args[1], repository=repo, arch=arch)
+        navigation.append(identities)
+        output.append(dict(**identities, job_floor=floor, head=head, revision=revision["rev"],
+                           srcmd5=revision["srcmd5"], project=lab.snapshot(actor, project),
                            package=lab.snapshot(actor, *args),
                            baseline=ok(actor.get(project_web + "/flag-baseline")),
-                           osc=osc("flag", "check", *args, "--repo", repo, "--arch", arch)))
+                           before_removal=before_removal))
+
+    deadline = time.monotonic() + 120
+    for case in output:
+        while (job := lab.frozen_job(case)) is None:
+            if time.monotonic() >= deadline:
+                raise ValueError(f"missing fresh frozen job for vector {case['id']}")
+            time.sleep(1)
+        case["job"] = job
+    config, = requirements("BROWSER_CONFIG")
+    browser = subprocess.run(
+        ["node", HERE.parent / "browser.mjs", config, "vectors"],
+        input=json.dumps(navigation), text=True, check=True, stdout=subprocess.PIPE, timeout=900,
+    )
+    for case, view in zip(output, json.loads(browser.stdout), strict=True):
+        case.update(browser=view,
+                    osc=osc("flag", "check", case["project_name"], case["package_name"],
+                            "--repo", case["repository"], "--arch", case["arch"]))
     return output
+
+
+def raw_conflicts():
+    """Serve deliberately unpersistable XML to the real osc evaluator, on loopback."""
+    documents = {}
+    targets = []
+    reads = []
+    for raw, name, target, project, package in cases():
+        if not raw:
+            continue
+        targets.append((name, TARGETS[target]))
+        for root, path, codes in (
+            ("project", f"/source/{name}/_meta", project),
+            ("package", f"/source/{name}/probe/_meta", package),
+        ):
+            attrs = {"name": name} if root == "project" else {"name": "probe", "project": name}
+            doc = ET.Element(root, attrs)
+            section(doc, "check", rules(codes))
+            documents[path] = xml(doc).encode()
+
+    class RawMeta(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = documents.get(self.path)
+            if body is None:
+                self.send_error(404)
+                return
+            reads.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    exe, = requirements("OSC")
+    osc_path = shutil.which(exe)
+    if osc_path is None:
+        raise FileNotFoundError("configured Rust osc is not executable")
+    osc_path = Path(osc_path).resolve()
+    with HTTPServer(("127.0.0.1", 0), RawMeta) as server, TemporaryDirectory() as scratch:
+        loop = Thread(target=server.serve_forever, daemon=True)
+        loop.start()
+        try:
+            api = f"http://127.0.0.1:{server.server_port}"
+            config = Path(scratch) / "oscrc"
+            config.write_text(f"[general]\napiurl={api}\n[{api}]\nallow_http=1\n"
+                              "oidc_token_store=file\n", encoding="utf-8")
+            env = {"HOME": scratch, "XDG_STATE_HOME": scratch, "PATH": os.defpath}
+            results = []
+            for name, (repo, arch) in targets:
+                reads.clear()
+                resolved = command(osc_path, "--config", str(config), "--apiurl", api, "flag", "check",
+                                   name, "probe", "--repo", repo, "--arch", arch, env=env)
+                results.append(dict(
+                    id=name, repository=repo, arch=arch, reads=list(reads), osc=resolved,
+                    project_xml=documents[f"/source/{name}/_meta"].decode(),
+                    package_xml=documents[f"/source/{name}/probe/_meta"].decode(),
+                ))
+            return results
+        finally:
+            server.shutdown()
+            loop.join()
 
 
 def edit(lab, actor, editor, reader, package, openapi):
@@ -306,12 +442,12 @@ def edit(lab, actor, editor, reader, package, openapi):
         doc = ET.fromstring(current["xml"]["body"])
         doc.remove(doc.find("check"))
         doc.find("title").text = "must not commit"
-        section(doc, "check", rules("dg,eg" if reverse else "eg,dg"))
+        section(doc, "check", rules("dt,et" if reverse else "et,dt"))
         return rejected(lab.source("PUT", source, xml(doc), tag))
 
     invalid_xml = duplicate(False)
     reverse_duplicate_xml = duplicate(True)
-    invalid_json = rejected(actor.put(flags_path, {"flags": [*rules("eg,dg")]}, tag, schema="2"))
+    invalid_json = rejected(actor.put(flags_path, {"flags": rules("et,dt")}, tag, schema="2"))
     unauthorized = rejected(reader.put(flags_path, old_selected, tag, schema="2"))
     csrf = rejected(actor.put(flags_path, old_selected, tag, schema="2", csrf=False))
     legacy = rejected(actor.put(flags_path, old_selected, tag, schema=old_client.schema))
@@ -364,8 +500,9 @@ def composition(lab, actor):
     def comp_snapshot(project):
         source, web = paths(project)
         pg = lab.pg("""
-SELECT coalesce(json_agg(json_build_object('kind','check','state',f.state,
-    'repository',f.repository,'arch',f.arch) ORDER BY f.position),'[]')
+SELECT coalesce(json_agg(json_build_object('position', f.position, 'rule',
+    json_build_object('kind','check','state',f.state,'repository',f.repository,'arch',f.arch))
+    ORDER BY f.position),'[]')
 FROM yocto_package_check_rules f JOIN projects p ON p.id=f.project_id
 WHERE p.name=:'project' AND p.deleted_at IS NULL AND f.package_name=:'package';
 """, project, package)
@@ -458,6 +595,17 @@ def migration(lab):
     return observations
 
 
+def prepare_migration(lab):
+    project = lab.prefix + "-migration"
+    for package in (None, "probe"):
+        path, doc = lab.prepare(project, package)
+        ET.SubElement(doc, "title").text = f"Existing {package or 'project'} metadata"
+        # Deliberately submit kinds out of render order; positions are DB evidence.
+        section(doc, "useforbuild", rules("er" if package is None else "da"))
+        section(doc, "debuginfo", rules("da,eg" if package is None else "eg,dt"))
+        ok(lab.source("PUT", path, xml(doc)))
+
+
 def migration_versions(lab):
     return lab.pg("""
 SELECT coalesce(json_agg(version ORDER BY version), '[]') FROM _sqlx_migrations WHERE success;
@@ -472,7 +620,7 @@ def main():
     lab = Lab()
     openapi, = requirements("OPENAPI")
     if args.phase == "before-migration":
-        # Existing project/package must be populated before this capture.
+        prepare_migration(lab)
         save(args.out, dict(migration=migration(lab), versions=migration_versions(lab),
                             openapi=load(Path(openapi)), mcp=catalogs(lab)))
         return
@@ -486,6 +634,7 @@ def main():
         raise ValueError("need three independently authenticated accounts")
     save(args.out / "contract.json", dict(
         maintainer=actor.name, reader=reader.name, vectors=vectors(lab, actor),
+        raw_conflicts=raw_conflicts(),
         edits=[edit(lab, actor, editor, reader, package, schemas) for package in (None, "probe")],
         migration=[dict(before_xml=old["xml"], after_xml=new["xml"], before_pg=old["pg"],
                         after_pg=new["pg"]) for old, new in zip(previous["migration"], after, strict=True)],

@@ -272,6 +272,8 @@ struct Inputs {
 #[serde(deny_unknown_fields)]
 struct Upgrade {
     stages: Vec<Stage>,
+    legacy_reader_revision: String,
+    legacy_worker_revision: String,
     old_job: JobSample,
     old_meta: String,
     old_test_log: String,
@@ -408,12 +410,13 @@ pub(super) fn verify(root: &Path, matrix: &Matrix) -> Result<()> {
     );
     for cell in matrix.builds.iter().filter(|c| c.mode == "server") {
         let id = cell.id();
-        verify_cell(cell, &report.cells[&id]).with_context(|| format!("schedule cell {id}"))?;
+        verify_cell(cell, &report.cells[&id], &matrix.upgraded_from)
+            .with_context(|| format!("schedule cell {id}"))?;
     }
     verify_malformed(&report.malformed)
 }
 
-fn verify_cell(cell: &BuildCell, record: &Cell) -> Result<()> {
+fn verify_cell(cell: &BuildCell, record: &Cell, upgraded_from: &str) -> Result<()> {
     let target = &record.target;
     let repository_id = record
         .zero
@@ -479,7 +482,7 @@ fn verify_cell(cell: &BuildCell, record: &Cell) -> Result<()> {
         triggers.len() == 2 * 2 * 6,
         "missing source/dependency/mixed/manual or enqueue-order cases"
     );
-    verify_upgrade(&evidence, &record.upgrade)
+    verify_upgrade(&evidence, &record.upgrade, upgraded_from)
 }
 
 fn verify_zero<'a>(evidence: &mut Evidence<'a>, steps: &'a [Zero]) -> Result<()> {
@@ -1081,7 +1084,12 @@ fn before_history_preserved(before: &StableState, after: &StableState) -> bool {
         .all(|(job, hash)| after.history.get(job) == Some(hash))
 }
 
-fn verify_upgrade(evidence: &Evidence<'_>, upgrade: &Upgrade) -> Result<()> {
+fn verify_upgrade(evidence: &Evidence<'_>, upgrade: &Upgrade, upgraded_from: &str) -> Result<()> {
+    ensure!(
+        upgrade.legacy_reader_revision == upgraded_from
+            && upgrade.legacy_worker_revision == upgraded_from,
+        "legacy reader and worker must run the pinned previous revision"
+    );
     let stages = &upgrade.stages;
     use UpgradeStep::{
         CompatibleWorkersOnly, ConsumersAndClientsReady, Migrated, Preserved,
@@ -1186,8 +1194,11 @@ fn verify_upgrade(evidence: &Evidence<'_>, upgrade: &Upgrade) -> Result<()> {
     ensure!(
         [legacy, first, lost, restored]
             .into_iter()
-            .all(|candidate| candidate.job_id == queued.row.id)
-            && legacy.offered_lease.is_none()
+            .all(|candidate| candidate.job_id == queued.row.id),
+        "dispatcher evaluated a different job than the retained rollback job"
+    );
+    ensure!(
+        legacy.offered_lease.is_none()
             && lost.offered_lease.is_none()
             && first.offered_lease == running.row.lease_id
             && restored.offered_lease == resumed.row.lease_id
@@ -1210,7 +1221,7 @@ fn verify_upgrade(evidence: &Evidence<'_>, upgrade: &Upgrade) -> Result<()> {
         ensure!(
             blocked.insert(write.scope)
                 && write.observed > stages[4].observed
-                && write.observed < stages[6].observed
+                && write.observed < stages[5].observed
                 && write.status == 409
                 && write.error == "check_writes_disabled"
                 && global_rule(&write.requested_xml, write.scope, yocto)? == Some(true),
@@ -1321,6 +1332,379 @@ fn verify_malformed(cases: &[Malformed]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const PREVIOUS: &str = "0123456789012345678901234567890123456789";
+
+    fn schedule_fixture(yocto: bool) -> (BuildCell, Value) {
+        let format = if yocto { "yocto" } else { "rpm" };
+        let cell = BuildCell {
+            format: format.into(),
+            version: "fixture".into(),
+            arch: "x86_64".into(),
+            backend: "kvm".into(),
+            mode: "server".into(),
+            wave: if yocto { "batch" } else { "none" }.into(),
+            cache: "none".into(),
+        };
+        let target = json!({
+            "project": "QA:Consumer", "repository": "standard", "package": "consumer",
+            "dependency_project": "QA:Dependency", "consumer_layer": yocto.then_some("QA:Layer")
+        });
+        let hash = "a".repeat(64);
+        let snapshot = |observed, job: Option<u64>| {
+            let mut state = json!({
+                "repository_id": 42, "status": "succeeded", "jobs": [1],
+                "history": {"1": hash}, "cancellations": [], "output_events": [[1, 1]],
+                "artifacts": {"consumer-output": hash}, "build_meta_sha256": hash,
+                "scheduling_sha256": hash,
+                "publication": {"generation": 1, "records_sha256": hash, "served_sha256": hash},
+                "yocto": yocto.then(|| json!({
+                    "plan_id": 13, "generation": 1, "plan_sha256": hash,
+                    "successful_signatures": {"consumer": hash, "dependency": hash}
+                }))
+            });
+            if let Some(id) = job {
+                state["jobs"] = json!([1, id]);
+                state["history"][id.to_string().as_str()] = json!(hash);
+                state["output_events"] = json!([[1, 1], [id, 1]]);
+                state["publication"]["generation"] = json!(2);
+            }
+            json!({"observed": observed, "state": state})
+        };
+        let rules = |scope, enabled| {
+            let flag = if enabled { "enable" } else { "disable" };
+            if yocto && scope == "package" {
+                format!("<check><{flag}/></check>")
+            } else {
+                format!("<{scope}><title>Fixture</title><check><{flag}/></check></{scope}>")
+            }
+        };
+        let event = |kind, tx: u64, observed: u64, payload: Value| {
+            let group = if kind == "layer.synced" {
+                "yocto:v2"
+            } else {
+                "v1"
+            };
+            json!({
+                "kind": kind, "version": 1, "cursor": [tx, 1], "observed": observed,
+                "consumed": observed + 1, "consumer": format!("scheduler:x86_64:{group}"),
+                "cursor_before": [tx - 1, 1], "cursor_after": [tx, 1], "payload": payload
+            })
+        };
+        let write = |scope, enabled: bool, base: u64| {
+            let (kind, payload) = match (scope, yocto) {
+                ("project", _) => (
+                    "project.changed",
+                    json!({
+                        "project": "QA:Consumer", "change": "meta"
+                    }),
+                ),
+                (_, false) => (
+                    "source.changed",
+                    json!({
+                        "project": "QA:Consumer", "package": "consumer", "change": "meta"
+                    }),
+                ),
+                (_, true) => (
+                    "repo.scan",
+                    json!({
+                        "project": "QA:Consumer", "repository": "standard", "arch": "x86_64"
+                    }),
+                ),
+            };
+            let pass = |branch, started| {
+                json!({
+                    "branch": branch, "started": started, "completed": started + 1,
+                    "repository_id": 42, "epoch": 6, "trace": format!("{base}/{branch}")
+                })
+            };
+            json!({
+                "scope": scope, "enabled": enabled, "begin": base + 2,
+                "committed": base + 10, "write_tx_id": base + 10,
+                "rules_before": rules(scope, !enabled), "rules_after": rules(scope, enabled),
+                "event": event(kind, base + if kind == "repo.scan" { 11 } else { 10 },
+                               base + 11, payload),
+                "quick": pass(if yocto { "retained_plan" } else { "quick" }, base + 13),
+                "full": pass(if yocto { "full_reconcile" } else { "full" }, base + 15)
+            })
+        };
+        let sample = |id: u64,
+                      observed: u64,
+                      scope: &str,
+                      enabled: bool,
+                      legacy: bool,
+                      attempt: u64,
+                      lease: Option<u64>,
+                      worker: Option<&str>| {
+            let (frozen, policy) = if yocto {
+                let mut task_spec = json!({"version": 1, "plan_id": 13});
+                let disabled = if enabled {
+                    vec![]
+                } else if scope == "project" {
+                    vec!["consumer", "dependency"]
+                } else {
+                    vec!["consumer"]
+                };
+                let schema = if disabled.is_empty() { 1 } else { 2 };
+                if schema == 2 {
+                    task_spec["check_disabled_units"] = json!(disabled);
+                }
+                (
+                    json!({"kind": "yocto", "schema": schema, "disabled": disabled,
+                        "task_spec": task_spec, "closure": ["consumer", "dependency"]}),
+                    json!({"kind": "yocto", "schema": schema, "disabled": disabled}),
+                )
+            } else {
+                let check = if legacy {
+                    ""
+                } else if enabled {
+                    "<check>1</check>"
+                } else {
+                    "<check>0</check>"
+                };
+                let policy = json!({
+                    "kind": "ordinary",
+                    "buildinfo": format!(
+                        "<buildinfo project=\"QA:Consumer\" repository=\"standard\" \
+                         package=\"consumer\"><arch>x86_64</arch>{check}</buildinfo>"
+                    )
+                });
+                (policy.clone(), policy)
+            };
+            let building = worker.is_some();
+            json!({
+                "observed": observed, "row": {
+                    "id": id, "attempt": attempt, "state": if building { "building" } else { "scheduled" },
+                    "worker": worker, "lease_id": lease, "cancel_requested": false, "frozen": frozen
+                },
+                "assignment": building.then(|| json!({
+                    "job_id": id, "attempt": attempt, "lease_id": lease, "policy": policy
+                }))
+            })
+        };
+        let mut zero = Vec::new();
+        let mut held = Vec::new();
+        let mut triggers = Vec::new();
+        let mut base = 100;
+        for (scope, enabled) in [
+            ("project", false),
+            ("project", true),
+            ("package", false),
+            ("package", true),
+        ] {
+            zero.push(json!({
+                "before": snapshot(base + 1, None), "after": snapshot(base + 30, None),
+                "write": write(scope, enabled, base)
+            }));
+            for state in ["queued", "running", "retry"] {
+                base += 100;
+                let observed = |stamp, attempt, lease, worker| {
+                    sample(
+                        base,
+                        base + stamp,
+                        scope,
+                        !enabled,
+                        false,
+                        attempt,
+                        lease,
+                        worker,
+                    )
+                };
+                let current = match state {
+                    "running" => (1, Some(base + 1), Some("candidate")),
+                    "retry" => (1, None, None),
+                    _ => (0, None, None),
+                };
+                let attempt = if state == "retry" { 2 } else { 1 };
+                let first = (state == "retry").then(|| {
+                    sample(
+                        base,
+                        base - 1,
+                        scope,
+                        !enabled,
+                        false,
+                        1,
+                        Some(base + 1),
+                        Some("candidate"),
+                    )
+                });
+                held.push(json!({
+                    "state": state, "write": write(scope, enabled, base),
+                    "before": observed(1, current.0, current.1, current.2),
+                    "after": observed(18, current.0, current.1, current.2),
+                    "first_attempt": first,
+                    "execution": observed(19, attempt, Some(base + attempt), Some("candidate"))
+                }));
+            }
+            for trigger in [
+                "source",
+                "dependency",
+                "mixed",
+                "manual",
+                "commit_before_snapshot",
+                "commit_after_snapshot",
+            ] {
+                base += 100;
+                let src = matches!(trigger, "source" | "mixed");
+                let dep = matches!(trigger, "dependency" | "mixed");
+                let mut events = Vec::new();
+                for (offset, changed, project) in [
+                    (18, src, if yocto { "QA:Layer" } else { "QA:Consumer" }),
+                    (20, dep, "QA:Dependency"),
+                ] {
+                    if changed {
+                        let (kind, payload) = if yocto {
+                            (
+                                "layer.synced",
+                                json!({"project": project, "commit_sha": PREVIOUS,
+                                                    "snapshot_id": base + offset}),
+                            )
+                        } else {
+                            (
+                                "source.changed",
+                                json!({"project": project, "change": "commit",
+                                                      "package": "consumer"}),
+                            )
+                        };
+                        events.push(event(kind, base + offset, base + offset, payload));
+                    }
+                }
+                let early = trigger == "commit_before_snapshot";
+                let late = trigger == "commit_after_snapshot";
+                if !src && !dep {
+                    let offset = if early || late { 3 } else { 18 };
+                    events.push(event("repo.rebuild", base + offset, base + offset, json!({
+                        "project": "QA:Consumer", "package": "consumer", "repository": "standard",
+                        "arch": "x86_64"
+                    })));
+                }
+                let policy = enabled != late;
+                let locked = late && scope == "project";
+                let scheduled = sample(base, base + 24, scope, policy, false, 0, None, None);
+                triggers.push(json!({
+                    "trigger": trigger, "write": write(scope, enabled, base), "events": events,
+                    "baseline": snapshot(base + 1, None), "after": snapshot(base + 30, Some(base)),
+                    "inputs_before": {"source_sha256": hash, "dependency_sha256": hash},
+                    "inputs_after": {
+                        "source_sha256": if src { "b".repeat(64) } else { hash.clone() },
+                        "dependency_sha256": if dep { "c".repeat(64) } else { hash.clone() }
+                    },
+                    "enqueue": {
+                        "tx_id": base + 2,
+                        "began": base + if early || late { 5 } else { 21 },
+                        "policy_read": base + if late { 6 } else { 22 },
+                        "committed": base + if locked { 9 } else { 24 }, "row": scheduled["row"]
+                    },
+                    "execution": sample(base, base + 27, scope, policy, false, 1, Some(base + 1),
+                                        Some("candidate")),
+                    "write_lock_wait": locked.then(|| json!({
+                        "observed": base + 7, "blocked_write_tx_id": base + 10,
+                        "blocking_enqueue_tx_id": base + 2, "database_record": "lock/record"
+                    }))
+                }));
+            }
+            base += 100;
+        }
+        let job = base;
+        let candidate = |worker, ready: u64, capable, lease| {
+            let mut capabilities = if yocto {
+                vec!["yocto".into()]
+            } else {
+                Vec::new()
+            };
+            if capable {
+                capabilities.push(format!("recipe-check-v1:{format}"));
+            }
+            json!({
+                "worker": worker, "session": format!("session/{ready}"), "revision": 3,
+                "capabilities": capabilities, "ready": base + ready, "decision": base + ready + 1,
+                "job_id": job, "offered_lease": lease, "dispatch_receipt": format!("dispatch/{ready}")
+            })
+        };
+        let rollout_sample = |stamp, attempt, lease, worker| {
+            sample(
+                job,
+                base + stamp,
+                "project",
+                false,
+                false,
+                attempt,
+                lease,
+                worker,
+            )
+        };
+        let resumed = rollout_sample(24, 2, Some(21), Some("candidate"));
+        let preserved = |observed| {
+            json!({
+                "observed": observed, "state": {
+                    "migration_head": "20261229000300", "compatible_readers": {"api": "candidate"},
+                    "project_xml": rules("project", false), "package_xml": rules("package", false),
+                    "job_id": job, "frozen": resumed["row"]["frozen"]
+                }
+            })
+        };
+        let stages: Vec<_> = [
+            ("migrated", 1), ("readers_and_capability_ready", 3),
+            ("consumers_and_clients_ready", 4), ("writes_opened", 5),
+            ("writes_stopped", base + 26), ("compatible_workers_only", base + 30),
+            ("preserved", base + 32),
+        ].into_iter().map(|(step, observed)| {
+            json!({"step": step, "observed": observed, "record": format!("deployment/{step}")})
+        }).collect();
+        let blocked: Vec<_> = ["project", "package"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, scope)| {
+                json!({"scope": scope, "observed": base + 27 + i as u64, "status": 409,
+                   "error": "check_writes_disabled", "requested_xml": rules(scope, true)})
+            })
+            .collect();
+        (
+            cell,
+            json!({
+                "target": target, "zero": zero, "held": held, "triggers": triggers,
+                "upgrade": {
+                    "stages": stages, "legacy_reader_revision": PREVIOUS, "legacy_worker_revision": PREVIOUS,
+                    "old_job": sample(1, 2, "project", true, true, 1, Some(1), Some("legacy")),
+                    "old_meta": "<project><title>Fixture</title></project>",
+                    "old_test_log": "OBSR_QA_CHECK_LEGACY_EXECUTED",
+                    "legacy": candidate("legacy", 7, false, None),
+                    "first_capable": candidate("candidate", 11, true, Some(20)),
+                    "capability_lost": candidate("candidate", 16, false, None),
+                    "capability_restored": candidate("candidate", 21, true, Some(21)),
+                    "initially_queued": rollout_sample(9, 0, None, None),
+                    "initially_running": rollout_sample(13, 1, Some(20), Some("candidate")),
+                    "waiting": rollout_sample(18, 1, None, None), "resumed": resumed,
+                    "before_rollback": preserved(base + 25), "after_rollback": preserved(base + 31),
+                    "blocked_writes": blocked
+                }
+            }),
+        )
+    }
+
+    #[test]
+    fn ordinary_and_yocto_schedule_cells_replay_through_rollback() {
+        for yocto in [false, true] {
+            let (cell, fixture) = schedule_fixture(yocto);
+            let record = serde_json::from_value(fixture).expect("schedule collector JSON");
+            verify_cell(&cell, &record, PREVIOUS).expect("complete schedule evidence");
+        }
+    }
+
+    #[test]
+    fn dispatcher_receipt_for_a_different_job_does_not_prove_capability_loss() {
+        let (cell, mut fixture) = schedule_fixture(true);
+        let old_id = fixture["upgrade"]["old_job"]["row"]["id"].clone();
+        fixture["upgrade"]["capability_lost"]["job_id"] = old_id;
+        let record = serde_json::from_value(fixture).expect("schedule collector JSON");
+        let error =
+            verify_cell(&cell, &record, PREVIOUS).expect_err("decision was for the old job");
+        assert!(
+            error
+                .to_string()
+                .contains("dispatcher evaluated a different job")
+        );
+    }
 
     fn zero_fixture() -> (BuildCell, Target, Vec<Zero>) {
         let cell = BuildCell {

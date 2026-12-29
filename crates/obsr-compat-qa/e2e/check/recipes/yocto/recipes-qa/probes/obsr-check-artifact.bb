@@ -11,8 +11,6 @@ do_check() {
 addtask check
 
 do_deploy() {
-    if [ -f "${D}/obsr-check-output/result.txt" ]; then
-        install -Dm644 "${D}/obsr-check-output/result.txt" "${DEPLOYDIR}/obsr-check-artifact.txt"
-    fi
+    install -Dm644 "${D}/obsr-check-output/result.txt" "${DEPLOYDIR}/obsr-check-artifact.txt"
 }
 addtask deploy after do_check
