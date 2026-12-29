@@ -6,7 +6,7 @@ use std::{fs::File, io::Read as _, os::unix::fs::MetadataExt as _, path::Path};
 use anyhow::{Result, ensure};
 use obsr_proto::recipe_check::RecipeCheckFormat;
 use rustix::fs::{Mode, OFlags, open};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::Runtime;
 
@@ -57,6 +57,10 @@ impl Acceptance {
 }
 
 fn load(path: &Path) -> Result<Acceptance> {
+    load_protected(path, LIMIT)
+}
+
+pub(crate) fn load_protected<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
     let fd = open(
         path,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
@@ -71,9 +75,9 @@ fn load(path: &Path) -> Result<Acceptance> {
         "recipe check acceptance must be a protected regular file"
     );
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() as u64 <= LIMIT,
+        bytes.len() as u64 <= limit,
         "recipe check acceptance is too large"
     );
     Ok(serde_json::from_slice(&bytes)?)

@@ -90,6 +90,25 @@ after launch. The serial console is for diagnostics, not settlement.
 - `build` builds the passed targets together, keeping independent targets
   running if one fails. Optional `units` restricts which OBSR units the job
   may report. Artifact paths are relative to `/obsr/work/artifacts`.
+  Build request schema v2 requires a nonempty, sorted, duplicate-free
+  `check_disabled_units` list of exact OBSR unit names, including any variant
+  suffix (for example, `foo:native`), present in the build graph. A v1 request
+  cannot set this field. In those units the runner uses BitBake's native
+  `noexec` for independent `do_check`, `do_test`, and `do_ptest` tasks,
+  skipping both the task body and its pre- and post-functions. It leaves other
+  variants, package QA, and normal ptest build and install tasks alone.
+  An explicit target for an excluded test task (for example, `foo:check`)
+  or an output-producing test task conflicts with the exclusion.
+  Native signatures, hash equivalence, and sstate reuse are unchanged.
+  Per-unit logs distinguish `skipped_by_policy` from `covered by setscene`.
+  To advertise `recipe-check-v1:yocto`, configure the accepted BitBake commits
+  in `yocto.executors.<release>.check_bitbake_commits` and point
+  `yocto.recipe_check_acceptance` to a protected JSON array of acceptance
+  records. Each record identifies `release`, `executor_image` (manifest
+  digest), `bitbake_commit`, and `backend` (`podman` or `kvm`) and includes
+  distinct `enabled_failure_run`, `disabled_success_run`, and
+  `enabled_success_run` evidence IDs. Leave the capability disabled until
+  every configured release and commit has evidence for that worker's backend.
   With an explicit `units` list, build may also connect to a job-local Unix
   stream at `/obsr/sockets/progress`. Each UTF-8 JSON line contains a `unit`,
   its `completed` and `total` runqueue task counts (including final skips
@@ -106,6 +125,8 @@ after launch. The serial console is for diagnostics, not settlement.
   A final update may be missing; use the stdout report for outcomes.
   Build also collects BitBake task lifecycle messages and available task
   output into bounded `/obsr/work/logs/<unit>.log` parts for the listed units.
+  A check actually skipped by this policy is marked `skipped_by_policy`;
+  a check covered by BitBake's sstate restore is not a policy skip.
   A unit without attributed events has no part. These files are diagnostic,
   including on partial failure; they do not replace stderr or change the
   stdout report. Other modes and builds without `units` do not emit these
@@ -176,5 +197,6 @@ testing offline, populate the repository's Cargo cache (`cargo fetch --locked`
 from the repository root) and seed the archive with
 `sh tests/seed-uninative.sh RELEASE DOWNLOAD_MIRROR`. Then run
 `YOCTO_TEST_MIRROR=DOWNLOAD_MIRROR ./test-contract.sh RELEASE --network=none`.
+Set `YOCTO_OUTPUT` if the release bundles are outside `out/`.
 The harness passes runner output through the corresponding `obsr-model` Rust
 deserializer and does not permit an external network in the executor.

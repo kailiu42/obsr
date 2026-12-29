@@ -309,6 +309,7 @@ impl Port {
             revision: 1,
             advertised_pesign: false,
             advertised_yocto: false,
+            advertised_yocto_checks: false,
             recipe_checks: None,
             host_arch: "x86_64",
             persistence: None,

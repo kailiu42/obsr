@@ -30,7 +30,7 @@ _LICENSE_TASKS = {"do_rootfs", "do_populate_lic_deploy"}
 _runqueue_receipt = None
 
 
-def _capture_runqueue(receipt, assigned):
+def _capture_runqueue(receipt, assigned, disabled):
     """Run inside the BitBake cooker; events only expose taskhash, not unihash."""
     from bb.runqueue import RunQueue, runQueueComplete, runQueueFailed
 
@@ -38,6 +38,10 @@ def _capture_runqueue(receipt, assigned):
     if _runqueue_receipt is None:
         if assigned:
             install_progress(frozenset(assigned))
+        if disabled:
+            from adapters.check_policy import install
+
+            install(frozenset(disabled))
         execute = RunQueue._execute_runqueue
 
         def record(queue):
@@ -52,6 +56,8 @@ def _capture_runqueue(receipt, assigned):
                     _runqueue_receipt.write_text(json.dumps({
                         "deps": {tid: sorted(task.depends) for tid, task in tasks.items()},
                         "unihashes": {tid: task.unihash for tid, task in tasks.items()},
+                        "check_tasks": getattr(queue, "obsr_check_tasks", ()),
+                        "check_inapplicable": getattr(queue, "obsr_check_inapplicable", ()),
                     }), encoding="utf-8")
 
         RunQueue._execute_runqueue = record
@@ -107,7 +113,7 @@ def _instrument(s, root, queue, assigned):
         '    from pathlib import Path\n'
         f'    sys.path.insert(0, {runner!r})\n'
         '    from build import _capture_runqueue\n'
-        f'    _capture_runqueue(Path({str(queue)!r}), {assigned!r})\n'
+        f'    _capture_runqueue(Path({str(queue)!r}), {assigned!r}, {s.check_disabled_units!r})\n'
         '}\n'
         'python obsr_license_receipt() {\n'
         '    import sys\n'
@@ -144,8 +150,9 @@ class _EventReader(pickle.Unpickler):
         raise pickle.UnpicklingError(f"unexpected event log class: {module}.{name}")
 
 
-def _read_outcomes(log, parts=None):
+def _read_outcomes(log, parts=None, policy_tasks=()):
     completed, restored, failed = set(), set(), {}
+    policy_skips = set()
     if not log.exists():
         return completed, failed
     with log.open(encoding="utf-8") as stream:
@@ -167,8 +174,11 @@ def _read_outcomes(log, parts=None):
             payload = base64.b64decode(record["vars"])
             data = _EventReader(io.BytesIO(payload)).load()
             task = data.taskid
+            if (event == "runQueueTaskStarted" and task in policy_tasks
+                    and getattr(data, "noexec", False)):
+                policy_skips.add(task)
             if parts is not None:
-                parts.lifecycle(event, data)
+                parts.lifecycle(event, data, policy_skip=task in policy_skips)
             if event == "sceneQueueTaskCompleted":
                 restored.add(task)
             elif event in _REAL_SUCCESS:
@@ -477,7 +487,9 @@ def run(s):
         with s.tinfoil() as handle:
             graph, pns = _identity_graph(s, handle, runtime["deps"])
             parts = UnitLogs(s.top, s.tmp, graph["tids"], frozenset(assigned)) if assigned else None
-            completed, failed = _read_outcomes(log, parts)
+            if parts is not None:
+                parts.check_inapplicable(runtime["check_inapplicable"])
+            completed, failed = _read_outcomes(log, parts, frozenset(runtime["check_tasks"]))
             units = _units(graph, runtime["unihashes"], assigned,
                            completed, failed, result.returncode)
             succeeded = {unit["unit"] for unit in units if unit["status"]["code"] == "succeeded"}

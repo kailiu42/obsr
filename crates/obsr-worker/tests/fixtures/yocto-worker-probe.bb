@@ -57,3 +57,13 @@ python do_wait() {
 }
 do_wait[nostamp] = "1"
 addtask wait
+
+do_check() {
+    bbfatal "worker check ran"
+}
+addtask check
+
+do_check_workflow() {
+    :
+}
+addtask check_workflow after do_check

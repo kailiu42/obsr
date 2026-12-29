@@ -244,6 +244,7 @@ class Contract:
         assert artifact["size"] == len(payload) and artifact["sha256"] == hashlib.sha256(payload).hexdigest()
         self.restore_sstate(layer, deployed)
         self.native_pair(layer)
+        self.check_policy(layer)
         self.invoke("unowned", layer, "build", targets=["obsr-unowned:obsr_report"],
                     error=r"unattributed|unowned|ownership|not-in-a-manifest")
 
@@ -323,6 +324,69 @@ class Contract:
         assert progress[-1]["completed"] == progress[-1]["total"] > 0, progress
         path = self.scratch / "sstate-restored/logs/obsr-deploy.log"
         assert b"[do_deploy] setscene completed\n" in path.read_bytes()
+
+    def check_policy(self, layer):
+        target, native = "obsr-check", "obsr-check:native"
+        args = {
+            "units": [target, native],
+            "targets": ["obsr-check:obsr_report", "obsr-check:package_qa",
+                        "obsr-check:compile_ptest_base", "obsr-check-native:check",
+                        "obsr-check-native:deploy"],
+        }
+        policy = {"schema_version": 2, "check_disabled_units": [target]}
+        self.invoke("check-v1-field", layer, "build", **args, check_disabled_units=[target],
+                    error=r"unknown request field: check_disabled_units")
+        self.invoke("check-explicit-conflict", layer, "build", **policy, units=args["units"],
+                    targets=["virtual/obsr-check:check"],
+                    error=r"conflicts with explicitly requested obsr-check:do_check")
+
+        def inspect(name, report, disabled, warm=False):
+            assert report["schema_version"] == 1, report
+            statuses = {unit: item["status"] for unit, item in keyed(report).items()}
+            assert {unit: status["code"] for unit, status in statuses.items()} == {
+                target: "succeeded" if disabled else "failed", native: "succeeded",
+            }, statuses
+            if not disabled:
+                assert statuses[target]["details"].startswith("do_check failed"), statuses
+            work = self.scratch / name
+            for phase in ("pre", "body", "post"):
+                assert (work / f"obsr-check-native.check-{phase}").is_file(), (name, phase)
+                assert (work / f"obsr-check.check-{phase}").is_file() == (not disabled), (name, phase)
+            assert (work / "obsr-check.ptest-compiled").is_file(), name
+            logs = {unit: (work / "logs" / f"{unit}.log").read_text() for unit in statuses}
+            assert (work / "obsr-check.package-qa").is_file() or (
+                warm and "[do_package_qa] setscene completed\n" in logs[target]
+            ), logs[target]
+            assert [line for line in logs[target].splitlines() if "skipped_by_policy" in line] == (
+                ["[do_check] skipped_by_policy"] if disabled else []
+            ), logs[target]
+            assert "[do_check] completed\n" in logs[native], logs[native]
+            assert "skipped_by_policy" not in logs[native], logs[native]
+            for unit, log in logs.items():
+                deploy = "setscene completed" if warm else "completed"
+                assert f"[do_deploy] {deploy}\n" in log, (unit, log)
+            expected_artifacts = {native: "obsr-check-native.txt"}
+            if disabled:
+                expected_artifacts[target] = "obsr-check.txt"
+            assert {item["unit"]: Path(item["path"]).name
+                    for item in report["artifacts"]} == expected_artifacts, report
+            return {unit: status["actual_signature"] for unit, status in statuses.items()}
+
+        enabled, _ = self.invoke("check-v1-cold", layer, "build", **args)
+        expected = inspect("check-v1-cold", enabled, disabled=False)
+        disabled, _ = self.invoke("check-v2-cold", layer, "build", **args, **policy)
+        assert inspect("check-v2-cold", disabled, disabled=True) == expected
+        # Cross the policy boundary in both directions. do_check is independent
+        # of deploy, so restoring deploy cannot cover it with native setscene.
+        for producer, name, profile, skip, cold in (
+            ("check-v1-cold", "check-v2-warm", policy, True, disabled),
+            ("check-v2-cold", "check-v1-warm", {}, False, enabled),
+        ):
+            with self.sstate_server(producer) as socket_dir:
+                warm, _ = self.invoke(name, layer, "build", **args, **profile,
+                                      socket_dir=socket_dir, cache={"sstate": {"unix": "sstate.sock"}})
+            assert inspect(name, warm, disabled=skip, warm=True) == expected
+            assert warm["artifacts"] == cold["artifacts"], (warm, cold)
 
     def autorev(self, stock):
         layer = self.snapshot(stock, "layer-git")

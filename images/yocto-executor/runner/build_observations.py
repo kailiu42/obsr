@@ -219,7 +219,9 @@ class UnitLogs:
         mapping = self.tids.get(tid)
         if mapping is None:
             return
-        unit, _ = mapping
+        self._append_unit(mapping[0], content)
+
+    def _append_unit(self, unit, content):
         if unit not in self.assigned or not UNIT.fullmatch(unit) or len(unit) > 251:
             return
         size = min(len(content), MAX_UNIT_LOG - self.sizes[unit], MAX_LOGS - self.total)
@@ -244,10 +246,22 @@ class UnitLogs:
         self.sizes[unit] += size
         self.total += size
 
-    def lifecycle(self, event, data):
+    def check_inapplicable(self, units):
+        for unit in units:
+            self._append_unit(unit, b"[check] not_applicable\n")
+
+    def lifecycle(self, event, data, *, policy_skip=False):
         if data.taskid in self.tids:
             _, task = self.tids[data.taskid]
-            self._append(data.taskid, f"[{task}] {_STATUS[event]}\n".encode())
+            if policy_skip and event == "runQueueTaskStarted":
+                return
+            if policy_skip and event == "runQueueTaskCompleted":
+                status = "skipped_by_policy"
+            elif event == "runQueueTaskSkipped" and getattr(data, "reason", None) == "covered":
+                status = "covered by setscene"
+            else:
+                status = _STATUS[event]
+            self._append(data.taskid, f"[{task}] {status}\n".encode())
 
     def task_output(self, data):
         task = data.taskname

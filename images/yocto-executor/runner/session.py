@@ -151,13 +151,21 @@ class Session:
         self.release = token(release, TOKEN, "release")
         if self.release not in RELEASES:
             raise ValueError(f"unsupported release: {self.release}")
-        if not isinstance(request, dict) or type(request.get("schema_version")) is not int \
-                or request["schema_version"] != 1:
-            raise ValueError("expected numeric schema_version 1")
+        if not isinstance(request, dict) or type(request.get("schema_version")) is not int:
+            raise ValueError("expected numeric schema_version")
+        version = request["schema_version"]
+        if version != 1 and not (version == 2 and mode == "build"):
+            raise ValueError("unsupported request schema_version")
         allowed = {"schema_version", "core_project", "targets", "layers", "machine", "distro",
                    "local_conf", "jobs", "cache", "revisions", "proxy", "proxy_ca", "bitbake_commit"}
         allowed.update({"plan": {"previous"}, "build": {"units"}, "fetch": {"downloads"}}
                        .get(mode, ()))
+        self.check_disabled_units = ()
+        if version == 2:
+            from adapters.check_policy import disabled_units
+
+            allowed.add("check_disabled_units")
+            self.check_disabled_units = disabled_units(request.get("check_disabled_units"))
         if extra := request.keys() - allowed:
             raise ValueError(f"unknown request field: {min(extra)}")
         self.mode = mode
