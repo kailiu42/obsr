@@ -58,14 +58,13 @@ impl Sample {
 // Each sample needs OBSR_OSC_<FORMAT>_{CHECKOUT,REPOSITORY,ARCH,BINARY,INSTALL_IMAGE}.
 // BINARY is the relative path to the built package; INSTALL_IMAGE is a preloaded
 // image digest with that package's runtime dependencies, but not the package.
-// Set OBSR_OSC_LOCAL_NATIVE_COMPARISONS to qualifying evidence for this osc
-// binary. Each offline runner must exec its arguments with API access
+// Each offline runner must exec its arguments with API access
 // disconnected, retaining the caller's UID, environment, files, and backend access.
 macro_rules! matrix {
     ($backend:literal, $root_store:literal, $runner:literal; $($case:ident: $sample:ident),+ $(,)?) => {
         $(
             #[test]
-            #[ignore = "requires a real checkout, qualified native profile, reflinks and a disconnected runner"]
+            #[ignore = "requires a real checkout, configured native backend, reflinks and a disconnected runner"]
             fn $case() -> Result<()> {
                 replay(Sample::$sample, $backend, $root_store, $runner)
             }
@@ -160,14 +159,7 @@ fn replay(sample: Sample, backend: &str, root_store: &str, runner: &str) -> Resu
         };
         command
             .current_dir(work.path())
-            .args([
-                "build",
-                "--engine",
-                "native",
-                "--backend",
-                backend,
-                "--root",
-            ])
+            .args(["build", "--backend", backend, "--root"])
             .arg(root)
             .args(flags)
             .args([&repo, &arch]);
@@ -229,16 +221,7 @@ fn replay(sample: Sample, backend: &str, root_store: &str, runner: &str) -> Resu
     ensure!(!recipes.is_empty(), "the checkout has no sample recipe");
     let enter = |root: &Path, input: &str, interrupt| {
         let root = root.to_str().context("non-UTF-8 acceptance test root")?;
-        let line = shell_words::join([
-            OSC,
-            "chroot",
-            "--engine",
-            "native",
-            "--backend",
-            backend,
-            "--root",
-            root,
-        ]);
+        let line = shell_words::join([OSC, "chroot", "--backend", backend, "--root", root]);
         run_pty(work.path(), &line, input, interrupt)
     };
     let first = enter(

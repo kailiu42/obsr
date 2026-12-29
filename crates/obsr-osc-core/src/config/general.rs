@@ -30,15 +30,15 @@ pub struct GeneralOptions {
     pub buildlog_strip_time: bool,
     /// Preferred repository when no local build target is specified.
     pub build_repository: String,
-    /// Path template for the obs-build root.
+    /// Path template for the local build root.
     pub build_root: String,
-    /// Path to the local obs-build executable.
+    /// Retired external build command. Recognized for configuration migration only.
     pub build_cmd: String,
-    /// Default obs-build VM type; an empty value selects a chroot build.
+    /// Retired external build VM type. Recognized for configuration migration only.
     pub build_type: String,
     /// Path template for downloaded dependencies and local build metadata.
     pub package_cache_dir: String,
-    /// Argument vector, in shell-word syntax, for escalating local build privileges.
+    /// Retired external build privilege wrapper. Recognized for configuration migration only.
     pub su_wrapper: String,
     /// Skip checking downloaded package signatures, but not package integrity or TLS.
     pub no_verify: bool,

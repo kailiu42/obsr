@@ -470,7 +470,7 @@ pub fn is_recipe(path: &Path) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
-/// A local recipe selected for upload and execution by obs-build.
+/// A local recipe selected for buildinfo upload and local execution.
 #[derive(Debug)]
 pub struct Recipe {
     path: PathBuf,
