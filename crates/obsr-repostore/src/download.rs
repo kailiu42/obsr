@@ -152,7 +152,7 @@ async fn fixed_worker_input(
         .await
         .map_err(internal_error)?
         .ok_or(AuthError::Forbidden)?;
-    let inputs = ledger::inputs_for_lease(&mut tx, &location.target, lease)
+    let inputs = ledger::inputs_for_worker_download(&mut tx, &location.target, lease)
         .await
         .map_err(|error| -> axum::response::ErrorResponse {
             match error {

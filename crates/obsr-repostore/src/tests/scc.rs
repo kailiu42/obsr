@@ -388,5 +388,33 @@ async fn bounded_import_is_private_until_promoted_and_worker_input_stays_fixed()
         .await
         .expect_err("obsolete generation");
     assert!(stale.is::<SccError>());
+
+    let mut tx = f.db().pool().begin().await?;
+    ledger::retire_terminal(
+        &mut tx,
+        &f.target,
+        time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+    )
+    .await?;
+    assert!(
+        ledger::read_run(&mut tx, &f.target, expected.run.id)
+            .await?
+            .is_none()
+    );
+    tx.commit().await?;
+    let retired = send(
+        &f.app,
+        Method::GET,
+        url.path(),
+        token.as_str(),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        retired.status(),
+        StatusCode::FORBIDDEN,
+        "a retired bounded job must not read the public binary now available at this URL"
+    );
     Ok(())
 }
