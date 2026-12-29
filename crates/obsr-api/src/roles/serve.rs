@@ -20,6 +20,7 @@ const BUILDINFO_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/buildinfo/token";
 const COMPONENT_TARGETS: &str = "OBSR_COMPONENT_TARGETS";
 const DIAGNOSTICS_METRICS_URL: &str = "OBSR_DIAGNOSTICS_METRICS_URL";
 const CHECK_WRITES: &str = "OBSR_API_CHECK_WRITES";
+const SCC_CAPABILITIES_FILE: &str = "OBSR_API_SCC_CAPABILITIES_FILE";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -85,6 +86,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         None => Arc::new(obsr_api::ReadOnlyKeys(SigningKeys::read_only(db.clone()))),
     };
     let mut api = obsr_api::Api::new(&config, pool, cache, sources.clone())?
+        .with_scc_policy_capabilities_file(env::var_os(SCC_CAPABILITIES_FILE).map(PathBuf::from))
         .with_check_writes(check_writes)
         .with_component_targets(component_targets.as_deref())?
         .with_diagnostics_metrics(diagnostics_metrics_url.as_deref())

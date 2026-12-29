@@ -20,6 +20,7 @@ mod handoffs;
 mod mcp;
 mod middleware;
 mod routes;
+mod scc_capabilities;
 mod signing;
 mod source;
 mod trigger;

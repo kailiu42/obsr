@@ -1,4 +1,4 @@
-use std::{fmt, ops::Deref, sync::Arc, time::Duration};
+use std::{fmt, ops::Deref, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -46,7 +46,7 @@ use crate::{
     components::Probes,
     error::ApiError,
     mcp::{Mcp, McpListener, dev},
-    middleware as api_middleware, routes,
+    middleware as api_middleware, routes, scc_capabilities,
     signing::ProjectKeys,
     trigger::Keys,
     ui,
@@ -94,7 +94,7 @@ pub(crate) struct AppState {
     pub(crate) diag_metrics: Option<Arc<PrometheusMetrics>>,
     pub(crate) sse: Sse,
     pub(crate) source_service_wakeups: Option<Arc<ServiceWakeups>>,
-    pub(crate) scc_policy_capabilities: SccPolicyCapabilities,
+    pub(crate) scc_policy_capabilities: scc_capabilities::Source,
 }
 
 pub(crate) struct DiagnosticsBackend {
@@ -234,7 +234,7 @@ impl Api {
             diag_metrics: None,
             sse: Sse::new(SseOptions::default(), build_shutdown.clone()),
             source_service_wakeups: None,
-            scc_policy_capabilities: SccPolicyCapabilities::default(),
+            scc_policy_capabilities: scc_capabilities::Source::default(),
             inner: Arc::new(StateInner {
                 log_slots: Arc::new(Semaphore::new(128)),
                 // 128 MiB of buffered live downloads, in 64 KiB pages.
@@ -431,7 +431,16 @@ impl Api {
     /// Supplies the capabilities confirmed by the control plane at assembly.
     #[must_use]
     pub fn with_scc_policy_capabilities(mut self, capabilities: SccPolicyCapabilities) -> Self {
-        self.0.scc_policy_capabilities = capabilities;
+        self.0.scc_policy_capabilities = scc_capabilities::Source::Fixed(capabilities);
+        self
+    }
+
+    /// Reads deployment evidence from a read-only file for each SCC activation.
+    ///
+    /// An absent, invalid or expired file leaves activation disabled.
+    #[must_use]
+    pub fn with_scc_policy_capabilities_file(mut self, path: Option<PathBuf>) -> Self {
+        self.0.scc_policy_capabilities = scc_capabilities::Source::deployment(path);
         self
     }
 
