@@ -3,8 +3,54 @@ use obsr_model::types::{Attempt, LeaseId};
 
 use super::*;
 
+fn mismatched_leases(lease: JobLease) -> [JobLease; 2] {
+    [
+        JobLease {
+            job: JobAttempt {
+                attempt: Attempt::new(lease.job.attempt.get() + 1),
+                ..lease.job
+            },
+            ..lease
+        },
+        JobLease {
+            lease_id: LeaseId::new(lease.lease_id.get() + 1),
+            ..lease
+        },
+    ]
+}
+
+async fn expire_lease(tx: &mut PgTransaction<'_>, job: JobId) -> TestResult {
+    sqlx::query("UPDATE build_jobs SET lease_expires_at = clock_timestamp() WHERE id = $1")
+        .bind(job.get())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn assert_stale_inputs(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    lease: JobLease,
+    context: &str,
+) {
+    assert!(
+        matches!(
+            ledger::inputs_for_lease(tx, target, lease).await,
+            Err(SccError::Stale)
+        ),
+        "dispatcher lookup accepted {context}: {lease:?} on {target:?}"
+    );
+    assert!(
+        matches!(
+            ledger::inputs_for_worker_download(tx, target, lease).await,
+            Err(SccError::Stale)
+        ),
+        "worker download lookup accepted {context}: {lease:?} on {target:?}"
+    );
+}
+
 #[tokio::test]
-async fn only_live_ordinary_package_leases_can_use_legacy_inputs() -> TestResult {
+async fn ordinary_worker_download_outlives_dispatch_lease() -> TestResult {
     let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
     let name = "one".parse()?;
     let actual = artifact("inputs/ordinary");
@@ -22,6 +68,10 @@ async fn only_live_ordinary_package_leases_can_use_legacy_inputs() -> TestResult
         ledger::inputs_for_lease(&mut tx, &fixture.target, lease).await?,
         None
     );
+    assert_eq!(
+        ledger::inputs_for_worker_download(&mut tx, &fixture.target, lease).await?,
+        None
+    );
     let wrong_arch = Target {
         arch: "aarch64".parse()?,
         ..fixture.target.clone()
@@ -30,17 +80,6 @@ async fn only_live_ordinary_package_leases_can_use_legacy_inputs() -> TestResult
         repository_id: i64::MAX,
         ..fixture.target.clone()
     };
-    let wrong_attempt = JobLease {
-        job: JobAttempt {
-            attempt: Attempt::new(lease.job.attempt.get() + 1),
-            ..lease.job
-        },
-        ..lease
-    };
-    let wrong_lease = JobLease {
-        lease_id: LeaseId::new(lease.lease_id.get() + 1),
-        ..lease
-    };
     let unknown_job = JobLease {
         job: JobAttempt {
             id: JobId::new(i64::MAX),
@@ -48,26 +87,144 @@ async fn only_live_ordinary_package_leases_can_use_legacy_inputs() -> TestResult
         },
         ..lease
     };
-    for (target, rejected) in [
-        (&wrong_arch, lease),
-        (&wrong_repository, lease),
-        (&fixture.target, wrong_attempt),
-        (&fixture.target, wrong_lease),
-        (&fixture.target, unknown_job),
+    for (target, rejected, context) in [
+        (&wrong_arch, lease, "wrong architecture"),
+        (&wrong_repository, lease, "wrong repository"),
+        (&fixture.target, unknown_job, "unknown job"),
     ] {
+        assert_stale_inputs(&mut tx, target, rejected, context).await;
+    }
+    for rejected in mismatched_leases(lease) {
         assert!(matches!(
-            ledger::inputs_for_lease(&mut tx, target, rejected).await,
+            ledger::inputs_for_lease(&mut tx, &fixture.target, rejected).await,
             Err(SccError::Stale)
         ));
     }
-    sqlx::query("UPDATE build_jobs SET lease_expires_at = clock_timestamp() WHERE id = $1")
-        .bind(job.get())
-        .execute(&mut *tx)
-        .await?;
+    expire_lease(&mut tx, job).await?;
     assert!(matches!(
         ledger::inputs_for_lease(&mut tx, &fixture.target, lease).await,
         Err(SccError::Stale)
     ));
+    tx.rollback().await?;
+
+    let mut tx = fixture.begin().await?;
+    PgBuildJobs
+        .commit_result(&mut tx, lease, &BuildOutcome::Unchanged, &[])
+        .await?;
+    tx.commit().await?;
+
+    let mut tx = fixture.begin().await?;
+    assert_eq!(
+        ledger::inputs_for_worker_download(&mut tx, &fixture.target, lease).await?,
+        None,
+        "finished ordinary job"
+    );
+    assert!(matches!(
+        ledger::inputs_for_lease(&mut tx, &fixture.target, lease).await,
+        Err(SccError::Stale)
+    ));
+    PgBuildJobs.mark_imported(&mut tx, lease.job).await?;
+    tx.commit().await?;
+
+    let mut tx = fixture.begin().await?;
+    assert_eq!(
+        ledger::inputs_for_worker_download(&mut tx, &fixture.target, lease).await?,
+        None,
+        "done ordinary job"
+    );
+    assert!(matches!(
+        ledger::inputs_for_lease(&mut tx, &fixture.target, lease).await,
+        Err(SccError::Stale)
+    ));
+    tx.commit().await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_worker_download_requires_a_live_assignment_even_without_a_view() -> TestResult {
+    let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
+    let names = ["one".parse()?];
+    let initial = fixture
+        .runs("source:without-view", &[component("ring", &names)])
+        .await?;
+    let actual = artifact("inputs/without-view");
+    let mut tx = fixture.begin().await?;
+    let Dispatched::New(job, run) = ledger::dispatch(
+        &mut tx,
+        &fixture.epoch,
+        guard(initial[0], None),
+        fixture.dispatch(&names[0], 0, &actual, None),
+    )
+    .await?
+    else {
+        panic!("expected a new bounded job");
+    };
+    tx.commit().await?;
+    let lease = fixture.claim_job(job).await?;
+
+    let mut tx = fixture.begin().await?;
+    let inputs = ledger::inputs_for_worker_download(&mut tx, &fixture.target, lease)
+        .await?
+        .expect("a bounded job without a view still requires exact inputs");
+    assert_eq!(inputs.actual, actual);
+    assert_eq!(inputs.input_view, None);
+    for rejected in mismatched_leases(lease) {
+        assert_stale_inputs(&mut tx, &fixture.target, rejected, "mismatched credentials").await;
+    }
+    expire_lease(&mut tx, job).await?;
+    assert_stale_inputs(&mut tx, &fixture.target, lease, "expired lease").await;
+    tx.rollback().await?;
+
+    let mut tx = fixture.begin().await?;
+    assert_eq!(
+        PgBuildJobs
+            .cancel(&mut tx, &fixture.epoch, lease.job, CancelMode::Discard)
+            .await?,
+        CancelOutcome::Requested {
+            mode: CancelMode::Discard,
+            changed: true,
+        }
+    );
+    assert_stale_inputs(&mut tx, &fixture.target, lease, "cancellation request").await;
+    PgBuildJobs.release(&mut tx, lease).await?;
+    assert_stale_inputs(&mut tx, &fixture.target, lease, "cancelled job").await;
+    // Reuse the same valid lease to exercise the independent settlement path.
+    tx.rollback().await?;
+
+    let mut tx = fixture.begin().await?;
+    PgBuildJobs
+        .commit_result(&mut tx, lease, &BuildOutcome::Unchanged, &[])
+        .await?;
+    let shard = PgBuildJobs
+        .locate(&mut tx, job)
+        .await?
+        .expect("finished bounded job")
+        .repo_shard_id;
+    let key = ImportKey {
+        job: lease.job,
+        target: fixture.target.clone(),
+        shard,
+    };
+    assert!(matches!(
+        PgBuildJobs
+            .settle_private_import(
+                &mut tx,
+                &key,
+                lease,
+                PrivateImport::Result {
+                    expected: guard(run, None),
+                    candidate: None,
+                    files: &[],
+                },
+            )
+            .await?,
+        CompletionStatus::Accepted(_)
+    ));
+    tx.commit().await?;
+
+    let mut tx = fixture.begin().await?;
+    assert_stale_inputs(&mut tx, &fixture.target, lease, "settled bounded job").await;
     tx.commit().await?;
     fixture.close().await;
     Ok(())
@@ -112,22 +269,29 @@ async fn superseded_lease_cannot_pin_private_inputs_from_an_old_snapshot() -> Te
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    let inputs = ledger::inputs_for_lease(&mut tx, &fixture.target, lease)
-        .await?
-        .expect("live bounded job inputs");
-    assert_eq!(inputs.actual, actual);
-    let (revision, pin) = inputs
-        .input_view
-        .expect("private candidate and its reader pin");
-    assert_eq!(revision, candidate);
+    let pins = [
+        ledger::inputs_for_lease(&mut tx, &fixture.target, lease).await?,
+        ledger::inputs_for_worker_download(&mut tx, &fixture.target, lease).await?,
+    ]
+    .map(|inputs| {
+        let inputs = inputs.expect("live bounded job inputs");
+        assert_eq!(inputs.actual, actual);
+        let (revision, pin) = inputs
+            .input_view
+            .expect("private candidate and its reader pin");
+        assert_eq!(revision, candidate);
+        pin
+    });
     tx.commit().await?;
     {
         let mut conn = pool.acquire().await?;
         assert_eq!(
-            views::read_view(&mut conn, &fixture.target, revision).await?,
+            views::read_view(&mut conn, &fixture.target, candidate).await?,
             Some(manifest)
         );
-        assert!(views::release_pin(&mut conn, pin).await?);
+        for pin in pins {
+            assert!(views::release_pin(&mut conn, pin).await?);
+        }
     }
 
     let mut snapshot = pool
@@ -163,8 +327,17 @@ async fn superseded_lease_cannot_pin_private_inputs_from_an_old_snapshot() -> Te
     writer.commit().await?;
 
     let old_result = ledger::inputs_for_lease(&mut snapshot, &fixture.target, lease).await;
+    let old_download =
+        ledger::inputs_for_worker_download(&mut snapshot, &fixture.target, lease).await;
     snapshot.commit().await?;
     assert!(matches!(old_result, Err(SccError::InvalidInput)));
+    assert!(matches!(old_download, Err(SccError::InvalidInput)));
+    let mut fresh = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    assert_stale_inputs(&mut fresh, &fixture.target, lease, "superseded generation").await;
+    fresh.commit().await?;
+
     let pinned: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM repo_view_pin WHERE revision = $1 AND kind = 'reader')",
     )
@@ -172,15 +345,6 @@ async fn superseded_lease_cannot_pin_private_inputs_from_an_old_snapshot() -> Te
     .fetch_one(pool)
     .await?;
     assert!(!pinned, "the rejected read must not leave a durable pin");
-
-    let mut fresh = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
-    assert!(matches!(
-        ledger::inputs_for_lease(&mut fresh, &fixture.target, lease).await,
-        Err(SccError::Stale)
-    ));
-    fresh.commit().await?;
 
     let mut tx = fixture.begin().await?;
     PgBuildJobs
@@ -214,10 +378,7 @@ async fn superseded_lease_cannot_pin_private_inputs_from_an_old_snapshot() -> Te
             .await?
             .is_empty()
     );
-    assert!(matches!(
-        ledger::inputs_for_lease(&mut tx, &fixture.target, lease).await,
-        Err(SccError::Stale)
-    ));
+    assert_stale_inputs(&mut tx, &fixture.target, lease, "retired generation").await;
     assert_eq!(
         ledger::settle(
             &mut tx,
@@ -238,10 +399,14 @@ async fn superseded_lease_cannot_pin_private_inputs_from_an_old_snapshot() -> Te
         CompletionStatus::Stale
     );
     assert_eq!(PgBuildJobs.purge_terminal(&mut tx, cutoff).await?, 1);
-    assert!(matches!(
-        ledger::inputs_for_lease(&mut tx, &fixture.target, lease).await,
-        Err(SccError::Stale)
-    ));
+    assert_stale_inputs(&mut tx, &fixture.target, lease, "purged job").await;
+    assert_eq!(ledger::actual_inputs(&mut tx, job).await?, Some(actual));
+    assert_eq!(
+        ledger::collect_actual_inputs(&mut tx, &fixture.target).await?,
+        1
+    );
+    assert_eq!(ledger::actual_inputs(&mut tx, job).await?, None);
+    assert_stale_inputs(&mut tx, &fixture.target, lease, "collected actual inputs").await;
     tx.commit().await?;
     fixture.close().await;
     Ok(())
