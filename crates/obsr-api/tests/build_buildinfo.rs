@@ -273,7 +273,7 @@ async fn post_forwards_package_and_repository_uploads_unchanged() {
 }
 
 #[tokio::test]
-async fn strips_non_container_header_checksums_for_legacy_osc_or_explicit_switch() {
+async fn preserves_header_checksums_regardless_of_user_agent() {
     let full: BuildInfo = xml::from_str(
         r#"<buildinfo>
   <bdep name="example" hdrmd5="0123456789abcdef0123456789abcdef"/>
@@ -281,61 +281,38 @@ async fn strips_non_container_header_checksums_for_legacy_osc_or_explicit_switch
 </buildinfo>"#,
     )
     .expect("buildinfo with RPM and container checksums");
-    let mut stripped = full.clone();
-    stripped.build_dependencies[0].hdrmd5 = None;
     let (api, mut scheduler) = with_scheduler({
         let full = full.clone();
         move |_| Ok(full.clone())
     })
     .await;
 
-    for (method, path, agent, query, expected) in [
-        (Method::GET, PACKAGE, "osc/0.174.1", "", &stripped),
-        (Method::GET, PACKAGE, "osc/0.", "", &stripped),
-        (Method::GET, PACKAGE, "osc/0.175.0", "", &full),
-        (Method::GET, PACKAGE, "osc/1.6.0", "", &full),
-        (
-            Method::GET,
-            PACKAGE,
-            "osc/1.6.0",
-            "?striphdrmd5=1",
-            &stripped,
-        ),
-        (
-            Method::GET,
-            PACKAGE,
-            "osc/0.174.1",
-            "?striphdrmd5=0",
-            &stripped,
-        ),
-        (Method::POST, PACKAGE, "osc/0.174.1", "", &stripped),
-        (
-            Method::POST,
-            REPOSITORY,
-            "osc/1.6.0",
-            "?striphdrmd5=1",
-            &stripped,
-        ),
+    for (method, path) in [
+        (Method::GET, PACKAGE),
+        (Method::GET, ENCODED_GET),
+        (Method::POST, PACKAGE),
     ] {
-        let response = api
-            .send(
-                Request::builder()
-                    .method(method.clone())
-                    .uri(format!("{path}{query}"))
-                    .header(header::AUTHORIZATION, format!("Bearer {BOB}"))
-                    .header(header::USER_AGENT, agent)
-                    .body(Body::empty())
-                    .expect("buildinfo request with osc user agent"),
-            )
-            .await;
-        assert_eq!(
-            &buildinfo_xml(&response),
-            expected,
-            "{method} {path}{query}: {agent}"
-        );
-        scheduler.next_call();
+        for agent in [
+            None,
+            Some("osc/0.174.1"),
+            Some("osc/0.175.0"),
+            Some("osc/0."),
+        ] {
+            let mut request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {BOB}"));
+            if let Some(agent) = agent {
+                request = request.header(header::USER_AGENT, agent);
+            }
+            let response = api
+                .send(request.body(Body::empty()).expect("buildinfo request"))
+                .await;
+            assert_eq!(buildinfo_xml(&response), full, "{method} {path}: {agent:?}");
+            scheduler.next_call();
+            scheduler.assert_no_call();
+        }
     }
-    scheduler.assert_no_call();
     api.close().await;
 }
 
@@ -418,6 +395,22 @@ async fn enforces_visibility_and_validates_subject_query_and_target_before_the_r
                 "400",
                 &format!("unknown parameter '{param}'"),
             );
+    }
+    for (method, path) in [
+        (Method::GET, PACKAGE),
+        (Method::POST, PACKAGE),
+        (Method::POST, REPOSITORY),
+    ] {
+        for suffix in ["", "=0", "=1"] {
+            let uri = format!("{path}?striphdrmd5{suffix}");
+            api.call(method.clone(), &uri, Some(BOB), "")
+                .await
+                .assert_error_summary(
+                    StatusCode::BAD_REQUEST,
+                    "400",
+                    "unknown parameter 'striphdrmd5'",
+                );
+        }
     }
     for (path, summary) in [
         (
