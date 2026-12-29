@@ -1,6 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, render, screen } from "@testing-library/react";
 import { delay, http, HttpResponse } from "msw";
+import { useState } from "react";
 import { expect, test } from "vitest";
 import type { Schema } from "../../api/client";
 import { problemResponse, server } from "../../test/server";
@@ -21,24 +29,38 @@ const file = {
 
 function view() {
   const client = new QueryClient();
-  const component = (
-    rev: number,
-    orev?: number,
-    mode: "diff" | "linkdiff" = "diff",
-  ) => (
+  type Comparison = { rev: number; orev?: number; mode: "diff" | "linkdiff" };
+  let update!: (comparison: Comparison) => void;
+  const root = createRootRoute();
+  const route = createRoute({
+    getParentRoute: () => root,
+    path: "/",
+    component: function ComparisonView() {
+      const [comparison, setComparison] = useState<Comparison>({
+        rev: 1,
+        mode: "diff",
+      });
+      update = setComparison;
+      return (
+        <PackageRevisionDiff
+          project="Factory"
+          packageName="hello"
+          {...comparison}
+        />
+      );
+    },
+  });
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routeTree: root.addChildren([route]),
+  });
+  render(
     <QueryClientProvider client={client}>
-      <PackageRevisionDiff
-        project="Factory"
-        packageName="hello"
-        rev={rev}
-        orev={orev}
-        mode={mode}
-      />
-    </QueryClientProvider>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
   );
-  const { rerender } = render(component(1));
-  return (rev: number, orev?: number, mode?: "diff" | "linkdiff") =>
-    rerender(component(rev, orev, mode));
+  return (rev: number, orev?: number, mode: Comparison["mode"] = "diff") =>
+    act(() => update({ rev, orev, mode }));
 }
 
 test("shows the resolved empty-tree baseline and preserves literal diff content", async () => {
@@ -74,7 +96,7 @@ test("shows the resolved empty-tree baseline and preserves literal diff content"
   expect(await screen.findByText(/Empty tree \(revision 0\)/)).toBeVisible();
   expect(
     screen.getByRole("link", { name: "old.txt → new.txt" }),
-  ).toHaveAttribute("href", "#diff-file-1");
+  ).toHaveAttribute("href", "/#diff-file-1");
   const text = screen.getByRole("region", {
     name: "Renamed: old.txt → new.txt",
   });

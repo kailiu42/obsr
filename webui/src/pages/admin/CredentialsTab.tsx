@@ -23,14 +23,18 @@ import {
   sectionHeading,
   SourceInput,
   SourceSelect,
+  useSourceDrafts,
 } from "./sourceAdminFields";
 
 type Credential = Schema["Credential"];
+type GrantDraft = { scope: "project" | "domain"; target: string };
+const emptyGrant: GrantDraft = { scope: "project", target: "" };
 
 export function CredentialsTab({ login }: { login: string }) {
   const query = useQuery(credentialsOptions(login));
   const change = useChangeCredential(login);
   const [removed, setRemoved] = useState(false);
+  const { drafts, storeDraft, clearDraft } = useSourceDrafts<GrantDraft>();
   const { items, pagination } = useClientPagination(query.data ?? [], login);
 
   return (
@@ -86,11 +90,22 @@ export function CredentialsTab({ login }: { login: string }) {
                           kind: "delete",
                           name: credential.name,
                         });
+                        clearDraft(credential.name);
                         setRemoved(true);
                       }}
                     />
                   </div>
-                  <CredentialGrants login={login} credential={credential} />
+                  <CredentialGrants
+                    login={login}
+                    credential={credential}
+                    draft={drafts.get(credential.name) ?? emptyGrant}
+                    onDraftChange={(draft) =>
+                      storeDraft(credential.name, draft)
+                    }
+                    onSaved={(submitted) =>
+                      clearDraft(credential.name, submitted)
+                    }
+                  />
                 </li>
               ))}
             </ul>
@@ -180,14 +195,20 @@ function RegisterCredential({ login }: { login: string }) {
 function CredentialGrants({
   login,
   credential,
+  draft,
+  onDraftChange,
+  onSaved,
 }: {
   login: string;
   credential: Credential;
+  draft: GrantDraft;
+  onDraftChange: (draft: GrantDraft) => void;
+  onSaved: (submitted: GrantDraft) => void;
 }) {
   const title = useId();
   const grant = useChangeCredential(login);
   const revoke = useChangeCredential(login);
-  const [scope, setScope] = useState<"project" | "domain">("project");
+  const { scope, target } = draft;
   const projectGrants = useClientPagination(credential.project_grants);
   const domainGrants = useClientPagination(credential.domain_grants);
   const groups = [
@@ -256,16 +277,19 @@ function CredentialGrants({
         onSubmit={(event) => {
           event.preventDefault();
           if (grant.isPending) return;
-          const form = event.currentTarget;
-          grant.mutate(
-            {
+          void grant
+            .mutateAsync({
               kind: "grant",
               name: credential.name,
               scope,
-              target: readField(new FormData(form), "target"),
-            },
-            { onSuccess: () => form.reset() },
-          );
+              target: readField(new FormData(event.currentTarget), "target"),
+            })
+            .then(
+              () => onSaved(draft),
+              () => {
+                // The mutation exposes the error in Feedback.
+              },
+            );
         }}
       >
         <h4 id={title} className="tw:m-0! tw:text-sm tw:font-semibold">
@@ -276,22 +300,27 @@ function CredentialGrants({
           name="scope"
           value={scope}
           onChange={(event) =>
-            setScope(
-              event.currentTarget.value === "domain" ? "domain" : "project",
-            )
+            onDraftChange({
+              scope:
+                event.currentTarget.value === "domain" ? "domain" : "project",
+              target: "",
+            })
           }
         >
           <option value="project">Project</option>
           <option value="domain">Trust domain</option>
         </SourceSelect>
         <SourceInput
-          key={scope}
           label={
             scope === "project"
               ? "Project name (required)"
               : "Trust domain name (required)"
           }
           name="target"
+          value={target}
+          onChange={(event) =>
+            onDraftChange({ scope, target: event.currentTarget.value })
+          }
           required
         />
         <Button

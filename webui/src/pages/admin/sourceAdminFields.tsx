@@ -141,6 +141,27 @@ export function readField(form: FormData, name: string) {
   return String(form.get(name) ?? "").trim();
 }
 
+// The login-keyed gate owns the lifetime; paging only unmounts individual rows.
+export function useSourceDrafts<Draft extends object>() {
+  const [drafts, setDrafts] = useState(() => new Map<string, Draft>());
+  return {
+    drafts,
+    storeDraft(name: string, draft: Draft) {
+      setDrafts((current) => new Map(current).set(name, draft));
+    },
+    clearDraft(name: string, submitted?: Draft) {
+      setDrafts((current) => {
+        const draft = current.get(name);
+        // A save can finish after the row remounts and receives another edit.
+        if (!draft || (submitted && draft !== submitted)) return current;
+        const next = new Map(current);
+        next.delete(name);
+        return next;
+      });
+    },
+  };
+}
+
 export function ConfirmSourceChange({
   action,
   target,

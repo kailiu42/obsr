@@ -22,14 +22,24 @@ import {
   sectionHeading,
   SourceInput,
   SourceSelect,
+  useSourceDrafts,
 } from "./sourceAdminFields";
 
 type Domain = Schema["TrustDomain"];
+type DomainDraft = { parent?: string; quota?: string };
+
+type DomainEdit = {
+  domain: Domain;
+  draft: DomainDraft | undefined;
+  onDraftChange: (draft: DomainDraft) => void;
+  onSaved: (submitted: DomainDraft) => void;
+};
 
 export function DomainsTab({ login }: { login: string }) {
   const query = useQuery(domainsOptions(login));
   const change = useChangeDomain(login);
   const [removed, setRemoved] = useState(false);
+  const { drafts, storeDraft, clearDraft } = useSourceDrafts<DomainDraft>();
   const { items, pagination } = useClientPagination(query.data ?? [], login);
 
   return (
@@ -86,6 +96,7 @@ export function DomainsTab({ login }: { login: string }) {
                           kind: "delete",
                           name: domain.name,
                         });
+                        clearDraft(domain.name);
                         setRemoved(true);
                       }}
                     />
@@ -106,7 +117,14 @@ export function DomainsTab({ login }: { login: string }) {
                         <DomainForm
                           login={login}
                           domains={query.data}
-                          domain={domain}
+                          edit={{
+                            domain,
+                            draft: drafts.get(domain.name),
+                            onDraftChange: (draft) =>
+                              storeDraft(domain.name, draft),
+                            onSaved: (submitted) =>
+                              clearDraft(domain.name, submitted),
+                          }}
                         />
                       </div>
                     </details>
@@ -129,14 +147,16 @@ export function DomainsTab({ login }: { login: string }) {
 function DomainForm({
   login,
   domains,
-  domain,
+  edit,
 }: {
   login: string;
   domains: Domain[];
-  domain?: Domain;
+  edit?: DomainEdit;
 }) {
   const title = useId();
   const change = useChangeDomain(login);
+  const domain = edit?.domain;
+  const draft = edit?.draft;
 
   return (
     <div className="tw:grid tw:gap-2">
@@ -166,8 +186,17 @@ function DomainForm({
             parent: readField(fields, "parent") || null,
             quota_bytes: quota,
           };
-          if (domain) {
-            change.mutate({ kind: "update", name: domain.name, body });
+          if (edit) {
+            void change
+              .mutateAsync({ kind: "update", name: edit.domain.name, body })
+              .then(
+                () => {
+                  if (draft) edit.onSaved(draft);
+                },
+                () => {
+                  // The mutation exposes the error in Feedback.
+                },
+              );
           } else {
             change.mutate(
               {
@@ -191,10 +220,18 @@ function DomainForm({
           <SourceInput label="Domain name (required)" name="name" required />
         )}
         <SourceSelect
-          key={`parent:${domain?.parent ?? ""}`}
           label="Parent domain"
           name="parent"
-          defaultValue={domain?.parent ?? ""}
+          defaultValue={edit ? undefined : ""}
+          value={edit ? (draft?.parent ?? domain?.parent ?? "") : undefined}
+          onChange={
+            edit &&
+            ((event) =>
+              edit.onDraftChange({
+                ...draft,
+                parent: event.currentTarget.value,
+              }))
+          }
         >
           <option value="">No parent</option>
           {domains
@@ -206,14 +243,21 @@ function DomainForm({
             ))}
         </SourceSelect>
         <SourceInput
-          key={`quota:${domain?.quota_bytes ?? ""}`}
           label="Storage quota (bytes)"
           name="quota"
           hint="Leave blank for no explicit quota."
           inputMode="numeric"
           pattern="[0-9]+"
           onInput={(event) => event.currentTarget.setCustomValidity("")}
-          defaultValue={domain?.quota_bytes ?? ""}
+          value={edit ? (draft?.quota ?? domain?.quota_bytes ?? "") : undefined}
+          onChange={
+            edit &&
+            ((event) =>
+              edit.onDraftChange({
+                ...draft,
+                quota: event.currentTarget.value,
+              }))
+          }
         />
         <Button
           type="submit"
