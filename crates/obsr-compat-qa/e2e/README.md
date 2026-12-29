@@ -28,8 +28,9 @@ provider), kind, kubectl, Helm, Rust, curl, jq, OpenSSL, RPM tooling, and
 loopback resolution for `api`, `build`, `id`, `storage`, `download`, and
 `worker` under `obsr.localhost`. Reserve the stock kind ports and `obsr-dev`
 for this run. Do not run the quickstart or another kind QA harness concurrently.
-The launcher refuses existing kind state or an existing `obsr-dev` and does
-not use the operator's Kubernetes context.
+The launcher requires a clean Git worktree and records the commit and tree
+IDs. It refuses existing kind state or an existing `obsr-dev` and does not
+use the operator's Kubernetes context.
 
 ```sh
 # Offline XML oracle and regression checks:
@@ -64,8 +65,9 @@ advertises positive `Ready`, then reach that replacement on its first attempt.
 
 The real-worker cases use a held RPM build to distinguish draining from a
 premature exit. They check the committed result and RPM, exit status/reason,
-and capacity behavior after process replacement. The exit budget starts at
-the successful final report, not at release of the held build. The real
+and capacity behavior after process replacement. The exit budget starts when
+the original attempt's successful report is first observed as committed.
+RPM visibility and download are checked separately. The real
 worker and the expiry control receive short-lived tokens; ordinary wire
 probes use a distinct service account with a longer lifetime. All controls,
 including worker disable via `obsr-admin worker disable` / `enable` and the

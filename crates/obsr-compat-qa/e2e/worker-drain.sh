@@ -68,6 +68,15 @@ esac
 [[ $# -le 1 ]] || die 'choose one matrix run'
 
 cd -- "$repo"
+clean_revision() {
+    local current
+    current=$(git status --porcelain=v1 --untracked-files=all)
+    [[ -z $current ]] || die 'commit or set aside worktree changes before collecting revision evidence'
+    [[ $(git rev-parse HEAD) == "$revision" ]] || die 'checkout revision changed during the matrix'
+}
+revision=$(git rev-parse HEAD)
+tree=$(git rev-parse 'HEAD^{tree}')
+clean_revision
 clusters=$(kind get clusters)
 if [[ -e $state ]] || grep -Fxq obsr-dev <<<"$clusters"; then
     die 'refusing to reuse an existing obsr-dev cluster or kind state'
@@ -88,6 +97,7 @@ pg_pid=
 cluster_started=0
 cleanup() {
     local rc=$1
+    if ! (clean_revision); then rc=1; fi
     if [[ -n $pg_pid ]]; then
         kill "$pg_pid" 2>/dev/null || true
         wait "$pg_pid" 2>/dev/null || true
@@ -105,7 +115,6 @@ trap 'cleanup "$?"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-revision=$(git rev-parse HEAD)
 roles=(admin backend api publisher)
 control_tag=drain-${revision:0:12}
 worker_tag=$control_tag
@@ -146,8 +155,8 @@ build_legacy() {
     done
 }
 
-printf 'test=%s\ncontrol=%s\nworker=%s\nmode=%s\n' "$revision" "$control_revision" \
-    "$worker_revision" "$mode" >"$OBSR_DRAIN_REPORT/revisions.txt"
+printf 'test=%s\ntest_tree=%s\nworktree=clean\ncontrol=%s\nworker=%s\nmode=%s\n' \
+    "$revision" "$tree" "$control_revision" "$worker_revision" "$mode" >"$OBSR_DRAIN_REPORT/revisions.txt"
 cargo build --locked -p obsr-compat-qa -p obsr-admin
 target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)
 export OBSR_DRAIN_QA_BIN=$target/debug/obsr-compat-qa
@@ -243,6 +252,7 @@ bash "$OBSR_DRAIN_HOOK" lifecycle bootstrap
 run_cases() {
     local filter=$1
     shift
+    clean_revision
     printf 'cargo test --locked -p obsr-compat-qa --test worker_drain -- --ignored --test-threads=1 %s %s\n' \
         "$filter" "$*" >>"$OBSR_DRAIN_REPORT/commands.txt"
     cargo test --locked -p obsr-compat-qa --test worker_drain -- \
@@ -262,8 +272,10 @@ esac
 "$kind_script" deploy-worker --set-string global.image.registry= \
     --set-string "worker.image.tag=$worker_tag" \
     --set worker.config.worker.slots=2 --set worker.config.worker.jobs=1
-kubectl -n obsr-workers set env daemonset/obsr-worker -c worker \
-    RUST_LOG=info,obsr_worker::session=debug
+if [[ $mode != pre-exit ]]; then
+    kubectl -n obsr-workers set env daemonset/obsr-worker -c worker \
+        RUST_LOG=info,obsr_worker::session=debug
+fi
 kubectl -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
 record_pods obsr-workers worker "obsr-worker:$worker_tag" 1
 if [[ $mode == pre-exit ]]; then

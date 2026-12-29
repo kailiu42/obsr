@@ -281,6 +281,32 @@ struct ExitWatch<'a> {
     observed: Option<(Pod, time::Instant, i64)>,
 }
 
+struct ReportTime {
+    observed: time::Instant,
+    observed_us: i64,
+}
+
+impl ReportTime {
+    fn capture() -> Self {
+        Self {
+            observed: time::Instant::now(),
+            observed_us: now_us(),
+        }
+    }
+
+    fn exit_deadline(&self) -> time::Instant {
+        self.observed + OBSERVE
+    }
+
+    fn check_exit(&self, observed: time::Instant) -> Result<()> {
+        ensure!(
+            observed <= self.exit_deadline(),
+            "original container termination was observed after the report-relative exit deadline"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct WorkerAvailability {
     disabled: bool,
@@ -617,7 +643,7 @@ impl Harness {
         self.artifact("management-disabled-replacement", &pod).await
     }
 
-    async fn settled(&self, attempt: &Attempt<'_>) -> Result<Job> {
+    async fn committed(&self, attempt: &Attempt<'_>) -> Result<(Job, ReportTime)> {
         let Attempt {
             project,
             package,
@@ -625,36 +651,21 @@ impl Harness {
             job: original,
         } = *attempt;
         let settlement = time::timeout(BUILD, async {
-            let mut committed = false;
             loop {
                 let job = self
                     .job(project, package)
                     .await?
                     .context("building job disappeared")?;
                 job.same_attempt(original)?;
-                if job.state == "done" {
+                if let Some(lease) = job.committed_lease_id {
                     ensure!(
-                        job.result.as_deref() == Some("succeeded")
-                            && job.committed_lease_id >= original.lease_id
+                        matches!(job.state.as_str(), "signing" | "finished" | "done")
+                            && job.result.as_deref() == Some("succeeded")
+                            && Some(lease) >= original.lease_id
                             && job.worker_id.as_deref() == Some(pod.worker.as_str()),
                         "unexpected committed RPM result: {job:?}"
                     );
-                    if !committed {
-                        self.artifact(
-                            &format!("{package}-commit-observed"),
-                            &json!({ "job": job, "observed_at_us": now_us() }),
-                        )
-                        .await?;
-                        committed = true;
-                    }
-                    // Publication may lag the durable commit. Do not time the
-                    // drain exit against a commit that has no visible result.
-                    let published: bool =
-                        serde_json::from_str(&self.hook(&["published", project, package]).await?)
-                            .context("decoding published RPM observation")?;
-                    if published {
-                        return Ok(job);
-                    }
+                    return Ok((job, ReportTime::capture()));
                 } else {
                     ensure!(
                         !matches!(job.state.as_str(), "scheduled" | "cancelled" | "failed")
@@ -696,6 +707,18 @@ impl Harness {
             pod,
             ..
         } = *attempt;
+        let published_at_us = until("successful RPM to become visible", BUILD, || async {
+            let published: bool =
+                serde_json::from_str(&self.hook(&["published", project, package]).await?)
+                    .context("decoding published RPM observation")?;
+            Ok(published.then(now_us))
+        })
+        .await?;
+        self.artifact(
+            &format!("{package}-published"),
+            &json!({ "job_id": build.id, "attempt": build.attempt, "observed_at_us": published_at_us }),
+        )
+        .await?;
         let history: Vec<History> = self.db(&["history", project, package]).await?;
         let [(id, attempt, code, worker_id, srcmd5)] = history.as_slice() else {
             anyhow::bail!("expected one terminal result for {project}/{package}: {history:?}");
@@ -742,8 +765,7 @@ impl Harness {
         let (reported, mut report_done) = tokio::sync::oneshot::channel();
         let result = tokio::try_join!(
             async {
-                let build = self.settled(attempt).await?;
-                let report = (build, time::Instant::now(), now_us());
+                let report = self.committed(attempt).await?;
                 let _ = reported.send(());
                 Ok::<_, anyhow::Error>(report)
             },
@@ -755,14 +777,13 @@ impl Harness {
             },
         );
         let archived_exit = exit.archive(self).await?;
-        let ((build, reported_at, reported_at_us), ()) = result?;
-        let deadline = reported_at + OBSERVE;
+        let ((build, report), ()) = result?;
         self.artifact(
             &format!("{label}-report"),
             &json!({
                 "job": build,
-                "successful_report_observed_at_us": reported_at_us,
-                "exit_deadline_us": reported_at_us + duration_us(OBSERVE),
+                "successful_report_observed_at_us": report.observed_us,
+                "exit_deadline_us": report.observed_us + duration_us(OBSERVE),
             }),
         )
         .await?;
@@ -770,7 +791,7 @@ impl Harness {
         // so the differential cannot pass on an unrelated build failure.
         let (rpm, exited) = tokio::join!(
             self.successful_rpm(attempt, &build),
-            exit.wait(self, case, released_at_us, deadline),
+            exit.wait(self, case, released_at_us, &report),
         );
         if !archived_exit {
             exit.archive(self).await?;
@@ -966,7 +987,7 @@ impl Harness {
             pod: &recovered,
             job: &next_job,
         };
-        let build = self.settled(&next_attempt).await?;
+        let (build, _) = self.committed(&next_attempt).await?;
         self.successful_rpm(&next_attempt, &build).await?;
         self.hook(&["delete", project]).await?;
         Ok(())
@@ -1186,10 +1207,10 @@ impl ExitWatch<'_> {
         harness: &Harness,
         case: Drain,
         released_at_us: i64,
-        deadline: time::Instant,
+        report: &ReportTime,
     ) -> Result<()> {
         if self.observed.is_none() {
-            time::timeout_at(deadline, self.track(harness))
+            time::timeout_at(report.exit_deadline(), self.track(harness))
                 .await
                 .context("timed out waiting for exact drained container termination after successful final report")??;
         }
@@ -1197,10 +1218,7 @@ impl ExitWatch<'_> {
             .observed
             .as_ref()
             .context("missing original container exit")?;
-        ensure!(
-            *observed_at <= deadline,
-            "original container termination was observed after the report-relative exit deadline"
-        );
+        report.check_exit(*observed_at)?;
         let id = self.original.container()?;
         let exit = pod
             .exit_matching(|exit| exit.container_id == id)
@@ -1340,6 +1358,21 @@ mod tests {
     use super::*;
 
     const TTL_US: i64 = 90_000_000;
+
+    #[test]
+    fn delayed_rpm_publication_cannot_extend_the_exit_deadline() -> Result<()> {
+        let report = ReportTime::capture();
+        let publication = report.observed + Duration::from_secs(60);
+        // The watcher can buffer an exit before publication. An on-time exit
+        // remains valid; a late exit cannot borrow time from publication.
+        report.check_exit(report.observed + Duration::from_secs(44))?;
+        let late_exit = publication - Duration::from_secs(5);
+        let error = report
+            .check_exit(late_exit)
+            .expect_err("55s is past the report deadline");
+        assert!(error.to_string().contains("report-relative exit deadline"));
+        Ok(())
+    }
 
     fn registration(generation: i64, timestamp: &str) -> Result<Registration> {
         let at_us = timestamp_us(timestamp)?;
