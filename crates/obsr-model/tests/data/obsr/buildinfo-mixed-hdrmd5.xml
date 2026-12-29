@@ -1,0 +1,9 @@
+<buildinfo project="Example:Update" repository="target" package="example:flavor">
+  <bdep name="example-lib" hdrmd5="0123456789abcdef0123456789abcdef" binary="example-lib-1.4.0-rc2.1.x86_64.rpm"/>
+  <bdep name="container:extra"/>
+  <bdep name="example-extra"/>
+  <bdep name="container:base" hdrmd5="fedcba9876543210fedcba9876543210"/>
+  <preinstallimage filename="_preinstallimage.0123456789abcdef0123456789abcdef">
+    <binary>rpm</binary>
+  </preinstallimage>
+</buildinfo>
