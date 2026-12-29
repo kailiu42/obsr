@@ -116,6 +116,13 @@ architecture. Inherit removes the local rule; broader rules still apply.
 project or package. If a metadata edit conflicts, copy your changes before
 reloading the latest version.
 
+On a project's **Meta** tab, use **SCC convergence policy** to view the
+effective policy and edit project-specific overrides. **Use default** removes
+one override on save; **Set empty list** records an explicit empty list.
+**Restore defaults** clears all policy overrides after confirmation. If
+someone else changes the policy before you save, reload to get their current
+settings; reloading discards your draft.
+
 **Signing Key** shows the effective project key, including inherited keys,
 and offers the public key as an `.asc` file. To delete a project or package,
 open its **Overview** and confirm the name. Resolve any blocking references

@@ -1,5 +1,6 @@
 import { AxeBuilder } from "@axe-core/playwright";
 import { test as base, expect, type Page, type Route } from "@playwright/test";
+import type { Schema } from "../../src/api/client";
 import { authenticated } from "../../src/test/fixtures";
 import {
   project,
@@ -15,6 +16,17 @@ import {
 } from "../../src/test/fixtures/p1";
 import { mockArchitectures, mockWrites } from "./mockWrites";
 export { expect };
+
+export const defaultSccPolicy = {
+  mode: "legacy",
+  max_waves: 2,
+  on_limit: "held",
+  equivalence: "meta",
+  scope: "internal",
+  internal_edges: [],
+  downstream_edges: [],
+  required_local_producers: [],
+} satisfies Schema["EffectiveSccPolicy"];
 
 export async function mockProjects(page: Page, writes = mockWrites()) {
   const documents = new Map<string, string>();
@@ -44,6 +56,17 @@ export async function mockProjects(page: Page, writes = mockWrites()) {
         if (request.method() !== "GET") return route.fulfill({ status: 405 });
         return route.fulfill({
           json: { source: null, can_edit: false, can_sync: false },
+        });
+      case "scc-policy":
+        if (request.method() !== "GET") return route.fulfill({ status: 405 });
+        return route.fulfill({
+          json: {
+            revision: 0,
+            effective_revision: 0,
+            explicit: {},
+            effective: defaultSccPolicy,
+          },
+          headers: { ETag: '"scc-policy-1-0"' },
         });
       case "files": {
         const rev = searchParams.get("rev");

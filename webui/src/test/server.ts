@@ -1,5 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
+import type { Schema } from "../api/client";
 import type { Problem } from "../api/problem";
 import { anonymous, logout } from "./fixtures";
 import {
@@ -25,6 +26,22 @@ export function problemResponse(problem: Problem) {
 
 const base = "/ui-api/v1/projects/:project";
 const packagePath = `${base}/packages/:pkg`;
+export const defaultSccPolicy = {
+  revision: 0,
+  effective_revision: 0,
+  explicit: {},
+  effective: {
+    mode: "legacy",
+    max_waves: 2,
+    on_limit: "held",
+    equivalence: "meta",
+    scope: "internal",
+    internal_edges: [],
+    downstream_edges: [],
+    required_local_producers: [],
+  },
+} satisfies Schema["SccPolicyDocument"];
+
 export const server = setupServer(
   http.get("/ui-api/v1/architectures", () =>
     HttpResponse.json([
@@ -49,6 +66,11 @@ export const server = setupServer(
   http.get(base, () => HttpResponse.json(project)),
   http.get(`${base}/flags`, () =>
     HttpResponse.json({ flags: [] }, { headers: { ETag: project.meta_etag } }),
+  ),
+  http.get(`${base}/scc-policy`, ({ params }) =>
+    HttpResponse.json(defaultSccPolicy, {
+      headers: { ETag: `"scc-policy-${params.project}-0"` },
+    }),
   ),
   http.get(`${base}/packages`, ({ request }) =>
     HttpResponse.json(packageList(new URL(request.url).searchParams)),

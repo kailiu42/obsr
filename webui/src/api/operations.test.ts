@@ -53,6 +53,8 @@ it.each([
   ["getResourceStatistics", "/ui-api/v1/resource-statistics", "get"],
   ["getProjectMeta", `${project}/meta`, "get"],
   ["putProjectMeta", `${project}/meta`, "put"],
+  ["getProjectSccPolicy", `${project}/scc-policy`, "get"],
+  ["putProjectSccPolicy", `${project}/scc-policy`, "put"],
   ["getPrjconf", `${project}/prjconf`, "get"],
   ["putPrjconf", `${project}/prjconf`, "put"],
   ["getPackageMeta", `${pkg}/meta`, "get"],

@@ -13,6 +13,7 @@ import { yoctoRoleOptions } from "../api/queries/yocto";
 import { Button } from "../components/ui/button";
 import { Textarea } from "../components/ui/textarea";
 import { isLayerProject } from "../pages/project/isLayerProject";
+import { SccPolicySettings } from "../pages/project/SccPolicySettings";
 import { isKirkstone, kirkstoneAdvisory } from "../pages/project/yoctoRelease";
 import { YoctoSettings } from "../pages/project/YoctoSettings";
 import { PackageScmsync } from "../scmsync/PackageScmsync";
@@ -292,6 +293,11 @@ export function ProjectMetaPage() {
         canEdit={data.permissions.edit_meta}
       />
       <YoctoSettings project={project} canEdit={data.permissions.edit_meta} />
+      <SccPolicySettings
+        project={project}
+        canEdit={data.permissions.edit_meta}
+        repositories={data.repositories}
+      />
       <ScmsyncSettings project={project} layer={isLayerProject(role?.role)} />
     </div>
   );

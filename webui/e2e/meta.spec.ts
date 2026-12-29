@@ -24,6 +24,11 @@ test("saving project metadata refreshes metadata, overview with repositories and
   await page.keyboard.insertText(content);
   await expect(editor).toHaveText(content);
   await expectHighlight(editor, "title");
+  await expect(
+    page
+      .getByRole("form", { name: "SCC convergence policy", exact: true })
+      .getByLabel("Mode", { exact: true }),
+  ).toHaveValue("legacy");
   await checkA11y(page);
 
   const reads: string[] = [];
@@ -32,7 +37,7 @@ test("saving project metadata refreshes metadata, overview with repositories and
     if (request.method() === "GET" && pathname.startsWith(project))
       reads.push(pathname);
   });
-  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Changes saved")).toBeVisible();
   await expect(editor).toHaveAttribute("aria-readonly", "true");
   await expect(editor).toHaveText(content);
@@ -63,7 +68,7 @@ test("server validation details are visible alongside the editable draft", async
   const editor = page.getByRole("textbox", { name: "Project metadata" });
   await editor.press("ControlOrMeta+a");
   await page.keyboard.insertText("<project>");
-  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(detail);
   await expect(editor).toBeEditable();
   await expect(editor).toHaveText("<project>");
