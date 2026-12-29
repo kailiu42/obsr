@@ -21,7 +21,14 @@ type FlagSource = {
   arch?: string | null;
 };
 
-function indexRules({ flags }: PackageFlags, level: "package" | "project") {
+type PackageFlagSource = Omit<FlagSource, "level"> & {
+  level: FlagSource["level"] | "config" | "unavailable";
+};
+
+function indexRules(
+  flags: PackageFlags["flags"],
+  level: "package" | "project",
+) {
   const states = new Map<
     string,
     { state: BuildRule["state"]; source: FlagSource }
@@ -57,29 +64,17 @@ function indexRules({ flags }: PackageFlags, level: "package" | "project") {
 
 const defaultSource: FlagSource = { level: "default" };
 
-export function flagCells(
-  settings: FlagSettings,
-  projectFallback?: ProjectFlags,
-) {
-  const current = indexRules(settings, projectFallback ? "package" : "project");
-  const project = projectFallback
-    ? indexRules(projectFallback, "project")
-    : current;
-  const maintenanceRelease = (projectFallback ?? settings).maintenanceRelease;
+export function flagCells(settings: ProjectFlags) {
+  const current = indexRules(settings.flags, "project");
   return (kind: FlagKind, repository: string | null, arch: string | null) => {
     const direct = current.at(kind, repository, arch);
-    const inherited =
-      current.wider(kind, repository, arch) ??
-      (projectFallback
-        ? (project.at(kind, repository, arch) ??
-          project.wider(kind, repository, arch))
-        : undefined);
+    const inherited = current.wider(kind, repository, arch);
     // "Inherit" previews the fallback after discarding this cell's rule.
     const defaultDisabled =
       kind === "debuginfo" ||
       (kind === "build" &&
-        maintenanceRelease &&
-        project.buildScopes === (!projectFallback && direct ? 1 : 0));
+        settings.maintenanceRelease &&
+        current.buildScopes === (direct ? 1 : 0));
     const fallback =
       inherited?.state ?? (defaultDisabled ? "disable" : "enable");
     return {
@@ -87,6 +82,44 @@ export function flagCells(
       inherited: fallback,
       effective: direct?.state ?? fallback,
       source: direct?.source ?? inherited?.source ?? defaultSource,
+    };
+  };
+}
+
+export function packageFlagCells(
+  flags: PackageFlags["flags"],
+  targets: readonly Schema["ProjectFlagTarget"][],
+) {
+  const current = indexRules(flags, "package");
+  const baseline = new Map<string, Schema["ProjectFlagTarget"]>();
+  for (const target of targets) {
+    baseline.set(JSON.stringify([target.repository, target.arch]), target);
+  }
+  return (kind: FlagKind, repository: string | null, arch: string | null) => {
+    const direct = current.at(kind, repository, arch);
+    const wider = current.wider(kind, repository, arch);
+    // Only declared targets have a project baseline; wide scopes may span
+    // multiple targets with different inheritance.
+    const project =
+      !wider && repository !== null && arch !== null
+        ? baseline.get(JSON.stringify([repository, arch]))?.[kind]
+        : undefined;
+    const inherited = wider?.state ?? project?.state ?? null;
+    const inheritedSource: PackageFlagSource =
+      wider?.source ??
+      (project?.source === "project"
+        ? {
+            level: project.source,
+            repository: project.repository,
+            arch: project.arch,
+          }
+        : { level: project?.source ?? "unavailable" });
+    return {
+      direct: direct?.state ?? ("inherit" as const),
+      inherited,
+      effective: direct?.state ?? inherited,
+      source: direct?.source ?? inheritedSource,
+      inheritedSource,
     };
   };
 }

@@ -1,7 +1,7 @@
 import type { Locator, Page } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { authenticated } from "../src/test/fixtures";
-import { matrix, meta, project } from "../src/test/fixtures/p1";
+import { flagBaseline, matrix, meta, project } from "../src/test/fixtures/p1";
 import { admin, configuration, workers } from "./support/adminFixtures";
 import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
@@ -78,6 +78,25 @@ async function mockManagement(page: Page) {
         ],
       } satisfies Schema["BuildRules"],
       headers: { ETag: project.meta_etag },
+    }),
+  );
+  await page.route(`${projectApi}/flag-baseline`, (route) =>
+    route.fulfill({
+      json: {
+        ...flagBaseline,
+        targets: flagBaseline.targets.map((target) => ({
+          ...target,
+          build:
+            target.arch === "x86_64"
+              ? {
+                  state: "disable",
+                  source: "project",
+                  repository: target.repository,
+                  arch: target.arch,
+                }
+              : { ...target.build, source: "default" },
+        })),
+      } satisfies Schema["ProjectFlagBaseline"],
     }),
   );
   await page.route(`${projectApi}/roles`, (route) =>
@@ -273,7 +292,9 @@ for (const visual of visualCases) {
         .getByRole("row", { name: /^standard \/ x86_64/ })
         .getByRole("cell")
         .first();
-      await expect(build).toContainText(/Effective: Disabled \(Project/);
+      await expect(build).toContainText(
+        "Effective: Disabled (Project · standard / x86_64)",
+      );
       await auditVisual(page, info, visual, "package-flags");
     });
 

@@ -8,6 +8,8 @@ export const keys = {
   workerStatus: () => ["workerStatus"] as const,
   projectKey: (project: string) => ["project", project, "key"] as const,
   flags: (project: string) => ["project", project, "flags"] as const,
+  flagBaseline: (project: string) =>
+    ["project", project, "flagBaseline"] as const,
   packageFlags: (project: string, pkg: string) =>
     ["project", project, "package", pkg, "flags"] as const,
   roles: (project: string, pkg?: string) =>

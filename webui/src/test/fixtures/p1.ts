@@ -22,6 +22,39 @@ export const project = {
     rebuild: true,
   },
 } satisfies Schema["ProjectDetail"];
+export const flagBaseline = {
+  version: "baseline-v1",
+  targets: project.repositories.flatMap(({ name, archs }) =>
+    archs.map((arch): Schema["ProjectFlagTarget"] => ({
+      repository: name,
+      arch,
+      build: {
+        state: "enable",
+        source: "project",
+        repository: null,
+        arch: null,
+      },
+      publish: {
+        state: "enable",
+        source: "default",
+        repository: null,
+        arch: null,
+      },
+      useforbuild: {
+        state: "enable",
+        source: "default",
+        repository: null,
+        arch: null,
+      },
+      debuginfo: {
+        state: arch === "x86_64" ? "enable" : null,
+        source: arch === "x86_64" ? "config" : "unavailable",
+        repository: null,
+        arch: null,
+      },
+    })),
+  ),
+} satisfies Schema["ProjectFlagBaseline"];
 export const projects = {
   items: [{ name: project.name, title: project.title }],
   next_cursor: null,

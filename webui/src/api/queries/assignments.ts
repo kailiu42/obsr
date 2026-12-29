@@ -19,6 +19,7 @@ export type AssignmentWrite<T> = { body: T; etag: string };
 type WriteHeaders = { "If-Match": string; "X-CSRF-Token": string };
 
 const flagsPath = "/ui-api/v1/projects/{project}/flags";
+const flagBaselinePath = "/ui-api/v1/projects/{project}/flag-baseline";
 const packageFlagsPath =
   "/ui-api/v1/projects/{project}/packages/{package}/flags";
 const projectMetaPath = "/ui-api/v1/projects/{project}/meta";
@@ -95,6 +96,22 @@ export function flagsOptions(project: string) {
   });
 }
 
+export function flagBaselineOptions(project: string) {
+  return queryOptions({
+    queryKey: keys.flagBaseline(project),
+    async queryFn({ signal }) {
+      return unwrap(
+        await api.GET(flagBaselinePath, {
+          params: { path: { project } },
+          signal,
+        }),
+      );
+    },
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
 export function packageFlagsOptions(project: string, packageName: string) {
   return queryOptions({
     queryKey: keys.packageFlags(project, packageName),
@@ -149,6 +166,8 @@ export async function invalidateAssignments(
             ? keys.flags(project)
             : keys.packageFlags(project, pkg),
       }),
+    (except === "flags" || (pkg === undefined && except !== "roles")) &&
+      client.invalidateQueries({ queryKey: keys.flagBaseline(project) }),
   ]);
 }
 
