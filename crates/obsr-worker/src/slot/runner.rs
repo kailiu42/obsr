@@ -473,7 +473,9 @@ impl Job {
         }
         if self.shadow.is_some() && !inputs.sources.is_empty() {
             let prepared = Arc::new((info, inputs));
-            if let (Some(boot), Some(cgroups)) = (&self.runtime.native_kvm, &self.runtime.cgroups) {
+            if let (Some(profile), Some(cgroups)) =
+                (&self.runtime.native_kvm, &self.runtime.cgroups)
+            {
                 let request = shadow::Request {
                     slot: self.runtime.config.worker.slots + self.slot,
                     root: self.root.clone(),
@@ -488,7 +490,7 @@ impl Job {
                 };
                 match shadow::start(
                     &self.runtime.config,
-                    boot.clone(),
+                    profile.clone(),
                     cgroups.clone(),
                     request,
                     self.cancel.clone(),

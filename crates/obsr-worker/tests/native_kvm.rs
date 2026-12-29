@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Real native QEMU/vsock acceptance on Linux x86_64; no emulation fallback.
 //!
-//! Install a host-managed native runner archive (default
-//! `/usr/lib/obsr/native-runner.cpio` or `OBSR_NATIVE_KVM_RUNNER`) with the
-//! `leap16-rpm-v1` bootstrap identity and SHA-256 of the checked-in `rpms.lock`,
-//! plus `/boot/kernel.obs.guest` and `/boot/initrd.obs.guest` (or explicit
-//! `OBSR_NATIVE_KVM_FALLBACK_KERNEL` and `OBSR_NATIVE_KVM_FALLBACK_INITRD`).
-//! `/dev/kvm` and `/dev/vhost-vsock` must be accessible.
+//! Set `OBSR_TEST_BOOT_RPM` to a test project RPM built as
+//! `kernel-obs-build-1-1.x86_64.rpm`, and `OBSR_TEST_BOOT_SHA256` to the
+//! verified SHA-256 of that artifact. Its `/boot` kernel and matching initrd
+//! must boot with virtio-vsock and provide usable `modprobe` and `mkfs.ext4`.
+//! Every attempt packs this RPM into frozen VMinstall; the worker reads no
+//! host boot files. `/dev/kvm` and `/dev/vhost-vsock` must be accessible.
 //!
 //! The worker compare tests also require a disposable root runner with
-//! `/usr/bin/build`, obs-build's KVM kernel/initrd, two CPUs, 7 GiB of RAM and
+//! `/usr/bin/build`, two CPUs, 8 GiB of usable RAM and
 //! 5 GiB of free temporary storage. `OBSR_NATIVE_KVM_CGROUP` must name a
 //! dedicated writable cgroup v2 directory with `cpu` and `memory` enabled in
 //! its `cgroup.subtree_control`; each worker gets a separate child.
@@ -44,8 +44,6 @@
 //! GNU patch attempt evidence. This is harness evidence, not a production
 //! commit receipt or a validated QA v1 bundle.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-
 #[path = "../../obsr-builder/tests/fixtures/buildtime/support.rs"]
 mod buildtime;
 #[path = "../../obsr-builder/tests/fixtures/leap_patch/support.rs"]
@@ -62,23 +60,28 @@ use std::{
     borrow::Cow,
     env,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Seek as _},
     os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use fixture::{
-    ARCH, ATTRIBUTE_PACKAGE, BOOTSTRAP, DISK, Fixture, LOCK, MEMORY, has_log_line,
-    install_and_apply, log_tail, verify_file_attributes,
+    ARCH, ATTRIBUTE_PACKAGE, DISK, Fixture, MEMORY, has_log_line, install_and_apply, log_tail,
+    verify_file_attributes,
 };
 use obsr_builder::{
+    core::TrustedProfile,
     driver::{Cancellation, ReapError, RunRequest, RunResult},
-    kvm::{self, BootPlan, VmBudget},
+    kvm::{
+        self, BootPlan, VmBudget,
+        extract::{CHILD_ARG, child_main},
+    },
 };
 use obsr_proto::builder::v1::{
-    BuildLane, CheckOutcome, ExecutionProfile, FileRole, IsolationClass, Outcome, Phase, Sample,
-    SampleKind, SampleProvenance, ServerIdentity, Start, StopReason, build_limits,
+    Blob, BootstrapProfile, BuildLane, BuildSpec, CheckOutcome, Dependency, DependencyFlags,
+    ExecutionProfile, FileRole, InputOrigin, InputOriginKind, IsolationClass, Nevra, Outcome,
+    Phase, Sample, SampleKind, SampleProvenance, ServerIdentity, Start, StopReason, build_limits,
     build_spec::Identity, envelope::Body, tool_status,
 };
 use prost::Message;
@@ -96,6 +99,10 @@ const VM: VmBudget = VmBudget {
     root_bytes: DISK + 256 * 1024 * 1024,
     jobs: 2,
 };
+const BOOT_NAME: &str = "kernel-obs-build";
+const BOOT_FILENAME: &str = "kernel-obs-build-1-1.x86_64.rpm";
+const BOOT_GRANT: u64 = 512 * 1024 * 1024;
+const AGENT: &[u8] = include_bytes!(env!("OBSR_EMBEDDED_AGENT"));
 const STOP_MARKER: &str = "obsr-native-kvm-ready-to-stop";
 const ISOLATION_MARKER: &str = "obsr-native-kvm-isolation-ok";
 const MEMORY_MARKER: &str = "obsr-native-kvm-memory-pressure";
@@ -287,17 +294,15 @@ fn artifact(run: &RunResult, basename: &str, role: FileRole) -> Result<PathBuf> 
     Ok(path)
 }
 
-fn run(bundle: &BootPlan, fixture: &mut Fixture, scenario: Scenario) -> Result<Attempt> {
+fn run(boot_rpm: &FrozenBoot, fixture: &mut Fixture, scenario: Scenario) -> Result<Attempt> {
     let slot = tempdir()?;
     let staging = tempdir()?;
     let run_id = scenario.run_id();
-    let profile = ExecutionProfile {
-        profile_id: bundle.profile().id.clone(),
-        isolation: IsolationClass::Kvm.into(),
-    };
+    let profile = kvm::trusted_profile();
+    let execution = execution_profile(&profile);
     let mut spec = match scenario {
-        Scenario::Buildtime(case, tools) => case.spec(fixture, run_id, profile, tools)?,
-        _ => fixture.spec(run_id, profile, true, |recipe| scenario.recipe(recipe))?,
+        Scenario::Buildtime(case, tools) => case.spec(fixture, run_id, execution, tools)?,
+        _ => fixture.spec(run_id, execution, true, |recipe| scenario.recipe(recipe))?,
     };
     if let Scenario::RecipeChecks(case) = scenario {
         spec.identity = Some(Identity::Server(ServerIdentity {
@@ -324,18 +329,7 @@ fn run(bundle: &BootPlan, fixture: &mut Fixture, scenario: Scenario) -> Result<A
         // Keep VM RAM unchanged so only the build cgroup can run out of memory.
         budget.memory_bytes = LOW_MEMORY;
     }
-    let spec = spec.encode_to_vec();
-    let start = Start {
-        spec_sha256: Sha256::digest(&spec).to_vec(),
-        spec,
-    };
-    let object_path = fixture.work.path().join("objects");
-    // Virtio block capacity is in sectors; object spans exclude this padding.
-    let objects = OpenOptions::new().write(true).open(&object_path)?;
-    let size = objects.metadata()?.len();
-    objects.set_len(size.div_ceil(512) * 512)?;
-    drop(objects);
-    let objects = File::open(&object_path)?;
+    let (start, objects) = boot_rpm.freeze(fixture, spec, &profile)?;
     let cancellation = Cancellation::default();
     let mut log = Vec::new();
     let mut qemu = None;
@@ -348,17 +342,29 @@ fn run(bundle: &BootPlan, fixture: &mut Fixture, scenario: Scenario) -> Result<A
     } else {
         VM
     };
-    let result = kvm::execute(
-        bundle,
+    let result = kvm::execute_selected_in_cgroup(
+        &profile,
         budget,
         slot.path(),
+        None,
         RunRequest {
             run_id,
             start,
             objects: &objects,
-            profile: bundle.profile(),
+            profile: &profile,
             staging: staging.path(),
             cancellation: &cancellation,
+        },
+        |objects, spec| {
+            Ok(BootPlan::select(
+                spec,
+                objects,
+                BOOT_GRANT,
+                &cancellation,
+                None,
+                AGENT,
+                true,
+            )?)
         },
         |event| {
             if let Body::Sample(sample) = event
@@ -456,51 +462,139 @@ fn qemu_child() -> Result<OwnedFd> {
     Ok(fd)
 }
 
-fn host_boot_plan() -> Result<BootPlan> {
-    let runner = env::var_os("OBSR_NATIVE_KVM_RUNNER").map(PathBuf::from);
-    let fallback_kernel = env::var_os("OBSR_NATIVE_KVM_FALLBACK_KERNEL").map(PathBuf::from);
-    let fallback_initrd = env::var_os("OBSR_NATIVE_KVM_FALLBACK_INITRD").map(PathBuf::from);
-    let fallback = match (&fallback_kernel, &fallback_initrd) {
-        (Some(kernel), Some(initrd)) => Some((kernel.as_path(), initrd.as_path())),
-        (None, None) => None,
-        _ => bail!(
-            "set both OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD or omit both"
-        ),
-    };
-    let bundle = BootPlan::load(runner.as_deref(), fallback)?;
-    let lock_digest: [u8; 32] = Sha256::digest(LOCK).into();
-    ensure!(
-        bundle.profile().bootstrap_id == BOOTSTRAP
-            && bundle.profile().bootstrap_sha256 == lock_digest,
-        "host-managed runner must bind {BOOTSTRAP} to rpms.lock (sha256 {})",
-        hex::encode(lock_digest)
-    );
-    bundle.probe()?;
-    Ok(bundle)
+fn execution_profile(profile: &TrustedProfile) -> ExecutionProfile {
+    ExecutionProfile {
+        profile_id: profile.id.clone(),
+        isolation: IsolationClass::Kvm.into(),
+    }
 }
 
-#[tokio::test]
-#[ignore = "requires obs-build KVM, a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
+struct FrozenBoot {
+    path: PathBuf,
+    sha256: [u8; 32],
+}
+
+impl FrozenBoot {
+    fn load() -> Result<Self> {
+        kvm::check_host()?;
+        let path =
+            PathBuf::from(env::var_os("OBSR_TEST_BOOT_RPM").context("set OBSR_TEST_BOOT_RPM")?)
+                .canonicalize()?;
+        let sha256 = hex::decode(env::var("OBSR_TEST_BOOT_SHA256")?)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("OBSR_TEST_BOOT_SHA256 must be a SHA-256 digest"))?;
+        Ok(Self { path, sha256 })
+    }
+
+    fn freeze(
+        &self,
+        fixture: &Fixture,
+        mut spec: BuildSpec,
+        profile: &TrustedProfile,
+    ) -> Result<(Start, File)> {
+        let object_path = fixture.work.path().join("objects");
+        let mut store = OpenOptions::new().write(true).open(&object_path)?;
+        let disk_offset = store.seek(io::SeekFrom::End(0))?;
+        let size_bytes = io::copy(&mut File::open(&self.path)?, &mut store)?;
+        let inputs = spec.inputs.as_mut().context("missing fixture inputs")?;
+        let id = inputs.objects.last().map_or(1, |object| object.id + 1);
+        inputs.objects.push(Blob {
+            id,
+            disk_offset,
+            size_bytes,
+            sha256: self.sha256.to_vec(),
+        });
+        inputs
+            .dependencies
+            .as_mut()
+            .context("fixture dependencies")?
+            .entries
+            .push(Dependency {
+                object_id: id,
+                nevra: Some(Nevra {
+                    name: BOOT_NAME.into(),
+                    version: Some("1".into()),
+                    release: Some("1".into()),
+                    arch: Some(ARCH.into()),
+                    ..Default::default()
+                }),
+                binary: Some(BOOT_FILENAME.into()),
+                origin: Some(InputOrigin {
+                    kind: InputOriginKind::PublicObs.into(),
+                    project: Some("openSUSE:Leap:16.0".into()),
+                    repository: Some("standard".into()),
+                    repository_arch: Some(ARCH.into()),
+                    ..Default::default()
+                }),
+                flags: Some(DependencyFlags {
+                    vminstall: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        let install = inputs.install.as_mut().context("fixture install plan")?;
+        install.bootstrap_profile = Some(BootstrapProfile {
+            profile_id: profile.bootstrap_id.clone(),
+            sha256: profile.bootstrap_sha256.to_vec(),
+        });
+        install
+            .vminstall
+            .as_mut()
+            .context("fixture VM-install list")?
+            .object_ids
+            .push(id);
+        // Virtio block capacity is in sectors; object spans exclude this padding.
+        store.set_len((disk_offset + size_bytes).next_multiple_of(512))?;
+        drop(store);
+        let spec = spec.encode_to_vec();
+        Ok((
+            Start {
+                spec_sha256: Sha256::digest(&spec).to_vec(),
+                spec,
+            },
+            File::open(object_path)?,
+        ))
+    }
+
+    fn comparison_plan(&self) -> Result<BootPlan> {
+        let mut fixture = Fixture::prepare(true)?;
+        let profile = kvm::trusted_profile();
+        let run_id = "native-kvm-comparison-pin";
+        let spec = fixture.spec(run_id, execution_profile(&profile), true, |recipe| {
+            Cow::Borrowed(recipe)
+        })?;
+        let (start, objects) = self.freeze(&fixture, spec, &profile)?;
+        let spec =
+            obsr_builder::core::validate(&start, run_id, &profile, objects.metadata()?.len())?;
+        Ok(BootPlan::select(
+            &spec,
+            &objects,
+            BOOT_GRANT,
+            &Cancellation::default(),
+            None,
+            AGENT,
+            true,
+        )?)
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
 async fn worker_build_checks_project_certificate_from_tls_gateway() -> Result<()> {
-    support::check_native_project_certificate(&host_boot_plan()?).await
+    support::check_native_project_certificate(&FrozenBoot::load()?).await
 }
 
-#[tokio::test]
-#[ignore = "requires obs-build KVM, a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
+#[tokio::main(flavor = "current_thread")]
 async fn worker_build_checks_project_public_key_from_tls_gateway() -> Result<()> {
-    support::check_native_project_public_key(&host_boot_plan()?).await
+    support::check_native_project_public_key(&FrozenBoot::load()?).await
 }
 
-#[tokio::test]
-#[ignore = "requires obs-build KVM, a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
+#[tokio::main(flavor = "current_thread")]
 async fn worker_compare_rpm_publishes_only_obs_build() -> Result<()> {
-    support::check_rpm_compare(&host_boot_plan()?).await
+    support::check_rpm_compare(&FrozenBoot::load()?).await
 }
 
-#[test]
-#[ignore = "requires a signed native KVM bundle and pinned Leap build-time service fixtures"]
 fn buildtime_services_replay() -> Result<()> {
-    let bundle = host_boot_plan()?;
+    let bundle = FrozenBoot::load()?;
     let mut fixture = Fixture::prepare(true)?;
     buildtime::verify_replay(|case| {
         let built = run(
@@ -530,10 +624,8 @@ fn buildtime_services_replay() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn builds_rpm_and_srpm_and_installs_offline() -> Result<()> {
-    let bundle = host_boot_plan()?;
+    let bundle = FrozenBoot::load()?;
     let mut patch = Fixture::prepare(false)?;
     let built = run(&bundle, &mut patch, Scenario::Patch)?;
     let replay = built.expect(Outcome::Success)?;
@@ -549,10 +641,8 @@ fn builds_rpm_and_srpm_and_installs_offline() -> Result<()> {
     )
 }
 
-#[test]
-#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn server_lane_recipe_check_policy_preserves_fatal_file_validation() -> Result<()> {
-    let bundle = host_boot_plan()?;
+    let bundle = FrozenBoot::load()?;
     let mut fixture = Fixture::prepare(true)?;
     for case in [
         RecipeChecks::EnabledFailure,
@@ -600,10 +690,8 @@ fn server_lane_recipe_check_policy_preserves_fatal_file_validation() -> Result<(
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn isolates_recipe_limits_and_preserves_packaged_permissions_and_caps() -> Result<()> {
-    let bundle = host_boot_plan()?;
+    let bundle = FrozenBoot::load()?;
     let mut attrs = Fixture::prepare(true)?;
     let built = run(&bundle, &mut attrs, Scenario::Attributes)?;
     let checked = built.expect(Outcome::Success)?;
@@ -623,10 +711,8 @@ fn isolates_recipe_limits_and_preserves_packaged_permissions_and_caps() -> Resul
     )
 }
 
-#[test]
-#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn rejects_insufficient_allocation_and_oversized_output() -> Result<()> {
-    let bundle = host_boot_plan()?;
+    let bundle = FrozenBoot::load()?;
     let mut attrs = Fixture::prepare(true)?;
     let insufficient = run(&bundle, &mut attrs, Scenario::InsufficientAllocation)?;
     let Err(error) = insufficient.result else {
@@ -648,10 +734,8 @@ fn rejects_insufficient_allocation_and_oversized_output() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn cancellation_reaps_qemu_without_artifacts() -> Result<()> {
-    let bundle = host_boot_plan()?;
+    let bundle = FrozenBoot::load()?;
     let mut attrs = Fixture::prepare(true)?;
     let stopped = run(&bundle, &mut attrs, Scenario::Cancel)?;
     stopped.expect(Outcome::Canceled)?;
@@ -663,10 +747,8 @@ fn cancellation_reaps_qemu_without_artifacts() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn cgroup_oom_reaps_qemu_and_reports_failure_without_artifacts() -> Result<()> {
-    let bundle = host_boot_plan()?;
+    let bundle = FrozenBoot::load()?;
     let mut attrs = Fixture::prepare(true)?;
     let attempt = run(&bundle, &mut attrs, Scenario::LowMemory)?;
     let failed = attempt.expect(Outcome::RecipeFailure)?;
@@ -690,10 +772,8 @@ fn cgroup_oom_reaps_qemu_and_reports_failure_without_artifacts() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn disconnection_reaps_qemu_without_partial_artifacts() -> Result<()> {
-    let bundle = host_boot_plan()?;
+    let bundle = FrozenBoot::load()?;
     let mut attrs = Fixture::prepare(true)?;
     let dropped = run(&bundle, &mut attrs, Scenario::Disconnect)?;
     let Err(error) = dropped.result else {
@@ -715,5 +795,107 @@ fn disconnection_reaps_qemu_without_partial_artifacts() -> Result<()> {
         }),
         "unexpected error after QEMU disconnected: {error:#}"
     );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref().is_some_and(|arg| arg == CHILD_ARG) {
+        std::process::exit(child_main(args));
+    }
+    // Boot selection starts the restricted child by re-executing this binary.
+    // Keep the real VM cases opt-in, just as they were under libtest.
+    let mut list = false;
+    let mut enabled = false;
+    let mut exact = false;
+    let mut filters = Vec::new();
+    let mut skips = Vec::new();
+    let mut args = first.into_iter().chain(args);
+    while let Some(arg) = args.next() {
+        let arg = arg.to_str().context("invalid test argument")?;
+        match arg {
+            "--ignored" | "--include-ignored" => enabled = true,
+            "--list" => list = true,
+            "--exact" => exact = true,
+            "--nocapture" | "--show-output" | "--quiet" | "-q" => {}
+            "--skip" => skips.push(args.next().context("missing --skip filter")?),
+            "--test-threads" => {
+                args.next().context("missing --test-threads value")?;
+            }
+            flag if flag.starts_with("--test-threads=") => {}
+            other => filters.push(other.to_owned()),
+        }
+    }
+    type Case = (&'static str, fn() -> Result<()>);
+    let cases: &[Case] = &[
+        (
+            "worker_build_checks_project_certificate_from_tls_gateway",
+            worker_build_checks_project_certificate_from_tls_gateway,
+        ),
+        (
+            "worker_build_checks_project_public_key_from_tls_gateway",
+            worker_build_checks_project_public_key_from_tls_gateway,
+        ),
+        (
+            "worker_compare_rpm_publishes_only_obs_build",
+            worker_compare_rpm_publishes_only_obs_build,
+        ),
+        ("buildtime_services_replay", buildtime_services_replay),
+        (
+            "builds_rpm_and_srpm_and_installs_offline",
+            builds_rpm_and_srpm_and_installs_offline,
+        ),
+        (
+            "server_lane_recipe_check_policy_preserves_fatal_file_validation",
+            server_lane_recipe_check_policy_preserves_fatal_file_validation,
+        ),
+        (
+            "isolates_recipe_limits_and_preserves_packaged_permissions_and_caps",
+            isolates_recipe_limits_and_preserves_packaged_permissions_and_caps,
+        ),
+        (
+            "rejects_insufficient_allocation_and_oversized_output",
+            rejects_insufficient_allocation_and_oversized_output,
+        ),
+        (
+            "cancellation_reaps_qemu_without_artifacts",
+            cancellation_reaps_qemu_without_artifacts,
+        ),
+        (
+            "cgroup_oom_reaps_qemu_and_reports_failure_without_artifacts",
+            cgroup_oom_reaps_qemu_and_reports_failure_without_artifacts,
+        ),
+        (
+            "disconnection_reaps_qemu_without_partial_artifacts",
+            disconnection_reaps_qemu_without_partial_artifacts,
+        ),
+    ];
+    for &(name, run) in cases {
+        let matches = |filter: &str| {
+            if exact {
+                name == filter
+            } else {
+                name.contains(filter)
+            }
+        };
+        if (!filters.is_empty() && !filters.iter().any(|filter| matches(filter)))
+            || skips
+                .iter()
+                .any(|filter| filter.to_str().is_some_and(matches))
+        {
+            continue;
+        }
+        if list {
+            println!("{name}: test");
+        } else if enabled {
+            ensure!(
+                cfg!(all(target_os = "linux", target_arch = "x86_64")),
+                "native KVM acceptance requires Linux x86_64"
+            );
+            run().with_context(|| format!("{name} failed"))?;
+            println!("{name}: ok");
+        }
+    }
     Ok(())
 }

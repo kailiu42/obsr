@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Select and extract only the pinned VM kernel RPM from a validated snapshot.
+//! Read pinned project boot inputs inside a restricted, time-bounded helper.
 
 use std::{
     collections::HashSet,
@@ -9,7 +9,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::Shutdown,
     os::{
-        fd::{AsFd, BorrowedFd},
+        fd::{AsFd, AsRawFd as _, BorrowedFd, RawFd},
         unix::{
             fs::FileExt,
             net::UnixStream,
@@ -31,11 +31,15 @@ use rustix::{
     fs::{SealFlags, fcntl_add_seals},
     process::{Resource, Rlimit, geteuid, getppid, getrlimit, setrlimit},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 use super::{
     bundle::{boot_memfd, validate_native_kernel},
+    material::{
+        self, BootRpm, MaterialHostError, MaterialIdentity, MaterialOutputError,
+        MaterialStorageError,
+    },
     overlay::validate_initrd,
 };
 use crate::{
@@ -68,11 +72,16 @@ const POLL: Duration = Duration::from_millis(20);
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_EXIT: i32 = 2;
 const PROJECT_EXIT: i32 = 3;
+const STORAGE_EXIT: i32 = 4;
 const RESPONSE: u64 = (META * 2 + 1024) as u64;
+const MATERIAL_MODE: &str = "material";
+const MAX_REQUEST: u64 = 1024 * 1024;
+const MAX_EMBEDDED_AGENT: u64 = 16 * 1024 * 1024;
+const MAX_BOOT_RPMS: usize = 4096;
 
 /// A project kernel and matching initrd emitted by the restricted extractor.
 #[derive(Debug)]
-pub struct ProjectPair {
+pub(super) struct ProjectPair {
     pub(super) kernel: File,
     pub(super) initrd: File,
     pub(super) rpm_sha256: [u8; 32],
@@ -81,7 +90,7 @@ pub struct ProjectPair {
     pub(super) console: Option<String>,
 }
 
-/// Evidence for a project input selection failure. Only absence selects fallback.
+/// Evidence for a project input selection failure.
 #[derive(Debug, thiserror::Error)]
 pub enum SelectionError {
     /// A candidate was present but was ambiguous, invalid, or exceeded extraction limits.
@@ -161,50 +170,97 @@ fn candidate_dependency<'a>(
     Ok(found)
 }
 
-/// Verify and extract the one eligible project RPM, if any.
-///
-/// `grant_bytes` is the unused host staging grant after reserving the signed
-/// overlay, alignment, and all existing inputs. Pinned-only callers must skip this.
-///
-/// # Errors
-/// Distinguishes bad project input, object storage integrity, host error, and cancellation.
-/// An unconfirmed extractor exit carries both the selection failure and the cleanup error.
-pub fn select(
-    spec: &ValidatedSpec,
-    objects: &File,
+pub(super) struct Selection<'a> {
+    spec: &'a ValidatedSpec,
+    objects: &'a File,
     grant_bytes: u64,
-    cancel: &Cancellation,
-) -> Result<Option<ProjectPair>, SelectionError> {
-    select_project_kernel_in_cgroup(spec, objects, grant_bytes, cancel, None)
+    cancel: &'a Cancellation,
+    group: Option<&'a Path>,
+    deadline: Instant,
 }
 
-/// Verify and extract the eligible project RPM, charging the extractor to a job cgroup.
-///
-/// `grant_bytes` is the unused staging grant. If supplied, `group` must be a
-/// trusted cgroup v2 directory managed by the caller.
-///
-/// # Errors
-/// Distinguishes bad project input, object integrity, host failure, and cancellation.
-/// An unconfirmed extractor exit carries both the selection failure and the cleanup error.
-pub fn select_project_kernel_in_cgroup(
-    spec: &ValidatedSpec,
-    objects: &File,
-    grant_bytes: u64,
-    cancel: &Cancellation,
-    group: Option<&Path>,
-) -> Result<Option<ProjectPair>, SelectionError> {
-    check_cancel(cancel)?;
-    let Some((dep, blob)) = candidate(spec)? else {
-        return Ok(None);
-    };
-    let wall_ms = spec
-        .spec()
-        .limits
-        .as_ref()
-        .context("validated limits missing")
-        .map_err(SelectionError::Host)?
-        .wall_timeout_ms;
-    let deadline = Instant::now() + WALL.min(Duration::from_millis(wall_ms));
+impl<'a> Selection<'a> {
+    pub(super) fn new(
+        spec: &'a ValidatedSpec,
+        objects: &'a File,
+        grant_bytes: u64,
+        cancel: &'a Cancellation,
+        group: Option<&'a Path>,
+    ) -> Result<Self, SelectionError> {
+        check_cancel(cancel)?;
+        let wall_ms = spec
+            .spec()
+            .limits
+            .as_ref()
+            .context("validated limits missing")
+            .map_err(SelectionError::Host)?
+            .wall_timeout_ms;
+        Ok(Self {
+            spec,
+            objects,
+            grant_bytes,
+            cancel,
+            group,
+            deadline: Instant::now() + WALL.min(Duration::from_millis(wall_ms)),
+        })
+    }
+
+    pub(super) fn with_target(&self, error: SelectionError) -> SelectionError {
+        match (error, self.spec.spec().target.as_ref()) {
+            (SelectionError::Project(error), Some(target)) => {
+                SelectionError::Project(error.context(format!(
+                    "{}/{} ({})",
+                    target.project,
+                    target.repository,
+                    self.spec.spec().build_arch
+                )))
+            }
+            (error, _) => error,
+        }
+    }
+
+    pub(super) fn kernel(&self) -> Result<ProjectPair, SelectionError> {
+        extract_pair(self)
+    }
+
+    pub(super) fn material(
+        &self,
+        initrd: &File,
+        grant: u64,
+        embedded_agent: &[u8],
+        fresh_root: bool,
+    ) -> Result<MaterialIdentity, SelectionError> {
+        let candidates = material_candidates(self.spec)?;
+        let embedded_agent = if candidates.iter().any(|rpm| rpm.name == "obsr-guest-agent") {
+            &[]
+        } else {
+            embedded_agent
+        };
+        let request = MaterialRequest {
+            candidates,
+            grant: grant.min(material::BOOT_MATERIAL_MAX_BYTES + 3),
+            fresh_root,
+        };
+        if request.grant == 0 {
+            return Err(SelectionError::Project(anyhow!(
+                "no space left for the project boot overlay"
+            )));
+        }
+        run_material(self, initrd, &request, embedded_agent)
+    }
+}
+
+fn extract_pair(selection: &Selection<'_>) -> Result<ProjectPair, SelectionError> {
+    let Selection {
+        spec,
+        objects,
+        grant_bytes,
+        cancel,
+        group,
+        deadline,
+    } = *selection;
+    let (dep, blob) = candidate(spec)?
+        .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: kernel-obs-build")))?;
     let rpm_sha256 = <[u8; 32]>::try_from(blob.sha256.as_slice())
         .context("invalid boot object SHA-256")
         .map_err(SelectionError::Storage)?;
@@ -294,14 +350,75 @@ pub fn select_project_kernel_in_cgroup(
             _ => None,
         })
         .unwrap_or_default();
-    Ok(Some(ProjectPair {
+    Ok(ProjectPair {
         kernel,
         initrd,
         rpm_sha256,
         repository,
         cmdline_sha256: reply.cmdline_sha256,
         console: reply.console,
-    }))
+    })
+}
+
+fn material_candidates(spec: &ValidatedSpec) -> Result<Vec<BootRpm>, SelectionError> {
+    let inputs = spec
+        .spec()
+        .inputs
+        .as_ref()
+        .context("validated inputs missing")
+        .map_err(SelectionError::Host)?;
+    let Some(deps) = &inputs.dependencies else {
+        return Ok(Vec::new());
+    };
+    let bootstrap = spec.bootstrap();
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for dep in &deps.entries {
+        let Some(nevra) = &dep.nevra else { continue };
+        let vmin = bootstrap.vminstall.contains(&dep.object_id);
+        if nevra.name == "obsr-guest-agent" {
+            if !vmin {
+                continue;
+            }
+        } else if (!vmin && !bootstrap.preinstall.contains(&dep.object_id))
+            || nevra
+                .arch
+                .as_deref()
+                .is_some_and(|arch| arch != std::env::consts::ARCH && arch != "noarch")
+        {
+            continue;
+        }
+        if !seen.insert(dep.object_id) {
+            continue;
+        }
+        if candidates.len() == MAX_BOOT_RPMS {
+            return Err(SelectionError::Project(anyhow!(
+                "too many project boot material packages"
+            )));
+        }
+        let blob = inputs
+            .objects
+            .iter()
+            .find(|blob| blob.id == dep.object_id)
+            .context("validated boot material object missing")
+            .map_err(SelectionError::Host)?;
+        candidates.push(BootRpm {
+            name: nevra.name.clone(),
+            version: nevra.version.clone(),
+            release: nevra.release.clone(),
+            epoch: nevra.epoch.clone(),
+            arch: nevra.arch.clone(),
+            offset: blob.disk_offset,
+            len: blob.size_bytes,
+            sha256: blob
+                .sha256
+                .as_slice()
+                .try_into()
+                .context("invalid boot material SHA-256")
+                .map_err(SelectionError::Storage)?,
+        });
+    }
+    Ok(candidates)
 }
 
 fn output_validation(error: anyhow::Error) -> SelectionError {
@@ -536,9 +653,26 @@ fn exchange(
     child: &mut Extractor<impl ExtractorChild>,
     reap_timeout: Duration,
 ) -> Result<Reply, SelectionError> {
+    exchange_child(
+        &mut control,
+        child,
+        request.group,
+        request.cancel,
+        reap_timeout,
+        |control, child| send_and_reap(request, control, child),
+    )
+}
+
+fn exchange_child<R: DeserializeOwned, C: ExtractorChild>(
+    control: &mut UnixStream,
+    child: &mut Extractor<C>,
+    group: Option<&Path>,
+    cancel: &Cancellation,
+    reap_timeout: Duration,
+    send: impl FnOnce(&mut UnixStream, &mut Extractor<C>) -> Result<ExitStatus, SelectionError>,
+) -> Result<R, SelectionError> {
     // The child cannot parse any RPM bytes until it is charged to the job.
-    let status = request
-        .group
+    let status = group
         .map_or(Ok(()), |group| {
             OpenOptions::new()
                 .write(true)
@@ -547,11 +681,11 @@ fn exchange(
                 .context("attach project RPM extractor to the job cgroup")
                 .map_err(SelectionError::Host)
         })
-        .and_then(|()| send_and_reap(request, &mut control, child));
+        .and_then(|()| send(control, child));
     let status = match status {
         Ok(status) => status,
         Err(selection) => {
-            drop(control);
+            let _ = control.shutdown(Shutdown::Both);
             return Err(match child.terminate(reap_timeout) {
                 Ok(()) => selection,
                 Err(error) => SelectionError::ExitUnconfirmed {
@@ -563,7 +697,7 @@ fn exchange(
     };
     let mut response = Vec::new();
     let read_result = control.take(RESPONSE + 1).read_to_end(&mut response);
-    check_cancel(request.cancel)?;
+    check_cancel(cancel)?;
     match status.code() {
         Some(0) => {
             read_result
@@ -583,6 +717,10 @@ fn exchange(
             diagnostic(&response)
         ))),
         Some(PROJECT_EXIT) => Err(SelectionError::Project(anyhow!(
+            "{}",
+            diagnostic(&response)
+        ))),
+        Some(STORAGE_EXIT) => Err(SelectionError::Storage(anyhow!(
             "{}",
             diagnostic(&response)
         ))),
@@ -609,44 +747,65 @@ fn send_and_reap(
         ..
     } = *request;
     let mut receiver_open = true;
-    visit_object(objects, blob, digest, cancel, deadline, |mut data| {
-        while receiver_open && !data.is_empty() {
-            check_deadline(cancel, deadline)?;
-            match control.write(data) {
-                Ok(0) => receiver_open = false,
-                Ok(n) => data = &data[n..],
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let timeout = Timespec {
-                        tv_sec: 0,
-                        tv_nsec: POLL.as_nanos() as _,
-                    };
-                    match poll(&mut [PollFd::new(control, PollFlags::OUT)], Some(&timeout)) {
-                        Ok(_) | Err(rustix::io::Errno::INTR) => (),
-                        Err(e) => {
-                            return Err(SelectionError::Host(
-                                anyhow!(e).context("poll project RPM channel"),
-                            ));
-                        }
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    receiver_open = false
-                }
-                Err(e) => {
-                    return Err(SelectionError::Host(
-                        anyhow!(e).context("write project RPM channel"),
-                    ));
-                }
-            }
+    visit_object(objects, blob, digest, cancel, deadline, |data| {
+        if receiver_open {
+            receiver_open = write_request(control, data, cancel, deadline)?;
         }
         Ok(())
     })?;
+    finish_request(control, child, cancel, deadline)
+}
+
+fn write_request(
+    control: &mut UnixStream,
+    mut data: &[u8],
+    cancel: &Cancellation,
+    deadline: Instant,
+) -> Result<bool, SelectionError> {
+    while !data.is_empty() {
+        check_deadline(cancel, deadline)?;
+        match control.write(data) {
+            Ok(0) => return Ok(false),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let timeout = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: POLL.as_nanos() as _,
+                };
+                match poll(&mut [PollFd::new(control, PollFlags::OUT)], Some(&timeout)) {
+                    Ok(_) | Err(rustix::io::Errno::INTR) => (),
+                    Err(e) => {
+                        return Err(SelectionError::Host(
+                            anyhow!(e).context("poll project RPM channel"),
+                        ));
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(SelectionError::Host(
+                    anyhow!(e).context("write project RPM channel"),
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn finish_request(
+    control: &UnixStream,
+    child: &mut Extractor<impl ExtractorChild>,
+    cancel: &Cancellation,
+    deadline: Instant,
+) -> Result<ExitStatus, SelectionError> {
     match control.shutdown(Shutdown::Write) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::NotConnected => (),
@@ -667,6 +826,109 @@ fn send_and_reap(
         }
         thread::sleep(POLL);
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialRequest {
+    candidates: Vec<BootRpm>,
+    grant: u64,
+    fresh_root: bool,
+}
+
+fn run_material(
+    selection: &Selection<'_>,
+    initrd: &File,
+    request: &MaterialRequest,
+    agent: &[u8],
+) -> Result<MaterialIdentity, SelectionError> {
+    let Selection {
+        spec,
+        objects,
+        cancel,
+        deadline,
+        group,
+        ..
+    } = *selection;
+    check_deadline(cancel, deadline)?;
+    let metadata = serde_json::to_vec(request)
+        .context("encode material extractor request")
+        .map_err(SelectionError::Host)?;
+    if metadata.len() as u64 > MAX_REQUEST {
+        return Err(SelectionError::Project(anyhow!(
+            "too many project boot material inputs"
+        )));
+    }
+    if agent.len() as u64 > MAX_EMBEDDED_AGENT {
+        return Err(SelectionError::Host(anyhow!(
+            "embedded guest agent exceeds its build-time limit"
+        )));
+    }
+    let (mut control, input) = UnixStream::pair()
+        .context("create material extractor channel")
+        .map_err(SelectionError::Host)?;
+    control
+        .set_nonblocking(true)
+        .context("configure material extractor channel")
+        .map_err(SelectionError::Host)?;
+    let memory = spec.budget().memory_bytes.min(ADDRESS_SPACE);
+    let fsize = initrd
+        .metadata()
+        .context("stat material initrd")
+        .map_err(SelectionError::Host)?
+        .len()
+        + request.grant;
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .arg(CHILD_ARG)
+        .arg(MATERIAL_MODE)
+        .arg(std::process::id().to_string())
+        .arg(memory.to_string())
+        .arg(fsize.to_string())
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(input)))
+        .stdout(
+            objects
+                .try_clone()
+                .context("duplicate material object descriptor")
+                .map_err(SelectionError::Host)?,
+        )
+        .stderr(
+            initrd
+                .try_clone()
+                .context("duplicate material initrd descriptor")
+                .map_err(SelectionError::Host)?,
+        );
+    if geteuid().is_root() {
+        command.uid(65_534).gid(65_534);
+    }
+    let mut child = Extractor::new(
+        command
+            .spawn()
+            .context("start boot material extractor")
+            .map_err(SelectionError::Host)?,
+    );
+    drop(command);
+    exchange_child(
+        &mut control,
+        &mut child,
+        group,
+        cancel,
+        REAP_TIMEOUT,
+        |control, child| {
+            if write_request(
+                control,
+                &(metadata.len() as u32).to_le_bytes(),
+                cancel,
+                deadline,
+            )? && write_request(control, &metadata, cancel, deadline)?
+            {
+                write_request(control, agent, cancel, deadline)?;
+            }
+            finish_request(control, child, cancel, deadline)
+        },
+    )
 }
 
 fn diagnostic(bytes: &[u8]) -> String {
@@ -708,6 +970,11 @@ impl Write for Descriptor<'_> {
 /// Dispatch the internal worker subprocess before application setup or argument parsing.
 /// The caller supplies only the arguments following `__obsr-kvm-extract-v1`.
 pub fn child_main(args: impl Iterator<Item = OsString>) -> i32 {
+    let mut args = args.peekable();
+    if args.peek().is_some_and(|arg| arg == MATERIAL_MODE) {
+        args.next();
+        return material_child(args);
+    }
     let channel = std::io::stdin();
     let kernel = std::io::stdout();
     let initrd = std::io::stderr();
@@ -747,6 +1014,94 @@ pub fn child_main(args: impl Iterator<Item = OsString>) -> i32 {
         Err(e) => {
             report_error(&mut response, &e);
             if e.is::<OutputError>() {
+                HOST_EXIT
+            } else {
+                PROJECT_EXIT
+            }
+        }
+    }
+}
+
+fn material_child(mut args: impl Iterator<Item = OsString>) -> i32 {
+    let channel = std::io::stdin();
+    let mut response = Descriptor(channel.as_fd());
+    let setup = (|| -> Result<(File, File)> {
+        let mut number = || {
+            args.next()
+                .and_then(|arg| arg.into_string().ok())
+                .context("invalid material extractor argument")
+        };
+        let parent = number()?.parse()?;
+        let memory = number()?.parse::<u64>()?;
+        let fsize = number()?.parse()?;
+        ensure!(
+            args.next().is_none()
+                && (1..=ADDRESS_SPACE).contains(&memory)
+                && (1..=INITRD + material::BOOT_MATERIAL_MAX_BYTES + 3).contains(&fsize),
+            "invalid material extractor limits"
+        );
+        // Take CLOEXEC duplicates without reopening the parent's paths or
+        // changing access mode under the helper identity.
+        let objects = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+        let initrd = File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
+        restrict(
+            parent,
+            memory,
+            fsize,
+            Some([objects.as_raw_fd(), initrd.as_raw_fd()]),
+        )?;
+        Ok((objects, initrd))
+    })();
+    let (objects, initrd) = match setup {
+        Ok(files) => files,
+        Err(error) => {
+            report_error(&mut response, &error);
+            return HOST_EXIT;
+        }
+    };
+    let result = (|| -> Result<MaterialIdentity> {
+        let mut input = BufReader::with_capacity(BUFFER, Descriptor(channel.as_fd()));
+        let mut length = [0; 4];
+        input.read_exact(&mut length)?;
+        let length = u32::from_le_bytes(length);
+        ensure!(
+            u64::from(length) <= MAX_REQUEST,
+            "oversized boot material request"
+        );
+        let mut metadata = vec![0; length as usize];
+        input.read_exact(&mut metadata)?;
+        let request: MaterialRequest = serde_json::from_slice(&metadata)?;
+        drop(metadata);
+        ensure!(
+            (1..=material::BOOT_MATERIAL_MAX_BYTES + 3).contains(&request.grant),
+            "invalid material grant"
+        );
+        let mut agent = Vec::new();
+        input.take(MAX_EMBEDDED_AGENT + 1).read_to_end(&mut agent)?;
+        ensure!(
+            agent.len() as u64 <= MAX_EMBEDDED_AGENT,
+            "oversized embedded guest agent"
+        );
+        material::append(
+            &initrd,
+            &objects,
+            &request.candidates,
+            &super::trusted_profile(),
+            &agent,
+            request.fresh_root,
+            request.grant,
+        )
+    })();
+    match result {
+        Ok(reply) => serde_json::to_vec(&reply)
+            .ok()
+            .and_then(|data| response.write_all(&data).ok())
+            .map_or(HOST_EXIT, |()| 0),
+        Err(error) => {
+            report_error(&mut response, &error);
+            if error.is::<MaterialStorageError>() {
+                STORAGE_EXIT
+            } else if error.is::<MaterialOutputError>() || error.is::<MaterialHostError>() {
                 HOST_EXIT
             } else {
                 PROJECT_EXIT
@@ -818,6 +1173,16 @@ fn child_setup(mut args: impl Iterator<Item = OsString>) -> Result<ChildRequest>
         version: (!version.is_empty()).then_some(version),
         release: (!release.is_empty()).then_some(release),
     };
+    restrict(parent, memory, INITRD.min(limit), None)?;
+    Ok(ChildRequest {
+        length,
+        limit,
+        nevra,
+        hdrmd5: md5,
+    })
+}
+
+fn restrict(parent: i32, memory: u64, fsize: u64, material: Option<[RawFd; 2]>) -> Result<()> {
     ensure!(!geteuid().is_root(), "extractor must not retain root");
     prctl::set_pdeathsig(Some(libc::SIGKILL))?;
     ensure!(
@@ -833,8 +1198,8 @@ fn child_setup(mut args: impl Iterator<Item = OsString>) -> Result<ChildRequest>
         if item
             .file_name()
             .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-            .is_some_and(|n| n > 2)
+            .and_then(|name| name.parse::<RawFd>().ok())
+            .is_some_and(|n| n > 2 && !material.is_some_and(|fds| fds.contains(&n)))
         {
             ensure!(
                 !dir_seen && std::fs::read_link(item.path())? == Path::new(&own_fd_dir),
@@ -854,7 +1219,7 @@ fn child_setup(mut args: impl Iterator<Item = OsString>) -> Result<ChildRequest>
     prctl::set_dumpable(false)?;
     for (resource, ceiling) in [
         (Resource::As, memory),
-        (Resource::Fsize, INITRD.min(limit)),
+        (Resource::Fsize, fsize),
         (Resource::Core, 0),
         (Resource::Nofile, 3),
         (Resource::Cpu, 15),
@@ -870,17 +1235,11 @@ fn child_setup(mut args: impl Iterator<Item = OsString>) -> Result<ChildRequest>
             },
         )?;
     }
-    sandbox()?;
-    Ok(ChildRequest {
-        length,
-        limit,
-        nevra,
-        hdrmd5: md5,
-    })
+    sandbox(material)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn sandbox() -> Result<()> {
+fn sandbox(material: Option<[RawFd; 2]>) -> Result<()> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
         SeccompRule,
@@ -911,12 +1270,48 @@ fn sandbox() -> Result<()> {
     .map(|number| (number, Vec::new()))
     .collect::<std::collections::BTreeMap<_, _>>();
     calls.insert(libc::SYS_read, vec![SeccompRule::new(vec![eq(0, 0)?])?]);
+    let material_outputs = material.map(|[_, initrd]| [0, initrd as u64]);
+    let outputs = material_outputs
+        .as_ref()
+        .map_or(&[0, 1, 2][..], |fds| fds.as_slice());
     calls.insert(
         libc::SYS_write,
-        (0..=2)
-            .map(|fd| SeccompRule::new(vec![eq(0, fd)?]))
+        outputs
+            .iter()
+            .map(|&fd| SeccompRule::new(vec![eq(0, fd)?]))
             .collect::<Result<Vec<_>, _>>()?,
     );
+    if let Some([objects, initrd]) = material {
+        let object_fd = objects as u64;
+        let initrd_fd = initrd as u64;
+        for call in [
+            libc::SYS_pread64,
+            libc::SYS_fstat,
+            libc::SYS_lseek,
+            libc::SYS_close,
+        ] {
+            calls.insert(
+                call,
+                vec![
+                    SeccompRule::new(vec![eq(0, object_fd)?])?,
+                    SeccompRule::new(vec![eq(0, initrd_fd)?])?,
+                ],
+            );
+        }
+        calls.insert(
+            libc::SYS_pwrite64,
+            vec![SeccompRule::new(vec![eq(0, initrd_fd)?])?],
+        );
+        // Rust's I/O-safety checks query an owned FD just before closing it in
+        // debug builds. Do not grant any mutating fcntl operation.
+        calls.insert(
+            libc::SYS_fcntl,
+            [object_fd, initrd_fd]
+                .into_iter()
+                .map(|fd| SeccompRule::new(vec![eq(0, fd)?, eq(1, libc::F_GETFD as u64)?]))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
     calls.insert(
         libc::SYS_mmap,
         vec![SeccompRule::new(vec![
@@ -945,7 +1340,7 @@ fn sandbox() -> Result<()> {
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn sandbox() -> Result<()> {
+fn sandbox(_: Option<[RawFd; 2]>) -> Result<()> {
     bail!("unsupported extractor architecture")
 }
 

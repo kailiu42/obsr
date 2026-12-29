@@ -12,11 +12,8 @@
 //! `cargo test -p obsr-builder --test local_root native_debian:: -- --ignored --nocapture --test-threads=1`
 
 use super::{
-    ARCH, CheckCase, Command, Dependency, File, FreshRoot, Harness, ID_MAP, InputObject,
-    InstallFlags, LocalBudget, LocalCancellation, LocalEvent, LocalProfile, LocalRun, OciRoot,
-    Podman, PublicInputs, PublicOrigin, Session, ShellExit, Source, TerminalAction, WorkRoot,
-    assert_check_marker, bind, budget, checked, log_tail, podman_unshare, required_path,
-    source_bytes, terminal,
+    ARCH, CheckCase, Dependency, File, Harness, ID_MAP, InputObject, InstallFlags, LocalBudget,
+    LocalProfile, Podman, PublicInputs, PublicOrigin, Source, budget, required_path, source_bytes,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
@@ -178,6 +175,11 @@ fn setup() -> Result<TestSetup> {
 #[test]
 #[ignore = "requires a capped rootless Podman filesystem and pinned Debian patch inputs"]
 fn builds_patch_twice_on_fresh_merged_usr_roots() -> Result<()> {
+    use super::{
+        Command, FreshRoot, LocalCancellation, LocalEvent, LocalRun, OciRoot, Session, ShellExit,
+        TerminalAction, WorkRoot, bind, checked, log_tail, podman_unshare, terminal,
+    };
+
     let TestSetup {
         fixture,
         mounts,
@@ -407,6 +409,11 @@ fn check_inputs(fixture: &Path, case: CheckCase, corrupt_checksum: bool) -> Resu
 #[test]
 #[ignore = "requires a capped rootless Podman filesystem and pinned Debian build dependencies"]
 fn collects_debian_artifacts_after_recipe_writes_home_cache() -> Result<()> {
+    use super::{
+        FreshRoot, LocalRun, OciRoot, WorkRoot, assert_check_marker, checked, log_tail,
+        podman_unshare,
+    };
+
     const MARKER: &str = "obsr-debian-recipe-check-ran";
     let TestSetup {
         fixture,

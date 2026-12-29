@@ -20,7 +20,7 @@ type BuildResult<T> = Result<T, Box<dyn Error>>;
 type Inputs = BTreeSet<PathBuf>;
 
 #[cfg(not(test))]
-fn main() -> ExitCode {
+pub(crate) fn main() -> ExitCode {
     println!("cargo:rerun-if-env-changed={COMMIT_ENV}");
     match run() {
         Ok(inputs) => {

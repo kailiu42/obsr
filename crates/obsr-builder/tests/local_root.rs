@@ -2,11 +2,7 @@
 //! Persistent local build and terminal acceptance on Linux x86_64.
 //!
 //! Prepare `OBSR_LEAP_PATCH_FIXTURE` using `fixtures/leap_patch/prepare.sh` as
-//! for `leap_patch.rs`. For native KVM, install `/usr/lib/obsr/native-runner.cpio`
-//! and `/boot/kernel.obs.guest` + `/boot/initrd.obs.guest`. For osc, overrides
-//! are `OBSR_NATIVE_KVM_RUNNER` and the pair `OBSR_NATIVE_KVM_FALLBACK_KERNEL`
-//! and `OBSR_NATIVE_KVM_FALLBACK_INITRD`. For this acceptance test, set
-//! `OBSR_LOCAL_KVM_REFLINK_DIR` to writable storage supporting raw file reflinks.
+//! for `leap_patch.rs`.
 //! For rootless Podman, pull the pinned Leap image ahead of time. Use cgroup v2
 //! with delegated CPU, memory and pids controllers and subordinate UID/GID ranges.
 //! Set `OBSR_LOCAL_PODMAN_ROOTS` to a capped, reflink-capable filesystem with
@@ -17,6 +13,7 @@
 //!
 //! Run the matching acceptance test by name with
 //! `cargo test -p obsr-builder --test local_root <filter> -- --ignored --nocapture --test-threads=1`.
+//! The project KVM acceptance runs separately as `--test local_root_kvm`.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -35,7 +32,7 @@ use std::{
     collections::VecDeque,
     env,
     fs::{self, File},
-    io::{self, Read, Seek as _, Write},
+    io::{self, BufReader, Read, Seek as _, Write},
     os::fd::OwnedFd,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
@@ -83,12 +80,16 @@ impl CheckCase {
         profile: LocalProfile,
         budget: LocalBudget,
     ) -> Result<LocalRun> {
-        let (snapshot, override_checks) = match self {
-            Self::Fails => (true, None),
-            Self::Skipped => (true, Some(false)),
-            Self::Passes => (false, Some(true)),
-        };
-        LocalRun::new_with_checks(inputs, profile, budget, Some(snapshot), override_checks)
+        let (snapshot, override_checks) = self.policy();
+        LocalRun::new_with_checks(inputs, profile, budget, snapshot, override_checks)
+    }
+
+    fn policy(self) -> (Option<bool>, Option<bool>) {
+        match self {
+            Self::Fails => (Some(true), None),
+            Self::Skipped => (Some(true), Some(false)),
+            Self::Passes => (Some(false), Some(true)),
+        }
     }
 
     fn status(self) -> &'static str {
@@ -744,9 +745,19 @@ fn terminal(
     Ok((status, script.output))
 }
 
+enum ReplayBackend {
+    Kvm {
+        agent: Vec<u8>,
+        rpms: Vec<PathBuf>,
+    },
+    Oci {
+        launcher: Podman,
+        profile: LocalProfile,
+    },
+}
+
 fn replay(
-    mut harness: Harness<'_>,
-    profile: LocalProfile,
+    backend: ReplayBackend,
     budget: LocalBudget,
     baseline: Root,
     working: &Path,
@@ -754,7 +765,33 @@ fn replay(
 ) -> Result<()> {
     let staging = tempdir()?;
     let mut fixture = Fixture::prepare(false)?;
-    let run = LocalRun::new(inputs(&mut fixture)?, profile.clone(), budget)?;
+    let mut public_inputs = inputs(&mut fixture)?;
+    let plan;
+    let (mut harness, profile, mut run, kvm_inputs) = match backend {
+        ReplayBackend::Kvm { agent, rpms } => {
+            for rpm in &rpms {
+                add_project_rpm(&mut public_inputs, rpm)?;
+            }
+            let (run, selected) = LocalRun::new_kvm(
+                public_inputs,
+                budget,
+                staging.path(),
+                &LocalCancellation::default(),
+                &agent,
+            )?;
+            plan = selected;
+            (
+                Harness::Kvm(&plan),
+                LocalProfile::kvm(&plan),
+                run,
+                Some((agent, rpms)),
+            )
+        }
+        ReplayBackend::Oci { launcher, profile } => {
+            let run = LocalRun::new(public_inputs, profile.clone(), budget)?;
+            (Harness::Oci(launcher), profile, run, None)
+        }
+    };
     let mut log = Vec::new();
     let clean = run.install(
         baseline.fresh(),
@@ -782,7 +819,24 @@ fn replay(
         input.package = PACKAGE.into();
         input.recipe = SPEC.into();
         input.sources = vec![source_bytes(SPEC, recipe.as_bytes())?];
-        let check = case.run(input, profile.clone(), budget)?;
+        let check = if let Some((agent, rpms)) = &kvm_inputs {
+            for rpm in rpms {
+                add_project_rpm(&mut input, rpm)?;
+            }
+            let (snapshot, override_checks) = case.policy();
+            let (check, _) = LocalRun::new_kvm_with_checks(
+                input,
+                budget,
+                staging.path(),
+                &LocalCancellation::default(),
+                agent,
+                snapshot,
+                override_checks,
+            )?;
+            check
+        } else {
+            case.run(input, profile.clone(), budget)?
+        };
         // Directory snapshots use unique subdirectories; raw snapshots need a
         // distinct filename on the same reflink-capable filesystem.
         let raw_probe = match &baseline {
@@ -843,6 +897,19 @@ fn replay(
         "building a sibling changed a pristine snapshot"
     );
     drop(outputs);
+    let frozen;
+    let reselected;
+    if let (Some((agent, _)), Harness::Kvm(plan)) = (kvm_inputs, &harness) {
+        frozen = tempdir()?;
+        run.persist_kvm_inputs(frozen.path())?;
+        reselected = obsr_builder::local::load_kvm_boot(
+            frozen.path(),
+            &LocalCancellation::default(),
+            &agent,
+        )?;
+        assert_eq!(plan.identity(), reselected.identity());
+        harness = Harness::Kvm(&reselected);
+    }
     drop(run);
     fixture.work.close()?;
     ensure!(
@@ -921,36 +988,73 @@ fn replay(
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a host-managed native KVM runner/kernel pair, raw image reflinks and the locked Leap RPMs"]
-fn local_kvm_build_and_reenter() -> Result<()> {
-    let runner = env::var_os("OBSR_NATIVE_KVM_RUNNER").map(PathBuf::from);
-    let fallback_kernel = env::var_os("OBSR_NATIVE_KVM_FALLBACK_KERNEL").map(PathBuf::from);
-    let fallback_initrd = env::var_os("OBSR_NATIVE_KVM_FALLBACK_INITRD").map(PathBuf::from);
-    let fallback = match (&fallback_kernel, &fallback_initrd) {
-        (Some(kernel), Some(initrd)) => Some((kernel.as_path(), initrd.as_path())),
-        (None, None) => None,
-        _ => bail!(
-            "set both OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD or omit both"
-        ),
-    };
-    let bundle = BootPlan::load(runner.as_deref(), fallback)?;
-    let lock_digest: [u8; 32] = Sha256::digest(LOCK).into();
-    ensure!(
-        bundle.profile().bootstrap_id == BOOTSTRAP
-            && bundle.profile().bootstrap_sha256 == lock_digest,
-        "native KVM bundle does not match the Leap fixture lock"
-    );
-    bundle.probe()?;
+// Called by the extractor-aware local_root_kvm test executable.
+#[allow(dead_code)]
+pub(crate) fn local_kvm_build_and_reenter() -> Result<()> {
+    let agent = fs::read(required_path("OBSR_LOCAL_KVM_TEST_AGENT")?)?;
+    let paths =
+        env::var_os("OBSR_LOCAL_KVM_PROJECT_RPMS").context("set OBSR_LOCAL_KVM_PROJECT_RPMS")?;
+    let rpms = env::split_paths(&paths).collect();
+    obsr_builder::kvm::check_host()?;
     let images = tempdir_in(required_path("OBSR_LOCAL_KVM_REFLINK_DIR")?)?;
     replay(
-        Harness::Kvm(&bundle),
-        LocalProfile::kvm(&bundle),
+        ReplayBackend::Kvm { agent, rpms },
         budget(true),
         Root::raw(images.path().join("baseline.raw"))?,
         &images.path().join("working.raw"),
         &images.path().join("pristine.raw"),
     )
+}
+
+fn add_project_rpm(inputs: &mut PublicInputs, path: &Path) -> Result<()> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let metadata = rpm::PackageMetadata::parse(&mut BufReader::new(&file))?;
+    let name = metadata.get_name()?;
+    let size_bytes = file.metadata()?.len();
+    let sha256 = fingerprint(File::open(path)?)?;
+    if let Some(existing) = inputs.dependencies.iter_mut().find(|dep| dep.name == name) {
+        ensure!(
+            existing.object.sha256 == sha256,
+            "project RPM {name} differs from the locked Leap fixture"
+        );
+        existing.flags.vminstall = true;
+        return Ok(());
+    }
+    let epoch = match metadata.get_epoch() {
+        Ok(epoch) => Some(epoch.to_string()),
+        Err(rpm::Error::TagNotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    inputs.dependencies.push(Dependency {
+        name: name.into(),
+        epoch,
+        version: Some(metadata.get_version()?.into()),
+        release: Some(metadata.get_release()?.into()),
+        arch: Some(metadata.get_arch()?.into()),
+        binary: Some(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .context("invalid project RPM file name")?
+                .into(),
+        ),
+        hdrmd5: None,
+        origin: PublicOrigin {
+            project: Some(PROJECT.into()),
+            repository: Some("standard".into()),
+            package: None,
+            architecture: Some(ARCH.into()),
+        },
+        flags: InstallFlags {
+            vminstall: true,
+            ..InstallFlags::default()
+        },
+        object: InputObject {
+            file,
+            size_bytes,
+            sha256,
+        },
+    });
+    Ok(())
 }
 
 #[test]
@@ -987,11 +1091,13 @@ fn local_podman_build_and_reenter() -> Result<()> {
         String::from_utf8_lossy(&mapping.stderr)
     );
     replay(
-        Harness::Oci(Podman {
-            runner: runner_path,
-            image: IMAGE.into(),
-        }),
-        container_profile(&mapping.stdout),
+        ReplayBackend::Oci {
+            launcher: Podman {
+                runner: runner_path,
+                image: IMAGE.into(),
+            },
+            profile: container_profile(&mapping.stdout),
+        },
         budget,
         Root::directory(&mounts.join("baseline"))?,
         &mounts.join("working"),

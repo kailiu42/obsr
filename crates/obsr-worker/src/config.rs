@@ -146,8 +146,8 @@ struct Retry {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Build {
-    /// Absolute path to the obs-build executable.
-    pub(crate) obs_build: PathBuf,
+    /// Absolute path to the executable, required for local obs-build execution.
+    pub(crate) obs_build: Option<PathBuf>,
     /// Absolute path for disposable build roots, without whitespace or shell globs.
     pub(crate) root_dir: PathBuf,
     pub(crate) vm_type: VmType,
@@ -166,25 +166,14 @@ pub(crate) struct Build {
     pub(crate) kill_grace: Duration,
     #[serde(default)]
     pub(crate) vm: Vm,
-    /// Opt in to native RPM builds with a verified runner and fixed kernel pair.
+    /// Run RPM builds with project-supplied KVM boot inputs.
     pub(crate) native_kvm: Option<NativeKvm>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeKvm {
-    /// Exact worker.pool whose full guest boot chain the administrator trusts.
-    trusted_pool: Option<String>,
-    /// Boot routing; defaults to project-first only when trusted_pool is set.
-    policy: Option<NativeBootPolicy>,
-    /// Absolute path to the host-managed uncompressed newc runner archive.
-    #[serde(default = "default_native_runner")]
-    pub(crate) runner: PathBuf,
-    /// Optional explicit host-managed kernel path (must be paired with `fallback_initrd`).
-    pub(crate) fallback_kernel: Option<PathBuf>,
-    /// Optional explicit host-managed initrd path (must be paired with `fallback_kernel`).
-    pub(crate) fallback_initrd: Option<PathBuf>,
-    /// Aggregate physical allowance for source staging and the immutable object disk (MiB).
+    /// Aggregate allowance for staged inputs, the immutable object disk and boot files (MiB).
     #[serde(default = "default_native_input_mib")]
     #[schemars(range(min = 1))]
     pub(crate) input_mib: u32,
@@ -216,16 +205,6 @@ pub(crate) struct NativeKvm {
     #[serde(default = "default_native_disk_low_percent")]
     #[schemars(range(min = 1, max = 98))]
     pub(crate) disk_low_percent: u8,
-}
-
-/// Native KVM boot routing for a validated worker configuration.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum NativeBootPolicy {
-    /// Use only the host-managed fixed kernel and initrd.
-    PinnedOnly,
-    /// Prefer the project boot chain when the host-managed runner profile can route it.
-    ProjectFirst,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -278,10 +257,6 @@ const fn default_log_size() -> u64 {
 
 const fn default_cache_size() -> u64 {
     20 * 1024 * 1024 * 1024
-}
-
-fn default_native_runner() -> PathBuf {
-    PathBuf::from(obsr_builder::kvm::DEFAULT_RUNNER_PATH)
 }
 
 const fn default_native_input_mib() -> u32 {
@@ -383,19 +358,24 @@ impl WorkerConfig {
                 }
                 serde_saphyr::Error::SerdeUnknownField {
                     field, expected, ..
-                } if expected.contains(&"fallback_kernel")
+                } if expected.contains(&"input_mib")
                     && matches!(
                         field.as_str(),
-                        "bundle"
+                        "policy"
+                            | "trusted_pool"
+                            | "runner"
+                            | "fallback_kernel"
+                            | "fallback_initrd"
+                            | "bundle"
                             | "public_key"
                             | "verified_manifest_sha256"
                             | "fallback"
                             | "public_key_file"
                     ) =>
                 {
-                    Cow::Borrowed(
-                        "legacy build.native_kvm configuration; Ed25519 boot signing and signed directories were removed — use host-managed runner (default /usr/lib/obsr/native-runner.cpio) and optional fallback_kernel/fallback_initrd",
-                    )
+                    Cow::Owned(format!(
+                        "build.native_kvm.{field} was removed; remove it and provide kernel-obs-build in the project's frozen VM-install inputs"
+                    ))
                 }
                 _ => Cow::Borrowed("check field names, value types, and required settings"),
             };
@@ -571,25 +551,10 @@ impl WorkerConfig {
             );
         }
         if let Some(native) = &self.build.native_kvm {
-            native.boot_policy(&self.worker.pool)?;
             ensure!(
                 self.build.vm_type == VmType::Kvm,
                 "build.native_kvm requires build.vm_type: kvm"
             );
-            ensure!(
-                native.runner.is_absolute(),
-                "build.native_kvm.runner must be an absolute path"
-            );
-            ensure!(
-                native.fallback_kernel.is_some() == native.fallback_initrd.is_some(),
-                "build.native_kvm.fallback_kernel and fallback_initrd must be configured together or both omitted"
-            );
-            if let Some((kernel, initrd)) = native.fallback_pair() {
-                ensure!(
-                    kernel.is_absolute() && initrd.is_absolute(),
-                    "build.native_kvm.fallback_kernel and fallback_initrd must be absolute paths"
-                );
-            }
             ensure!(
                 native.input_mib > 0
                     && native.output_mib > 0
@@ -680,8 +645,8 @@ impl WorkerConfig {
                     .with_context(|| format!("invalid {field}"))?;
             }
         }
-        if self.kubernetes.is_none() && self.yocto.is_none() {
-            let executable = regular_file("build.obs_build", &self.build.obs_build)?;
+        if self.kubernetes.is_none() && self.yocto.is_none() && !self.native_only() {
+            let executable = regular_file("build.obs_build", self.build.obs_build()?)?;
             ensure!(
                 executable.permissions().mode() & 0o111 != 0,
                 "build.obs_build must be executable"
@@ -696,12 +661,9 @@ impl WorkerConfig {
         Ok(())
     }
 
-    /// Returns the effective boot policy for a validated native worker.
-    pub(crate) fn native_boot_policy(&self) -> Option<NativeBootPolicy> {
-        self.build
-            .native_kvm
-            .as_ref()
-            .and_then(|native| native.boot_policy(&self.worker.pool).ok())
+    /// A native-only worker never invokes the legacy obs-build executor.
+    pub(crate) fn native_only(&self) -> bool {
+        self.build.native_kvm.is_some() && self.rollout.is_none()
     }
 
     /// Returns storage trust settings that can be passed to a build Pod.
@@ -747,24 +709,11 @@ impl WorkerConfig {
     }
 }
 
-impl NativeKvm {
-    fn boot_policy(&self, pool: &str) -> Result<NativeBootPolicy> {
-        match (self.trusted_pool.as_deref(), self.policy) {
-            (Some(trusted), _) if trusted != pool => {
-                bail!("build.native_kvm.trusted_pool must exactly match worker.pool")
-            }
-            (Some(_), policy) => Ok(policy.unwrap_or(NativeBootPolicy::ProjectFirst)),
-            (None, Some(NativeBootPolicy::PinnedOnly)) => Ok(NativeBootPolicy::PinnedOnly),
-            (None, _) => {
-                bail!("build.native_kvm without trusted_pool requires explicit policy: pinned-only")
-            }
-        }
-    }
-
-    pub(crate) fn fallback_pair(&self) -> Option<(&Path, &Path)> {
-        self.fallback_kernel
+impl Build {
+    pub(crate) fn obs_build(&self) -> Result<&Path> {
+        self.obs_build
             .as_deref()
-            .zip(self.fallback_initrd.as_deref())
+            .context("build.obs_build is required for local obs-build execution")
     }
 }
 
@@ -1065,113 +1014,47 @@ cache: {dir: /var/cache/obsr-worker}
     }
 
     #[test]
-    fn native_boot_policy_requires_an_exact_trusted_pool_or_explicit_pinning() -> Result<()> {
+    fn native_only_does_not_need_a_local_obs_build_installation() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let secret = dir.path().join("secret");
         fs::write(&secret, b"test-secret")?;
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
-        let executable = dir.path().join("build");
-        fs::write(&executable, b"#!/bin/sh\n")?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
-
-        assert_eq!(WorkerConfig::parse(YAML)?.native_boot_policy(), None);
-        for (settings, expected) in [
-            ("", Err("requires explicit policy: pinned-only")),
-            (
-                "policy: project-first",
-                Err("requires explicit policy: pinned-only"),
-            ),
-            (
-                "trusted_pool: null",
-                Err("requires explicit policy: pinned-only"),
-            ),
-            ("trusted_pool: ''", Err("must exactly match worker.pool")),
-            ("trusted_pool: '*'", Err("must exactly match worker.pool")),
-            (
-                "trusted_pool: 'default '",
-                Err("must exactly match worker.pool"),
-            ),
-            (
-                "trusted_pool: Default",
-                Err("must exactly match worker.pool"),
-            ),
-            (
-                "trusted_pool: other, policy: pinned-only",
-                Err("must exactly match worker.pool"),
-            ),
-            ("policy: pinned-only", Ok(NativeBootPolicy::PinnedOnly)),
-            ("trusted_pool: default", Ok(NativeBootPolicy::ProjectFirst)),
-            (
-                "trusted_pool: default, policy: project-first",
-                Ok(NativeBootPolicy::ProjectFirst),
-            ),
-            (
-                "trusted_pool: default, policy: pinned-only",
-                Ok(NativeBootPolicy::PinnedOnly),
-            ),
-        ] {
-            let yaml = YAML.replace(
-                "vm_type: podman}",
-                &format!("vm_type: kvm, native_kvm: {{{settings}}}}}"),
-            );
+        let base = YAML.replace("obs_build: /usr/bin/build, ", "");
+        let native = base.replace("vm_type: podman}", "vm_type: kvm, native_kvm: {}}");
+        let legacy = base.replace("vm_type: podman}", "vm_type: kvm}");
+        for (yaml, wants_legacy) in [(native, false), (legacy, true)] {
             let mut config = WorkerConfig::parse(&yaml)?;
             config.oidc.client_secret_file = secret.clone();
-            config.build.obs_build = executable.clone();
             config.build.root_dir = dir.path().join("roots");
             config.cache.dir = dir.path().join("cache");
-            match expected {
-                Ok(policy) => {
-                    config.validate()?;
-                    assert_eq!(config.native_boot_policy(), Some(policy), "{settings}");
-                    let native = config.build.native_kvm.as_ref().expect("native_kvm");
-                    assert_eq!(
-                        native.runner,
-                        Path::new(obsr_builder::kvm::DEFAULT_RUNNER_PATH)
-                    );
-                    assert_eq!(native.fallback_pair(), None);
-                    assert_eq!(native.input_mib, 4096);
-                    assert_eq!(native.output_mib, 2048);
-                    assert_eq!(native.filesystem_mib, 1024);
-                    assert_eq!(native.guest_reserved_mib, 512);
-                    assert_eq!(native.max_output_files, 4096);
-                    assert_eq!(native.root_overcommit_ratio, 1);
-                    assert_eq!(native.disk_high_percent, 85);
-                    assert_eq!(native.disk_low_percent, 75);
-                }
-                Err(message) => {
-                    let error = config.validate().unwrap_err().to_string();
-                    assert!(error.contains(message), "{settings}: {error}");
-                    assert_eq!(config.native_boot_policy(), None, "{settings}");
-                }
+            if wants_legacy {
+                let error = config.validate().unwrap_err().to_string();
+                assert!(error.contains("build.obs_build is required"), "{error}");
+            } else {
+                config.validate()?;
+                config.build.obs_build = Some(dir.path().join("not-installed"));
+                config.validate()?;
             }
         }
         Ok(())
     }
 
     #[test]
-    fn native_kvm_validates_fallback_pairs_non_kvm_and_budget_boundaries() -> Result<()> {
+    fn native_kvm_validates_backend_and_budget_boundaries() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let secret = dir.path().join("secret");
         fs::write(&secret, b"test-secret")?;
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
-        let executable = dir.path().join("build");
-        fs::write(&executable, b"#!/bin/sh\n")?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
-
         let prepare = |yaml: &str| -> Result<WorkerConfig> {
             let mut config = WorkerConfig::parse(yaml)?;
             config.oidc.client_secret_file = secret.clone();
-            config.build.obs_build = executable.clone();
             config.build.root_dir = dir.path().join("roots");
             config.cache.dir = dir.path().join("cache");
             Ok(config)
         };
 
         // Non-KVM with native_kvm is rejected.
-        let non_kvm = YAML.replace(
-            "vm_type: podman}",
-            "vm_type: podman, native_kvm: {policy: pinned-only}}",
-        );
+        let non_kvm = YAML.replace("vm_type: podman}", "vm_type: podman, native_kvm: {}}");
         assert!(
             prepare(&non_kvm)?
                 .validate()
@@ -1180,25 +1063,21 @@ cache: {dir: /var/cache/obsr-worker}
                 .contains("build.vm_type: kvm")
         );
 
-        // Invalid boot paths, budgets, and disk pressure settings are rejected.
+        // Invalid budgets and disk pressure settings are rejected.
         for bad in [
-            "policy: pinned-only, fallback_kernel: /boot/vmlinuz",
-            "policy: pinned-only, fallback_initrd: /boot/initrd",
-            "policy: pinned-only, fallback_kernel: boot/vmlinuz, fallback_initrd: /boot/initrd",
-            "policy: pinned-only, runner: relative/runner.cpio",
-            "policy: pinned-only, input_mib: 0",
-            "policy: pinned-only, output_mib: 0",
-            "policy: pinned-only, filesystem_mib: 1",
-            "policy: pinned-only, guest_reserved_mib: 0",
-            "policy: pinned-only, max_output_files: 0",
-            "policy: pinned-only, max_output_files: 4294967295",
-            "policy: pinned-only, root_overcommit_ratio: 0",
-            "policy: pinned-only, root_overcommit_ratio: 5",
-            "policy: pinned-only, disk_low_percent: 0",
-            "policy: pinned-only, disk_high_percent: 0, disk_low_percent: 1",
-            "policy: pinned-only, disk_high_percent: 100",
-            "policy: pinned-only, disk_high_percent: 75",
-            "policy: pinned-only, disk_high_percent: 74",
+            "input_mib: 0",
+            "output_mib: 0",
+            "filesystem_mib: 1",
+            "guest_reserved_mib: 0",
+            "max_output_files: 0",
+            "max_output_files: 4294967295",
+            "root_overcommit_ratio: 0",
+            "root_overcommit_ratio: 5",
+            "disk_low_percent: 0",
+            "disk_high_percent: 0, disk_low_percent: 1",
+            "disk_high_percent: 100",
+            "disk_high_percent: 75",
+            "disk_high_percent: 74",
         ] {
             let yaml = YAML.replace(
                 "vm_type: podman}",
@@ -1215,8 +1094,7 @@ cache: {dir: /var/cache/obsr-worker}
         let base_yaml = YAML.replace(
             "vm_type: podman}",
             &format!(
-                "vm_type: kvm, logsizelimit: {exact_log}, native_kvm: {{policy: pinned-only, \
-                 fallback_kernel: /boot/vmlinuz, fallback_initrd: /boot/initrd, \
+                "vm_type: kvm, logsizelimit: {exact_log}, native_kvm: {{\
                  root_overcommit_ratio: 4, disk_low_percent: 98, disk_high_percent: 99, \
                  filesystem_mib: {fs_mib}, max_output_files: {max_files}}}}}"
             ),
@@ -1241,6 +1119,11 @@ cache: {dir: /var/cache/obsr-worker}
     #[test]
     fn legacy_kvm_keys_report_migration_error_without_echoing_input() {
         for field in [
+            "policy",
+            "trusted_pool",
+            "runner",
+            "fallback_kernel",
+            "fallback_initrd",
             "bundle",
             "public_key",
             "verified_manifest_sha256",
@@ -1253,7 +1136,8 @@ cache: {dir: /var/cache/obsr-worker}
             );
             let error = WorkerConfig::parse(&yaml).unwrap_err().to_string();
             assert!(
-                error.contains("Ed25519 boot signing and signed directories were removed"),
+                error.contains(&format!("build.native_kvm.{field} was removed"))
+                    && error.contains("frozen VM-install inputs"),
                 "{field}: {error}"
             );
             assert!(!error.contains("RECOGNIZABLE_VALUE"));
@@ -1353,7 +1237,7 @@ cache: {dir: /var/cache/obsr-worker}
         fs::write(&executable, b"#!/bin/sh\n")?;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
         config.oidc.client_secret_file = secret.clone();
-        config.build.obs_build = executable;
+        config.build.obs_build = Some(executable);
         config.build.root_dir = dir.path().join("roots");
         config.cache.dir = dir.path().join("cache");
         assert!(format!("{:#}", config.validate().unwrap_err()).contains("mode 0600"));

@@ -36,6 +36,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use obsr_builder::core::TrustedProfile;
 use obsr_proto::{
     PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY,
     YOCTO_PROTOCOL_REVISION, worker::v1::ExecutionClass,
@@ -46,7 +47,7 @@ use obsr_telemetry::{
 };
 use tokio::sync::watch;
 
-use config::{NativeBootPolicy, WorkerConfig};
+use config::WorkerConfig;
 pub use rollout::{Command as RolloutCommand, control as control_rollout};
 
 mod component {
@@ -59,7 +60,7 @@ struct Runtime {
     plane: WorkerDataPlane,
     cache: cache::BinaryCache,
     resources: resources::Resources,
-    native_kvm: Option<Arc<obsr_builder::kvm::BootPlan>>,
+    native_kvm: Option<Arc<TrustedProfile>>,
     cgroups: Option<Arc<cgroup::Cgroups>>,
     kube: Option<kube::Controller>,
     yocto: Option<yocto::Host>,
@@ -74,8 +75,8 @@ pub fn schema() -> schemars::Schema {
 /// Checks local settings and credentials without contacting the dispatcher.
 pub async fn validate(path: &Path) -> Result<()> {
     let config = WorkerConfig::load(path)?;
-    let boot = executor::native::load(&config)?;
-    rollout::Rollout::load(&config, boot.as_ref())?;
+    executor::native::load(&config)?;
+    rollout::Rollout::load(&config)?;
     config.plane()?;
     if let Some(settings) = &config.yocto {
         settings.clients(&config)?;
@@ -93,7 +94,6 @@ pub async fn run(path: &Path) -> Result<()> {
     })?;
     let config = WorkerConfig::load(path)?;
     let native_kvm = executor::native::load(&config)?.map(Arc::new);
-    let project_first = config.native_boot_policy() == Some(NativeBootPolicy::ProjectFirst);
     let health = Health::new();
     let session_ready = health.component("gateway");
     let router = admin_router(health, Some(install_metrics()?));
@@ -126,10 +126,10 @@ pub async fn run(path: &Path) -> Result<()> {
                     let error = error.context(
                         "build cgroup v2 delegation unavailable (systemd needs Delegate=yes)",
                     );
-                    if project_first {
-                        return Err(error.context(
-                            "native KVM project-first requires memory cgroup delegation",
-                        ));
+                    if native_kvm.is_some() {
+                        return Err(
+                            error.context("native KVM requires CPU and memory cgroup delegation")
+                        );
                     }
                     match vm {
                         executor::VmType::Podman if config.capacity.is_some() => return Err(error),
@@ -148,12 +148,8 @@ pub async fn run(path: &Path) -> Result<()> {
             }
         };
         ensure!(
-            !project_first || cgroups.as_deref().is_some_and(cgroup::Cgroups::has_memory),
-            "native KVM project-first requires cgroup v2 memory controller delegation"
-        );
-        ensure!(
-            config.rollout.is_none() || cgroups.as_deref().is_some_and(cgroup::Cgroups::has_memory),
-            "KVM shadow requires delegated CPU and memory cgroup controllers"
+            native_kvm.is_none() || cgroups.as_deref().is_some_and(cgroup::Cgroups::has_memory),
+            "native KVM requires cgroup v2 memory controller delegation"
         );
         // Remove containers before touching stale cgroups or mount sources.
         let yocto = match &config.yocto {
@@ -173,7 +169,7 @@ pub async fn run(path: &Path) -> Result<()> {
                     "refusing cleanup of an unmanaged slot directory"
                 );
             }
-            if yocto.is_none() {
+            if yocto.is_none() && !config.native_only() {
                 executor::cleanup(&config, slot, cgroups.as_deref()).await?;
             }
             if let Some(groups) = &cgroups {
@@ -190,7 +186,6 @@ pub async fn run(path: &Path) -> Result<()> {
             &config,
             cache.remaining_growth().await,
             cgroups.is_some(),
-            native_kvm.as_deref(),
         )?;
         let mut hello = hostinfo::hello(&config)?;
         if let Some(kube) = &kube {
@@ -222,7 +217,11 @@ pub async fn run(path: &Path) -> Result<()> {
             if native_kvm.is_some() {
                 hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
             }
-            if vm == executor::VmType::Kvm && yocto.is_none() && probe_obs_build_kvm() {
+            if vm == executor::VmType::Kvm
+                && yocto.is_none()
+                && native_kvm.is_none()
+                && probe_obs_build_kvm()
+            {
                 hello
                     .capabilities
                     .push(executor::pesign::CAPABILITY.to_owned());
@@ -261,9 +260,7 @@ pub async fn run(path: &Path) -> Result<()> {
 }
 
 fn probe_obs_build_kvm() -> bool {
-    // Check the legacy obs-build host prerequisites separately from the
-    // native runner's fixed-guest probe. The obs-build path was checked by
-    // WorkerConfig::load.
+    // Only independent obs-build KVM workers offer PESIGN follow-ups.
     let device = OpenOptions::new().read(true).write(true).open("/dev/kvm");
     if !device
         .and_then(|file| file.metadata())

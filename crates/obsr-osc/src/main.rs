@@ -23,6 +23,15 @@ use cli::Cli;
 use context::Context;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        use obsr_builder::kvm::extract::{CHILD_ARG, child_main};
+
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == CHILD_ARG) {
+            std::process::exit(child_main(args));
+        }
+    }
     let cli = Cli::parse();
     output::init_logs(&cli);
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -44,7 +53,7 @@ fn main() -> ExitCode {
             tokio::signal::ctrl_c().await?;
             #[cfg(target_os = "linux")]
             if context.forward_local_interrupt() {
-                // The command owns cancellation and must join the probe to confirm cleanup.
+                // The local command joins its blocking task to confirm cleanup.
                 return std::future::pending().await;
             }
             interrupted.set(true);

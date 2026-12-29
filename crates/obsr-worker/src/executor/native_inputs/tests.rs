@@ -5,6 +5,7 @@ use md5::{Digest as _, Md5};
 use obsr_builder::{
     core::{TrustedProfile, validate},
     driver::Cancellation,
+    kvm::SelectionError,
 };
 use obsr_model::xml::{BuildInfo, buildinfo::BuildDependency};
 use obsr_proto::builder::v1;
@@ -156,6 +157,28 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
     assert_eq!(validated.recipe(), "sample.spec");
     assert_eq!(validated.budget().jobs, 2);
     assert!(validated.bootstrap().runscripts.is_empty());
+    let cancellation = Cancellation::default();
+    let select = || {
+        crate::executor::native::boot::select(
+            &validated,
+            objects.as_file(),
+            4096,
+            &cancellation,
+            None,
+        )
+        .unwrap_err()
+    };
+    let missing = select();
+    assert!(matches!(
+        missing.downcast_ref::<SelectionError>(),
+        Some(SelectionError::Project(_))
+    ));
+    assert!(format!("{missing:#}").contains("VMinstall: kernel-obs-build"));
+    cancellation.stop(v1::StopReason::Canceled);
+    assert!(matches!(
+        select().downcast_ref::<SelectionError>(),
+        Some(SelectionError::Canceled)
+    ));
     let spec = validated.spec();
     assert_eq!(
         spec.checks.as_ref().and_then(|policy| policy.recipe_checks),

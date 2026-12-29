@@ -124,69 +124,39 @@ KVM uses the grant for vCPUs, CPU quota, guest RAM, and disk. It reserves
 additional host memory for QEMU and virtiofsd; the disk grant covers both
 the disposable ext4 job disk and staging on the host. Guests have no NIC.
 
-## Native KVM boot policy
+## Native RPM/KVM worker
 
-This policy applies only to the native RPM runner (`build.native_kvm`).
-Ordinary KVM, Podman, and Kubernetes workers need no configuration changes.
-Both native policies require `/dev/kvm`, a host-managed uncompressed newc
-runner archive (default `/usr/lib/obsr/native-runner.cpio`), and a
-host-managed fixed kernel and initrd pair. Source authenticity is verified
-during package or configuration-management installation; local Ed25519
-signing (`public_key_file`, `manifest.ed25519`, and legacy `runner/` +
-`fallback/` directories) is no longer used. All boot paths must be
-absolute, reside on trusted local mounts, be owned by `root` (`uid 0`),
-and have no group/other write bits across every ancestor directory
-including `/`. The worker pins all three file descriptors, snapshots them
-into sealed memfds, and runs a fixed-guest probe before advertising native
-capability.
-
-Minimal multi-tenant configuration (`pinned-only`):
+Set `build.native_kvm` to run native RPM builds. Outside an executor rollout,
+the worker does not need obs-build and does not dispatch legacy builds:
 
 ```yaml
 build:
-  obs_build: /usr/bin/build
   root_dir: /var/lib/obsr-worker/roots
   vm_type: kvm
-  native_kvm:
-    policy: pinned-only
+  native_kvm: {}
 ```
 
-Minimal dedicated trusted-pool configuration (`project-first` when
-`trusted_pool` matches `worker.pool` verbatim):
+For each attempt, the worker selects `kernel-obs-build` from the project's
+frozen `VMinstall` inputs. The RPM must match the build architecture and
+contain a usable kernel and initrd. The guest agent comes from the frozen
+VM-install inputs when present, otherwise from the worker binary. Required
+early boot tools can come from the initrd or frozen packages. The worker
+does not read host boot files or retry with another boot chain. Missing
+or unusable project boot inputs are reported as failed builds
+(`ProjectBoot`); host faults and cancellation are handled separately.
+See the [Leap 16 initrd inspection](kernel-obs-build-initrd.md) for
+observed package contents and limitations.
 
-```yaml
-build:
-  obs_build: /usr/bin/build
-  root_dir: /var/lib/obsr-worker/roots
-  vm_type: kvm
-  native_kvm:
-    trusted_pool: staging-primary
-```
-
-* `build.native_kvm.policy: pinned-only` always uses the host-managed
-  fixed boot pair. Set this explicitly on multi-tenant workers.
-* `build.native_kvm.policy: project-first` allows project-supplied
-  kernels and initrds to run with the host-managed runner overlay. This
-  gives inputs from the pool control of guest boot, not just build scripts.
-  Use it only for a pool whose project inputs you trust with that
-  authority. Set `build.native_kvm.trusted_pool` to the exact
-  `worker.pool` for that worker; wildcards and labels do not grant trust.
-  With an exact binding, omitting `policy` selects `project-first`.
-  A mismatched binding or a missing binding without explicit
-  `pinned-only` is a startup error. Project boot failures are reported
-  as failed builds (`ProjectBoot`); the worker does not retry them with
-  the fixed chain or mark the host `badhost`.
-* `fallback_kernel` and `fallback_initrd` must be configured together or
-  both omitted. When omitted, the worker checks only the dedicated pair
-  `/boot/kernel.obs.guest` and `/boot/initrd.obs.guest`; it never scans
-  generic host `/boot/vmlinuz*` or `/boot/Image*` files and never follows
-  symlinks. If you configure an explicit pair, use a dedicated guest kernel
-  and its matching guest-safe initrd, never the host's kernel and initrd.
-  Host initrds may contain disk-unlock or host credentials.
+* The host needs QEMU, accessible `/dev/kvm` and `/dev/vhost-vsock`, and
+  delegated cgroup v2 `cpu` and `memory` controllers (`Delegate=yes` with
+  systemd). The device permissions must allow the unprivileged QEMU process,
+  including when the worker itself runs as root.
 * Default native budgets are `input_mib: 4096`, `output_mib: 2048`,
   `filesystem_mib: 1024`, `guest_reserved_mib: 512`, and
-  `max_output_files: 4096`. These defaults reserve an extra `7168 MiB` of
-  disk per concurrent slot (`input_mib + output_mib + filesystem_mib`),
+  `max_output_files: 4096`. The input budget covers both staging and the
+  immutable object disk as well as temporary boot files. These defaults
+  reserve `7168 MiB` of disk per concurrent slot
+  (`input_mib + output_mib + filesystem_mib`),
   separate from recipe usable disk, and require at least `1 MiB` of
   remaining `filesystem_mib` headroom after deducting `build.logsizelimit`,
   `4096 B` per output file, and `2 MiB` metadata. Tune budgets upward for
@@ -194,30 +164,22 @@ build:
   for example `input_mib: 8192`, `output_mib: 8192`, `filesystem_mib: 2048`,
   and `guest_reserved_mib: 1024`.
 
-For a rollout, first upgrade the dispatcher to worker protocol revision 3.
-Drain the native worker, install the updated worker and host-managed boot
-files using [same-directory atomic renames](../release/README.md#install-on-linux)
-(binary `0755`, boot files `0644`, all `root:root`, directories `0755`),
-then validate its updated configuration. Start with `pinned-only` unless
-the pool is already approved for full guest boot control. For
-`project-first`, delegate cgroup v2 CPU and memory controllers to the
-worker (`Delegate=yes` for systemd) and check `/readyz` after restart.
-Project-first workers must negotiate revision 3 when connecting or
-reconnecting and do not become ready against an older dispatcher.
-Pinned-only workers still accept the older protocol.
-
-To roll back project-first, drain its workers while the revision 3
-dispatcher is still available so they can report in-flight results.
-Remove `trusted_pool`, set `policy: pinned-only`, and restart. If also
-rolling back the worker binary, restore its compatible fixed-only
-configuration before starting it. Downgrade the dispatcher only after
-project-first workers are drained and no longer reconnect in that mode.
+Upgrade the dispatcher to worker protocol revision 3 first. Drain workers
+before upgrading, update the project inputs, and remove `policy`,
+`trusted_pool`, `runner`, `fallback_kernel`, `fallback_initrd`, and any
+older signed-bundle settings from `build.native_kvm`. Validate the worker
+configuration, then restart and check `/readyz`. Every native worker,
+including a rollout worker, requires revision 3 on every connection.
+To go back to independent obs-build execution, drain first, remove
+`build.native_kvm` and `rollout`, and configure `build.obs_build`.
+Do not downgrade the dispatcher while native workers can still reconnect.
 
 ## RPM/KVM executor rollout
 
-Ordinary workers continue to run obs-build. Configure rollout only on a
-dedicated RPM/KVM pool with a verified legacy runner and a host-managed
-`pinned-only` native boot composition. Keep the legacy image pinned and
+Ordinary workers continue to run obs-build. An RPM/KVM rollout worker needs
+both `build.obs_build` and `build.native_kvm`. The legacy primary and native
+shadow have separate roots and cgroups; the shadow selects boot inputs from
+the frozen snapshot of the same attempt. Keep the legacy image pinned and
 available for rollback. Native Kubernetes production builds remain
 closed; this rollout does not change sizing, resource policy, or S9.
 
@@ -229,7 +191,7 @@ The `rollout` configuration has these fields:
 | `evidence_dir` | Protected directory only the trusted QA collector can update. Packages and guests must have no access. |
 | `capture_dir` | One `0700` directory per daemon on the build-root filesystem. The worker reserves `output_mib + 3 MiB` for at most one retained sample. Move `sample` out before collecting the next one. |
 | `evidence_ttl_secs` | Maximum validity, in seconds, of a QA attestation. |
-| `kvm_manifest_sha256` | Lowercase SHA-256 of the fixed boot composition, not the kernel or runner digest alone. |
+| `kvm_manifest_sha256` | Lowercase SHA-256 of the selected project boot composition for the comparison; a different composition is not captured for that group. This pin is for evidence, not primary boot selection. |
 | `groups` | Exact QA v1 group keys. Use `format: rpm`, `candidate_engine: native`, the worker's pool and architecture, and `profile: kvm:<composition digest>`. `configuration` hashes the decoded expanded `<config>` bytes; `quota` hashes the worker v1 `ResourceGrant` encoded with prost. `baseline` is the trusted collector's digest of the locked source snapshot (for Leap `patch`, the pinned SRPM); report that exact digest as `input.source` for the fixed baseline pairs. Use lowercase SHA-256 for these three fields. Deploy the pinned legacy and native versions and images. |
 | `shadow` | `cpu_millis`, `memory_bytes`, and `disk_bytes` budget for one independent replay. Both runs must fit the worker's remaining capacity, including executor overhead. Delegate CPU and memory controllers. |
 
@@ -325,7 +287,7 @@ with a resource grant must also fit the remaining budget. When sizing a
 KVM worker for full concurrency, add `build.vm.overhead` (default 512 MiB)
 to each guest's memory. For ordinary KVM also add twice `build.vm.swap`
 to each build's disk. Native KVM charges `build.native_kvm.guest_reserved_mib`
-separately from QEMU overhead, and project-first reserves additional memory
+separately from QEMU overhead, and reserves additional memory
 for preparing the project kernel and initrd.
 For static builds, use `build.vm.memory` and `build.vm.disk` as the
 guest sizes. If the configured static builds cannot all fit, the worker
@@ -341,8 +303,8 @@ controllers. Without it, Podman falls back to revision 1 and fixed build
 specs **only if the entire `capacity` block is omitted**; otherwise startup
 fails. KVM stays on revision 2 without delegation and still applies guest
 specs through QEMU, but loses cgroup measurement and enforcement. This
-revision 2 behavior is for ordinary KVM; probed native KVM advertises
-revision 3, and its `project-first` mode requires delegation as above.
+revision 2 behavior is for ordinary KVM; native KVM requires revision 3
+and delegation as above.
 
 Podman builds in delegated cgroups are subject to the worker's service
 limits, including `MemoryMax`. Check the limits before upgrading if past

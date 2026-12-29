@@ -933,6 +933,7 @@ mod tests {
             _capture_lock: std::fs::File::open(path)?,
             evidence_ttl_secs: 600,
             architecture: "x86_64".into(),
+            composition_sha256: [0; 32],
             groups: BTreeMap::from([(
                 selected,
                 Group {

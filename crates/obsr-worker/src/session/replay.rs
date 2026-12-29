@@ -63,7 +63,7 @@ impl Replay {
                         protocol_revision: 1,
                     },
                     1,
-                    None,
+                    false,
                 )?;
                 self.port = Some(Port::new());
                 if self.supervisor.drain_source.is_some() {
@@ -310,6 +310,7 @@ impl Port {
             advertised_pesign: false,
             advertised_yocto: false,
             recipe_checks: None,
+            host_arch: "x86_64",
             persistence: None,
             yocto: None,
         }

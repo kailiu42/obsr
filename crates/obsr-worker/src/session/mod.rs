@@ -35,7 +35,6 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::Streaming;
 
-use crate::config::NativeBootPolicy;
 use crate::executor::pesign;
 use crate::gateway;
 use crate::resources::disk::DiskPressure;
@@ -172,6 +171,7 @@ struct SessionSink<'a> {
     advertised_pesign: bool,
     advertised_yocto: bool,
     recipe_checks: Option<&'a Runtime>,
+    host_arch: &'a str,
     persistence: Option<&'a Runtime>,
     yocto: Option<(&'a crate::yocto::Host, &'a crate::config::WorkerConfig)>,
 }
@@ -347,7 +347,7 @@ async fn open(
     mut client: gateway::Client,
     token_expires: Instant,
     opening: Opening,
-    native_boot_policy: Option<NativeBootPolicy>,
+    native_kvm: bool,
 ) -> Result<Connection, HandshakeError> {
     let Opening {
         outbox,
@@ -385,7 +385,7 @@ async fn open(
     while let Some(message) = receive_message(&mut stream).await? {
         match message {
             Incoming::Welcome(welcome) => {
-                validate_welcome(&welcome, revision, native_boot_policy)?;
+                validate_welcome(&welcome, revision, native_kvm)?;
                 return Ok(Connection {
                     outbox,
                     telemetry,
@@ -408,11 +408,7 @@ async fn open(
     Err(anyhow!("worker session closed before Welcome").into())
 }
 
-fn validate_welcome(
-    welcome: &Welcome,
-    advertised_revision: u32,
-    native_boot_policy: Option<NativeBootPolicy>,
-) -> Result<()> {
+fn validate_welcome(welcome: &Welcome, advertised_revision: u32, native_kvm: bool) -> Result<()> {
     ensure!(
         !welcome.session_id.is_empty()
             && (1..=advertised_revision).contains(&welcome.protocol_revision)
@@ -422,9 +418,8 @@ fn validate_welcome(
     // Never resume a ProjectBoot result on a link that cannot represent it.
     // Retry as for a disconnect so leases and shutdown deadlines still advance.
     ensure!(
-        native_boot_policy != Some(NativeBootPolicy::ProjectFirst)
-            || welcome.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION,
-        "native KVM project-first requires worker protocol revision {PROJECT_BOOT_PROTOCOL_REVISION}"
+        !native_kvm || welcome.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION,
+        "native KVM requires worker protocol revision {PROJECT_BOOT_PROTOCOL_REVISION}"
     );
     Ok(())
 }
@@ -619,7 +614,7 @@ impl Supervisor {
             client,
             token_expires,
             opening,
-            self.runtime.config.native_boot_policy(),
+            self.runtime.native_kvm.is_some(),
         );
         let connected = self
             .during_connect(time::timeout_at(timeout, open), terminate)
@@ -691,6 +686,7 @@ impl Supervisor {
             advertised_pesign: *advertised_pesign,
             advertised_yocto: *advertised_yocto,
             recipe_checks: advertised_recipe_checks.then_some(runtime.as_ref()),
+            host_arch: &runtime.config.worker.hostarch,
             persistence: runtime.kube.is_some().then_some(runtime.as_ref()),
             yocto: runtime.yocto.as_ref().map(|host| (host, &runtime.config)),
         };
@@ -1252,10 +1248,7 @@ impl Slots {
         if !sink.sends_resources() {
             assign.grant = None;
         }
-        if let Some(runtime) = sink.persistence
-            && let Err(reason) =
-                resources.check_assignment(&assign, &runtime.config.worker.hostarch)
-        {
+        if !yocto && let Err(reason) = resources.check_assignment(&assign, sink.host_arch) {
             return self.reject(sink, resources, mode, id, reason);
         }
         let check_route = (disabled_checks && sink.persistence.is_none())
@@ -2084,7 +2077,7 @@ mod tests {
     const RENEWED: &str = "obsrcap.fixture.renewed";
 
     #[test]
-    fn native_welcome_refuses_project_first_downgrades_but_accepts_pinned() -> Result<()> {
+    fn native_welcome_refuses_downgrades_but_legacy_still_negotiates() -> Result<()> {
         let mut welcome = Welcome {
             session_id: "fixture".to_owned(),
             protocol_revision: RESOURCE_PROTOCOL_REVISION,
@@ -2092,25 +2085,13 @@ mod tests {
         };
         for revision in [1, RESOURCE_PROTOCOL_REVISION] {
             welcome.protocol_revision = revision;
-            let error = validate_welcome(
-                &welcome,
-                PROJECT_BOOT_PROTOCOL_REVISION,
-                Some(NativeBootPolicy::ProjectFirst),
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("project-first requires"));
-            validate_welcome(
-                &welcome,
-                PROJECT_BOOT_PROTOCOL_REVISION,
-                Some(NativeBootPolicy::PinnedOnly),
-            )?;
+            let error =
+                validate_welcome(&welcome, PROJECT_BOOT_PROTOCOL_REVISION, true).unwrap_err();
+            assert!(error.to_string().contains("native KVM requires"));
+            validate_welcome(&welcome, RESOURCE_PROTOCOL_REVISION, false)?;
         }
         welcome.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
-        validate_welcome(
-            &welcome,
-            PROJECT_BOOT_PROTOCOL_REVISION,
-            Some(NativeBootPolicy::ProjectFirst),
-        )?;
+        validate_welcome(&welcome, PROJECT_BOOT_PROTOCOL_REVISION, true)?;
         Ok(())
     }
 
@@ -2182,6 +2163,7 @@ mod tests {
             advertised_pesign: false,
             advertised_yocto: false,
             recipe_checks: None,
+            host_arch: "x86_64",
             persistence: None,
             yocto: None,
         }
@@ -2195,6 +2177,7 @@ mod tests {
             advertised_pesign: false,
             advertised_yocto: false,
             recipe_checks: None,
+            host_arch: "x86_64",
             persistence: None,
             yocto: None,
         }

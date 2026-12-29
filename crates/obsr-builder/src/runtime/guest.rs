@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::{
+    ffi::OsString,
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     os::unix::{
@@ -31,13 +32,15 @@ use rustix::{
         mount_remount, unmount,
     },
     net::sockopt::{Timeout, set_socket_timeout},
-    process::{Resource, geteuid, getrlimit, getuid, setrlimit, setsid},
+    process::{Gid, Resource, Uid, chroot, geteuid, getrlimit, getuid, setrlimit, setsid},
     system::{RebootCommand, reboot},
+    thread::{set_thread_groups, set_thread_res_gid, set_thread_res_uid},
 };
+use serde::Deserialize;
 
 use super::{
-    ALPINE_NOFILE, Outputs, StartContext, isolation, read_local_start, run_session, terminal,
-    terminal_deadline, terminal_exit,
+    ALPINE_NOFILE, BUILD_GID, BUILD_UID, Outputs, StartContext, isolation, read_local_start,
+    run_session, terminal, terminal_deadline, terminal_exit,
 };
 use crate::{
     core::{Budget, TrustedProfile},
@@ -49,8 +52,7 @@ use crate::{
 const ROOT: &str = "/buildroot";
 const BUILD_CGROUP: &str = "/sys/fs/cgroup/build";
 const GUEST_RUNNER: &str = "/obsr/runner";
-const MODPROBE: &str = "/obsr/modprobe";
-const MKFS_EXT4: &str = "/obsr/mkfs.ext4";
+const CHROOT: &str = "/usr/bin/chroot";
 const TOOL_HELPER: &str = "--obsr-build-tool";
 pub(super) const ALPINE_TOOL_HELPER: &str = "--obsr-build-alpine-tool";
 pub(super) const PTY_HELPER: &str = "--obsr-build-pty";
@@ -60,7 +62,7 @@ const PRIVATE_FS: MountFlags = MountFlags::NOSUID
     .union(MountFlags::NODEV)
     .union(MountFlags::NOEXEC);
 
-/// Bootstrap a signed runner overlay as PID 1 for one authenticated KVM session.
+/// Bootstrap the project initramfs as PID 1 for one authenticated KVM session.
 ///
 /// `load_profile` must read only the trusted profile bundled into that initramfs.
 /// The guest is powered off after success or failure; it cannot accept another run.
@@ -78,15 +80,16 @@ pub fn run_guest(load_profile: impl FnOnce() -> Result<TrustedProfile>) -> Resul
         std::process::exit(125);
     }
     let result = (|| -> Result<()> {
-        mount_boot_filesystems()?;
+        let tools = EarlyTools::load()?;
+        mount_boot_filesystems(&tools)?;
         let profile = load_profile()?;
         ensure!(
             profile.isolation == IsolationClass::Kvm
                 && profile.architecture == std::env::consts::ARCH,
-            "signed profile must match KVM and the guest architecture"
+            "boot profile must match KVM and the guest architecture"
         );
         let disks = BootDisks::discover()?;
-        run_authenticated(&profile, disks)
+        run_authenticated(&profile, &tools, disks)
     })();
     if let Err(error) = result {
         eprintln!("guest run failed: {error:#}");
@@ -107,6 +110,10 @@ pub(super) enum ToolLauncher {
 }
 
 impl ToolLauncher {
+    pub(super) fn is_guest(&self) -> bool {
+        matches!(self, Self::Guest(_))
+    }
+
     pub(super) fn wrap(&self, command: &Command, alpine: bool) -> Option<Command> {
         match (self, alpine) {
             (Self::Direct, false) => None,
@@ -171,8 +178,8 @@ fn exec_build_tool() -> Result<std::convert::Infallible> {
     );
     let program = args.next().context("missing guest build tool path")?;
     ensure!(
-        Path::new(&program).is_absolute(),
-        "expected an absolute tool path"
+        program == CHROOT,
+        "guest tools must run inside the build root"
     );
     let mut gate = [0_u8];
     std::io::stdin()
@@ -182,15 +189,52 @@ fn exec_build_tool() -> Result<std::convert::Infallible> {
     // No command or loader supplied to the helper runs before the gate opens.
     // Replace the gate with the terminal or /dev/null. The supervisor's
     // other FDs are CLOEXEC.
-    let mut command = Command::new(program);
-    command.args(args);
-    if mode == PTY_HELPER {
-        exec_pty(command)
-    } else if mode == ALPINE_TOOL_HELPER {
-        exec_alpine_tool(&mut command)
+    let stdin = if mode == PTY_HELPER {
+        Stdio::from(pty_input()?)
     } else {
-        Err(command.stdin(Stdio::null()).exec().into())
+        if mode == ALPINE_TOOL_HELPER {
+            set_alpine_nofile()?;
+        }
+        Stdio::null()
+    };
+    exec_in_buildroot(args, stdin)
+}
+
+fn exec_in_buildroot(
+    mut args: impl Iterator<Item = OsString>,
+    stdin: Stdio,
+) -> Result<std::convert::Infallible> {
+    let first = args.next().context("missing guest chroot arguments")?;
+    let build_user = first == format!("--userspec={BUILD_UID}:{BUILD_GID}").as_str();
+    let root = if build_user {
+        ensure!(
+            args.next()
+                .is_some_and(|arg| arg == format!("--groups={BUILD_GID}").as_str()),
+            "invalid guest chroot groups"
+        );
+        args.next().context("missing guest chroot target")?
+    } else {
+        first
+    };
+    ensure!(root == ROOT, "invalid guest chroot target");
+    let program = args.next().context("missing guest chroot program")?;
+    ensure!(
+        Path::new(&program).is_absolute(),
+        "guest chroot program must be absolute"
+    );
+
+    chroot(ROOT).context("enter guest build root")?;
+    std::env::set_current_dir("/").context("reset guest chroot working directory")?;
+    if build_user {
+        // This helper is single-threaded, so thread-local credential changes
+        // apply to the entire process before exec.
+        let gid = Gid::from_raw(BUILD_GID);
+        let uid = Uid::from_raw(BUILD_UID);
+        set_thread_groups(&[gid]).context("set guest tool supplementary groups")?;
+        set_thread_res_gid(gid, gid, gid).context("set guest tool group ID")?;
+        set_thread_res_uid(uid, uid, uid).context("set guest tool user ID")?;
     }
+    Err(Command::new(program).args(args).stdin(stdin).exec().into())
 }
 
 pub(super) fn exec_alpine_tool(command: &mut Command) -> Result<std::convert::Infallible> {
@@ -198,10 +242,14 @@ pub(super) fn exec_alpine_tool(command: &mut Command) -> Result<std::convert::In
         std::process::id() != 1 && Path::new(command.get_program()).is_absolute(),
         "Alpine tool helper requires a child and an absolute executable"
     );
+    set_alpine_nofile()?;
+    Err(command.stdin(Stdio::null()).exec().into())
+}
+
+fn set_alpine_nofile() -> Result<()> {
     let mut limit = getrlimit(Resource::Nofile);
     limit.current = Some(ALPINE_NOFILE);
-    setrlimit(Resource::Nofile, limit).context("set Alpine tool nofile limit")?;
-    Err(command.stdin(Stdio::null()).exec().into())
+    setrlimit(Resource::Nofile, limit).context("set Alpine tool nofile limit")
 }
 
 pub(super) fn exec_pty(mut command: Command) -> Result<std::convert::Infallible> {
@@ -210,6 +258,10 @@ pub(super) fn exec_pty(mut command: Command) -> Result<std::convert::Infallible>
         Path::new(command.get_program()).is_absolute(),
         "expected an absolute tool path"
     );
+    Err(command.stdin(pty_input()?).exec().into())
+}
+
+fn pty_input() -> Result<File> {
     setsid().context("create terminal session")?;
     // Opening the PTY slave as a session leader without O_NOCTTY makes it
     // the controlling terminal. This also replaces the guest's cgroup gate.
@@ -219,10 +271,10 @@ pub(super) fn exec_pty(mut command: Command) -> Result<std::convert::Infallible>
         Mode::empty(),
     )
     .context("open controlling terminal")?;
-    Err(command.stdin(File::from(terminal)).exec().into())
+    Ok(File::from(terminal))
 }
 
-fn mount_boot_filesystems() -> Result<()> {
+fn mount_boot_filesystems(tools: &EarlyTools) -> Result<()> {
     mount_change(
         "/",
         MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
@@ -252,7 +304,7 @@ fn mount_boot_filesystems() -> Result<()> {
         None,
     )
     .context("mount boot devtmpfs")?;
-    load_boot_modules()?;
+    load_boot_modules(tools)?;
     ensure!(
         fs::read_to_string("/proc/swaps")?.lines().count() == 1,
         "guest swap must be disabled"
@@ -269,14 +321,86 @@ fn mount_boot_filesystems() -> Result<()> {
     Ok(())
 }
 
-fn load_boot_modules() -> Result<()> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EarlyTools {
+    modprobe: Option<PathBuf>,
+    modprobe_loader: Option<PathBuf>,
+    mkfs_ext4: Option<PathBuf>,
+    mkfs_ext4_loader: Option<PathBuf>,
+    mkfs_ext4_config: Option<PathBuf>,
+    tool_library_path: Option<PathBuf>,
+}
+
+impl EarlyTools {
+    fn load() -> Result<Self> {
+        let tools = fs::read("/obsr/early-tools").context("read guest early tools")?;
+        let tools: Self = serde_json::from_slice(&tools).context("decode guest early tools")?;
+        for path in [
+            &tools.modprobe,
+            &tools.modprobe_loader,
+            &tools.mkfs_ext4,
+            &tools.mkfs_ext4_loader,
+            &tools.mkfs_ext4_config,
+            &tools.tool_library_path,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ensure!(
+                path.is_absolute(),
+                "guest early tool path is not absolute: {path:?}"
+            );
+        }
+        ensure!(
+            tools.modprobe_loader.is_none() || tools.modprobe.is_some(),
+            "guest modprobe loader has no program"
+        );
+        ensure!(
+            (tools.mkfs_ext4_loader.is_none() && tools.mkfs_ext4_config.is_none())
+                || tools.mkfs_ext4.is_some(),
+            "guest ext4 formatter loader or config has no program"
+        );
+        Ok(tools)
+    }
+
+    fn command(&self, program: &Path, loader: Option<&Path>) -> Result<Command> {
+        let mut command = if let Some(loader) = loader {
+            let library_path = self
+                .tool_library_path
+                .as_deref()
+                .context("guest early tool loader has no library path")?;
+            let mut command = Command::new(loader);
+            command
+                .args(["--inhibit-cache", "--library-path"])
+                .arg(library_path)
+                .arg(program);
+            command
+        } else {
+            Command::new(program)
+        };
+        command
+            .env_clear()
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        Ok(command)
+    }
+}
+
+fn load_boot_modules(tools: &EarlyTools) -> Result<()> {
     let mut release = None;
     require_boot_drivers(Path::new("/"), |module| {
         let release = match &mut release {
             Some(release) => release,
             slot @ None => slot.insert(kernel_release()?),
         };
-        let status = Command::new(MODPROBE)
+        let modprobe = tools
+            .modprobe
+            .as_deref()
+            .with_context(|| format!("guest driver {module} requires modprobe"))?;
+        let status = tools
+            .command(modprobe, tools.modprobe_loader.as_deref())?
             .args([
                 "--config",
                 "/dev/null",
@@ -286,10 +410,6 @@ fn load_boot_modules() -> Result<()> {
                 "--",
                 module,
             ])
-            .env_clear()
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
             .status()
             .with_context(|| format!("load guest module {module} for kernel {release}"))?;
         ensure!(
@@ -319,14 +439,23 @@ fn kernel_release() -> Result<String> {
 fn require_boot_drivers(root: &Path, mut load: impl FnMut(&str) -> Result<()>) -> Result<()> {
     // Built-in drivers need not have /sys/module entries. These directories
     // and /proc/filesystems describe the actual driver registrations.
-    for (module, registration) in [
-        ("virtio_pci", Some("sys/bus/pci/drivers/virtio-pci")),
-        ("virtio_blk", Some("sys/bus/virtio/drivers/virtio_blk")),
+    for (feature, module, registration) in [
         (
+            "virtio PCI",
+            "virtio_pci",
+            Some("sys/bus/pci/drivers/virtio-pci"),
+        ),
+        (
+            "virtio block",
+            "virtio_blk",
+            Some("sys/bus/virtio/drivers/virtio_blk"),
+        ),
+        (
+            "AF_VSOCK",
             "vmw_vsock_virtio_transport",
             Some("sys/bus/virtio/drivers/vmw_vsock_virtio_transport"),
         ),
-        ("ext4", None),
+        ("ext4", "ext4", None),
     ] {
         let registered = || -> Result<bool> {
             match registration {
@@ -337,10 +466,15 @@ fn require_boot_drivers(root: &Path, mut load: impl FnMut(&str) -> Result<()>) -
             }
         };
         if !registered()? {
-            load(module)?;
+            load(module).with_context(|| {
+                format!(
+                    "project initramfs needs {feature} support: {module} must be built into \
+                     the boot kernel or available as a matching module"
+                )
+            })?;
             ensure!(
                 registered()?,
-                "required guest driver {module} did not register"
+                "required guest driver {module} did not register for {feature}"
             );
         }
     }
@@ -359,7 +493,6 @@ struct BootDisks {
 }
 
 enum BootSession {
-    Probe,
     Enter,
     Build {
         local: Option<LocalMode>,
@@ -370,31 +503,13 @@ enum BootSession {
 
 impl BootDisks {
     fn discover() -> Result<Self> {
-        let cmdline = fs::read_to_string("/proc/cmdline").context("read guest boot parameters")?;
-        let mut probe = false;
-        for token in cmdline.split_ascii_whitespace() {
-            ensure!(
-                !token.starts_with("obsr.probe="),
-                "invalid KVM probe parameter"
-            );
-            if token == "obsr.probe" {
-                ensure!(!probe, "duplicate KVM probe parameter");
-                probe = true;
-            }
-        }
         let local = boot_local_mode()?;
-        ensure!(
-            !probe || local.is_none(),
-            "KVM probe cannot be a local session"
-        );
 
         let (mut auth, _) = open_block(&guest_disk("obsr-auth")?, OFlags::RDONLY)?;
         auth.rewind()?;
         let path = guest_disk("obsr-root")?;
         let (_, bytes) = open_block(&path, OFlags::RDWR)?;
-        let session = if probe {
-            BootSession::Probe
-        } else if local == Some(LocalMode::Enter) {
+        let session = if local == Some(LocalMode::Enter) {
             BootSession::Enter
         } else {
             let (objects, object_bytes) = open_block(&guest_disk("obsr-objects")?, OFlags::RDONLY)?;
@@ -412,7 +527,7 @@ impl BootDisks {
     }
 }
 
-fn run_authenticated(profile: &TrustedProfile, disks: BootDisks) -> Result<()> {
+fn run_authenticated(profile: &TrustedProfile, tools: &EarlyTools, disks: BootDisks) -> Result<()> {
     let BootDisks {
         auth,
         scratch,
@@ -434,19 +549,10 @@ fn run_authenticated(profile: &TrustedProfile, disks: BootDisks) -> Result<()> {
     set_socket_timeout(&control, Timeout::Send, Some(BOOT_IO_TIMEOUT))?;
     set_socket_timeout(&control, Timeout::Recv, Some(BOOT_IO_TIMEOUT))?;
     let (local, objects, object_bytes) = match session {
-        BootSession::Probe => {
-            // Keep the guest alive until the host has received Capabilities.
-            // A health probe never receives a job or a local session.
-            ensure!(
-                control.read(&mut [0_u8])? == 0,
-                "unexpected KVM probe request"
-            );
-            return Ok(());
-        }
         BootSession::Enter => {
             let local = read_local_start(&mut control, LocalMode::Enter)?;
             set_socket_timeout(&control, Timeout::Recv, None)?;
-            return run_local_terminal(control, &scratch, profile, local);
+            return run_local_terminal(control, &scratch, profile, tools, local);
         }
         BootSession::Build {
             local,
@@ -484,7 +590,7 @@ fn run_authenticated(profile: &TrustedProfile, disks: BootDisks) -> Result<()> {
             procfs: "/proc",
             local,
             preflight: |budget, arch_install, progress: &mut dyn FnMut() -> Result<()>| {
-                prepare(&scratch, budget, local, arch_install, progress)
+                prepare(&scratch, tools, budget, local, arch_install, progress)
             },
         },
     )
@@ -494,17 +600,25 @@ fn run_local_terminal(
     control: File,
     scratch: &Scratch,
     profile: &TrustedProfile,
+    tools: &EarlyTools,
     local: LocalStart,
 ) -> Result<()> {
     let deadline = terminal_deadline(local)?;
     let result = (|| {
-        let launcher = prepare(scratch, local.budget, Some(local), false, &mut || {
-            ensure!(
-                Instant::now() < deadline,
-                "guest terminal deadline exceeded"
-            );
-            Ok(())
-        })?;
+        let launcher = prepare(
+            scratch,
+            tools,
+            local.budget,
+            Some(local),
+            false,
+            &mut || {
+                ensure!(
+                    Instant::now() < deadline,
+                    "guest terminal deadline exceeded"
+                );
+                Ok(())
+            },
+        )?;
         terminal(
             control.try_clone()?,
             control.try_clone()?,
@@ -546,6 +660,7 @@ fn open_block(path: &Path, access: OFlags) -> Result<(File, u64)> {
 
 fn prepare(
     scratch: &Scratch,
+    tools: &EarlyTools,
     budget: Budget,
     local: Option<LocalStart>,
     arch_install: bool,
@@ -565,7 +680,7 @@ fn prepare(
     }
     let fresh = local.is_none_or(|start| start.mode == LocalMode::Install);
     if fresh {
-        format_ext4(&scratch.path, progress)?;
+        format_ext4(tools, &scratch.path, progress)?;
     }
     mount(
         scratch.path.as_path(),
@@ -705,8 +820,20 @@ fn setup_cgroup(budget: Budget) -> Result<File> {
     Ok(procs)
 }
 
-fn format_ext4(scratch: &Path, progress: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-    let mut child = Command::new(MKFS_EXT4)
+fn format_ext4(
+    tools: &EarlyTools,
+    scratch: &Path,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let mkfs = tools
+        .mkfs_ext4
+        .as_deref()
+        .context("fresh guest root requires mkfs.ext4")?;
+    let mut command = tools.command(mkfs, tools.mkfs_ext4_loader.as_deref())?;
+    if let Some(config) = &tools.mkfs_ext4_config {
+        command.env("MKE2FS_CONFIG", config);
+    }
+    let mut child = command
         .args([
             "-q",
             "-F",
@@ -717,10 +844,6 @@ fn format_ext4(scratch: &Path, progress: &mut dyn FnMut() -> Result<()>) -> Resu
             "--",
         ])
         .arg(scratch)
-        .env_clear()
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .spawn()
         .context("launch trusted ext4 formatter")?;
     loop {

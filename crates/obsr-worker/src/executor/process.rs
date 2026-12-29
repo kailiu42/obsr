@@ -349,7 +349,7 @@ async fn supervise(
                 match key {
                     Some(_) if !supports_sysrq => tracing::debug!("isolation backend does not support sysrq"),
                     Some(key) if valid_sysrq(&key) => {
-                        let mut cmd = control(cfg, root, monitor.launch.podman, None);
+                        let mut cmd = control(cfg, root, monitor.launch.podman, None)?;
                         cmd.args(["--sysrq", key.as_str()]);
                         match Group::spawn(&mut cmd) {
                             Ok(child) => sysrq_child = Some((child, Instant::now())),
@@ -478,7 +478,7 @@ async fn kill(
     grace: Duration,
 ) -> Result<()> {
     let namespace = group.and_then(|group| group.namespace_prefix(root));
-    let mut cmd = control(cfg, root, podman, namespace.as_deref());
+    let mut cmd = control(cfg, root, podman, namespace.as_deref())?;
     let podman_config = match group {
         Some(group) => group.podman_config(root)?,
         None => None,
@@ -555,8 +555,8 @@ fn control(
     root: &Path,
     podman: Option<&PodmanRecipe>,
     namespace: Option<&[OsString]>,
-) -> Command {
-    let program = cfg.build.obs_build.as_os_str();
+) -> Result<Command> {
+    let program = cfg.build.obs_build()?.as_os_str();
     let mut cmd = if let Some((entry, args)) = namespace.and_then(<[OsString]>::split_first) {
         let mut cmd = command(entry, &cfg.build.root_dir);
         cmd.args(args).arg(program);
@@ -569,7 +569,7 @@ fn control(
         // obs-build handles --kill before consuming positional recipe arguments.
         cmd.env("RECIPEFILE", recipe.as_str());
     }
-    cmd
+    Ok(cmd)
 }
 
 struct Group {
@@ -1102,7 +1102,7 @@ mod tests {
                 let group = groups.create(slot, Some(500), Some(96 * MIB))?;
                 let recipe = PodmanRecipe::new(&root, "test")?;
                 let argv = [
-                    cfg.build.obs_build.as_os_str().to_owned(),
+                    cfg.build.obs_build()?.as_os_str().to_owned(),
                     workload.into(),
                     recipe.as_str().into(),
                 ];
@@ -1188,7 +1188,7 @@ mod tests {
                 .context("missing Podman config")?;
             let status = command(&prefix[0], &root)
                 .args(&prefix[1..])
-                .arg(&cfg.build.obs_build)
+                .arg(cfg.build.obs_build()?)
                 .args(["stale", recipe.as_str()])
                 .env("CONTAINERS_CONF_OVERRIDE", config.path())
                 .status()
@@ -1244,7 +1244,7 @@ cache: {dir: /unused}
 "#,
             serde_saphyr::options! { strict_booleans: true, },
         )?;
-        cfg.build.obs_build = obs_build.to_owned();
+        cfg.build.obs_build = Some(obs_build.to_owned());
         cfg.build.root_dir = root.to_owned();
         cfg.build.kill_grace = grace;
         Ok(cfg)

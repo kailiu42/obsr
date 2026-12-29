@@ -41,7 +41,7 @@ pub(super) fn registered(root: &Path) -> Result<bool> {
 pub(super) fn build(
     root: &Path,
     runtime: &mut Runtime,
-    run: LocalRun,
+    mut run: LocalRun,
     key: &str,
     clean: bool,
     cancel: &LocalCancellation,
@@ -73,6 +73,12 @@ pub(super) fn build(
     let target = entry.join(ROOT_NAME);
     if let Err(error) = runtime.copy_root(&baseline.join(ROOT_NAME), &target) {
         return pending.discard_after(runtime, error);
+    }
+    if kvm && let Err(error) = run.persist_kvm_inputs(&entry) {
+        return pending.discard_after(
+            runtime,
+            error.context("record the working root's frozen project KVM boot inputs"),
+        );
     }
     write_entry(&entry, identity, kvm)?;
     sync_dir(&pending.path)?;
@@ -119,6 +125,16 @@ fn print_artifacts(published: &Path, artifacts: &[Artifact]) -> io::Result<()> {
         )?;
     }
     writeln!(stdout, "Published artifacts: {}", published.display())
+}
+
+pub(super) fn load_kvm_boot(
+    root: &Path,
+    key: &str,
+    cancel: &LocalCancellation,
+    agent: &[u8],
+) -> Result<obsr_builder::kvm::BootPlan> {
+    let (working, _) = Store::open(root, key, false)?.working_entry(true)?;
+    local::load_kvm_boot(&working, cancel, agent)
 }
 
 /// Enter the last registered working copy without opening a clean baseline.
@@ -514,7 +530,7 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn private_temp(prefix: &str, parent: &Path) -> Result<TempDir> {
+pub(super) fn private_temp(prefix: &str, parent: &Path) -> Result<TempDir> {
     Ok(Builder::new()
         .prefix(prefix)
         .permissions(fs::Permissions::from_mode(0o700))

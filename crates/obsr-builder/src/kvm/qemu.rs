@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::{
+    borrow::Borrow,
     cell::Cell,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::{
         fd::{AsRawFd as _, OwnedFd},
         unix::{
-            fs::{FileExt as _, FileTypeExt as _, OpenOptionsExt as _},
+            fs::{FileExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _},
             net::UnixStream,
         },
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
@@ -19,7 +20,11 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use obsr_proto::builder::v1::{Envelope, Outcome, StopReason, envelope::Body};
-use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_getfl, memfd_create};
+use rustix::fs::{
+    Access, MemfdFlags, Mode, OFlags, SealFlags, access, fchmod, fcntl_add_seals, fcntl_getfl,
+    memfd_create,
+};
+use rustix::process::{geteuid, getuid};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -30,43 +35,80 @@ use super::{
     vsock::{self, Boot, Lanes, Listeners, SECRET_LEN, Secret},
 };
 use crate::{
-    core::{Budget, ValidatedSpec},
+    core::{Budget, TrustedProfile, ValidatedSpec},
     driver::{self, Cancellation, ReapError, RunRequest, RunResult, Transport},
     local::{LocalMode, LocalStart},
 };
 
 const MIB: u64 = 1024 * 1024;
 const SECTOR: u64 = 512;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-const PROBE_BUDGET: VmBudget = VmBudget {
-    memory_bytes: 512 * MIB,
-    root_bytes: 8 * MIB,
-    jobs: 1,
-};
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
 const PROCESS_POLL: Duration = Duration::from_millis(10);
 const MAX_DIAGNOSTIC_BYTES: u64 = 8192;
+const KVM_DEVICES: [&str; 2] = ["/dev/kvm", "/dev/vhost-vsock"];
+const SETPRIV: &str = "/usr/bin/setpriv";
 
 // setpriv binds process lifetime to the spawning worker thread. The PPID
 // check closes the window where the worker died before setpriv could arm it.
 // Move the current process before QEMU creates threads. Record the attempted
 // exec and any failure on a separate host-only descriptor, never in guest logs.
+// The launcher reopens only pinned worker descriptors, then forwards them over
+// exec using fixed descriptors before any change of UID.
 const ENTER: &str = r#"
 shopt -s execfail
-status=$3
 [ "$PPID" = "$1" ] || exit 125
+exec 9<> "$3" || exit 125
 if [ -n "$2" ]; then
     if ! printf '%s\n' "$$" > "$2/cgroup.procs"; then
-        printf C >> "$status"
+        printf C >&9
         exit 125
     fi
 fi
-shift 3
-printf R >> "$status" || exit 125
+if ! {
+    { [ -z "$4" ] || exec 4< "$4"; } &&
+    { [ -z "$5" ] || exec 5< "$5"; } &&
+    { [ -z "$6" ] || exec 6<> "$6"; } &&
+    { [ -z "$7" ] || exec 7< "$7"; } &&
+    { [ -z "$8" ] || exec 8< "$8"; }
+}; then
+    printf F >&9
+    exit 125
+fi
+shift 8
 exec "$@"
-printf E >> "$status"
+printf I >&9
 exit 125
+"#;
+
+const EXEC_QEMU: &str = r#"
+shopt -s execfail
+[ "$PPID" = "$1" ] || exit 125
+shift
+if (( EUID == 0 )); then
+    printf I >&9
+    exit 125
+fi
+printf R >&9 || exit 125
+# A group redirection restores the status descriptor if exec fails, but
+# the descriptor and Bash's saved copy are closed in the new executable.
+{ exec "$@"; } 9>&-
+printf E >&9
+exit 125
+"#;
+
+const CHECK_DEVICE_ACCESS: &str = r#"
+if ! [[ -f "$1" && -x "$1" ]]; then
+    printf 'cannot execute native QEMU at %s\n' "$1" >&2
+    exit 125
+fi
+shift
+for path; do
+    if ! [[ -c "$path" ]] || ! ( : <> "$path" ); then
+        printf 'cannot open authorized KVM device %s\n' "$path" >&2
+        exit 125
+    fi
+done
 "#;
 
 /// The host-observed stage of a native KVM attempt.
@@ -180,32 +222,45 @@ pub fn execute_in_cgroup(
     request: RunRequest<'_>,
     events: impl FnMut(&Body),
 ) -> Result<RunResult> {
-    execute_selected_in_cgroup(
-        plan,
+    execute_with_plan(
+        plan.profile(),
         budget,
         run_dir,
         group,
         request,
-        |_, _| Ok(None),
+        |_, _| Ok(plan),
         events,
     )
 }
 
 /// Select a boot plan from the validated inputs, then execute one native KVM build.
 ///
-/// `select` runs once, before launch, and `None` uses the supplied fixed plan.
+/// `select` runs once after validation and before launch. The selected plan
+/// must match `profile` and the validated VMinstall object.
 /// As in [`execute_in_cgroup`], the cgroup and run directory must be trusted.
 ///
 /// # Errors
 /// Reports callback failures at [`BootStage::Select`]; selection and launch errors
 /// retain the evidence needed to distinguish host failure from ambiguous guest failure.
 pub fn execute_selected_in_cgroup(
-    fixed: &BootPlan,
+    profile: &TrustedProfile,
     budget: VmBudget,
     run_dir: &Path,
     group: Option<&Path>,
     request: RunRequest<'_>,
-    select: impl FnOnce(&File, &ValidatedSpec) -> Result<Option<BootPlan>>,
+    select: impl FnOnce(&File, &ValidatedSpec) -> Result<BootPlan>,
+    events: impl FnMut(&Body),
+) -> Result<RunResult> {
+    execute_with_plan(profile, budget, run_dir, group, request, select, events)
+}
+
+fn execute_with_plan<P: Borrow<BootPlan>>(
+    profile: &TrustedProfile,
+    budget: VmBudget,
+    run_dir: &Path,
+    group: Option<&Path>,
+    request: RunRequest<'_>,
+    select: impl FnOnce(&File, &ValidatedSpec) -> Result<P>,
     events: impl FnMut(&Body),
 ) -> Result<RunResult> {
     let cancellation = request.cancellation;
@@ -215,7 +270,7 @@ pub fn execute_selected_in_cgroup(
             return Ok(driver::stopped(reason));
         }
         ensure!(
-            request.profile == fixed.profile(),
+            request.profile == profile,
             "run profile does not match its signed runner"
         );
         ensure!(
@@ -229,19 +284,16 @@ pub fn execute_selected_in_cgroup(
             request,
             |objects, spec| {
                 let selected = select(objects, spec).map_err(selection_failure)?;
-                if let Some(plan) = &selected {
-                    ensure!(
-                        plan.profile() == fixed.profile(),
-                        "selected kernel does not match the signed runner profile"
-                    );
-                }
-                let plan = selected.as_ref().unwrap_or(fixed);
-                if let BootSource::Project { rpm_sha256, .. } = plan.source() {
-                    ensure!(
-                        matches_project_object(spec, rpm_sha256),
-                        "selected kernel does not match the validated VMinstall object"
-                    );
-                }
+                let plan = selected.borrow();
+                ensure!(
+                    plan.profile() == profile,
+                    "selected kernel does not match the signed runner profile"
+                );
+                let BootSource::Project { rpm_sha256, .. } = plan.source();
+                ensure!(
+                    matches_project_object(spec, rpm_sha256),
+                    "selected kernel does not match the validated VMinstall object"
+                );
                 stage.set(BootStage::Launch);
                 let mut vm = launch(plan, budget, run_dir, group, cancellation, objects, spec)?;
                 stage.set(BootStage::Start);
@@ -299,8 +351,7 @@ fn launch<'a>(
         Duration::from_millis(limits.wall_timeout_ms),
         Duration::from_millis(limits.handshake_timeout_ms),
     )?;
-    let (directory, scratch) =
-        scratch_disk(Some(run_dir), budget.root_bytes).context(HostBootError)?;
+    let (directory, scratch) = scratch_disk(run_dir, budget.root_bytes).context(HostBootError)?;
     launch_vm(
         plan,
         budget,
@@ -339,10 +390,6 @@ pub(crate) fn launch_local<'a>(
     handshake: Duration,
 ) -> Result<LocalVm<'a>> {
     let validated = (|| {
-        ensure!(
-            matches!(plan.source(), BootSource::Fixed),
-            "local KVM requires the signed fixed boot pair"
-        );
         ensure!(vsock::valid_run_id(run_id), "invalid local KVM boot run ID");
         ensure!(
             budget.root_bytes == start.stamp.root_bytes,
@@ -384,13 +431,10 @@ pub(crate) fn launch_local<'a>(
     })
 }
 
-fn scratch_disk(parent: Option<&Path>, root_bytes: u64) -> Result<(TempDir, File)> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("native-kvm-");
-    let directory = match parent {
-        Some(parent) => builder.tempdir_in(parent)?,
-        None => builder.tempdir()?,
-    };
+fn scratch_disk(parent: &Path, root_bytes: u64) -> Result<(TempDir, File)> {
+    let directory = tempfile::Builder::new()
+        .prefix("native-kvm-")
+        .tempdir_in(parent)?;
     let scratch = OpenOptions::new()
         .read(true)
         .write(true)
@@ -489,22 +533,33 @@ fn launch_vm<'a>(
             deadlines,
         } = launch;
         check_boot_stop(cancellation)?;
-        check_devices().context(HostBootError)?;
+        let machine = plan.machine();
+        let identity = RuntimeIdentity::for_devices().context(HostBootError)?;
+        identity.check_devices(machine).context(HostBootError)?;
         let mut secret = Secret::new([0; SECRET_LEN]);
         vsock::random(secret.as_mut()).context(HostBootError)?;
         let auth = credential_disk(&secret).context(HostBootError)?;
-        let listener = Listeners::bind()
-            .context("listen on three private AF_VSOCK ports")
-            .context(HostBootError)?;
+        let (kernel, initrd) = (plan.kernel(), plan.initrd());
+        if matches!(identity, RuntimeIdentity::Nobody { .. }) {
+            // QEMU's kernel and initrd loaders also use plain fopen/open.
+            // Permit read-only reopening of these sealed, anonymous memfds
+            // by the unprivileged process through its own inherited FDs.
+            for file in [kernel, initrd] {
+                fchmod(file, Mode::RUSR | Mode::RGRP | Mode::ROTH)
+                    .context("make sealed boot memfd readable after privilege drop")
+                    .context(HostBootError)?;
+            }
+        }
+        let listener = Listeners::bind().context(HostBootError)?;
         let ports = listener.ports().context(HostBootError)?;
         let cid = guest_cid().context(HostBootError)?;
-        let machine = plan.machine();
         let launcher = LaunchStatus::new().context(HostBootError)?;
         let mut command = native_command(
             machine,
-            (plan.kernel(), plan.initrd()),
+            [Some(kernel), Some(initrd), Some(root), objects, Some(&auth)],
             group,
             &launcher,
+            &identity,
             cid,
             budget,
         );
@@ -517,11 +572,11 @@ fn launch_vm<'a>(
             "-serial",
             "chardev:boot",
         ]);
-        disk(&mut command, "obsr-root", root, false);
-        if let Some(objects) = objects {
-            disk(&mut command, "obsr-objects", objects, true);
+        disk(&mut command, "obsr-root", 6, 1, false);
+        if objects.is_some() {
+            disk(&mut command, "obsr-objects", 7, 2, true);
         }
-        disk(&mut command, "obsr-auth", &auth, true);
+        disk(&mut command, "obsr-auth", 8, 3, true);
         check_boot_stop(cancellation)?;
         if Instant::now() >= deadlines.boot {
             return Err(
@@ -648,14 +703,8 @@ fn guest_cid() -> Result<u32> {
     Ok(3 + u32::from_ne_bytes(random) % (u32::MAX - 3))
 }
 
-fn fd_path(file: &File) -> PathBuf {
-    // Reopen the exact verified inode by descriptor without an exec-time
-    // inheritance window or a second lookup in the administrator's bundle.
-    PathBuf::from(format!(
-        "/proc/{}/fd/{}",
-        std::process::id(),
-        file.as_raw_fd()
-    ))
+fn worker_fd_path(file: &File) -> String {
+    format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())
 }
 
 struct LaunchStatus(File);
@@ -676,6 +725,8 @@ impl LaunchStatus {
                 b"" => Ok(false),
                 b"R" => Ok(true),
                 b"C" => bail!("KVM launcher could not enter the delegated cgroup"),
+                b"F" => bail!("KVM launcher could not open the pinned VM descriptors"),
+                b"I" => bail!("KVM launcher could not assume the unprivileged QEMU identity"),
                 b"RE" => bail!("KVM launcher could not execute QEMU"),
                 _ => bail!("invalid KVM launcher status"),
             }
@@ -713,8 +764,106 @@ impl LaunchStatus {
     }
 }
 
-fn launcher_command(group: Option<&Path>, status: &LaunchStatus) -> Command {
-    let mut command = Command::new("/usr/bin/setpriv");
+#[derive(Debug)]
+enum RuntimeIdentity {
+    Current,
+    Nobody { groups: Option<String> },
+}
+
+impl RuntimeIdentity {
+    fn for_devices() -> Result<Self> {
+        if !getuid().is_root() && !geteuid().is_root() {
+            return Ok(Self::Current);
+        }
+        let mut groups = Vec::new();
+        for path in KVM_DEVICES {
+            let device = fs::metadata(path).with_context(|| format!("stat KVM device {path}"))?;
+            ensure!(
+                device.file_type().is_char_device(),
+                "{path} is not a character device"
+            );
+            let gid = device.gid();
+            let mode = device.mode();
+            // Keep only device groups that actually provide group read/write
+            // access; neither the root group nor the worker's groups carry over.
+            if gid != 0
+                && gid != 65_534
+                && mode & 0o060 == 0o060
+                && mode & 0o006 != 0o006
+                && !groups.contains(&gid)
+            {
+                groups.push(gid);
+            }
+        }
+        let groups = (!groups.is_empty()).then(|| {
+            groups
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        Ok(Self::Nobody { groups })
+    }
+
+    fn append_drop(&self, command: &mut Command) {
+        if let Self::Nobody { groups } = self {
+            // setuid/setgid clear PR_SET_PDEATHSIG; have setpriv restore it.
+            command.args([
+                "--pdeathsig",
+                "keep",
+                "--reuid",
+                "65534",
+                "--regid",
+                "65534",
+                "--inh-caps=-all",
+                "--ambient-caps=-all",
+                "--bounding-set=-all",
+            ]);
+            if let Some(groups) = groups {
+                command.arg("--groups").arg(groups);
+            } else {
+                command.arg("--clear-groups");
+            }
+        }
+    }
+
+    fn check_devices(&self, machine: &Machine) -> Result<()> {
+        if matches!(self, Self::Current) {
+            return check_devices();
+        }
+        let mut command = Command::new(SETPRIV);
+        command.env_clear().arg("--no-new-privs");
+        self.append_drop(&mut command);
+        let output = command
+            .args([
+                "--",
+                "/bin/bash",
+                "-c",
+                CHECK_DEVICE_ACCESS,
+                "obsr-kvm-host",
+            ])
+            .arg(machine.binary)
+            .args(KVM_DEVICES)
+            .output()
+            .context("start the unprivileged KVM host access check")?;
+        ensure!(
+            output.status.success(),
+            "unprivileged KVM host access check failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+}
+
+fn launcher_command(
+    group: Option<&Path>,
+    status: &LaunchStatus,
+    identity: &RuntimeIdentity,
+    files: [Option<&File>; 5],
+) -> Command {
+    let mut command = Command::new(SETPRIV);
+    let parent = std::process::id().to_string();
     command
         .env_clear()
         .args([
@@ -727,22 +876,32 @@ fn launcher_command(group: Option<&Path>, status: &LaunchStatus) -> Command {
             ENTER,
             "obsr-qemu",
         ])
-        .arg(std::process::id().to_string())
+        .arg(&parent)
         .arg(group.unwrap_or_else(|| Path::new("")))
-        .arg(fd_path(&status.0));
+        .arg(worker_fd_path(&status.0))
+        .args(files.map(|file| file.map(worker_fd_path).unwrap_or_default()));
+    if matches!(identity, RuntimeIdentity::Nobody { .. }) {
+        command.arg(SETPRIV);
+        identity.append_drop(&mut command);
+        command.arg("--");
+    }
+    command
+        .args(["/bin/bash", "-c", EXEC_QEMU, "obsr-qemu"])
+        .arg(&parent);
     command
 }
 
 fn native_command(
     machine: &Machine,
-    (kernel, initrd): (&File, &File),
+    files: [Option<&File>; 5],
     group: Option<&Path>,
     status: &LaunchStatus,
+    identity: &RuntimeIdentity,
     cid: u32,
     budget: VmBudget,
 ) -> Command {
     let cpus = budget.jobs;
-    let mut command = launcher_command(group, status);
+    let mut command = launcher_command(group, status, identity, files);
     command
         .arg(machine.binary)
         .args([
@@ -768,9 +927,9 @@ fn native_command(
         .args(["-m", &format!("{}M", budget.memory_bytes / MIB)])
         .args(["-smp", &format!("cpus={cpus},maxcpus={cpus}")])
         .arg("-kernel")
-        .arg(fd_path(kernel))
+        .arg("/proc/self/fd/4")
         .arg("-initrd")
-        .arg(fd_path(initrd))
+        .arg("/proc/self/fd/5")
         .args(["-device", &format!("{VSOCK_DEVICE},guest-cid={cid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -793,19 +952,18 @@ fn boot_arguments(machine: &Machine, boot: &Boot<'_>, ports: [u32; 3]) -> String
     if let Some(mode) = mode {
         arguments.push_str(" obsr.local=");
         arguments.push_str(mode.as_str());
-    } else if matches!(boot, Boot::Probe { .. }) {
-        arguments.push_str(" obsr.probe");
     }
     arguments
 }
 
-fn disk(command: &mut Command, name: &str, file: &File, read_only: bool) {
+fn disk(command: &mut Command, name: &str, fd: u8, set: u8, read_only: bool) {
     // JSON block options prevent path text from being interpreted as QEMU
     // options. Explicit raw format never probes a guest-writable image.
     let block = json!({
         "driver": "raw", "read-only": read_only, "node-name": name,
-        "file": { "driver": "file", "filename": fd_path(file), "read-only": read_only },
+        "file": { "driver": "file", "filename": format!("/dev/fdset/{set}"), "read-only": read_only },
     });
+    command.args(["-add-fd", &format!("fd={fd},set={set}")]);
     command.args(["-blockdev", &block.to_string()]);
     command.args([
         "-device",
@@ -813,8 +971,33 @@ fn disk(command: &mut Command, name: &str, file: &File, read_only: bool) {
     ]);
 }
 
+/// Check native QEMU and KVM prerequisites without starting QEMU.
+///
+/// # Errors
+/// Rejects unsupported host architectures and unavailable QEMU, KVM,
+/// vhost-vsock or AF_VSOCK resources. Root callers check access as the
+/// unprivileged runtime identity.
+pub fn check_host() -> Result<()> {
+    let arch = std::env::consts::ARCH;
+    let machine = Machine::for_architecture(arch)
+        .with_context(|| format!("unsupported native KVM architecture {arch}"))?;
+    let path = Path::new(machine.binary);
+    ensure!(
+        fs::metadata(path)
+            .with_context(|| format!("stat native QEMU executable {}", path.display()))?
+            .is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    access(path, Access::EXEC_OK)
+        .with_context(|| format!("access native QEMU executable {}", path.display()))?;
+    RuntimeIdentity::for_devices()?.check_devices(&machine)?;
+    Listeners::bind()?.ports()?;
+    Ok(())
+}
+
 fn check_devices() -> Result<()> {
-    for path in ["/dev/kvm", "/dev/vhost-vsock"] {
+    for path in KVM_DEVICES {
         let device = OpenOptions::new()
             .read(true)
             .write(true)
@@ -826,41 +1009,6 @@ fn check_devices() -> Result<()> {
         );
     }
     Ok(())
-}
-
-pub(super) fn probe(plan: &BootPlan, cancellation: &Cancellation) -> Result<()> {
-    let setup = (|| {
-        check_boot_stop(cancellation)?;
-        let mut nonce = [0; 16];
-        vsock::random(&mut nonce)?;
-        let run_id = format!("probe-{}", hex::encode(nonce));
-        let (directory, root) = scratch_disk(None, PROBE_BUDGET.root_bytes)?;
-        Ok((run_id, directory, root))
-    })();
-    let (run_id, directory, root) = BootError::at(setup, BootStage::Launch)?;
-    let vm = launch_vm(
-        plan,
-        PROBE_BUDGET,
-        cancellation,
-        Launch {
-            group: None,
-            directory: RunDirectory::Scratch(directory),
-            objects: None,
-            root: &root,
-            boot: Boot::Probe {
-                run_id: &run_id,
-                architecture: &plan.profile().architecture,
-            },
-            deadlines: Deadlines::new(PROBE_TIMEOUT, PROBE_TIMEOUT)?,
-        },
-    )?;
-    // No job specification or Start is sent. The fixed pair is ready once the
-    // lanes and Capabilities have been authenticated.
-    let cleanup = vm.reap();
-    BootError::at(
-        ReapError::after(check_boot_stop(cancellation), cleanup),
-        BootStage::Ready,
-    )
 }
 
 struct Vm<'a> {
@@ -1113,11 +1261,88 @@ impl Drop for Process {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt as _;
-
     use socket2::{SockAddr, Socket, Type};
 
     use super::*;
+    use crate::local::RootStamp;
+
+    const VM_BUDGET: VmBudget = VmBudget {
+        memory_bytes: 512 * MIB,
+        root_bytes: 8 * MIB,
+        jobs: 1,
+    };
+
+    fn test_identity() -> RuntimeIdentity {
+        if geteuid().is_root() {
+            RuntimeIdentity::Nobody { groups: None }
+        } else {
+            RuntimeIdentity::Current
+        }
+    }
+
+    fn test_launcher(
+        group: Option<&Path>,
+        status: &LaunchStatus,
+        program: impl AsRef<std::ffi::OsStr>,
+    ) -> Result<Process> {
+        let mut command = launcher_command(group, status, &test_identity(), [None; 5]);
+        command.arg(program);
+        Process::spawn(&mut command, None)
+    }
+
+    #[test]
+    fn unprivileged_exec_keeps_pinned_input_but_closes_host_status() -> Result<()> {
+        let status = LaunchStatus::new()?;
+        let mut input = tempfile::tempfile()?;
+        input.write_all(b"pinned input\n")?;
+        let mut command = launcher_command(
+            None,
+            &status,
+            &test_identity(),
+            [Some(&input), None, None, None, None],
+        );
+        command.args([
+            "/bin/bash",
+            "-c",
+            r#"(( EUID != 0 )) && [[ ! -e /proc/self/fd/9 ]] &&
+                read -r -u 4 payload && [[ "$payload" == 'pinned input' ]]"#,
+            "test-qemu",
+        ]);
+        let mut process = Process::spawn(&mut command, None)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        status.wait_ready(&mut process, &Cancellation::default(), deadline)?;
+        assert!(
+            process
+                .until(deadline)?
+                .context("launcher timed out")?
+                .success(),
+            "{}",
+            process.diagnostic()
+        );
+        Ok(())
+    }
+
+    fn local_boot<'a>(run_id: &'a str, architecture: &'a str) -> Boot<'a> {
+        Boot::Local {
+            start: LocalStart {
+                mode: LocalMode::Enter,
+                stamp: RootStamp {
+                    key: [0; 32],
+                    nonce: [0; 16],
+                    root_bytes: VM_BUDGET.root_bytes,
+                },
+                budget: Budget {
+                    cpu_limit_millis: 1000,
+                    memory_bytes: 256 * MIB,
+                    disk_bytes: 4 * MIB,
+                    jobs: 1,
+                },
+                wall_timeout_ms: 5000,
+            },
+            run_id,
+            architecture,
+        }
+    }
 
     #[test]
     fn unconfirmed_extractor_exit_preserves_selection_and_requires_drain() {
@@ -1158,11 +1383,12 @@ mod tests {
             let status = LaunchStatus::new()?;
             let command = native_command(
                 &machine,
-                (&kernel, &initrd),
+                [Some(&kernel), Some(&initrd), None, None, None],
                 None,
                 &status,
+                &test_identity(),
                 17,
-                PROBE_BUDGET,
+                VM_BUDGET,
             );
             let args: Vec<_> = command.get_args().collect();
             let qemu = args
@@ -1185,11 +1411,13 @@ mod tests {
                     "{architecture}: missing {flag} {value}"
                 );
             }
-            for (flag, file) in [("-kernel", &kernel), ("-initrd", &initrd)] {
-                let path = fd_path(file);
+            for (flag, path) in [
+                ("-kernel", "/proc/self/fd/4"),
+                ("-initrd", "/proc/self/fd/5"),
+            ] {
                 assert!(
                     args.windows(2)
-                        .any(|pair| pair[0] == flag && pair[1] == path.as_os_str())
+                        .any(|pair| pair[0] == flag && pair[1] == path)
                 );
             }
             for flag in ["-no-user-config", "-nodefaults", "-no-reboot", "-nographic"] {
@@ -1200,16 +1428,13 @@ mod tests {
             }
             let append = boot_arguments(
                 &machine,
-                &Boot::Probe {
-                    run_id: "probe-test",
-                    architecture,
-                },
+                &local_boot("local-test", architecture),
                 [1024, 1025, 1026],
             );
             assert_eq!(
                 append,
                 format!(
-                    "rdinit=/obsr/runner panic=1 noresume quiet loglevel=3 console={uart} obsr.run=probe-test obsr.vsock=1024,1025,1026 obsr.probe"
+                    "rdinit=/obsr/runner panic=0 noresume quiet loglevel=3 console={uart} obsr.run=local-test obsr.vsock=1024,1025,1026 obsr.local=enter"
                 )
             );
         }
@@ -1233,10 +1458,7 @@ mod tests {
         let cancellation = Cancellation::default();
         let stage = Cell::new(BootStage::Launch);
         let deadlines = Deadlines::new(Duration::from_secs(5), Duration::from_millis(10))?;
-        let boot = Boot::Probe {
-            run_id: "probe-timeout",
-            architecture: "x86_64",
-        };
+        let boot = local_boot("local-timeout", "x86_64");
         let secret = Secret::new([0; SECRET_LEN]);
         let result = authenticate_process(
             process,
@@ -1266,8 +1488,7 @@ mod tests {
     #[test]
     fn early_exit_has_no_host_blame_and_lease_expiry_takes_priority() -> Result<()> {
         let launcher = LaunchStatus::new()?;
-        let mut process =
-            Process::spawn(launcher_command(None, &launcher).arg("/bin/false"), None)?;
+        let mut process = test_launcher(None, &launcher, "/bin/false")?;
         let wall = Instant::now() + Duration::from_secs(2);
         let cancellation = Cancellation::default();
         launcher.wait_ready(&mut process, &cancellation, wall)?;
@@ -1299,8 +1520,7 @@ mod tests {
             (None, missing.as_path(), "execute QEMU"),
         ] {
             let launcher = LaunchStatus::new()?;
-            let mut process =
-                Process::spawn(launcher_command(group, &launcher).arg(program), None)?;
+            let mut process = test_launcher(group, &launcher, program)?;
             let cancellation = Cancellation::default();
             let deadline = Instant::now() + Duration::from_secs(2);
             let result = launcher
@@ -1321,7 +1541,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_during_authentication_reaps_probe_before_return() -> Result<()> {
+    fn interrupt_during_authentication_reaps_qemu_before_return() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let scratch_path = scratch.path().to_owned();
         let process = Process::spawn(
@@ -1341,10 +1561,10 @@ mod tests {
                 heartbeat()?;
                 cancellation.stop(StopReason::Canceled);
                 heartbeat()?;
-                unreachable!("a canceled probe cannot keep authenticating");
+                unreachable!("a canceled VM cannot keep authenticating");
             },
         );
-        let error = result.err().context("interrupted probe succeeded")?;
+        let error = result.err().context("interrupted VM authenticated")?;
         assert!(format!("{error:#}").contains("boot canceled"));
         assert!(!error.is::<ReapError>());
         assert!(!scratch_path.exists());
@@ -1399,7 +1619,7 @@ mod tests {
         let run_dir = tempfile::tempdir()?;
         let mut roots = Vec::with_capacity(ROOTS);
         for _ in 0..ROOTS {
-            let (directory, root) = scratch_disk(Some(run_dir.path()), BYTES)?;
+            let (directory, root) = scratch_disk(run_dir.path(), BYTES)?;
             let initial = root.metadata()?;
             assert_eq!(initial.len(), BYTES);
             assert_eq!(initial.blocks(), 0);

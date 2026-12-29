@@ -44,6 +44,16 @@ impl Acceptance {
             && failed != passed
             && skipped != passed
     }
+
+    fn matches_kvm(&self, arch: &str, pin: &str, selected: Option<&[u8; 32]>) -> bool {
+        if let Some(selected) = selected {
+            let mut encoded = [0; 64];
+            if hex::encode_to_slice(selected, &mut encoded).is_err() || pin.as_bytes() != encoded {
+                return false;
+            }
+        }
+        self.matches(arch, "kvm", pin, pin)
+    }
 }
 
 fn load(path: &Path) -> Result<Acceptance> {
@@ -70,6 +80,15 @@ fn load(path: &Path) -> Result<Acceptance> {
 }
 
 pub(crate) fn accepted(runtime: &Runtime) -> bool {
+    accepted_for(runtime, None)
+}
+
+/// Recheck the record against the project boot actually selected for a job.
+pub(crate) fn accepted_native_boot(runtime: &Runtime, composition: &[u8; 32]) -> bool {
+    accepted_for(runtime, Some(composition))
+}
+
+fn accepted_for(runtime: &Runtime, selected: Option<&[u8; 32]>) -> bool {
     let Some(path) = &runtime.config.recipe_check_acceptance else {
         return false;
     };
@@ -88,11 +107,9 @@ pub(crate) fn accepted(runtime: &Runtime) -> bool {
                 evidence.matches(arch, isolation, profile, image)
             });
     }
-    runtime.config.native_boot_policy() == Some(crate::config::NativeBootPolicy::PinnedOnly)
-        && runtime.native_kvm.as_ref().is_some_and(|boot| {
-            let composition = hex::encode(boot.composition_sha256());
-            evidence.matches(arch, "kvm", &composition, &composition)
-        })
+    runtime.config.rollout.as_ref().is_some_and(|rollout| {
+        evidence.matches_kvm(arch, rollout.comparison_composition(), selected)
+    })
 }
 
 #[cfg(test)]
@@ -117,12 +134,19 @@ mod tests {
             "enabled_success_run": "p"
         }"#,
         )?;
-        let evidence = load(&path)?;
+        let mut evidence = load(&path)?;
         assert!(evidence.matches("x86_64", "kvm", "composition", "composition"));
         assert!(!evidence.matches("aarch64", "kvm", "composition", "composition"));
         assert!(!evidence.matches("x86_64", "kata", "composition", "composition"));
         assert!(!evidence.matches("x86_64", "kvm", "other-profile", "composition"));
         assert!(!evidence.matches("x86_64", "kvm", "composition", "other-image"));
+        let selected = [7; 32];
+        let pin = hex::encode(selected);
+        evidence.profile.clone_from(&pin);
+        evidence.image.clone_from(&pin);
+        assert!(evidence.matches_kvm("x86_64", &pin, None));
+        assert!(evidence.matches_kvm("x86_64", &pin, Some(&selected)));
+        assert!(!evidence.matches_kvm("x86_64", &pin, Some(&[8; 32])));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
         assert!(load(&path).is_err());
         fs::remove_file(&path)?;
