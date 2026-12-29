@@ -79,16 +79,32 @@ fn compose(raw: &[u8], fresh_root: bool) -> Result<(ExitStatus, Vec<u8>, Vec<u8>
     channel.set_read_timeout(Some(Duration::from_secs(10)))?;
     let grant = 16 * 1024 * 1024;
     let agent = include_bytes!(env!("OBSR_EMBEDDED_AGENT"));
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_obsr-worker"));
-    cmd.arg(CHILD_ARG)
-        .arg("material")
-        .arg(std::process::id().to_string())
-        .arg((192_u64 * 1024 * 1024).to_string())
-        .arg((raw.len() + grant).to_string())
-        .env_clear()
-        .stdin(Stdio::from(OwnedFd::from(child_channel)))
-        .stdout(Stdio::from(File::open("/dev/null")?))
-        .stderr(Stdio::from(initrd.try_clone()?));
+    // Cargo may keep jobserver FDs open for the test executable. The worker's
+    // restricted child deliberately rejects unexpected inherited descriptors.
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args([
+        "-c",
+        r#"
+            for entry in /proc/self/fd/*; do
+                fd=${entry##*/}
+                if (( fd > 2 )); then
+                    exec {fd}>&-
+                fi
+            done
+            exec "$@"
+        "#,
+        "obsr-boot-material-test",
+        env!("CARGO_BIN_EXE_obsr-worker"),
+        CHILD_ARG,
+    ])
+    .arg("material")
+    .arg(std::process::id().to_string())
+    .arg((192_u64 * 1024 * 1024).to_string())
+    .arg((raw.len() + grant).to_string())
+    .env_clear()
+    .stdin(Stdio::from(OwnedFd::from(child_channel)))
+    .stdout(Stdio::from(File::open("/dev/null")?))
+    .stderr(Stdio::from(initrd.try_clone()?));
     if rustix::process::geteuid().is_root() {
         cmd.uid(65_534).gid(65_534);
     }
