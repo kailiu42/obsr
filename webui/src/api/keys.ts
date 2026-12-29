@@ -37,6 +37,8 @@ export const keys = {
   ) => ["project", project, "package", pkg, "content", name, rev] as const,
   projects: (q: string, all: boolean) => ["projects", q, all] as const,
   project: (project: string) => ["project", project, "overview"] as const,
+  sccPolicy: (project: string, login: string | null) =>
+    ["project", project, "sccPolicy", login] as const,
   packages,
   packagePage: (project: string, q: string, page: number, pageSize: number) =>
     [...packages(project), q, page, pageSize] as const,
