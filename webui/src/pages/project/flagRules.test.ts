@@ -2,6 +2,7 @@ import { expect, test } from "vitest";
 import type { Schema } from "../../api/client";
 import type { ProjectFlags } from "../../api/queries/assignments";
 import {
+  checkCells,
   flagCells,
   packageFlagCells,
   setFlagCell,
@@ -56,6 +57,119 @@ const baseline: Schema["ProjectFlagTarget"] = {
     arch: null,
   },
 };
+
+test.each(["enable", "disable"] as const)(
+  "Check previews progressive removal with %s first at the duplicate scope",
+  (first) => {
+    let flags: Schema["BuildRule"][] = [
+      { ...global, kind: "check" },
+      { ...arch, kind: "check", state: "enable" },
+      { ...repo, kind: "check", state: "disable" },
+      { ...target, kind: "check", state: first },
+      {
+        ...target,
+        kind: "check",
+        state: first === "enable" ? "disable" : "enable",
+      },
+    ];
+    const exactScope = { repository: "standard", arch: "x86_64" };
+    const scopes = [
+      { ...exactScope, state: "disable" },
+      { repository: "standard", arch: null, state: "disable" },
+      { repository: null, arch: "x86_64", state: "enable" },
+      { repository: null, arch: null, state: "disable" },
+    ] as const;
+    for (const [index, { repository, arch, state }] of scopes.entries()) {
+      const current = checkCells(flags, "project", [exactScope], []);
+      const source = { level: "project", repository, arch };
+      expect(current(exactScope).effective).toEqual({ state, source });
+      const scope = current({ repository, arch });
+      expect(scope.direct).toBe(state);
+      expect(scope.directSource).toEqual(source);
+      const nextScope = scopes[index + 1];
+      const next = nextScope
+        ? {
+            state: nextScope.state,
+            source: {
+              level: "project",
+              repository: nextScope.repository,
+              arch: nextScope.arch,
+            },
+          }
+        : { state: "enable", source: { level: "default" } };
+      expect(scope.afterRemoval).toEqual(next);
+      flags = setFlagRule(
+        { flags },
+        "check",
+        repository,
+        arch,
+        "inherit",
+      ).flags;
+      expect(
+        checkCells(flags, "project", [exactScope], [])(exactScope).effective,
+      ).toEqual(next);
+    }
+  },
+);
+
+test("Check retains distinct wider values and can remove an unmatched scope", () => {
+  const retired = {
+    kind: "check",
+    repository: "retired",
+    arch: "x86_64",
+    state: "disable",
+  } as const;
+  const flags = [
+    { ...target, kind: "check", state: "disable" },
+    retired,
+  ] satisfies Schema["BuildRule"][];
+  const inspect = checkCells(flags, "project", targets, []);
+  expect(inspect({}).effective).toEqual({ state: "varies", source: "varies" });
+  expect(inspect(retired)).toMatchObject({
+    direct: "disable",
+    effective: null,
+    afterRemoval: null,
+  });
+  const remaining = setFlagRule(
+    { flags },
+    "check",
+    retired.repository,
+    retired.arch,
+    "inherit",
+  );
+  expect(remaining.flags).toEqual([flags[0]]);
+  expect(checkCells([], "project", [], [])({})).toMatchObject({
+    direct: "inherit",
+    effective: null,
+  });
+});
+
+test("package Check beats a project exact rule and never fabricates a missing baseline", () => {
+  const projectBaseline = {
+    ...baseline,
+    check: { ...baseline.build, arch: baseline.arch, state: "enable" },
+  } satisfies Schema["ProjectFlagTarget"];
+  const flags = [{ ...global, kind: "check" }] as const;
+  const inspect = checkCells(flags, "package", targets, [projectBaseline]);
+  expect(inspect(baseline).effective).toEqual({
+    state: "disable",
+    source: { level: "package", repository: null, arch: null },
+  });
+  expect(inspect({}).afterRemoval).toEqual({
+    state: "varies",
+    source: "varies",
+  });
+  expect(
+    checkCells([], "package", targets, [projectBaseline])(baseline).effective,
+  ).toEqual({
+    state: "enable",
+    source: { level: "project", repository: "standard", arch: "x86_64" },
+  });
+  expect(checkCells([], "package", targets, [])(baseline).effective).toEqual({
+    state: null,
+    source: { level: "unavailable" },
+  });
+});
 
 test("package inheritance prefers wider package rules over the server baseline", () => {
   const cell = packageFlagCells(

@@ -42,6 +42,7 @@ async function mockProjection<
     if (request.method() === "PUT") {
       const headers = request.headers();
       expect(headers["x-csrf-token"]).toBe(authenticated.csrf_token);
+      if (path === flagsPath) expect(headers["x-obsr-flags-schema"]).toBe("2");
       const received = request.postDataJSON() as T;
       writes.push({ etag: headers["if-match"], body: received });
       if (headers["if-match"] !== etag) {
@@ -103,6 +104,7 @@ test("updates target flags without rewriting broader rules", async ({
     "Publish",
     "Use for build",
     "Debuginfo",
+    "Check",
   ]);
   const target = matrix.getByRole("row", { name: /standard \/ x86_64/ });
   await expect(target.getByRole("cell").first()).toContainText("Disabled");
@@ -202,6 +204,47 @@ test("edits project-wide, repository and architecture rules without replacing ta
   await expect(all).toHaveValue("enable");
   await expect(repository).toHaveValue("disable");
   await expect(architecture).toHaveValue("inherit");
+});
+
+test("edits a project Check rule from the keyboard on a narrow viewport", async ({
+  page,
+}) => {
+  const state = await mockFlags(page, [...broadRules, targetRule]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/repositories/Factory#flags");
+  const matrix = page.getByRole("region", {
+    name: "Project build flag overrides by target",
+  });
+  await matrix.focus();
+  await expect(matrix).toBeFocused();
+  await expect
+    .poll(() => matrix.evaluate((el) => el.scrollWidth > el.clientWidth))
+    .toBe(true);
+  await page.getByRole("button", { name: "Edit flags" }).press("Enter");
+  const check = matrix.getByRole("combobox", {
+    name: "Check for standard / x86_64",
+  });
+  await check.press("End");
+  await expect(check).toHaveValue("disable");
+  await page.getByRole("button", { name: "Save flags" }).press("Enter");
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  expect(state.writes).toEqual([
+    {
+      etag: '"projection-1"',
+      body: {
+        flags: [
+          ...broadRules,
+          targetRule,
+          {
+            kind: "check",
+            state: "disable",
+            repository: "standard",
+            arch: "x86_64",
+          },
+        ],
+      },
+    },
+  ]);
 });
 
 test("the first maintenance build rule leaves the other architecture disabled and editable", async ({

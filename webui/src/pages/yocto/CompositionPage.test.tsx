@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test, vi } from "vitest";
 import { queryClient, sessionOptions, type Schema } from "../../api/client";
+import { compositionCheckOptions } from "../../api/queries/assignments";
 import {
   yoctoPlanOptions,
   yoctoPlansOptions,
@@ -12,6 +13,7 @@ import {
 } from "../../api/queries/yoctoPlans";
 import { createAppRouter } from "../../router";
 import { authenticated } from "../../test/fixtures";
+import { project } from "../../test/fixtures/p1";
 import { problemResponse, server } from "../../test/server";
 
 vi.mock("../../build/useYoctoBuildStream", () => ({
@@ -62,8 +64,8 @@ const detail = (generation: number): Schema["YoctoPlanDetail"] => ({
   waves: [],
 });
 
-function browse(url = targetUrl) {
-  queryClient.setQueryData(sessionOptions.queryKey, authenticated);
+function browse(url = targetUrl, session: Schema["Session"] = authenticated) {
+  queryClient.setQueryData(sessionOptions.queryKey, session);
   const router = createAppRouter(
     createMemoryHistory({ initialEntries: [url] }),
   );
@@ -117,10 +119,227 @@ test("follows the server cursor through a filtered-empty page and keeps variants
     const href = table.getByRole("link", { name }).getAttribute("href");
     expect(decodeURIComponent(href ?? "")).toBe(`${targetUrl}/units/${name}`);
   }
+  const provider = within(table.getByRole("row", { name: /hello:native/ }));
+  expect(provider.getByRole("cell", { name: "hello" })).toBeVisible();
+  expect(provider.getByRole("cell", { name: "Zulu" })).toBeVisible();
   expect(cursors).toEqual([null, "next&safe"]);
   await user.click(screen.getByRole("button", { name: "Previous" }));
   await user.click(screen.getByRole("checkbox", { name: "Show all units" }));
   expect(await screen.findByRole("link", { name: "hello:sdk" })).toBeVisible();
+});
+
+const projectPath = "/ui-api/v1/projects/Factory";
+const checkPath = `${projectPath}/yocto/packages/departed-mother/flags`;
+const baselinePath = `${projectPath}/flag-baseline`;
+const disabledCheck = { kind: "check", state: "disable" } as const;
+
+async function openDepartedCheck(session?: Schema["Session"]) {
+  const { user } = browse(targetUrl, session);
+  await user.type(
+    await screen.findByRole("textbox", { name: "Logical mother package name" }),
+    "departed-mother",
+  );
+  await user.click(screen.getByRole("button", { name: "Open Check rules" }));
+  return user;
+}
+
+test("sends a departed mother's rule removal only after reviewing new inheritance and preserves conflicts", async () => {
+  const writes: { etag: string | null; body: unknown }[] = [];
+  let version = "baseline-v1";
+  server.use(
+    http.get(plans, () =>
+      HttpResponse.json([{ ...target(4), installed: null }]),
+    ),
+    http.get(projectPath, () =>
+      HttpResponse.json({
+        ...project,
+        permissions: { ...project.permissions, rebuild: false },
+      }),
+    ),
+    http.get(baselinePath, () => HttpResponse.json({ version, targets: [] })),
+    http.get(checkPath, () =>
+      HttpResponse.json(
+        { flags: [disabledCheck] },
+        {
+          headers: {
+            ETag: '"check-v1"',
+            "X-OBSR-Check-Unmatched": "true",
+          },
+        },
+      ),
+    ),
+    http.put(checkPath, async ({ request }) => {
+      writes.push({
+        etag: request.headers.get("If-Match"),
+        body: await request.json(),
+      });
+      return problemResponse({
+        type: "about:blank",
+        status: 412,
+        code: "precondition_failed",
+        title: "Checks changed",
+      });
+    }),
+  );
+  const user = await openDepartedCheck();
+  expect(
+    await screen.findByText(/no longer maps to a unique package/),
+  ).toBeVisible();
+  await user.click(await screen.findByRole("button", { name: "Edit flags" }));
+  const direct = screen.getByRole("combobox", { name: "Check for All" });
+  expect(direct).toHaveValue("disable");
+  expect(
+    within(direct).queryByRole("option", { name: "Enabled" }),
+  ).not.toBeInTheDocument();
+  await user.selectOptions(direct, "inherit");
+  version = "baseline-v2";
+  await user.click(screen.getByRole("button", { name: "Save flags" }));
+  const confirm = await screen.findByRole("button", {
+    name: "Confirm updated inherited values",
+  });
+  expect(writes).toEqual([]);
+  await user.click(confirm);
+  await user.click(screen.getByRole("button", { name: "Save flags" }));
+  expect(await screen.findByText(/Save conflict/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Save flags" })).toBeDisabled();
+  expect(writes).toEqual([{ etag: '"check-v1"', body: { flags: [] } }]);
+  expect(
+    within(
+      screen.getByRole("region", { name: "Composition package Check" }),
+    ).queryByText("Disabled", { exact: true }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Cancel flags edits" }),
+  ).toBeVisible();
+});
+
+test.each(["permission", "baseline", "weak ETag", "write session"] as const)(
+  "keeps composition Check rules read-only without a valid %s",
+  async (missing) => {
+    server.use(
+      http.get(plans, () =>
+        HttpResponse.json([{ ...target(4), installed: null }]),
+      ),
+      http.get(projectPath, () =>
+        HttpResponse.json({
+          ...project,
+          permissions: {
+            ...project.permissions,
+            edit_meta: missing !== "permission",
+          },
+        }),
+      ),
+      http.get(baselinePath, () =>
+        missing === "baseline"
+          ? problemResponse({
+              type: "about:blank",
+              status: 503,
+              code: "service_unavailable",
+              title: "Baseline unavailable",
+            })
+          : HttpResponse.json({ version: "baseline-v1", targets: [] }),
+      ),
+      http.get(checkPath, () =>
+        HttpResponse.json(
+          { flags: [disabledCheck] },
+          {
+            headers: {
+              ETag: missing === "weak ETag" ? 'W/"weak"' : '"check-v1"',
+              "X-OBSR-Check-Unmatched": "true",
+            },
+          },
+        ),
+      ),
+    );
+    await openDepartedCheck(
+      missing === "write session"
+        ? { ...authenticated, csrf_token: null }
+        : undefined,
+    );
+    expect(
+      await screen.findByText(/no longer maps to a unique package/),
+    ).toBeVisible();
+    if (missing === "baseline")
+      expect(
+        await screen.findByText(/Project Check inheritance is unavailable/),
+      ).toBeVisible();
+    else expect(await screen.findByText("Flags are read-only")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Edit flags" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("combobox", { name: /^Check for / }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+test("a late Check save does not replace another mother's draft", async () => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let sent = false;
+  const currentPath = `${projectPath}/yocto/packages/current-mother/flags`;
+  server.use(
+    http.get(plans, () =>
+      HttpResponse.json([{ ...target(4), installed: null }]),
+    ),
+    http.get(baselinePath, () =>
+      HttpResponse.json({ version: "baseline-v1", targets: [] }),
+    ),
+    http.get(checkPath, () =>
+      HttpResponse.json(
+        { flags: [disabledCheck] },
+        {
+          headers: {
+            ETag: '"old-v1"',
+            "X-OBSR-Check-Unmatched": "true",
+          },
+        },
+      ),
+    ),
+    http.put(checkPath, async () => {
+      sent = true;
+      await pending;
+      return HttpResponse.json(
+        { flags: [] },
+        { headers: { ETag: '"old-v2"' } },
+      );
+    }),
+    http.get(currentPath, () =>
+      HttpResponse.json({ flags: [] }, { headers: { ETag: '"current-v1"' } }),
+    ),
+  );
+  const user = await openDepartedCheck();
+  const edit = () => screen.findByRole("button", { name: "Edit flags" });
+  const check = () => screen.getByRole("combobox", { name: "Check for All" });
+  try {
+    await user.click(await edit());
+    await user.selectOptions(check(), "inherit");
+    await user.click(screen.getByRole("button", { name: "Save flags" }));
+    await waitFor(() => expect(sent).toBe(true));
+    const name = screen.getByRole("textbox", {
+      name: "Logical mother package name",
+    });
+    await user.clear(name);
+    await user.type(name, "current-mother");
+    await user.click(screen.getByRole("button", { name: "Open Check rules" }));
+    await user.click(await edit());
+    await user.selectOptions(check(), "enable");
+    release();
+    const oldQuery = compositionCheckOptions("Factory", "departed-mother");
+    await waitFor(() =>
+      expect(queryClient.getQueryData(oldQuery.queryKey)?.etag).toBe(
+        '"old-v2"',
+      ),
+    );
+    expect(
+      screen.getByRole("heading", { name: "Check rules for current-mother" }),
+    ).toBeVisible();
+    expect(check()).toHaveValue("enable");
+  } finally {
+    release();
+  }
 });
 
 test("waits for an installed generation at least as new as the accepted request", async () => {

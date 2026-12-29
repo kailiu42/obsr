@@ -36,6 +36,7 @@ import {
   useCursorPagination,
 } from "../../pagination/usePagination";
 import { kirkstoneAdvisory } from "../project/yoctoRelease";
+import { CompositionCheckEditor } from "./CompositionCheckEditor";
 
 const targetsRoute = "/projects/$project/yocto-builds";
 const targetRoute = `${targetsRoute}/$repository/$arch` as const;
@@ -122,7 +123,7 @@ function usePlanRequests(project: string, sessionKey: string) {
   return { requests: [...requests.values()], mutation, submitting };
 }
 
-function useCanWrite(project: string, sessionKey: string) {
+function useCompositionPermissions(project: string, sessionKey: string) {
   const session = useSession();
   const detail = useQuery({
     queryKey: [...keys.project(project), sessionKey],
@@ -137,13 +138,24 @@ function useCanWrite(project: string, sessionKey: string) {
     refetchOnMount: "always",
     retry: false,
   });
-  return (
+  const permissions =
     !!session.data?.user &&
+    !session.isError &&
     detail.isFetchedAfterMount &&
-    !detail.isError &&
-    !!detail.data?.permissions.rebuild &&
+    detail.isSuccess &&
     !detail.data.locked
-  );
+      ? detail.data.permissions
+      : undefined;
+  return {
+    canWrite: !!permissions?.rebuild,
+    mayEdit: !!permissions?.edit_meta,
+    refreshPermissions: async () => {
+      const latest = await detail.refetch();
+      return latest.isSuccess
+        ? !latest.data.locked && latest.data.permissions.edit_meta
+        : undefined;
+    },
+  };
 }
 
 function TargetPhase({ target }: { target: TargetPlan }) {
@@ -194,7 +206,7 @@ function Targets({
   project: string;
   sessionKey: string;
 }) {
-  const canWrite = useCanWrite(project, sessionKey);
+  const { canWrite } = useCompositionPermissions(project, sessionKey);
   const { requests, mutation, submitting } = usePlanRequests(
     project,
     sessionKey,
@@ -329,7 +341,10 @@ function BuildTarget({
 }) {
   const { project, repository, arch } = target;
   const client = useQueryClient();
-  const canWrite = useCanWrite(project, sessionKey);
+  const { canWrite, mayEdit, refreshPermissions } = useCompositionPermissions(
+    project,
+    sessionKey,
+  );
   const { requests, mutation, submitting } = usePlanRequests(
     project,
     sessionKey,
@@ -419,6 +434,11 @@ function BuildTarget({
             <p role="alert">{problemMessage(mutation.error)}</p>
           )}
           {request && <RequestResult request={request} target={row} />}
+          <CompositionCheckEditor
+            project={project}
+            mayEdit={mayEdit}
+            refreshPermissions={refreshPermissions}
+          />
           {plan === undefined ? (
             <p>No plan has been installed for this target.</p>
           ) : (
@@ -941,6 +961,9 @@ function InstalledPlan({
                       Unit
                     </th>
                     <th scope="col" className="tw:p-3">
+                      Provider recipe (PN)
+                    </th>
+                    <th scope="col" className="tw:p-3">
                       Layer
                     </th>
                     <th scope="col" className="tw:p-3">
@@ -977,6 +1000,7 @@ function InstalledPlan({
                             {row.unit}
                           </Link>
                         </th>
+                        <td className="tw:border-t tw:p-3">{row.pn}</td>
                         <td className="tw:border-t tw:p-3">{row.layer}</td>
                         <td className="tw:border-t tw:p-3">
                           {row.status ?? "Unknown"}

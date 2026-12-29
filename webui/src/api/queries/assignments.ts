@@ -10,6 +10,7 @@ import { ProblemError } from "../problem";
 type RoleBindings = Schema["RoleBindings"];
 
 export type PackageFlags = Schema["BuildRules"];
+type CompositionCheck = PackageFlags & { unmatched: boolean };
 export type ProjectFlags = Schema["BuildRules"] & {
   maintenanceRelease: boolean;
   targets: { repository: string; arch: string }[];
@@ -22,6 +23,9 @@ const flagsPath = "/ui-api/v1/projects/{project}/flags";
 const flagBaselinePath = "/ui-api/v1/projects/{project}/flag-baseline";
 const packageFlagsPath =
   "/ui-api/v1/projects/{project}/packages/{package}/flags";
+const compositionCheckPath =
+  "/ui-api/v1/projects/{project}/yocto/packages/{package}/flags";
+const flagsSchema = { "X-OBSR-Flags-Schema": "2" } as const;
 const projectMetaPath = "/ui-api/v1/projects/{project}/meta";
 const projectRolesPath = "/ui-api/v1/projects/{project}/roles";
 const packageRolesPath =
@@ -149,6 +153,38 @@ export function rolesOptions(project: string, pkg?: string) {
   });
 }
 
+function readCompositionCheck(result: {
+  data?: PackageFlags;
+  error?: unknown;
+  response: Response;
+}): AssignmentSnapshot<CompositionCheck> {
+  const { body, etag } = readAssignment<PackageFlags>(result);
+  return {
+    etag,
+    body: {
+      ...body,
+      unmatched:
+        result.response.headers.get("X-OBSR-Check-Unmatched") === "true",
+    },
+  };
+}
+
+export function compositionCheckOptions(project: string, packageName: string) {
+  return queryOptions({
+    queryKey: keys.compositionCheck(project, packageName),
+    async queryFn({ signal }) {
+      return readCompositionCheck(
+        await api.GET(compositionCheckPath, {
+          params: { path: { project, package: packageName } },
+          signal,
+        }),
+      );
+    },
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
 // META, flags, and roles are projections of the same versioned metadata.
 export async function invalidateAssignments(
   client: QueryClient,
@@ -174,12 +210,14 @@ export async function invalidateAssignments(
 function useReplaceAssignment<T>(
   project: string,
   pkg: string | undefined,
-  section: "flags" | "roles",
+  section: "flags" | "roles" | "compositionCheck",
   queryKey: readonly unknown[],
   write: (body: T, header: WriteHeaders) => Promise<AssignmentSnapshot<T>>,
 ) {
   const overview =
-    pkg === undefined ? keys.project(project) : keys.package(project, pkg);
+    pkg === undefined || section === "compositionCheck"
+      ? keys.project(project)
+      : keys.package(project, pkg);
   return useMutation({
     async mutationFn({ body, etag }: AssignmentWrite<T>, { client }) {
       if (!strongEtag(etag))
@@ -203,6 +241,13 @@ function useReplaceAssignment<T>(
       // Don't let a read started before the write overwrite the new snapshot.
       await client.cancelQueries({ queryKey });
       client.setQueryData(queryKey, saved);
+      if (section === "compositionCheck") {
+        await Promise.all([
+          client.invalidateQueries({ queryKey: overview }),
+          client.invalidateQueries({ queryKey: keys.results(project) }),
+        ]);
+        return;
+      }
       await Promise.all([
         client.invalidateQueries({ queryKey: overview }),
         client.invalidateQueries({
@@ -232,7 +277,7 @@ export function useReplaceFlags(project: string) {
     async (body, header) => {
       const saved = readAssignment(
         await api.PUT(flagsPath, {
-          params: { path: { project }, header },
+          params: { path: { project }, header: { ...header, ...flagsSchema } },
           body: { flags: body.flags },
         }),
       );
@@ -252,8 +297,31 @@ export function useReplacePackageFlags(project: string, packageName: string) {
     async (body, header) =>
       readAssignment(
         await api.PUT(packageFlagsPath, {
-          params: { path: { project, package: packageName }, header },
+          params: {
+            path: { project, package: packageName },
+            header: { ...header, ...flagsSchema },
+          },
           body,
+        }),
+      ),
+  );
+}
+
+export function useReplaceCompositionCheck(
+  project: string,
+  packageName: string,
+) {
+  return useReplaceAssignment<CompositionCheck>(
+    project,
+    packageName,
+    "compositionCheck",
+    keys.compositionCheck(project, packageName),
+    async ({ flags }, header) =>
+      readCompositionCheck(
+        await api.PUT(compositionCheckPath, {
+          params: { path: { project, package: packageName }, header },
+          headers: flagsSchema,
+          body: { flags: flags.filter(({ kind }) => kind === "check") },
         }),
       ),
   );

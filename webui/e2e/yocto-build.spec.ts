@@ -260,6 +260,59 @@ async function mockYoctoBuild(page: Page) {
   };
 }
 
+test("clears departed Check rules through the composition, not the Layer", async ({
+  page,
+}) => {
+  await mockYoctoBuild(page);
+  await page.route(`${projectApi}/flag-baseline`, (route) =>
+    route.fulfill({ json: { version: "project-v1", targets: [] } }),
+  );
+  const checkPath = `${projectApi}/yocto/packages/departed-recipe/flags`;
+  let rules: Schema["BuildRules"] = {
+    flags: [{ kind: "check", state: "disable" }],
+  };
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "PUT")
+      writes.push(new URL(request.url()).pathname);
+  });
+  await page.route(checkPath, (route) => {
+    const request = route.request();
+    if (request.method() === "PUT") {
+      const headers = request.headers();
+      expect(headers["if-match"]).toBe('"check-v1"');
+      expect(headers["x-obsr-flags-schema"]).toBe("2");
+      expect(headers["x-csrf-token"]).toBe(authenticated.csrf_token);
+      expect(request.postDataJSON()).toEqual({ flags: [] });
+      rules = { flags: [] };
+    }
+    return route.fulfill({
+      json: rules,
+      headers: {
+        ETag: rules.flags.length ? '"check-v1"' : '"check-v2"',
+        "X-OBSR-Check-Unmatched": "true",
+      },
+    });
+  });
+  await page.goto(targetPath);
+  await page
+    .getByRole("textbox", { name: "Logical mother package name" })
+    .fill("departed-recipe");
+  await page.getByRole("button", { name: "Open Check rules" }).click();
+  await page.getByRole("button", { name: "Edit flags" }).click();
+  const check = page.getByRole("combobox", {
+    name: "Check for All",
+    exact: true,
+  });
+  await expect(
+    check.locator('option[value="enable"]:not(:disabled)'),
+  ).toHaveCount(0);
+  await check.selectOption("inherit");
+  await page.getByRole("button", { name: "Save flags" }).click();
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  expect(writes).toEqual([checkPath]);
+});
+
 async function capture(page: Page, info: TestInfo, name: string) {
   const path = info.outputPath(`${name}.png`);
   await page.screenshot({ path, animations: "disabled", fullPage: true });
