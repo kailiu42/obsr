@@ -87,9 +87,14 @@ CREATE INDEX scc_member_run_idx ON scc_member (run_id);
 CREATE INDEX scc_member_target_name_idx ON scc_member (repository_id, arch, member);
 
 CREATE TABLE scc_job_input (
-    job_id bigint PRIMARY KEY REFERENCES build_jobs (id) ON DELETE CASCADE,
+    job_id bigint PRIMARY KEY CHECK (job_id > 0),
+    repository_id bigint NOT NULL REFERENCES repositories (id) ON DELETE CASCADE,
+    arch text COLLATE "C" NOT NULL REFERENCES architectures (name),
+    member text COLLATE "C" NOT NULL,
     actual_ref jsonb NOT NULL
 );
+
+CREATE INDEX scc_job_input_target_idx ON scc_job_input (repository_id, arch);
 
 CREATE TABLE scc_slot (
     repository_id bigint NOT NULL,
@@ -97,7 +102,7 @@ CREATE TABLE scc_slot (
     generation bigint NOT NULL,
     member text COLLATE "C" NOT NULL CHECK (member <> ''),
     wave smallint NOT NULL CHECK (wave BETWEEN 1 AND 16),
-    job_id bigint NOT NULL UNIQUE,
+    job_id bigint NOT NULL UNIQUE REFERENCES scc_job_input (job_id),
     input_view bigint,
     outcome text CHECK (outcome IN ('succeeded', 'failed')),
     PRIMARY KEY (repository_id, arch, generation, member, wave),
@@ -116,7 +121,7 @@ CREATE TABLE scc_suppression (
     arch text COLLATE "C" NOT NULL,
     generation bigint NOT NULL,
     member text COLLATE "C" NOT NULL,
-    baseline_job_id bigint NOT NULL REFERENCES scc_job_input (job_id) ON DELETE CASCADE,
+    baseline_job_id bigint NOT NULL REFERENCES scc_job_input (job_id),
     comparison_key text COLLATE "C" NOT NULL CHECK (comparison_key <> ''),
     differences_ref jsonb NOT NULL,
     PRIMARY KEY (repository_id, arch, generation, member, baseline_job_id, comparison_key),
