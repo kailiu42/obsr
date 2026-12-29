@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Maintainer: OBSR <build@obsr.invalid>
+pkgname=obsr-alpine-limits
+pkgver=1
+pkgrel=0
+pkgdesc='Exercise Alpine process limits and noarch subpackages'
+url='https://example.invalid/'
+arch='noarch'
+license='MIT'
+options='@CHECK_OPTIONS@'
+subpackages="$pkgname-doc"
+
+check() {
+    test "$(ulimit -n)" = 1024 || return 18
+    test "$JOBS:$MAKEFLAGS:$CARGO_BUILD_JOBS:$CMAKE_BUILD_PARALLEL_LEVEL:$GOMAXPROCS" = '2:-j2:2:2:2' || return 19
+    test "$(id -u)" = @CHECK_UID@ || return 20
+    echo obsr-alpine-recipe-check-ran
+    return @CHECK_STATUS@
+}
+
+package() {
+    install -dm755 "$pkgdir/usr/bin" "$pkgdir/usr/share/doc/$pkgname"
+    printf '%s\n' '#!/bin/sh' 'echo obsr-alpine-limits' >"$pkgdir/usr/bin/$pkgname"
+    chmod 755 "$pkgdir/usr/bin/$pkgname"
+    printf 'OBSR acceptance fixture\n' >"$pkgdir/usr/share/doc/$pkgname/README"
+}

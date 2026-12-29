@@ -32,10 +32,10 @@
 //! directories on a writable tmpfs with `exec`. No downloads occur in the tests.
 
 use super::{
-    ARCH, Command, Dependency, File, Harness, ID_MAP, InputObject, InstallFlags, LocalBudget,
-    LocalCancellation, LocalEvent, LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin,
-    Root, Session, ShellExit, Source, TerminalAction, bind, budget, checked, fingerprint, log_tail,
-    podman_unshare, required_path, terminal,
+    ARCH, CheckCase, Command, Dependency, File, Harness, ID_MAP, InputObject, InstallFlags,
+    LocalBudget, LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin, Root, Session,
+    ShellExit, Source, TerminalAction, bind, budget, checked, fingerprint, log_tail,
+    podman_unshare, required_path, source_bytes, terminal,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use obsr_builder::local::VerifiedOutputs;
@@ -339,18 +339,7 @@ impl Setup {
     }
 
     fn observe<T>(&mut self, f: impl FnOnce(Session<'_>) -> Result<T>) -> (Result<T>, Vec<u8>) {
-        let mut log = Vec::new();
-        let result = f(Session {
-            backend: self.harness.backend(),
-            cancellation: &LocalCancellation::default(),
-            events: &mut |event| {
-                if let LocalEvent::Log(bytes) = event {
-                    log.extend_from_slice(bytes);
-                }
-            },
-            staging: self.staging.path(),
-        });
-        (result, log)
+        self.harness.observe(self.staging.path(), f)
     }
 
     fn baseline(&self) -> Result<Root> {
@@ -520,13 +509,15 @@ fn rejects_missing_source_over_budget_outputs_and_failed_transaction_hook() -> R
     let mut test = Setup::new()?;
     let budget = test.budget;
     let missing = test.run("which", which_sources(&test.fixture, false)?, budget)?;
-    let limited = test.run(
-        "obsr-lib",
-        split_sources()?,
+    let limited = LocalRun::new_with_checks(
+        inputs(&test.fixture, "obsr-lib", split_sources()?)?,
+        test.profile.clone(),
         LocalBudget {
             max_output_files: 1,
             ..budget
         },
+        Some(false),
+        None,
     )?;
     let split = test.run("obsr-lib", split_sources()?, budget)?;
     let baseline = test.baseline()?;
@@ -534,6 +525,32 @@ fn rejects_missing_source_over_budget_outputs_and_failed_transaction_hook() -> R
     let identity = installed
         .with_context(|| format!("install Arch root:\n{}", log_tail(&log)))?
         .identity();
+
+    for case in CheckCase::ALL {
+        let recipe = include_str!("../fixtures/recipe_checks/PKGBUILD")
+            .replace("@CHECK_STATUS@", case.status());
+        let run = case.run(
+            inputs(
+                &test.fixture,
+                "obsr-recipe-check",
+                vec![source_bytes("PKGBUILD", recipe.as_bytes())?],
+            )?,
+            test.profile.clone(),
+            budget,
+        )?;
+        let working = test.snapshot(&baseline, "working")?;
+        let (result, log) = test.observe(|session| run.build(working.work(identity), session));
+        case.verify(
+            result,
+            &log,
+            "obsr-arch-recipe-check-ran",
+            &[
+                "obsr-recipe-check-1-1-any.pkg.tar.zst",
+                "obsr-recipe-check-1-1.src.tar.gz",
+            ],
+        )?;
+        test.assert_staging_empty()?;
+    }
 
     let undersized = test.run(
         "obsr-lib",
@@ -591,7 +608,13 @@ fn rejects_missing_source_over_budget_outputs_and_failed_transaction_hook() -> R
             sha256: Sha256::digest(HOOK_RECIPE).into(),
         },
     );
-    let hook = test.run("obsr-failed-hook", vec![hook_recipe], budget)?;
+    let hook = LocalRun::new_with_checks(
+        inputs(&test.fixture, "obsr-failed-hook", vec![hook_recipe])?,
+        test.profile.clone(),
+        budget,
+        Some(true),
+        None,
+    )?;
     let working = test.snapshot(&baseline, "working")?;
     let (outputs, log) = test.observe(|session| hook.build(working.work(identity), session));
     let outputs =

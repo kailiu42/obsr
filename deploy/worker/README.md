@@ -43,6 +43,32 @@ for the request and the migration, repostore, scheduler, dispatcher and
 worker rollout order. Do not downgrade to a dispatcher that ignores
 isolation policies.
 
+## Recipe check qualification
+
+Ordinary builds leave recipe tests to the tool unless the job freezes them
+off. A worker without a qualified native route rejects such jobs rather than
+using obs-build's broader `--no-checks`. The server currently routes only RPM
+to the native worker profiles; local native builds support all four formats.
+
+After verifying a native profile against RFC-0009 §8, an operator can set
+`recipe_check_acceptance` to an absolute path to a protected JSON record. Keep
+the failed enabled build (with the marker), successful disabled build (without
+the marker and with all packages), and successful enabled build (with the
+marker) as separate, reviewable runs of the exact profile. Record their IDs
+as `enabled_failure_run`, `disabled_success_run`, and `enabled_success_run`.
+The record also needs `capability` (`recipe-check-v1:rpm`), `architecture`,
+`isolation`, `profile`, and `image`. For pinned-only KVM, use `kvm` and the
+rollout boot-composition SHA-256 for both `profile` and `image`. For native
+Kubernetes, use the native runtime name, `profile_digest`, and the exact
+digest-pinned build image. The record is an operator sign-off on the evidence,
+not a substitute for running acceptance. It must be a regular file owned by
+root or the worker account and not writable by group or other users.
+
+Absent, invalid, or mismatched records leave the capability off. Removing
+the record prevents new admission and lease recovery; disconnected workers
+drop the capability from their next Hello. KVM still requires the job's
+native rollout route; this setting does not promote a rollout group.
+
 ## Yocto workers: KVM or rootless Podman
 
 Use a dedicated worker pool and an unprivileged service account. Delegate the

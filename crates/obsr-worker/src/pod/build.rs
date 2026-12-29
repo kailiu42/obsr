@@ -45,6 +45,10 @@ pub(super) async fn run() -> Result<()> {
     let input = BuildInput::read(work)?;
     let hostarch = local_arch()?;
     let info = parse_buildinfo(&input.buildinfo)?;
+    anyhow::ensure!(
+        info.check != Some(false),
+        crate::recipe_checks::NATIVE_REQUIRED
+    );
     let plan = args::validate_for_arch(&hostarch, &info)?;
     let sources = work.join(SOURCES);
     let recipe = std_fs::File::open(sources.join(plan.name))?;

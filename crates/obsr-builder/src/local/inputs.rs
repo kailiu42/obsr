@@ -201,6 +201,7 @@ impl Inputs {
         inputs: PublicInputs,
         profile: &LocalProfile,
         budget: LocalBudget,
+        recipe_checks: bool,
     ) -> Result<Self> {
         let format = core::recipe_format(&inputs.recipe).context("unsupported local recipe")?;
         let run_id = format!("local-{}", hex::encode(root::nonce()?));
@@ -325,6 +326,10 @@ impl Inputs {
         build_inputs.objects = table.blobs;
         wire.inputs = Some(build_inputs);
         wire.recipe = inputs.recipe;
+        wire.checks = Some(v1::CheckPolicy {
+            recipe_checks: Some(recipe_checks),
+            ..Default::default()
+        });
         let build = wire.encode_to_vec();
         core::validate(&start(&build, &run_id), &run_id, trusted, table.len)?;
         Ok(Self {

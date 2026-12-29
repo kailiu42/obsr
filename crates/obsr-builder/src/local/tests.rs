@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::Result;
+use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -75,6 +76,104 @@ impl ContainerLauncher for MustNotLaunch {
     fn launch(&mut self, request: ContainerLaunch<'_>) -> Result<ContainerConnection> {
         panic!("invalid local input reached the launcher: {request:?}");
     }
+}
+
+#[test]
+fn recipe_check_policy_applies_to_builds_without_affecting_installation() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let source = staging.path().join("recipe");
+    fs::write(&source, b"fixture")?;
+    let profile = profile(1);
+    let default = LocalRun::new(
+        public_inputs(&source, b"fixture")?,
+        profile.clone(),
+        budget(),
+    )?;
+    let session = Session {
+        backend: Backend::Container(&mut MustNotLaunch),
+        cancellation: &LocalCancellation::default(),
+        events: &mut |_| {},
+        staging: staging.path(),
+    };
+
+    for (snapshot, override_checks, expected) in [
+        (None, None, true),
+        (Some(true), None, true),
+        (Some(false), None, false),
+        (None, Some(true), true),
+        (Some(true), Some(true), true),
+        (Some(false), Some(true), true),
+        (None, Some(false), false),
+        (Some(true), Some(false), false),
+        (Some(false), Some(false), false),
+    ] {
+        let run = LocalRun::new_with_checks(
+            public_inputs(&source, b"fixture")?,
+            profile.clone(),
+            budget(),
+            snapshot,
+            override_checks,
+        )?;
+        assert_eq!(run.install_key(), default.install_key());
+        let install = run.inputs.prepare(LocalMode::Install, &session)?;
+        let spec = crate::core::validate_install_start(
+            &install.start,
+            &install.run_id,
+            &profile.trusted,
+            install.objects.metadata()?.len(),
+        )?;
+        assert_eq!(spec.spec().checks, None);
+
+        let build = run.inputs.prepare(LocalMode::Build, &session)?;
+        let spec = crate::core::validate(
+            &build.start,
+            &build.run_id,
+            &profile.trusted,
+            build.objects.metadata()?.len(),
+        )?;
+        assert_eq!(
+            spec.spec()
+                .checks
+                .as_ref()
+                .and_then(|checks| checks.recipe_checks),
+            Some(expected),
+            "snapshot={snapshot:?}, override={override_checks:?}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_recipe_checks_in_the_build_payload_invalidates_its_digest() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let source = staging.path().join("recipe");
+    fs::write(&source, b"fixture")?;
+    let profile = profile(1);
+    let run = LocalRun::new(
+        public_inputs(&source, b"fixture")?,
+        profile.clone(),
+        budget(),
+    )?;
+    let session = Session {
+        backend: Backend::Container(&mut MustNotLaunch),
+        cancellation: &LocalCancellation::default(),
+        events: &mut |_| {},
+        staging: staging.path(),
+    };
+    let mut build = run.inputs.prepare(LocalMode::Build, &session)?;
+    let object_len = build.objects.metadata()?.len();
+    let validated =
+        crate::core::validate(&build.start, &build.run_id, &profile.trusted, object_len)?;
+    let mut spec = validated.spec().clone();
+    let checks = spec.checks.as_mut().expect("missing recipe check policy");
+    assert_eq!(checks.recipe_checks, Some(true));
+    checks.recipe_checks = Some(false);
+    build.start.spec = spec.encode_to_vec();
+    assert!(matches!(
+        crate::core::validate(&build.start, &build.run_id, &profile.trusted, object_len),
+        Err(crate::core::ValidationError::SpecDigest)
+    ));
+    Ok(())
 }
 
 #[test]

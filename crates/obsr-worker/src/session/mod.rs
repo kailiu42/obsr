@@ -14,6 +14,9 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use obsr_proto::recipe_check::{
+    AssignmentPayload, RecipeCheckFormat, assignment_payload, supports_ordinary,
+};
 use obsr_proto::worker::v1::{
     AssignJob, CancelJob, CancelMode, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress,
     JobStarted, LeaseRenewed, Ready, RejectJob, RejectReason, ResourceVector, ResumeJob,
@@ -168,6 +171,7 @@ struct SessionSink<'a> {
     revision: u32,
     advertised_pesign: bool,
     advertised_yocto: bool,
+    recipe_checks: Option<&'a Runtime>,
     persistence: Option<&'a Runtime>,
     yocto: Option<(&'a crate::yocto::Host, &'a crate::config::WorkerConfig)>,
 }
@@ -203,6 +207,11 @@ impl SessionSink<'_> {
         self.persistence
             .and_then(|runtime| runtime.kube.as_ref())
             .is_some_and(crate::kube::Controller::native_quarantined)
+    }
+
+    fn admits_disabled_checks(self) -> bool {
+        self.recipe_checks
+            .is_some_and(crate::recipe_checks::accepted)
     }
 }
 
@@ -297,6 +306,7 @@ struct Connection {
     revision: u32,
     advertised_pesign: bool,
     advertised_yocto: bool,
+    advertised_recipe_checks: bool,
 }
 
 struct Opening {
@@ -305,6 +315,7 @@ struct Opening {
     revision: u32,
     advertised_pesign: bool,
     advertised_yocto: bool,
+    advertised_recipe_checks: bool,
 }
 
 impl Opening {
@@ -324,6 +335,10 @@ impl Opening {
                 .capabilities
                 .iter()
                 .any(|label| label == YOCTO_CAPABILITY),
+            advertised_recipe_checks: hello
+                .capabilities
+                .iter()
+                .any(|label| label == RecipeCheckFormat::Rpm.capability()),
         }
     }
 }
@@ -340,6 +355,7 @@ async fn open(
         revision,
         advertised_pesign,
         advertised_yocto,
+        advertised_recipe_checks,
     } = opening;
     let (reported, reports) = mpsc::unbounded_channel();
     let (telemetry, progress) = mpsc::channel(1);
@@ -380,6 +396,7 @@ async fn open(
                     revision: welcome.protocol_revision,
                     advertised_pesign,
                     advertised_yocto,
+                    advertised_recipe_checks,
                 });
             }
             Incoming::UpgradeRequired(required) => {
@@ -527,9 +544,25 @@ impl Supervisor {
             } else {
                 Start::Pending
             };
-            self.slots.recover(index, assign, charge, start, |assign| {
-                slot::recover(self.runtime.clone(), index, assign, self.events_tx.clone())
-            })?;
+            let policy = assignment_payload(&assign);
+            let disabled_checks = matches!(
+                policy,
+                Ok(AssignmentPayload::Ordinary { check: Some(false) })
+            );
+            let can_resume = policy.is_ok()
+                && (!disabled_checks
+                    || (crate::recipe_checks::accepted(&self.runtime)
+                        && crate::executor::native::supports(
+                            &assign.buildinfo,
+                            &self.runtime.config.worker.hostarch,
+                        )));
+            self.slots
+                .recover(index, assign, charge, start, disabled_checks, |assign| {
+                    slot::recover(self.runtime.clone(), index, assign, self.events_tx.clone())
+                })?;
+            if !can_resume && let Some(entry) = &mut self.slots.entries[index as usize] {
+                entry.reject();
+            }
         }
         self.slots.update_metrics(&self.runtime.resources);
         Ok(())
@@ -561,7 +594,16 @@ impl Supervisor {
             Err(error) => return Some(Err(error.into())),
         };
         let mut hello = hello.clone();
-        match self.runtime.resources.native_active() {
+        let native_active = self.runtime.resources.native_active();
+        if (native_active.as_ref().is_ok_and(|active| *active) || self.runtime.kube.is_some())
+            && crate::recipe_checks::accepted(&self.runtime)
+        {
+            hello.buildarch.retain(|arch| arch == &hello.hostarch);
+            hello
+                .capabilities
+                .push(RecipeCheckFormat::Rpm.capability().to_owned());
+        }
+        match native_active {
             Ok(true) => hello
                 .capabilities
                 .push(crate::executor::native::CAPABILITY.to_owned()),
@@ -639,6 +681,7 @@ impl Supervisor {
             revision,
             advertised_pesign,
             advertised_yocto,
+            advertised_recipe_checks,
         } = connection;
         let runtime = self.runtime.clone();
         let sink = SessionSink {
@@ -647,6 +690,7 @@ impl Supervisor {
             revision: *revision,
             advertised_pesign: *advertised_pesign,
             advertised_yocto: *advertised_yocto,
+            recipe_checks: advertised_recipe_checks.then_some(runtime.as_ref()),
             persistence: runtime.kube.is_some().then_some(runtime.as_ref()),
             yocto: runtime.yocto.as_ref().map(|host| (host, &runtime.config)),
         };
@@ -769,12 +813,14 @@ impl Supervisor {
                 )?;
             }
             Incoming::LeaseRenewed(renewed) => {
-                self.slots.renew(
-                    &self.runtime.resources,
-                    renewed,
-                    sink.revision,
-                    sink.persistence,
-                )?;
+                let resources = &self.runtime.resources;
+                if let Some((_, slot)) = self.slots.find(renewed.job_id, renewed.attempt)
+                    && !slot.recipe_check_available(sink, resources)
+                {
+                    slot.reject();
+                }
+                self.slots
+                    .renew(resources, renewed, sink.revision, sink.persistence)?;
             }
             Incoming::CancelJob(cancel) => self.slots.cancel(cancel),
             Incoming::Sysrq(sysrq) => {
@@ -996,6 +1042,7 @@ impl Slots {
         assign: AssignJob,
         charge: ResourceVector,
         start: Start,
+        disabled_checks: bool,
         spawn: impl FnOnce(AssignJob) -> slot::Handle,
     ) -> Result<()> {
         ensure!(
@@ -1015,6 +1062,8 @@ impl Slots {
             lease: Lease::AwaitingResume(None),
             charge,
             shadow: false,
+            disabled_checks,
+            check_route: None,
             yocto_sequence: None,
             start,
             work: Work::Running(spawn(assign)),
@@ -1110,28 +1159,59 @@ impl Slots {
         } else {
             mode
         };
-        let existing = self.find(id.job_id, id.attempt).is_some();
-        if mode != Mode::Accepting && !existing {
+        let existing = self
+            .find(id.job_id, id.attempt)
+            .map(|(_, slot)| slot.disabled_checks);
+        if mode != Mode::Accepting && existing.is_none() {
             return self.refuse(sink, resources, mode, id);
         }
-        let yocto = match assignment_kind(&assign, sink.yocto.is_some(), sink.admits_yocto()) {
-            Ok(yocto) => yocto,
-            Err(reason) if sink.sends_resources() => {
-                return self.reject(sink, resources, mode, id, reason);
+        let (yocto, check) =
+            match assignment_kind(&assign, sink.yocto.is_some(), sink.admits_yocto()) {
+                Ok(policy) => policy,
+                Err(reason) if sink.sends_resources() => {
+                    return self.reject(sink, resources, mode, id, reason);
+                }
+                Err(_) => return self.refuse(sink, resources, mode, id),
+            };
+        let disabled_checks = check == Some(false);
+        let capability_allowed = supports_ordinary(RecipeCheckFormat::Rpm, check, |_| {
+            sink.admits_disabled_checks()
+        });
+        if !capability_allowed || existing.is_some_and(|original| original != disabled_checks) {
+            if !capability_allowed
+                && let Some((_, slot)) = self.find(id.job_id, id.attempt)
+                && slot.disabled_checks
+            {
+                slot.reject();
             }
-            Err(_) => return self.refuse(sink, resources, mode, id),
-        };
+            tracing::warn!(
+                job_id = id.job_id,
+                attempt = id.attempt,
+                "{}",
+                crate::recipe_checks::NATIVE_REQUIRED
+            );
+            if !sink.sends_resources() {
+                return self.refuse(sink, resources, mode, id);
+            }
+            return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
+        }
         let lease = Grant {
             id: assign.lease_id,
             expires_at: assign.lease_expires_at,
             token: mem::take(&mut assign.capability_token),
         };
-        if existing {
+        if existing.is_some() {
             // A duplicate is not a second assignment, even while draining.
             // Only a newer generation can confirm resume via AssignJob.
             if let Some(task) = &assign.yocto_task
                 && obsr_proto::yocto::validate_task(task).is_err()
             {
+                return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
+            }
+            if let Some((_, slot)) = self.find(id.job_id, id.attempt)
+                && !slot.recipe_check_available(sink, resources)
+            {
+                slot.reject();
                 return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
             }
             return self
@@ -1178,11 +1258,26 @@ impl Slots {
         {
             return self.reject(sink, resources, mode, id, reason);
         }
+        let check_route = (disabled_checks && sink.persistence.is_none())
+            .then(|| resources.check_route(&assign))
+            .flatten();
         let admission = match resources.admit(assign, |mut assign, route, stop_epoch, accept| {
             let stopped = route == Route::Stopped;
             self.observe_pool(stopped, stop_epoch);
             if stopped {
                 return Ok(Admission::Refused(Mode::Draining));
+            }
+            if disabled_checks
+                && sink.persistence.is_none()
+                && (route != Route::Native || check_route.is_none())
+            {
+                tracing::warn!(
+                    job_id = id.job_id,
+                    attempt = id.attempt,
+                    "{}",
+                    crate::recipe_checks::NATIVE_REQUIRED
+                );
+                return Ok(Admission::Rejected(RejectReason::InvalidGrant));
             }
             let execution = if yocto {
                 Execution::Yocto
@@ -1265,6 +1360,31 @@ impl Slots {
                 return Ok(Admission::Refused(mode));
             }
             accept()?;
+            if !yocto {
+                let engine = if execution == Execution::NativeKvm {
+                    "native-kvm"
+                } else if sink
+                    .persistence
+                    .and_then(|runtime| runtime.config.kubernetes.as_ref())
+                    .is_some_and(|kube| kube.native.is_some())
+                {
+                    "native-pod"
+                } else {
+                    "obs-build"
+                };
+                tracing::info!(
+                    job_id = id.job_id,
+                    attempt = id.attempt,
+                    engine,
+                    recipe_checks = check.unwrap_or(true),
+                    recipe_check_source = if check.is_some() {
+                        "buildinfo"
+                    } else {
+                        "default"
+                    },
+                    "accepted recipe check policy",
+                );
+            }
             let start = if let Some(permit) = started {
                 permit.send(Frame {
                     body: request(Outgoing::JobStarted(JobStarted {
@@ -1292,6 +1412,8 @@ impl Slots {
                 lease: Lease::Held(expiry),
                 charge,
                 shadow: shadow_charge.is_some(),
+                disabled_checks,
+                check_route,
                 yocto_sequence: yocto.then_some(0),
                 start,
                 work: Work::Running(spawn(index as u32, assign, token, launch)),
@@ -1419,6 +1541,21 @@ impl Slots {
 
     fn queue_hello(&mut self, resources: &Resources, mut hello: Hello) -> Result<Opening> {
         let opening = Opening::new(&hello);
+        for slot in self
+            .entries
+            .iter_mut()
+            .flatten()
+            .filter(|slot| slot.disabled_checks)
+        {
+            if !opening.advertised_recipe_checks
+                || slot
+                    .check_route
+                    .as_ref()
+                    .is_some_and(|key| !resources.check_route_available(key))
+            {
+                slot.reject();
+            }
+        }
         self.with_pool_fence(resources, |slots| {
             hello.resume = slots.resume();
             send(&opening.outbox, Outgoing::Hello(mem::take(&mut hello)))
@@ -1751,10 +1888,10 @@ fn assignment_kind(
     assign: &AssignJob,
     dedicated: bool,
     negotiated: bool,
-) -> Result<bool, RejectReason> {
-    match assign.yocto_task {
-        Some(_) if dedicated && negotiated && assign.buildinfo.is_empty() => Ok(true),
-        None if !dedicated => Ok(false),
+) -> Result<(bool, Option<bool>), RejectReason> {
+    match assignment_payload(assign) {
+        Ok(AssignmentPayload::Yocto(_)) if dedicated && negotiated => Ok((true, None)),
+        Ok(AssignmentPayload::Ordinary { check }) if !dedicated => Ok((false, check)),
         _ => Err(RejectReason::InvalidGrant),
     }
 }
@@ -1766,6 +1903,8 @@ struct Assignment {
     lease: Lease,
     charge: ResourceVector,
     shadow: bool,
+    disabled_checks: bool,
+    check_route: Option<crate::rollout::CheckRoute>,
     yocto_sequence: Option<u64>,
     start: Start,
     work: Work,
@@ -1827,6 +1966,15 @@ impl Grant {
 }
 
 impl Assignment {
+    fn recipe_check_available(&self, sink: SessionSink<'_>, resources: &Resources) -> bool {
+        !self.disabled_checks
+            || (sink.admits_disabled_checks()
+                && self
+                    .check_route
+                    .as_ref()
+                    .is_none_or(|key| resources.check_route_available(key)))
+    }
+
     fn deadline(&self, resume_deadline: Option<Instant>) -> Option<Instant> {
         match &self.lease {
             Lease::Held(expiry) => Some(expiry.deadline),
@@ -1992,6 +2140,8 @@ mod tests {
             lease: Lease::Held(expiry),
             charge: vector(1),
             shadow: false,
+            disabled_checks: false,
+            check_route: None,
             yocto_sequence: None,
             start: Start::Reported,
             work: Work::Running(slot::Handle {
@@ -2031,6 +2181,7 @@ mod tests {
             revision: 1,
             advertised_pesign: false,
             advertised_yocto: false,
+            recipe_checks: None,
             persistence: None,
             yocto: None,
         }
@@ -2043,6 +2194,7 @@ mod tests {
             revision: RESOURCE_PROTOCOL_REVISION,
             advertised_pesign: false,
             advertised_yocto: false,
+            recipe_checks: None,
             persistence: None,
             yocto: None,
         }
@@ -2099,6 +2251,7 @@ mod tests {
             lease_id: grant.id,
             lease_expires_at: grant.expires_at,
             capability_token: grant.token,
+            buildinfo: b"<buildinfo/>".to_vec(),
             ..Default::default()
         }
     }
@@ -2255,6 +2408,7 @@ mod tests {
             Mode::Accepting,
             AssignJob {
                 yocto_task: Some(YoctoTask::default()),
+                buildinfo: Vec::new(),
                 ..assign(JOB, GENERATION, TOKEN)
             },
             unexpected_start,
@@ -2283,7 +2437,7 @@ mod tests {
         assert_eq!(assignment_kind(&message, true, true), invalid);
         message.buildinfo.clear();
         assert_eq!(assignment_kind(&message, true, false), invalid);
-        assert_eq!(assignment_kind(&message, true, true), Ok(true));
+        assert_eq!(assignment_kind(&message, true, true), Ok((true, None)));
     }
 
     fn sample(lease_id: u64, unit: &str) -> slot::ProgressUpdate {
@@ -2593,6 +2747,35 @@ mod tests {
             assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
             assert!(observed.lease.borrow().is_none());
             assert_eq!(slots.free(), 0, "teardown still occupies local capacity");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_without_recipe_check_capability_fences_only_disabled_job() -> Result<()> {
+        for disabled in [false, true] {
+            let (mut slots, observed) = fixture()?;
+            slots.at(0, JOB, ATTEMPT).unwrap().disabled_checks = disabled;
+            slots.disconnected();
+            let mut opening = slots.queue_hello(
+                &resource_fixture(),
+                Hello {
+                    slots: 1,
+                    ..Hello::default()
+                },
+            )?;
+            let Some(Outgoing::Hello(hello)) = opening.requests.try_recv()?.body.message else {
+                bail!("expected Hello");
+            };
+            assert_eq!(hello.resume.is_empty(), disabled);
+            assert_eq!(
+                *observed.cancel.borrow(),
+                if disabled {
+                    CancelMode::Discard
+                } else {
+                    CancelMode::Unspecified
+                }
+            );
         }
         Ok(())
     }
@@ -2951,7 +3134,7 @@ mod tests {
             slots.deferred_start = true;
             let mut persisted = kube_assignment(JOB, "");
             persisted.lease_expires_at = 1;
-            slots.recover(0, persisted, vector(1), start, |_| handle)?;
+            slots.recover(0, persisted, vector(1), start, false, |_| handle)?;
             slots.expire(None, Instant::now());
             let (send, mut receive) = mpsc::channel(2);
             let sink = rev2(&send);

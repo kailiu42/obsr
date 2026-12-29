@@ -274,7 +274,10 @@ pub(crate) fn build(
             source_origin: Some(source_origin),
         }),
         options: Some(options),
-        checks: None,
+        checks: Some(v1::CheckPolicy {
+            recipe_checks: Some(info.check.unwrap_or(true)),
+            ..Default::default()
+        }),
         profile: Some(v1::ExecutionProfile {
             profile_id: profile.id.clone(),
             isolation: profile.isolation.into(),

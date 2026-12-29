@@ -272,6 +272,17 @@ impl Controller {
             .context("missing Kubernetes charged resources")?;
         let config = &job.runtime.config;
         let build = &config.build;
+        let Ok(info) = crate::pod::parse_buildinfo(xml) else {
+            return report_note(job, JobOutcome::Failed, "invalid buildinfo").await;
+        };
+        if info.check == Some(false) && !crate::recipe_checks::accepted(&job.runtime) {
+            return report_note(
+                job,
+                JobOutcome::Failed,
+                crate::recipe_checks::NATIVE_REQUIRED,
+            )
+            .await;
+        }
         if let Some(native) = &self.cfg.native {
             ensure!(
                 native.accepts(grant)
@@ -279,7 +290,7 @@ impl Controller {
                 "assignment does not match the native RPM profile"
             );
         }
-        let meta = match pod::render_meta(xml) {
+        let meta = match crate::executor::meta::render(&info) {
             Ok(meta) => meta,
             Err(_) => return report_note(job, JobOutcome::Failed, "invalid buildinfo").await,
         };
@@ -433,6 +444,14 @@ impl Controller {
                 }
                 None => {
                     // Pagination/transport errors must never look like a missing Job.
+                    if info.check == Some(false) && !crate::recipe_checks::accepted(&job.runtime) {
+                        return report_note(
+                            job,
+                            JobOutcome::Failed,
+                            crate::recipe_checks::NATIVE_REQUIRED,
+                        )
+                        .await;
+                    }
                     let manifest = match (&scratch, &self.cfg.native) {
                         (Some(attempt), Some(native)) => {
                             if job.current_lease().is_none() {

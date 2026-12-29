@@ -8,12 +8,15 @@
 //! Set `OBSR_LOCAL_PODMAN_ROOTS` to the capped filesystem, and
 //! `OBSR_DEBIAN_TOOL_IMAGE` / `OBSR_DEBIAN_INSTALL_IMAGE` to the exact preloaded
 //! OCI image IDs used for the evidence.
+//!
+//! `cargo test -p obsr-builder --test local_root native_debian:: -- --ignored --nocapture --test-threads=1`
 
 use super::{
-    ARCH, Command, Dependency, File, FreshRoot, Harness, ID_MAP, InputObject, InstallFlags,
-    LocalBudget, LocalCancellation, LocalEvent, LocalProfile, LocalRun, OciRoot, Podman,
-    PublicInputs, PublicOrigin, Session, ShellExit, Source, TerminalAction, WorkRoot, bind, budget,
-    checked, log_tail, podman_unshare, required_path, terminal,
+    ARCH, CheckCase, Command, Dependency, File, FreshRoot, Harness, ID_MAP, InputObject,
+    InstallFlags, LocalBudget, LocalCancellation, LocalEvent, LocalProfile, LocalRun, OciRoot,
+    Podman, PublicInputs, PublicOrigin, Session, ShellExit, Source, TerminalAction, WorkRoot,
+    assert_check_marker, bind, budget, checked, log_tail, podman_unshare, required_path,
+    source_bytes, terminal,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
@@ -316,7 +319,7 @@ exit $?
         flags: InstallFlags::default(),
         object,
     });
-    let run = LocalRun::new(broken_inputs, profile, budget)?;
+    let run = LocalRun::new_with_checks(broken_inputs, profile, budget, Some(false), None)?;
     let bad_root = OciRoot::new(&mounts)?;
     let mut log = Vec::new();
     let error = run
@@ -342,9 +345,69 @@ exit $?
     Ok(())
 }
 
+fn check_inputs(fixture: &Path, case: CheckCase, corrupt_checksum: bool) -> Result<PublicInputs> {
+    const PACKAGE: &str = "obsr-home-cache";
+    const RECIPE: &str = "obsr-home-cache_1.dsc";
+    const TARBALL: &str = "obsr-home-cache_1.tar.gz";
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let makefile = include_str!("../fixtures/recipe_checks/debian-makefile")
+        .replace("@CHECK_STATUS@", case.status());
+    for (name, contents, mode) in [
+        ("debian/source/format", "3.0 (native)\n", 0o644),
+        (
+            "debian/control",
+            "Source: obsr-home-cache\nMaintainer: OBSR <obsr@example.invalid>\nBuild-Depends: debhelper-compat (= 13)\n\nPackage: obsr-home-cache\nArchitecture: all\nDescription: build home regression fixture\n",
+            0o644,
+        ),
+        (
+            "debian/changelog",
+            "obsr-home-cache (1) unstable; urgency=medium\n\n  * Exercise the build home.\n\n -- OBSR <obsr@example.invalid>  Thu, 24 Dec 2026 00:00:00 +0000\n",
+            0o644,
+        ),
+        (
+            "debian/rules",
+            "#!/usr/bin/make -f\n%:\n\tdh $@\noverride_dh_auto_build:\n\tmkdir -p \"$$HOME/.cache\"\n\tprintf 'cache survived\\n' > \"$$HOME/.cache/proof\"\n",
+            0o755,
+        ),
+        ("Makefile", makefile.as_str(), 0o644),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(mode);
+        archive.append_data(
+            &mut header,
+            format!("{PACKAGE}-1/{name}"),
+            contents.as_bytes(),
+        )?;
+    }
+    let bytes = archive.into_inner()?.finish()?;
+    let sha = if corrupt_checksum {
+        hex::encode([0_u8; 32])
+    } else {
+        hex::encode(Sha256::digest(&bytes))
+    };
+    let md5 = hex::encode(md5::Md5::digest(&bytes));
+    let size = bytes.len();
+    let recipe = format!(
+        "Format: 3.0 (native)\nSource: {PACKAGE}\nBinary: {PACKAGE}\nArchitecture: all\nVersion: 1\nMaintainer: OBSR <obsr@example.invalid>\nChecksums-Sha256:\n {sha} {size} {TARBALL}\nFiles:\n {md5} {size} {TARBALL}\n"
+    );
+    let mut input = inputs(fixture)?;
+    input.package = PACKAGE.into();
+    input.recipe = RECIPE.into();
+    input.sources = vec![
+        source_bytes(RECIPE, recipe.as_bytes())?,
+        source_bytes(TARBALL, &bytes)?,
+    ];
+    Ok(input)
+}
+
 #[test]
 #[ignore = "requires a capped rootless Podman filesystem and pinned Debian build dependencies"]
 fn collects_debian_artifacts_after_recipe_writes_home_cache() -> Result<()> {
+    const MARKER: &str = "obsr-debian-recipe-check-ran";
     let TestSetup {
         fixture,
         mounts,
@@ -353,121 +416,77 @@ fn collects_debian_artifacts_after_recipe_writes_home_cache() -> Result<()> {
         staging,
         mut harness,
     } = setup()?;
-    const PACKAGE: &str = "obsr-home-cache";
-    const RECIPE: &str = "obsr-home-cache_1.dsc";
-    const TARBALL: &str = "obsr-home-cache_1.tar.gz";
-    let archive_path = staging.path().join(TARBALL);
-    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
-        File::create(&archive_path)?,
-        flate2::Compression::fast(),
-    ));
-    for (name, contents, mode) in [
-        ("source/format", "3.0 (native)\n", 0o644),
-        (
-            "control",
-            "Source: obsr-home-cache\nMaintainer: OBSR <obsr@example.invalid>\nBuild-Depends: debhelper-compat (= 13)\n\nPackage: obsr-home-cache\nArchitecture: all\nDescription: build home regression fixture\n",
-            0o644,
-        ),
-        (
-            "changelog",
-            "obsr-home-cache (1) unstable; urgency=medium\n\n  * Exercise the build home.\n\n -- OBSR <obsr@example.invalid>  Thu, 24 Dec 2026 00:00:00 +0000\n",
-            0o644,
-        ),
-        (
-            "rules",
-            "#!/usr/bin/make -f\n%:\n\tdh $@\noverride_dh_auto_build:\n\tmkdir -p \"$$HOME/.cache\"\n\tprintf 'cache survived\\n' > \"$$HOME/.cache/proof\"\n",
-            0o755,
-        ),
-    ] {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(contents.len() as u64);
-        header.set_mode(mode);
-        archive.append_data(
-            &mut header,
-            format!("{PACKAGE}-1/debian/{name}"),
-            contents.as_bytes(),
-        )?;
-    }
-    archive.into_inner()?.finish()?;
-    let bytes = fs::read(&archive_path)?;
-    let sha = hex::encode(Sha256::digest(&bytes));
-    let md5 = hex::encode(md5::Md5::digest(&bytes));
-    let size = bytes.len() as u64;
-    let recipe = format!(
-        "Format: 3.0 (native)\nSource: {PACKAGE}\nBinary: {PACKAGE}\nArchitecture: all\nVersion: 1\nMaintainer: OBSR <obsr@example.invalid>\nChecksums-Sha256:\n {sha} {size} {TARBALL}\nFiles:\n {md5} {size} {TARBALL}\n"
-    );
-    let recipe_path = staging.path().join(RECIPE);
-    fs::write(&recipe_path, &recipe)?;
-    let mut input = inputs(&fixture)?;
-    input.package = PACKAGE.into();
-    input.recipe = RECIPE.into();
-    input.sources = vec![
-        Source {
-            name: RECIPE.into(),
-            md5: None,
-            object: object(
-                &recipe_path,
-                recipe.len() as u64,
-                &hex::encode(Sha256::digest(recipe)),
-            )?,
-        },
-        Source {
-            name: TARBALL.into(),
-            md5: None,
-            object: object(&archive_path, size, &sha)?,
-        },
-    ];
-    let run = LocalRun::new(input, profile, budget)?;
-    let baseline = OciRoot::new(&mounts)?;
-    let working = OciRoot::new(&mounts)?;
-    let mut log = Vec::new();
-    let mut capture = |event: LocalEvent<'_>| {
-        if let LocalEvent::Log(bytes) = event {
-            log.extend_from_slice(bytes);
-        }
-    };
-    let identity = run
-        .install(
-            FreshRoot::directory(baseline.0.path()),
-            Session {
-                backend: harness.backend(),
-                cancellation: &LocalCancellation::default(),
-                events: &mut capture,
-                staging: staging.path(),
-            },
-        )?
-        .identity();
-    checked(
-        podman_unshare()
-            .args(["cp", "-a", "--reflink=auto", "--"])
-            .arg(baseline.0.path().join("."))
-            .arg(working.0.path()),
+    let run = LocalRun::new_with_checks(
+        check_inputs(&fixture, CheckCase::Skipped, false)?,
+        profile.clone(),
+        budget,
+        Some(false),
+        None,
     )?;
-    let result = run
-        .build(
-            WorkRoot::directory(working.0.path(), identity),
-            Session {
-                backend: harness.backend(),
-                cancellation: &LocalCancellation::default(),
-                events: &mut capture,
-                staging: staging.path(),
-            },
-        )
-        .with_context(|| {
-            format!(
-                "collect and verify Debian build with HOME cache:\n{}",
-                log_tail(&log)
-            )
-        })?;
-    assert!(result.path().join("obsr-home-cache_1_all.deb").is_file());
-    let cache = podman_unshare()
-        .arg("cat")
-        .arg(working.0.path().join("obsr-build/home/.cache/proof"))
-        .output()?;
-    assert!(
-        cache.status.success(),
-        "recipe did not leave its cache in the isolated HOME"
+    let baseline = OciRoot::new(&mounts)?;
+    let (installed, log) = harness.observe(staging.path(), |session| {
+        run.install(FreshRoot::directory(baseline.0.path()), session)
+    });
+    let identity = installed
+        .with_context(|| format!("install Debian root:\n{}", log_tail(&log)))?
+        .identity();
+    let copy_baseline = || -> Result<OciRoot> {
+        let working = OciRoot::new(&mounts)?;
+        checked(
+            podman_unshare()
+                .args(["cp", "-a", "--reflink=auto", "--"])
+                .arg(baseline.0.path().join("."))
+                .arg(working.0.path()),
+        )?;
+        Ok(working)
+    };
+    for case in CheckCase::ALL {
+        let run = case.run(
+            check_inputs(&fixture, case, false)?,
+            profile.clone(),
+            budget,
+        )?;
+        let working = copy_baseline()?;
+        let (result, log) = harness.observe(staging.path(), |session| {
+            run.build(WorkRoot::directory(working.0.path(), identity), session)
+        });
+        case.verify(
+            result,
+            &log,
+            MARKER,
+            &["obsr-home-cache_1_all.deb", "obsr-home-cache_1.dsc"],
+        )?;
+        if !matches!(case, CheckCase::Fails) {
+            let cache = podman_unshare()
+                .arg("cat")
+                .arg(working.0.path().join("obsr-build/home/.cache/proof"))
+                .output()?;
+            ensure!(
+                cache.status.success() && cache.stdout == b"cache survived\n",
+                "recipe did not leave its cache in the isolated HOME"
+            );
+        }
+    }
+
+    let invalid = LocalRun::new_with_checks(
+        check_inputs(&fixture, CheckCase::Skipped, true)?,
+        profile,
+        budget,
+        Some(false),
+        None,
+    )?;
+    let working = copy_baseline()?;
+    let (result, log) = harness.observe(staging.path(), |session| {
+        invalid.build(WorkRoot::directory(working.0.path(), identity), session)
+    });
+    let error = result.expect_err("skipping tests must not skip Debian source verification");
+    ensure!(
+        format!("{error:#}").contains("OUTCOME_RECIPE_FAILURE")
+            && String::from_utf8_lossy(&log)
+                .contains("verifying Debian artifact obsr-home-cache_1.tar.gz"),
+        "expected corrupt source declaration to be rejected, got {error:#}:\n{}",
+        log_tail(&log)
     );
-    assert_eq!(cache.stdout, b"cache survived\n");
+    assert_check_marker(&log, MARKER, false)?;
     Ok(())
 }

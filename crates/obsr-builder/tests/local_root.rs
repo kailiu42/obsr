@@ -15,7 +15,8 @@
 //! Podman must allow private proc, devpts and tmpfs mounts in a
 //! rootless container's user namespace. Neither test uses an emulation fallback.
 //!
-//! Run `cargo test -p obsr-builder --test local_root -- --ignored --nocapture`.
+//! Run the matching acceptance test by name with
+//! `cargo test -p obsr-builder --test local_root <filter> -- --ignored --nocapture --test-threads=1`.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -34,7 +35,7 @@ use std::{
     collections::VecDeque,
     env,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek as _, Write},
     os::fd::OwnedFd,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
@@ -50,7 +51,7 @@ use obsr_builder::{
         Backend, ContainerConnection, ContainerLaunch, ContainerLauncher, Dependency, FreshRoot,
         InputObject, InstallFlags, LocalBudget, LocalCancellation, LocalEvent, LocalProfile,
         LocalRun, PtyInput, PtyIo, PublicInputs, PublicOrigin, RootIdentity, Session, ShellExit,
-        Source, WorkRoot, enter,
+        Source, VerifiedOutputs, WorkRoot, enter,
     },
 };
 use obsr_proto::builder::v1::{Blob, ExecutionProfile, IsolationClass};
@@ -65,6 +66,100 @@ const LOCAL_ID: &str = "leap-patch-local";
 const ID_MAP: &str = "0:0:65536";
 const WALL: Duration = Duration::from_secs(240);
 const TERMINAL_WALL: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy, Debug)]
+enum CheckCase {
+    Fails,
+    Skipped,
+    Passes,
+}
+
+impl CheckCase {
+    const ALL: [Self; 3] = [Self::Fails, Self::Skipped, Self::Passes];
+
+    fn run(
+        self,
+        inputs: PublicInputs,
+        profile: LocalProfile,
+        budget: LocalBudget,
+    ) -> Result<LocalRun> {
+        let (snapshot, override_checks) = match self {
+            Self::Fails => (true, None),
+            Self::Skipped => (true, Some(false)),
+            Self::Passes => (false, Some(true)),
+        };
+        LocalRun::new_with_checks(inputs, profile, budget, Some(snapshot), override_checks)
+    }
+
+    fn status(self) -> &'static str {
+        match self {
+            Self::Fails | Self::Skipped => "42",
+            Self::Passes => "0",
+        }
+    }
+
+    fn verify(
+        self,
+        result: Result<VerifiedOutputs>,
+        log: &[u8],
+        marker: &str,
+        artifacts: &[&str],
+    ) -> Result<()> {
+        assert_check_marker(log, marker, !matches!(self, Self::Skipped))?;
+        if matches!(self, Self::Fails) {
+            let error = result.expect_err("enabled recipe checks must stop the build");
+            ensure!(
+                format!("{error:#}").contains("OUTCOME_RECIPE_FAILURE"),
+                "expected {marker} to fail the recipe, got {error:#}:\n{}",
+                log_tail(log)
+            );
+        } else {
+            let outputs =
+                result.with_context(|| format!("{self:?} {marker}:\n{}", log_tail(log)))?;
+            assert_artifacts(&outputs, artifacts)?;
+        }
+        Ok(())
+    }
+}
+
+fn assert_check_marker(log: &[u8], marker: &str, expected: bool) -> Result<()> {
+    ensure!(
+        has_log_line(log, marker) == expected,
+        "expected marker {marker} to be {}:\n{}",
+        if expected { "present" } else { "absent" },
+        log_tail(log)
+    );
+    Ok(())
+}
+
+fn assert_artifacts(outputs: &VerifiedOutputs, names: &[&str]) -> Result<()> {
+    for name in names {
+        let path = outputs.path().join(name);
+        let metadata = path
+            .metadata()
+            .with_context(|| format!("missing verified artifact {name}"))?;
+        ensure!(
+            metadata.is_file() && metadata.len() > 0,
+            "empty or invalid artifact {name}"
+        );
+    }
+    Ok(())
+}
+
+fn source_bytes(name: &str, contents: &[u8]) -> Result<Source> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(contents)?;
+    file.rewind()?;
+    Ok(Source {
+        name: name.into(),
+        md5: None,
+        object: InputObject {
+            file,
+            size_bytes: u64::try_from(contents.len())?,
+            sha256: Sha256::digest(contents).into(),
+        },
+    })
+}
 
 fn budget(kvm: bool) -> LocalBudget {
     LocalBudget {
@@ -542,6 +637,25 @@ impl Harness<'_> {
             Self::Oci(launcher) => Backend::Container(launcher),
         }
     }
+
+    fn observe<T>(
+        &mut self,
+        staging: &Path,
+        run: impl FnOnce(Session<'_>) -> Result<T>,
+    ) -> (Result<T>, Vec<u8>) {
+        let mut log = Vec::new();
+        let result = run(Session {
+            backend: self.backend(),
+            cancellation: &LocalCancellation::default(),
+            events: &mut |event| {
+                if let LocalEvent::Log(bytes) = event {
+                    log.extend_from_slice(bytes);
+                }
+            },
+            staging,
+        });
+        (result, log)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -659,6 +773,37 @@ fn replay(
         .with_context(|| format!("install Leap root:\n{}", log_tail(&log)))?
         .identity();
     let original = baseline.fingerprint()?;
+    for case in CheckCase::ALL {
+        const PACKAGE: &str = "obsr-recipe-check";
+        const SPEC: &str = "obsr-recipe-check.spec";
+        let recipe = include_str!("fixtures/recipe_checks/obsr-recipe-check.spec")
+            .replace("@CHECK_STATUS@", case.status());
+        let mut input = inputs(&mut fixture)?;
+        input.package = PACKAGE.into();
+        input.recipe = SPEC.into();
+        input.sources = vec![source_bytes(SPEC, recipe.as_bytes())?];
+        let check = case.run(input, profile.clone(), budget)?;
+        // Directory snapshots use unique subdirectories; raw snapshots need a
+        // distinct filename on the same reflink-capable filesystem.
+        let raw_probe = match &baseline {
+            Root::Raw { .. } => Some(tempdir_in(working.parent().context("raw root parent")?)?),
+            Root::Directory(_) => None,
+        };
+        let raw_path = raw_probe.as_ref().map(|dir| dir.path().join("check.raw"));
+        let probe = baseline.snapshot(raw_path.as_deref().unwrap_or(working))?;
+        let (result, log) = harness.observe(staging.path(), |session| {
+            check.build(probe.work(identity), session)
+        });
+        case.verify(
+            result,
+            &log,
+            "obsr-rpm-recipe-check-ran",
+            &[
+                "obsr-recipe-check-1-1.noarch.rpm",
+                "obsr-recipe-check-1-1.src.rpm",
+            ],
+        )?;
+    }
     let working = baseline.snapshot(working)?;
     let pristine = baseline.snapshot(pristine)?;
     log.clear();

@@ -35,6 +35,9 @@ pub(crate) struct WorkerConfig {
     pub(crate) capacity: Option<Capacity>,
     pub(crate) kubernetes: Option<crate::kube::Kubernetes>,
     pub(crate) rollout: Option<crate::rollout::Config>,
+    /// Protected JSON record of real failed/enabled, skipped, and passed/enabled
+    /// worker acceptance runs for one immutable native profile (§8, RFC-0009).
+    pub(crate) recipe_check_acceptance: Option<PathBuf>,
     pub(crate) yocto: Option<crate::yocto::Settings>,
     #[serde(default)]
     pub(crate) telemetry: Telemetry,
@@ -407,6 +410,9 @@ impl WorkerConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(path) = &self.recipe_check_acceptance {
+            absolute_path("recipe_check_acceptance", path)?;
+        }
         // obs-build expands derived paths such as the build root and logfile unquoted.
         ensure!(
             !self
