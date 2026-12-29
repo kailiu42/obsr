@@ -4,7 +4,7 @@ pub(crate) mod boot;
 
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -29,14 +29,15 @@ use tokio::sync::watch;
 
 use super::{
     BuildClock, BuildDrain, BuildPlan, BuildResult, args, native_inputs,
-    pesign::{Mode, RECIPE as PESIGN_SPEC},
+    pesign::{Mode, RECIPE as PESIGN_SPEC, is_passthrough_rpm, repackage_filter},
     process,
     result_metadata::{Metadata, ObsStatistics},
 };
 use crate::{
     Runtime,
+    cache::digest_eq,
     config::{NativeKvm, WorkerConfig},
-    inputs::PreparedInputs,
+    inputs::{PreparedInputs, PreparedSource},
     resources::MIB,
     slot::DrainCause,
 };
@@ -542,6 +543,9 @@ async fn collect(mut attempt: Attempt, run: RunResult) -> Result<BuildResult> {
             .context("missing verified result manifest")?;
         let dir = run.artifacts.context("missing verified result staging")?;
         let expected = attempt.inputs.pesign_rpms.take();
+        let sources = expected
+            .as_ref()
+            .map(|_| std::mem::take(&mut attempt.inputs.sources));
         let followup = attempt.mode.is_followup();
         let handoff = attempt.inputs.recipe.needs_project_certificate;
         let (dir, manifest) = tokio::task::spawn_blocking(move || {
@@ -559,6 +563,7 @@ async fn collect(mut attempt: Attempt, run: RunResult) -> Result<BuildResult> {
                 verify_followup_rpms(
                     &manifest,
                     &expected.context("missing verified pesign input RPM list")?,
+                    &sources.context("missing verified pesign sources")?,
                 )?;
             }
             Ok::<_, anyhow::Error>((dir.keep(), manifest))
@@ -597,8 +602,13 @@ async fn collect(mut attempt: Attempt, run: RunResult) -> Result<BuildResult> {
     Ok(result)
 }
 
-fn verify_followup_rpms(manifest: &wire::Manifest, expected: &BTreeSet<String>) -> Result<()> {
-    // The builder verifier has already rejected duplicate names and non-RPMs.
+fn verify_followup_rpms(
+    manifest: &wire::Manifest,
+    expected: &BTreeSet<String>,
+    sources: &[PreparedSource],
+) -> Result<()> {
+    // The builder verifier has already rejected duplicate names and checked
+    // RPM identities. The receiver validated the manifest SHA-256 over the bytes.
     ensure!(
         manifest.files.len() == expected.len()
             && manifest
@@ -607,6 +617,30 @@ fn verify_followup_rpms(manifest: &wire::Manifest, expected: &BTreeSet<String>) 
                 .all(|file| expected.contains(&file.relative_name)),
         "native pesign output RPM list differs from the verified handoff"
     );
+    let recipe = sources
+        .iter()
+        .find(|source| source.name == PESIGN_SPEC)
+        .context("missing verified PESIGN recipe")?;
+    let filter = repackage_filter(recipe)?;
+    let originals: BTreeMap<_, _> = sources
+        .iter()
+        .filter(|source| expected.contains(&source.name))
+        .map(|source| (source.name.as_str(), source.sha256.as_str()))
+        .collect();
+    let mut rebuilt = false;
+    for entry in &manifest.files {
+        let name = entry.relative_name.as_str();
+        let pin = originals
+            .get(name)
+            .context("missing verified PESIGN RPM digest")?;
+        let passthrough = is_passthrough_rpm(name, filter.as_ref());
+        ensure!(
+            digest_eq(&entry.sha256, pin) == passthrough,
+            "PESIGN passthrough changed or rebuilt RPM was not changed: {name}"
+        );
+        rebuilt |= !passthrough;
+    }
+    ensure!(rebuilt, "missing rebuilt PESIGN binary RPMs");
     Ok(())
 }
 
@@ -726,27 +760,55 @@ mod tests {
     }
 
     #[test]
-    fn followup_rejects_missing_and_extra_rpms() -> Result<()> {
-        let expected = BTreeSet::from(["kernel.x86_64.rpm".into(), "kernel.src.rpm".into()]);
-        let manifest = |names: &[&str]| wire::Manifest {
-            files: names
+    fn followup_rejects_wrong_inventory_or_rpm_digests() -> Result<()> {
+        use sha2::Sha256;
+
+        const MAIN: &str = "kernel-1-1.x86_64.rpm";
+        const SRC: &str = "kernel-1-1.src.rpm";
+        const EXEMPT: &str = "kernel-doc-1-1.noarch.rpm";
+        let expected = BTreeSet::from([MAIN.into(), SRC.into(), EXEMPT.into()]);
+        let root = tempfile::tempdir()?;
+        let source = |name: &str, bytes: &[u8]| PreparedSource {
+            name: name.into(),
+            path: root.path().join(name),
+            size: bytes.len() as u64,
+            md5: String::new(),
+            sha256: hex::encode(Sha256::digest(bytes)),
+        };
+        let recipe = b"rpms_filter=kernel-1-1[.]x86_64[.]rpm$\n";
+        let sources = [
+            source(PESIGN_SPEC, recipe),
+            source(MAIN, b"original"),
+            source(SRC, b"source"),
+            source(EXEMPT, b"exempt"),
+        ];
+        std::fs::write(&sources[0].path, recipe)?;
+        let manifest = |entries: &[(&str, &[u8])]| wire::Manifest {
+            files: entries
                 .iter()
-                .map(|name| wire::FileEntry {
+                .map(|(name, bytes)| wire::FileEntry {
                     relative_name: (*name).to_owned(),
+                    sha256: Sha256::digest(bytes).to_vec(),
                     ..Default::default()
                 })
                 .collect(),
         };
-        verify_followup_rpms(
-            &manifest(&["kernel.x86_64.rpm", "kernel.src.rpm"]),
-            &expected,
-        )?;
-        for names in [
-            &["kernel.x86_64.rpm"][..],
-            &["kernel.x86_64.rpm", "other.src.rpm"],
-            &["kernel.x86_64.rpm", "kernel.src.rpm", "extra.noarch.rpm"],
+        let valid: [(&str, &[u8]); 3] = [(MAIN, b"signed"), (SRC, b"source"), (EXEMPT, b"exempt")];
+        verify_followup_rpms(&manifest(&valid), &expected, &sources)?;
+        assert!(verify_followup_rpms(&manifest(&valid[..2]), &expected, &sources).is_err());
+        let mut extra = valid.to_vec();
+        extra.push(("extra-1-1.noarch.rpm", b"extra"));
+        assert!(verify_followup_rpms(&manifest(&extra), &expected, &sources).is_err());
+        for (index, bytes) in [
+            (0, b"original".as_slice()),
+            (1, b"altered"),
+            (2, b"altered"),
         ] {
-            assert!(verify_followup_rpms(&manifest(names), &expected).is_err());
+            let mut invalid = valid;
+            invalid[index].1 = bytes;
+            let error = verify_followup_rpms(&manifest(&invalid), &expected, &sources)
+                .expect_err("original binary or modified passthrough RPM");
+            assert!(error.to_string().contains(invalid[index].0), "{error:#}");
         }
         Ok(())
     }

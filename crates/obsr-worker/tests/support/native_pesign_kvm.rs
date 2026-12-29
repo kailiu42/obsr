@@ -20,6 +20,7 @@ const BOOT_PACKAGE: &str = "kernel-obs-build";
 const NATIVE_INPUT: u64 = 4096;
 const NATIVE_OUTPUT: u64 = 128;
 const NATIVE_FILESYSTEM: u64 = 256;
+const NATIVE_LOG_LIMIT: u64 = 8 * MIB;
 const NATIVE_RESERVED: u64 = 512;
 const PESIGN_INTEGRATION_SHA256: &str =
     "70dd3f922ea1ccbda3384e25d0355860ffc46139e7034414de17f9dfeb2ce3ae";
@@ -49,6 +50,84 @@ const ORIGINAL_SOURCES: &[(&str, &[u8])] = &[
 const FINAL_RPMS: &[&str] = &[MAIN_RPM, PASS_RPM, SOURCE_RPM];
 const INTERMEDIATES: &[&str] = &[FOLLOWUP_SPEC, CHANGES, REQUEST];
 const DIAGNOSTICS: &[&str] = &["_buildenv", "_statistics", "logfile", "meta"];
+
+fn native_worker_settings(delegated_cgroup: Option<&Path>) -> WorkerSettings<'_> {
+    let boot_memory = (NATIVE_INPUT * MIB)
+        .min(PROJECT_BOOT_PAIR_MAX_BYTES + PROJECT_BOOT_OVERLAY_MAX_BYTES + 3)
+        + PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES;
+    WorkerSettings {
+        build_backend: format!(
+            "  logsizelimit: {NATIVE_LOG_LIMIT}
+  native_kvm:
+    input_mib: {NATIVE_INPUT}
+    output_mib: {NATIVE_OUTPUT}
+    filesystem_mib: {NATIVE_FILESYSTEM}
+    guest_reserved_mib: {NATIVE_RESERVED}
+    max_output_files: 16
+"
+        ),
+        disk_capacity: DISK + NATIVE_INPUT + NATIVE_OUTPUT + NATIVE_FILESYSTEM,
+        memory_capacity: MEMORY + NATIVE_RESERVED + VM_OVERHEAD + boot_memory.div_ceil(MIB),
+        cache_mib: NATIVE_INPUT,
+        delegated_cgroup,
+    }
+}
+
+pub(super) fn check_native_pesign_config() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = write_worker_config(
+        root.path(),
+        &Pki::new(),
+        "https://127.0.0.1:40001",
+        "https://127.0.0.1:40002",
+        "https://127.0.0.1:40003",
+        &native_worker_settings(None),
+    )?;
+    // Rollout control runs the daemon's config loader without probing KVM.
+    // A valid native-only config reaches the check for a rollout section.
+    let error = obsr_worker::control_rollout(&config, obsr_worker::RolloutCommand::Status)
+        .expect_err("native PESIGN worker has no rollout");
+    assert_eq!(error.to_string(), "no rollout configured");
+    Ok(())
+}
+
+pub(super) async fn check_native_input_capability() -> Result<()> {
+    let pki = Pki::new();
+    let storage = StoreServer::start(&pki, None).await;
+    let active_lease = LEASE + 1;
+    storage.require_input_capability(JOB, active_lease);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only(reqwest::Certificate::from_pem_bundle(pki.ca.as_bytes())?)
+        .timeout(DEADLINE)
+        .build()?;
+    let inputs = storage.inputs();
+    for (url, bytes) in [
+        (&inputs.sources[0].url, RECIPE),
+        (&inputs.binaries[0].url, BINARY),
+    ] {
+        for (job, lease) in [(JOB + 1, active_lease), (JOB, LEASE)] {
+            let response = client
+                .get(url.as_str())
+                .bearer_auth(capability(job, lease))
+                .send()
+                .await?;
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "{url} accepted job {job}, lease {lease}"
+            );
+        }
+        let response = client
+            .get(url.as_str())
+            .bearer_auth(capability(JOB, active_lease))
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(response.bytes().await?.as_ref(), bytes);
+    }
+    Ok(())
+}
 
 pub(super) async fn check_native_pesign() -> Result<()> {
     obsr_builder::kvm::check_host()?;
@@ -306,31 +385,14 @@ impl StageFixture {
         info.release = Some("1".into());
         info.followupfile = followup.then_some(FOLLOWUP_SPEC.parse()?);
         info.followupsteps = followup.then_some(1);
-        let native_backend = format!(
-            "  native_kvm:
-    input_mib: {NATIVE_INPUT}
-    output_mib: {NATIVE_OUTPUT}
-    filesystem_mib: {NATIVE_FILESYSTEM}
-    guest_reserved_mib: {NATIVE_RESERVED}
-    max_output_files: 16
-"
-        );
-        let boot_memory = (NATIVE_INPUT * MIB)
-            .min(PROJECT_BOOT_PAIR_MAX_BYTES + PROJECT_BOOT_OVERLAY_MAX_BYTES + 3)
-            + PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES;
         let mut worker = start_worker(
             ReplayInputs { sources, binaries },
-            WorkerSettings {
-                build_backend: &native_backend,
-                disk_capacity: DISK + NATIVE_INPUT + NATIVE_OUTPUT + NATIVE_FILESYSTEM,
-                memory_capacity: MEMORY + NATIVE_RESERVED + VM_OVERHEAD + boot_memory.div_ceil(MIB),
-                cache_mib: NATIVE_INPUT,
-                delegated_cgroup: Some(delegated_cgroup),
-            },
+            native_worker_settings(Some(delegated_cgroup)),
         )
         .await?;
         worker.gateway.project_certificate(pem.to_vec());
         worker.storage.require_lease(lease);
+        worker.storage.require_input_capability(JOB, lease);
         let mut session = tokio::select! {
             session = worker.gateway.accept_within(Duration::from_secs(75)) => {
                 session.with_context(|| format!("{label}: no worker session: {}", worker.output()))?

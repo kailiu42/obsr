@@ -19,6 +19,7 @@ mod proofs;
 pub(crate) mod tests;
 
 pub use limits::{Budget, checked_chunk_end, checked_span};
+pub(crate) use manifest::optional_empty_pesign_handoff;
 pub use manifest::{validate_manifest, validate_output_name};
 pub use session::{SessionError, SessionState, StartDisposition};
 #[cfg(target_os = "linux")]

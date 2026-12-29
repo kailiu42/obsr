@@ -131,6 +131,7 @@ struct StorageState {
     patches: VecDeque<PatchFault>,
     seen: Vec<Seen>,
     required_lease: Option<u64>,
+    required_input_capability: Option<(u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -279,6 +280,15 @@ impl StoreServer {
         self.state.0.lock().expect("storage state").required_lease = Some(lease);
     }
 
+    #[allow(dead_code, reason = "only the native PESIGN target opts in")]
+    pub(crate) fn require_input_capability(&self, job: u64, lease: u64) {
+        self.state
+            .0
+            .lock()
+            .expect("storage state")
+            .required_input_capability = Some((job, lease));
+    }
+
     pub(crate) fn take_seen(&self) -> Vec<Seen> {
         std::mem::take(&mut self.state.0.lock().expect("storage state").seen)
     }
@@ -343,11 +353,17 @@ fn capability(headers: &HeaderMap) -> Option<(u64, u64)> {
 }
 
 async fn download(State(store): State<Storage>, request: Request) -> Response {
-    let Some((_, lease)) = capability(request.headers()) else {
+    let Some(capability @ (_, lease)) = capability(request.headers()) else {
         return unauthorized();
     };
     let (download, corrupt, gate, fault) = {
         let mut store = store.0.lock().expect("storage state");
+        if store
+            .required_input_capability
+            .is_some_and(|expected| expected != capability)
+        {
+            return unauthorized();
+        }
         let Some(download) = store.downloads.get(request.uri().path()).cloned() else {
             return StatusCode::NOT_FOUND.into_response();
         };
