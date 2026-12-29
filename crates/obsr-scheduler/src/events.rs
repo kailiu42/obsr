@@ -596,7 +596,7 @@ async fn apply(
                 return completed_jobtime(tx, created_at, event).await;
             }
         }
-        Event::BuildCancelledV1(event) if event.arch == epoch.arch => {
+        Event::BuildCancelledV1(event) => {
             if let Some(source) = source_target(
                 tx,
                 state,
@@ -607,14 +607,24 @@ async fn apply(
             )
             .await?
             {
-                let completion = Completion::Failed(JobAttempt {
-                    id: event.job_id,
-                    attempt: event.attempt,
-                });
-                if ledger::settle(tx, &source, completion).await? == CompletionStatus::Untracked {
-                    wake_aggregates(tx, epoch, queue, dirty, &source, &event.package).await?;
-                    queue.push(source.repository_id, Priority::Med);
+                let owns_source = source.arch == epoch.arch;
+                let is_public = if owns_source {
+                    let completion = Completion::Failed(JobAttempt {
+                        id: event.job_id,
+                        attempt: event.attempt,
+                    });
+                    ledger::settle(tx, &source, completion).await? == CompletionStatus::Untracked
                 } else {
+                    // Only the source scheduler may settle its ledger. A missing job
+                    // does not prove the notification was about a public input.
+                    ledger::package_job_visibility(tx, &source, event.job_id).await? == Some(false)
+                };
+                if is_public {
+                    wake_aggregates(tx, epoch, queue, dirty, &source, &event.package).await?;
+                    if owns_source {
+                        queue.push(source.repository_id, Priority::Med);
+                    }
+                } else if owns_source {
                     wake_scc_target(state, queue, dirty, source.repository_id);
                 }
             }
@@ -1107,6 +1117,7 @@ async fn abort_running_attempt(
 
 #[cfg(test)]
 mod tests {
+    mod aggregate_cancellation;
     mod check_meta;
 
     use std::collections::{BTreeMap, BTreeSet};
@@ -1662,19 +1673,17 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn completion_wakes_an_exact_aggregate_dependent_on_another_architecture() -> Result<()> {
+    async fn cross_arch_aggregate(
+        tx: &mut PgTransaction<'_>,
+        fixture: &Fixture,
+    ) -> Result<(i64, Target)> {
         use obsr_db::build::aggregate::{
             AggregateInput, AggregateOptions, AggregateSelector, PgAggregateInputs,
         };
 
-        let test = TestDb::start().await;
-        let fixture = Fixture::new(test.db()).await;
-        let pool = test.db().pool();
-        let mut tx = pool.begin().await?;
         let project: i64 = sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
             .bind(fixture.target.repository_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         let upstream = Target {
             repository_id: sqlx::query_scalar(
@@ -1683,19 +1692,18 @@ mod tests {
                  )
                  INSERT INTO repository_architectures (repository_id, arch, position)
                  SELECT id, 'aarch64', 0 FROM repo RETURNING repository_id",
-            ).bind(project).fetch_one(&mut *tx).await?,
+            )
+            .bind(project)
+            .fetch_one(&mut **tx)
+            .await?,
             arch: "aarch64".parse()?,
         };
-        let package = PgPackages
-            .create(&mut tx, project, &"bundle".parse()?)
-            .await?;
+        let package = PgPackages.create(tx, project, &"bundle".parse()?).await?;
         let source = SRCMD5.parse()?;
-        PgSources
-            .put_tree(&mut tx, package.id, &source, &[])
-            .await?;
+        PgSources.put_tree(tx, package.id, &source, &[]).await?;
         let revision = PgSources
             .insert_revision(
-                &mut tx,
+                tx,
                 package.id,
                 NewRevision {
                     rev: Rev::new(1),
@@ -1711,18 +1719,28 @@ mod tests {
             .await?;
         PgAggregateInputs
             .replace(
-                &mut tx,
+                tx,
                 &fixture.epoch,
                 revision.id,
                 &fixture.target,
                 &[AggregateInput {
-                    source: upstream,
+                    source: upstream.clone(),
                     selector: AggregateSelector::Package("provider:tools".parse()?),
                     binaries: Vec::new(),
                     options: AggregateOptions::default(),
                 }],
             )
             .await?;
+        Ok((project, upstream))
+    }
+
+    #[tokio::test]
+    async fn completion_wakes_an_exact_aggregate_dependent_on_another_architecture() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let mut tx = pool.begin().await?;
+        cross_arch_aggregate(&mut tx, &fixture).await?;
         PgPrpaState
             .store_if_changed(
                 &mut tx,
