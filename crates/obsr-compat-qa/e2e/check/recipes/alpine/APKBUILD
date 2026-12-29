@@ -1,0 +1,24 @@
+pkgname=obsr-check-probe
+pkgver=1.0
+pkgrel=1
+pkgdesc="OBSR recipe check acceptance probe"
+url="https://github.com/kailiu42/obsr"
+arch="noarch"
+license="MIT"
+options="@OPTIONS@"
+source="obsr-check-probe run-check"
+builddir="$srcdir"
+
+build() {
+    sh "$startdir/obsr-check-probe"
+}
+
+# BEGIN CHECK
+check() {
+    sh "$startdir/run-check" "$startdir/obsr-check-probe"
+}
+# END CHECK
+
+package() {
+    install -Dm755 "$startdir/obsr-check-probe" "$pkgdir/usr/bin/obsr-check-probe"
+}

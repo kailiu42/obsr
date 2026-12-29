@@ -1,0 +1,12 @@
+Source: obsr-check-probe
+Section: misc
+Priority: optional
+Maintainer: OBSR Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Build-Depends: dpkg-dev
+Rules-Requires-Root: no
+
+Package: obsr-check-probe
+Architecture: any
+Description: OBSR recipe check acceptance probe
+ A check-policy probe with an executable payload.

@@ -1,0 +1,41 @@
+# id target project-rules package-rules project-result package-result
+# z/x = zeta/x86_64; a/y = alpha/aarch64; scope g=global r=zeta a=x86_64 t=exact
+# Codes e=enable d=disable, rules comma-separated, - empty, owner p=project k=package n=default
+# Defensive tie-break expectations outside admissible persisted inputs:
+# project eg,dg -> pdg; project dg,eg -> pdg
+# package eg,dg -> kdg; package dg,eg -> kdg
+# Live duplicate-replacement cases separately require atomic rejection in both orders.
+default z/x - - neg neg
+project-global-enable z/x eg - peg peg
+project-global-disable z/x dg - pdg pdg
+project-repo-enable z/x er - per per
+project-repo-disable z/x dr - pdr pdr
+project-arch-enable z/x ea - pea pea
+project-arch-disable z/x da - pda pda
+project-exact-enable z/x et - pet pet
+project-exact-disable z/x dt - pdt pdt
+package-global-enable z/x dt eg pdt keg
+package-global-disable z/x et dg pet kdg
+package-repo-enable z/x dt er pdt ker
+package-repo-disable z/x et dr pet kdr
+package-arch-enable z/x dt ea pdt kea
+package-arch-disable z/x et da pet kda
+package-exact-enable z/x dt et pdt ket
+package-exact-disable z/x et dt pet kdt
+project-repo-over-arch z/x da,er,dg - per per
+project-repo-over-arch-reverse z/x dg,er,da - per per
+project-exact-over-repo z/x da,er,dg,dt - pdt pdt
+project-exact-over-repo-reverse z/x dt,dg,er,da - pdt pdt
+package-repo-over-arch z/x dt ea,dr,eg pdt kdr
+package-repo-over-arch-reverse z/x dt eg,dr,ea pdt kdr
+package-exact-over-repo z/x dt ea,dr,eg,et pdt ket
+package-exact-over-repo-reverse z/x dt et,eg,dr,ea pdt ket
+project-arch-over-global z/x eg,da - pda pda
+package-arch-over-global z/x et eg,da pet kda
+one-repo-miss a/y dr et neg neg
+one-arch-miss a/y da dt neg neg
+one-exact-miss a/y dt dr,da neg neg
+package-miss-project-fallback a/y dg dt pdg pdg
+package-remove-project-fallback z/x dt - pdt pdt
+maintenance-config-default z/x - - neg neg
+maintenance-config-explicit z/x dg - pdg pdg

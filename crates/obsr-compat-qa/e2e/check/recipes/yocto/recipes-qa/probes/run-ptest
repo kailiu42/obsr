@@ -1,0 +1,2 @@
+#!/bin/sh
+echo "PASS: obsr-check-a ptest payload"
