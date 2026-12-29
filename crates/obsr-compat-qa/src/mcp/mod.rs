@@ -39,6 +39,14 @@ pub(crate) enum Command {
         #[arg(long)]
         phase: Stage,
     },
+    /// Select the owned native fixture pool for an osc comparison project.
+    FixturePolicy {
+        project: String,
+        #[arg(long)]
+        debian: bool,
+    },
+    /// Mint the disposable API setup credential for a pipe, never a terminal.
+    FixtureAdminToken,
     /// Compare the business operations without running unrelated build or fault phases.
     Compare {
         #[arg(long)]
@@ -79,6 +87,7 @@ pub(crate) enum NativeStage {
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum Stage {
     Both,
+    Debian,
     Readonly,
     Dev,
     Faults,
@@ -95,6 +104,45 @@ pub(crate) async fn execute(command: Command, root: &Path, report: &Path) -> Res
     match command {
         Command::Inventory => inventory::run(workspace, &report.join("inventory-diff.json")),
         Command::Run { phase } => run(phase, workspace, report).await,
+        Command::FixturePolicy { project, debian } => {
+            let fixture = required("OBSR_MCP_PROJECT")?;
+            let (suffix, isolation, pool) = if debian {
+                ("deb", "any", "qa-pod-worker")
+            } else {
+                ("rpm", "kvm", "qa-kvm")
+            };
+            ensure!(
+                fixture.strip_prefix("obsr-mcp-").is_some_and(|suffix| {
+                    suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) && project == format!("{fixture}:rust-{suffix}"),
+                "refusing to change a project outside this fixture"
+            );
+            let ca = std::env::var_os("OBSR_MCP_CA").map(PathBuf::from);
+            let client = Client::new(&required("OBSR_MCP_URL")?, ca.as_deref())?;
+            let admin = Authority::from_env()?
+                .human(Role::Admin, Audience::ReadWrite)
+                .await?;
+            lifecycle::project_worker(
+                &lifecycle::Tools::new(&client, admin.token(), "/"),
+                &project,
+                isolation,
+                pool,
+            )
+            .await
+        }
+        Command::FixtureAdminToken => {
+            use std::os::unix::fs::FileTypeExt as _;
+
+            ensure!(
+                std::fs::metadata("/dev/stdout")?.file_type().is_fifo(),
+                "fixture token must be consumed through a pipe"
+            );
+            let admin = Authority::from_env()?
+                .human(Role::Admin, Audience::Api)
+                .await?;
+            println!("{}", admin.token());
+            Ok(())
+        }
         Command::GatewayHost => {
             let ca = std::env::var_os("OBSR_MCP_CA").map(PathBuf::from);
             let client = Client::new(&required("OBSR_MCP_URL")?, ca.as_deref())?;
@@ -182,6 +230,11 @@ async fn run(stage: Stage, root: &Path, evidence: &Path) -> Result<()> {
             let authority = Authority::from_env()?;
             match stage {
                 Stage::Both => both(&client, &authority, root, evidence).await,
+                Stage::Debian => {
+                    let mut phase = report::Phase::new("debian".to_owned());
+                    artifact_lifecycle(&client, &authority, evidence, &mut phase, true).await?;
+                    phase.finish(evidence)
+                }
                 Stage::Readonly => {
                     let mut phase = report::Phase::new("readonly".to_owned());
                     let admin = authority.human(Role::Admin, Audience::ReadOnly).await?;
@@ -494,19 +547,7 @@ async fn both(client: &Client, auth: &Authority, root: &Path, evidence: &Path) -
         "differential",
         differential::run(client, auth, &project, evidence, false).await,
     );
-    let builder = auth.human(Role::Admin, Audience::ReadWrite).await?;
-    let mut artifact_checks = lifecycle::ArtifactChecks {
-        authority: auth,
-        report: evidence,
-        results: Vec::new(),
-    };
-    phase.observe(
-        "rpm-deb-lifecycle",
-        lifecycle::run(client, builder.token(), &project, &mut artifact_checks).await,
-    );
-    for (case, result) in artifact_checks.results {
-        phase.observe(case, result);
-    }
+    artifact_lifecycle(client, auth, evidence, &mut phase, false).await?;
     phase.observe(
         "trace-capture",
         about.and_then(|trace| write_egress("both", trace, evidence)),
@@ -521,6 +562,41 @@ async fn both(client: &Client, auth: &Authority, root: &Path, evidence: &Path) -
         protocol::diagnostic_quota(client, admin_ro.token()).await,
     );
     phase.finish(evidence)
+}
+
+async fn artifact_lifecycle(
+    client: &Client,
+    auth: &Authority,
+    evidence: &Path,
+    phase: &mut report::Phase,
+    debian: bool,
+) -> Result<()> {
+    let project = required("OBSR_MCP_PROJECT")?;
+    let builder = auth.human(Role::Admin, Audience::ReadWrite).await?;
+    let mut artifact_checks = lifecycle::ArtifactChecks {
+        authority: auth,
+        report: evidence,
+        results: Vec::new(),
+    };
+    phase.observe(
+        if debian {
+            "debian-lifecycle"
+        } else {
+            "rpm-lifecycle"
+        },
+        lifecycle::run(
+            client,
+            builder.token(),
+            &project,
+            &mut artifact_checks,
+            debian,
+        )
+        .await,
+    );
+    for (case, result) in artifact_checks.results {
+        phase.observe(case, result);
+    }
+    Ok(())
 }
 
 fn private_file(name: &str) -> Result<PathBuf> {

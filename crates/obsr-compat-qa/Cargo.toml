@@ -34,9 +34,12 @@ uuid = { workspace = true, features = ["serde"] }
 axum.workspace = true
 flate2.workspace = true
 prost.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 tar.workspace = true
 time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true, features = ["fs", "sync"] }
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
 tonic = { workspace = true, features = ["transport"] }
 tonic-prost.workspace = true

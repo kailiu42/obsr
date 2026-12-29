@@ -28,45 +28,66 @@ h() { helm --kube-context kind-obsr-dev "$@"; }
 qa() { cargo run -p obsr-compat-qa --locked -- --report-dir "$report" "$@"; }
 
 usage() {
-    printf 'Usage: %s {all|routes|keycloak|diagnostics|dev|compare|controls|request-lifecycle} [--skip-build]\n' "$0"
+    printf 'Usage: %s {all|debian|routes|keycloak|diagnostics|dev|compare|controls|request-lifecycle} [--skip-build]\n' "$0"
     printf 'Requires an unused obsr-dev cluster name and checkout Kind state.\n'
     printf 'On the host, map api/build/id/mcp/storage/download/worker.%s to 127.0.0.1.\n' "$domain"
     printf 'Install kind, kubectl and Helm as described in deploy/kind/README.md.\n'
     printf 'Options: OBSR_DEV_DOMAIN, OBSR_MCP_REPORT_DIR, OBSR_MCP_OSC,\n'
     printf '         KIND_EXPERIMENTAL_PROVIDER. --skip-build reuses OBSR images tagged smoke.\n'
+    printf 'all/debian: OBSR_MCP_NATIVE_ENV is a trusted env file for a separate disposable MCP/userns Pod deployment.\n'
+    printf 'It exports OBSR_MCP_{URL,API_URL,BFF_URL,ISSUER,DOWNLOAD_URL,CA,NATIVE_KUBECONFIG} and fixture admin/Alice passwords.\n'
+    printf 'Use local HTTPS endpoints resolvable by curl and osc; Native config is read-only except fixture projects.\n'
 }
 
 case ${1:-} in
-    all|routes|keycloak|diagnostics|dev|compare|controls|request-lifecycle)
+    all|debian|routes|keycloak|diagnostics|dev|compare|controls|request-lifecycle)
         [[ $# == 1 || ( $# == 2 && $2 == --skip-build ) ]] || die 'only --skip-build is supported' ;;
     -h|--help) usage; exit ;;
     *) usage >&2; exit 2 ;;
 esac
 
 mode=$1
-tools=(cargo curl flock getent helm jq kind kubectl openssl "$engine")
-if [[ $mode == all ]]; then tools+=(cpio gpg rpmkeys timeout xmllint xz); fi
+tools=(cargo curl jq kubectl openssl "$engine")
+if [[ $mode != debian ]]; then tools+=(flock getent helm kind); fi
+if [[ $mode == all || $mode == debian ]]; then
+    [[ -n ${OBSR_MCP_NATIVE_ENV:-} && -f $OBSR_MCP_NATIVE_ENV ]] ||
+        die 'set OBSR_MCP_NATIVE_ENV to the env file for an authorized disposable native userns deployment'
+    native_env=$(realpath -- "$OBSR_MCP_NATIVE_ENV")
+    tools+=(cpio gpg timeout xmllint xz)
+fi
+if [[ $mode == all ]]; then tools+=(rpmkeys); fi
 if [[ $mode == diagnostics || $mode == controls ]]; then tools+=(cpio rpmkeys); fi
+case $mode in
+    all|diagnostics|controls)
+        [[ ${OBSR_E2E_KVM_BOOT_RPM:-} == /* && -s $OBSR_E2E_KVM_BOOT_RPM &&
+           ${OBSR_E2E_KVM_BOOT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
+            die 'native KVM builds require OBSR_E2E_KVM_BOOT_RPM and OBSR_E2E_KVM_BOOT_SHA256'
+        expect_kvm=1
+        ;;
+    *) expect_kvm=0 ;;
+esac
 for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || die "install $tool and add it to PATH"
 done
-for prefix in api build id mcp storage download worker; do
-    getent ahostsv4 "$prefix.$domain" | awk '$1 != "127.0.0.1" { exit 1 }' ||
-        die "$prefix.$domain must resolve only to 127.0.0.1 on the host"
-done
 if [[ $engine == podman ]]; then registry=localhost; else registry=; fi
 mkdir -p -- "$work"
-exec {lock}>"$work/cluster.lock"
-flock --nonblock "$lock" || die "another MCP run holds this checkout's cluster lock"
-clusters=$(kind get clusters)
-if [[ -e $state ]] || grep -Fxq obsr-dev <<<"$clusters"; then
-    die 'refusing to reuse an existing obsr-dev cluster or Kind state'
+if [[ $mode != debian ]]; then
+    for prefix in api build id mcp storage download worker; do
+        getent ahostsv4 "$prefix.$domain" | awk '$1 != "127.0.0.1" { exit 1 }' ||
+            die "$prefix.$domain must resolve only to 127.0.0.1 on the host"
+    done
+    exec {lock}>"$work/cluster.lock"
+    flock --nonblock "$lock" || die "another MCP run holds this checkout's cluster lock"
+    clusters=$(kind get clusters)
+    if [[ -e $state ]] || grep -Fxq obsr-dev <<<"$clusters"; then
+        die 'refusing to reuse an existing obsr-dev cluster or Kind state'
+    fi
 fi
 mkdir -p -- "$report"
 report=$(cd -- "$report" && pwd)
 [[ -z $(find "$report" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
     die "report directory is not empty: $report"
-if [[ $mode == all || $mode == compare || $mode == controls ]]; then
+if [[ $mode == all || $mode == debian || $mode == compare || $mode == controls ]]; then
     osc_target=${CARGO_TARGET_DIR:-target}
     export OBSR_MCP_OSC=${OBSR_MCP_OSC:-$osc_target/debug/osc}
     if [[ $OBSR_MCP_OSC == "$osc_target/debug/osc" ]]; then
@@ -165,9 +186,14 @@ scrub() {
         -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----.*-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED]'
         -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED]'
     )
-    while IFS='=' read -r _ secret; do
-        [[ $secret =~ ^[0-9a-f]+$ ]] && patterns+=(-e "s/$secret/[REDACTED]/g")
-    done <"$state/credentials.env"
+    if [[ -f $state/credentials.env && $mode != debian ]]; then
+        while IFS='=' read -r _ secret; do
+            [[ $secret =~ ^[0-9a-f]+$ ]] && patterns+=(-e "s/$secret/[REDACTED]/g")
+        done <"$state/credentials.env"
+    fi
+    if [[ ${native_lane:-0} == 1 ]]; then
+        patterns+=(-e "s/$OBSR_ADMIN_PASSWORD/[REDACTED]/g" -e "s/$OBSR_ALICE_PASSWORD/[REDACTED]/g")
+    fi
     sed -E "${patterns[@]}"
 }
 
@@ -739,22 +765,29 @@ ingress_and_disabled() {
 }
 
 verify_artifacts() {
-    local name leap debian dir=$private/install
+    local format=$1 name leap debian dir=$private/install
+    local -a files
     mkdir -p "$dir"
-    for name in hello.rpm pubkey.asc repomd.xml repomd.xml.asc repomd.xml.key \
-        obsr-support.deb deb-pubkey.asc deb-Release deb-Release.gpg deb-Packages; do
+    case $format in
+        rpm) files=(hello.rpm pubkey.asc repomd.xml repomd.xml.asc repomd.xml.key) ;;
+        deb) files=(obsr-support.deb deb-pubkey.asc deb-Release deb-Release.gpg deb-Packages) ;;
+    esac
+    for name in "${files[@]}"; do
         cp "$OBSR_MCP_ARTIFACT_DIR/$name" "$dir/" || return
     done
-    leap=$(sed -n 's/^leap = "\(.*\)"$/\1/p' "$here/images.toml")
-    debian=$(sed -n 's/^debian = "\(.*\)"$/\1/p' "$here/images.toml")
-    "$engine" run --rm --network none -v "$dir:/input:ro" \
-        -v "$here/container/verify-signature.sh:/verify.sh:ro" "$leap" sh -ec '
+    if [[ $format == rpm ]]; then
+        leap=$(sed -n 's/^leap = "\(.*\)"$/\1/p' "$here/images.toml")
+        "$engine" run --rm --network none -v "$dir:/input:ro" \
+            -v "$here/container/verify-signature.sh:/verify.sh:ro" "$leap" sh -ec '
             sh /verify.sh rpm
             sh /verify.sh repomd
             rpm --import /input/pubkey.asc
             rpm -i /input/hello.rpm
             test "$(obsr-e2e-hello)" = "Hello from OBSR 1.0"
-        ' || return
+        '
+        return
+    fi
+    debian=$(sed -n 's/^debian = "\(.*\)"$/\1/p' "$here/images.toml")
     "$engine" run --rm -i -v "$dir:/input:ro" "$debian" sh -eu <<'VERIFY'
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 apt-get -o APT::Update::Error-Mode=any update -qq
@@ -819,7 +852,7 @@ rust_osc_build() (
         "$OBSR_MCP_API_URL" "$OBSR_MCP_API_URL" "$OBSR_MCP_CA" >"$dir/oscrc" || return
 
     osc_login() {
-        osc_token=$(bash "$here/env.sh" admin-login "$OBSR_MCP_API_URL")
+        osc_token=$(fixture_admin_login)
     }
     osc_command() {
         local operation=$1 rc=0
@@ -869,7 +902,10 @@ rust_osc_build() (
     trap 'exit 143' TERM
     osc_command create-project meta prj "$project" -F "$dir/project.xml" >/dev/null || return
     osc_command set-project-config meta prjconf "$project" -F "$conf" >/dev/null || return
-    bash "$here/env.sh" allow-containers "$OBSR_MCP_API_URL" "$project" || return
+    case $format in
+        rpm) qa mcp fixture-policy "$project" || return ;;
+        deb) qa mcp fixture-policy "$project" --debian || return ;;
+    esac
     osc_command create-package meta pkg "$project" "$package" -F "$dir/package.xml" >/dev/null || return
     osc_command checkout co "$project" "$package" >/dev/null || return
     cd "$dir/$project/$package" || return
@@ -917,8 +953,64 @@ rust_osc_build() (
     cat "$dir/binaries.txt"
 )
 
+fixture_admin_login() {
+    if [[ ${native_lane:-0} == 1 ]]; then
+        qa mcp fixture-admin-token
+    else
+        bash "$here/env.sh" admin-login "$OBSR_MCP_API_URL"
+    fi
+}
+
+debian_lane() (
+    local native_lane=1 key leak=$leak
+    unset OBSR_MCP_URL OBSR_MCP_API_URL OBSR_MCP_BFF_URL OBSR_MCP_ISSUER OBSR_MCP_DOWNLOAD_URL \
+        OBSR_MCP_CA OBSR_MCP_RESOLVE OBSR_MCP_NATIVE_KUBECONFIG OBSR_MCP_NATIVE_WORKER_ID \
+        OBSR_ADMIN_PASSWORD OBSR_ALICE_PASSWORD
+    # Explicit opt-in to an operator-provided, disposable QA environment.
+    # shellcheck source=/dev/null
+    source "$native_env" || exit
+    for key in OBSR_MCP_URL OBSR_MCP_API_URL OBSR_MCP_BFF_URL OBSR_MCP_ISSUER OBSR_MCP_DOWNLOAD_URL; do
+        [[ ${!key:-} == https://* && ${!key} != *".$domain:8443"* ]] ||
+            die "$key must be the separate disposable HTTPS endpoint"
+    done
+    [[ -s ${OBSR_MCP_CA:-} && -s ${OBSR_MCP_NATIVE_KUBECONFIG:-} &&
+       ${OBSR_ADMIN_PASSWORD:-} =~ ^[a-f0-9]{32,}$ && ${OBSR_ALICE_PASSWORD:-} =~ ^[a-f0-9]{32,}$ ]] ||
+        die 'native MCP lane requires the disposable CA, kubeconfig and fixture credentials'
+    leak+="|$OBSR_ADMIN_PASSWORD|$OBSR_ALICE_PASSWORD"
+    # Check directly written Rust evidence while lane credentials are in scope.
+    trap 'rc=$?; trap - EXIT; quarantine_report || rc=1; exit "$rc"' EXIT
+    local -a native=(kubectl --kubeconfig "$OBSR_MCP_NATIVE_KUBECONFIG" -n obsr)
+    OBSR_MCP_NATIVE_WORKER_ID=$(
+        "${native[@]}" get cm obsr-pod-worker -o json |
+            jq -er '[.data[]
+                | select(test("(?m)^  pool: \"?qa-pod-worker\"?$"))
+                | select(test("(?m)^    runtime: \"?obsr-scratch-userns\"?$"))
+                | capture("(?m)^worker:\\n(?:  [^\\n]*\\n)*?  id: \"?(?<id>[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\"?$")
+                | .id] | select(length == 1) | .[0]'
+    ) || die 'cannot identify a native userns controller in qa-pod-worker'
+    export OBSR_MCP_NATIVE_WORKER_ID
+    jq -n --arg worker "$OBSR_MCP_NATIVE_WORKER_ID" \
+        '{worker: $worker, runtime: "obsr-scratch-userns", pool: "qa-pod-worker"}' \
+        >"$report/native-debian-userns.json" || exit
+    "${native[@]}" rollout status deployment/obsr-pod-worker --timeout=120s || exit
+    qa e2e prepare-debian-base --cache "$work/cache" || exit
+    fixture_admin_login |
+        qa e2e seed-debian-base --api "$OBSR_MCP_API_URL" --ca "$OBSR_MCP_CA" \
+            --cache "$work/cache" --admin-token-stdin || exit
+    bash "$here/fixtures/debian/recipes/prepare.sh" "$OBSR_MCP_DEB_SOURCES" || exit
+    capture "$report/logs/debian.log" qa mcp run --phase debian || exit
+    capture "$report/logs/native-install-deb.log" verify_artifacts deb || exit
+    capture "$report/logs/osc-rust-deb.log" rust_osc_build deb
+)
+
+if [[ $mode == debian ]]; then
+    debian_lane
+    printf 'MCP native Debian evidence: %s\n' "$report"
+    exit
+fi
+
 stage 'Start an owned Kind cluster'
-bash "$here/env.sh" up
+OBSR_E2E_EXPECT_KVM=$expect_kvm bash "$here/env.sh" up
 # shellcheck source=/dev/null
 source "$state/credentials.env"
 export OBSR_ADMIN_PASSWORD OBSR_ALICE_PASSWORD OBSR_BOB_PASSWORD
@@ -998,7 +1090,8 @@ printf '%s' "$OBSR_CI_SECRET" |
         --data-urlencode 'client_secret@-' "$OBSR_MCP_ISSUER/protocol/openid-connect/token" |
     jq -er '.access_token | strings' | enroll_api_user obsr-e2e
 "$kind_script" deploy-worker --set-string "global.image.registry=$registry" \
-    --set-string "worker.image.tag=$tag" --set-string worker.image.pullPolicy=Never
+    --set-string "worker.image.tag=$tag" --set-string worker.image.pullPolicy=Never \
+    --set-string worker.config.worker.pool=qa-kvm
 k -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
 
 stage 'Seed the locked build roots'
@@ -1010,8 +1103,8 @@ bash "$here/env.sh" admin-login "$OBSR_MCP_API_URL" |
 if [[ $mode == controls || $mode == all ]]; then
     principal_evidence
     h -n obsr-workers get values obsr --all -o json |
-        jq -e '.worker.config.build.vm_type == "podman"' >/dev/null ||
-        die 'SysRq dispatch checks require the stock Podman worker'
+        jq -e '.worker.config.build.vm_type == "kvm" and .worker.config.worker.pool == "qa-kvm"' >/dev/null ||
+        die 'SysRq dispatch checks require the owned native KVM worker pool'
     export OBSR_MCP_SYSRQ_DISPATCH=1
     request_lifecycle
 fi
@@ -1034,11 +1127,6 @@ if [[ $mode == controls ]]; then
     printf 'MCP build control and Gateway Host evidence: %s\n' "$report"
     exit "$failed"
 fi
-qa e2e prepare-debian-base --cache "$cache"
-bash "$here/env.sh" admin-login "$OBSR_MCP_API_URL" |
-    qa e2e seed-debian-base --api "$OBSR_MCP_API_URL" --ca "$OBSR_MCP_CA" --cache "$cache" --admin-token-stdin
-bash "$here/fixtures/debian/recipes/prepare.sh" "$OBSR_MCP_DEB_SOURCES"
-
 OBSR_MCP_BOTH_STAGE=prepare run_phase both both-prepare
 expiry_deadline=
 # Both expiry handles must be older than the longest configured lifetime
@@ -1046,23 +1134,22 @@ expiry_deadline=
 if [[ $phase_ok == true ]]; then expiry_deadline=$((SECONDS + 1801)); fi
 run_phase both
 verify_egress both
-if capture "$report/logs/native-install.log" verify_artifacts; then
+rpm_install=false
+rpm_build=failed
+deb_build=failed
+if capture "$report/logs/native-install.log" verify_artifacts rpm; then
+    rpm_install=true
+else
+    failed=1
+fi
+if capture "$report/logs/osc-rust-rpm.log" rust_osc_build rpm; then rpm_build=passed; else failed=1; fi
+if debian_lane; then deb_build=passed; else failed=1; fi
+if [[ $rpm_install == true && $deb_build == passed ]]; then
     printf 'true\n' >"$report/native-install.json"
 else
     printf 'false\n' >"$report/native-install.json"
-    failed=1
 fi
-
-declare -A osc_build_status
-for format in rpm deb; do
-    if capture "$report/logs/osc-rust-$format.log" rust_osc_build "$format"; then
-        osc_build_status[$format]=passed
-    else
-        osc_build_status[$format]=failed
-        failed=1
-    fi
-done
-printf '{"rpm":"%s","deb":"%s"}\n' "${osc_build_status[rpm]}" "${osc_build_status[deb]}" >"$report/rust-osc-build.json"
+printf '{"rpm":"%s","deb":"%s"}\n' "$rpm_build" "$deb_build" >"$report/rust-osc-build.json"
 
 deploy_phase readonly --set mcp.endpoints=readonly
 run_phase readonly

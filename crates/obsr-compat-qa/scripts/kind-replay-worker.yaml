@@ -9,3 +9,6 @@ worker:
   config:
     worker:
       slots: 1
+      pool: qa-kvm
+    build:
+      vm_type: kvm

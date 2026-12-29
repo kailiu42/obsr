@@ -22,11 +22,18 @@ script=$(cat <<'INSTALL'
 format=$1 filename=$2 version=$3 arch=$4
 cd "$(mktemp -d)"
 cat >"$filename"
+require_absent() {
+    if "$@" >/dev/null 2>&1; then
+        echo 'test package was already present in the install root' >&2
+        exit 1
+    fi
+}
 case "$format" in
     rpm)
         rpm --version
         name=patch
         binary=/usr/bin/patch
+        require_absent rpm -q "$name"
         query="%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}"
         test "$(rpm -qp --qf "$query" "./$filename")" = "$name|$version|$arch"
         rpm -qp --requires "./$filename"
@@ -38,6 +45,7 @@ case "$format" in
     deb)
         dpkg --version
         binary=/usr/bin/patch
+        require_absent dpkg-query -W patch
         dpkg-deb --info "./$filename"
         dpkg-deb --contents "./$filename"
         test "$(dpkg-deb -f "./$filename" Package)" = patch
@@ -49,6 +57,7 @@ case "$format" in
     arch)
         pacman --version
         binary=/usr/bin/which
+        require_absent pacman -Q which
         metadata=$(LC_ALL=C pacman -Qip "./$filename")
         printf "%s\n" "$metadata"
         test "$(pacman -Qp "./$filename")" = "which $version"
@@ -59,6 +68,7 @@ case "$format" in
     apk)
         apk --version
         binary=/usr/bin/patch
+        require_absent apk info --installed patch
         apk --no-network --repositories-file /dev/null --allow-untrusted index -o index.tar.gz "./$filename"
         index=$(tar -xOzf index.tar.gz APKINDEX)
         printf "%s\n" "$index"

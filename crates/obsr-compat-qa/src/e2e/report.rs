@@ -72,7 +72,12 @@ impl Report {
     pub(super) fn write(&self, dir: &Path, scenario: super::Scenario) -> Result<()> {
         fs::write(dir.join("report.json"), serde_json::to_vec_pretty(self)?)?;
         let platform = match scenario {
-            super::Scenario::PodWorker | super::Scenario::PodWorkerLifecycle => "K3s",
+            super::Scenario::Arch
+            | super::Scenario::Debian
+            | super::Scenario::Alpine
+            | super::Scenario::PodWorker
+            | super::Scenario::PodWorkerLifecycle
+            | super::Scenario::PodWorkerVm => "K3s",
             _ => "kind",
         };
         let mut md = format!(

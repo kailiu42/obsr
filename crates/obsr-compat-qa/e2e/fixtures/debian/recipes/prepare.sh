@@ -38,6 +38,9 @@ native_source() {
     local bytes sha1 sha256 md5
     source_tree "$package" "$version" "$work/$tree"
     case "$package" in
+        obsr-app)
+            install -m644 "$recipes/$package/main.c" "$work/$tree/main.c"
+            ;;
         obsr-lib)
             install -m644 "$recipes/$package/obsr.c" "$work/$tree/obsr.c"
             sed "s/@GENERATION@/$generation/" "$recipes/$package/obsr.h" > "$work/$tree/obsr.h"
@@ -57,7 +60,7 @@ native_source() {
     {
         printf 'Format: 3.0 (native)\nSource: %s\nBinary: %s\nArchitecture: %s\nVersion: %s\n' \
             "$package" "$package" "$arch" "$version"
-        sed -n '/^Maintainer: /p; /^Standards-Version: /p; /^Build-Conflicts: /p' "$work/$tree/debian/control"
+        sed -n '/^$/q; /^Maintainer: /p; /^Standards-Version: /p; /^Build-Depends: /p; /^Build-Conflicts: /p' "$work/$tree/debian/control"
         printf 'Package-List:\n %s deb misc optional arch=%s\n' "$package" "$arch"
         printf 'Checksums-Sha1:\n %s %s %s\n' "${sha1%% *}" "$bytes" "$tarball"
         printf 'Checksums-Sha256:\n %s %s %s\n' "${sha256%% *}" "$bytes" "$tarball"
@@ -66,11 +69,13 @@ native_source() {
 }
 
 native_source obsr-lib 1 amd64 "$output/sources/obsr-lib"
+native_source obsr-app 1 amd64 "$output/sources/obsr-app"
 native_source obsr-support 1 all "$output/sources/obsr-support"
 native_source obsr-lib 2 amd64 "$output/v2/obsr-lib"
 native_source obsr-support 2 all "$output/v2/obsr-support"
 
-app="$output/sources/obsr-app"
+# Retain the independent buildinfo probes for the historical OBS SCM recipe.
+app="$output/legacy/obsr-app"
 mkdir -p "$app"
 source_tree obsr-app 1.0 "$work/obsr-app"
 install -m644 "$recipes/obsr-app/main.c" "$work/obsr-app/main.c"

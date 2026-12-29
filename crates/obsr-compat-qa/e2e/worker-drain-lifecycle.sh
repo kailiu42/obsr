@@ -153,7 +153,7 @@ submit() {
     local name=$1 pkg=$2 gate=$3
     project_name "$name"
     package_name "$pkg"
-    case $gate in fast|held) ;; *) die 'invalid drain fixture gate';; esac
+    case $gate in fast|brief|held) ;; *) die 'invalid drain fixture gate';; esac
     login
     api_curl --fail-with-body -X PUT -H 'Content-Type: application/xml' \
         --data-binary @- "$OBSR_DRAIN_API/source/$name/$pkg/_meta" >/dev/null <<XML
@@ -195,10 +195,11 @@ slot() {
     worker exec -i "$pod_name" -c worker -- sh -se -- "$action" "$pkg" "$expected" <<'SCRIPT'
 action=$1 pkg=$2 expected=$3
 roots=/var/lib/obsr-worker/roots
-marker=obsr-drain-$pkg
+marker="OBSR drain hold started: $pkg"
 active=
 for index in 0 1; do
-    if [ -f "$roots/$index/.mount/tmp/$marker/ready" ]; then
+    log=$roots/$index/.build.log
+    if [ -f "$log" ] && [ ! -L "$log" ] && grep -Fxq -- "$marker" "$log"; then
         [ -z "$active" ] || exit 1
         active=$index
     fi
@@ -217,11 +218,6 @@ case $action in
     unblock)
         [ -f "$other" ] && [ ! -L "$other" ] && [ ! -s "$other" ]
         rm -- "$other"
-        ;;
-    release)
-        dir=$roots/$active/.mount/tmp/$marker
-        [ ! -L "$dir" ] && [ ! -L "$dir/ready" ]
-        (set -C; : > "$dir/release")
         ;;
     *) exit 2 ;;
 esac
@@ -283,9 +279,16 @@ case ${1:-} in
     project)
         [[ $# == 2 ]]
         project "$2"
-        bash "$fixture_dir/env.sh" allow-containers "$OBSR_DRAIN_API" "$2"
+        isolation=kvm
+        # Only the pinned pre-exit image retains its historical container backend.
+        if [[ $OBSR_DRAIN_MODE == pre-exit ]]; then isolation=any; fi
+        [[ $(bash "$OBSR_DRAIN_HOOK" db fixture-policy "$2" "$isolation" qa-drain-build) == '"qa-drain-build"' ]]
         ;;
-    project-vm) [[ $# == 2 ]]; project "$2";;
+    project-vm)
+        [[ $# == 2 ]]
+        project "$2"
+        [[ $(bash "$OBSR_DRAIN_HOOK" db fixture-policy "$2" vm qa-drain-protocol) == '"qa-drain-protocol"' ]]
+        ;;
     submit) [[ $# == 4 ]]; submit "$2" "$3" "$4";;
     delete)
         [[ $# == 2 || $# == 3 ]]
@@ -318,7 +321,7 @@ case ${1:-} in
                 | {name: $m.name, uid: $m.uid, container: .containerID, restarts: .restartCount}]
                 | select(length == 2) | sort_by(.name)'
         ;;
-    marker|block|unblock|release)
+    marker|block|unblock)
         [[ $# == 3 && $1 == marker || $# == 4 && $1 != marker ]]
         slot "$@"
         ;;
@@ -334,7 +337,7 @@ case ${1:-} in
     build-log)
         [[ $# == 3 ]]; project_name "$2"; package_name "$3"
         login
-        api_curl --fail "$OBSR_DRAIN_API/build/$2/standard/x86_64/$3/_log"
+        api_curl --fail "$OBSR_DRAIN_API/build/$2/standard/x86_64/$3/_log?nostream=1"
         ;;
     *) die 'unknown worker drain lifecycle action';;
 esac

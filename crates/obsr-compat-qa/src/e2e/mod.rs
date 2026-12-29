@@ -110,6 +110,8 @@ enum Scenario {
     PodWorker,
     /// Run the Pod lifecycle without claiming independent isolation acceptance.
     PodWorkerLifecycle,
+    /// Run the Kata VM Pod lifecycle and require independent isolation acceptance.
+    PodWorkerVm,
     #[value(skip)]
     P2Source,
     /// Compare XML and Web search on disposable kind without running build scenarios.
@@ -243,6 +245,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         | Scenario::Sizing
         | Scenario::PodWorker
         | Scenario::PodWorkerLifecycle
+        | Scenario::PodWorkerVm
         | Scenario::P2Source
         | Scenario::P2Search) => {
             ensure!(
@@ -253,21 +256,9 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
             pending::Pending::new()
         }
     };
-    let pod_worker = match scenario {
-        Scenario::PodWorker | Scenario::PodWorkerLifecycle => {
-            let work = std::env::var_os("OBSR_QA_POD_WORK")
-                .context("Pod worker scenario requires a disposable runner workspace")?;
-            Some(pod_worker::Config::load(std::path::Path::new(&work))?)
-        }
-        _ => None,
-    };
     let api = http::credential_url(&args.api)?;
-    if let Some(config) = &pod_worker {
-        config.check_api(&api)?;
-    }
     let download_url = http::credential_url(&args.download_url)?;
     let token_url = http::credential_url(&args.token_url)?;
-    let p2_source_url = source_archive(args.p2_source, args.p2_source_url.as_deref())?;
     if !matches!(scenario, Scenario::Rpm) {
         ensure!(
             [&api, &download_url, &token_url]
@@ -277,6 +268,32 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
             scenario
         );
     }
+    let pod_worker = match scenario {
+        Scenario::Arch
+        | Scenario::Debian
+        | Scenario::Alpine
+        | Scenario::PodWorker
+        | Scenario::PodWorkerLifecycle
+        | Scenario::PodWorkerVm => {
+            let work = std::env::var_os("OBSR_QA_POD_WORK")
+                .context("native Pod scenario requires a disposable runner workspace")?;
+            Some(pod_worker::Config::load(std::path::Path::new(&work))?)
+        }
+        _ => None,
+    };
+    if let Some(config) = &pod_worker {
+        config.check_api(&api)?;
+        let isolation = if matches!(scenario, Scenario::PodWorkerVm) {
+            "vm"
+        } else {
+            "any"
+        };
+        ensure!(
+            config.isolation() == isolation,
+            "{scenario:?} requires Pod isolation {isolation}"
+        );
+    }
+    let p2_source_url = source_archive(args.p2_source, args.p2_source_url.as_deref())?;
     let ca = args.ca.map(fs::canonicalize).transpose()?;
     let client = obs::client(ca.as_deref())?;
     let secret = fs::read_to_string(args.secret_file).context("reading obsr-ci secret")?;

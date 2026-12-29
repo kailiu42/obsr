@@ -14,7 +14,7 @@ use super::{
 use crate::e2e::{Run, p2_source::bff::Browser};
 
 const FIXTURE: &str = include_str!("../../../e2e/fixtures/pod-worker/lifecycle.spec");
-const PROBE: &str = include_str!("../../../e2e/fixtures/sizing/probe.c");
+const PROBE: &str = include_str!("../../../e2e/fixtures/pod-worker/probe.c");
 const HOLDING: &str = "obsr-pod-worker: holding live build";
 const CANCEL_CLEANUP: Duration = Duration::from_secs(120);
 const CANCEL_OBSERVE: Duration = Duration::from_secs(180);
@@ -49,10 +49,12 @@ struct Build {
 #[derive(Deserialize)]
 struct Grant {
     charged: Charge,
+    cpu_limit_millis: u64,
 }
 
 #[derive(Deserialize)]
 struct Charge {
+    cpu_millis: u64,
     memory_bytes: u64,
     disk_bytes: u64,
 }
@@ -93,7 +95,11 @@ impl Workload {
             .send()
             .await?
             .error_for_status()?;
-        run.allow_containers(&[&self.project]).await
+        if config(run)?.mode == "kata" {
+            run.require_pod_vm(&[&self.project]).await
+        } else {
+            run.allow_containers(&[&self.project]).await
+        }
     }
 
     async fn submit(&self, run: &Run, case: &str) -> Result<()> {
@@ -213,6 +219,35 @@ impl Workload {
             ensure!(
                 Instant::now() < end,
                 "expected a completed OBS build with attempt telemetry"
+            );
+            sleep(run.poll).await;
+        }
+    }
+
+    async fn wait_for_fixed_memory_failure(
+        &self,
+        run: &mut Run,
+        browser: &Browser,
+        obs: &mut Observation,
+    ) -> Result<History> {
+        let end = Instant::now() + run.build_timeout;
+        loop {
+            obs.alive().await?;
+            run.refresh().await?;
+            let history = self.history(browser).await?;
+            ensure!(
+                history.builds.len() <= 1,
+                "a retry started beyond the fixed memory grant"
+            );
+            if self.result(run).await?.as_deref() == Some("failed")
+                && history.current.is_none()
+                && history.builds.len() == 1
+            {
+                return Ok(history);
+            }
+            ensure!(
+                Instant::now() < end,
+                "fixed memory failure did not settle without a retry"
             );
             sleep(run.poll).await;
         }
@@ -362,6 +397,13 @@ pub(super) async fn match_package_attempts(
             history.current.is_none() && build.outcome == "succeeded",
             "OBS did not accept exactly one successful attempt for {project}/{package}"
         );
+        let limit = observed
+            .attempts
+            .iter()
+            .position(|attempt| *attempt == build.id.key())
+            .and_then(|index| observed.limits.get(index))
+            .context("no mounted scratch grant for the OBS package build")?;
+        verify_grant(build, *limit)?;
         matched.push(build.id.key());
     }
     matched.sort_unstable();
@@ -374,12 +416,7 @@ pub(super) async fn match_package_attempts(
     browser.logout().await
 }
 
-fn match_history(
-    history: &History,
-    observed: &Outcome,
-    class: Option<&str>,
-    overhead: u64,
-) -> Result<()> {
+fn match_history(history: &History, observed: &Outcome, class: Option<&str>) -> Result<()> {
     let mut builds: Vec<_> = history.builds.iter().collect();
     builds.sort_unstable_by_key(|b| b.id.key());
     ensure!(
@@ -391,16 +428,12 @@ fn match_history(
                 .eq(observed.attempts.iter().copied()),
         "OBS attempt identities do not match the Job/Pod watch"
     );
-    for (build, &(memory, disk)) in builds.iter().zip(&observed.limits) {
-        let grant = &build
-            .grant
-            .as_ref()
-            .context("missing enforced OBS grant")?
-            .charged;
-        ensure!(
-            grant.memory_bytes == memory && grant.disk_bytes.checked_add(overhead) == Some(disk),
-            "Pod limit differs from the enforced grant plus fixed disk overhead"
-        );
+    ensure!(
+        builds.len() == observed.limits.len(),
+        "missing mounted scratch grant"
+    );
+    for (build, &limit) in builds.iter().zip(&observed.limits) {
+        verify_grant(build, limit)?;
     }
     match (class, builds.as_slice()) {
         (Some(class), [first, retry]) => ensure!(
@@ -409,12 +442,31 @@ fn match_history(
                 && retry.outcome == "succeeded",
             "OBS telemetry disagrees with Kubernetes failure and healing"
         ),
+        (Some("memory_strong"), [first]) => ensure!(
+            first.outcome == "failed" && first.failure_class.as_deref() == Some("memory_strong"),
+            "OBS did not record the genuine native OOM failure"
+        ),
         (None, [result]) => ensure!(
             result.outcome == "succeeded",
             "original attempt did not commit once"
         ),
         _ => bail!("unexpected number of completed attempts"),
     }
+    Ok(())
+}
+
+fn verify_grant(build: &Build, (memory, disk): (u64, u64)) -> Result<()> {
+    let grant = build
+        .grant
+        .as_ref()
+        .context("missing explicit enforced OBS grant")?;
+    ensure!(
+        grant.charged.cpu_millis == 2000
+            && grant.cpu_limit_millis == 2000
+            && grant.charged.memory_bytes == memory
+            && grant.charged.disk_bytes == disk,
+        "explicit OBS grant differs from the certified Pod CPU, memory or mounted D capacity"
+    );
     Ok(())
 }
 
@@ -429,7 +481,11 @@ pub(super) async fn run(run: &mut Run, scenario: Scenario) -> Result<()> {
     let browser = Browser::login(run).await?;
     let work = Workload::new(label);
     work.prepare(run).await?;
-    let mut observation = Observation::start(config(run)?).await?;
+    let mut observation = if matches!(scenario, Scenario::Disk) {
+        Observation::start_disk(config(run)?).await?
+    } else {
+        Observation::start(config(run)?).await?
+    };
     work.submit(run, recipe).await?;
     let history = match label {
         "cancel" => {
@@ -448,6 +504,10 @@ pub(super) async fn run(run: &mut Run, scenario: Scenario) -> Result<()> {
                     .await?,
             )
         }
+        "oom" => Some(
+            work.wait_for_fixed_memory_failure(run, &browser, &mut observation)
+                .await?,
+        ),
         _ => Some(
             work.wait_for_success(run, &browser, &mut observation, 2)
                 .await?,
@@ -456,7 +516,7 @@ pub(super) async fn run(run: &mut Run, scenario: Scenario) -> Result<()> {
     let overhead = config(run)?.disk_overhead;
     let observed = observation.finish(scenario, overhead, run.poll).await?;
     if let Some(history) = history {
-        match_history(&history, &observed, expected_failure, overhead)?;
+        match_history(&history, &observed, expected_failure)?;
     }
     browser.logout().await?;
     let mut summary =

@@ -21,8 +21,8 @@ const NODE: &str = "obsr-dev-control-plane";
 const EVENT: &str = "sysrq_dispatch";
 const STAGE: &str = "queued_to_worker_stream";
 const DENIAL: &str = "execute_cmd_no_permission";
-// A task-state diagnostic, never a state-changing key. Only stock Podman workers
-// may be targeted; the worker process does not execute SysRq on that backend.
+// A task-state diagnostic, never a state-changing key. The oracle is the
+// dispatcher event for the owned attempt, not guest execution.
 const DIAGNOSTIC: &str = "t";
 
 pub(super) fn enabled() -> bool {
@@ -123,6 +123,42 @@ async fn queue_count(active: Attempt) -> Result<usize> {
     Ok(count)
 }
 
+async fn native_assignment(attempt: Attempt) -> Result<()> {
+    let output = timeout(
+        Duration::from_secs(8),
+        Command::new("kubectl")
+            .args([
+                "--context",
+                "kind-obsr-dev",
+                "--namespace",
+                "obsr-workers",
+                "--request-timeout=5s",
+                "logs",
+                "daemonset/obsr-worker",
+                "--container=worker",
+                "--since=5m",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("native worker log read timed out")??;
+    ensure!(
+        output.status.success()
+            && output.stdout.split(|byte| *byte == b'\n').any(|line| {
+                let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+                    return false;
+                };
+                let fields = &entry["fields"];
+                fields["engine"] == "native-kvm"
+                    && fields["job_id"] == attempt.job_id
+                    && fields["attempt"] == attempt.attempt
+            }),
+        "owned SysRq attempt lacks a matching native KVM assignment"
+    );
+    Ok(())
+}
+
 enum Control<'a> {
     Mcp(&'a Tools<'a>, &'a Client),
     Public,
@@ -160,7 +196,8 @@ async fn exercise(
     target.submit(api, &spec).await?;
     let attempt = until(|| active(api, target))
         .await?
-        .context("no running stock Podman SysRq fixture attempt")?;
+        .context("no running owned native KVM SysRq fixture attempt")?;
+    native_assignment(attempt).await?;
     ensure!(
         queue_count(attempt).await? == 0,
         "unexpected dispatcher event before the SysRq controls"
@@ -287,7 +324,7 @@ pub(super) async fn run(
                 Ok("docker" | "podman") | Err(env::VarError::NotPresent)
             )
             && env::var("OBSR_MCP_RESOLVE").as_deref() == Ok("127.0.0.1"),
-        "SysRq requires owned stock Kind with a Podman build worker"
+        "SysRq requires owned Kind with a native KVM build worker"
     );
     let project = env::var("OBSR_MCP_PROJECT").context("missing owned SysRq fixture prefix")?;
     ensure!(
@@ -326,6 +363,6 @@ pub(super) async fn run(
         stage: STAGE,
         mcp,
         public,
-        kvm_execution: "unaccepted",
+        kvm_execution: "not_observed",
     })
 }

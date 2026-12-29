@@ -44,18 +44,22 @@ case ${1:-} in
         if [[ $# == 2 && $2 == --lifecycle-only ]]; then
             scenario=pod-worker-lifecycle
             scope=lifecycle_only
+        elif [[ $# == 3 && $2 == --scenario && ($3 == arch || $3 == debian || $3 == alpine) ]]; then
+            scenario=$3
+            scope=package_compatibility
         elif [[ $# != 1 ]]; then
-            die 'usage: pod-worker.sh userns [--lifecycle-only]'
+            die 'usage: pod-worker.sh userns [--lifecycle-only | --scenario arch|debian|alpine]'
         fi
         ;;
     kata)
         [[ $# == 2 ]] || die 'usage: pod-worker.sh kata PRIVATE_VM_WORK'
-        [[ -n ${OBSR_QA_KATA_RUNTIME_CLASS:-} ]] || die 'Kata is human-optional; configure its RuntimeClass first'
+        scenario=pod-worker-vm
         ;;
-    *) die 'usage: pod-worker.sh userns [--lifecycle-only] | kata PRIVATE_VM_WORK' ;;
+    *) die 'usage: pod-worker.sh userns [--lifecycle-only | --scenario arch|debian|alpine] | kata PRIVATE_VM_WORK' ;;
 esac
 
 mode=$1
+: "${OBSR_QA_SCRATCH_CERTIFIED:?set the explicitly approved native scratch artifact directory}"
 cd -- "$repo"
 mkdir -p -- "$tools" "$report"
 tools=$(realpath -- "$tools")
@@ -64,7 +68,7 @@ export OBSR_E2E_WORK=$tools PATH="$tools/bin:$PATH"
 [[ -z $(find "$report" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
     die 'report directory is not empty'
 write_status() {
-    printf '{"mode":"%s","scope":"%s","status":"%s"}\n' "$mode" "$scope" "$1" >"$report/run.json"
+    printf '{"mode":"%s","scope":"%s","scenario":"%s","status":"%s"}\n' "$mode" "$scope" "$scenario" "$1" >"$report/run.json"
 }
 write_status not_completed
 for service in api id build download; do
@@ -79,12 +83,13 @@ else
     work=$(realpath -- "$2")
     [[ -O $work && -d $work/.obsr-pod-worker-vm && -s $work/kubeconfig && -s $work/nodes.env ]] ||
         die 'Kata requires a fresh private workspace provisioned by vm.sh'
-    for output in private raw ca.crt commit mode deploy.env; do
+    for output in private raw ca.crt commit mode deploy.env scratch.json; do
         [[ ! -e $work/$output && ! -L $work/$output ]] || die "Kata workspace already has $output"
     done
 fi
 mkdir -p -- "$work/private"
 forward=
+broker_forward=
 cleanup() {
     local status=$1
     set +e
@@ -92,8 +97,17 @@ cleanup() {
         kill "$forward" 2>/dev/null
         wait "$forward" 2>/dev/null
     fi
+    if [[ -n $broker_forward ]]; then
+        kill "$broker_forward" 2>/dev/null
+        wait "$broker_forward" 2>/dev/null
+    fi
     if [[ -s $work/raw/report.json ]]; then
         jq '{steps: [.steps[] | {id,status}]}' "$work/raw/report.json" >"$report/report.json" || status=1
+    fi
+    if [[ $scope == package_compatibility && -d $work/raw ]]; then
+        # The Rust runner puts redacted distro artifacts here; its
+        # credential-bearing work tree is the separate sibling private/ directory.
+        cp -a -- "$work/raw" "$report/$scenario" || status=1
     fi
     for name in pod.rpm.build pod.arch.build pod.debian.build pod.alpine.build \
         pod.rpm.install pod.arch.install pod.debian.install pod.alpine.install \
@@ -108,7 +122,7 @@ cleanup() {
             rm -rf -- "$work"
         else
             rm -rf -- "$work/private" "$work/raw"
-            rm -f -- "$work/ca.crt" "$work/commit" "$work/mode" "$work/deploy.env"
+            rm -f -- "$work/ca.crt" "$work/commit" "$work/mode" "$work/deploy.env" "$work/scratch.json"
         fi
     else
         printf 'Could not confirm disposal of the private VM workspace.\n' >&2
@@ -131,7 +145,7 @@ printf '%s\n' "$mode" >"$work/mode"
 cargo build --locked -p obsr-compat-qa -p obsr-osc
 cargo build --locked -p obsr-solv --example arch-solv
 if [[ $mode == userns ]]; then
-    "${vm[@]}" up "$work"
+    "${vm[@]}" up "$work" userns
 fi
 bash "$fixtures/deploy.sh" "$work" "$mode"
 # shellcheck source=/dev/null
@@ -142,6 +156,13 @@ export no_proxy="${no_proxy:+$no_proxy,}.qa-pod-worker.localhost,127.0.0.1"
 kubectl --kubeconfig "$work/kubeconfig" -n kube-system port-forward \
     --address 127.0.0.1 service/rke2-traefik 8443:8443 >"$work/private/port-forward.log" 2>&1 &
 forward=$!
+"${vm[@]}" broker "$work" >"$work/private/broker-forward.log" 2>&1 &
+broker_forward=$!
+for ((attempt = 0; attempt < 20; attempt++)); do
+    if [[ -S $work/.obsr-pod-worker-vm/broker.sock ]]; then break; fi
+    sleep 1
+done
+(( attempt < 20 )) || die 'private scratch broker tunnel did not start'
 
 issuer=${ISSUER_URL%/}
 curl --disable -fsS --max-time 5 --retry 30 --retry-all-errors --retry-max-time 60 \

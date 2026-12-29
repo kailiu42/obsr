@@ -66,6 +66,15 @@ case ${1:-current} in
     *) die 'usage: worker-drain.sh [current|current-wire|current-process|pre-withdrawal|pre-disconnect|pre-exit]' ;;
 esac
 [[ $# -le 1 ]] || die 'choose one matrix run'
+expect_kvm=0
+case $mode in
+    current|current-process)
+        [[ ${OBSR_E2E_KVM_BOOT_RPM:-} == /* && -s $OBSR_E2E_KVM_BOOT_RPM &&
+           ${OBSR_E2E_KVM_BOOT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
+            die 'native drain builds require OBSR_E2E_KVM_BOOT_RPM and OBSR_E2E_KVM_BOOT_SHA256'
+        expect_kvm=1
+        ;;
+esac
 
 cd -- "$repo"
 clean_revision() {
@@ -173,7 +182,9 @@ case $mode in
         ;;
     pre-exit)
         "$kind_script" build-images "$control_tag" "${roles[@]}"
-        build_legacy "$OBSR_E2E_WORK/private/legacy-worker" "$worker_revision" "$worker_tag" worker
+        legacy_worker=$OBSR_E2E_WORK/private/legacy-worker
+        build_legacy "$legacy_worker" "$worker_revision" "$worker_tag" worker
+        ln -s -- "$state" "$legacy_worker/deploy/kind/.state"
         ;;
 esac
 images=()
@@ -186,7 +197,7 @@ fi
 
 # Do not inherit any alternate/multi-node QA topology.
 unset OBSR_E2E_P2_KIND_CONFIG OBSR_E2E_SIZING_KIND_CONFIG
-if "${env_script[@]}" up 2>&1 | tee "$OBSR_DRAIN_REPORT/startup.log"; then
+if OBSR_E2E_EXPECT_KVM=$expect_kvm "${env_script[@]}" up 2>&1 | tee "$OBSR_DRAIN_REPORT/startup.log"; then
     cluster_started=1
 else
     # If startup got as far as writing a kubeconfig, its CA must belong to
@@ -264,13 +275,24 @@ case $mode in
     pre-withdrawal) run_cases protocol::ready_zero_with_spare_slot_preserves_lease --exact; exit ;;
     pre-disconnect) run_cases protocol::dropped_final_zero_is_revoked_by_disconnect --exact; exit ;;
     current-wire) run_cases protocol::; exit ;;
-    # The wire workloads use VM-only projects. Even if a test fails before
-    # project cleanup, the Podman worker cannot pick up the wire fixtures.
+    # Wire work is routed only to qa-drain-protocol.
     current) run_cases protocol:: || test_status=$? ;;
 esac
 
-"$kind_script" deploy-worker --set-string global.image.registry= \
-    --set-string "worker.image.tag=$worker_tag" \
+deadline=$((SECONDS + OBSR_DRAIN_LEASE_SECONDS + 30))
+until [[ $(bash "$OBSR_DRAIN_HOOK" db wire-clean) == true ]]; do
+    (( SECONDS < deadline )) || die 'wire projects or live wire leases remain before worker deployment'
+    sleep 1
+done
+printf 'true\n' >"$OBSR_DRAIN_REPORT/wire-clean-before-worker.json"
+
+worker_deployer=$kind_script
+if [[ $mode == pre-exit ]]; then
+    # Use the archived values too: the historical image predates native KVM.
+    worker_deployer=$legacy_worker/deploy/kind/obsr-kind.sh
+fi
+"$worker_deployer" deploy-worker --set-string global.image.registry= \
+    --set-string "worker.image.tag=$worker_tag" --set-string worker.config.worker.pool=qa-drain-build \
     --set worker.config.worker.slots=2 --set worker.config.worker.jobs=1
 if [[ $mode != pre-exit ]]; then
     kubectl -n obsr-workers set env daemonset/obsr-worker -c worker \

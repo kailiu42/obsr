@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -119,20 +120,24 @@ impl Browser {
 
     pub(super) async fn login_as(run: &Run, user: &str, credential: &str) -> Result<Self> {
         let api = crate::http::credential_url(&run.api)?;
-        let domain = api
-            .host_str()
-            .and_then(|host| host.strip_prefix("api."))
-            .context("BFF requires the disposable kind API hostname")?;
+        let host = api.host_str().context("BFF API hostname is missing")?;
+        let domain = host
+            .strip_prefix("api.")
+            .or_else(|| (host == "127.0.0.1").then_some("localhost"))
+            .context("BFF requires the disposable API hostname or a loopback address")?;
         ensure!(
-            api.scheme() == "https" && api.port() == Some(8443) && api.path() == "/",
-            "BFF requires the disposable kind HTTPS API origin"
+            api.scheme() == "https" && api.path() == "/",
+            "BFF requires the disposable HTTPS API origin"
         );
+        let port = api
+            .port_or_known_default()
+            .context("BFF API port is missing")?;
         let build_host = format!("build.{domain}");
         let idp_host = format!("id.{domain}");
-        let ui = Url::parse(&format!("https://{build_host}:8443"))?;
-        let idp = Url::parse(&format!("https://{idp_host}:8443"))?;
+        let ui = Url::parse(&format!("https://{build_host}:{port}"))?;
+        let idp = Url::parse(&format!("https://{idp_host}:{port}"))?;
         let ca = run.ca.as_deref().context("kind BFF requires the kind CA")?;
-        let loopback = "127.0.0.1:8443".parse()?;
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let client = Client::builder()
             .no_proxy()
             .retry(retry::never())
@@ -209,16 +214,43 @@ impl Browser {
         })
     }
 
-    pub(in crate::e2e) async fn set_pod_worker_policy(
+    pub(in crate::e2e) async fn set_worker_policy(
         run: &Run,
         projects: &[&str],
         isolation: &str,
+        pool: &str,
     ) -> Result<()> {
+        ensure!(
+            !run.admin_token.is_empty(),
+            "worker policy requires managed admin login"
+        );
+        ensure!(
+            !pool.trim().is_empty(),
+            "worker policy requires a named pool"
+        );
         let browser = Self::login_as(run, "admin", "OBSR_ADMIN_PASSWORD").await?;
+        let result = browser.set_policies(run, projects, isolation, pool).await;
+        let cleanup = browser.logout().await;
+        result.and(cleanup)
+    }
+
+    async fn set_policies(
+        &self,
+        run: &Run,
+        projects: &[&str],
+        isolation: &str,
+        pool: &str,
+    ) -> Result<()> {
+        use std::io::Write as _;
+
+        let mut evidence = fs::OpenOptions::new().create(true).append(true).open(
+            run.artifacts
+                .join(format!("{}.worker-policy.tsv", run.step)),
+        )?;
         for project in projects {
             let path = format!("/ui-api/v1/projects/{project}/resource-policy");
             let current = request(
-                browser.request(Method::GET, &path),
+                self.request(Method::GET, &path),
                 StatusCode::OK,
                 "read fixture policy",
             )
@@ -226,29 +258,47 @@ impl Browser {
             let etag = current
                 .headers()
                 .get(header::ETAG)
-                .context("fixture policy ETag absent")?;
+                .context("fixture policy ETag absent")?
+                .clone();
+            let mut document: Value = read_json(current).await?;
+            let current_policy = document
+                .get_mut("policy")
+                .context("fixture policy absent")?;
+            let mut policy = match current_policy.take() {
+                Value::Null => serde_json::Map::new(),
+                Value::Object(policy) => policy,
+                _ => bail!("unexpected fixture policy document"),
+            };
+            policy.insert("isolation_policy".into(), json!(isolation));
+            policy.insert("worker_pool".into(), json!(pool));
+            request(
+                self.request(Method::PUT, &path)
+                    .header(header::IF_MATCH, etag)
+                    .header("x-csrf-token", &self.csrf)
+                    .json(&policy),
+                StatusCode::OK,
+                "set fixture policy",
+            )
+            .await?;
             let saved: Value = read_json(
                 request(
-                    browser
-                        .request(Method::PUT, &path)
-                        .header(header::IF_MATCH, etag)
-                        .header("x-csrf-token", &browser.csrf)
-                        .json(
-                            &json!({"isolation_policy": isolation, "worker_pool": "qa-pod-worker"}),
-                        ),
+                    self.request(Method::GET, &path),
                     StatusCode::OK,
-                    "set fixture policy",
+                    "read effective fixture policy",
                 )
                 .await?,
             )
             .await?;
+            let effective = &saved["effective"];
             ensure!(
-                saved["effective"]["isolation_policy"] == isolation
-                    && saved["effective"]["worker_pool"] == "qa-pod-worker",
-                "fixture worker policy did not take effect"
+                effective["isolation_policy"] == isolation && effective["worker_pool"] == pool,
+                "{project}: expected effective worker policy {isolation}/{pool}, got {:?}/{:?}",
+                effective["isolation_policy"],
+                effective["worker_pool"]
             );
+            writeln!(evidence, "{project}\t{isolation}\t{pool}")?;
         }
-        browser.logout().await
+        Ok(())
     }
 
     pub(in crate::e2e) fn request(&self, method: Method, path: &str) -> RequestBuilder {

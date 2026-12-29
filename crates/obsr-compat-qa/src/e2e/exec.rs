@@ -100,18 +100,34 @@ impl Run {
     }
 
     pub(super) async fn allow_containers(&self, projects: &[&str]) -> Result<()> {
-        if let Some(config) = &self.pod_worker {
-            return super::p2_source::bff::Browser::set_pod_worker_policy(
-                self,
-                projects,
-                config.isolation(),
-            )
-            .await;
-        }
-        self.exec(self.environment("allow-containers").args(projects))
+        self.require_pod_policy(projects, "any").await
+    }
+
+    pub(super) async fn require_pod_vm(&self, projects: &[&str]) -> Result<()> {
+        self.require_pod_policy(projects, "vm").await
+    }
+
+    async fn require_pod_policy(&self, projects: &[&str], isolation: &str) -> Result<()> {
+        let config = self
+            .pod_worker
+            .as_ref()
+            .context("native Pod worker policy requires a disposable Pod deployment")?;
+        ensure!(
+            config.isolation() == isolation,
+            "Pod worker isolation is {}, expected {isolation}",
+            config.isolation()
+        );
+        super::p2_source::bff::Browser::set_worker_policy(self, projects, isolation, config.pool())
             .await
-            .context("setting the fixture projects' worker policy")?;
-        Ok(())
+    }
+
+    pub(super) async fn require_kvm(&self, projects: &[&str]) -> Result<()> {
+        let pool = std::env::var("OBSR_E2E_KVM_POOL").unwrap_or_else(|_| "qa-kvm".to_owned());
+        self.require_kvm_pool(projects, &pool).await
+    }
+
+    pub(super) async fn require_kvm_pool(&self, projects: &[&str], pool: &str) -> Result<()> {
+        super::p2_source::bff::Browser::set_worker_policy(self, projects, "kvm", pool).await
     }
 
     fn environment(&self, action: &str) -> Command {

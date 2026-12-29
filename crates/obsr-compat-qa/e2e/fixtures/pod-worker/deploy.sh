@@ -11,6 +11,8 @@ die() { printf 'pod-worker deploy: %s\n' "$*" >&2; exit 1; }
 k() { kubectl --kubeconfig "$work/kubeconfig" "$@"; }
 h() { helm --kubeconfig "$work/kubeconfig" "$@"; }
 vm() { bash "$here/vm.sh" "$@"; }
+# shellcheck source=deploy-native.sh
+source "$here/deploy-native.sh"
 
 [[ $# == 2 ]] || die 'use deploy.sh WORK userns|kata'
 work=$(cd -- "$1" && pwd -P)
@@ -20,7 +22,7 @@ case $work in
     "$repo"/target/*) ;; # Excluded from the Docker context.
     "$repo"|"$repo"/*) die 'keep the private VM workspace outside the checkout or below target/' ;;
 esac
-for tool in crane curl docker git helm jq kubectl openssl sha256sum tar; do
+for tool in crane curl docker envsubst git helm jq kubectl openssl sha256sum tar; do
     command -v "$tool" >/dev/null || die "missing $tool"
 done
 [[ -s $work/kubeconfig && -s $work/nodes.env ]] || die 'missing disposable VM kubeconfig or node metadata'
@@ -40,7 +42,7 @@ jq -e --arg control "$CONTROL_NODE" --arg build "$BUILD_NODE" '
 ' <<<"$nodes" >/dev/null || die 'expected one ready trusted x86_64 node and one distinct ready x86_64 build node'
 [[ $CONTROL_NODE != "$BUILD_NODE" && $STORAGE_IP != "$CONTROL_IP" && $STORAGE_IP != "$BUILD_IP" ]] ||
     die 'control, build and storage must be distinct'
-existing=$(k get ns obsr obsr-deps cnpg-system obsr-build-jobs --ignore-not-found -o name)
+existing=$(k get ns obsr obsr-deps cnpg-system obsr-scratch-builds obsr-scratch-system --ignore-not-found -o name)
 [[ -z $existing ]] ||
     die 'refusing to redeploy on an existing OBSR stack'
 control_cidr=$(jq -er --arg control "$CONTROL_NODE" '
@@ -50,21 +52,9 @@ control_cidr=$(jq -er --arg control "$CONTROL_NODE" '
 domain=qa-pod-worker.localhost
 storage_host=storage.qa-pod-worker.test
 issuer=https://id.$domain:8443/realms/obsr
-disk_overhead_mib=512
 registry=obsr-qa.invalid/local
 tag=qa-local
-if [[ $mode == userns ]]; then
-    runtime=(--set-string podWorker.config.kubernetes.apparmor_profile=obsr-pod-build)
-else
-    class=${OBSR_QA_KATA_RUNTIME_CLASS:?set OBSR_QA_KATA_RUNTIME_CLASS to the installed Kata RuntimeClass}
-    k get runtimeclass "$class" -o json | jq -e '
-        (.handler | test("^kata($|[-_])")) and
-        .scheduling.nodeSelector["obsr.io.node-restriction.kubernetes.io/build"] == "true" and
-        (.overhead.podFixed.cpu | test("^[1-9]")) and
-        (.overhead.podFixed.memory | test("^[1-9]"))
-    ' >/dev/null || die 'Kata requires a dedicated Kata handler, build selector and positive overhead'
-    runtime=(--set-string "podWorker.config.kubernetes.runtime_class=$class")
-fi
+scratch_inputs
 
 # Never send the build context to a remote builder or publish any images.
 [[ -z ${DOCKER_HOST:-} || $DOCKER_HOST == unix:///* ]] || die 'Docker must use a local Unix socket'
@@ -104,12 +94,18 @@ download() {
 import_image() {
     local node=$1 archive=$2 ref=$3
     local guest=/home/ubuntu/obsr-qa-image.tar
+    local -a ctr=() crictl=()
+    if [[ $node == build ]]; then
+        ctr=(--address /run/containerd/containerd.sock)
+        crictl=(--runtime-endpoint unix:///run/containerd/containerd.sock
+            --image-endpoint unix:///run/containerd/containerd.sock)
+    fi
     shift 3
     vm put "$work" "$node" "$archive" "$guest"
-    vm ssh "$work" "$node" sudo k3s ctr -n k8s.io images import --local \
+    vm ssh "$work" "$node" sudo k3s ctr "${ctr[@]}" -n k8s.io images import --local \
         --platform linux/amd64 "$@" "$guest" >&2
     vm ssh "$work" "$node" rm -- "$guest"
-    vm ssh "$work" "$node" sudo k3s crictl inspecti "$ref" >/dev/null ||
+    vm ssh "$work" "$node" sudo k3s crictl "${crictl[@]}" inspecti "$ref" >/dev/null ||
         die "$ref is not available to CRI on $node"
 }
 
@@ -137,7 +133,7 @@ pull_dependency() {
 printf '%s\n' 'Building and importing checkout images on the disposable nodes' >&2
 revision=$(git -C "$repo" rev-parse HEAD)
 declare -A digests=()
-for target in admin api backend publisher webui pod-worker; do
+for target in admin api backend publisher webui; do
     base=$registry/obsr-$target
     archive=$state/local.tar
     docker buildx build --builder "$builder" --platform linux/amd64 --provenance=false --sbom=false \
@@ -150,11 +146,12 @@ for target in admin api backend publisher webui pod-worker; do
     digests[$target]=sha256:${sum%% *}
     ref=$base@${digests[$target]}
     import_image control "$archive" "$ref" --index-name "$ref"
-    if [[ $target == pod-worker ]]; then
-        import_image build "$archive" "$ref" --index-name "$ref"
-    fi
     rm -- "$archive"
 done
+import_image control "$certified/pod-worker.tar" "$worker_image" --index-name "$worker_image"
+import_image build "$certified/pod-worker.tar" "$worker_image" --index-name "$worker_image"
+digests[pod-worker]=${worker_image#*@}
+import_image control "$certified/webhook.tar" "$webhook_image" --index-name "$webhook_image"
 
 printf '%s\n' 'Importing pinned dependency images on the trusted node' >&2
 traefik_image=$(pull_dependency "docker.io/library/traefik:v3.8.1@$TRAEFIK_IMAGE_DIGEST")
@@ -313,8 +310,10 @@ for binding in migrations:admin api:api webui:webui dispatcher:backend scheduler
         --set-string "$component.image.digest=${digests[$target]}")
 done
 render "$here/deploy-values.yaml" >"$state/obsr-values.yaml"
+scratch_install
 h install obsr "$repo/deploy/helm/obsr" --namespace obsr --timeout 10m --wait \
     -f "$kind/values-dev.yaml" -f "$kind/values-build.yaml" -f "$state/obsr-values.yaml" \
+    -f "$state/native-values.json" \
     --set-string "global.domain=$domain" --set-string "global.image.registry=$registry" \
     --set-string "api.config.oidc.issuer=$issuer" --set-string "dispatcher.config.oidc.issuer=$issuer" \
     --set-string "api.config.api.trusted_proxies[0]=$control_cidr" \
@@ -324,8 +323,7 @@ h install obsr "$repo/deploy/helm/obsr" --namespace obsr --timeout 10m --wait \
     --set-string "podWorker.config.storage.trusted_origins[0]=https://$storage_host" \
     --set-string "podWorker.config.kubernetes.storage_hostname=$storage_host" \
     --set-string "podWorker.config.kubernetes.storage_ip=$STORAGE_IP" \
-    --set "podWorker.config.kubernetes.disk_overhead_mib=$disk_overhead_mib" \
-    "${runtime[@]}" "${images[@]}"
+    "${images[@]}"
 k -n obsr rollout status deployment/obsr-pod-worker --timeout=120s
 
 {
@@ -335,6 +333,8 @@ k -n obsr rollout status deployment/obsr-pod-worker --timeout=120s
     printf 'DOWNLOAD_URL=%q\n' "https://download.$domain:8443/repositories"
     printf 'ISSUER_URL=%q\n' "$issuer"
     printf 'CA_FILE=%q\n' "$work/ca.crt"
-    printf 'BUILD_NAMESPACE=obsr-build-jobs\nPOD_WORKER_DEPLOYMENT=obsr-pod-worker\n'
-    printf 'DISK_OVERHEAD_MIB=%s\n' "$disk_overhead_mib"
+    printf 'BUILD_NAMESPACE=obsr-scratch-builds\nPOD_WORKER_DEPLOYMENT=obsr-pod-worker\n'
+    printf 'POD_WORKER_POOL=qa-pod-worker\nDISK_OVERHEAD_MIB=512\n'
+    printf 'BUILD_NODE=%s\nBUILD_NODE_UID=%s\nSCRATCH_RUNTIME=%s\n' "$BUILD_NODE" "$node_uid" "$SCRATCH_RUNTIME"
+    printf 'SCRATCH_PROFILE_DIGEST=%s\nSCRATCH_BROKER_URL=%s\n' "$profile_digest" "$broker"
 } >"$work/deploy.env"
