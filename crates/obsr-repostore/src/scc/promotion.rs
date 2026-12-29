@@ -12,9 +12,9 @@ use obsr_db::{
     },
     events::NewEvent,
 };
-use obsr_filestore::{VolumePath, layout::RepoLayout};
+use obsr_filestore::{StoreError, Volume, VolumePath, layout::RepoLayout};
 use obsr_model::{
-    scc::{RunState, ViewRevision},
+    scc::{ArtifactRef, RunState, ViewRevision},
     types::{MultibuildName, Producer},
 };
 use serde::{Deserialize, Serialize};
@@ -33,9 +33,12 @@ const INTENT: &str = "intent.json";
 
 #[derive(Deserialize, Serialize)]
 struct Intent {
-    run: i64,
     view: ViewRevision,
+    pin: i64,
     packages: Vec<MultibuildName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unchanged: Vec<MultibuildName>,
+    complete: bool,
 }
 
 async fn load(
@@ -96,6 +99,7 @@ pub(crate) async fn wipe(
     let pin = super::prepare(state).await?;
     for package in packages {
         manifest.packages.remove(package);
+        manifest.unchanged.remove(package);
     }
     let reference = candidate::store_view(&state.volume, &manifest).await?;
     let new = views::create_view(
@@ -383,8 +387,18 @@ impl Repostore {
             .map(TryInto::try_into)
             .collect::<Result<_, _>>()?;
         let mut packages = Vec::new();
+        let mut unchanged = Vec::new();
         for name in &members {
-            if let Some(package) = candidate.packages.remove(name) {
+            let package = candidate.packages.remove(name);
+            if let Some(attempt) = candidate.unchanged.remove(name) {
+                merged.unchanged.insert(name.clone(), attempt);
+                if package.is_none() {
+                    unchanged.push(name.clone());
+                }
+            } else if package.is_some() {
+                merged.unchanged.remove(name);
+            }
+            if let Some(package) = package {
                 merged.packages.insert(name.clone(), package);
                 packages.push(name.clone());
             }
@@ -417,20 +431,20 @@ impl Repostore {
         .try_into()
         .map_err(|_| SccError::Conflict)?;
 
+        let journal_pin = views::pin_view(&mut tx, target, view, views::PinKind::Rollback)
+            .await?
+            .context("new SCC promotion view unavailable")?;
         let intent = Intent {
-            run: run.id,
             view,
+            pin: journal_pin.0,
             packages,
+            unchanged,
+            complete: false,
         };
         let path = RepoLayout::tmp(target.repository_id, &target.arch)?.join(DIRECTORY)?;
-        journal::write(
-            &state.volume,
-            &path.join(INTENT)?,
-            &serde_json::to_vec(&intent)?,
-        )
-        .await?;
+        write_intent(state, &path, &intent).await?;
         state.mark_unsettled(target);
-        update_catalog(&mut tx, target, &merged, &intent.packages).await?;
+        update_catalog(&mut tx, target, &merged, &intent).await?;
         let installs = intent
             .packages
             .iter()
@@ -480,10 +494,10 @@ async fn update_catalog(
     tx: &mut PgTransaction<'_>,
     target: &Target,
     manifest: &Manifest,
-    names: &[MultibuildName],
+    intent: &Intent,
 ) -> Result<()> {
-    let mut files = Vec::with_capacity(names.len());
-    for name in names {
+    let mut files = Vec::with_capacity(intent.packages.len());
+    for name in &intent.packages {
         let package = manifest
             .packages
             .get(name)
@@ -493,22 +507,26 @@ async fn update_catalog(
             .as_ref()
             .context("SCC candidate missing success metadata")?
             .success_meta();
-        PgBuildMeta
-            .put(
-                tx,
-                target,
-                name,
-                &BuildMeta {
-                    srcmd5: meta.srcmd5.clone(),
-                    meta_md5: meta.meta_md5.clone(),
-                    is_fake: false,
-                    contents: meta.contents.clone(),
-                    job_id: meta.job_id,
-                    job_attempt: meta.job_attempt,
-                    consecutive_failures: 0,
-                },
-            )
-            .await?;
+        if let Some(attempt) = manifest.unchanged.get(name) {
+            PgBuildMeta.put(tx, target, name, &attempt.metadata).await?;
+        } else {
+            PgBuildMeta
+                .put(
+                    tx,
+                    target,
+                    name,
+                    &BuildMeta {
+                        srcmd5: meta.srcmd5.clone(),
+                        meta_md5: meta.meta_md5.clone(),
+                        is_fake: false,
+                        contents: meta.contents.clone(),
+                        job_id: meta.job_id,
+                        job_attempt: meta.job_attempt,
+                        consecutive_failures: 0,
+                    },
+                )
+                .await?;
+        }
         PgSuccessMeta.put(tx, target, name, meta).await?;
         files.push((
             Producer::from(name.clone()),
@@ -519,11 +537,20 @@ async fn update_catalog(
                 .collect::<Vec<_>>(),
         ));
     }
-    let replacements: Vec<_> = files
-        .iter()
-        .map(|(producer, files)| (producer, Some(files.as_slice())))
-        .collect();
-    full::replace_many(tx, target, &replacements).await?;
+    for name in &intent.unchanged {
+        let attempt = manifest
+            .unchanged
+            .get(name)
+            .context("missing merged unchanged attempt")?;
+        PgBuildMeta.put(tx, target, name, &attempt.metadata).await?;
+    }
+    if !files.is_empty() {
+        let replacements: Vec<_> = files
+            .iter()
+            .map(|(producer, files)| (producer, Some(files.as_slice())))
+            .collect();
+        full::replace_many(tx, target, &replacements).await?;
+    }
     Ok(())
 }
 
@@ -532,23 +559,40 @@ pub(crate) async fn replay(
     target: &Target,
     path: &VolumePath,
 ) -> Result<()> {
-    let Some(bytes) = journal::read_small(&state.volume, &path.join(INTENT)?).await? else {
-        state.volume.remove_tree(path).await?;
-        return Ok(());
-    };
-    let intent: Intent = serde_json::from_slice(&bytes)?;
-    let reference = {
-        let mut conn = state.db.pool().acquire().await?;
-        let run = ledger::read_run(&mut conn, target, intent.run).await?;
-        if run.is_none_or(|run| run.state != RunState::Stable) {
+    let reader = match state.volume.open_object(&path.join(INTENT)?).await {
+        Ok(reader) => reader,
+        Err(obsr_filestore::StoreError::NotFound) => {
             state.volume.remove_tree(path).await?;
             return Ok(());
         }
-        views::read_view(&mut conn, target, intent.view)
-            .await?
-            .context("committed SCC view unavailable")?
+        Err(error) => return Err(error.into()),
+    };
+    let size = reader.len();
+    ensure!(
+        size <= obsr_storage_client::scc::MAX_VIEW_MANIFEST_BYTES as u64,
+        "SCC promotion intent exceeds its storage limit"
+    );
+    let bytes = journal::read_prefix(reader, size).await?;
+    let mut intent: Intent = serde_json::from_slice(&bytes)?;
+    if intent.complete {
+        let mut conn = state.db.pool().acquire().await?;
+        views::release_pin(&mut conn, views::ViewPinId(intent.pin)).await?;
+        state.volume.remove_tree(path).await?;
+        return Ok(());
+    }
+    let reference = {
+        let mut conn = state.db.pool().acquire().await?;
+        let Some(reference) = views::read_view(&mut conn, target, intent.view).await? else {
+            state.volume.remove_tree(path).await?;
+            return Ok(());
+        };
+        reference
     };
     let view = candidate::load_view(&state.volume, &reference).await?;
+    let volume = &state.volume;
+    let id = target.repository_id;
+    let arch = &target.arch;
+    let dir = path.join("package")?;
     for name in &intent.packages {
         let package = view
             .packages
@@ -559,8 +603,6 @@ pub(crate) async fn replay(
             .as_ref()
             .context("committed SCC metadata unavailable")?;
         let meta = metadata.success_meta();
-        let dir = path.join("package")?;
-        let volume = &state.volume;
         volume.remove_tree(&dir).await?;
         volume.ensure_tree(&dir).await?;
         for file in &package.files {
@@ -572,43 +614,98 @@ pub(crate) async fn replay(
                 .await?;
         }
         let marker = format!("{}/{}", meta.job_id, meta.job_attempt);
-        journal::write(volume, &dir.join(".job")?, marker.as_bytes()).await?;
         journal::write(volume, &dir.join(".success-job")?, marker.as_bytes()).await?;
-        if let Some(log) = &package.log {
-            volume
-                .link_replace(&candidate::object_path(log)?, &dir.join("logfile")?)
-                .await?;
-        }
-        let id = target.repository_id;
-        let arch = &target.arch;
+        let external = if let Some(attempt) = view.unchanged.get(name) {
+            attempt.project_attempt(volume, &dir).await?;
+            attempt.external.as_ref()
+        } else {
+            journal::write(volume, &dir.join(".job")?, marker.as_bytes()).await?;
+            project_object(volume, package.log.as_ref(), &dir.join("logfile")?).await?;
+            metadata.external.as_ref()
+        };
         volume
             .replace_tree(&dir, &RepoLayout::package(id, arch, name)?)
             .await?;
-        for destination in [
-            RepoLayout::meta(id, arch, name)?,
-            RepoLayout::success_meta(id, arch, name)?,
-        ] {
-            if let Some(external) = &metadata.external {
-                volume
-                    .link_replace(&candidate::object_path(external)?, &destination)
-                    .await?;
-            } else {
-                volume.remove_file(&destination).await?;
-            }
-        }
-        if let Some(log) = &package.log {
-            volume
-                .link_replace(
-                    &candidate::object_path(log)?,
-                    &RepoLayout::success_log(id, arch, name)?,
+        project_object(volume, external, &RepoLayout::meta(id, arch, name)?).await?;
+        project_object(
+            volume,
+            metadata.external.as_ref(),
+            &RepoLayout::success_meta(id, arch, name)?,
+        )
+        .await?;
+        project_object(
+            volume,
+            package.log.as_ref(),
+            &RepoLayout::success_log(id, arch, name)?,
+        )
+        .await?;
+        volume
+            .remove_file(&RepoLayout::failure_log(id, arch, name)?)
+            .await?;
+    }
+    for name in &intent.unchanged {
+        let attempt = view
+            .unchanged
+            .get(name)
+            .context("committed unchanged attempt unavailable")?;
+        let package = RepoLayout::package(id, arch, name)?;
+        volume.remove_tree(&dir).await?;
+        match volume.snapshot_tree(&package, &dir).await {
+            Ok(()) => {
+                let mut conn = state.db.pool().acquire().await?;
+                journal::inherit_success_marker(
+                    volume,
+                    &mut conn,
+                    target,
+                    name,
+                    &dir.join(".success-job")?,
                 )
                 .await?;
+            }
+            Err(StoreError::NotFound) => volume.ensure_tree(&dir).await?,
+            Err(error) => return Err(error.into()),
         }
+        attempt.project_attempt(volume, &dir).await?;
+        volume.replace_tree(&dir, &package).await?;
+        project_object(
+            volume,
+            attempt.external.as_ref(),
+            &RepoLayout::meta(id, arch, name)?,
+        )
+        .await?;
         volume
             .remove_file(&RepoLayout::failure_log(id, arch, name)?)
             .await?;
     }
     full::ensure(state, target).await?;
+    intent.complete = true;
+    write_intent(state, path, &intent).await?;
+    let mut conn = state.db.pool().acquire().await?;
+    views::release_pin(&mut conn, views::ViewPinId(intent.pin)).await?;
     state.volume.remove_tree(path).await?;
     Ok(())
+}
+
+async fn project_object(
+    volume: &Volume,
+    reference: Option<&ArtifactRef>,
+    destination: &VolumePath,
+) -> Result<()> {
+    if let Some(reference) = reference {
+        volume
+            .link_replace(&candidate::object_path(reference)?, destination)
+            .await?;
+    } else {
+        volume.remove_file(destination).await?;
+    }
+    Ok(())
+}
+
+async fn write_intent(state: &RepostoreState, path: &VolumePath, intent: &Intent) -> Result<()> {
+    let bytes = serde_json::to_vec(intent)?;
+    ensure!(
+        bytes.len() <= obsr_storage_client::scc::MAX_VIEW_MANIFEST_BYTES,
+        "SCC promotion intent exceeds its storage limit"
+    );
+    journal::write(&state.volume, &path.join(INTENT)?, &bytes).await
 }

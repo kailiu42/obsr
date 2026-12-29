@@ -312,6 +312,12 @@ impl Marked {
                 let view = serde_json::from_slice::<candidate::Manifest>(bytes)
                     .context("decoding SCC view manifest")?;
                 candidate::validate_manifest(&view)?;
+                self.objects.extend(
+                    view.unchanged
+                        .into_values()
+                        .flat_map(candidate::Unchanged::objects)
+                        .map(|object| object.sha256),
+                );
                 for package in view.packages.into_values() {
                     self.objects.extend(
                         package

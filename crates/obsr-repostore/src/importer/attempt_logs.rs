@@ -50,6 +50,17 @@ pub(super) async fn record(
     stage_file(volume, job, sealed_log_name, &slot.object(view, job)?).await
 }
 
+pub(super) async fn link_current(
+    volume: &Volume,
+    view: &VolumePath,
+    job: JobAttempt,
+    source: &VolumePath,
+) -> Result<(), StoreError> {
+    volume
+        .link_replace(source, &Slot::Current.object(view, job)?)
+        .await
+}
+
 pub(crate) async fn open(
     volume: &Volume,
     target: &Target,

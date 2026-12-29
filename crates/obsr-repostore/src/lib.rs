@@ -168,6 +168,9 @@ impl Repostore {
         importer::recover(&state)
             .await
             .context("recover repository volume")?;
+        scc::recover_prepares(&state)
+            .await
+            .context("recover local SCC preparations")?;
         Ok(Self {
             state,
             external_prefix: path.trim_end_matches('/').to_owned(),

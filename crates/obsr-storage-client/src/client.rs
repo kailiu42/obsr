@@ -22,6 +22,7 @@ use url::Url;
 
 use crate::cache::single_header;
 use crate::routes::{self, RouteError};
+use crate::scc::{FixedInput, LegacyInput, MAX_INPUT_OPERATION_BYTES};
 use crate::v1::{
     BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
     ExpandRequest, ExpandResponse, ExpandedBlobRequest, GuardedWipeRequest, GuardedWipeResponse,
@@ -91,6 +92,9 @@ pub enum ClientError {
     /// An SCC manifest did not match its immutable reference.
     #[error("invalid SCC job input manifest")]
     InvalidSccManifest,
+    /// An SCC input or freeze response did not match the exact selection.
+    #[error("invalid SCC input selection")]
+    InvalidSccInput,
     /// A conditional repository mutation returned no unique, valid version ETag.
     #[error("missing or invalid repository upload version ETag")]
     InvalidRepositoryVersion,
@@ -803,6 +807,66 @@ impl StorageClient {
             )
             .await?;
         expect_status(response, &[StatusCode::OK, StatusCode::NOT_MODIFIED]).await
+    }
+
+    /// Freezes the exact public catalog selection on its source repository shard.
+    ///
+    /// Keep a committed preparation pin until its returned reference is bound to
+    /// a durable root. The source pins the write itself, but not the assembly
+    /// interval after returning to this caller.
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing, stale, misrouted or inconsistent selections.
+    pub async fn freeze_scc_input(&self, input: &LegacyInput) -> Result<FixedInput, ClientError> {
+        if !input.is_valid() {
+            return Err(ClientError::InvalidSccInput);
+        }
+        let response = self
+            .scc_input_operation(input.shard, routes::scc_freeze_input_url, input)
+            .await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        let fixed = decode_json(response, MAX_INPUT_OPERATION_BYTES).await?;
+        if !input.matches(&fixed) {
+            return Err(ClientError::InvalidSccInput);
+        }
+        Ok(fixed)
+    }
+
+    /// Checks that the exact immutable dependency exists and matches on its owning shard.
+    ///
+    /// Call under a committed preparation pin when assembling a new manifest.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid, unavailable, or inconsistent immutable objects.
+    pub async fn verify_scc_input(&self, input: &FixedInput) -> Result<(), ClientError> {
+        if !input.is_valid() {
+            return Err(ClientError::InvalidSccInput);
+        }
+        let response = self
+            .scc_input_operation(ShardId(input.shard), routes::scc_verify_input_url, input)
+            .await?;
+        expect_status(response, &[StatusCode::NO_CONTENT]).await?;
+        Ok(())
+    }
+
+    async fn scc_input_operation(
+        &self,
+        shard: ShardId,
+        url: impl FnOnce(&Url) -> Result<Url, RouteError>,
+        input: &impl Serialize,
+    ) -> Result<Response, ClientError> {
+        let body = encode_json(input, MAX_INPUT_OPERATION_BYTES)?;
+        let endpoint = self.router.endpoint(ShardKind::Repository, shard).await?;
+        let response = self
+            .request(Method::POST, url(&endpoint.internal_url)?)
+            .await?
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await?;
+        self.check_misdirected(None, response).await
     }
 
     /// Reads the exact consumption manifest from its owning repository shard.
