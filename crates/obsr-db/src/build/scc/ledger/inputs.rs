@@ -24,6 +24,48 @@ pub struct JobInputs {
     pub input_view: Option<(ViewRevision, ViewPinId)>,
 }
 
+/// Resolves inputs for an already-authorized worker binary download.
+///
+/// The caller must first verify the worker capability and its read grant for
+/// the requested artifact. `target` identifies the job's target, not
+/// necessarily the repository being read.
+///
+/// `None` permits reading the public repository view for a persisted ordinary
+/// package job, even after settlement. `Some` requires reading the exact
+/// bounded inputs, even if they have no pinned view. Follow [`inputs_for_lease`]
+/// for the transaction and reader pin lifecycle.
+///
+/// # Errors
+///
+/// Requires READ COMMITTED. Returns stale for an unknown or mismatched job or
+/// a bounded job without a valid live assignment and input snapshot.
+pub async fn inputs_for_worker_download(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    lease: JobLease,
+) -> Result<Option<JobInputs>, SccError> {
+    require_read_committed(tx).await?;
+    lock_repository_writer(tx, target).await?;
+    let bounded: bool = sqlx::query_scalar(
+        "SELECT scc_generation IS NOT NULL FROM build_jobs
+         WHERE id = $1 AND repository_id = $2 AND arch = $3 AND kind = 'package'
+         FOR SHARE",
+    )
+    .bind(lease.job.id.get())
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(SccError::Stale)?;
+    if !bounded {
+        return Ok(None);
+    }
+    locked_inputs_for_lease(tx, target, lease)
+        .await?
+        .map(Some)
+        .ok_or(SccError::Stale)
+}
+
 /// Resolves private inputs from a live assignment, not a caller-chosen view or generation.
 ///
 /// The caller must still authorize the existing worker session and requested artifact.
@@ -46,6 +88,15 @@ pub async fn inputs_for_lease(
 ) -> Result<Option<JobInputs>, SccError> {
     require_read_committed(tx).await?;
     lock_repository_writer(tx, target).await?;
+    locked_inputs_for_lease(tx, target, lease).await
+}
+
+// The caller must hold the repository writer lock in a READ COMMITTED transaction.
+async fn locked_inputs_for_lease(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    lease: JobLease,
+) -> Result<Option<JobInputs>, SccError> {
     let id = lease.job.id.get();
     let attempt = i32::try_from(lease.job.attempt.get()).map_err(|_| SccError::InvalidInput)?;
     let lease_id = i64::try_from(lease.lease_id.get()).map_err(|_| SccError::InvalidInput)?;

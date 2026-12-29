@@ -5,7 +5,7 @@ mod settlement;
 
 pub use inputs::{
     JobInputs, Suppression, actual_inputs, collect_actual_inputs, inputs_for_lease,
-    record_actual_inputs, record_suppression, suppressed,
+    inputs_for_worker_download, record_actual_inputs, record_suppression, suppressed,
 };
 pub use settlement::{Completion, CompletionStatus, retire_terminal, settle};
 pub(in crate::build) use settlement::{apply_outcome, audit_late_completion, import_slot};
