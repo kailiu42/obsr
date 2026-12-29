@@ -4,8 +4,12 @@
 mod imports;
 #[path = "build_scc/lease.rs"]
 mod lease;
+#[path = "build_scc/promotion.rs"]
+mod promotion;
 #[path = "build_scc/publication.rs"]
 mod publication;
+#[path = "build_scc/roots.rs"]
+mod roots;
 
 use std::{error::Error, time::Duration};
 
@@ -522,6 +526,7 @@ async fn job_purge_preserves_inputs_until_slots_and_comparisons_are_retired() ->
             PrivateImport::Result {
                 expected: guard(dispatched, None),
                 candidate: Some(candidate),
+                files: &[],
             },
         )
         .await?
@@ -840,6 +845,7 @@ async fn competing_promotions_require_fresh_merged_manifest() -> TestResult {
             &fixture.target,
             guard(runs[index], None),
             revision,
+            &[],
             None,
         )
         .await;
@@ -864,6 +870,7 @@ async fn competing_promotions_require_fresh_merged_manifest() -> TestResult {
             &fixture.target,
             guard(other, Some(current)),
             stale,
+            &[],
             None
         )
         .await
@@ -889,6 +896,7 @@ async fn competing_promotions_require_fresh_merged_manifest() -> TestResult {
         &fixture.target,
         guard(rebased, Some(current)),
         merged,
+        &[],
         None,
     )
     .await?;

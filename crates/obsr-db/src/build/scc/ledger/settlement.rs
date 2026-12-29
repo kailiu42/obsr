@@ -9,7 +9,7 @@ use crate::build::{
     Target,
     jobs::{JobAttempt, JobLease},
     lock_repository_writer,
-    scc::SccError,
+    scc::{SccError, require_read_committed},
 };
 
 /// Attempt credential and any private candidate prepared by the importer.
@@ -32,13 +32,13 @@ pub enum Completion {
 /// Result of checking the attempt and applying its logical outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionStatus {
-    /// Job is outside the bounded ledger.
+    /// The job is known to be outside the bounded ledger.
     Untracked,
     /// Accepted for the current generation and advanced the run revision.
     Accepted(RunVersion),
     /// This exact logical completion was already recorded.
     Duplicate,
-    /// Stale completion was audited; do not install its candidate or emit success.
+    /// Do not install a candidate or emit success for this stale completion.
     Stale,
 }
 
@@ -90,7 +90,8 @@ impl Slot {
 ///
 /// # Errors
 ///
-/// Returns a merge conflict, an invalid candidate or a database error.
+/// Requires READ COMMITTED. Returns a merge conflict, an invalid candidate or a
+/// database error.
 pub async fn settle(
     tx: &mut PgTransaction<'_>,
     target: &Target,
@@ -108,11 +109,29 @@ pub async fn settle(
     };
     let id = job.id.get();
     let attempt = i32::try_from(job.attempt.get()).map_err(|_| SccError::InvalidInput)?;
+    require_read_committed(tx).await?;
     let mut tx = tx.begin().await?;
     lock_repository_writer(&mut tx, target).await?;
     let Some(slot) = import_slot(&mut tx, id).await? else {
+        let bounded: Option<bool> = sqlx::query_scalar(
+            "SELECT scc_generation IS NOT NULL FROM build_jobs
+             WHERE id = $1 AND repository_id = $2 AND arch = $3 AND kind = 'package'",
+        )
+        .bind(id)
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let status = match bounded {
+            Some(false) => CompletionStatus::Untracked,
+            Some(true) => {
+                audit_late_completion(&mut tx, id, attempt, lease).await?;
+                CompletionStatus::Stale
+            }
+            None => CompletionStatus::Stale,
+        };
         tx.commit().await?;
-        return Ok(CompletionStatus::Untracked);
+        return Ok(status);
     };
     let outcome = record(&mut tx, target, slot, completion, id, attempt, lease).await?;
     if outcome == CompletionStatus::Stale {
@@ -199,9 +218,23 @@ async fn record(
     } else {
         None
     };
-    Ok(CompletionStatus::Accepted(
-        apply_outcome(tx, target, run.version, job, outcome == "succeeded", merge).await?,
-    ))
+    let succeeded = outcome == "succeeded";
+    let version = apply_outcome(tx, target, run.version, job, succeeded, merge).await?;
+    if succeeded {
+        // This path has no signed-file receipt. Only a result known to have no
+        // new files may be used to complete a publication without provenance.
+        sqlx::query(
+            "UPDATE scc_slot SET promotion_no_files = true
+             WHERE job_id = $1 AND EXISTS (
+                 SELECT FROM build_jobs WHERE id = $1
+                 AND (result = 'unchanged' OR (result = 'succeeded' AND manifest = '[]'::jsonb))
+             )",
+        )
+        .bind(job)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(CompletionStatus::Accepted(version))
 }
 
 /// Records a slot outcome after validating the job result and active run under the writer lock.

@@ -28,13 +28,17 @@ pub struct JobInputs {
 ///
 /// The caller must still authorize the existing worker session and requested artifact.
 /// Commit the transaction before reading the returned view, then release its reader pin.
+/// If reading `actual` may outlive job or repository retention, use
+/// [`roots::pin_reader`](crate::build::scc::roots::pin_reader) in the same transaction
+/// before reading it outside the transaction. Release that independent pin after reading.
 ///
 /// # Errors
 ///
 /// Requires READ COMMITTED so the generation check sees writes committed before
-/// the repository lock was acquired. Returns stale for a superseded or expired
-/// bounded assignment, or a database error.
-/// A normal job with no bounded slot returns `None`.
+/// the repository lock was acquired. Returns stale unless the exact live
+/// assignment is found, and for a bounded assignment whose run is no longer
+/// active or whose slot was retired. Only a live ordinary package job returns
+/// `None`.
 pub async fn inputs_for_lease(
     tx: &mut PgTransaction<'_>,
     target: &Target,
@@ -45,38 +49,43 @@ pub async fn inputs_for_lease(
     let id = lease.job.id.get();
     let attempt = i32::try_from(lease.job.attempt.get()).map_err(|_| SccError::InvalidInput)?;
     let lease_id = i64::try_from(lease.lease_id.get()).map_err(|_| SccError::InvalidInput)?;
-    let bounded: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM scc_slot WHERE job_id = $1)")
-            .bind(id)
-            .fetch_one(&mut **tx)
-            .await?;
-    if !bounded {
+    let (generation, actual, input): (Option<i64>, Option<Json<ArtifactRef>>, Option<i64>) =
+        sqlx::query_as(
+            "WITH locked AS MATERIALIZED (
+                SELECT id, scc_generation, lease_expires_at FROM build_jobs
+                WHERE id = $1 AND attempt = $2 AND lease_id = $3
+                  AND repository_id = $4 AND arch = $5 AND kind = 'package'
+                  AND state IN ('dispatched', 'building') AND cancel_mode IS NULL
+                FOR SHARE
+             )
+             SELECT j.scc_generation, input.actual_ref, input.input_view FROM locked j
+             LEFT JOIN LATERAL (
+                SELECT i.actual_ref, s.input_view FROM scc_slot s
+                JOIN scc_member m USING (repository_id, arch, generation, member)
+                JOIN scc_run r ON r.id = m.run_id
+                JOIN scc_generation g ON g.id = s.generation
+                JOIN repositories repo ON repo.id = s.repository_id
+                JOIN projects p ON p.id = repo.project_id AND p.deleted_at IS NULL
+                LEFT JOIN scc_project_policy policy ON policy.project_id = p.id
+                JOIN scc_job_input i ON i.job_id = s.job_id
+                WHERE s.job_id = j.id AND s.generation = j.scc_generation
+                  AND s.repository_id = $4 AND s.arch = $5 AND r.state = 'running'
+                  AND coalesce(policy.effective_revision, 0) = g.effective_policy_revision
+             ) input ON true
+             WHERE j.lease_expires_at > clock_timestamp()",
+        )
+        .bind(id)
+        .bind(attempt)
+        .bind(lease_id)
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(SccError::Stale)?;
+    if generation.is_none() {
         return Ok(None);
     }
-    let (Json(actual), input): (Json<ArtifactRef>, Option<i64>) = sqlx::query_as(
-        "SELECT i.actual_ref, s.input_view FROM scc_slot s
-         JOIN scc_member m USING (repository_id, arch, generation, member)
-         JOIN scc_run r ON r.id = m.run_id
-         JOIN scc_generation g ON g.id = s.generation
-         JOIN repositories repo ON repo.id = s.repository_id
-         JOIN projects p ON p.id = repo.project_id AND p.deleted_at IS NULL
-         LEFT JOIN scc_project_policy policy ON policy.project_id = p.id
-         JOIN build_jobs j ON j.id = s.job_id
-         JOIN scc_job_input i ON i.job_id = j.id
-         WHERE j.id = $1 AND j.attempt = $2 AND j.lease_id = $3
-         AND s.repository_id = $4 AND s.arch = $5 AND r.state = 'running'
-         AND coalesce(policy.effective_revision, 0) = g.effective_policy_revision
-         AND j.cancel_mode IS NULL AND j.lease_expires_at > clock_timestamp()
-         FOR SHARE OF j",
-    )
-    .bind(id)
-    .bind(attempt)
-    .bind(lease_id)
-    .bind(target.repository_id)
-    .bind(target.arch.as_str())
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(SccError::Stale)?;
+    let Json(actual) = actual.ok_or(SccError::Stale)?;
     let input_view = if let Some(revision) = input.map(ViewRevision) {
         let pin = views::pin_view(tx, target, revision, PinKind::Reader)
             .await?

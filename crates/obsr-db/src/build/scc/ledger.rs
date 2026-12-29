@@ -21,6 +21,7 @@ use sqlx::{Acquire, PgConnection, PgTransaction, types::Json};
 
 use super::super::jobs::{NewBuildJob, PgBuildJobs};
 use super::super::{SchedulerEpoch, Target};
+use super::promotion::{self, PromotionInstall};
 use super::{SccError, active_project, lock_target, policy, views};
 use crate::events::{self, NewEvent};
 use crate::transitions::StateMachine;
@@ -370,6 +371,7 @@ pub async fn reconcile(
             .await?
             .into_iter()
             .collect();
+    let member_count = old_members.len();
     for component in components {
         for member in component.members {
             old_members.remove(member.as_str());
@@ -378,6 +380,7 @@ pub async fn reconcile(
     if !old_members.is_empty() {
         return Err(SccError::InvalidInput);
     }
+    let mut carry_rebase = false;
     for version in replaced {
         let run = checked_run(&mut tx, target, *version).await?;
         if run.version.generation != generation {
@@ -391,6 +394,11 @@ pub async fn reconcile(
             return Err(SccError::InvalidInput);
         }
         check_policy(&mut tx, target, &run).await?;
+        if let ([_], [component]) = (replaced, components) {
+            carry_rebase = run.component == component.key
+                && run.graph_hash == component.graph_hash
+                && member_count == component.members.len();
+        }
         wave = wave.max(run.wave);
         finish_row(&mut tx, &run, RunState::Superseded, None).await?;
     }
@@ -402,6 +410,9 @@ pub async fn reconcile(
         &mut tx, target, generation, wave, stable, components, &owners,
     )
     .await?;
+    if carry_rebase {
+        promotion::carry_rebase(&mut tx, replaced[0], runs[0]).await?;
+    }
     tx.commit().await?;
     Ok(runs)
 }
@@ -559,8 +570,11 @@ pub async fn dispatch(
         .await?;
     record_actual_inputs(&mut tx, job, dispatch.actual).await?;
     sqlx::query(
-        "INSERT INTO scc_slot (repository_id, arch, generation, member, wave, job_id, input_view)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        "WITH bounded AS (
+             UPDATE build_jobs SET scc_generation = $3 WHERE id = $6 RETURNING id
+         )
+         INSERT INTO scc_slot (repository_id, arch, generation, member, wave, job_id, input_view)
+         SELECT $1, $2, $3, $4, $5, id, $7 FROM bounded",
     )
     .bind(target.repository_id)
     .bind(target.arch.as_str())
@@ -735,18 +749,25 @@ pub async fn finish_observation(
 ///
 /// After a pointer conflict, solve and merge against the new stable manifest.
 /// Attach the new merged candidate with [`reconcile`] before retrying.
+/// Supply every member's latest private artifact-producing attempt in `installs`,
+/// even when its replacement index is empty. For unchanged or never-built
+/// members without a receipt, supply no entry. The caller must hold the target
+/// writer lock while installing the indexes and updating success metadata in
+/// this transaction. On any error, roll back the outer transaction as well.
 /// `repository_finished` is supplied only when the ordinary repository-completion
 /// criteria also hold. Observe runs never call this interface.
 ///
 /// # Errors
 ///
-/// Rejects stale runs or views, pending or failed jobs, and database failures.
+/// Rejects stale runs or views, pending, failed or unproven jobs, mismatched
+/// installation rows and database failures.
 pub async fn promote(
     tx: &mut PgTransaction<'_>,
     epoch: &SchedulerEpoch,
     target: &Target,
     guard: Guard,
     merged: ViewRevision,
+    installs: &[PromotionInstall<'_>],
     repository_finished: Option<NewEvent<'_>>,
 ) -> Result<(), SccError> {
     let mut tx = tx.begin().await?;
@@ -759,6 +780,7 @@ pub async fn promote(
     {
         return Err(SccError::InvalidInput);
     }
+    promotion::verify_installs(&mut tx, target, run.version, installs).await?;
     views::promote_locked(&mut tx, target, guard.stable, merged).await?;
     finish_row(&mut tx, &run, RunState::Stable, None).await?;
     if let Some(event) = repository_finished {

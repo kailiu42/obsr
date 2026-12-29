@@ -2,6 +2,8 @@
 
 pub mod ledger;
 pub mod policy;
+pub mod promotion;
+pub mod roots;
 pub mod views;
 
 use sqlx::PgTransaction;

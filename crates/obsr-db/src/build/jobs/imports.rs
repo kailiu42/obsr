@@ -6,11 +6,13 @@ use sqlx::{Acquire, PgConnection, PgTransaction, types::Json};
 
 use super::{BuildImport, JobAttempt, JobLease, PgBuildJobs, ResultFile, from_db_attempt};
 use crate::build::{
-    BuildError, Target, history, lock_repository_writer,
+    BuildError, Target,
+    binaries::BinaryFile,
+    history, lock_repository_writer,
     scc::{
         SccError,
         ledger::{self, CompletionStatus, Guard},
-        require_read_committed, views,
+        promotion, require_read_committed, views,
     },
 };
 
@@ -20,7 +22,7 @@ macro_rules! import_rows {
         concat!(
             "SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,
                     j.srcmd5, j.verifymd5, j.meta, j.meta_md5,
-                    j.committed_lease_id, j.result, j.manifest, t.attempt AS sign_attempt,
+                    j.committed_lease_id, j.result, j.manifest, j.scc_generation, t.attempt AS sign_attempt,
                     t.key_fingerprint, t.signed_outputs::text AS signed_outputs
              FROM repositories r JOIN build_jobs j ON j.repository_id = r.id
              LEFT JOIN sign_tasks t ON t.job_id = j.id AND t.job_attempt = j.attempt
@@ -81,6 +83,9 @@ pub enum PrivateImport<'a> {
         expected: Guard,
         /// View containing the validated artifacts and metadata of a successful build.
         candidate: Option<ViewRevision>,
+        /// Complete final index files, after signing, excluding log and metadata.
+        /// Only a successful build may supply files.
+        files: &'a [BinaryFile],
     },
     /// The committed output could not be validated or imported.
     Invalid {
@@ -166,7 +171,12 @@ impl PgBuildJobs {
             return Ok(None);
         };
         let ownership = match ledger::import_slot(tx, id).await? {
-            None => ImportOwnership::Ordinary,
+            None => match row.scc_generation {
+                Some(generation) => ImportOwnership::Stale {
+                    generation: Generation(generation),
+                },
+                None => ImportOwnership::Ordinary,
+            },
             Some(slot) => {
                 if !slot.matches(&key.target) {
                     return Err(SccError::InvalidInput);
@@ -220,15 +230,13 @@ impl PgBuildJobs {
         }
         require_read_committed(tx).await?;
         lock_repository_writer(tx, &key.target).await?;
-        let Some(slot) = ledger::import_slot(tx, id).await? else {
-            return Ok(CompletionStatus::Untracked);
-        };
-        if !slot.matches(&key.target) {
+        let slot = ledger::import_slot(tx, id).await?;
+        if slot.as_ref().is_some_and(|slot| !slot.matches(&key.target)) {
             return Ok(CompletionStatus::Stale);
         }
         let mut settlement = tx.begin().await?;
-        let locked: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT state, result FROM build_jobs
+        let locked: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT state, result, scc_generation FROM build_jobs
              WHERE id = $1 AND attempt = $2 AND committed_lease_id = $3
                AND repository_id = $4 AND arch = $5 AND repo_shard_id = $6 AND kind = 'package'
              FOR UPDATE",
@@ -241,28 +249,40 @@ impl PgBuildJobs {
         .bind(key.shard)
         .fetch_optional(&mut *settlement)
         .await?;
-        let Some((state, outcome)) = locked else {
+        let Some((state, outcome, generation)) = locked else {
             // Audit a superseded credential only on the correct route; a wrong
             // shard must not consume the audit identity of the real submission.
-            let routed = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT FROM build_jobs WHERE id = $1 AND repo_shard_id = $2)",
+            let bounded_route = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM build_jobs
+                 WHERE id = $1 AND repo_shard_id = $2 AND repository_id = $3 AND arch = $4
+                   AND scc_generation IS NOT NULL)",
             )
             .bind(id)
             .bind(key.shard)
+            .bind(key.target.repository_id)
+            .bind(key.target.arch.as_str())
             .fetch_one(&mut *settlement)
             .await?;
-            if routed {
+            if bounded_route {
                 ledger::audit_late_completion(&mut settlement, id, attempt, lease_id).await?;
             }
             settlement.commit().await?;
             return Ok(CompletionStatus::Stale);
         };
-        if slot.outcome.is_some() && matches!(state.as_str(), "done" | "failed") {
+        if slot.is_none() && generation.is_none() {
+            settlement.commit().await?;
+            return Ok(CompletionStatus::Untracked);
+        }
+        if slot.as_ref().is_some_and(|slot| slot.outcome.is_some())
+            && matches!(state.as_str(), "done" | "failed")
+        {
             settlement.commit().await?;
             return Ok(CompletionStatus::Duplicate);
         }
         if let Some(outcome) = outcome.filter(|_| state == "finished") {
-            if let Some(run) = slot.live_run(&mut settlement, &key.target).await? {
+            if let Some(slot) = slot
+                && let Some(run) = slot.live_run(&mut settlement, &key.target).await?
+            {
                 if slot.outcome.is_some() {
                     return Err(SccError::Conflict);
                 }
@@ -294,22 +314,33 @@ async fn finish_private(
     outcome: &str,
     result: PrivateImport<'_>,
 ) -> Result<ledger::RunVersion, SccError> {
-    let (expected, candidate, reason) = match result {
+    let (expected, candidate, files, reason) = match result {
         PrivateImport::Result {
             expected,
             candidate,
+            files,
         } => {
-            if (outcome == "succeeded") != candidate.is_some() {
+            if (outcome == "succeeded") != candidate.is_some()
+                || (candidate.is_none() && !files.is_empty())
+            {
                 return Err(SccError::InvalidInput);
             }
-            (expected, candidate, None)
+            (expected, candidate, files, None)
         }
-        PrivateImport::Invalid { expected, reason } => (expected, None, Some(reason)),
+        PrivateImport::Invalid { expected, reason } => (expected, None, &[][..], Some(reason)),
         PrivateImport::Stale => return Err(SccError::InvalidInput),
     };
     let succeeded = reason.is_none() && matches!(outcome, "succeeded" | "unchanged");
     let version =
         ledger::apply_outcome(tx, target, run, id, succeeded, Some((expected, candidate))).await?;
+    if let Some(candidate) = candidate {
+        promotion::record_receipt(tx, run, (id, attempt), candidate, files).await?;
+    } else if succeeded {
+        sqlx::query("UPDATE scc_slot SET promotion_no_files = true WHERE job_id = $1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
     let (state, history) = if reason.is_some() {
         ("failed", history::Settlement::ImportFailed)
     } else {
@@ -355,6 +386,7 @@ struct ImportRow {
     committed_lease_id: i64,
     result: String,
     manifest: Json<Vec<ResultFile>>,
+    scc_generation: Option<i64>,
     sign_attempt: Option<i32>,
     key_fingerprint: Option<String>,
     signed_outputs: Option<String>,
@@ -366,7 +398,7 @@ pub(super) async fn claim_ordinary(
     limit: u32,
 ) -> Result<Vec<BuildImport>, BuildError> {
     sqlx::query_as::<_, ImportRow>(import_rows!(
-        "AND j.repo_shard_id = $1 AND NOT EXISTS (SELECT FROM scc_slot s WHERE s.job_id = j.id)
+        "AND j.repo_shard_id = $1 AND j.scc_generation IS NULL
          ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED"
     ))
     .bind(shard)
