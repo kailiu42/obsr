@@ -19,6 +19,11 @@ Follow the [release guide](deploy/release/README.md) to verify the
 checksums and provenance, check the host glibc floor, and install or roll
 back the packages. The native KVM runner does not include a kernel or initrd.
 
+Use the OBSR Rust `osc` release to connect to OBSR. Online compatibility with
+the upstream Python `osc` is not guaranteed; OBSR does not block clients based
+on their identity. The Rust CLI retains its `oscrc` compatibility, `.osc` v2
+working-copy interoperability, and command-line conventions.
+
 ## Quickstart
 
 From the repository root, with the [quickstart prerequisites](docs/quickstart.md#prerequisites):

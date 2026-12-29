@@ -7,7 +7,7 @@ use obsr_model::types::{PackageName, ProjectName};
 use obsr_model::xml::directory::DirectoryItem;
 use obsr_model::xml::keyinfo::{PublicKey, SslCertificate};
 use obsr_model::xml::{Directory, ProjectMeta};
-use reqwest::{Method, Response, StatusCode};
+use reqwest::{Method, Response};
 use serde::Deserialize;
 
 use super::Remote;
@@ -89,25 +89,16 @@ pub struct MetaWrite<'a> {
     pub message: Option<&'a str>,
 }
 
-/// Public signing material returned by the modern project key endpoint.
+/// Public signing material returned by the project key endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
 pub struct SigningKeys {
     /// GPG public keys, including inherited keys reported by the server.
     #[serde(rename = "pubkey", default)]
     pub public_keys: Vec<PublicKey>,
-    /// SSL certificates, when available.
+    /// SSL certificates, including inherited certificates reported by the server.
     #[serde(rename = "sslcert", default)]
     pub certificates: Vec<SslCertificate>,
-}
-
-/// Signing material to retrieve from an older OBS server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LegacyKey {
-    /// ASCII-armored GPG public key.
-    PublicKey,
-    /// PEM-encoded SSL certificate.
-    Certificate,
 }
 
 /// A mutation of a project's own signing key.
@@ -344,11 +335,11 @@ impl Remote<'_> {
         Ok(())
     }
 
-    /// Fetch the public keys and certificates reported by a modern OBS server.
+    /// Fetch the project's public signing material, including any server-resolved inheritance.
     ///
     /// # Errors
     ///
-    /// Returns request or XML decoding errors. Older servers may return HTTP 404.
+    /// Returns request or XML decoding errors.
     pub async fn signing_keys(&self, project: &ProjectName) -> Result<SigningKeys, ApiError> {
         let response = self
             .send(
@@ -360,51 +351,6 @@ impl Remote<'_> {
             .await?;
         let SigningKeyDocument::KeyInfo(keys) = ApiClient::decode_xml(response).await?;
         Ok(keys)
-    }
-
-    /// Read signing material from the legacy endpoints, optionally trying parent projects.
-    ///
-    /// # Errors
-    ///
-    /// Returns request or response I/O errors, except that HTTP 404 means no key was found.
-    pub async fn legacy_signing_key(
-        &self,
-        project: &ProjectName,
-        key: LegacyKey,
-        traverse: bool,
-    ) -> Result<Option<Bytes>, ApiError> {
-        let parents = traverse.then(|| project.parents()).into_iter().flatten();
-        for name in std::iter::once(project.as_str()).chain(parents) {
-            let response = match key {
-                LegacyKey::PublicKey => {
-                    self.send(
-                        Method::GET,
-                        &["source", name, "_pubkey"],
-                        &[],
-                        RequestBody::Empty,
-                    )
-                    .await
-                }
-                LegacyKey::Certificate => {
-                    self.send(
-                        Method::GET,
-                        &["source", name, "_project", "_sslcert"],
-                        &[("meta", QueryValue::Bool(true))],
-                        RequestBody::Empty,
-                    )
-                    .await
-                }
-            };
-            match response {
-                Ok(response) => return Ok(Some(response.bytes().await?)),
-                Err(ApiError::Http {
-                    code: StatusCode::NOT_FOUND,
-                    ..
-                }) => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(None)
     }
 
     /// Create, extend, or delete a project's key without modifying an ancestor.

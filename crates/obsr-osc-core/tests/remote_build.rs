@@ -394,6 +394,11 @@ async fn long_poll_restarts_after_gateway_errors_with_capped_backoff() {
     Mock::given(method("GET"))
         .and(path(RESULT_PATH))
         .and(query_param("oldstate", old_state))
+        .and(query_param("package", "pkg"))
+        .and(query_param("multibuild", "1"))
+        .and(query_param("locallink", "1"))
+        .and(query_param("repository", "standard"))
+        .and(query_param("arch", "x86_64"))
         .respond_with(move |_: &Request| {
             let request_number = {
                 let mut times = request_times.lock().expect("lock request times");
@@ -411,7 +416,11 @@ async fn long_poll_restarts_after_gateway_errors_with_capped_backoff() {
         .await;
 
     let mut filters = ResultsQuery::default();
+    filters.package = Some("pkg");
     filters.old_state = Some(old_state);
+    filters.multibuild = true;
+    filters.repositories = &["standard"];
+    filters.arches = &["x86_64"];
     let page = timeout(TEST_TIMEOUT, remote.results("testproject", &filters))
         .await
         .expect("long poll should finish")

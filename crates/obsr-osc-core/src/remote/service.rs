@@ -75,8 +75,8 @@ pub struct ServiceMerge {
 impl Remote<'_> {
     /// Fetch the inherited part of a package's service plan, in server order.
     ///
-    /// A missing package falls back to `_project`. Older servers that respond
-    /// with 400 or 403 are treated as not supplying a project plan.
+    /// A package lookup that returns 404 with the OBS code `unknown_package`
+    /// falls back to `_project` once.
     ///
     /// # Errors
     ///
@@ -96,23 +96,20 @@ impl Remote<'_> {
                 MAX_SERVICE_BYTES,
             )
         };
-        let result = match fetch(package).await {
-            Err(ApiError::Http {
-                code: StatusCode::NOT_FOUND,
-                ..
-            }) if package != "_project" => fetch("_project").await,
+        let raw = match fetch(package).await {
+            Err(
+                error @ ApiError::Http {
+                    code: StatusCode::NOT_FOUND,
+                    ..
+                },
+            ) if package != "_project" && error.error_code() == Some("unknown_package") => {
+                fetch("_project").await
+            }
             result => result,
-        };
-        match result {
-            Ok(raw) => Services::parse(&raw)
-                .map(Services::into_plan)
-                .map_err(|error| WcError::Invalid(error.to_string())),
-            Err(ApiError::Http {
-                code: StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN,
-                ..
-            }) => Ok(ServicePlan::default()),
-            Err(error) => Err(error.into()),
-        }
+        }?;
+        Services::parse(&raw)
+            .map(Services::into_plan)
+            .map_err(|error| WcError::Invalid(error.to_string()))
     }
 
     /// Ask the server to start a new run without waiting for it to finish.

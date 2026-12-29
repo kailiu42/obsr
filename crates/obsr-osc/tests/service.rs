@@ -423,27 +423,76 @@ async fn manual_service_without_a_configured_sandbox_leaves_the_checkout_unchang
 }
 
 #[tokio::test]
-async fn missing_package_falls_back_to_project_but_missing_project_is_an_error() {
-    for fallback_status in [200, 400, 403, 404] {
-        let server = ScriptedServer::start([
-            post(PROJECT_SERVICES, 404, ""),
-            post(FALLBACK, fallback_status, "<services/>"),
-        ])
-        .await;
-        let (dir, mut cli) = osc(&server.uri());
-        checkout(&dir, &server.uri());
-        let output = command(&mut cli, &["precommit"]).await;
-        if fallback_status == 404 {
+async fn missing_package_falls_back_once_and_accepts_an_empty_project_plan() {
+    let server = ScriptedServer::start([
+        post(PROJECT_SERVICES, 404, "")
+            .with_response_header("X-Opensuse-Errorcode", "unknown_package"),
+        post(FALLBACK, 200, "<services/>"),
+    ])
+    .await;
+    let (dir, mut cli) = osc(&server.uri());
+    checkout(&dir, &server.uri());
+    check(command(&mut cli, &["precommit"]).await, 0, "", "");
+    server.verify().expect("exactly one project fallback");
+}
+
+#[tokio::test]
+async fn project_service_lookup_errors_are_reported_without_running_local_services() {
+    let errors = [
+        (400, "unknown_package", "Bad Request"),
+        (403, "permission_denied", "Forbidden"),
+        (404, "", "Not Found"),
+        (404, "unrecognized", "Not Found"),
+        (404, "unknown_project", "Not Found"),
+    ];
+    for path in [PROJECT_SERVICES, FALLBACK] {
+        let fallback_only = [(404, "unknown_package", "Not Found")];
+        let cases = if path == FALLBACK {
+            &fallback_only[..]
+        } else {
+            &[][..]
+        };
+        for (status, label, reason) in errors.into_iter().chain(cases.iter().copied()) {
+            let mut steps = Vec::new();
+            if path == FALLBACK {
+                steps.push(
+                    post(PROJECT_SERVICES, 404, "")
+                        .with_response_header("X-Opensuse-Errorcode", "unknown_package"),
+                );
+            }
+            let mut failure = post(path, status, "");
+            if !label.is_empty() {
+                failure = failure.with_response_header("X-Opensuse-Errorcode", label);
+            }
+            steps.push(failure);
+            let server = ScriptedServer::start(steps).await;
+            let (dir, mut cli) = osc(&server.uri());
+            let xml = "<services><service name='set_version' mode='localonly'/></services>";
+            let package = tracked_service(&dir, &server.uri(), xml);
+            let generated = dir.path().join("_service:set_version:old");
+            std::fs::write(&generated, b"previous result").expect("write prior service result");
+
             check(
-                output,
+                command(&mut cli, &["precommit"]).await,
                 1,
                 "",
-                "Server returned an error: HTTP Error 404: Not Found\n",
+                &format!("Server returned an error: HTTP Error {status}: {reason}\n"),
             );
-        } else {
-            check(output, 0, "", "");
+            server.verify().expect("only the expected lookup requests");
+            assert_eq!(
+                package.store.files_raw().expect("working manifest"),
+                BASE_MANIFEST.as_bytes()
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("_service")).expect("local service"),
+                xml
+            );
+            assert_eq!(
+                std::fs::read(generated).expect("prior result"),
+                b"previous result"
+            );
+            assert!(!dir.path().join(".old").exists());
         }
-        server.verify().expect("only one project fallback per 404");
     }
 }
 

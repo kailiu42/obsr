@@ -740,12 +740,15 @@ async fn added_missing2_sha256() {
 async fn rejects_unknown_inherited_service_before_upload_after_project_fallback() {
     let mut tx = Transaction::new("simple", "testSimple_filesremote");
     tx.steps.pop();
-    tx.steps.push(ScriptedStep::new(
-        "POST",
-        "/source/osctest/simple?cmd=getprojectservices",
-        404,
-        "",
-    ));
+    tx.steps.push(
+        ScriptedStep::new(
+            "POST",
+            "/source/osctest/simple?cmd=getprojectservices",
+            404,
+            "",
+        )
+        .with_response_header("X-Opensuse-Errorcode", "unknown_package"),
+    );
     tx.steps.push(ScriptedStep::new(
         "POST",
         "/source/osctest/_project?cmd=getprojectservices",
@@ -762,6 +765,65 @@ async fn rejects_unknown_inherited_service_before_upload_after_project_fallback(
     assert_eq!(output, "");
     assert_manifest(&wc, "testSimple_filesremote");
     assert_states(&wc, &[("nochange", Modified)]);
+}
+
+#[tokio::test]
+async fn project_service_lookup_errors_stop_commit_before_services_or_upload() {
+    const PACKAGE: &str = "/source/osctest/simple?cmd=getprojectservices";
+    const PROJECT: &str = "/source/osctest/_project?cmd=getprojectservices";
+    for (path, status, label) in [
+        (PACKAGE, 403, "permission_denied"),
+        (PACKAGE, 404, "unknown_project"),
+        (PROJECT, 403, "permission_denied"),
+        (PROJECT, 404, "unknown_package"),
+    ] {
+        let (temp, wc) = checkout("simple");
+        let root = wc.store.root();
+        let definition = root.join("_service");
+        let local = br#"<services><service name="set_version" mode="localonly"/></services>"#;
+        fs::write(&definition, local).expect("write local service");
+        let generated = root.join("_service:set_version:previous.spec");
+        fs::write(&generated, b"previous result").expect("write prior service result");
+        let manifest = wc.store.files_raw().expect("manifest before commit");
+
+        let mut tx = Transaction::new("simple", "testSimple_filesremote");
+        tx.steps.pop();
+        if path == PROJECT {
+            tx.steps.push(
+                ScriptedStep::new("POST", PACKAGE, 404, "")
+                    .with_response_header("X-Opensuse-Errorcode", "unknown_package"),
+            );
+        }
+        tx.steps.push(
+            ScriptedStep::new("POST", path, status, "")
+                .with_response_header("X-Opensuse-Errorcode", label),
+        );
+        let (result, output) = tx
+            .run_in(
+                &temp,
+                &wc,
+                transaction_options(&[]),
+                &GeneralOptions::default(),
+            )
+            .await;
+        let Err(WcError::Api(error @ ApiError::Http { code, .. })) = result else {
+            panic!("expected HTTP lookup error from {path}, got {result:?}");
+        };
+        assert_eq!(code.as_u16(), status);
+        assert_eq!(error.error_code(), Some(label));
+        assert_eq!(output, "");
+        assert_eq!(
+            wc.store.files_raw().expect("manifest after commit"),
+            manifest
+        );
+        assert_eq!(fs::read(definition).expect("local service"), local);
+        assert_eq!(
+            fs::read(generated).expect("prior result"),
+            b"previous result"
+        );
+        assert_states(&wc, &[("nochange", Modified)]);
+        assert!(!root.join(".old").exists());
+    }
 }
 
 #[tokio::test]

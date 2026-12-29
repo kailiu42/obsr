@@ -16,7 +16,8 @@ const PROJECT_SERVICES: &str =
 #[tokio::test]
 async fn unselected_inherited_services_do_not_need_a_sandbox_or_clear_existing_results() {
     let server = ScriptedServer::start(vec![
-        ScriptedStep::new("POST", "/source/P/K?cmd=getprojectservices", 404, ""),
+        ScriptedStep::new("POST", "/source/P/K?cmd=getprojectservices", 404, "")
+            .with_response_header("X-Opensuse-Errorcode", "unknown_package"),
         ScriptedStep::new(
             "POST",
             "/source/P/_project?cmd=getprojectservices",
@@ -73,6 +74,39 @@ async fn unselected_inherited_services_do_not_need_a_sandbox_or_clear_existing_r
         manifest
     );
     assert!(!root.join(".old").exists());
+}
+
+#[tokio::test]
+async fn project_service_lookup_does_not_retry_the_project_itself() {
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/source/P/_project?cmd=getprojectservices",
+        404,
+        "",
+    )
+    .with_response_header("X-Opensuse-Errorcode", "unknown_package")])
+    .await;
+    let temp = tempfile::tempdir().expect("test directory");
+    let uri = server.uri();
+    let rc = temp.path().join("oscrc");
+    fs::write(
+        &rc,
+        format!("[general]\napiurl={uri}\n[{uri}]\nallow_http=1\n"),
+    )
+    .expect("write client configuration");
+    let host = Config::load(Some(&rc), Some(&uri), &[], None)
+        .expect("client config")
+        .active;
+    let url = host.apiurl.clone();
+    let client = ApiClient::secondary(host, temp.path().join("tokens")).expect("client");
+    let remote = Remote::new(&client, &url).expect("remote");
+
+    let error = remote
+        .project_services("P", "_project")
+        .await
+        .expect_err("missing _project must propagate");
+    assert_eq!(error.to_string(), "HTTP Error 404: Not Found");
+    server.verify().expect("exactly one _project lookup");
 }
 
 #[tokio::test]

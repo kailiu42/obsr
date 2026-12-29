@@ -6,11 +6,9 @@ use std::io::{self, Write};
 use anyhow::Result;
 use obsr_model::types::ProjectName;
 use obsr_model::xml::keyinfo::{PublicKey, SslCertificate};
-use obsr_osc_core::api::ApiError;
 use obsr_osc_core::remote::Remote;
-use obsr_osc_core::remote::source::{LegacyKey, SigningKeyChange};
+use obsr_osc_core::remote::source::SigningKeyChange;
 use obsr_osc_core::store::Store;
-use reqwest::StatusCode;
 use time::OffsetDateTime;
 
 use super::results::normalize_project;
@@ -30,9 +28,10 @@ pub(crate) struct Args {
     /// Delete the project signing key; it cannot be restored.
     #[arg(long)]
     delete: bool,
-    /// Do not search parent projects on servers using the legacy endpoints.
-    #[arg(long)]
-    notraverse: bool,
+    /// Accepted for compatibility. The client never searches parent projects;
+    /// the server may return inherited material.
+    #[arg(long = "notraverse")]
+    _notraverse: bool,
     /// Show the SSL certificate instead of the GPG public key.
     #[arg(long)]
     sslcert: bool,
@@ -75,36 +74,16 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
         return Ok(());
     }
 
-    match remote.signing_keys(&project).await {
-        Ok(keys) => {
-            let mut out = io::stdout().lock();
-            if args.sslcert {
-                for certificate in &keys.certificates {
-                    write_certificate(&mut out, certificate)?;
-                }
-            } else {
-                for key in &keys.public_keys {
-                    write_public_key(&mut out, key)?;
-                }
-            }
+    let keys = remote.signing_keys(&project).await?;
+    let mut out = io::stdout().lock();
+    if args.sslcert {
+        for certificate in &keys.certificates {
+            write_certificate(&mut out, certificate)?;
         }
-        Err(ApiError::Http {
-            code: StatusCode::NOT_FOUND,
-            ..
-        }) => {
-            let kind = if args.sslcert {
-                LegacyKey::Certificate
-            } else {
-                LegacyKey::PublicKey
-            };
-            if let Some(key) = remote
-                .legacy_signing_key(&project, kind, !args.notraverse)
-                .await?
-            {
-                writeln!(io::stdout().lock(), "{}", str::from_utf8(&key)?)?;
-            }
+    } else {
+        for key in &keys.public_keys {
+            write_public_key(&mut out, key)?;
         }
-        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
