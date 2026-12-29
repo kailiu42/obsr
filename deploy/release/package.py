@@ -3,27 +3,29 @@
 """Package the native release build outputs without recording host metadata."""
 
 import argparse
+from contextlib import contextmanager
 import gzip
 import hashlib
 import io
 import json
+import mmap
 import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 import tarfile
 import tempfile
 
 
 ARCHES = ("x86_64", "aarch64")
-NAMES = ("obsr-worker", "obsr-osc", "obsr-native-runner")
-WORKER, OSC, RUNNER = NAMES
+NAMES = ("obsr-worker", "obsr-osc")
+WORKER, OSC = NAMES
 PAYLOAD = {
     WORKER: ("bin/obsr-worker", "systemd/obsr-worker.service",
              "systemd/obsr-worker@.service", "worker.example.yaml"),
     OSC: ("bin/osc",),
-    RUNNER: ("native-runner.cpio", "NOTICE", "packages.json", "sources.json"),
 }
 BINARY_LICENSES = tuple(f"licenses/{name}" for name in (
     "GPL-2.0.txt", "GPL-3.0.txt", "THIRD-PARTY-LICENSES.html", "libsolv-LICENSE.BSD",
@@ -34,6 +36,16 @@ COMMIT = r"[0-9a-f]{40}"
 GLIBC = r"[0-9]+\.[0-9]+(?:\.[0-9]+)?"
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 DEPLOY = Path(__file__).resolve().parents[1]
+ELF_IDENT = b"\x7fELF\x02\x01\x01"  # ELF64, little-endian, current version
+ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
+PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
+SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
+DYNAMIC_ENTRY = struct.Struct("<qQ")
+MACHINES = {"x86_64": 62, "aarch64": 183}
+PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
+PF_X, PF_W, PF_R = 1, 2, 4
+SHT_NULL, SHT_DYNAMIC, SHT_NOBITS = 0, 6, 8
+DT_NULL, DT_NEEDED = 0, 1
 
 
 def identity_flags(parser):
@@ -55,6 +67,10 @@ def validate_identity(args):
 
 def package_root(name, version, arch):
     return f"{name}-{version}-{arch}"
+
+
+def archive_names(version, arch):
+    return {package_root(name, version, arch) + ".tar.gz": name for name in NAMES}
 
 
 def file_mode(name):
@@ -83,33 +99,97 @@ def require_regular(path):
     return path
 
 
-def license_tree(root):
-    if not stat.S_ISDIR(root.lstat().st_mode):
-        raise ValueError(f"not a real license directory: {root}")
-    for path in root.iterdir():
-        mode = path.lstat().st_mode
-        if stat.S_ISDIR(mode):
-            yield from license_tree(path)
-        elif stat.S_ISREG(mode):
-            yield path
-        else:
-            raise ValueError(f"unsupported license entry: {path}")
-
-
 def sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def payload(args, name):
-    if name == RUNNER:
-        files = {path: require_regular(args.runner / path) for path in PAYLOAD[name]}
-        files.update({safe_path(p.relative_to(args.runner).as_posix()): p
-                      for p in license_tree(args.runner / "licenses")})
-        if "licenses/OBSR.txt" not in files:
-            raise ValueError("runner is missing licenses/OBSR.txt")
-        return files
+@contextmanager
+def mapped_elf(path):
+    with require_regular(path).open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size < ELF_HEADER.size:
+            raise ValueError(f"truncated ELF header: {path}")
+        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            yield data
 
+
+def elf_loads(data, base, length, arch, label, *, static=False):
+    """Validate file-backed ELF structures within the given slice, not its parent mmap."""
+    def require_range(offset, size):
+        if size and (offset > length or size > length - offset):
+            raise ValueError(f"truncated or out-of-bounds ELF data: {label}")
+
+    def check_dynamic(offset, size):
+        if not size or size % DYNAMIC_ENTRY.size:
+            raise ValueError(f"invalid ELF dynamic table: {label}")
+        for pos in range(base + offset, base + offset + size, DYNAMIC_ENTRY.size):
+            tag, _ = DYNAMIC_ENTRY.unpack_from(data, pos)
+            if tag == DT_NULL:
+                return
+            if tag == DT_NEEDED:
+                raise ValueError(f"{label} must be static (has DT_NEEDED)")
+        raise ValueError(f"unterminated ELF dynamic table: {label}")
+
+    if not 0 <= base <= len(data) or not ELF_HEADER.size <= length <= len(data) - base:
+        raise ValueError(f"truncated or out-of-bounds ELF header: {label}")
+    (ident, kind, machine, version, entry, phoff, shoff, _, ehsize,
+     phentsize, phnum, shentsize, shnum, shstrndx) = ELF_HEADER.unpack_from(data, base)
+    if not (ident.startswith(ELF_IDENT) and kind in (2, 3) and machine == MACHINES[arch]
+            and version == 1 and ehsize == ELF_HEADER.size):
+        raise ValueError(f"expected loadable little-endian {arch} ELF64: {label}")
+
+    if phentsize != PROGRAM_HEADER.size or not 0 < phnum < 0xffff or phoff < ehsize:
+        raise ValueError(f"invalid ELF program header table: {label}")
+    require_range(phoff, phentsize * phnum)
+    loads, executable_entry = [], False
+    for pos in range(base + phoff, base + phoff + phentsize * phnum, phentsize):
+        kind, flags, offset, addr, _, size, memsize, align = PROGRAM_HEADER.unpack_from(data, pos)
+        if kind == 0:  # PT_NULL has no defined fields.
+            continue
+        require_range(offset, size)
+        if kind == PT_LOAD:
+            if (size > memsize or addr + memsize > 1 << 64
+                    or align > 1 and (align & (align - 1) or (addr - offset) % align)):
+                raise ValueError(f"invalid ELF PT_LOAD: {label}")
+            if flags & PF_X and addr <= entry < addr + size:
+                executable_entry = True
+            if not static and size and flags & PF_R and not flags & PF_W:
+                loads.append((offset, offset + size))
+        elif static and kind == PT_INTERP:
+            raise ValueError(f"{label} must be static (has PT_INTERP)")
+        elif static and kind == PT_DYNAMIC:
+            check_dynamic(offset, size)
+    if not executable_entry:
+        raise ValueError(f"ELF entry point is not in executable file data: {label}")
+
+    if shoff:
+        # Release toolchains use ordinary section numbering; never mistake an
+        # extended or incomplete table for a deliberately sectionless ELF.
+        if (shoff < ehsize or shentsize != SECTION_HEADER.size
+                or not 0 < shnum < 0xff00 or shstrndx >= shnum):
+            raise ValueError(f"invalid ELF section header table: {label}")
+        require_range(shoff, shentsize * shnum)
+        for pos in range(base + shoff, base + shoff + shentsize * shnum, shentsize):
+            _, kind, _, _, offset, size, _, _, _, _ = SECTION_HEADER.unpack_from(data, pos)
+            if kind not in (SHT_NULL, SHT_NOBITS):
+                require_range(offset, size)
+            if static and kind == SHT_DYNAMIC:
+                check_dynamic(offset, size)
+    elif shnum or shstrndx:
+        raise ValueError(f"missing ELF section header table: {label}")
+    return loads
+
+
+def embedded_record(path, arch, agent, digest):
+    with mapped_elf(path) as host:
+        for start, end in elf_loads(host, 0, len(host), arch, path):
+            offset = host.find(agent, start, end)
+            if offset != -1:
+                return {"offset": offset, "length": len(agent), "sha256": digest}
+    raise ValueError(f"complete embedded agent not found in a readable, non-writable PT_LOAD: {path}")
+
+
+def payload(args, name):
     binary, *worker_files = PAYLOAD[name]
     files = {binary: require_regular(args.binaries / binary)}
     files.update({path: require_regular(DEPLOY / "worker" / Path(path).name)
@@ -118,10 +198,10 @@ def payload(args, name):
     return files
 
 
-def pack(path, args, name, files, glibc):
+def pack(path, args, name, files, glibc, embedded_agent):
     manifest = {
         "name": name, "version": args.version, "arch": args.arch, "repo": args.repo,
-        "tag": args.tag, "commit": args.commit, "glibc": glibc,
+        "tag": args.tag, "commit": args.commit, "glibc": glibc, "embedded_agent": embedded_agent,
         "files": {name: sha256(source) for name, source in files.items()},
     }
     manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
@@ -155,15 +235,19 @@ def make_packages(args):
     if not re.fullmatch(GLIBC, glibc):
         raise ValueError(f"invalid builder glibc version: {glibc!r}")
     args.out.mkdir(parents=True, exist_ok=True)
-    filenames = {name: package_root(name, args.version, args.arch) + ".tar.gz" for name in NAMES}
-    for filename in filenames.values():
+    filenames = archive_names(args.version, args.arch)
+    for filename in filenames:
         dest = args.out / filename
         if os.path.lexists(dest):
             raise FileExistsError(f"package already exists: {dest}")
-    with tempfile.TemporaryDirectory(prefix=".packages-", dir=args.out) as temp:
-        for name, filename in filenames.items():
-            pack(Path(temp) / filename, args, name, payload(args, name),
-                 None if name == RUNNER else glibc)
+    with (mapped_elf(args.agent) as agent,
+          tempfile.TemporaryDirectory(prefix=".packages-", dir=args.out) as temp):
+        elf_loads(agent, 0, len(agent), args.arch, "guest agent", static=True)
+        digest = hashlib.sha256(agent).hexdigest()
+        for filename, name in filenames.items():
+            files = payload(args, name)
+            embedded = embedded_record(files[PAYLOAD[name][0]], args.arch, agent, digest)
+            pack(Path(temp) / filename, args, name, files, glibc, embedded)
         for source in sorted(Path(temp).iterdir()):
             # A preexisting package is a collision, not an update.
             os.link(source, args.out / source.name)
@@ -174,7 +258,7 @@ def main():
     identity_flags(parser)
     parser.add_argument("--arch", choices=ARCHES, required=True)
     parser.add_argument("--mtime", required=True, type=int)
-    for flag in ("binaries", "runner", "out"):
+    for flag in ("binaries", "agent", "out"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     try:
         make_packages(parser.parse_args())

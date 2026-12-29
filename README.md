@@ -14,10 +14,12 @@ database backend.
 ## Linux releases
 
 Official [GitHub Releases](https://github.com/kailiu42/obsr/releases) publish
-`obsr-worker`, `osc`, and the native KVM runner for Linux `x86_64`.
-Follow the [release guide](deploy/release/README.md) to verify the
-checksums and provenance, check the host glibc floor, and install or roll
-back the packages. The native KVM runner does not include a kernel or initrd.
+`obsr-worker` and `osc` archives for Linux `x86_64` and `aarch64`, with
+one `SHA256SUMS` covering all four archives. Follow the
+[release guide](deploy/release/README.md) to verify checksums and
+provenance, check the host glibc floor, and install or roll back the
+packages. Native KVM uses the project's verified guest boot inputs; it
+does not need a separate runner archive or host-installed guest boot files.
 
 Use the OBSR Rust `osc` release to connect to OBSR. Online compatibility with
 the upstream Python `osc` is not guaranteed; OBSR does not block clients based
@@ -67,8 +69,8 @@ Podman.
 The Linux host needs QEMU for the host architecture (`qemu-system-x86_64` or
 `qemu-system-aarch64` under `/usr/bin`), access to `/dev/kvm` and
 `/dev/vhost-vsock`, and reflink-capable storage for the build root. Local KVM
-does not require UEFI, a host kernel or initrd, or a separately installed
-runner archive.
+does not require UEFI, host-installed guest boot files, host obs-build, or
+a separately installed runner archive.
 
 When migrating from fixed guest boot files, unset these obsolete KVM overrides
 before running `osc build` or `osc chroot` with KVM. Even an empty setting is

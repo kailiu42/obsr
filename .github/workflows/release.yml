@@ -1,6 +1,7 @@
 name: Release packages
 
 on:
+  pull_request:
   workflow_dispatch:
   push:
     tags: ['v*.*.*']
@@ -14,8 +15,8 @@ concurrency:
 jobs:
   prepare:
     if: >-
-      github.event_name == 'push' && github.ref_type == 'tag' &&
-      !github.event.deleted && github.repository == 'kailiu42/obsr'
+      github.event_name != 'push' || (github.ref_type == 'tag' &&
+      !github.event.deleted && github.repository == 'kailiu42/obsr')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -24,28 +25,40 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
           persist-credentials: false
-      - name: Verify tag, source commit and release availability
+      - name: Resolve version and verify publication eligibility on tag pushes
         id: ref
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(bash deploy/release/check-ref.sh)
-          bash deploy/release/github-release.sh prepare
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version=$(bash deploy/release/check-ref.sh)
+            bash deploy/release/github-release.sh prepare
+          else
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build packages (x86_64)
+    name: Build packages (${{ matrix.arch }})
     needs: prepare
-    if: >-
-      !cancelled() && (github.event_name == 'workflow_dispatch' ||
-      needs.prepare.result == 'success')
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     env:
-      ARCH: x86_64
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     defaults:
       run:
@@ -54,18 +67,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -B -m unittest discover -s deploy/release/tests
+      - if: matrix.arch == 'x86_64'
+        run: python3 -B -m unittest discover -s deploy/release/tests
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build runner and BCI binaries and verify archives
+      - name: Build static guest agent and BCI binaries and verify archives
         run: |
           [[ $(uname -m) == "$ARCH" && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
           version=$RELEASE_VERSION
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          fi
           path="$RUNNER_TEMP"
-          bash crates/obsr-guest-agent/bundle/build.sh --arch "$ARCH" --out "$path/runner"
-          build_args=(-f deploy/container/Containerfile --platform linux/amd64
+          build_args=(-f deploy/container/Containerfile --platform "$PLATFORM"
                       --build-arg "OBSR_GIT_COMMIT=${GITHUB_SHA:0:12}")
           docker buildx build "${build_args[@]}" --target release-binaries \
             --output "type=local,dest=$path/binaries" .
@@ -73,7 +83,7 @@ jobs:
                     --tag "v$version" --commit "$GITHUB_SHA")
           python3 -B deploy/release/package.py "${metadata[@]}" \
             --mtime "$(git show -s --format=%ct HEAD)" --binaries "$path/binaries" \
-            --runner "$path/runner" --out "$path/packages"
+            --agent "$path/binaries/obsr-guest-agent" --out "$path/packages"
           python3 -B deploy/release/verify.py package "${metadata[@]}" "$path/packages"
 
           # Execute the unpacked binaries with the same glibc as the builder.
@@ -83,16 +93,58 @@ jobs:
           done
           docker buildx build "${build_args[@]}" --target release-smoke \
             --load --tag obsr-release-smoke .
-          run=(docker run --rm --network none --mount "type=bind,src=$path/unpacked,dst=/packages,readonly")
+          run=(docker run --rm -i --network none --platform "$PLATFORM"
+               --mount "type=bind,src=$path/unpacked,dst=/packages,readonly")
           worker="/packages/obsr-worker-$version-$ARCH/bin/obsr-worker"
           osc="/packages/obsr-osc-$version-$ARCH/bin/osc"
-          "${run[@]}" --entrypoint "$worker" obsr-release-smoke --version
-          "${run[@]}" --entrypoint "$worker" obsr-release-smoke config schema
-          "${run[@]}" --entrypoint "$osc" obsr-release-smoke --version
+          "${run[@]}" --entrypoint /bin/sh obsr-release-smoke -es -- "$worker" "$osc" <<'SMOKE'
+          test ! -e /boot/kernel.obs.guest
+          test ! -e /boot/initrd.obs.guest
+          test ! -e /usr/lib/obsr/native-runner.cpio
+          test -z "$(command -v obs-build || command -v build || :)"
+          "$1" --version
+          "$1" config schema >/dev/null
+          "$2" --version
+          SMOKE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-x86_64
+          name: release-${{ matrix.arch }}
           path: ${{ runner.temp }}/packages/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  assemble:
+    name: Verify dual-architecture release set
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/incoming
+      - name: Collect and verify all four packages and SHA256SUMS
+        shell: bash
+        run: |
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          metadata=(--version "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY"
+                    --tag "v$RELEASE_VERSION" --commit "$GITHUB_SHA")
+          packages="$RUNNER_TEMP/packages"
+          python3 -B deploy/release/verify.py collect "${metadata[@]}" \
+            --out "$packages" "$RUNNER_TEMP/incoming"
+          python3 -B deploy/release/verify.py release "${metadata[@]}" "$packages"
+          (cd "$packages" && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-release
+          path: ${{ runner.temp }}/packages/
           if-no-files-found: error
           overwrite: true
           compression-level: 0
@@ -101,8 +153,8 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref_type == 'tag' &&
       github.repository == 'kailiu42/obsr' &&
-      needs.prepare.result == 'success' && needs.build.result == 'success'
-    needs: [prepare, build]
+      needs.prepare.result == 'success' && needs.assemble.result == 'success'
+    needs: [prepare, assemble]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -119,41 +171,29 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          path: ${{ runner.temp }}/incoming
-      - name: Collect and check all three packages
+          name: verified-release
+          path: ${{ runner.temp }}/packages
+      - name: Check the verified release set before signing
         run: |
-          export LC_ALL=C
-          shopt -s dotglob nullglob
-          incoming="$RUNNER_TEMP/incoming/release-x86_64"
-          artifacts=("$RUNNER_TEMP"/incoming/*)
-          [[ ${#artifacts[@]} -eq 1 && -d "$incoming" && ! -L "$incoming" ]]
-          cd "$incoming"
-          archives=(*)
-          [[ ${#archives[@]} -eq 3 ]]
-          for file in "${archives[@]}"; do
-            [[ -f "$file" && ! -L "$file" && "$file" == *-x86_64.tar.gz ]]
-          done
-          sha256sum -- "${archives[@]}" > SHA256SUMS
-          python3 -B "$GITHUB_WORKSPACE/deploy/release/verify.py" release \
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          python3 -B deploy/release/verify.py release \
             --version "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
-            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" .
-      - name: Sign three packages and SHA256SUMS
+            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" "$RUNNER_TEMP/packages"
+      - name: Attest four packages and SHA256SUMS
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         id: provenance
         with:
           subject-path: |
-            ${{ runner.temp }}/incoming/release-x86_64/*.tar.gz
-            ${{ runner.temp }}/incoming/release-x86_64/SHA256SUMS
+            ${{ runner.temp }}/packages/*.tar.gz
+            ${{ runner.temp }}/packages/SHA256SUMS
       - name: Verify provenance and publish the checked draft
         env:
           GH_TOKEN: ${{ github.token }}
           BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
         run: |
-          packages="$RUNNER_TEMP/incoming/release-x86_64"
+          packages="$RUNNER_TEMP/packages"
           python3 -B deploy/release/verify.py release \
             --version "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
             --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" \
             --bundle "$BUNDLE" "$packages"
-          cp -- "$BUNDLE" "$packages/obsr-$RELEASE_VERSION.sigstore.json"
           bash deploy/release/github-release.sh publish "$packages"

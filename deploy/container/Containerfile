@@ -121,9 +121,30 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
          --output-file /out/THIRD-PARTY-LICENSES.html deploy/container/about.hbs \
     && install -m644 crates/obsr-solv-sys/vendor/libsolv/LICENSE.BSD /out/libsolv-LICENSE.BSD
 
+FROM builder AS release-build
+ARG BUILDARCH
+ARG TARGETARCH
+RUN zypper --non-interactive install --no-recommends --download-as-needed \
+      binutils glibc-devel-static \
+    && zypper clean --all
+COPY --exclude=webui . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    set -eu; \
+    test "$BUILDARCH" = "$TARGETARCH"; \
+    arch="$(uname -m)"; \
+    case "$TARGETARCH:$arch" in amd64:x86_64|arm64:aarch64) ;; *) exit 1 ;; esac; \
+    command -v readelf; \
+    test -r "$(gcc -print-file-name=libc.a)"; \
+    agent="$(bash crates/obsr-guest-agent/build-static.sh \
+      "$arch-unknown-linux-gnu" /src/target/obsr-embedded-guest)"; \
+    install -Dm755 "$agent" /out/obsr-guest-agent; \
+    BINDGEN_EXTRA_CLANG_ARGS="-idirafter $(gcc -print-file-name=include)" \
+      cargo build --release --locked -p obsr-worker -p obsr-osc --bins; \
+    install -Dm755 -t /out/bin target/release/obsr-worker target/release/osc
+
 FROM scratch AS release-binaries
-COPY --from=worker-binary /out/obsr-worker /bin/
-COPY --from=osc-binary /out/osc /bin/
+COPY --from=release-build /out/ /
 COPY --from=licenses /out/ /licenses/
 COPY --from=builder /builder-glibc-version /
 

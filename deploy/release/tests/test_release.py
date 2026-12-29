@@ -2,10 +2,10 @@
 
 from copy import deepcopy
 import gzip
+import hashlib
 import io
 import json
 from pathlib import Path
-import stat
 import struct
 import subprocess
 import sys
@@ -31,10 +31,6 @@ TAG = f"v{VERSION}"
 ARCH = "x86_64"
 ARM = "aarch64"
 MTIME = 1740000000
-DIR = stat.S_IFDIR | 0o755
-EXEC = stat.S_IFREG | 0o755
-FILE = stat.S_IFREG | 0o644
-LINK = stat.S_IFLNK | 0o777
 LOADER = "/lib64/ld-fixture.so"
 LIBRARY = "libfixture.so.1"
 
@@ -43,10 +39,12 @@ def encode(obj):
     return json.dumps(obj).encode("utf-8")
 
 
-def elf(arch, *, interpreter=None, needed=(), versions=()):
+def elf(arch, *, interpreter=None, needed=(), versions=(), embedded=b"",
+        dynamic=False, load_flags=5):
     """Small ELF64 fixture for GNU readelf; it is never executed."""
     machine = {ARCH: 62, ARM: 183}[arch]
-    phnum = 1 + bool(interpreter) + bool(needed or versions)
+    dynamic = dynamic or bool(needed or versions)
+    phnum = 1 + bool(interpreter) + dynamic
     data = bytearray(64 + 56 * phnum)
     programs = []
     sections = []
@@ -61,7 +59,7 @@ def elf(arch, *, interpreter=None, needed=(), versions=()):
         raw = interpreter.encode() + b"\0"
         programs.append((3, 4, append(raw), len(raw), 1))
 
-    if needed or versions:
+    if dynamic:
         if versions and not needed:
             needed = ("libc.so.6",)
         shstrings = b"\0.shstrtab\0.dynstr\0.dynamic\0.gnu.version_r\0"
@@ -82,21 +80,23 @@ def elf(arch, *, interpreter=None, needed=(), versions=()):
             verneed_offset = append(verneed, 8)
             tags.extend(((0x6ffffffe, verneed_offset), (0x6fffffff, 1)))
         tags.append((0, 0))
-        dynamic = b"".join(struct.pack("<QQ", *tag) for tag in tags)
-        dynamic_offset = append(dynamic, 8)
-        programs.append((2, 6, dynamic_offset, len(dynamic), 8))
+        dynamic_data = b"".join(struct.pack("<QQ", *tag) for tag in tags)
+        dynamic_offset = append(dynamic_data, 8)
+        programs.append((2, 6, dynamic_offset, len(dynamic_data), 8))
         sections = [
             (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
             (1, 3, 0, 0, shoff, len(shstrings), 0, 0, 1, 0),
             (shstrings.index(b".dynstr"), 3, 2, dynstr, dynstr, len(strings), 0, 0, 1, 0),
             (shstrings.index(b".dynamic"), 6, 3, dynamic_offset, dynamic_offset,
-             len(dynamic), 2, 0, 8, 16),
+             len(dynamic_data), 2, 0, 8, 16),
         ]
         if versions:
             sections.append((shstrings.index(b".gnu.version_r"), 0x6ffffffe, 2,
                              verneed_offset, verneed_offset, len(verneed), 2, 1, 8, 0))
+    append(embedded, 8)
+    load_size = len(data)
     section_offset = append(b"".join(struct.pack("<IIQQQQIIQQ", *s) for s in sections), 8) if sections else 0
-    programs.insert(bool(interpreter), (1, 5, 0, len(data), 0x1000))
+    programs.insert(bool(interpreter), (1, load_flags, 0, load_size, 0x1000))
     ident = b"\x7fELF\x02\x01\x01" + b"\0" * 9
     data[:64] = struct.pack("<16sHHIQQQIHHHHHH", ident, 3, machine, 1, 0, 64,
                             section_offset, 0, 64, 56, phnum, 64, len(sections), bool(sections))
@@ -106,72 +106,16 @@ def elf(arch, *, interpreter=None, needed=(), versions=()):
     return bytes(data)
 
 
-def overlay(arch):
-    executable = elf(arch)
-    return {
-        ".": (DIR, b""),
-        "buildroot": (DIR, b""),
-        "dev": (DIR, b""),
-        "dev/console": (stat.S_IFCHR | 0o600, b""),
-        "obsr": (DIR, b""),
-        "obsr/profile": (FILE, encode({
-            "id": "fixture", "bootstrap_id": "fixture-bootstrap",
-            "bootstrap_sha256": "a" * 64, "architecture": arch,
-        })),
-        "obsr/protocol": (FILE, b'{"version":1,"transport":"af-vsock-3lane-v1","major":1,"minor_min":0,"minor_max":0}'),
-        "obsr/runner": (EXEC, executable),
-        "obsr/modprobe": (EXEC, elf(arch, interpreter=LOADER, needed=(LIBRARY,))),
-        "obsr/mkfs.ext4": (EXEC, executable),
-        "proc": (DIR, b""),
-        "sys": (DIR, b""),
-        "usr": (DIR, b""),
-        "usr/bin": (DIR, b""),
-        "usr/bin/chroot": (EXEC, executable),
-        "usr/bin/rpm": (EXEC, executable),
-        "usr/bin/rpmdb": (LINK, b"rpm"),
-        "lib64": (LINK, b"/usr/lib64"),
-        "usr/lib64": (DIR, b""),
-        "usr/lib64/ld-fixture.so": (EXEC, executable),
-        f"usr/lib64/{LIBRARY}": (LINK, b"./libfixture.so.1.0"),
-        "usr/lib64/libfixture.so.1.0": (FILE, executable),
-    }
+def host_elf(arch, agent, *, versions=("GLIBC_2.2.5", "GLIBC_2.38"), load_flags=5):
+    return elf(arch, interpreter=LOADER, embedded=agent,
+               versions=versions, load_flags=load_flags)
 
 
-def newc(entries):
-    items = entries.items() if isinstance(entries, dict) else entries
-    output = bytearray()
-    for ino, (name, (mode, contents)) in enumerate([*items, ("TRAILER!!!", (0, b""))], 1):
-        raw_name = name.encode() + b"\0"
-        device = (5, 1) if name == "dev/console" else (0, 0)
-        fields = (ino, mode, 0, 0, 1, 0, len(contents), 0, 0, *device, len(raw_name), 0)
-        output.extend(b"070701" + "".join(f"{field:08x}" for field in fields).encode())
-        output.extend(raw_name)
-        output.extend(b"\0" * (-len(output) % 4))
-        output.extend(contents)
-        output.extend(b"\0" * (-len(output) % 4))
-    return bytes(output)
-
-
-def fixture_sources(arch):
-    translation = "https://download.opensuse.org"
-    src = "rpm-1.0-1.src.rpm"
-    packages = {"architecture": arch, "packages": [{
-        "name": "rpm", "epoch": "0", "version": "1.0", "release": "1", "arch": arch,
-        "license": "GPL-2.0-or-later", "sha256": "a" * 64, "source_rpm": src,
-        "url": f"{translation}/distribution/leap/15.6/repo/oss/{arch}/rpm-1.0-1.{arch}.rpm",
-    }]}
-    rust_commit = "3" * 40
-    return packages, {
-        "obsr": {"revision": COMMIT, "url": f"https://github.com/{REPO}/tree/{COMMIT}"},
-        "rust": {
-            "revision": rust_commit, "version": "1.90.0", "target": f"{arch}-unknown-linux-musl",
-            "url": "https://static.rust-lang.org/dist/rustc-1.90.0-src.tar.xz",
-            "musl_build_recipe": f"https://github.com/rust-lang/rust/tree/{rust_commit}/src/ci/docker",
-        },
-        "cargo": [{"name": "libc", "version": "0.2.180", "license": "MIT",
-                   "url": "https://static.crates.io/crates/libc/libc-0.2.180.crate"}],
-        "rpm": {"rpm": {"name": src, "url": f"{translation}/source/distribution/leap/15.6/repo/oss/src/{src}"}},
-    }
+def without_sections(binary):
+    data = bytearray(binary)
+    struct.pack_into("<Q", data, 40, 0)  # e_shoff
+    struct.pack_into("<HH", data, 60, 0, 0)  # e_shnum, e_shstrndx
+    return bytes(data)
 
 
 def asset_name(component, arch=ARCH):
@@ -227,25 +171,21 @@ class ReleaseTest(unittest.TestCase):
         path.write_bytes(contents)
         return path
 
-    def inputs(self, arch=ARCH, *, glibc="2.40", binary=None, runner=None, sources=None):
+    def inputs(self, arch=ARCH, *, glibc="2.40", binary=None, agent=None, out=None):
         binaries = self.temp / f"binaries-{arch}"
+        if agent is None:
+            agent = elf(arch, dynamic=True)
         if binary is None:
-            binary = elf(arch, interpreter=LOADER, versions=("GLIBC_2.2.5", "GLIBC_2.38"))
+            binary = host_elf(arch, agent)
         for name in ("obsr-worker", "osc"):
             self.write(binaries, f"bin/{name}", binary)
         for name in ("GPL-2.0.txt", "GPL-3.0.txt", "THIRD-PARTY-LICENSES.html", "libsolv-LICENSE.BSD"):
             self.write(binaries, f"licenses/{name}", b"binary license fixture\n")
         self.write(binaries, "builder-glibc-version", f"{glibc}\n".encode())
-        runner_dir = self.temp / f"runner-{arch}"
-        self.write(runner_dir, "native-runner.cpio", newc(overlay(arch)) if runner is None else runner)
-        self.write(runner_dir, "NOTICE", b"native runner fixture\n")
-        self.write(runner_dir, "licenses/OBSR.txt", b"runner license fixture\n")
-        self.write(runner_dir, "licenses/cargo/fixture/LICENSE", b"another license fixture\n")
-        packages, sources = sources or fixture_sources(arch)
-        self.write(runner_dir, "packages.json", encode(packages))
-        self.write(runner_dir, "sources.json", encode(sources))
-        return SimpleNamespace(**{**vars(self.args), "arch": arch}, mtime=MTIME, out=self.assets,
-                               binaries=binaries, runner=runner_dir)
+        agent_path = self.write(self.temp, f"guest-{arch}", agent)
+        return SimpleNamespace(**{**vars(self.args), "arch": arch}, mtime=MTIME,
+                               out=self.assets if out is None else out, binaries=binaries,
+                               agent=agent_path)
 
     def build(self, arch=ARCH, **kwargs):
         package.make_packages(self.inputs(arch, **kwargs))
@@ -259,11 +199,12 @@ class ReleaseTest(unittest.TestCase):
 
     def build_release(self):
         self.build()
+        self.build(ARM, glibc="2.41")
         self.args.mode = "release"
         return self.checksums()
 
-    def rewrite_tar(self, name, transform):
-        path = self.assets / asset_name(name)
+    def rewrite_tar(self, name, transform, arch=ARCH):
+        path = self.assets / asset_name(name, arch)
         with tarfile.open(path, "r:gz") as archive:
             entries = [(member, archive.extractfile(member).read() if member.isfile() else b"")
                        for member in archive]
@@ -272,7 +213,7 @@ class ReleaseTest(unittest.TestCase):
             for member, data in transform(entries):
                 archive.addfile(member, io.BytesIO(data) if member.isfile() else None)
 
-    def edit_manifest(self, component, edit):
+    def edit_manifest(self, component, edit, arch=ARCH):
         def transform(entries):
             for member, data in entries:
                 if member.name.endswith("/MANIFEST.json"):
@@ -281,20 +222,42 @@ class ReleaseTest(unittest.TestCase):
                     data = encode(value)
                     member.size = len(data)
                 yield member, data
-        self.rewrite_tar(component, transform)
+        self.rewrite_tar(component, transform, arch)
+
+    def replace_osc(self, binary, record, arch=ARCH):
+        # Bind the replacement in the tar manifest so failures are due to
+        # independent ELF and embedded-agent checks, not the outer file hash.
+        def transform(entries):
+            for member, data in entries:
+                if member.name.endswith("/bin/osc"):
+                    data = binary
+                elif member.name.endswith("/MANIFEST.json"):
+                    value = json.loads(data)
+                    value["files"]["bin/osc"] = hashlib.sha256(binary).hexdigest()
+                    value["embedded_agent"].update(record)
+                    data = encode(value)
+                member.size = len(data)
+                yield member, data
+        self.rewrite_tar("obsr-osc", transform, arch)
+
+    def incoming(self):
+        root = self.temp / "incoming"
+        for arch in (ARCH, ARM):
+            self.build(arch, out=root / f"release-{arch}")
+        return root
 
     def test_cli_package_contract_and_byte_reproducibility(self):
         inputs = self.inputs()
         identity = ["--arch", ARCH, "--version", VERSION, "--repo", REPO, "--tag", TAG,
                     "--commit", COMMIT]
         flags = [*identity, "--mtime", str(MTIME), "--binaries", str(inputs.binaries),
-                 "--runner", str(inputs.runner)]
+                 "--agent", str(inputs.agent)]
         for out in (self.assets, self.temp / "second"):
             subprocess.run([sys.executable, "-B", RELEASE / "package.py", *flags,
                             "--out", str(out)], check=True)
             subprocess.run([sys.executable, "-B", RELEASE / "verify.py", "package", *identity,
                             str(out)], check=True)
-        for component in ("obsr-worker", "obsr-osc", "obsr-native-runner"):
+        for component in ("obsr-worker", "obsr-osc"):
             filename = asset_name(component)
             path = self.assets / filename
             self.assertEqual(path.read_bytes(), (self.temp / "second" / filename).read_bytes())
@@ -304,13 +267,73 @@ class ReleaseTest(unittest.TestCase):
                 self.assertEqual(members[0].name, filename.removesuffix(".tar.gz"))
                 self.assertEqual([m.name for m in members], sorted(m.name for m in members))
                 self.assertEqual({(m.uid, m.gid, m.mtime) for m in members}, {(0, 0, MTIME)})
-                self.assertEqual(
-                    {m.name.partition("/")[2]: m.mode for m in members
-                     if m.name.startswith(members[0].name + "/bin/") and m.isfile()},
-                    {} if component == "obsr-native-runner" else {
-                        "bin/obsr-worker" if component == "obsr-worker" else "bin/osc": 0o755,
-                    },
-                )
+                binary = "bin/obsr-worker" if component == "obsr-worker" else "bin/osc"
+                root = members[0].name
+                member = archive.getmember(f"{root}/{binary}")
+                self.assertEqual(member.mode, 0o755)
+                manifest = json.load(archive.extractfile(f"{root}/MANIFEST.json"))
+                agent = inputs.agent.read_bytes()
+                record = manifest["embedded_agent"]
+                host = archive.extractfile(member).read()
+                self.assertEqual(record, {"offset": host.index(agent), "length": len(agent),
+                                          "sha256": hashlib.sha256(agent).hexdigest()})
+
+    def test_collect_and_independently_verify_dual_arch_release(self):
+        root = self.incoming()
+        identity = ["--version", VERSION, "--repo", REPO, "--tag", TAG, "--commit", COMMIT]
+        verifier = [sys.executable, "-B", RELEASE / "verify.py"]
+        subprocess.run([*verifier, "collect", *identity, str(root), "--out", str(self.assets)], check=True)
+        subprocess.run([*verifier, "release", *identity, str(self.assets)], check=True)
+        names = sorted(asset_name(name, arch)
+                       for arch in (ARCH, ARM) for name in ("obsr-osc", "obsr-worker"))
+        self.assertEqual(sorted(path.name for path in self.assets.iterdir()), ["SHA256SUMS", *names])
+        expected = []
+        for name in names:
+            arch = name.rsplit("-", 1)[-1].removesuffix(".tar.gz")
+            payload = (root / f"release-{arch}" / name).read_bytes()
+            self.assertEqual((self.assets / name).read_bytes(), payload)
+            expected.append(f"{hashlib.sha256(payload).hexdigest()}  {name}\n".encode())
+        self.assertEqual((self.assets / "SHA256SUMS").read_bytes(), b"".join(expected))
+
+    def test_collect_rejects_mixed_artifact_inventories_symlinks_and_collisions(self):
+        root = self.incoming()
+        args = SimpleNamespace(**{**vars(self.args), "mode": "collect"},
+                               incoming=root, out=self.assets)
+        folder = root / f"release-{ARCH}"
+        osc = folder / asset_name("obsr-osc")
+        payload = osc.read_bytes()
+        osc.unlink()
+        with self.assertRaisesRegex(ValueError, "missing:.*obsr-osc"):
+            verify.verify(args)
+        saved = self.write(self.temp, osc.name, payload)
+        osc.symlink_to(saved)
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            verify.verify(args)
+        osc.unlink()
+        osc.write_bytes(payload)
+        for name in (asset_name("obsr-native-runner"), asset_name("obsr-osc", ARM)):
+            bad = self.write(folder, name, payload)
+            with self.assertRaisesRegex(ValueError, f"unexpected:.*{name}"):
+                verify.verify(args)
+            bad.unlink()
+        extra = root / "extra"
+        extra.mkdir()
+        with self.assertRaisesRegex(ValueError, "unexpected:.*extra"):
+            verify.verify(args)
+        extra.rmdir()
+        saved_dir = self.temp / "saved-arch"
+        folder.rename(saved_dir)
+        with self.assertRaisesRegex(ValueError, "missing:.*release-x86_64"):
+            verify.verify(args)
+        folder.symlink_to(saved_dir, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "not a real directory"):
+            verify.verify(args)
+        folder.unlink()
+        saved_dir.rename(folder)
+        collision = self.write(self.assets, osc.name, b"existing")
+        with self.assertRaisesRegex(ValueError, "unexpected:.*obsr-osc"):
+            verify.verify(args)
+        self.assertEqual(collision.read_bytes(), b"existing")
 
     def test_flat_signed_release_contract(self):
         subjects = self.build_release()
@@ -347,11 +370,14 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing:.*obsr-osc"):
             verify.verify(self.args)
 
-    def test_release_inventory_rejects_an_extra_hidden_asset(self):
+    def test_release_inventory_rejects_an_extra_hidden_asset_or_old_runner(self):
         self.build_release()
-        self.write(self.assets, ".extra.tar.gz", b"unexpected")
-        with self.assertRaisesRegex(ValueError, r"unexpected:.*\.extra"):
-            verify.verify(self.args)
+        for name in (".extra.tar.gz", asset_name("obsr-native-runner")):
+            with self.subTest(name=name):
+                extra = self.write(self.assets, name, b"unexpected")
+                with self.assertRaisesRegex(ValueError, f"unexpected:.*{name}"):
+                    verify.verify(self.args)
+                extra.unlink()
 
     def test_arm_packages_verify_locally_but_are_not_a_release(self):
         self.build(ARM)
@@ -359,12 +385,12 @@ class ReleaseTest(unittest.TestCase):
         verify.verify(self.args)
         self.args.mode = "release"
         self.checksums()
-        with self.assertRaisesRegex(ValueError, "missing:.*x86_64.*unexpected:.*aarch64"):
+        with self.assertRaisesRegex(ValueError, "missing:.*x86_64"):
             verify.verify(self.args)
 
     def test_duplicate_package_name_never_overwrites_existing_archive(self):
         self.build()
-        path = self.assets / asset_name("obsr-native-runner")
+        path = self.assets / asset_name("obsr-osc")
         original = path.read_bytes()
         with self.assertRaises(FileExistsError):
             self.build()
@@ -463,86 +489,91 @@ class ReleaseTest(unittest.TestCase):
             verify.verify(self.args)
 
     def test_wrong_elf_architecture_and_actual_glibc_requirements(self):
+        with self.assertRaisesRegex(ValueError, "x86_64 ELF64"):
+            self.build(binary=host_elf(ARM, elf(ARCH)))
+        self.build()
+        self.replace_osc(host_elf(ARM, elf(ARCH)), {})
+        with self.assertRaisesRegex(ValueError, "x86_64 ELF64"):
+            verify.verify(self.args)
+        for path in self.assets.iterdir():
+            path.unlink()
+
+        agent = elf(ARCH)
         for binary, glibc, diagnostic in (
-            (elf(ARM, interpreter=LOADER, versions=("GLIBC_2.38",)), "2.40", "x86_64 ELF64"),
-            (elf(ARCH, interpreter=LOADER, versions=("GLIBC_2.9", "GLIBC_2.41")),
+            (host_elf(ARCH, agent, versions=("GLIBC_2.9", "GLIBC_2.41")),
              "2.40", "above builder glibc"),
-            (elf(ARCH, interpreter=LOADER, versions=("GLIBC_PRIVATE", "GLIBC_2.38")),
+            (host_elf(ARCH, agent, versions=("GLIBC_PRIVATE", "GLIBC_2.38")),
              "2.40", "private GLIBC"),
         ):
             with self.subTest(diagnostic=diagnostic):
-                self.build(binary=binary, glibc=glibc)
+                self.build(binary=binary, glibc=glibc, agent=agent)
                 with self.assertRaisesRegex(ValueError, diagnostic):
                     verify.verify(self.args)
                 for path in self.assets.iterdir():
                     path.unlink()
 
-    def test_invalid_runner_container_and_reserved_payloads(self):
-        entries = overlay(ARCH)
-        original = newc(entries)
-        invalid = [
-            (gzip.compress(original), "uncompressed newc"),
-            (b"070702" + original[6:], "uncompressed newc"),
-            (original[:-1], "truncated"),
-            (original + original, "data following"),
-            (newc([*entries.items(), ("obsr/profile", entries["obsr/profile"])]), "duplicate newc"),
-            (newc([*entries.items(), ("obsr/protocol", entries["obsr/protocol"])]), "duplicate newc"),
-        ]
-        for name in ("boot/vmlinuz-6", "Image.gz", "initrd.img", "usr/lib64/modules", "x.ko.xz", "init", "usr/bin/init"):
-            invalid.append((newc([*entries.items(), (name, (FILE, b"x"))]), "forbidden kernel"))
-        for runner, diagnostic in invalid:
+    def test_packager_requires_complete_static_agent_of_the_same_isa(self):
+        agent = elf(ARCH, dynamic=True)
+        for supplied, diagnostic in (
+            (elf(ARM), "x86_64 ELF64"),
+            (elf(ARCH, interpreter=LOADER), "PT_INTERP"),
+            (without_sections(elf(ARCH, needed=(LIBRARY,))), "DT_NEEDED"),
+            (agent[:-1], "truncated"),
+        ):
             with self.subTest(diagnostic=diagnostic):
-                self.build(runner=runner)
-                try:
-                    with self.assertRaisesRegex(ValueError, diagnostic):
-                        verify.verify(self.args)
-                finally:
-                    for path in self.assets.iterdir():
-                        path.unlink()
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    self.build(agent=supplied)
+        for host in (host_elf(ARCH, agent[:-1]), host_elf(ARCH, b"") + agent,
+                     host_elf(ARCH, agent, load_flags=7), host_elf(ARCH, agent, load_flags=1)):
+            with self.assertRaisesRegex(ValueError, "complete embedded agent not found"):
+                self.build(agent=agent, binary=host)
 
-    def test_runner_profile_elf_and_runtime_closure(self):
-        original = overlay(ARCH)
-        for path, replacement, diagnostic in (
-            ("obsr/profile", overlay(ARM)["obsr/profile"], "runner profile for x86_64"),
-            ("obsr/protocol", (FILE, b'{"version":true}'), "invalid runner protocol"),
-            ("usr/bin/rpm", (EXEC, elf(ARM)), "x86_64 ELF64"),
-            ("usr/bin/chroot", None, "missing runner tool"),
-            ("usr/bin/rpmdb", (LINK, b"../../.."), "symlink escapes"),
-            ("usr/bin/rpmdb", (LINK, b"rpmdb"), "symlink loop"),
-            ("obsr/modprobe", (EXEC, elf(ARCH, interpreter="/lib64/missing.so")), "missing PT_INTERP"),
-            ("obsr/modprobe", (EXEC, elf(ARCH, needed=("missing.so",))), "missing DT_NEEDED"),
-            ("usr/lib64/libfixture.so.1.0", (FILE, b"not an ELF"), "DT_NEEDED.*not an ELF"),
-            ("obsr/runner", (EXEC, elf(ARCH, needed=(LIBRARY,))), "runner agent must be static"),
+    def test_verifier_checks_embedded_bounds_permissions_structure_and_digest(self):
+        self.build()
+        path = self.assets / asset_name("obsr-osc")
+        original = path.read_bytes()
+        agent = elf(ARCH, dynamic=True)
+        different_agent = elf(ARCH, embedded=b"different")
+        for replacement, limit, location, digest, diagnostic in (
+            (agent, 63, "valid", None, "truncated.*ELF header"),
+            (agent, 100, "valid", None, "truncated.*ELF data"),
+            (agent, 64 + 2 * 56, "valid", None, "truncated.*ELF data"),
+            (agent, len(agent) - 1, "valid", None, "truncated.*ELF data"),
+            (agent, None, "outside", None, "outside a readable, non-writable PT_LOAD"),
+            (agent, None, "writable", None, "outside a readable, non-writable PT_LOAD"),
+            (agent, None, "past-end", None, "out of bounds"),
+            (elf(ARM), None, "valid", None, "x86_64 ELF64"),
+            (elf(ARCH, interpreter=LOADER), None, "valid", None, "PT_INTERP"),
+            (without_sections(elf(ARCH, needed=(LIBRARY,))), None, "valid", None, "DT_NEEDED"),
+            (different_agent, None, "valid", hashlib.sha256(agent).hexdigest(), "digest mismatch"),
         ):
-            with self.subTest(path=path, diagnostic=diagnostic):
-                entries = original.copy()
-                if replacement is None:
-                    del entries[path]
-                else:
-                    entries[path] = replacement
-                self.build(runner=newc(entries))
+            with self.subTest(location=location, diagnostic=diagnostic):
+                path.write_bytes(original)
+                binary = (host_elf(ARCH, b"") + replacement if location == "outside" else
+                          host_elf(ARCH, replacement, load_flags=7 if location == "writable" else 5))
+                recorded = replacement[:limit]
+                offset = len(binary) if location == "past-end" else binary.index(replacement)
+                self.replace_osc(binary, {"offset": offset, "length": len(recorded),
+                                          "sha256": digest or hashlib.sha256(recorded).hexdigest()})
                 with self.assertRaisesRegex(ValueError, diagnostic):
                     verify.verify(self.args)
-                for asset in self.assets.iterdir():
-                    asset.unlink()
 
-    def test_runner_source_metadata_is_bound_to_the_build(self):
-        for record, key, value, diagnostic in (
-            ("obsr", "revision", OTHER_COMMIT, "runner source revision"),
-            ("obsr", "url", "https://example.test/source", "runner source revision"),
-            ("rust", "target", f"{ARM}-unknown-linux-musl", "Rust source metadata"),
-            ("rpm", "rpm", None, "RPM sources do not match"),
-            (None, "architecture", ARM, "packages metadata for x86_64"),
-        ):
-            with self.subTest(record=record, key=key):
-                packages, sources = fixture_sources(ARCH)
-                target = packages if record is None else sources[record]
-                target[key] = value
-                self.build(sources=(packages, sources))
-                with self.assertRaisesRegex(ValueError, diagnostic):
-                    verify.verify(self.args)
-                for asset in self.assets.iterdir():
-                    asset.unlink()
+    def test_release_requires_matching_glibc_and_agent_within_each_arch(self):
+        self.build_release()
+        path = self.assets / asset_name("obsr-osc", ARM)
+        original = path.read_bytes()
+        self.edit_manifest("obsr-osc", lambda m: m.update(glibc="2.40"), ARM)
+        self.checksums()
+        with self.assertRaisesRegex(ValueError, "glibc versions differ for aarch64"):
+            verify.verify(self.args)
+        path.write_bytes(original)
+        replacement = elf(ARM, embedded=b"different aarch64 agent")
+        binary = host_elf(ARM, replacement)
+        self.replace_osc(binary, {"offset": binary.index(replacement), "length": len(replacement),
+                                  "sha256": hashlib.sha256(replacement).hexdigest()}, ARM)
+        self.checksums()
+        with self.assertRaisesRegex(ValueError, "agent digests differ for aarch64"):
+            verify.verify(self.args)
 
     def test_signed_subject_and_source_policy_rejects_inconsistency(self):
         subjects = self.build_release()
@@ -562,9 +593,9 @@ class ReleaseTest(unittest.TestCase):
                     verify.verify_statement(altered, self.args, subjects)
         for change in (
             lambda s: s.pop(),
-            lambda s: s.append({"name": asset_name("obsr-osc", ARM),
+            lambda s: s.append({"name": asset_name("obsr-native-runner"),
                                 "digest": {"sha256": "0" * 64}}),
-            lambda s: s[0].update(name=asset_name("obsr-osc", ARM)),
+            lambda s: s[0].update(name=asset_name("obsr-native-runner")),
             lambda s: s[0].update(name=s[1]["name"], digest=s[1]["digest"]),
             lambda s: s[0].update(digest={"sha256": "0" * 64}),
         ):
