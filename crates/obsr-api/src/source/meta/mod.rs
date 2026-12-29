@@ -390,6 +390,9 @@ async fn write_project_spec(
     )?;
     spec::validate_project(state, &actor, project, &mut spec).await?;
     signing::require_key_admin(state, settings.enforce_project_keys, project).await?;
+    if let (ScmsyncEdit::Replace(_), Some(previous)) = (scmsync, &previous) {
+        preserve_check_flags(&mut spec.children.flags, &previous.children.flags);
+    }
     let xml = render::project(project, &spec)?;
     let update = metadata_update(&spec, &xml, login, comment);
     if previous.is_some() {
@@ -874,6 +877,9 @@ async fn write_package_spec(
         }
     };
     spec::validate_package(state, &actor, project, package, &mut spec).await?;
+    if let (ScmsyncEdit::Replace(_), Some(previous)) = (scmsync, &previous) {
+        preserve_check_flags(&mut spec.children.flags, &previous.children.flags);
+    }
     let xml = render_package_meta(project, package, &spec)?;
     let update = metadata_update(&spec, &xml, login, comment);
     if previous.is_some() {
@@ -1013,6 +1019,16 @@ pub(crate) async fn set_lock(
     finish_write(state, project, tx).await?;
     // source_project_command_controller.rb:48,58 and source_package_command_controller.rb:70.
     Ok(api_ok())
+}
+
+fn preserve_check_flags(flags: &mut Vec<FlagSpec>, previous: &[FlagSpec]) {
+    // XML replacements cannot write check rules yet, so omission must not clear them.
+    flags.extend(
+        previous
+            .iter()
+            .filter(|flag| flag.kind == FlagKind::Check)
+            .cloned(),
+    );
 }
 
 fn change_lock(flags: &mut Vec<FlagSpec>, action: LockAction) -> Result<(), ApiError> {

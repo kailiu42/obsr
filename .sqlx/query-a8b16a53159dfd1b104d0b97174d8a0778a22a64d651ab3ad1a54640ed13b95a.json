@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO yocto_package_check_rules (project_id, package_name, state, repository, arch, position)\n         SELECT $1, $2, $3, $4, $5, $6\n         WHERE $7 OR $4::text IS NULL OR EXISTS (\n             SELECT 1 FROM repositories WHERE project_id = $1 AND name = $4\n         )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a8b16a53159dfd1b104d0b97174d8a0778a22a64d651ab3ad1a54640ed13b95a"
+}

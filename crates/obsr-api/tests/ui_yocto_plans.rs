@@ -394,6 +394,7 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
         execution: Some(obsr_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
+        check_disabled_units: Vec::new(),
     };
     let mut tx = pool.begin().await.expect("begin first wave");
     let first = results::enqueue_wave(

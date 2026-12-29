@@ -1,11 +1,59 @@
 mod support;
 
+use obsr_model::xml::package::PackageChild;
 use obsr_model::xml::project::{FlagRule, ProjectChild};
 use obsr_model::xml::{PackageMeta, ProjectMeta, XmlError, from_str, from_str_strict};
 use support::{Schema, assert_contract};
 
 const PROJECT_SCHEMA: Option<Schema> = Some(Schema::Rng("project.rng"));
 const PACKAGE_SCHEMA: Option<Schema> = Some(Schema::Rng("package.rng"));
+
+#[test]
+fn metadata_check_rules_round_trip_with_scope_and_order() {
+    let check = r#"
+  <useforbuild><enable/></useforbuild>
+  <check>
+    <disable/>
+    <enable arch="x86_64" repository="standard"/>
+  </check>
+  <binarydownload><enable/></binarydownload>
+"#;
+    let project_xml = format!("<project>{check}</project>");
+    let package_xml = format!("<package>{check}</package>");
+    let project = from_str_strict::<ProjectMeta>(&project_xml).expect("project metadata");
+    let package = from_str_strict::<PackageMeta>(&package_xml).expect("package metadata");
+    let [
+        ProjectChild::UseForBuild(_),
+        ProjectChild::Check(project),
+        ProjectChild::BinaryDownload(_),
+    ] = project.children.as_slice()
+    else {
+        panic!("expected ordered project flag sets");
+    };
+    let [
+        PackageChild::UseForBuild(_),
+        PackageChild::Check(package),
+        PackageChild::BinaryDownload(_),
+    ] = package.children.as_slice()
+    else {
+        panic!("expected ordered package flag sets");
+    };
+    assert_eq!(project, package);
+    let [FlagRule::Disable(global), FlagRule::Enable(scoped)] = project.rules.as_slice() else {
+        panic!("expected ordered check rules");
+    };
+    assert!(global.arch.is_none() && global.repository.is_none());
+    assert_eq!(
+        scoped.arch.as_ref().map(|arch| arch.as_str()),
+        Some("x86_64")
+    );
+    assert_eq!(
+        scoped.repository.as_ref().map(|repo| repo.as_str()),
+        Some("standard")
+    );
+    assert_contract::<ProjectMeta>(&project_xml, None);
+    assert_contract::<PackageMeta>(&package_xml, None);
+}
 
 #[test]
 fn project_meta_round_trips_backend_and_download_on_demand_fixtures() {

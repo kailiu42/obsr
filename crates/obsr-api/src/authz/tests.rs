@@ -545,6 +545,7 @@ fn flags_apply_defaults_specificity_and_package_precedence() {
         (FlagKind::Publish, Enable),
         (SourceAccess, Enable),
         (FlagKind::UseForBuild, Enable),
+        (FlagKind::Check, Enable),
     ] {
         assert_eq!(scope.flag(kind, None, None), expected, "F1/{kind}");
     }

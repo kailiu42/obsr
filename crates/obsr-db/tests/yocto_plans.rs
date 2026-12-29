@@ -1228,6 +1228,7 @@ fn wave_spec(plan_id: i64, mode: YoctoJobMode) -> YoctoJobSpec {
         execution: Some(execution),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
+        check_disabled_units: Vec::new(),
     }
 }
 
@@ -2236,6 +2237,7 @@ async fn reference_job(
                     execution: Some(obsr_db::testing::yocto_execution()),
                     inputs: Vec::new(),
                     ignore_sstate: Vec::new(),
+                    check_disabled_units: Vec::new(),
                 },
                 dispatch_score: 0.0,
             },

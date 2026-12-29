@@ -354,6 +354,7 @@ enum MetaChild<'a> {
     Publish(FlagSet<'a>),
     Debuginfo(FlagSet<'a>),
     UseForBuild(FlagSet<'a>),
+    Check(FlagSet<'a>),
     BinaryDownload(FlagSet<'a>),
     SourceAccess(FlagSet<'a>),
     Access(FlagSet<'a>),
@@ -401,12 +402,13 @@ fn assignments<'a>(children: &mut Vec<MetaChild<'a>>, roles: &'a [Role], flags: 
     }));
 
     type FlagElement<'a> = fn(FlagSet<'a>) -> MetaChild<'a>;
-    let flag_elements: [(&str, FlagElement<'a>); 8] = [
+    let flag_elements: [(&str, FlagElement<'a>); 9] = [
         ("lock", MetaChild::Lock),
         ("build", MetaChild::Build),
         ("publish", MetaChild::Publish),
         ("debuginfo", MetaChild::Debuginfo),
         ("useforbuild", MetaChild::UseForBuild),
+        ("check", MetaChild::Check),
         ("binarydownload", MetaChild::BinaryDownload),
         ("sourceaccess", MetaChild::SourceAccess),
         ("access", MetaChild::Access),

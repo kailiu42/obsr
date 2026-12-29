@@ -1364,6 +1364,7 @@ async fn enqueue_view_wave(
         execution: Some(obsr_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
+        check_disabled_units: Vec::new(),
     };
     let mut tx = pool.begin().await.expect("begin wave enqueue");
     let ids = if jobs.len() == 1 {

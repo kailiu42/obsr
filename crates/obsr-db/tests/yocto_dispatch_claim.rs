@@ -388,6 +388,7 @@ async fn precise_wave_preserves_each_jobs_frozen_payload_through_claim() {
             sha256: DIGEST.parse().unwrap(),
         }],
         ignore_sstate: vec!["recipe-variant".into()],
+        check_disabled_units: vec![],
     };
     let mut second = first.clone();
     second.execution.as_mut().unwrap().targets = vec!["other:do_package".into()];
@@ -849,6 +850,7 @@ impl Fixture {
             execution: Some(execution),
             inputs: vec![],
             ignore_sstate: vec![],
+            check_disabled_units: vec![],
         };
         let mut tx = self.pool().begin().await.expect("begin Yocto job creation");
         let id = PgBuildJobs

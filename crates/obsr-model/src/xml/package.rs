@@ -55,6 +55,8 @@ pub enum PackageChild {
     Publish(FlagSet),
     /// Rules for using built binaries in other builds.
     UseForBuild(FlagSet),
+    /// Rules for running build checks.
+    Check(FlagSet),
     /// Debug information rules.
     DebugInfo(FlagSet),
     /// Binary download rules.

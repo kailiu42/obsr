@@ -376,6 +376,66 @@ pub async fn load_project_build_inputs(
     }))
 }
 
+/// Explicit check rules at the project and package layers, in stored order.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckRules {
+    /// Rules of the project owning the build target.
+    pub project: Vec<FlagSpec>,
+    /// Rules of the source package (the parent for a multibuild target).
+    pub package: Vec<FlagSpec>,
+}
+
+/// Reads both check rule layers from one PostgreSQL statement snapshot.
+///
+/// Use the enqueue transaction's connection. Pass the resolved source package
+/// ID, even if it belongs to a linked project, or `None` for project rules
+/// alone. Missing or deleted owners contribute no rules.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored rule is invalid.
+pub async fn load_check_rules(
+    conn: &mut PgConnection,
+    project_id: i64,
+    source_package_id: Option<i64>,
+) -> Result<CheckRules, BuildError> {
+    let rows = sqlx::query!(
+        r#"SELECT kind AS "kind!", state AS "state!", repository, arch, package AS "package!" FROM (
+               SELECT flag.kind, flag.state, flag.repository, flag.arch, flag.position,
+                      false AS package
+               FROM flags flag
+               JOIN projects project ON project.id = flag.project_id
+               WHERE flag.project_id = $1 AND flag.package_id IS NULL
+                 AND flag.kind = 'check' AND project.deleted_at IS NULL
+               UNION ALL
+               SELECT flag.kind, flag.state, flag.repository, flag.arch, flag.position,
+                      true AS package
+               FROM packages source
+               JOIN projects project ON project.id = source.project_id
+               JOIN flags flag ON flag.package_id = source.id AND flag.project_id = project.id
+               WHERE source.id = $2 AND flag.kind = 'check'
+                 AND source.deleted_at IS NULL AND project.deleted_at IS NULL
+           ) rules ORDER BY package, position"#,
+        project_id,
+        source_package_id,
+    )
+    .fetch_all(conn)
+    .await?;
+
+    let mut rules = CheckRules::default();
+    for row in rows {
+        let flag =
+            meta::decode_flag(row.kind, row.state, row.repository, row.arch).map_err(meta_error)?;
+        if row.package {
+            rules.package.push(flag);
+        } else {
+            rules.project.push(flag);
+        }
+    }
+    Ok(rules)
+}
+
 /// Reads explicit package-level `Publish` and `SourceAccess` rules in stored position order.
 ///
 /// Returns `None` for a missing or deleted project. Packages without matching rules

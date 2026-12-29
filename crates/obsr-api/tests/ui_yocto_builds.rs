@@ -211,6 +211,7 @@ async fn enqueue(pool: &PgPool, target: &Target, plan_id: i64) -> Result<Vec<Job
         execution: Some(execution.clone()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
+        check_disabled_units: Vec::new(),
     };
     execution.targets = vec!["image".into()];
     let image_spec = YoctoJobSpec {

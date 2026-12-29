@@ -60,6 +60,7 @@ pub fn schedule<'a>(plan_id: i64, impact: &Impact<'a>) -> Option<Batch<'a>> {
             execution: None,
             inputs: Vec::new(),
             ignore_sstate: Vec::new(),
+            check_disabled_units: Vec::new(),
         },
         expected,
         ignore_sstate,

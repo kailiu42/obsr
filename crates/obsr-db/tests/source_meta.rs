@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use obsr_db::build::scheduling::load_check_rules;
 use obsr_db::source::meta::{
     FlagSpec, GroupSpec, MetaError, PackageMetaChildren, PersonSpec, ProjectMetaChildren,
     RepositoryPathKind, RepositoryPathSpec, RepositorySpec,
@@ -310,6 +311,167 @@ fn group(title: &str, role: LocalRole) -> GroupSpec {
         title: title.parse().expect("valid group title"),
         role,
     }
+}
+
+#[tokio::test]
+async fn check_rules_round_trip_and_snapshot_both_layers() -> TestResult {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let project_id = create_project(&db, "Check").await;
+    let other_id = create_project(&db, "Other").await;
+    replace_project(
+        &db,
+        other_id,
+        ProjectMetaChildren {
+            repositories: vec![repository("other")],
+            ..ProjectMetaChildren::default()
+        },
+    )
+    .await?;
+    let mut writer = pool.begin().await?;
+    let package = PgPackages
+        .create(&mut writer, project_id, &"sample".parse()?)
+        .await?;
+    sqlx::query("INSERT INTO users (login) VALUES ('check-owner')")
+        .execute(&mut *writer)
+        .await?;
+    writer.commit().await?;
+
+    let project_rules = [
+        (Some("standard"), Some("x86_64"), FlagState::Disable),
+        (None, None, FlagState::Enable),
+        (None, Some("x86_64"), FlagState::Disable),
+        (Some("standard"), None, FlagState::Enable),
+    ]
+    .into_iter()
+    .map(
+        |(repo, arch, state)| -> Result<_, obsr_model::types::NameError> {
+            Ok(FlagSpec {
+                kind: FlagKind::Check,
+                state,
+                repository: repo.map(str::parse).transpose()?,
+                arch: arch.map(str::parse).transpose()?,
+            })
+        },
+    )
+    .collect::<Result<Vec<_>, _>>()?;
+    let package_rules: Vec<_> = project_rules
+        .iter()
+        .map(|rule| FlagSpec {
+            state: match rule.state {
+                FlagState::Enable => FlagState::Disable,
+                FlagState::Disable => FlagState::Enable,
+            },
+            ..rule.clone()
+        })
+        .collect();
+    let build = FlagSpec {
+        kind: FlagKind::Build,
+        state: FlagState::Enable,
+        repository: None,
+        arch: None,
+    };
+    let project = ProjectMetaSpec {
+        children: ProjectMetaChildren {
+            repositories: vec![repository("standard")],
+            flags: [std::slice::from_ref(&build), &project_rules].concat(),
+            people: vec![person("check-owner", LocalRole::Maintainer)],
+            ..ProjectMetaChildren::default()
+        },
+        ..ProjectMetaSpec::default()
+    };
+    let package_meta = PackageMetaSpec {
+        children: PackageMetaChildren {
+            flags: [&package_rules[..], std::slice::from_ref(&build)].concat(),
+            people: vec![person("check-owner", LocalRole::Bugowner)],
+            ..PackageMetaChildren::default()
+        },
+        ..PackageMetaSpec::default()
+    };
+
+    let mut reader = pool.begin().await?;
+    let mut writer = pool.begin().await?;
+    PgProjects
+        .replace_meta(&mut writer, project_id, &project)
+        .await?;
+    PgPackages
+        .replace_meta(&mut writer, package.id, &package_meta)
+        .await?;
+    let own = load_check_rules(&mut writer, project_id, Some(package.id)).await?;
+    assert_eq!(own.project, project_rules);
+    assert_eq!(own.package, package_rules);
+    let before = load_check_rules(&mut reader, project_id, Some(package.id)).await?;
+    assert!(before.project.is_empty() && before.package.is_empty());
+    writer.commit().await?;
+    let after = load_check_rules(&mut reader, project_id, Some(package.id)).await?;
+    assert_eq!(after, own);
+    let linked = load_check_rules(&mut reader, other_id, Some(package.id)).await?;
+    assert!(linked.project.is_empty());
+    assert_eq!(linked.package, package_rules);
+    let project_only = load_check_rules(&mut reader, project_id, None).await?;
+    assert_eq!(project_only.project, project_rules);
+    assert!(project_only.package.is_empty());
+
+    for (invalid, expected) in [
+        (vec![package_rules[1].clone(); 2], MetaError::DuplicateFlag),
+        (
+            vec![package_rules[1].clone(), project_rules[1].clone()],
+            MetaError::DuplicateFlag,
+        ),
+        (
+            vec![FlagSpec {
+                repository: Some("other".parse()?),
+                ..package_rules[1].clone()
+            }],
+            MetaError::UnknownRepository("other".parse()?),
+        ),
+        (
+            vec![FlagSpec {
+                arch: Some("X86_64".parse()?),
+                ..package_rules[1].clone()
+            }],
+            MetaError::UnknownArch("X86_64".parse()?),
+        ),
+    ] {
+        let mut writer = pool.begin().await?;
+        let mut rejected = package_meta.clone();
+        rejected.children.flags = invalid;
+        let Err(PackageError::Meta(actual)) = PgPackages
+            .replace_meta(&mut writer, package.id, &rejected)
+            .await
+        else {
+            panic!("expected metadata error: {expected}");
+        };
+        match (actual, expected) {
+            (MetaError::DuplicateFlag, MetaError::DuplicateFlag) => {}
+            (MetaError::UnknownRepository(actual), MetaError::UnknownRepository(expected)) => {
+                assert_eq!(actual, expected);
+            }
+            (MetaError::UnknownArch(actual), MetaError::UnknownArch(expected)) => {
+                assert_eq!(actual, expected);
+            }
+            (actual, expected) => panic!("expected {expected:?}, got {actual:?}"),
+        }
+        writer.rollback().await?;
+        assert_eq!(
+            load_check_rules(&mut reader, project_id, Some(package.id)).await?,
+            own
+        );
+    }
+    assert_eq!(
+        PgPackages.load_meta(&mut reader, package.id).await?,
+        package_meta
+    );
+    assert_eq!(
+        PgProjects
+            .load_meta(&mut reader, project_id)
+            .await?
+            .children,
+        project.children
+    );
+    reader.commit().await?;
+    db.close().await;
+    Ok(())
 }
 
 #[tokio::test]

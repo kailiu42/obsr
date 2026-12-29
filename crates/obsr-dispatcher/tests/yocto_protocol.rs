@@ -247,6 +247,7 @@ impl Composition {
                 sha256: B.parse()?,
             }],
             ignore_sstate: vec!["recipe-0".into()],
+            check_disabled_units: Vec::new(),
         };
         let jobs = if let [unit] = units.as_slice() {
             enqueue_wave(

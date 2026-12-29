@@ -40,6 +40,9 @@ pub struct YoctoJobSpec {
     /// BitBake PNs for which the job must ignore existing sstate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignore_sstate: Vec<String>,
+    /// Strictly ascending units in the job's execution closure whose checks are disabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_disabled_units: Vec<MultibuildName>,
 }
 
 impl YoctoJobSpec {
@@ -51,7 +54,8 @@ impl YoctoJobSpec {
     /// # Errors
     ///
     /// Rejects missing execution, invalid or duplicate identifiers where
-    /// uniqueness is required, invalid limits, and invalid cache references.
+    /// uniqueness is required, unordered check exclusions, invalid limits, and
+    /// invalid cache references.
     pub fn validate(&self) -> Result<(), YoctoJobSpecError> {
         let execution = self
             .execution
@@ -91,6 +95,13 @@ impl YoctoJobSpec {
             || !unique_valid(self.ignore_sstate.iter().map(String::as_str), exec_token)
         {
             return Err(YoctoJobSpecError::IgnoreSstate);
+        }
+        if self
+            .check_disabled_units
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(YoctoJobSpecError::CheckDisabledUnits);
         }
         if execution.local_conf.len() > MAX_CONF_BYTES {
             return Err(YoctoJobSpecError::LocalConf);
@@ -184,6 +195,9 @@ pub enum YoctoJobSpecError {
     /// The PN list exceeds its limit or contains an invalid or duplicate PN.
     #[error("invalid Yocto ignore_sstate list")]
     IgnoreSstate,
+    /// Check-disabled units are repeated or not strictly ascending.
+    #[error("Yocto check_disabled_units must be strictly ascending")]
+    CheckDisabledUnits,
     /// The literal configuration is larger than the execution limit.
     #[error("Yocto local.conf exceeds the size limit")]
     LocalConf,
