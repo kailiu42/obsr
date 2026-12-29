@@ -2,6 +2,8 @@
 
 use obsr_db::build::{
     BuildError, SchedulerEpoch, Target,
+    binaries::{BinaryFile, BinaryKind, BinaryOrigin, BinaryRepository, PgBinaries},
+    lock_repository_writer,
     scc::{
         SccError,
         views::{self, BinaryIdentity, InterfaceEvidence, PinKind, ViewKind},
@@ -9,7 +11,9 @@ use obsr_db::build::{
 };
 use obsr_db::testing::TestDb;
 use obsr_model::scc::{ArtifactRef, ViewRevision};
+use obsr_model::types::{Attempt, JobId, Producer};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 #[tokio::test]
 async fn stable_cas_requires_a_current_base_and_never_publishes_a_candidate() {
@@ -113,6 +117,154 @@ async fn stable_cas_requires_a_current_base_and_never_publishes_a_candidate() {
     );
     views::release_pin(&mut tx, stable.id).await.unwrap();
     tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn writer_only_cas_requires_an_active_target_and_an_ordinary_view_of_its_current_base() {
+    let (db, target) = writer_fixture().await;
+    let pool = db.db().pool();
+    let other = Target {
+        repository_id: target.repository_id,
+        arch: "aarch64".parse().unwrap(),
+    };
+    sqlx::query(
+        "INSERT INTO repository_architectures (repository_id, arch, position) VALUES ($1, $2, 1)",
+    )
+    .bind(other.repository_id)
+    .bind(other.arch.as_str())
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let base = create(pool, &target, ViewKind::Ordinary, None, "base").await;
+    let candidate = create(pool, &target, ViewKind::Candidate, None, "candidate").await;
+    let wrong_base = create(pool, &target, ViewKind::Ordinary, None, "wrong-base").await;
+    let next = create(pool, &target, ViewKind::Ordinary, Some(base), "next").await;
+
+    let mut tx = pool.begin().await.unwrap();
+    assert!(matches!(
+        views::publish_ordinary_with_writer(&mut tx, &other, None, base).await,
+        Err(SccError::InvalidInput)
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert!(matches!(
+        views::publish_ordinary_with_writer(&mut tx, &target, None, candidate).await,
+        Err(SccError::InvalidInput)
+    ));
+    views::publish_ordinary_with_writer(&mut tx, &target, None, base)
+        .await
+        .unwrap();
+    assert!(matches!(
+        views::publish_ordinary_with_writer(&mut tx, &target, Some(base), wrong_base).await,
+        Err(SccError::Conflict)
+    ));
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM repository_architectures WHERE repository_id = $1 AND arch = $2")
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        views::publish_ordinary_with_writer(&mut tx, &target, Some(base), next).await,
+        Err(SccError::Stale)
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    views::publish_ordinary_with_writer(&mut tx, &target, Some(base), next)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    let stable = views::pin_stable(&mut tx, &target, PinKind::Reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stable.revision, next);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn writer_only_cas_conflict_rolls_back_the_ordinary_binary_result() {
+    let (db, target) = writer_fixture().await;
+    let pool = db.db().pool();
+    let stable = create(pool, &target, ViewKind::Ordinary, None, "winner").await;
+
+    let mut tx = pool.begin().await.unwrap();
+    views::publish_ordinary_with_writer(&mut tx, &target, None, stable)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let producer = Producer::Package("example".parse().unwrap());
+    let file = BinaryFile {
+        filename: "rpmlint.log".parse().unwrap(),
+        kind: BinaryKind::Other,
+        sha256: "a".repeat(64).parse().unwrap(),
+        size: 42,
+        mtime: OffsetDateTime::UNIX_EPOCH,
+        origin: BinaryOrigin::Job {
+            id: JobId::new(1),
+            attempt: Attempt::new(1),
+        },
+    };
+    let mut tx = pool.begin().await.unwrap();
+    lock_repository_writer(&mut tx, &target).await.unwrap();
+    PgBinaries
+        .replace_package_results(
+            &mut tx,
+            &target,
+            &producer,
+            std::slice::from_ref(&file),
+            None,
+        )
+        .await
+        .unwrap();
+    let stale_view = views::create_view(
+        &mut tx,
+        &target,
+        ViewKind::Ordinary,
+        None,
+        &artifact("loser"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        views::publish_ordinary_with_writer(&mut tx, &target, None, stale_view).await,
+        Err(SccError::Conflict)
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        PgBinaries
+            .find_file(&mut tx, &target, &producer, &file.filename)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        PgBinaries.full_generation(&mut tx, &target).await.unwrap(),
+        0
+    );
+    assert!(
+        views::read_view(&mut tx, &target, stale_view)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let pinned = views::pin_stable(&mut tx, &target, PinKind::Reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pinned.revision, stable);
+    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
@@ -229,7 +381,7 @@ async fn interface_evidence_is_versioned_and_never_replaced_by_conflicting_evide
     );
 }
 
-async fn fixture() -> (TestDb, Target, SchedulerEpoch) {
+async fn writer_fixture() -> (TestDb, Target) {
     let db = TestDb::start().await;
     let pool = db.db().pool();
     let repository_id = sqlx::query_scalar(
@@ -259,6 +411,11 @@ async fn fixture() -> (TestDb, Target, SchedulerEpoch) {
         repository_id,
         arch: "x86_64".parse().expect("valid architecture"),
     };
+    (db, target)
+}
+
+async fn fixture() -> (TestDb, Target, SchedulerEpoch) {
+    let (db, target) = writer_fixture().await;
     let epoch = SchedulerEpoch {
         epoch: 1,
         arch: target.arch.clone(),
@@ -267,7 +424,7 @@ async fn fixture() -> (TestDb, Target, SchedulerEpoch) {
         "INSERT INTO leader_epochs (name, epoch, holder, acquired_at) VALUES ($1, 1, 'test', now())",
     )
     .bind(SchedulerEpoch::election_name(&epoch.arch))
-    .execute(pool)
+    .execute(db.db().pool())
     .await
     .expect("register scheduler epoch");
     (db, target, epoch)
