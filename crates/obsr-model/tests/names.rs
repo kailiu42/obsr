@@ -465,6 +465,7 @@ fn role_and_configuration_enum_strings_match_obs() {
     string_wire(&GlobalRole::Moderator, "Moderator");
     string_wire(&GlobalRole::Other("CustomRole".to_owned()), "CustomRole");
     string_wire(&FlagKind::UseForBuild, "useforbuild");
+    string_wire(&FlagKind::Check, "check");
     string_wire(&FlagKind::BinaryDownload, "binarydownload");
     string_wire(&FlagState::Disable, "disable");
     string_wire(&ProjectKind::MaintenanceIncident, "maintenance_incident");

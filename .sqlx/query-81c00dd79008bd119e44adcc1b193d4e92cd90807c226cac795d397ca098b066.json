@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(DISTINCT (unit.layer, unit.recipe_path)) = 1 AS \"matched!\"\n               FROM repositories repo\n               JOIN yocto_targets target ON target.repository_id = repo.id\n               JOIN yocto_plan_units unit ON unit.plan_id = target.current_plan_id\n               WHERE repo.project_id = $1 AND split_part(unit.unit, ':', 1) = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "matched!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "81c00dd79008bd119e44adcc1b193d4e92cd90807c226cac795d397ca098b066"
+}

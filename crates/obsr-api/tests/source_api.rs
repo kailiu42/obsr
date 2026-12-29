@@ -9,13 +9,17 @@ use axum::{
 };
 use obsr_db::source::{
     Visibility,
+    meta::FlagSpec,
     packages::{PackageRepository, PgPackages},
     projects::{PgProjects, ProjectRepository},
 };
-use obsr_model::xml::{
-    self, Directory, PackageMeta, ProjectMeta, RevisionList,
-    directory::DirectoryItem,
-    project::{ProjectChild, ReleaseTrigger, RepositoryChild},
+use obsr_model::{
+    types::{FlagKind, FlagState},
+    xml::{
+        self, Directory, PackageMeta, ProjectMeta, RevisionList,
+        directory::DirectoryItem,
+        project::{ProjectChild, ReleaseTrigger, RepositoryChild},
+    },
 };
 use serde_json::Value;
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse, XML_BODY_LIMIT};
@@ -1035,6 +1039,95 @@ async fn commands_distinguish_unsupported_unknown_and_conflicting_operations() {
     api.call(Method::PUT, PACKAGE_META, Some(ALICE), EMPTY_PACKAGE)
         .await
         .assert_ok();
+    api.close().await;
+}
+
+#[tokio::test]
+async fn metadata_check_rules_are_read_only_and_survive_legacy_replacements() {
+    let api = SourceApi::start().await;
+    create_core(&api).await;
+    api.call(Method::PUT, PACKAGE_META, Some(ADMIN), EMPTY_PACKAGE)
+        .await
+        .assert_ok();
+    let mut tx = api.db().pool().begin().await.expect("begin seeding flags");
+    let project = PgProjects
+        .get_by_name(&mut tx, &"Core".parse().expect("project name"))
+        .await
+        .expect("find the project")
+        .expect("fixture project exists");
+    let package = PgPackages
+        .get_by_name(
+            &mut tx,
+            project.id,
+            &"sources".parse().expect("package name"),
+        )
+        .await
+        .expect("find the package")
+        .expect("fixture package exists");
+    let flags = [
+        FlagSpec {
+            kind: FlagKind::Check,
+            state: FlagState::Disable,
+            repository: None,
+            arch: None,
+        },
+        FlagSpec {
+            kind: FlagKind::Check,
+            state: FlagState::Enable,
+            repository: None,
+            arch: Some("x86_64".parse().expect("architecture name")),
+        },
+    ];
+    let mut project_meta = PgProjects
+        .load_meta(&mut tx, project.id)
+        .await
+        .expect("load fixture project metadata");
+    let mut package_meta = PgPackages
+        .load_meta(&mut tx, package.id)
+        .await
+        .expect("load fixture package metadata");
+    project_meta.children.flags.extend_from_slice(&flags);
+    package_meta.children.flags.extend(flags);
+    PgProjects
+        .replace_meta(&mut tx, project.id, &project_meta)
+        .await
+        .expect("seed project check rules");
+    PgPackages
+        .replace_meta(&mut tx, package.id, &package_meta)
+        .await
+        .expect("seed package check rules");
+    tx.commit().await.expect("commit fixture check rules");
+
+    for (path, root) in [(PROJECT_META, "project"), (PACKAGE_META, "package")] {
+        api.call(
+            Method::PUT,
+            path,
+            Some(ADMIN),
+            format!("<{root}><check/></{root}>"),
+        )
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+        api.call(
+            Method::PUT,
+            path,
+            Some(ADMIN),
+            format!(
+                "<{root}><title>Updated</title><binarydownload><enable/></binarydownload>\
+                 <useforbuild><enable/></useforbuild></{root}>"
+            ),
+        )
+        .await
+        .assert_ok();
+
+        let response = api.call(Method::GET, path, Some(ADMIN), "").await;
+        assert_eq!(response.status, StatusCode::OK);
+        let body = response.text();
+        let check = "  <check>\n    <disable/>\n    <enable arch=\"x86_64\"/>\n  </check>";
+        let check_position = body.find(check).expect("preserved check rules in order");
+        assert!(body.contains("<title>Updated</title>"));
+        assert!(body.find("<useforbuild>").expect("useforbuild flag") < check_position);
+        assert!(check_position < body.find("<binarydownload>").expect("binarydownload flag"));
+    }
     api.close().await;
 }
 

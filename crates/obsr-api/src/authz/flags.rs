@@ -79,6 +79,7 @@ const fn default(kind: FlagKind) -> FlagState {
         FlagKind::Access
         | FlagKind::BinaryDownload
         | FlagKind::Build
+        | FlagKind::Check
         | FlagKind::Publish
         | FlagKind::SourceAccess
         | FlagKind::UseForBuild => FlagState::Enable,

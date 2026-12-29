@@ -122,6 +122,9 @@ pub struct BuildInfo {
     /// Whether to build debug info packages.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "bool01")]
     pub debuginfo: Option<bool>,
+    /// Whether to run build checks. An omitted value leaves checks enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "bool01")]
+    pub check: Option<bool>,
     /// Requested compiler-cache implementation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ccache: Option<String>,

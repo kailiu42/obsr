@@ -1,10 +1,11 @@
 use std::fmt::Write as _;
 
 use obsr_model::yocto::{
-    LayerPath, YoctoConfig, YoctoConfigError, YoctoFeedFormat, YoctoPackageKind, YoctoRelease,
-    YoctoRole,
+    LayerPath, YoctoConfig, YoctoConfigError, YoctoFeedFormat, YoctoJobSpec, YoctoJobSpecError,
+    YoctoPackageKind, YoctoRelease, YoctoRole,
 };
 use proptest::prelude::*;
+use serde_json::{Value, json};
 
 const BASE: &str = "\
 version: 1
@@ -232,6 +233,58 @@ fn validates_layer_paths_and_yocto_kinds() {
     assert_eq!(YoctoPackageKind::Image.as_str(), "image");
     assert_eq!(YoctoPackageKind::Sdk.as_str(), "sdk");
     assert!("source".parse::<YoctoPackageKind>().is_err());
+}
+
+fn legacy_job_json() -> Value {
+    json!({
+        "version": 1,
+        "plan_id": 49,
+        "mode": "precise",
+        "execution": {
+            "release": "scarthgap",
+            "executor_image": format!("sha256:{}", "1".repeat(64)),
+            "context_digest": "2".repeat(64),
+            "bitbake": {"project": "Base:Bitbake", "snapshot_id": 3, "commit": SHA},
+            "core_project": null,
+            "layers": [],
+            "machine": "raspberrypi5",
+            "distro": "poky",
+            "local_conf": "",
+            "targets": ["core-image-minimal"],
+            "revisions": {},
+            "domain_chain": [4],
+        }
+    })
+}
+
+#[test]
+fn yocto_job_check_exclusions_keep_v1_and_accept_non_root_units() {
+    let legacy = legacy_job_json();
+    let spec = serde_json::from_value::<YoctoJobSpec>(legacy.clone()).expect("legacy job");
+    assert!(spec.check_disabled_units.is_empty());
+    assert_eq!(spec.validate(), Ok(()));
+    assert_eq!(serde_json::to_value(spec).unwrap(), legacy);
+
+    let mut input = legacy;
+    input["check_disabled_units"] = json!(["dep", "shared:native"]);
+    let spec = serde_json::from_value::<YoctoJobSpec>(input.clone()).expect("job with exclusions");
+    assert_eq!(spec.validate(), Ok(()));
+    assert_eq!(serde_json::to_value(spec).unwrap(), input);
+
+    for names in [json!(["dep", "dep"]), json!(["shared:native", "dep"])] {
+        input["check_disabled_units"] = names;
+        let spec = serde_json::from_value::<YoctoJobSpec>(input.clone()).expect("valid unit names");
+        assert_eq!(spec.validate(), Err(YoctoJobSpecError::CheckDisabledUnits));
+    }
+    for names in [
+        json!(["dep:"]),
+        json!(["dep/name"]),
+        json!([42]),
+        json!(null),
+    ] {
+        input["check_disabled_units"] = names;
+        assert!(serde_json::from_value::<YoctoJobSpec>(input.clone()).is_err());
+    }
 }
 
 proptest! {

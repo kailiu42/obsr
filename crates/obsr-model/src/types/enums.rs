@@ -118,6 +118,7 @@ closed_enum!(
         Publish = "publish",
         Debuginfo = "debuginfo",
         UseForBuild = "useforbuild",
+        Check = "check",
         BinaryDownload = "binarydownload",
         SourceAccess = "sourceaccess",
         Access = "access",

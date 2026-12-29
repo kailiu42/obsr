@@ -79,6 +79,7 @@ async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
         execution: Some(obsr_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
+        check_disabled_units: vec!["recipe:variant".parse().expect("valid unit")],
     };
     let plan_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         .parse()

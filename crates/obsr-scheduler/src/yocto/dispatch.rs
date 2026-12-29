@@ -648,6 +648,7 @@ fn freeze(
             execution: Some(execution),
             inputs,
             ignore_sstate: job.forced_pns,
+            check_disabled_units: Vec::new(),
         };
         spec.validate()?;
         match task_budget(&spec, &job.units) {

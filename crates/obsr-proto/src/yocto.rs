@@ -56,13 +56,17 @@ impl YoctoTaskTooLarge {
 ///
 /// # Errors
 ///
-/// Returns an error if the execution context or a snapshot's storage route is missing.
+/// Returns an error if the execution context or a snapshot's storage route is missing,
+/// or if the job has check exclusions not representable by this protocol.
 /// The caller must still validate the resulting task before sending it.
 pub fn task(
     spec: YoctoJobSpec,
     units: impl IntoIterator<Item = String>,
     mut storage_url: impl FnMut(&ProjectName) -> Option<String>,
 ) -> Result<YoctoTask, YoctoTaskError> {
+    if !spec.check_disabled_units.is_empty() {
+        return Err(YoctoTaskError::UnsupportedCheckDisabledUnits);
+    }
     let execution = spec.execution.ok_or(YoctoTaskError::MissingExecution)?;
     let bitbake = execution.bitbake;
     let url = storage_url(&bitbake.project).ok_or(YoctoTaskError::BitbakeStorageUrl)?;
@@ -147,7 +151,8 @@ pub fn task(
 ///
 /// # Errors
 ///
-/// Returns an error if the execution context is missing or the estimated task is too large.
+/// Returns an error if the execution context is missing, the job has check exclusions
+/// not representable by this protocol, or the estimated task is too large.
 pub fn task_budget<'a>(
     spec: &YoctoJobSpec,
     units: impl IntoIterator<Item = &'a MultibuildName>,
@@ -275,6 +280,9 @@ pub enum YoctoTaskError {
     /// An sstate exclusion was listed more than once.
     #[error("duplicate Yocto sstate exclusion")]
     DuplicateIgnoreSstate,
+    /// The job has check exclusions that the worker protocol cannot represent.
+    #[error("the Yocto worker protocol does not support check exclusions")]
+    UnsupportedCheckDisabledUnits,
     /// The execution context is absent.
     #[error("missing Yocto execution context")]
     MissingExecution,
@@ -804,6 +812,29 @@ mod tests {
     }
 
     #[test]
+    fn task_rejects_check_exclusions_that_are_not_on_the_wire() {
+        let unit: MultibuildName = "sdk".parse().expect("unit");
+        let spec = YoctoJobSpec {
+            version: YoctoSchemaVersion::V1,
+            plan_id: 49,
+            mode: YoctoJobMode::Batch,
+            mode_reason: None,
+            execution: Some(frozen_execution()),
+            inputs: Vec::new(),
+            ignore_sstate: Vec::new(),
+            check_disabled_units: vec![unit.clone()],
+        };
+        assert_eq!(
+            task_budget(&spec, [&unit]),
+            Err(E::UnsupportedCheckDisabledUnits)
+        );
+        assert_eq!(
+            super::task(spec, [unit.into()], |_| Some("https://example.test".into())).unwrap_err(),
+            E::UnsupportedCheckDisabledUnits
+        );
+    }
+
+    #[test]
     fn task_budget_accepts_the_limit_and_rejects_one_more_byte() {
         let units = ["sdk".parse().expect("unit")];
         let mut execution = frozen_execution();
@@ -828,6 +859,7 @@ mod tests {
                 sha256: "a1".repeat(32).parse().expect("digest"),
             }],
             ignore_sstate: Vec::new(),
+            check_disabled_units: Vec::new(),
         };
         let under = super::task(spec.clone(), ["sdk".into()], |_| {
             Some("x".repeat(MAX_STORAGE_URL_BYTES))

@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kind AS \"kind!\", state AS \"state!\", repository, arch, package AS \"package!\" FROM (\n               SELECT flag.kind, flag.state, flag.repository, flag.arch, flag.position,\n                      false AS package\n               FROM flags flag\n               JOIN projects project ON project.id = flag.project_id\n               WHERE flag.project_id = $1 AND flag.package_id IS NULL\n                 AND flag.kind = 'check' AND project.deleted_at IS NULL\n               UNION ALL\n               SELECT flag.kind, flag.state, flag.repository, flag.arch, flag.position,\n                      true AS package\n               FROM packages source\n               JOIN projects project ON project.id = source.project_id\n               JOIN flags flag ON flag.package_id = source.id AND flag.project_id = project.id\n               WHERE source.id = $2 AND flag.kind = 'check'\n                 AND source.deleted_at IS NULL AND project.deleted_at IS NULL\n           ) rules ORDER BY package, position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "package!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "2c158ef0b31476b6ad40d484c8de800678a7c9a9f6e954941f5bb6c6d16a2de6"
+}

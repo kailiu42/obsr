@@ -2689,6 +2689,7 @@ fn spec(plan_id: i64, mode: YoctoJobMode) -> YoctoJobSpec {
         execution: Some(obsr_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
+        check_disabled_units: Vec::new(),
     }
 }
 

@@ -88,6 +88,7 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
         execution: Some(yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
+        check_disabled_units: Vec::new(),
     };
     let batch = PgBuildJobs
         .create_yocto(

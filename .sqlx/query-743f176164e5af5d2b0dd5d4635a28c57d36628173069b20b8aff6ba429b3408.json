@@ -1,0 +1,60 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH composition AS (\n    SELECT p.id FROM projects p JOIN yocto_projects y ON y.project_id = p.id\n    WHERE p.id = $1 AND p.deleted_at IS NULL AND y.role = 'composition'\n), package_rules AS (\n    SELECT rule.package_name, rule.state, rule.repository, rule.arch, rule.position\n    FROM composition c JOIN yocto_package_check_rules rule ON rule.project_id = c.id\n    WHERE $3 OR rule.package_name = ANY($2::text[])\n), mothers AS (\n    SELECT DISTINCT package_name FROM package_rules\n), matched AS (\n    SELECT mother.package_name\n    FROM composition c\n    JOIN repositories repo ON repo.project_id = c.id\n    JOIN yocto_targets target ON target.repository_id = repo.id\n    JOIN yocto_plan_units unit ON unit.plan_id = target.current_plan_id\n    JOIN mothers mother ON mother.package_name = split_part(unit.unit, ':', 1)\n    GROUP BY mother.package_name\n    HAVING count(DISTINCT (unit.layer, unit.recipe_path)) = 1\n), rules AS (\n    SELECT NULL::text AS package_name, kind, state, repository, arch, position, true AS matched\n    FROM composition c JOIN flags f ON f.project_id = c.id\n    WHERE f.package_id IS NULL AND f.kind = 'check'\n    UNION ALL\n    SELECT rule.package_name, 'check', rule.state, rule.repository, rule.arch, rule.position,\n           matched.package_name IS NOT NULL\n    FROM package_rules rule\n    LEFT JOIN matched USING (package_name)\n    WHERE matched.package_name IS NULL OR rule.package_name = ANY($2::text[])\n)\nSELECT rules.package_name AS \"package_name?\", rules.kind AS \"kind?\", rules.state AS \"state?\",\n       rules.repository AS \"repository?\", rules.arch AS \"arch?\",\n       coalesce(rules.matched, false) AS \"matched!\"\nFROM composition LEFT JOIN rules ON true\nORDER BY rules.package_name NULLS FIRST, rules.position, rules.repository NULLS FIRST,\n         rules.arch NULLS FIRST;\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "package_name?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "kind?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "state?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "repository?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "arch?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "matched!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "743f176164e5af5d2b0dd5d4635a28c57d36628173069b20b8aff6ba429b3408"
+}

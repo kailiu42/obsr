@@ -11,6 +11,84 @@ use sqlx::{AssertSqlSafe, PgPool, PgTransaction};
 use tokio::time;
 
 #[tokio::test]
+async fn check_flags_upgrade_preserves_existing_rules() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_CHECK: i64 = 20261228120100;
+    const CHECK: i64 = 20261229000100;
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(BEFORE_CHECK, pool)
+        .await
+        .expect("schema before check support");
+    let (project, package): (i64, i64) = sqlx::query_as(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Legacy', s.id, r.id FROM shards s, shards r
+             WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id
+         )
+         INSERT INTO packages (project_id, name)
+         SELECT id, 'package' FROM project RETURNING project_id, id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("legacy package");
+    sqlx::query(
+        "INSERT INTO flags (project_id, package_id, kind, state, repository, arch, position)
+         VALUES ($1, NULL, 'build', 'enable', NULL, NULL, 1),
+                ($1, $2, 'publish', 'disable', NULL, 'x86_64', 2)",
+    )
+    .bind(project)
+    .bind(package)
+    .execute(pool)
+    .await
+    .expect("legacy flags");
+
+    MIGRATOR.run_to(CHECK, pool).await.expect("check migration");
+    let old: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT kind, state, position FROM flags WHERE project_id = $1 ORDER BY position",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await
+    .expect("read flags after upgrade");
+    assert_eq!(
+        old,
+        [
+            ("build".into(), "enable".into(), 1),
+            ("publish".into(), "disable".into(), 2)
+        ]
+    );
+    let insert_check = "INSERT INTO flags (project_id, package_id, kind, state, position)
+                         VALUES ($1, $2, 'check', 'disable', 3)";
+    for owner in [None, Some(package)] {
+        sqlx::query(insert_check)
+            .bind(project)
+            .bind(owner)
+            .execute(pool)
+            .await
+            .expect("write a check rule for each metadata layer");
+        let error = sqlx::query(insert_check)
+            .bind(project)
+            .bind(owner)
+            .execute(pool)
+            .await
+            .expect_err("duplicate scope must remain invalid");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some("flags_scope_key")
+        );
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn yocto_payload_migrations_preserve_legacy_job_writes() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
     const BASE: i64 = 20261224000400;
