@@ -1,20 +1,10 @@
-//! Runs the upstream client against the real API on loopback. The import worker
-//! is not needed: the fixture supplies adopted DB rows, published success
-//! metadata, and shard bytes.
+//! Seeds adopted Yocto results and shard responses for the real API router,
+//! without running the import worker.
 
-use std::{
-    env, fs,
-    io::Write as _,
-    net::Ipv4Addr,
-    num::NonZeroU16,
-    os::unix::fs::OpenOptionsExt as _,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{io::Write as _, num::NonZeroU16, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, ensure};
-use axum::{Router, http::Method};
+use anyhow::{Context, Result};
+use axum::http::Method;
 use obsr_backend::Backend;
 use obsr_db::{
     build::{
@@ -23,7 +13,6 @@ use obsr_db::{
             PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
         },
     },
-    pool::Db,
     yocto::{
         domains,
         plans::{self, PlanIndex},
@@ -38,8 +27,7 @@ use obsr_model::{
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256 as Hasher};
 use sqlx::PgTransaction;
-use tempfile::TempDir;
-use tokio::{net::TcpListener, process::Command, task::JoinHandle, time::timeout};
+use tempfile::NamedTempFile;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path, query_param},
@@ -51,156 +39,49 @@ pub const PROJECT: &str = "OscImages";
 pub const REPOSITORY: &str = "standard";
 pub const ARCH: &str = "x86_64";
 pub const UNIT: &str = "image:qemux86";
-pub const ARTIFACT: &str = "disk.wic.zst";
 pub const ARTIFACT_BYTES: &[u8] = b"fixture disk bytes\n";
 pub const LOG: &[u8] = b"[0s] archived build output\n";
 const ARTIFACT_PATH: &str = "images/qemux86/disk.wic.zst";
-const SERVICE_TOKEN: &str = "osc-smoke-repostore";
+const SERVICE_TOKEN: &str = "yocto-test-repostore";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const JOB: i64 = 4101;
 const ATTEMPT: i32 = 2;
 
-pub struct YoctoOsc {
-    api: SourceApi,
-    api_server: Loopback,
-    repo: MockServer,
-    workspace: TempDir,
-    osc: PathBuf,
-    repository_id: i64,
+pub struct YoctoApi {
+    pub api: SourceApi,
+    pub repository_id: i64,
+    _repo: MockServer,
+    _token: NamedTempFile,
 }
 
-impl YoctoOsc {
+impl YoctoApi {
     pub async fn start() -> Result<Self> {
-        let osc =
-            fs::canonicalize(env::var_os("OBSR_PYTHON_OSC").context(
-                "set OBSR_PYTHON_OSC to upstream osc 1.28.0 (`pip install osc==1.28.0`)",
-            )?)?;
-        let workspace = tempfile::tempdir()?;
-        let token = workspace.path().join("storage-token");
-        fs::write(&token, SERVICE_TOKEN)?;
+        let mut token = NamedTempFile::new()?;
+        writeln!(token, "{SERVICE_TOKEN}")?;
         let digest = format!(
             "{:x}",
             axum::body::Bytes::copy_from_slice(&Hasher::digest(ARTIFACT_BYTES))
         );
         let repo = seed_repo(&digest).await;
-        let api = SourceApi::configured(Some(&repo.uri()), |api, _| api).await;
-        let backend = Arc::new(Backend::connect(api.db().clone(), token)?);
+        let api = SourceApi::configured(Some(&repo.uri()), |api, db| {
+            let backend =
+                Arc::new(Backend::connect(db.clone(), token.path()).expect("build backend"));
+            api.with_build_reads(backend.clone())
+                .with_build_control(backend.clone())
+                .with_worker_components(backend)
+        })
+        .await;
         let target = seed(&api, &digest).await?;
-        let router = api
-            .replica(&api.trigger_config(None))
-            .with_build_reads(backend.clone())
-            .with_build_control(backend.clone())
-            .with_worker_components(backend)
-            .router();
-        let socket = Loopback::bind().await?;
-        let api_origin = Loopback::origin(&socket)?;
-        let api_server = Loopback::start(socket, router);
-        let mut config = fs::OpenOptions::new()
-            .mode(0o600)
-            .write(true)
-            .create_new(true)
-            .open(workspace.path().join("oscrc"))?;
-        writeln!(
-            config,
-            "[general]\napiurl = {api_origin}\nuse_keyring = 0\n\
-             [{api_origin}]\nuser = admin\npass = unused\nallow_http = 1\n\
-             http_headers =\n    Authorization: Bearer {ADMIN}"
-        )?;
-        let fixture = Self {
+        Ok(Self {
             api,
-            api_server,
-            repo,
-            workspace,
-            osc,
             repository_id: target.repository_id,
-        };
-        ensure!(
-            fixture.run(&["version"]).await? == b"1.28.0\n",
-            "expected upstream Python osc 1.28.0"
-        );
-        Ok(fixture)
-    }
-
-    pub async fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let mut command = Command::new(&self.osc);
-        command
-            .arg("--config")
-            .arg(self.workdir().join("oscrc"))
-            .args(args)
-            .current_dir(self.workdir())
-            .env_clear()
-            .env("HOME", self.workdir())
-            .env("LC_ALL", "C.UTF-8")
-            .env("PATH", env::var_os("PATH").unwrap_or_default())
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let output = timeout(Duration::from_secs(15), command.output())
-            .await
-            .with_context(|| format!("osc {args:?} timed out"))?
-            .with_context(|| format!("run {} {args:?}", self.osc.display()))?;
-        ensure!(
-            output.status.success(),
-            "osc {args:?} exited {}:\nstdout: {}\nstderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        Ok(output.stdout)
-    }
-
-    pub fn workdir(&self) -> &Path {
-        self.workspace.path()
-    }
-
-    pub fn db(&self) -> &Db {
-        self.api.db()
-    }
-
-    pub fn repository_id(&self) -> i64 {
-        self.repository_id
+            _repo: repo,
+            _token: token,
+        })
     }
 
     pub async fn close(self) {
-        let Self {
-            api,
-            api_server,
-            repo,
-            workspace,
-            ..
-        } = self;
-        api_server.stop().await;
-        drop(repo);
-        api.close().await;
-        drop(workspace);
-    }
-}
-
-struct Loopback(JoinHandle<std::io::Result<()>>);
-
-impl Loopback {
-    async fn bind() -> std::io::Result<TcpListener> {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
-    }
-
-    fn origin(socket: &TcpListener) -> std::io::Result<String> {
-        Ok(format!("http://{}", socket.local_addr()?))
-    }
-
-    fn start(socket: TcpListener, router: Router) -> Self {
-        Self(tokio::spawn(
-            async move { axum::serve(socket, router).await },
-        ))
-    }
-
-    async fn stop(mut self) {
-        self.0.abort();
-        let _ = (&mut self.0).await;
-    }
-}
-
-impl Drop for Loopback {
-    fn drop(&mut self) {
-        self.0.abort();
+        self.api.close().await;
     }
 }
 
