@@ -5,7 +5,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{
-    Api, Evidence, Osc, PACKAGE, Representation, SOURCE, Tools, assert_absent, assert_source,
+    Api, Evidence, PACKAGE, Representation, SOURCE, Tools, assert_absent, assert_source,
     canonical_xml, confirmed, create_direct, direct_commit, mcp_revision, observe_write,
     project_body, remove_project, same, web_json,
 };
@@ -263,7 +263,6 @@ pub(super) async fn run(
     api: &Api<'_>,
     tools: &Tools<'_>,
     projects: [&str; 2],
-    _osc: Option<&Osc<'_>>,
     evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
     // None of these source command selectors has a typed osc consumer in

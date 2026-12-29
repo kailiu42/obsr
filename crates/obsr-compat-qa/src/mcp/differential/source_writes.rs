@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    Api, Evidence, Osc, Tools, XML, assert_absent, canonical_xml, observe_osc, observe_write,
+    Api, Evidence, Osc, Tools, XML, assert_absent, canonical_xml, observe_rust_osc, observe_write,
 };
 use crate::checksum::lowercase_hex;
 
@@ -485,18 +485,14 @@ async fn osc_writes(
     contents: &str,
     evidence: &mut BTreeMap<String, Evidence>,
 ) {
-    for (index, python) in [false, true].into_iter().enumerate() {
-        let consumer = if python { "python" } else { "rust" };
-        let package = format!("{PACKAGE}-{consumer}");
-        let path = source(project, &package);
-        let cwd = osc.cwd(python);
+    let cwd = osc.cwd();
+    let package = "source-write-probe-osc";
+    let path = source(project, package);
+    if seed(api, &path).await.is_ok() && fs::write(cwd.join(FILE), EDIT).is_ok() {
         let put = async {
-            seed(api, &path).await?;
-            fs::write(cwd.join(FILE), EDIT)?;
             let receipt = osc
                 .command(
-                    python,
-                    &cwd,
+                    cwd,
                     &["api", "-X", "PUT", "-T", FILE, &format!("{path}/{FILE}")],
                 )
                 .await?;
@@ -505,48 +501,52 @@ async fn osc_writes(
             tree(api, &path, "1", "1", Some(SEED)).await
         }
         .await;
-        observe_osc(evidence, TOOL, "put_file", index, put.is_ok());
+        observe_rust_osc(evidence, TOOL, "put_file", put.is_ok());
         if put.is_ok() {
             let commit = async {
-                osc.command(python, &cwd, &["co", project, &package])
-                    .await?;
-                let wc = cwd.join(project).join(&package);
+                osc.command(cwd, &["co", project, package]).await?;
+                let wc = cwd.join(project).join(package);
                 fs::write(wc.join(FILE), contents)?;
-                osc.command(python, &wc, &["ci", "-m", "Source write file-list probe"])
+                osc.command(&wc, &["ci", "-m", "Source write file-list probe"])
                     .await?;
                 tree(api, &path, "latest", "3", Some(contents)).await?;
                 tree(api, &path, "2", "2", Some(EDIT)).await
             }
             .await;
-            observe_osc(evidence, TOOL, "commit_file_list", index, commit.is_ok());
+            observe_rust_osc(evidence, TOOL, "commit_file_list", commit.is_ok());
         }
-        let package = format!("source-write-copy-{consumer}");
+    }
+
+    let package = "source-write-copy-osc";
+    let path = source(project, package);
+    if assert_absent(api, &format!("{path}/_meta")).await.is_ok() {
         let copy = async {
-            let path = source(project, &package);
-            assert_absent(api, &format!("{path}/_meta")).await?;
             osc.command(
-                python,
-                &cwd,
-                &["copypac", "-r", "1", project, PACKAGE, project, &package],
+                cwd,
+                &["copypac", "-r", "1", project, PACKAGE, project, package],
             )
             .await?;
             tree(api, &path, "latest", "1", Some(SEED)).await
         }
         .await;
-        observe_osc(evidence, TOOL, "copy", index, copy.is_ok());
-        let package = format!("source-write-branch-{consumer}");
+        observe_rust_osc(evidence, TOOL, "copy", copy.is_ok());
+    }
+
+    let package = "source-write-branch-osc";
+    if assert_absent(api, &format!("{}/_meta", source(project, package)))
+        .await
+        .is_ok()
+    {
         let branch = async {
-            assert_absent(api, &format!("{}/_meta", source(project, &package))).await?;
             osc.command(
-                python,
-                &cwd,
-                &["branch", "-r", "1", project, PACKAGE, project, &package],
+                cwd,
+                &["branch", "-r", "1", project, PACKAGE, project, package],
             )
             .await?;
-            branch_state(api, project, &package).await
+            branch_state(api, project, package).await
         }
         .await;
-        observe_osc(evidence, TOOL, "branch", index, branch.is_ok());
+        observe_rust_osc(evidence, TOOL, "branch", branch.is_ok());
     }
 }
 

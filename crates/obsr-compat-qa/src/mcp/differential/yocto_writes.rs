@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::{
-    Api, Evidence, MAX_PAGES, Osc, Tools, assert_absent, observe_osc, observe_write,
+    Api, Evidence, MAX_PAGES, Osc, Tools, assert_absent, observe_rust_osc, observe_write,
     remove_project, web_json,
 };
 
@@ -519,9 +519,9 @@ async fn create_fixture<'a>(
 async fn osc_config_edit(
     api: &Api<'_>,
     osc: &Osc<'_>,
-    python: bool,
     project: &str,
     config: &ConfigEdit,
+    evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
     web_json(
         api,
@@ -531,25 +531,29 @@ async fn osc_config_edit(
     )
     .await?;
     assert_absent(api, &format!("{}/config", role_path(project))).await?;
-    let reply = osc
-        .command(
-            python,
-            &osc.cwd(python),
-            &[
-                "api",
-                "-X",
-                "PUT",
-                "-a",
-                "Content-Type",
-                "text/plain",
-                "-d",
-                &config.yaml,
-                &config.source(project),
-            ],
-        )
-        .await?;
-    check_xml_success(&reply)?;
-    config.readback(api, &[project]).await
+    let result = async {
+        let reply = osc
+            .command(
+                osc.cwd(),
+                &[
+                    "api",
+                    "-X",
+                    "PUT",
+                    "-a",
+                    "Content-Type",
+                    "text/plain",
+                    "-d",
+                    &config.yaml,
+                    &config.source(project),
+                ],
+            )
+            .await?;
+        check_xml_success(&reply)?;
+        config.readback(api, &[project]).await
+    }
+    .await;
+    observe_rust_osc(evidence, WRITE, PUT_CONFIG, result.is_ok());
+    result
 }
 
 pub(super) async fn run(
@@ -568,10 +572,7 @@ pub(super) async fn run(
         format!("{prefix}-bitbake-mcp"),
         format!("{prefix}-bitbake-xml"),
     ];
-    let osc_projects = [
-        format!("{prefix}-compose-osc-rust"),
-        format!("{prefix}-compose-osc-python"),
-    ];
+    let osc_project = format!("{prefix}-compose-osc");
     let composition = composition.each_ref().map(String::as_str);
     let bitbake = bitbake.each_ref().map(String::as_str);
     let mut outcomes = Outcomes {
@@ -610,24 +611,12 @@ pub(super) async fn run(
                 config_edit(api, tools, composition, PUT_CONFIG, &config).await,
             );
             if let Some(osc) = osc {
-                for (index, (python, project)) in
-                    [false, true].into_iter().zip(&osc_projects).enumerate()
-                {
-                    let result = async {
-                        create_fixture(api, project, &mut owned).await?;
-                        osc_config_edit(api, osc, python, project, &config).await
-                    }
-                    .await;
-                    observe_osc(outcomes.evidence, WRITE, PUT_CONFIG, index, result.is_ok());
-                    outcomes.add(
-                        if python {
-                            "Python osc put_config"
-                        } else {
-                            "Rust osc put_config"
-                        },
-                        result,
-                    );
+                let result = async {
+                    create_fixture(api, &osc_project, &mut owned).await?;
+                    osc_config_edit(api, osc, &osc_project, &config, outcomes.evidence).await
                 }
+                .await;
+                outcomes.add("Rust osc put_config", result);
             }
             if initial {
                 outcomes.write(

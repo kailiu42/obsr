@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{
     Api, Evidence, Osc, PACKAGE, Tools, assert_absent, canonical_xml, create_direct, mcp_text,
-    observe_osc, observe_write, remove_project,
+    observe_rust_osc, observe_write, remove_project,
 };
 
 const READ: &str = "obsr_meta_read";
@@ -293,71 +293,70 @@ async fn exercise_osc(
     namespace: &str,
     evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
-    let mut cleanup = Ok(());
     let name = format!("{namespace}:{NAME}");
     let empty = canonical_xml(EMPTY.as_bytes(), &[])?;
-    for (index, python) in [false, true].into_iter().enumerate() {
-        let project = format!("{project}-attr-osc{}", index + 1);
-        if let Err(error) = assert_absent(api, &format!("/source/{project}/_meta")).await {
-            cleanup = cleanup.and(Err(error));
-            continue;
-        }
-        if create_direct(api, &project).await.is_ok() {
-            let cwd = osc.cwd(python);
-            for scope in Scope::ALL {
-                let path = scope.collection_path(&project);
-                let named = format!("{path}/{name}");
-                let mut args = vec!["meta", "attribute", &project];
-                if !matches!(scope, Scope::Project) {
-                    args.push(PACKAGE);
-                }
-                if matches!(scope, Scope::Binary) {
-                    args.push(BINARY);
-                }
-                args.extend(["--attribute", &name]);
-                let common = args.len();
+    let project = format!("{project}-attr-osc");
+    assert_absent(api, &format!("/source/{project}/_meta")).await?;
+    let outcome = async {
+        create_direct(api, &project).await?;
+        for scope in Scope::ALL {
+            let path = scope.collection_path(&project);
+            let named = format!("{path}/{name}");
+            let mut args = vec!["meta", "attribute", project.as_str()];
+            if !matches!(scope, Scope::Project) {
+                args.push(PACKAGE);
+            }
+            if matches!(scope, Scope::Binary) {
+                args.push(BINARY);
+            }
+            args.extend(["--attribute", &name]);
+            let common = args.len();
+            if assert_xml(api, &path, &empty).await.is_ok() {
                 let replaced = async {
-                    assert_xml(api, &path, &empty).await?;
                     args.extend(["--set", "initial"]);
-                    osc.command(python, &cwd, &args).await?;
+                    osc.command(osc.cwd(), &args).await?;
                     let initial = scope.instance(namespace, "initial");
                     let initial = canonical_xml(initial.as_bytes(), &[])?;
                     assert_xml(api, &path, &initial).await
                 }
                 .await;
-                observe_osc(
+                observe_rust_osc(
                     evidence,
                     WRITE,
                     &format!("replace_{}_attributes", scope.name()),
-                    index,
                     replaced.is_ok(),
                 );
+            }
+            // Establish the same deletion input independently of the CLI replace result.
+            let before_delete = async {
+                let updated = scope.instance(namespace, "updated");
+                api.body(Method::POST, &named, Some((XML, &updated)))
+                    .await?;
+                let updated = canonical_xml(updated.as_bytes(), &[])?;
+                assert_xml(api, &named, &updated).await
+            }
+            .await;
+            if before_delete.is_ok() {
                 let deleted = async {
-                    // Establish the same deletion input independently of the CLI replace result.
-                    let updated = scope.instance(namespace, "updated");
-                    api.body(Method::POST, &named, Some((XML, &updated)))
-                        .await?;
-                    let updated = canonical_xml(updated.as_bytes(), &[])?;
-                    assert_xml(api, &named, &updated).await?;
                     args.truncate(common);
                     args.push("--delete");
-                    osc.command(python, &cwd, &args).await?;
+                    osc.command(osc.cwd(), &args).await?;
                     assert_xml(api, &named, &empty).await?;
                     assert_xml(api, &path, &empty).await
                 }
                 .await;
-                observe_osc(
+                observe_rust_osc(
                     evidence,
                     WRITE,
                     &format!("delete_{}_attributes_by_name", scope.name()),
-                    index,
                     deleted.is_ok(),
                 );
             }
         }
-        cleanup = cleanup.and(remove_project(api, &project).await);
+        Ok(())
     }
-    cleanup
+    .await;
+    outcome.and(remove_project(api, &project).await)
 }
 
 async fn cleanup_namespace(api: &Api<'_>, name: &str) -> Result<()> {

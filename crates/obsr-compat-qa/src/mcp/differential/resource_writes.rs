@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    ARCH, Api, Evidence, Osc, PACKAGE, REPO, Tools, XML,
+    ARCH, Api, Evidence, PACKAGE, REPO, Tools, XML,
     build_writes::{Target, until},
     canonical_xml, mcp_text, observe_write,
 };
@@ -481,7 +481,6 @@ pub(super) async fn run(
     api: &Api<'_>,
     tools: &Tools<'_>,
     projects: [&str; 2],
-    _osc: Option<&Osc<'_>>,
     evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
     let mut errors = Vec::new();

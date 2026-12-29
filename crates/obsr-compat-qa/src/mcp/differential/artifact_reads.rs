@@ -11,8 +11,8 @@ use sha2::Sha256;
 use tokio::sync::Mutex;
 
 use super::{
-    ARCH, Api, Audience, Authority, Client, Osc, REPO, ReadDetail, Representation, Role, Tools,
-    osc_actions, reads, report, same,
+    ARCH, Api, Audience, Authority, Client, Osc, REPO, ReadDetail, Representation, Role, RustOsc,
+    Tools, osc_actions, reads, report, same,
 };
 use crate::checksum::lowercase_hex;
 
@@ -27,17 +27,17 @@ const LOG_BYTES: usize = 4096;
 const LOG_CURSOR: u64 = 17;
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Observation {
     action: String,
     scope: String,
     matched: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    osc: Option<[bool; 2]>,
+    rust_osc: RustOsc,
 }
 
 impl Observation {
-    fn passed(&self) -> bool {
-        self.matched && self.osc.is_none_or(|results| results == [true; 2])
+    fn passed(&self, osc_required: bool) -> bool {
+        self.matched && self.rust_osc.passed(osc_required)
     }
 
     fn compare(&mut self, result: Result<()>) {
@@ -590,7 +590,7 @@ async fn observe(
 ) -> Observation {
     let action = super::key(probe.tool, probe.action);
     let mut observation = Observation {
-        osc: osc_actions.contains(&action).then_some([false; 2]),
+        rust_osc: RustOsc::expected(osc_actions.contains(&action)),
         action,
         scope: probe.scope.to_owned(),
         matched: false,
@@ -643,27 +643,19 @@ async fn observe(
         }
         .await,
     );
-    if let (Some(osc), Some(results)) = (osc, observation.osc.as_mut()) {
+    if let Some(osc) = osc.filter(|_| observation.rust_osc.required()) {
         let oracle = super::Oracle {
             method: Method::GET,
             path: probe.path.clone(),
             args: Value::Null,
         };
-        for (index, python) in [false, true].into_iter().enumerate() {
-            match osc.oracle(python, &oracle, &direct).await {
-                Ok(()) => results[index] = true,
-                Err(error) => {
-                    let consumer = if python {
-                        "Python osc"
-                    } else {
-                        "Rust obsr-osc"
-                    };
-                    eprintln!(
-                        "MCP artifact {} {} {consumer}: {error:#}",
-                        observation.action, observation.scope
-                    );
-                }
-            }
+        let result = osc.oracle(&oracle, &direct).await;
+        observation.rust_osc = RustOsc::observed(result.is_ok());
+        if let Err(error) = result {
+            eprintln!(
+                "MCP artifact {} {} Rust obsr-osc: {error:#}",
+                observation.action, observation.scope
+            );
         }
     }
     observation
@@ -716,7 +708,9 @@ pub(in crate::mcp) async fn run(
     };
     let ro = Tools::new(client, read_token.token(), "/readonly");
     let osc_actions = osc_actions()?;
-    let osc = Osc::new(&api).ok();
+    let osc = Osc::new(&api)
+        .inspect_err(|error| eprintln!("MCP artifact Rust obsr-osc setup: {error:#}"))
+        .ok();
     let probes = target.probes();
     let mut observations = Vec::with_capacity(probes.len());
     for probe in &probes {
@@ -724,7 +718,9 @@ pub(in crate::mcp) async fn run(
     }
     report::write(evidence, kind.report(), &observations)?;
     ensure!(
-        observations.iter().all(Observation::passed),
+        observations
+            .iter()
+            .all(|row| row.passed(osc_actions.contains(&row.action))),
         "live artifact read comparison failed"
     );
     Ok(())

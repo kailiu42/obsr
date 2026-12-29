@@ -31,8 +31,8 @@ usage() {
     printf 'Usage: %s {all|routes|keycloak|diagnostics|dev|compare|controls|request-lifecycle} [--skip-build]\n' "$0"
     printf 'Requires an unused obsr-dev cluster name and checkout Kind state.\n'
     printf 'On the host, map api/build/id/mcp/storage/download/worker.%s to 127.0.0.1.\n' "$domain"
-    printf 'Use e2e/env.sh tools to install the pinned Kind tools and upstream osc.\n'
-    printf 'Options: OBSR_DEV_DOMAIN, OBSR_MCP_REPORT_DIR, OBSR_MCP_OSC, OBSR_MCP_PYTHON_OSC,\n'
+    printf 'Install kind, kubectl and Helm as described in deploy/kind/README.md.\n'
+    printf 'Options: OBSR_DEV_DOMAIN, OBSR_MCP_REPORT_DIR, OBSR_MCP_OSC,\n'
     printf '         KIND_EXPERIMENTAL_PROVIDER. --skip-build reuses OBSR images tagged smoke.\n'
 }
 
@@ -69,14 +69,11 @@ report=$(cd -- "$report" && pwd)
 if [[ $mode == all || $mode == compare || $mode == controls ]]; then
     osc_target=${CARGO_TARGET_DIR:-target}
     export OBSR_MCP_OSC=${OBSR_MCP_OSC:-$osc_target/debug/osc}
-    export OBSR_MCP_PYTHON_OSC=${OBSR_MCP_PYTHON_OSC:-$repo/target/compat/e2e/venv/bin/osc}
     if [[ $OBSR_MCP_OSC == "$osc_target/debug/osc" ]]; then
         cargo build -p obsr-osc --locked
     fi
     case $OBSR_MCP_OSC in /*) ;; */*) OBSR_MCP_OSC=$repo/$OBSR_MCP_OSC ;; esac
-    case $OBSR_MCP_PYTHON_OSC in /*) ;; */*) OBSR_MCP_PYTHON_OSC=$repo/$OBSR_MCP_PYTHON_OSC ;; esac
     command -v "$OBSR_MCP_OSC" >/dev/null || die 'obsr-osc is unavailable; set OBSR_MCP_OSC'
-    command -v "$OBSR_MCP_PYTHON_OSC" >/dev/null || die 'upstream osc is unavailable; run e2e/env.sh tools or set OBSR_MCP_PYTHON_OSC'
 fi
 private=$(mktemp -d "$work/run.XXXXXXXX")
 
@@ -794,46 +791,11 @@ test "$(cat /usr/share/obsr-support/message.txt)" = "support=1"
 VERIFY
 }
 
-osc_command() {
-    local operation=$1 rc=0 http=
-    shift
-    if [[ $consumer == rust ]]; then
-        OSC_ACCESS_TOKEN="$twin_token" timeout 45s "$OBSR_MCP_OSC" --config "$dir/oscrc" "$@" || rc=$?
-    else
-        # Python osc can dump response headers on errors. Report only the HTTP code.
-        timeout 45s "$OBSR_MCP_PYTHON_OSC" --config "$dir/oscrc" "$@" 2>"$dir/osc.stderr" || rc=$?
-        check_logs "$dir/osc.stderr" || rc=1
-        if (( rc != 0 )); then
-            http=$(sed -nE '/^Server returned an error: HTTP Error ([1-5][0-9]{2}):.*$/ { s//; HTTP \1/; p; q; }' \
-                "$dir/osc.stderr")
-        fi
-    fi
-    if (( rc != 0 )); then
-        printf 'osc %s %s: %s failed (exit %d%s)\n' "$consumer" "$format" "$operation" "$rc" "$http" >&2
-    fi
-    return "$rc"
-}
-
-osc_login() {
-    twin_token=$(bash "$here/env.sh" admin-login "$OBSR_MCP_API_URL") || return
-    {
-        printf '[general]\napiurl = %s\nuse_keyring = 0\n' "$OBSR_MCP_API_URL"
-        if [[ $consumer == python ]]; then
-            # Pending-request notices use the unsupported /request route after commit.
-            printf 'check_for_request_on_action = 0\n'
-        fi
-        printf '[%s]\ncafile = %s\n' "$OBSR_MCP_API_URL" "$OBSR_MCP_CA"
-        if [[ $consumer == python ]]; then
-            printf 'user = admin\ncredentials_mgr_class = osc.credentials.TransientCredentialsManager\nhttp_headers =\n    Authorization: Bearer %s\n' "$twin_token"
-        fi
-    } >"$dir/oscrc"
-}
-
-osc_twin() (
-    local consumer=$1 format=$2 dir=$private/osc-$1-$2
-    local project=$OBSR_MCP_PROJECT:$consumer-$format base package conf source file
-    local twin_token code='' deadline refresh
-    local -a files
+rust_osc_build() (
+    # Subshell-scoped variables remain available to the EXIT cleanup on return.
+    format=$1
+    dir=$private/osc-rust-$format
+    project=$OBSR_MCP_PROJECT:rust-$format
     case $format in
         rpm)
             base=$OBSR_MCP_RPM_BASE
@@ -852,37 +814,47 @@ osc_twin() (
     esac
     mkdir -p "$dir" || return
     cd "$dir" || return
-    unset OSC_ACCESS_TOKEN OSC_OIDC_CLIENT_SECRET OSC_CHECK_FOR_REQUEST_ON_ACTION
-    osc_login || return
+    unset OSC_ACCESS_TOKEN OSC_OIDC_CLIENT_SECRET
+    printf '[general]\napiurl = %s\nuse_keyring = 0\n[%s]\ncafile = %s\n' \
+        "$OBSR_MCP_API_URL" "$OBSR_MCP_API_URL" "$OBSR_MCP_CA" >"$dir/oscrc" || return
 
+    osc_login() {
+        osc_token=$(bash "$here/env.sh" admin-login "$OBSR_MCP_API_URL")
+    }
+    osc_command() {
+        local operation=$1 rc=0
+        shift
+        OSC_ACCESS_TOKEN="$osc_token" timeout 45s "$OBSR_MCP_OSC" --config "$dir/oscrc" "$@" || rc=$?
+        if (( rc != 0 )); then
+            printf 'Rust osc %s: %s failed (exit %d)\n' "$format" "$operation" "$rc" >&2
+        fi
+        return "$rc"
+    }
     project_status() {
-        printf 'header = "Authorization: Bearer %s"\n' "$twin_token" |
+        printf 'header = "Authorization: Bearer %s"\n' "$osc_token" |
             edge_curl --config - -o /dev/null -w '%{http_code}' "$OBSR_MCP_API_URL/source/$project/_meta"
     }
-    cleanup_twin() {
+    cleanup_project() {
         local rc=$? status
         trap - EXIT
-        if osc_login && status=$(project_status); then
+        if osc_login; then
             # Check absence even after a failed create: the PUT may have committed.
-            if [[ $status != 404 ]]; then
+            if ! status=$(project_status) || [[ $status != 404 ]]; then
                 osc_command delete-project api -X DELETE "/source/$project?force=1" >/dev/null || rc=1
-                status=$(project_status) || rc=1
+                status=$(project_status) || status=
             fi
             if [[ $status == 404 ]]; then
-                printf 'osc %s %s: cleanup confirmed (project metadata HTTP 404)\n' "$consumer" "$format"
+                printf 'Rust osc %s: cleanup confirmed (project metadata HTTP 404)\n' "$format"
             else
-                printf 'osc %s %s: cleanup could not confirm project removal\n' "$consumer" "$format" >&2
+                printf 'Rust osc %s: cleanup could not confirm project removal\n' "$format" >&2
                 rc=1
             fi
         else
-            printf 'osc %s %s: cleanup could not check project metadata\n' "$consumer" "$format" >&2
+            printf 'Rust osc %s: cleanup could not obtain a fresh token\n' "$format" >&2
             rc=1
         fi
         exit "$rc"
     }
-    trap cleanup_twin EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
 
     printf '<project name="%s"><title>MCP osc comparison</title><description/><repository name="standard"><path project="%s" repository="standard"/><arch>x86_64</arch></repository></project>\n' \
         "$project" "$base" >"$dir/project.xml" || return
@@ -891,6 +863,10 @@ osc_twin() (
     if [[ $format == rpm ]]; then
         printf '%s\n' '# MCP fixture uses the inherited RPM base configuration.' >"$conf" || return
     fi
+    osc_login || return
+    trap cleanup_project EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     osc_command create-project meta prj "$project" -F "$dir/project.xml" >/dev/null || return
     osc_command set-project-config meta prjconf "$project" -F "$conf" >/dev/null || return
     bash "$here/env.sh" allow-containers "$OBSR_MCP_API_URL" "$project" || return
@@ -900,9 +876,10 @@ osc_twin() (
     for file in "${files[@]}"; do cp -- "$source/$file" . || return; done
     osc_command add-sources add "${files[@]}" >/dev/null || return
     osc_command commit ci -m 'Submit the MCP lifecycle comparison fixture' >/dev/null || return
-    printf 'osc %s %s: source commit succeeded\n' "$consumer" "$format"
+    printf 'Rust osc %s: source commit succeeded\n' "$format"
     cd "$dir" || return
 
+    code=
     deadline=$((SECONDS + 1200))
     refresh=$SECONDS
     while (( SECONDS < deadline )); do
@@ -916,7 +893,7 @@ osc_twin() (
         case $code in
             succeeded|unchanged) break ;;
             failed|broken|excluded|disabled)
-                printf '%s %s build ended with %s\n' "$consumer" "$format" "$code" >&2
+                printf 'Rust osc %s: build ended with %s\n' "$format" "$code" >&2
                 return 1
                 ;;
         esac
@@ -924,19 +901,19 @@ osc_twin() (
     done
     case $code in
         succeeded|unchanged) ;;
-        *) printf '%s %s build did not finish before the deadline\n' "$consumer" "$format" >&2; return 1 ;;
+        *) printf 'Rust osc %s: build did not finish before the deadline\n' "$format" >&2; return 1 ;;
     esac
     osc_command list-build-binaries api "/build/$project/standard/x86_64/$package" >"$dir/binaries.xml" || return
     xmllint --xpath '/binarylist/binary/@filename' "$dir/binaries.xml" |
         grep -o 'filename="[^"]*"' | sed -e 's/^filename="//' -e 's/"$//' |
         LC_ALL=C sort -u >"$dir/binaries.txt" || return
     if [[ ! -s $OBSR_MCP_ARTIFACT_DIR/$format-binaries.txt ]]; then
-        printf '%s %s built successfully, but MCP produced no binary list to compare\n' "$consumer" "$format" >&2
+        printf 'Rust osc %s: build succeeded, but MCP produced no binary list to compare\n' "$format" >&2
         return 1
     fi
     LC_ALL=C sort -u "$OBSR_MCP_ARTIFACT_DIR/$format-binaries.txt" >"$dir/mcp-binaries.txt" || return
     diff -u "$dir/mcp-binaries.txt" "$dir/binaries.txt" || return
-    printf '%s %s build output matches MCP:\n' "$consumer" "$format"
+    printf 'Rust osc %s: build output matches MCP:\n' "$format"
     cat "$dir/binaries.txt"
 )
 
@@ -1076,16 +1053,16 @@ else
     failed=1
 fi
 
-osc_twins_passed=true
-for consumer in rust python; do
-    for format in rpm deb; do
-        if ! capture "$report/logs/osc-$consumer-$format.log" osc_twin "$consumer" "$format"; then
-            osc_twins_passed=false
-            failed=1
-        fi
-    done
+declare -A osc_build_status
+for format in rpm deb; do
+    if capture "$report/logs/osc-rust-$format.log" rust_osc_build "$format"; then
+        osc_build_status[$format]=passed
+    else
+        osc_build_status[$format]=failed
+        failed=1
+    fi
 done
-printf '%s\n' "$osc_twins_passed" >"$report/osc-build-twins.json"
+printf '{"rpm":"%s","deb":"%s"}\n' "${osc_build_status[rpm]}" "${osc_build_status[deb]}" >"$report/rust-osc-build.json"
 
 deploy_phase readonly --set mcp.endpoints=readonly
 run_phase readonly
