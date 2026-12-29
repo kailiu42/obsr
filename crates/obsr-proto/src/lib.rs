@@ -8,6 +8,7 @@
 pub mod builder;
 pub mod capability;
 pub mod dataplane;
+pub mod recipe_check;
 pub mod yocto;
 
 /// Maximum encoded size of a worker gateway message, including large buildinfo XML.
