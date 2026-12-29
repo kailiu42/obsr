@@ -245,6 +245,7 @@ class Contract:
         self.restore_sstate(layer, deployed)
         self.native_pair(layer)
         self.check_policy(layer)
+        self.check_dependency_receipts(layer)
         self.invoke("unowned", layer, "build", targets=["obsr-unowned:obsr_report"],
                     error=r"unattributed|unowned|ownership|not-in-a-manifest")
 
@@ -325,13 +326,31 @@ class Contract:
         path = self.scratch / "sstate-restored/logs/obsr-deploy.log"
         assert b"[do_deploy] setscene completed\n" in path.read_bytes()
 
+    def check_dependency_receipts(self, layer):
+        root, dependency = "obsr-check-root", "obsr-check-dependency"
+        args = dict(schema_version=2, check_disabled_units=[dependency],
+                    targets=[f"{root}:obsr_report"], units=[root])
+        marker = f"OBSR check policy: [{dependency}:do_check]"
+        cold, log = self.invoke("check-dependency-cold", layer, "build", **args)
+        assert f"{marker} skipped_by_policy" in log, log
+        with self.sstate_server("check-dependency-cold") as sockets:
+            warm, log = self.invoke("check-dependency-warm", layer, "build", **args,
+                                    socket_dir=sockets, cache={"sstate": {"unix": "sstate.sock"}})
+        assert f"{marker} covered by setscene" in log and f"{marker} skipped_by_policy" not in log, log
+        for report in (cold, warm):
+            assert {unit: item["status"]["code"] for unit, item in keyed(report).items()} == {
+                root: "succeeded",
+            }, report
+        assert cold == warm, (cold, warm)
+
     def check_policy(self, layer):
         target, native = "obsr-check", "obsr-check:native"
         args = {
             "units": [target, native],
+            "local_conf": self.request["local_conf"] + '\nPACKAGE_CLASSES = "package_deb"\n',
             "targets": ["obsr-check:obsr_report", "obsr-check:package_qa",
-                        "obsr-check:compile_ptest_base", "obsr-check-native:check",
-                        "obsr-check-native:deploy"],
+                        "obsr-check:obsr_ptest_archive",
+                        "obsr-check-native:check", "obsr-check-native:deploy"],
         }
         policy = {"schema_version": 2, "check_disabled_units": [target]}
         self.invoke("check-v1-field", layer, "build", **args, check_disabled_units=[target],
@@ -339,6 +358,27 @@ class Contract:
         self.invoke("check-explicit-conflict", layer, "build", **policy, units=args["units"],
                     targets=["virtual/obsr-check:check"],
                     error=r"conflicts with explicitly requested obsr-check:do_check")
+
+        producer = "obsr-check-artifact"
+        artifact_args = {"targets": [f"{producer}:deploy"], "units": [producer]}
+        report, _ = self.invoke("check-artifact-enabled", layer, "build", **artifact_args)
+        assert keyed(report)[producer]["status"]["code"] == "succeeded", report
+        [artifact] = report["artifacts"]
+        assert artifact["unit"] == producer, artifact
+        path = self.scratch / "check-artifact-enabled/artifacts" / artifact["path"]
+        assert path.name == "obsr-check-artifact.txt", artifact
+        assert path.read_bytes() == b"check-generated deployment\n", artifact
+        # Native noexec alone succeeds while dropping the deployment. The
+        # policy must reject it instead of accepting this incomplete report.
+        missing, _ = self.invoke(
+            "check-artifact-noexec", layer, "build", **artifact_args,
+            local_conf=self.request["local_conf"] + 'do_check[noexec] = "1"\n',
+        )
+        assert keyed(missing)[producer]["status"]["code"] == "succeeded", missing
+        assert not missing["artifacts"], missing
+        self.invoke("check-artifact-rejected", layer, "build", **artifact_args,
+                    schema_version=2, check_disabled_units=[producer],
+                    error=rf"check policy cannot skip output-producing {producer}:do_check")
 
         def inspect(name, report, disabled, warm=False):
             assert report["schema_version"] == 1, report
@@ -352,7 +392,9 @@ class Contract:
             for phase in ("pre", "body", "post"):
                 assert (work / f"obsr-check-native.check-{phase}").is_file(), (name, phase)
                 assert (work / f"obsr-check.check-{phase}").is_file() == (not disabled), (name, phase)
-            assert (work / "obsr-check.ptest-compiled").is_file(), name
+            runner = work / "ptest-archive/opt/obsr-check/ptest/run-ptest"
+            assert runner.read_bytes() == b'#!/bin/sh\necho "PASS: obsr-check"\n', name
+            assert runner.stat().st_mode & 0o111, name
             logs = {unit: (work / "logs" / f"{unit}.log").read_text() for unit in statuses}
             assert (work / "obsr-check.package-qa").is_file() or (
                 warm and "[do_package_qa] setscene completed\n" in logs[target]
@@ -365,11 +407,16 @@ class Contract:
             for unit, log in logs.items():
                 deploy = "setscene completed" if warm else "completed"
                 assert f"[do_deploy] {deploy}\n" in log, (unit, log)
-            expected_artifacts = {native: "obsr-check-native.txt"}
+            outputs = {(item["unit"], Path(item["path"]).name) for item in report["artifacts"]}
+            expected_deployments = {(native, "obsr-check-native.txt")}
             if disabled:
-                expected_artifacts[target] = "obsr-check.txt"
-            assert {item["unit"]: Path(item["path"]).name
-                    for item in report["artifacts"]} == expected_artifacts, report
+                expected_deployments.add((target, "obsr-check.txt"))
+                packages = outputs - expected_deployments
+                assert all(unit == target and name.endswith(".deb") for unit, name in packages), report
+                assert any(re.fullmatch(r"obsr-check-ptest_.+\.deb", name)
+                           for _, name in packages), report
+                outputs -= packages
+            assert outputs == expected_deployments, report
             return {unit: status["actual_signature"] for unit, status in statuses.items()}
 
         enabled, _ = self.invoke("check-v1-cold", layer, "build", **args)
