@@ -606,28 +606,94 @@ done
 
 ### Install the Job templates
 
-Wait for `.github/workflows/images.yml` to publish every OBSR image listed in
-`deploy/container/check-image-tags.sh` for a `main` commit containing these
-Staging manifests, the pesign policy annotation and the matching seed.
-When replacing the old seeded deployer, **suspend it and drain its Jobs and
-Pods before applying either manifest**, including Jobs manually created
-from the old template. Those Jobs do not participate in the new deploy
-lock, and replacing the CronJob does not update or stop existing Jobs.
-Follow [deployment coordination](#coordinate-deployments); do not rely
-on the new component labels to identify old Pods.
+Wait for `.github/workflows/images.yml` to publish every image required
+by `deploy/staging/deployer-contract.json` for a `main` commit that
+includes the contract and matching Staging manifests and seed. On an
+existing installation, follow the [one-time bootstrap rollout](#roll-out-the-contract-aware-bootstrap)
+instead of the commands below. Keep the existing `obsr-staging-site`
+ConfigMap or update it through the existing site configuration workflow.
 
-Create `obsr-staging-site` on first install; on an existing installation
-keep the ConfigMap or update it through the existing site configuration
-workflow. The base nightly manifest enables its schedule. If you need to
-hold nightly during the maintenance window, apply a local copy of the
-nightly manifest with `spec.suspend: true` instead, then apply the base
-manifest when ready to enable it.
+On first install, create `obsr-staging-site` and install both templates.
+The base nightly manifest sets `spec.suspend: false`; to hold nightly
+until after the initial clean installation, apply a local copy with
+`spec.suspend: true` instead. Keep the clean CronJob suspended.
 
 ```sh
 kubectl -n obsr-staging create configmap obsr-staging-site --from-file=values.yaml=staging-site.yaml
 kubectl -n obsr-staging apply -f deploy/staging/deployer-cronjob.yaml \
   -f deploy/staging/clean-deploy-cronjob.yaml
 ```
+
+### Roll out the contract-aware bootstrap
+
+On an existing installation, update the shared bootstrap once, after
+the image workflow has published **all** required images for a `main`
+commit with the new contract. Confirm that this commit is within the
+nightly candidate window and at or above the installed revision. This
+rollout does not require a clean Job or changes to permissions, Secrets,
+or site values.
+
+1. Use [deployment coordination](#coordinate-deployments) to record the
+   original nightly suspension setting, pause nightly, and bar manual
+   Jobs and Helm work. Drain all active deployer Jobs and Pods, including
+   manually created Jobs and pending or terminating Pods. Older Jobs may
+   not use the shared lock or the current labels; identify them before
+   proceeding. Applying the bootstrap does not stop an existing Job.
+   Confirm no deploy lock remains; if necessary, follow
+   [stale lock recovery](#recover-a-stale-deploy-lock) without resuming
+   nightly during this rollout.
+2. In a local copy of the updated `deploy/staging/deployer-cronjob.yaml`,
+   set the nightly CronJob's `spec.suspend` to `true`. Check the local
+   copy before applying: the unmodified manifest sets it to `false`
+   and would resume scheduling during maintenance. Save the copy as
+   `deployer-suspended.yaml` and apply both objects in it:
+
+   ```sh
+   kubectl -n obsr-staging apply -f deployer-suspended.yaml
+   ```
+
+   The existing clean template mounts the same `obsr-staging-deployer`
+   ConfigMap and does not need to be reapplied. If migrating from before
+   the templates were split and the clean CronJob does not exist,
+   install `deploy/staging/clean-deploy-cronjob.yaml` with its checked-in
+   `spec.suspend: true` while nightly is still held. Verify the update:
+
+   ```sh
+   kubectl -n obsr-staging diff -f deployer-suspended.yaml
+   kubectl -n obsr-staging get cronjob obsr-staging-deployer obsr-staging-clean-deploy \
+     -o custom-columns='NAME:.metadata.name,SUSPENDED:.spec.suspend'
+   ```
+
+   Require no diff for the bootstrap ConfigMap and nightly CronJob, and
+   require both CronJobs to report `true`. Do not unsuspend clean.
+3. Restore the original nightly suspension setting as described under
+   [deployment coordination](#coordinate-deployments). If nightly was
+   already suspended, leave it suspended and observe its next approved
+   scheduled run. Keep clean suspended and do not start a clean Job
+   to verify the rollout.
+4. Observe an ordinary Nightly run. Check its Job status and logs for a
+   successful deploy, not a skip, and compare the reported commit with
+   the live release's `api.image.tag`. Compare the live role repositories
+   and digests with the contract and checker report. From a checkout of
+   the reported commit, run
+   `bash deploy/container/check-image-tags.sh kailiu42 "sha-$commit" --report-missing`
+   with `commit` set to the full SHA. Expect one digest per target and
+   no `missing` entries. The planner is pinned by digest only. Confirm the
+   deploy lock is gone once the Job's Pods have stopped, and that no
+   clean Job or Pod is live:
+
+   ```sh
+   kubectl -n obsr-staging get job JOB_NAME
+   kubectl -n obsr-staging logs job/JOB_NAME
+   helm -n obsr-staging get values obsr -o json | jq '.api.image.tag'
+   helm -n obsr-staging get manifest obsr
+   kubectl -n obsr-staging get configmap obsr-staging-deploy-lock --ignore-not-found
+   kubectl -n obsr-staging get jobs,pods -l app.kubernetes.io/name=obsr-staging-deployer
+   ```
+
+   The lock lookup should print nothing and succeed. If the run fails
+   or does not deploy, check [failure and recovery](#failure-and-recovery)
+   before treating the rollout as verified.
 
 ### Optional download proxy
 
@@ -685,11 +751,11 @@ nightly suspension setting on normal exit. If a peer Job or lock was
 already active, the new Job can exit successfully without deploying;
 verify the log before treating `Complete` as a successful reset.
 
-Before deleting data, the clean Job selects a revision with every OBSR
-image listed in `deploy/container/check-image-tags.sh` and checks the site
-values, manifests, required Secrets and seed files. It recreates PostgreSQL,
-Valkey and Keycloak, then installs the chart from the selected commit with
-images pinned by tag and digest.
+Before deleting data, the clean Job selects a revision with a valid
+Staging deployer contract and every image it requires, then checks the
+site values, manifests, required Secrets and seed files. It recreates
+PostgreSQL, Valkey and Keycloak, then installs the chart from that commit
+with images pinned by digest and, where required, by tag.
 Helm runs the migration and signer key hooks. The site allowlist must be
 `[]`; clean refuses to wipe a release using an enabled site overlay.
 Only after Helm succeeds does the Job run the bundled seed script from
@@ -727,14 +793,36 @@ site settings through `obsr-staging-site`. The chart references existing
 Secrets; it does not recreate them. The nightly Job never mounts the
 seed client credential or writes project signing state.
 
-The Job checks `main`'s first-parent history to verify the installed
-commit, even if it is more than 20 commits behind. It then checks only
-the latest 20 first-parent commits for images and picks the newest
-complete set at or above the installed commit. If none is ready, the
-release is unchanged. Registry errors also abort the run. If the
-installed SHA cannot be verified on `main`'s first-parent history, check
-for a history rewrite or a manual deployment before resuming. Do not
-edit the recorded SHA to bypass the guard.
+The cluster-side bootstrap controls scheduling, locking, the revision
+window and installed-commit guard, and the Helm and clean safety checks.
+The `deploy/staging/deployer-contract.json` in `main` versions the
+required image targets, the Helm role-to-image mappings and pinning
+modes, and the approved pesign allowlists and their probe projects.
+Changes to those lists or mappings do not require reapplying the
+bootstrap. Operators still select an approved policy in
+`obsr-staging-site`; the selected revision must approve it.
+
+Nightly verifies the installed commit (the deployment floor) against
+all of `main`'s first-parent history, even if it is more than 20
+commits behind. It then considers only the latest 20 first-parent
+commits, newest first, and never deploys below that floor. For each
+candidate the Job uses that SHA's contract and
+`deploy/container/check-image-tags.sh` to check its own `sha-<commit>`
+images. It renders and deploys the chart from the same SHA, not from a
+different revision with a complete image set. The clean Job uses the
+same candidate window and contract checks, without an installed floor
+for its explicitly approved reset.
+
+Commits without a contract are ineligible. If the search reaches an
+installed commit without a contract, it stops; it does not use the old
+bootstrap's image list or go below the floor. For candidates with a
+contract, only confirmed missing images let the search continue to an
+older candidate. An invalid contract, registry error, or invalid or
+incomplete checker report stops the run. If the search finds no
+eligible revision, the release is unchanged. If the installed SHA
+cannot be verified on `main`'s first-parent history, check for a history
+rewrite or a manual deployment before resuming. Do not edit the recorded
+SHA to bypass the guard.
 
 ### Staging pesign
 
@@ -823,13 +911,12 @@ configuration or environment overrides.
    is not evidence of support.
 4. **Activate through an ordinary release, not clean.** Follow
    [deployment coordination](#coordinate-deployments) to suspend and
-   drain the deployer. Before enabling Verify, apply the updated
-   `deploy/staging/deployer-cronjob.yaml` with nightly still suspended,
-   as described under [Install the Job templates](#install-the-job-templates).
-   This updates the common script the Job actually runs. Use a release
-   candidate from `main` with the matching probe script and a complete
-   image set. Avoid concurrent key rotation during activation. Once
-   the checks pass, update the managed site ConfigMap from
+   drain the deployer. After the one-time bootstrap rollout, do not
+   reapply the nightly manifest to change policies. Use a release
+   candidate from `main` whose contract approves the desired list and
+   that has the matching probe script and a complete image set. Avoid
+   concurrent key rotation during activation. Once the checks pass,
+   update the managed site ConfigMap from
    `staging-site.yaml` with the full policy (for Leap only, include
    just the first entry):
 
@@ -854,10 +941,11 @@ configuration or environment overrides.
    ```
 
    Launch the ordinary Job using the on-demand procedure below. It
-   checks the rendered policy, then probes Leap and, in seven-entry
-   mode, Verify with `--verify`, using the same pinned candidate
-   dispatcher image and rendered configuration for both. Any failed
-   or non-ready probe stops the upgrade before Helm changes workloads.
+   matches the rendered policy to the selected commit's contract, then
+   probes the projects specified there: Leap and, in seven-entry mode,
+   Verify. The probes use the same pinned candidate dispatcher image and
+   rendered configuration. An unapproved policy or any failed or
+   non-ready probe stops the upgrade before Helm changes workloads.
 5. **Confirm the live policy and builds.** Check the dispatcher
    ConfigMap's `obsr.io/pesign-allowed-packages` annotation and the
    dispatcher, repostore and signer configs for the exact chosen list.
