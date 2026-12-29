@@ -274,7 +274,30 @@ fn pty_input() -> Result<File> {
     Ok(File::from(terminal))
 }
 
+fn prepare_boot_mountpoints(initramfs: &Path) -> Result<()> {
+    for name in ["proc", "sys", "dev", ROOT.trim_start_matches('/')] {
+        let path = initramfs.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    fs::symlink_metadata(&path)?.is_dir(),
+                    "guest mount target {} is not a directory",
+                    path.display()
+                );
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("create guest mount target {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn mount_boot_filesystems(tools: &EarlyTools) -> Result<()> {
+    // Project initramfs archives need not ship our mount targets.
+    prepare_boot_mountpoints(Path::new("/"))?;
     mount_change(
         "/",
         MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
@@ -1017,9 +1040,61 @@ pub(super) fn restrict_vsock() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::require_boot_drivers;
+    use super::{prepare_boot_mountpoints, require_boot_drivers};
     use anyhow::{Result, bail};
-    use std::{fs, path::Path};
+    use std::{fs, os::unix::fs::symlink, path::Path};
+
+    #[test]
+    fn prepares_missing_guest_mountpoints_without_replacing_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let sys = root.path().join("sys");
+        fs::create_dir(&sys)?;
+        fs::write(sys.join("marker"), b"project initramfs")?;
+
+        prepare_boot_mountpoints(root.path())?;
+
+        for name in ["proc", "sys", "dev", "buildroot"] {
+            assert!(fs::symlink_metadata(root.path().join(name))?.is_dir());
+        }
+        assert_eq!(fs::read(sys.join("marker"))?, b"project initramfs");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_directory_guest_mountpoints_without_following_links() -> Result<()> {
+        for name in ["proc", "sys", "dev", "buildroot"] {
+            for kind in ["file", "symlink", "dangling"] {
+                let root = tempfile::tempdir()?;
+                let conflict = root.path().join(name);
+                let elsewhere = root.path().join("elsewhere");
+                match kind {
+                    "file" => fs::write(&conflict, b"keep")?,
+                    "symlink" => {
+                        fs::create_dir(&elsewhere)?;
+                        symlink(&elsewhere, &conflict)?;
+                    }
+                    _ => symlink(&elsewhere, &conflict)?,
+                }
+
+                let error = prepare_boot_mountpoints(root.path()).unwrap_err();
+
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "guest mount target {} is not a directory",
+                        conflict.display()
+                    )
+                );
+                if kind == "file" {
+                    assert_eq!(fs::read(&conflict)?, b"keep");
+                } else {
+                    assert_eq!(fs::read_link(&conflict)?, elsewhere);
+                    assert_eq!(elsewhere.exists(), kind == "symlink");
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn registered_drivers(root: &Path) -> Result<()> {
         for path in [

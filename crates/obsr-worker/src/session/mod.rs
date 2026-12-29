@@ -2147,6 +2147,47 @@ mod tests {
         Resources::fixture(vector(2), vector(1))
     }
 
+    #[test]
+    fn initial_and_reconnect_hello_advertise_configured_architectures() -> Result<()> {
+        let mut config: crate::config::WorkerConfig = serde_saphyr::from_str(
+            r#"
+worker: {id: worker, pool: test, hostarch: x86_64}
+gateway: {url: 'https://gateway.example'}
+oidc: {issuer: 'https://idp.example', client_id: test, client_secret_file: /unused}
+storage: {trusted_origins: ['https://storage.example']}
+build: {root_dir: /unused/build, vm_type: kvm, native_kvm: {}}
+cache: {dir: /unused/cache}
+"#,
+        )?;
+        let resources = resource_fixture();
+        for (native_kvm, expected) in [
+            (config.build.native_kvm.take(), &["x86_64"][..]),
+            (None, &["x86_64", "i586", "i686"][..]),
+        ] {
+            config.build.native_kvm = native_kvm;
+            let base = crate::hostinfo::hello(&config)?;
+            let (mut slots, _observed) = fixture()?;
+            let mut assignment = slots.entries[0].take();
+
+            for reconnect in [false, true] {
+                if reconnect {
+                    slots.entries[0] = assignment.take();
+                    slots.disconnected();
+                }
+                let mut opening = slots.queue_hello(&resources, base.clone())?;
+                let Some(Outgoing::Hello(hello)) = opening.requests.try_recv()?.body.message else {
+                    bail!("expected Hello");
+                };
+                assert_eq!(hello.buildarch, expected);
+                assert_eq!(
+                    hello.resume.first().map(|job| job.job_id),
+                    reconnect.then_some(JOB)
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn shared_pool_fixture() -> Result<(tempfile::TempDir, Resources, Resources)> {
         let state = tempfile::tempdir()?;
         let pool = state.path().join("pool");
