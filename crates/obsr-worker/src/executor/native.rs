@@ -633,7 +633,7 @@ fn verify_followup_rpms(
         let pin = originals
             .get(name)
             .context("missing verified PESIGN RPM digest")?;
-        let passthrough = is_passthrough_rpm(name, filter.as_ref());
+        let passthrough = is_passthrough_rpm(name, &filter);
         ensure!(
             digest_eq(&entry.sha256, pin) == passthrough,
             "PESIGN passthrough changed or rebuilt RPM was not changed: {name}"
@@ -763,9 +763,9 @@ mod tests {
     fn followup_rejects_wrong_inventory_or_rpm_digests() -> Result<()> {
         use sha2::Sha256;
 
-        const MAIN: &str = "kernel-1-1.x86_64.rpm";
-        const SRC: &str = "kernel-1-1.src.rpm";
-        const EXEMPT: &str = "kernel-doc-1-1.noarch.rpm";
+        const MAIN: &str = "demo-1+git-1.x86_64.rpm";
+        const SRC: &str = "demo-1+git-1.src.rpm";
+        const EXEMPT: &str = "demo-11git-1.x86_64.rpm";
         let expected = BTreeSet::from([MAIN.into(), SRC.into(), EXEMPT.into()]);
         let root = tempfile::tempdir()?;
         let source = |name: &str, bytes: &[u8]| PreparedSource {
@@ -775,7 +775,7 @@ mod tests {
             md5: String::new(),
             sha256: hex::encode(Sha256::digest(bytes)),
         };
-        let recipe = b"rpms_filter=kernel-1-1[.]x86_64[.]rpm$\n";
+        let recipe = b"rpms_filter=demo-1+git-1.x86_64.rpm\n";
         let sources = [
             source(PESIGN_SPEC, recipe),
             source(MAIN, b"original"),
