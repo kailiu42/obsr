@@ -91,7 +91,14 @@ async fn help_lists_delivered_commands() {
     success(&output);
     let text = String::from_utf8(output.stdout).expect("UTF-8 help");
     for command in [
-        "login", "logout", "api", "service", "search", "bse", "token",
+        "login",
+        "logout",
+        "api",
+        "service",
+        "search",
+        "bse",
+        "token",
+        "scc-policy",
     ] {
         assert!(
             text.lines()

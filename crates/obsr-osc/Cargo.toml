@@ -20,6 +20,7 @@ qrcode.workspace = true
 quick-xml.workspace = true
 reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 shell-words.workspace = true
 tempfile.workspace = true
 time.workspace = true
@@ -31,12 +32,10 @@ url.workspace = true
 hex.workspace = true
 obsr-builder.workspace = true
 rustix = { workspace = true, features = ["termios"] }
-serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
 obsr-osc-core = { workspace = true, features = ["test-support"] }
-serde_json.workspace = true
 wiremock.workspace = true
 
 [lints]

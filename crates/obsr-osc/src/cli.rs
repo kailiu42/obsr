@@ -117,6 +117,8 @@ pub(crate) enum Command {
     Meta(commands::meta::Args),
     /// Manage Yocto configuration, synchronization, planning, and attribution.
     Yocto(commands::yocto::Args),
+    /// Show or change a project's SCC build policy.
+    SccPolicy(commands::scc_policy::Args),
     /// Search projects, packages, or published binaries.
     #[command(visible_alias = "se")]
     Search(commands::search::SearchArgs),

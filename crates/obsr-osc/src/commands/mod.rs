@@ -19,6 +19,7 @@ pub(crate) mod rdelete;
 pub(crate) mod rebuild;
 pub(crate) mod remove;
 pub(crate) mod results;
+pub(crate) mod scc_policy;
 pub(crate) mod search;
 pub(crate) mod service;
 pub(crate) mod signkey;
@@ -65,6 +66,7 @@ pub(crate) async fn run(cli: Cli, context: &Context) -> Result<()> {
         Command::Blame(args) => cat::run(context, args, cat::Mode::Blame, cli.no_pager).await,
         Command::Meta(args) => meta::run(context, args).await,
         Command::Yocto(args) => yocto::run(context, args).await,
+        Command::SccPolicy(args) => scc_policy::run(context, args).await,
         Command::Search(args) => search::run(context, args, false).await,
         Command::Bse(args) => search::run(context, args, true).await,
         Command::Token(args) => token::run(context, args).await,

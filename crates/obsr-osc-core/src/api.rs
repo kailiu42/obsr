@@ -309,6 +309,31 @@ impl ApiClient {
         body: &RequestBody,
         ui: Option<&(dyn DeviceFlowUi + Sync)>,
     ) -> Result<Response, ApiError> {
+        self.send_with_replay(method, url, headers, body, ui, true)
+            .await
+    }
+
+    /// Send a conditional mutation without following redirects or replaying authentication.
+    pub(crate) async fn send_once(
+        &self,
+        method: Method,
+        url: Url,
+        headers: &HeaderMap,
+        body: &RequestBody,
+    ) -> Result<Response, ApiError> {
+        self.send_with_replay(method, url, headers, body, None, false)
+            .await
+    }
+
+    async fn send_with_replay(
+        &self,
+        method: Method,
+        url: Url,
+        headers: &HeaderMap,
+        body: &RequestBody,
+        ui: Option<&(dyn DeviceFlowUi + Sync)>,
+        replay: bool,
+    ) -> Result<Response, ApiError> {
         validate_url(&url)?;
         let host = self
             .host
@@ -353,11 +378,17 @@ impl ApiClient {
             url,
             headers: &request_headers,
             body,
-            retries: host.map_or(0, |host| host.http_retries),
+            retries: if replay {
+                host.map_or(0, |host| host.http_retries)
+            } else {
+                0
+            },
             allow_http: host.is_some_and(|host| host.allow_http),
+            follow_redirects: replay,
         };
         let (mut response, same_origin) = self.execute(&request, token.as_deref()).await?;
-        if let Some(auth) = auth
+        if replay
+            && let Some(auth) = auth
             && same_origin
             && response.status() == StatusCode::UNAUTHORIZED
         {
@@ -484,6 +515,9 @@ impl ApiClient {
                 header_count = response.headers().len(),
                 "OBS response metadata (values omitted)"
             );
+            if !request.follow_redirects {
+                return Ok((response, same_origin));
+            }
             let Some(location) = response.headers().get(LOCATION) else {
                 return Ok((response, same_origin));
             };
@@ -524,6 +558,7 @@ struct Request<'a> {
     body: &'a RequestBody,
     retries: u32,
     allow_http: bool,
+    follow_redirects: bool,
 }
 
 fn retryable(method: &Method) -> bool {
