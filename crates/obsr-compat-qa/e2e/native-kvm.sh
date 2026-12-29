@@ -13,16 +13,18 @@ usage() {
     cat <<'EOF'
 native-kvm.sh protocol [REPORT_ROOT]
 native-kvm.sh release WORK DIR TAG COMMIT
+native-kvm.sh initrd-inventory WORK RPM SOURCE_URL
 native-kvm.sh recipe PACKAGE {normal|hold|tracked}
 native-kvm.sh kernel-rpm OUT KERNEL {INITRD|-}
 native-kvm.sh pool rotate WORK ORIGIN A_TARGET B_TARGET RPM_A RPM_B
 native-kvm.sh pool case WORK LABEL TARGET OUTCOME [ORIGIN RPM]
-native-kvm.sh pool xml WORK ORIGIN INSTALL_ONLY_TARGET TRACKED_TARGET MISSING_TARGET
+native-kvm.sh pool xml WORK ORIGIN INSTALL_ONLY TRACKED MISSING_KERNEL LEAP BOOTSTRAP MISSING_AGENT
 native-kvm.sh pool artifact WORK LABEL TARGET INSTALL_IMAGE_ID GUEST_RELEASE
 native-kvm.sh pool verify WORK
 
 ORIGIN = project/repository; TARGET = project/repository/package.
-The release and pool workflow covers only x86_64.
+Release verification checks both architectures. Use a separate native WORK
+per architecture for pool acceptance (x86_64 or aarch64).
 Budget cases use budget_{input,memory,disk,output,files}_{within,over}.
 Use succeeded for within, failed for over, and scheduled for budget_memory_over.
 See e2e/README.md for the isolated pool, authorization and evidence requirements.
@@ -31,7 +33,8 @@ EOF
 
 verify_release() {
     (( $# == 4 )) || die 'release requires WORK DIR TAG COMMIT'
-    local work dir tag=$3 commit=$4 version repo bundle att_dir asset
+    local work dir tag=$3 commit=$4 version repo bundle att_dir asset arch
+    local gh_cli=${MULTICA_GH_PATH:-gh}
     work=$(cd -- "$1" && pwd)
     dir=$(cd -- "$2" && pwd)
     [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
@@ -42,20 +45,25 @@ verify_release() {
     [[ -f ${OBSR_QA_KVM_TRUSTED_ROOT:-} ]] ||
         die 'set OBSR_QA_KVM_TRUSTED_ROOT to a pre-provisioned Sigstore trusted_root.jsonl file'
     repo=${OBSR_QA_KVM_RELEASE_REPO:-kailiu42/obsr}
-    bundle=${OBSR_QA_KVM_RELEASE_BUNDLE:-$dir/obsr-$version.sigstore.json}
-    [[ -f $bundle ]] || die "missing Sigstore bundle: $bundle"
-    command -v gh >/dev/null || die 'gh CLI is required for offline provenance verification'
+    bundle=${OBSR_QA_KVM_RELEASE_BUNDLE:-}
+    [[ -f $bundle ]] ||
+        die 'set OBSR_QA_KVM_RELEASE_BUNDLE to the downloaded Sigstore JSONL bundle outside DIR'
+    command -v "$gh_cli" >/dev/null || die 'gh CLI is required for offline provenance verification'
 
     att_dir="$work/release"
     mkdir -p -- "$att_dir"
     local -a assets=(SHA256SUMS)
     local name
-    for name in obsr-native-runner obsr-osc obsr-worker; do
-        assets+=("$name-$version-x86_64.tar.gz")
+    for arch in x86_64 aarch64; do
+        for name in obsr-osc obsr-worker; do
+            assets+=("$name-$version-$arch.tar.gz")
+        done
     done
     for asset in "${assets[@]}"; do
         [[ -f "$dir/$asset" ]] || die "missing release asset: $dir/$asset"
-        gh attestation verify "$dir/$asset" \
+    done
+    for asset in "${assets[@]}"; do
+        "$gh_cli" attestation verify "$dir/$asset" \
             --bundle "$bundle" \
             --custom-trusted-root "$OBSR_QA_KVM_TRUSTED_ROOT" \
             --repo "$repo" \
@@ -77,6 +85,44 @@ verify_release() {
     OBSR_QA_KVM_RELEASE_OUT="$work/release.json" \
         cargo test --locked -p obsr-compat-qa --test e2e_native_kvm live_release_set -- --ignored --nocapture
 }
+
+initrd_inventory() (
+    (( $# == 3 )) || die 'initrd-inventory requires WORK RPM SOURCE_URL'
+    (( EUID != 0 )) || die 'inspect project boot inputs as an unprivileged user'
+    export LC_ALL=C
+    local work rpm source=$3 nevra arch scratch member entry digest
+    work=$(cd -- "$1" && pwd)
+    rpm=$(realpath -- "$2")
+    [[ $source =~ ^https://[^[:space:]]+$ ]] || die 'use a public HTTPS sample URL'
+    nevra=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$rpm")
+    arch=${nevra##*.}
+    [[ $nevra == kernel-obs-build-* && ($arch == x86_64 || $arch == aarch64) ]] ||
+        die "not a native kernel-obs-build RPM: $nevra"
+    scratch=$(mktemp -d -- "$work/.initrd.XXXXXXXX")
+    trap 'rm -rf -- "$scratch"' EXIT
+    rpm2cpio "$rpm" | cpio --quiet -it >"$scratch/rpm-members.txt"
+    for member in .build.kernel.kvm .build.initrd.kvm; do
+        entry=$(awk -v name="$member" '$0 == name || $0 == "./"name || $0 == "/"name {print}' \
+            "$scratch/rpm-members.txt")
+        [[ -n $entry && $entry != *$'\n'* ]] || die "expected exactly one $member in the RPM"
+        rpm2cpio "$rpm" | cpio --quiet -i --to-stdout -- "$entry" >"$scratch/$member"
+        [[ -s $scratch/$member ]] || die "empty RPM member: $member"
+    done
+    lsinitrd "$scratch/.build.initrd.kvm" >"$scratch/initrd-list.txt" \
+        2>"$scratch/initrd-errors.txt" || die 'could not list the raw project initrd'
+    if [[ -s $scratch/initrd-errors.txt ]] ||
+        ! grep -Eq '^[dl-][rwxStTs-]{9}[[:space:]]' "$scratch/initrd-list.txt"; then
+        die 'invalid or empty initrd listing; do not classify tools as missing'
+    fi
+    file -b -- "$scratch/.build.kernel.kvm" >"$scratch/kernel-format.txt"
+    printf 'source=%s\nnevra=%s\narch=%s\n' "$source" "$nevra" "$arch" >"$scratch/identity.txt"
+    digest=$(sha256sum <"$rpm")
+    printf '%s  %s\n' "${digest%% *}" "${rpm##*/}" >"$scratch/SHA256SUMS"
+    (cd -- "$scratch" && sha256sum .build.kernel.kvm .build.initrd.kvm >>SHA256SUMS)
+    local output="$work/initrd-inventory"
+    mkdir -- "$output"
+    mv -- "$scratch"/{identity.txt,SHA256SUMS,rpm-members.txt,initrd-list.txt,kernel-format.txt} "$output/"
+)
 
 recipe() {
     (( $# == 2 )) || die 'recipe requires a package and a recipe kind'
@@ -201,14 +247,17 @@ snapshot() {
 }
 
 upload_locked() {
-    local origin=$1 rpm=$2 label=$3 sha actual filename descriptor
+    local origin=$1 rpm=$2 label=$3 sha actual filename descriptor locked
     filename=${rpm##*/}
     [[ $filename =~ ^kernel-obs-build-[a-zA-Z0-9_.+~^-]+\.$arch\.rpm$ ]] ||
         die "invalid kernel fixture filename: $filename"
-    sha=$(jq -er --arg label "$label" '.[$label].rpm.sha256 | select(test("^[a-f0-9]{64}$"))' "$work/expected.json")
-    descriptor=$(jq -er --arg label "$label" '.[$label].rpm.repository' "$work/expected.json")
+    locked=$(jq -er --arg label "$label" '
+        (.[$label] // .failures[$label]).rpm
+        | select(.sha256 | test("^[a-f0-9]{64}$")) | [.sha256, .repository] | @tsv
+    ' "$work/expected.json")
+    IFS=$'\t' read -r sha descriptor <<<"$locked"
     [[ $origin == "$descriptor" ]] || die "$label: origin differs from the lock"
-    actual=$(sha256sum -- "$rpm")
+    actual=$(sha256sum <"$rpm")
     [[ ${actual%% *} == "$sha" ]] || die "$label: local RPM differs from the lock"
     local path="/build/$origin/$arch/_repository/$filename"
     api -X PUT -f "$rpm" "$path" >"$work/http/$label-import.xml"
@@ -274,7 +323,7 @@ pool_case() {
     shift 3
     check_target "$target"
     case $label in
-        bad_package|missing_vsock|incomplete_handshake|early_exit)
+        bad_package|corrupt_initrd|missing_vsock|incomplete_handshake|early_exit)
             [[ $# == 2 && $outcome == failed ]] || die "$label requires its locked RPM and a Failed outcome"
             check_origin "$1"
             upload_locked "$1" "$2" "$label"
@@ -285,14 +334,25 @@ pool_case() {
             required=failed ;;
         budget_memory_over)
             required=scheduled ;;
-        fallback|pinned|recovery_bad_package|recovery_missing_vsock|recovery_incomplete_handshake|recovery_early_exit|host_fault|recipe_failure|oom|cancel)
+        kernel_missing|missing_tool_supplier|kernel_wrong_isa|\
+        agent_bad|agent_wrong_isa|agent_protocol|host_fault|recipe_failure|oom)
+            required=failed ;;
+        leap|bootstrap|all_tools|\
+        recovery_kernel_missing|recovery_bad_package|recovery_corrupt_initrd|\
+        recovery_missing_tool_supplier|recovery_kernel_wrong_isa|\
+        recovery_agent_bad|recovery_agent_wrong_isa|recovery_agent_protocol|\
+        recovery_missing_vsock|recovery_incomplete_handshake|recovery_early_exit)
+            required=succeeded ;;
+        cancel)
             (( $# == 0 )) || die "$label does not upload a candidate"
             ;;
         *) die "unknown pool case: $label" ;;
     esac
     if [[ -n $required ]]; then
         [[ $# == 0 && $outcome == "$required" ]] || die "$label requires $required without an RPM upload"
-        record_budget_target "$label" "$target"
+        if [[ $label == budget_* ]]; then
+            record_budget_target "$label" "$target"
+        fi
     else
         case $outcome in succeeded|failed|broken|unresolvable|disabled|excluded) ;; *) die "invalid outcome: $outcome" ;; esac
     fi
@@ -306,33 +366,39 @@ pool_case() {
 }
 
 pool_xml() {
-    (( $# == 4 )) || die 'xml requires ORIGIN INSTALL_ONLY_TARGET TRACKED_TARGET MISSING_TARGET'
+    (( $# == 7 )) || die 'xml requires ORIGIN INSTALL_ONLY TRACKED MISSING_KERNEL LEAP BOOTSTRAP MISSING_AGENT'
     local origin=$1
     check_origin "$origin"
     shift
     local name target
-    for name in install-only tracked missing; do
+    for name in install-only tracked missing leap bootstrap missing-agent; do
         target=$1
         shift
         check_target "$target"
+        if [[ $name == missing || $name == missing-agent ]]; then
+            wait_status "$target" unresolvable
+            result "$target" >"$work/http/$name-result.xml"
+            api "$(build_path "$target")/_history" >"$work/http/$name-history.xml"
+        fi
         api "$(build_path "$target")/_buildinfo" >"$work/http/$name-buildinfo.xml"
     done
-    wait_status "$target" unresolvable
-    result "$target" >"$work/http/missing-result.xml"
-    api "$(build_path "$target")/_history" >"$work/http/missing-history.xml"
     OBSR_QA_KVM_XML_DIR="$work/http" OBSR_QA_KVM_ARCH="$arch" OBSR_QA_KVM_ORIGIN="$origin" \
         cargo test --locked -p obsr-compat-qa --test e2e_native_kvm live_buildinfo -- --ignored --nocapture
 }
 
 pool_artifact() {
     (( $# == 4 )) || die 'artifact requires LABEL TARGET INSTALL_IMAGE_ID GUEST_RELEASE'
-    local label=$1 target=$2 image=$3 release=$4 file listing dir package=${2##*/} image_arch
+    local label=$1 target=$2 image=$3 release=$4 file listing dir package=${2##*/} image_arch expected_image_arch
     [[ $label =~ ^[a-z][a-z0-9_-]*$ && $image =~ ^sha256:[a-f0-9]{64}$ && -n $release ]] ||
         die 'artifact requires a safe label, a local image ID, and the locked guest release'
     check_target "$target"
     [[ $(status "$target") == succeeded ]] || die "$target is not a successful build"
     image_arch=$(docker image inspect --format '{{.Architecture}}' "$image")
-    [[ $image_arch == amd64 ]] ||
+    case $arch in
+        x86_64) expected_image_arch=amd64 ;;
+        aarch64) expected_image_arch=arm64 ;;
+    esac
+    [[ $image_arch == "$expected_image_arch" ]] ||
         die "installation image architecture $image_arch does not match $arch"
     dir="$work/http"
     listing="$dir/$label-install-binaries.xml"
@@ -362,12 +428,12 @@ pool() {
     if [[ $phase == verify ]]; then
         (( $# == 0 )) || die 'verify takes only WORK'
         local origin
-        jq -e '.version == 2' "$work/expected.json" >/dev/null ||
-            die 'WORK/expected.json must be a v2 lock (RFC-0009)'
+        jq -e '.version == 3' "$work/expected.json" >/dev/null ||
+            die 'WORK/expected.json must be a v3 lock (OBSR-704)'
         [[ -f "$work/release.json" ]] ||
             die 'WORK/release.json is missing; run native-kvm.sh release first'
         arch=$(jq -er '.arch' "$work/expected.json")
-        [[ $arch == x86_64 ]] || die 'pool verification requires an x86_64 lock'
+        [[ $arch == x86_64 || $arch == aarch64 ]] || die 'invalid lock architecture'
         origin=$(jq -er '.project_b.rpm.repository' "$work/expected.json")
         check_origin "$origin"
         OBSR_QA_KVM_EVIDENCE="$work" OBSR_QA_KVM_XML_DIR="$work/http" \
@@ -380,13 +446,21 @@ pool() {
         die 'run only on an explicitly authorized disposable pool with an HTTPS OBSR_QA_KVM_API'
     local osc=${OBSR_QA_KVM_OSC:-}
     [[ $osc == /* && -f $osc && -x $osc ]] ||
-        die 'set OBSR_QA_KVM_OSC to the absolute path of the executable obsr-osc file; build it with: cargo build --locked -p obsr-osc'
+        die 'set OBSR_QA_KVM_OSC to the absolute path of the verified release bin/osc'
     arch=$(uname -m)
-    [[ $arch == x86_64 ]] || die "pool requires an x86_64 worker host, got: $arch"
+    [[ $arch == x86_64 || $arch == aarch64 ]] || die "unsupported native architecture: $arch"
     [[ -c /dev/kvm && -c /dev/vhost-vsock ]] || die 'run on the native KVM worker host'
     [[ $wait_seconds =~ ^[1-9][0-9]{0,4}$ ]] || die 'invalid OBSR_QA_KVM_WAIT_SECONDS'
-    jq -e --arg arch "$arch" '.version == 2 and .arch == $arch' "$work/expected.json" >/dev/null ||
-        die 'WORK/expected.json must be a v2 lock for this architecture'
+    jq -e --arg arch "$arch" '.version == 3 and .arch == $arch' "$work/expected.json" >/dev/null ||
+        die 'WORK/expected.json must be a v3 lock for this architecture'
+    local osc_digest release_osc
+    osc_digest=$(sha256sum <"$osc")
+    release_osc=$(jq -er --arg arch "$arch" '
+        .packages["obsr-osc-\(.version)-\($arch).tar.gz"].files["bin/osc"]
+        | select(test("^[a-f0-9]{64}$"))
+    ' "$work/release.json")
+    [[ ${osc_digest%% *} == "$release_osc" ]] ||
+        die 'OBSR_QA_KVM_OSC does not match the verified release for this architecture'
     mkdir -p "$work/http"
     case $phase in
         rotate) rotate "$@" ;;
@@ -401,6 +475,7 @@ case ${1:-} in
     protocol) shift; (( $# <= 1 )) || die 'protocol takes at most REPORT_ROOT'
         bash "$fixtures/protocol.sh" "${1:-$repo/target/compat/e2e/report/native-kvm}" ;;
     release) shift; verify_release "$@" ;;
+    initrd-inventory) shift; initrd_inventory "$@" ;;
     recipe) shift; recipe "$@" ;;
     kernel-rpm) shift; kernel_rpm "$@" ;;
     pool) shift; pool "$@" ;;
