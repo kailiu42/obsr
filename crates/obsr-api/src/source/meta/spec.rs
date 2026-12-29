@@ -90,7 +90,7 @@ pub(super) fn project(meta: ProjectMeta) -> Result<(ProjectMetaSpec, Option<Stri
             ProjectChild::Publish(set) => (FlagKind::Publish, set),
             ProjectChild::DebugInfo(set) => (FlagKind::Debuginfo, set),
             ProjectChild::UseForBuild(set) => (FlagKind::UseForBuild, set),
-            ProjectChild::Check(_) => return Err(unsupported("check")),
+            ProjectChild::Check(set) => (FlagKind::Check, set),
             ProjectChild::BinaryDownload(set) => (FlagKind::BinaryDownload, set),
             ProjectChild::SourceAccess(set) => (FlagKind::SourceAccess, set),
             ProjectChild::Access(set) => (FlagKind::Access, set),
@@ -172,7 +172,7 @@ pub(super) fn package(
             PackageChild::Publish(set) => (FlagKind::Publish, set),
             PackageChild::DebugInfo(set) => (FlagKind::Debuginfo, set),
             PackageChild::UseForBuild(set) => (FlagKind::UseForBuild, set),
-            PackageChild::Check(_) => return Err(unsupported("check")),
+            PackageChild::Check(set) => (FlagKind::Check, set),
             PackageChild::BinaryDownload(set) => (FlagKind::BinaryDownload, set),
             PackageChild::SourceAccess(set) => (FlagKind::SourceAccess, set),
             PackageChild::Access(set) => (FlagKind::Access, set),
@@ -207,6 +207,7 @@ fn append_flags(
     if !kinds.insert(kind) {
         return Err(validation_failed(format!("Duplicate {kind} element")));
     }
+    let start = flags.len();
     for rule in set.rules {
         let (state, scope) = match rule {
             FlagRule::Enable(scope) => (FlagState::Enable, scope),
@@ -219,6 +220,15 @@ fn append_flags(
             repository: scope.repository,
             arch: scope.arch,
         });
+    }
+    if kind == FlagKind::Check {
+        let mut scopes = HashSet::new();
+        if flags[start..]
+            .iter()
+            .any(|flag| !scopes.insert((&flag.repository, &flag.arch)))
+        {
+            return Err(validation_failed("Duplicate check rule scope"));
+        }
     }
     Ok(())
 }

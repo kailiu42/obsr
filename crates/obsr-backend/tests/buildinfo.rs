@@ -7,7 +7,7 @@ use obsr_backend::{
     BackendErrorKind, BuildInfoRequest, BuildInfoService, BuildInfoSubject,
     MAX_BUILDINFO_UPLOAD_BYTES,
 };
-use obsr_model::types::{Md5, Prpa};
+use obsr_model::types::Prpa;
 use obsr_model::xml::buildinfo::{BuildDependency, BuildInfo};
 use tokio::sync::mpsc;
 use tonic::{Code, Status};
@@ -132,16 +132,27 @@ async fn detail_exposes_only_scheduler_invalid_input_messages() {
 }
 
 #[tokio::test]
-async fn strip_hdrmd5_keeps_only_container_header_checksums() {
-    let checksum: Md5 = "00000000000000000000000000000000"
-        .parse()
-        .expect("valid header checksum");
+async fn preserves_dependency_header_checksums_with_and_without_uploads() {
     let mut expected = BuildInfo::default();
-    for name in [Some("example"), Some("container:base"), None] {
+    for (name, checksum, preinstall) in [
+        (
+            Some("example"),
+            Some("0123456789abcdef0123456789abcdef"),
+            Some(true),
+        ),
+        (
+            Some("container:base"),
+            Some("fedcba9876543210fedcba9876543210"),
+            None,
+        ),
+        (Some("extra"), None, Some(true)),
+        (Some("container:extra"), None, None),
+        (None, Some("abcdef0123456789abcdef0123456789"), None),
+    ] {
         let mut dep = BuildDependency::default();
         dep.name = name.map(str::to_owned);
-        dep.hdrmd5 = Some(checksum.clone());
-        dep.preinstall = Some(true);
+        dep.hdrmd5 = checksum.map(|value| value.parse().expect("valid header checksum"));
+        dep.preinstall = preinstall;
         expected.build_dependencies.push(dep);
     }
     let response = expected.clone();
@@ -151,21 +162,15 @@ async fn strip_hdrmd5_keeps_only_container_header_checksums() {
     let service = facade(&server);
     let prpa = target("x86_64");
 
-    let full = service
-        .buildinfo(&prpa, package(), BuildInfoRequest::default())
-        .await
-        .expect("unfiltered buildinfo");
-    assert_eq!(full, expected);
-
-    let mut request = BuildInfoRequest::default();
-    request.strip_hdrmd5 = true;
-    let stripped = service
-        .buildinfo(&prpa, package(), request)
-        .await
-        .expect("filtered buildinfo");
-    expected.build_dependencies[0].hdrmd5 = None;
-    expected.build_dependencies[2].hdrmd5 = None;
-    assert_eq!(stripped, expected);
+    for upload in [None, Some(b"Name: example\n".as_slice())] {
+        let mut request = BuildInfoRequest::default();
+        request.upload = upload.map(<[u8]>::to_vec);
+        let actual = service
+            .buildinfo(&prpa, package(), request)
+            .await
+            .expect("scheduler returned buildinfo");
+        assert_eq!(actual, expected, "upload: {}", upload.is_some());
+    }
 }
 
 #[tokio::test]

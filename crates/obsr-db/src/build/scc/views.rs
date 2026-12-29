@@ -6,7 +6,7 @@ use obsr_model::{
 };
 use sqlx::{PgConnection, PgPool, PgTransaction};
 
-use super::{SccError, lock_target};
+use super::{SccError, lock_active_writer};
 use crate::build::{SchedulerEpoch, Target, lock_repository_writer};
 
 /// The publisher authorized to make a view stable.
@@ -157,7 +157,29 @@ pub async fn publish_ordinary(
     expected: Option<ViewRevision>,
     new: ViewRevision,
 ) -> Result<(), SccError> {
-    lock_target(tx, epoch, target).await?;
+    epoch.fence_arch(tx, &target.arch).await?;
+    publish_ordinary_with_writer(tx, target, expected, new).await
+}
+
+/// Publishes an ordinary view under the repository writer lock without a
+/// scheduler epoch. `expected = None` bootstraps a target with no stable view.
+///
+/// Take the writer lock before any associated result changes and commit them
+/// together with the view. Roll back those changes if publication fails.
+/// Scheduler-owned publishers must use [`publish_ordinary`] instead.
+///
+/// # Errors
+///
+/// Returns an error for an inactive target, a stale expected revision or
+/// manifest base, a wrong-target, non-ordinary, or non-advancing view, or a
+/// database error.
+pub async fn publish_ordinary_with_writer(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    expected: Option<ViewRevision>,
+    new: ViewRevision,
+) -> Result<(), SccError> {
+    lock_active_writer(tx, target).await?;
     compare_and_swap(tx, target, expected, new, ViewKind::Ordinary).await
 }
 

@@ -76,7 +76,7 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
         }
     }
 
-    let mut command = makepkg(context, "--printsrcinfo");
+    let mut command = makepkg(context, "--printsrcinfo")?;
     let (status, output) = context.capture(&mut command)?;
     checked(context, status, "--printsrcinfo")?;
     let preflight = (|| -> Result<()> {
@@ -95,17 +95,17 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     preflight.inspect_err(|_| context.report.outcome = Outcome::RecipeFailure as i32)?;
 
     for mode in ["--nobuild", "--noextract"] {
-        let mut command = makepkg(context, mode);
+        let mut command = makepkg(context, mode)?;
         let status = context.command(&mut command)?;
         checked(context, status, mode)?;
     }
-    let mut command = makepkg(context, "--packagelist");
+    let mut command = makepkg(context, "--packagelist")?;
     let (status, output) = context.capture(&mut command)?;
     checked(context, status, "--packagelist")?;
     let expected = expected_outputs(&output)
         .inspect_err(|_| context.report.outcome = Outcome::RecipeFailure as i32)?;
 
-    let mut command = makepkg(context, "--allsource");
+    let mut command = makepkg(context, "--allsource")?;
     let status = context.command(&mut command)?;
     checked(context, status, "--allsource")?;
     for entry in fs::read_dir(inside(context.root, OUTPUT_DIR))? {
@@ -153,7 +153,7 @@ fn build_owner(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn makepkg(context: &Context<'_>, mode: &str) -> Command {
+fn makepkg(context: &mut Context<'_>, mode: &str) -> Result<Command> {
     let spec = context.spec.spec();
     let jobs = context.spec.budget().jobs.to_string();
     let parallel = format!("-j{jobs}");
@@ -197,13 +197,28 @@ fn makepkg(context: &Context<'_>, mode: &str) -> Command {
     ] {
         command.env(variable, &jobs);
     }
-    if spec.checks.as_ref().and_then(|checks| checks.recipe_checks) == Some(false) {
-        command.arg("--nocheck");
-    }
     if let Some(buildtime) = spec.options.as_ref().and_then(|options| options.buildtime) {
         command.env("SOURCE_DATE_EPOCH", buildtime.to_string());
     }
-    command
+    let suppression = check_suppression_arg(
+        mode,
+        spec.checks.as_ref().and_then(|checks| checks.recipe_checks),
+    );
+    if mode == "--noextract" {
+        context.log(if suppression.is_some() {
+            b"recipe_checks=disabled format=arch action=--nocheck\n"
+        } else {
+            b"recipe_checks=enabled format=arch action=tool-decides\n"
+        })?;
+    }
+    command.args(suppression);
+    Ok(command)
+}
+
+fn check_suppression_arg(mode: &str, recipe_checks: Option<bool>) -> Option<&'static str> {
+    // Only --noextract runs the check() function: --nobuild stops after
+    // preparing sources, and metadata and source archive modes do not build.
+    (mode == "--noextract" && recipe_checks == Some(false)).then_some("--nocheck")
 }
 
 fn checked(context: &mut Context<'_>, status: ExitStatus, mode: &str) -> Result<()> {
@@ -320,6 +335,24 @@ fn binary_roles<'a>(
 mod tests {
     use super::*;
     use crate::core::arch::parse_pkginfo;
+
+    #[test]
+    fn only_binary_build_can_suppress_recipe_checks() {
+        for mode in [
+            "--printsrcinfo",
+            "--nobuild",
+            "--packagelist",
+            "--allsource",
+        ] {
+            assert_eq!(check_suppression_arg(mode, Some(false)), None, "{mode}");
+        }
+        assert_eq!(
+            check_suppression_arg("--noextract", Some(false)),
+            Some("--nocheck")
+        );
+        assert_eq!(check_suppression_arg("--noextract", Some(true)), None);
+        assert_eq!(check_suppression_arg("--noextract", None), None);
+    }
 
     const SPLIT: &str = "\
 pkgbase = family

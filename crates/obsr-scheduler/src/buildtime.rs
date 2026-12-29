@@ -8,6 +8,12 @@ use obsr_model::{
     xml::{BuildInfo, Services, ServicesError},
 };
 
+pub(super) fn rpm_pin_annotation(digest: &Sha256) -> String {
+    // Dispatcher validates the pin before offering the job and again when
+    // resolving the inputs; only the worker-facing copy omits the annotation.
+    format!("obsr-buildtime-rpm-sha256:{digest}")
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Selected {
     tar: bool,
@@ -90,9 +96,8 @@ impl Selected {
             if stored.as_str() != pin.sha256 {
                 return Err(format!("buildtime RPM {name} has a SHA-256 mismatch"));
             }
-            // Dispatcher checks the full bytes again when resolving the input
-            // and removes this internal pin from worker-facing buildinfo.
-            dep.annotation = Some(format!("obsr-buildtime-rpm-sha256:{stored}"));
+            dep.annotation
+                .get_or_insert_with(|| rpm_pin_annotation(stored));
         }
         Ok(())
     }

@@ -413,6 +413,10 @@ fn management_operations_document_browser_guards_and_conflicts() {
             write(&path, "put");
         }
     }
+    let yocto_flags = "projects/{project}/yocto/packages/{package}/flags";
+    let yocto_read = operation(yocto_flags, "get");
+    assert!(yocto_read["responses"]["200"]["headers"]["X-OBSR-Check-Unmatched"].is_object());
+    write(yocto_flags, "put");
     operation(
         "projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries",
         "get",
@@ -424,6 +428,48 @@ fn management_operations_document_browser_guards_and_conflicts() {
     operation("resource-options", "get");
     write("resource-capabilities/{name}", "put");
     write("resource-capabilities/{name}", "delete");
+}
+
+#[test]
+fn check_rule_contract_documents_legacy_client_conflicts_and_baseline() {
+    let api = contract();
+    for path in [
+        "/ui-api/v1/projects/{project}/flags",
+        "/ui-api/v1/projects/{project}/packages/{package}/flags",
+    ] {
+        let put = &api["paths"][path]["put"];
+        let schema_header = put["parameters"]
+            .as_array()
+            .expect("flags parameters")
+            .iter()
+            .find(|param| param["name"] == "X-OBSR-Flags-Schema")
+            .expect("flags schema header");
+        assert_eq!(schema_header["in"], "header");
+        assert_ne!(schema_header["required"], true);
+        assert!(put["responses"]["412"]["headers"]["ETag"].is_object());
+        assert_eq!(
+            put["responses"]["409"]["content"]["application/problem+json"]["schema"]["$ref"],
+            "#/components/schemas/Problem"
+        );
+    }
+    let schemas = &api["components"]["schemas"];
+    assert!(
+        schemas["BuildFlag"]["enum"]
+            .as_array()
+            .expect("build flag kinds")
+            .contains(&json!("check"))
+    );
+    let target = &schemas["ProjectFlagTarget"];
+    assert!(
+        target["required"]
+            .as_array()
+            .expect("required flag target properties")
+            .contains(&json!("check"))
+    );
+    assert_eq!(
+        target["properties"]["check"]["$ref"],
+        "#/components/schemas/InheritedFlag"
+    );
 }
 
 #[test]
@@ -1021,5 +1067,154 @@ fn yocto_plans_document_browser_guards_and_pagination() {
             assert_eq!(schema["maximum"].as_f64(), Some(500.0), "{path}");
             assert_eq!(schema["default"], 100, "{path}");
         }
+    }
+}
+
+#[test]
+fn scc_policy_documents_conditional_replacement_and_browser_guards() {
+    let api = contract();
+    let path = &api["paths"]["/ui-api/v1/projects/{project}/scc-policy"];
+    let get = &path["get"];
+    let put = &path["put"];
+    assert_eq!(get["security"], json!([{}, {"sessionCookie": []}]));
+    assert_eq!(put["security"], json!([{"sessionCookie": []}]));
+    let parameters = put["parameters"].as_array().expect("PUT parameters");
+    for name in ["If-Match", "X-CSRF-Token"] {
+        assert!(
+            parameters.iter().any(|parameter| {
+                parameter["name"] == name
+                    && parameter["in"] == "header"
+                    && parameter["required"] == true
+            }),
+            "{name}"
+        );
+    }
+    for operation in [get, put] {
+        let headers = &operation["responses"]["200"]["headers"];
+        assert_eq!(headers["ETag"]["schema"]["type"], "string");
+        assert_eq!(headers["Cache-Control"]["description"], "private, no-store");
+    }
+    for (operation, status, code) in [
+        (get, "401", "authentication_required"),
+        (get, "404", "unknown_project"),
+        (put, "400", "invalid_scc_policy"),
+        (put, "401", "session_expired"),
+        (put, "403", "csrf_failed"),
+        (put, "403", "update_project_not_authorized"),
+        (put, "404", "unknown_project"),
+        (put, "409", "scc_capability_unavailable"),
+        (put, "412", "scc_policy_conflict"),
+        (put, "413", "request_too_large"),
+        (put, "428", "precondition_required"),
+    ] {
+        let response = &operation["responses"][status];
+        assert_eq!(
+            response["content"]["application/problem+json"]["schema"]["$ref"],
+            "#/components/schemas/Problem",
+            "{status}"
+        );
+        assert!(
+            response["description"]
+                .as_str()
+                .expect("problem description")
+                .contains(code),
+            "{status}: {code}"
+        );
+    }
+}
+
+#[test]
+fn scc_policy_schemas_distinguish_explicit_settings_from_effective_defaults() {
+    let api = contract();
+    let path = &api["paths"]["/ui-api/v1/projects/{project}/scc-policy"];
+    let request = &path["put"]["requestBody"];
+    assert_eq!(request["required"], true);
+    let json_request = &request["content"]["application/json"];
+    let explicit = resolve_schema(&api, &json_request["schema"]);
+    assert!(
+        explicit["required"].is_null() || explicit["required"] == json!([]),
+        "any explicit setting can be omitted"
+    );
+    assert_eq!(explicit["additionalProperties"], false);
+    for method in ["get", "put"] {
+        let document = resolve_schema(
+            &api,
+            &path[method]["responses"]["200"]["content"]["application/json"]["schema"],
+        );
+        let required = document["required"].as_array().expect("document fields");
+        for field in ["revision", "effective_revision", "explicit", "effective"] {
+            assert!(required.contains(&json!(field)), "{method}: {field}");
+        }
+        for field in ["revision", "effective_revision"] {
+            assert_eq!(document["properties"][field]["type"], "integer");
+            assert_eq!(document["properties"][field]["minimum"].as_f64(), Some(0.0));
+        }
+        assert_eq!(
+            resolve_schema(&api, &document["properties"]["explicit"]),
+            explicit
+        );
+        let effective = resolve_schema(&api, &document["properties"]["effective"]);
+        let required = effective["required"].as_array().expect("effective fields");
+        for field in [
+            "mode",
+            "max_waves",
+            "on_limit",
+            "equivalence",
+            "scope",
+            "internal_edges",
+            "downstream_edges",
+            "required_local_producers",
+        ] {
+            assert!(required.contains(&json!(field)), "{field}");
+            assert!(explicit["properties"][field].is_object(), "{field}");
+        }
+        for settings in [explicit, effective] {
+            let waves = &settings["properties"]["max_waves"];
+            assert_eq!(waves["minimum"].as_f64(), Some(1.0));
+            assert_eq!(waves["maximum"].as_f64(), Some(16.0));
+        }
+        for (field, variants) in [
+            ("mode", json!(["legacy", "observe", "bounded"])),
+            ("on_limit", json!(["held", "discard"])),
+            ("equivalence", json!(["meta", "rpm-interface-v1"])),
+            ("scope", json!(["internal", "internal-and-downstream"])),
+        ] {
+            let schema = resolve_schema(&api, &effective["properties"][field]);
+            assert_eq!(schema["enum"], variants, "{field}");
+        }
+        for (field, keys) in [
+            (
+                "internal_edges",
+                &["target", "producer", "binary", "consumer"][..],
+            ),
+            (
+                "downstream_edges",
+                &["target", "producer", "binary", "consumer"][..],
+            ),
+            ("required_local_producers", &["target", "producer"][..]),
+        ] {
+            for settings in [explicit, effective] {
+                let item = resolve_schema(&api, &settings["properties"][field]["items"]);
+                let required = item["required"].as_array().expect("selector fields");
+                for key in keys {
+                    assert!(required.contains(&json!(key)), "{field}: {key}");
+                    assert_eq!(item["properties"][key]["type"], "string", "{field}: {key}");
+                }
+            }
+        }
+    }
+    let examples = &json_request["examples"];
+    assert_eq!(examples["reset"]["value"], json!({}));
+    let configured = &examples["configured"]["value"];
+    let parsed: obsr_model::scc::PolicyOptions =
+        serde_json::from_value(configured.clone()).expect("example is valid wire JSON");
+    let project = "Demo".parse().expect("valid project");
+    parsed.validate(&project).expect("coherent policy example");
+    for field in [
+        "internal_edges",
+        "downstream_edges",
+        "required_local_producers",
+    ] {
+        assert_eq!(configured[field][0]["target"], "Demo/standard/x86_64");
     }
 }

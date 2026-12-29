@@ -35,9 +35,9 @@ use std::time::Duration;
 
 use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode,
-    CancelOutcome, CancelScope, CommitStatus, FailureStage, JobAttempt, JobLease, MatchCursor,
-    NewBuildJob, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile, cancel_package_job,
-    control_jobs, kill_building_job, lock_control_job, notify_sysrq,
+    CancelOutcome, CancelScope, CommitStatus, FailureStage, ImportOwnership, JobAttempt, JobLease,
+    MatchCursor, NewBuildJob, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile,
+    cancel_package_job, control_jobs, kill_building_job, lock_control_job, notify_sysrq,
 };
 use obsr_db::build::scheduling::{list_scheduled_for_scoring, list_target_jobs};
 use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
@@ -2001,15 +2001,20 @@ async fn import_reads_arch_and_apk_outputs_without_rewriting_the_worker_commit()
             .await
             .expect("lock the successful signing task");
         let mut tx = fixture.begin().await;
-        let [import]: [_; 1] = timeout(
-            DEADLINE,
-            PgBuildJobs.claim_imports(&mut tx, fixture.shard, 2),
-        )
-        .await
-        .expect("import must not wait for a signing task row lock")
-        .expect("claim the signed result")
-        .try_into()
-        .expect("exactly one finished build");
+        let [key]: [_; 1] = PgBuildJobs
+            .discover_imports(&mut tx, fixture.shard, None, 2)
+            .await
+            .expect("discover the signed result")
+            .try_into()
+            .expect("exactly one finished build");
+        let claimed = timeout(DEADLINE, PgBuildJobs.claim_import(&mut tx, &key))
+            .await
+            .expect("import must not wait for a signing task row lock")
+            .expect("claim the signed result")
+            .expect("the discovered result is still pending");
+        assert_eq!(claimed.lease, lease);
+        assert!(matches!(claimed.ownership, ImportOwnership::Ordinary));
+        let import = claimed.import;
         signing_lock
             .rollback()
             .await

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+.PHONY: all check
+all:
+
+check:
+	@echo obsr-debian-recipe-check-ran
+	@exit @CHECK_STATUS@

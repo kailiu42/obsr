@@ -851,6 +851,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-OBSR-Flags-Schema",
+            "in": "header",
+            "description": "Send 2 to intentionally remove all check rules",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
           }
         ],
         "requestBody": {
@@ -880,8 +889,25 @@
               }
             }
           },
+          "409": {
+            "description": "Flags schema is outdated or changes to check rules are disabled",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
-            "description": "Stale metadata",
+            "description": "Stale or weak ETag",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2980,6 +3006,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-OBSR-Flags-Schema",
+            "in": "header",
+            "description": "Send 2 to intentionally remove all check rules",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
           }
         ],
         "requestBody": {
@@ -3009,8 +3044,25 @@
               }
             }
           },
+          "409": {
+            "description": "Flags schema is outdated or changes to check rules are disabled",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
-            "description": "Stale metadata",
+            "description": "Stale or weak ETag",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4675,7 +4727,7 @@
             }
           },
           "412": {
-            "description": "Stale metadata",
+            "description": "Stale or weak ETag",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6155,7 +6207,7 @@
             }
           },
           "412": {
-            "description": "Stale metadata",
+            "description": "Stale or weak ETag",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6267,6 +6319,325 @@
             }
           },
           "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/scc-policy": {
+      "get": {
+        "summary": "Read the build cycle policy for a visible project.",
+        "description": "Anonymous reads are allowed only when enabled by the instance.",
+        "operationId": "getProjectSccPolicy",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "private, no-store"
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Strong validator for this project's policy revision"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SccPolicyDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_request`: Invalid project path",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`authentication_required` or `session_expired`: A valid session is required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`inactive_user`: The account is not active",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`unknown_project`: Project is absent or not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`identity_provider_unavailable`: The session could not be refreshed",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Replace all explicit build cycle settings for a project.",
+        "description": "Send `{}` to reset to defaults. All writes, including reset and identical replacements,\nrequire the current strong ETag and a same-origin request with a valid session CSRF token.",
+        "operationId": "putProjectSccPolicy",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "One exact strong ETag from the current project policy; wildcards, weak tags, and lists are not accepted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "CSRF token for the active browser session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SccPolicyOptions"
+              },
+              "examples": {
+                "configured": {
+                  "summary": "Enforce a wave limit with explicit edge and seed selectors",
+                  "value": {
+                    "downstream_edges": [
+                      {
+                        "binary": "libdemo-devel",
+                        "consumer": "demo-app",
+                        "producer": "libdemo",
+                        "target": "Demo/standard/x86_64"
+                      }
+                    ],
+                    "equivalence": "rpm-interface-v1",
+                    "internal_edges": [
+                      {
+                        "binary": "libdemo-devel",
+                        "consumer": "demo-tools",
+                        "producer": "libdemo",
+                        "target": "Demo/standard/x86_64"
+                      }
+                    ],
+                    "max_waves": 3,
+                    "mode": "bounded",
+                    "on_limit": "held",
+                    "required_local_producers": [
+                      {
+                        "producer": "libdemo",
+                        "target": "Demo/standard/x86_64"
+                      }
+                    ],
+                    "scope": "internal-and-downstream"
+                  }
+                },
+                "reset": {
+                  "summary": "Clear all overrides and use defaults",
+                  "value": {}
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "private, no-store"
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Strong validator for the resulting project policy revision"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SccPolicyDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_scc_policy`: Invalid body, selector or policy combination; `invalid_request`: Invalid project path",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`authentication_required` or `session_expired`: A valid session is required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`csrf_failed`: Browser origin or token check failed; `update_project_not_authorized`: Modification denied or project locked; `inactive_user`: The account is not active",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`unknown_project`: Project is absent or not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`scc_capability_unavailable`: The instance cannot activate the requested mode or equivalence",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "`scc_policy_conflict`: If-Match does not match the current validator; read the policy again before retrying",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`request_too_large`: The policy body exceeds the request size limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "`precondition_required`: If-Match was not supplied",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`service_unavailable` or `identity_provider_unavailable`: The project write lock or session refresh is unavailable",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7138,6 +7509,263 @@
           },
           "404": {
             "description": "Project or domain not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/packages/{package}/flags": {
+      "get": {
+        "summary": "Read the explicit check rules for a composition's logical package.",
+        "operationId": "getYoctoPackageFlags",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "description": "Logical package without a flavor",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-OBSR-Check-Unmatched": {
+                "schema": {
+                  "type": "boolean"
+                },
+                "description": "Present when saved rules have no unique current logical package mapping"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildRules"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The project is not a composition",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The source or a reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or logical package not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Replace ordered rules of kind `check` only; an empty list restores inheritance.",
+        "operationId": "putYoctoPackageFlags",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "description": "Logical package without a flavor",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The strong ETag from the last read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildRules"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-OBSR-Check-Unmatched": {
+                "schema": {
+                  "type": "boolean"
+                },
+                "description": "Present when saved rules have no unique current logical package mapping"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildRules"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid check rules or logical package mapping",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access, edit permission, lock or CSRF validation failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or logical package not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Check rule changes are disabled",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "ETag does not match",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8955,7 +9583,7 @@
       },
       "BuildFlag": {
         "type": "string",
-        "enum": ["build", "publish", "useforbuild", "debuginfo"]
+        "enum": ["build", "publish", "useforbuild", "debuginfo", "check"]
       },
       "BuildHistoryItem": {
         "type": "object",
@@ -9799,6 +10427,64 @@
           },
           "worker_pool": {
             "type": ["string", "null"]
+          }
+        }
+      },
+      "EffectiveSccPolicy": {
+        "type": "object",
+        "required": [
+          "mode",
+          "max_waves",
+          "on_limit",
+          "equivalence",
+          "scope",
+          "internal_edges",
+          "downstream_edges",
+          "required_local_producers"
+        ],
+        "properties": {
+          "downstream_edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SccPolicyEdge"
+            },
+            "description": "Configured downstream allowlist; also gated by scope.",
+            "uniqueItems": true
+          },
+          "equivalence": {
+            "$ref": "#/components/schemas/SccEquivalence"
+          },
+          "internal_edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SccPolicyEdge"
+            },
+            "description": "Configured internal allowlist; inert under legacy mode or meta equivalence.",
+            "uniqueItems": true
+          },
+          "max_waves": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Wave budget, including the initial wave.",
+            "maximum": 16,
+            "minimum": 1
+          },
+          "mode": {
+            "$ref": "#/components/schemas/SccPolicyMode"
+          },
+          "on_limit": {
+            "$ref": "#/components/schemas/SccOnLimit"
+          },
+          "required_local_producers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SccPolicySeed"
+            },
+            "description": "Local outputs that must replace bootstrap inputs.",
+            "uniqueItems": true
+          },
+          "scope": {
+            "$ref": "#/components/schemas/SccScope"
           }
         }
       },
@@ -10727,7 +11413,8 @@
           "build",
           "publish",
           "useforbuild",
-          "debuginfo"
+          "debuginfo",
+          "check"
         ],
         "properties": {
           "arch": {
@@ -10735,6 +11422,10 @@
           },
           "build": {
             "$ref": "#/components/schemas/InheritedFlag"
+          },
+          "check": {
+            "$ref": "#/components/schemas/InheritedFlag",
+            "description": "A matched project rule or the enabled default."
           },
           "debuginfo": {
             "$ref": "#/components/schemas/InheritedFlag"
@@ -11482,6 +12173,189 @@
       "RuleState": {
         "type": "string",
         "enum": ["enable", "disable"]
+      },
+      "SccEquivalence": {
+        "type": "string",
+        "description": "Evidence used to compare consumed inputs.",
+        "enum": ["meta", "rpm-interface-v1"]
+      },
+      "SccOnLimit": {
+        "type": "string",
+        "description": "Candidate disposition when the wave budget is exhausted.",
+        "enum": ["held", "discard"]
+      },
+      "SccPolicyDocument": {
+        "type": "object",
+        "required": ["revision", "effective_revision", "explicit", "effective"],
+        "properties": {
+          "effective": {
+            "$ref": "#/components/schemas/EffectiveSccPolicy",
+            "description": "All policy values with defaults filled in."
+          },
+          "effective_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision of the last change to effective values.",
+            "minimum": 0
+          },
+          "explicit": {
+            "$ref": "#/components/schemas/SccPolicyOptions",
+            "description": "Stored overrides only; unset keys are omitted."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Explicit policy revision. Zero means the project has never changed policy.",
+            "minimum": 0
+          }
+        },
+        "examples": [
+          {
+            "effective": {
+              "downstream_edges": [],
+              "equivalence": "meta",
+              "internal_edges": [],
+              "max_waves": 2,
+              "mode": "legacy",
+              "on_limit": "held",
+              "required_local_producers": [],
+              "scope": "internal"
+            },
+            "effective_revision": 4,
+            "explicit": {},
+            "revision": 4
+          }
+        ]
+      },
+      "SccPolicyEdge": {
+        "type": "object",
+        "description": "An exact producer output and consumer in a single build target.",
+        "required": ["target", "producer", "binary", "consumer"],
+        "properties": {
+          "binary": {
+            "type": "string",
+            "description": "Exact RPM header output name, without version or release.",
+            "pattern": "^[A-Za-z0-9._+-]+$"
+          },
+          "consumer": {
+            "type": "string",
+            "description": "Exact consuming package or multibuild member."
+          },
+          "producer": {
+            "type": "string",
+            "description": "Exact producing package or multibuild member."
+          },
+          "target": {
+            "type": "string",
+            "description": "Configured target in this project, as project/repository/architecture.",
+            "example": "Demo/standard/x86_64",
+            "pattern": "^[^/]+/[^/]+/[^/]+$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SccPolicyMode": {
+        "type": "string",
+        "description": "Scheduler behavior for cyclic feedback.",
+        "enum": ["legacy", "observe", "bounded"]
+      },
+      "SccPolicyOptions": {
+        "type": "object",
+        "description": "Explicit overrides. Omitted or null fields use defaults, but an empty list is an explicit override.",
+        "properties": {
+          "downstream_edges": {
+            "type": ["array", "null"],
+            "items": {
+              "$ref": "#/components/schemas/SccPolicyEdge"
+            },
+            "description": "Interface equivalence allowlist for downstream consumers; requires internal-and-downstream scope."
+          },
+          "equivalence": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccEquivalence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "internal_edges": {
+            "type": ["array", "null"],
+            "items": {
+              "$ref": "#/components/schemas/SccPolicyEdge"
+            },
+            "description": "Interface equivalence allowlist within the component."
+          },
+          "max_waves": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "description": "Wave budget, including the initial wave.",
+            "maximum": 16,
+            "minimum": 1
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccPolicyMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "on_limit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccOnLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "required_local_producers": {
+            "type": ["array", "null"],
+            "items": {
+              "$ref": "#/components/schemas/SccPolicySeed"
+            },
+            "description": "Local outputs that must replace bootstrap inputs."
+          },
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccScope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "SccPolicySeed": {
+        "type": "object",
+        "description": "A local producer that must replace a bootstrap input in a build target.",
+        "required": ["target", "producer"],
+        "properties": {
+          "producer": {
+            "type": "string",
+            "description": "Exact package or multibuild member that must supply local output."
+          },
+          "target": {
+            "type": "string",
+            "description": "Configured target in this project, as project/repository/architecture.",
+            "example": "Demo/standard/x86_64",
+            "pattern": "^[^/]+/[^/]+/[^/]+$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SccScope": {
+        "type": "string",
+        "description": "Where interface equivalence may be used.",
+        "enum": ["internal", "internal-and-downstream"]
       },
       "SchedulerQueue": {
         "type": "object",

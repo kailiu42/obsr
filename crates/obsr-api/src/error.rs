@@ -108,6 +108,11 @@ impl ApiError {
         self
     }
 
+    pub(crate) fn expose_current_validator(mut self) -> Self {
+        self.private_validator = false;
+        self
+    }
+
     fn take_current_validator(&mut self) -> Option<CurrentValidator> {
         if self.private_validator {
             self.headers.remove(header::ETAG).map(CurrentValidator)

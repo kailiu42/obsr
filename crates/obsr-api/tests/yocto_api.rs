@@ -3,7 +3,10 @@ pub mod support;
 
 use std::num::NonZeroUsize;
 
-use axum::http::{Method, StatusCode, header};
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
 use obsr_model::{
     events::{EventPayload, YoctoPlanRequestedV1},
     xml,
@@ -24,6 +27,14 @@ repositories: { standard: { machine: qemux86 } }
 targets: [core-image-minimal]
 ";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const PACKAGE_CHECK: &str = "/source/Compose/_yocto/check/demo";
+const UI_PACKAGE_FLAGS: &str = "/ui-api/v1/projects/Compose/yocto/packages/demo/flags";
+const CHECK_ENABLE: &str = r#"<check><enable repository="standard"/></check>"#;
+const UNMATCHED: &str = "x-obsr-check-unmatched";
+const CHECK_PROJECT_META: &str = r#"<project>
+    <person userid="alice" role="maintainer"/>
+    <repository name="standard"><arch>x86_64</arch></repository>
+</project>"#;
 
 async fn meta(api: &SourceApi, project: &str, content: &str) {
     api.call(
@@ -72,6 +83,370 @@ async fn setup_composition(api: &SourceApi) {
 
 fn pinned(project: &str) -> String {
     format!("{BASE_YAML}pins: {{ {project}: '{COMMIT}' }}\n")
+}
+
+fn put_check(actor: &str, expected: Option<&str>, xml: &str) -> Request<Body> {
+    let mut request =
+        Request::put(PACKAGE_CHECK).header(header::AUTHORIZATION, format!("Bearer {actor}"));
+    if let Some(tag) = expected {
+        request = request.header(header::IF_MATCH, tag);
+    }
+    request.body(Body::from(xml.to_owned())).expect("XML PUT")
+}
+
+fn put_browser_flags(
+    cookie: &str,
+    csrf: Option<&str>,
+    expected: Option<&str>,
+    flags: &Value,
+) -> Request<Body> {
+    let mut request = Request::put(UI_PACKAGE_FLAGS)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(csrf) = csrf {
+        request = request.header("x-csrf-token", csrf);
+    }
+    if let Some(tag) = expected {
+        request = request.header(header::IF_MATCH, tag);
+    }
+    request
+        .body(Body::from(flags.to_string()))
+        .expect("BFF PUT")
+}
+
+async fn browser_request(api: &SourceApi, uri: &str, cookie: &str) -> TestResponse {
+    api.send(
+        Request::get(uri)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .expect("BFF GET"),
+    )
+    .await
+}
+
+fn etag(response: &TestResponse) -> &str {
+    response.headers[header::ETAG].to_str().expect("ETag")
+}
+
+fn response_json(response: &TestResponse) -> Value {
+    serde_json::from_slice(&response.body).expect("JSON API response")
+}
+
+async fn check_fixture(api: &SourceApi) -> Value {
+    setup_composition(api).await;
+    meta(api, "Compose", CHECK_PROJECT_META).await;
+    meta(api, "Recipes", "<project/>").await;
+    setrole(api, "Recipes", "layer").await;
+    let sources: Vec<i64> = sqlx::query_scalar(
+        "WITH inserted AS (
+             INSERT INTO yocto_layer_snapshots (project_id, commit_sha, subdir, manifest_sha256)
+             SELECT id, $1, '', repeat('a', 64) FROM projects WHERE name IN ('Recipes', 'Tool')
+             RETURNING id, project_id
+         )
+         SELECT inserted.id FROM inserted JOIN projects p ON p.id = inserted.project_id
+         ORDER BY p.name DESC",
+    )
+    .bind(COMMIT)
+    .fetch_all(api.db().pool())
+    .await
+    .expect("install frozen source snapshots");
+    let [tool, recipes] = sources.as_slice() else {
+        panic!("expected two frozen sources");
+    };
+    let inputs = json!({
+        "schema_version": 1,
+        "domain_id": 1,
+        "release": "kirkstone",
+        "executor_image": format!("sha256:{}", "a".repeat(64)),
+        "bitbake": {"project": "Tool", "snapshot_id": tool, "commit": COMMIT},
+        "core_snapshot": {"project": "Recipes", "snapshot_id": recipes, "commit": COMMIT},
+        "layers": [],
+        "machine": "qemux86",
+        "distro": "poky",
+        "targets": ["demo"],
+        "config_rev": 1,
+        "local_conf": "",
+        "revisions": {}
+    });
+    install_check_plan(
+        api,
+        1,
+        &inputs,
+        &[
+            ("demo-other", "recipes/demo-other.bb"),
+            ("demo:native", "recipes/demo.bb"),
+            ("demo:lib32", "recipes/demo.bb"),
+        ],
+    )
+    .await;
+    inputs
+}
+
+async fn install_check_plan(
+    api: &SourceApi,
+    generation: i64,
+    inputs: &Value,
+    units: &[(&str, &str)],
+) {
+    let mut tx = api.db().pool().begin().await.expect("begin plan fixture");
+    let repo: i64 = sqlx::query_scalar(
+        "INSERT INTO yocto_targets (repository_id, arch, requested_generation)
+         SELECT r.id, 'x86_64', $1 FROM repositories r JOIN projects p ON p.id = r.project_id
+         WHERE p.name = 'Compose' AND r.name = 'standard'
+         ON CONFLICT (repository_id, arch)
+         DO UPDATE SET requested_generation = excluded.requested_generation RETURNING repository_id",
+    )
+    .bind(generation)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("prepare the current target");
+    let plan: i64 = sqlx::query_scalar(
+        "WITH context AS (
+             INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
+             VALUES ($1, 'x86_64', lpad($2::bigint::text, 64, '0'), $3)
+             RETURNING id, repository_id, arch
+         ), task AS (
+             INSERT INTO yocto_tasks
+                 (kind, context_id, repository_id, arch, state, max_attempts, attempt, generation, settled_at)
+             SELECT 'plan', id, repository_id, arch, 'succeeded', 1, 1, $2, 0 FROM context
+             RETURNING context_id, repository_id, arch, id, generation
+         )
+         INSERT INTO yocto_plans
+             (context_id, repository_id, arch, epoch, generation, settled_at, task_id, blob_sha256)
+         SELECT context_id, repository_id, arch, 1, generation, 0, id, repeat('a', 64) FROM task
+         RETURNING id",
+    )
+    .bind(repo)
+    .bind(generation)
+    .bind(inputs)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("insert plan and frozen context");
+    for (unit, recipe) in units {
+        sqlx::query(
+            "INSERT INTO yocto_plan_units (plan_id, unit, pn, layer, recipe_path, appends, signature)
+             VALUES ($1, $2, 'provider', 'Recipes', $3, '[]', repeat('b', 64))",
+        )
+        .bind(plan)
+        .bind(unit)
+        .bind(recipe)
+        .execute(&mut *tx)
+        .await
+        .expect("insert an installed plan unit");
+    }
+    sqlx::query(
+        "UPDATE yocto_targets SET current_plan_id = $2 WHERE repository_id = $1 AND arch = 'x86_64'",
+    )
+    .bind(repo)
+    .bind(plan)
+    .execute(&mut *tx)
+    .await
+    .expect("publish the plan");
+    tx.commit().await.expect("commit installed plan");
+}
+
+#[tokio::test]
+async fn logical_check_xml_and_bff_share_one_conditional_replacement() {
+    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
+    let inputs = check_fixture(&api).await;
+    let read = || api.call(Method::GET, PACKAGE_CHECK, Some(BOB), "");
+    let initial = read().await;
+    initial.assert_api_wire_xml(StatusCode::OK);
+    assert_eq!(initial.text(), "<check/>\n");
+    assert!(!initial.headers.contains_key(UNMATCHED));
+    let original = etag(&initial);
+    assert!(original.starts_with('"') && original.ends_with('"'));
+
+    let cookie = api.session(ALICE).await;
+    let session = browser_request(&api, "/ui-api/v1/session", &cookie).await;
+    let session = response_json(&session);
+    let csrf = session["csrf_token"].as_str().expect("CSRF token");
+    let browser_flags = browser_request(&api, UI_PACKAGE_FLAGS, &cookie).await;
+    browser_flags.assert_status(StatusCode::OK);
+    assert_eq!(etag(&browser_flags), original);
+    let empty = json!({"flags": []});
+    assert_eq!(response_json(&browser_flags), empty);
+    let malformed_path = browser_request(
+        &api,
+        "/ui-api/v1/projects/Compose/yocto/packages/bad%20name/flags",
+        &cookie,
+    )
+    .await;
+    malformed_path.assert_status(StatusCode::BAD_REQUEST);
+    assert_eq!(
+        malformed_path.headers[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+
+    let disabled = json!({"flags": [
+        {"kind": "check", "state": "disable", "repository": null, "arch": null}
+    ]});
+    api.send(put_browser_flags(&cookie, None, Some(original), &disabled))
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    api.send(put_browser_flags(&cookie, Some(csrf), None, &disabled))
+        .await
+        .assert_status(StatusCode::PRECONDITION_REQUIRED);
+    api.send(put_check(ALICE, None, CHECK_ENABLE))
+        .await
+        .assert_error(StatusCode::PRECONDITION_REQUIRED, "precondition_required");
+    let weak = format!("W/{original}");
+    let failed = api.send(put_check(ALICE, Some(&weak), CHECK_ENABLE)).await;
+    failed.assert_error(StatusCode::PRECONDITION_FAILED, "precondition_failed");
+    assert_eq!(etag(&failed), original);
+    let failed = api
+        .send(put_browser_flags(
+            &cookie,
+            Some(csrf),
+            Some(&weak),
+            &disabled,
+        ))
+        .await;
+    failed.assert_status(StatusCode::PRECONDITION_FAILED);
+    assert_eq!(response_json(&failed)["code"], "precondition_failed");
+    assert_eq!(etag(&failed), original);
+    api.send(put_check(BOB, Some(original), CHECK_ENABLE))
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    for invalid in [
+        "",
+        "<build/>",
+        "<check/><check/>",
+        "<check><enable extra='x'/></check>",
+        "<check><enable><disable/></enable></check>",
+    ] {
+        api.send(put_check(ALICE, Some(original), invalid))
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "invalid_check_rules");
+    }
+    let invalid = json!({"flags": [{"kind": "build", "state": "enable"}]});
+    api.send(put_browser_flags(
+        &cookie,
+        Some(csrf),
+        Some(original),
+        &invalid,
+    ))
+    .await
+    .assert_status(StatusCode::BAD_REQUEST);
+
+    let (xml, browser) = tokio::join!(
+        api.send(put_check(ALICE, Some(original), CHECK_ENABLE)),
+        api.send(put_browser_flags(
+            &cookie,
+            Some(csrf),
+            Some(original),
+            &disabled
+        )),
+    );
+    let (winner, loser) = if xml.status == StatusCode::OK {
+        (&xml, &browser)
+    } else {
+        (&browser, &xml)
+    };
+    winner.assert_status(StatusCode::OK);
+    loser.assert_status(StatusCode::PRECONDITION_FAILED);
+    let saved = etag(winner);
+    assert_ne!(saved, original);
+    assert_eq!(etag(loser), saved);
+    assert_eq!(etag(&read().await), saved);
+    let browser_flags = browser_request(&api, UI_PACKAGE_FLAGS, &cookie).await;
+    assert_eq!(etag(&browser_flags), saved);
+    let expected_flags = if xml.status == StatusCode::OK {
+        json!({"flags": [
+            {"kind": "check", "state": "enable", "repository": "standard", "arch": null}
+        ]})
+    } else {
+        disabled
+    };
+    assert_eq!(response_json(&browser_flags), expected_flags);
+
+    meta(
+        &api,
+        "Recipes",
+        r#"<project><sourceaccess><disable/></sourceaccess><repository name="layer"/></project>"#,
+    )
+    .await;
+    let hidden = read().await;
+    hidden.assert_error(StatusCode::FORBIDDEN, "yocto_references_forbidden");
+    assert!(!hidden.headers.contains_key(header::ETAG));
+    api.send(put_check(ALICE, Some(saved), "<check/>"))
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "yocto_references_forbidden");
+
+    // There is no replacement plan for this mother. Existing rules remain
+    // readable and clearable, even though their old source is protected.
+    install_check_plan(&api, 2, &inputs, &[]).await;
+    let unmatched = read().await;
+    unmatched.assert_status(StatusCode::OK);
+    assert_eq!(etag(&unmatched), saved);
+    assert_eq!(unmatched.headers[UNMATCHED], "true");
+    let unmatched = browser_request(&api, UI_PACKAGE_FLAGS, &cookie).await;
+    unmatched.assert_status(StatusCode::OK);
+    assert_eq!(unmatched.headers[UNMATCHED], "true");
+    assert_eq!(etag(&unmatched), saved);
+    let new_rule = "<check><enable arch='x86_64'/></check>";
+    api.send(put_check(ALICE, Some(saved), new_rule))
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "invalid_check_rules");
+    let cleared = api
+        .send(put_browser_flags(&cookie, Some(csrf), Some(saved), &empty))
+        .await;
+    cleared.assert_status(StatusCode::OK);
+    assert_eq!(etag(&cleared), original);
+    assert!(!cleared.headers.contains_key(UNMATCHED));
+    read()
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_package");
+
+    let unknown = api
+        .send(put_check(ALICE, Some(original), CHECK_ENABLE))
+        .await;
+    unknown.assert_status(StatusCode::NOT_FOUND);
+    meta(
+        &api,
+        "Recipes",
+        r#"<project><repository name="layer"/></project>"#,
+    )
+    .await;
+    install_check_plan(
+        &api,
+        3,
+        &inputs,
+        &[
+            ("demo:native", "recipes/demo.bb"),
+            ("demo:lib32", "recipes/other.bb"),
+        ],
+    )
+    .await;
+    assert_eq!(etag(&read().await), original);
+    api.send(put_check(ALICE, Some(original), CHECK_ENABLE))
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "invalid_check_rules");
+    api.close().await;
+}
+
+#[tokio::test]
+async fn logical_check_gates_changes_but_allows_an_identical_document() {
+    let api = SourceApi::start().await;
+    check_fixture(&api).await;
+    let initial = api.call(Method::GET, PACKAGE_CHECK, Some(ALICE), "").await;
+    initial.assert_status(StatusCode::OK);
+    let original = etag(&initial);
+    api.send(put_check(ALICE, Some(original), CHECK_ENABLE))
+        .await
+        .assert_error(StatusCode::CONFLICT, "check_writes_disabled");
+    let unchanged = api
+        .send(put_check(ALICE, Some(original), "<check></check>"))
+        .await;
+    unchanged.assert_status(StatusCode::OK);
+    assert_eq!(etag(&unchanged), original);
+
+    let locked = CHECK_PROJECT_META.replace("</project>", "<lock><enable/></lock></project>");
+    meta(&api, "Compose", &locked).await;
+    api.send(put_check(ADMIN, Some(original), "<check/>"))
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "change_project_no_permission");
+    api.close().await;
 }
 
 #[tokio::test]

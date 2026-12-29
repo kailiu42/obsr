@@ -40,14 +40,16 @@ const ROOT: &str = "BuildRoot";
 const APP: &str = "app";
 const INPUTS: &str = "Inputs";
 const DEP_HDR: &str = "fedcba9876543210fedcba9876543210";
+const BOOTSTRAP_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const VM_SHA: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 const RPM_TARGET: &str = r#"
 projects:
   Inputs:
     config: "Type: spec"
     binaries:
-      bootstrap: {}
-      vm: {}
+      bootstrap: { sha256: "1111111111111111111111111111111111111111111111111111111111111111" }
+      vm: { sha256: "2222222222222222222222222222222222222222222222222222222222222222" }
       dep: { source: dep-source, hdrmd5: "fedcba9876543210fedcba9876543210" }
       extra: {}
       app-debug: {}
@@ -147,8 +149,8 @@ projects:
   MissingInstalls:
     config: |
       Type: spec
-      Preinstall: missing-bootstrap
-      VMinstall: missing-vm
+      Preinstall: project-tool
+      VMinstall: kernel-obs-build obsr-guest-agent
     packages:
       app:
         files:
@@ -390,15 +392,39 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
     assert_eq!(writes, (0, 0, 2), "GET is not a scheduler check");
 
     assert_eq!(f.check(ROOT).await?.created, 1);
-    let (job_xml, recipe_type, max_jobs): (String, Option<String>, Option<i32>) = sqlx::query_as(
-        "SELECT buildinfo, recipe_type, recipe_max_jobs FROM build_jobs WHERE repository_id = $1",
+    let (recipe_type, max_jobs): (Option<String>, Option<i32>) = sqlx::query_as(
+        "SELECT recipe_type, recipe_max_jobs FROM build_jobs WHERE repository_id = $1",
     )
     .bind(repository_id)
     .fetch_one(f.pool())
     .await?;
     assert_eq!(recipe_type.as_deref(), Some("spec"));
     assert_eq!(max_jobs, Some(3));
-    let job: BuildInfo = xml::from_str(&job_xml)?;
+    let assignment = f
+        .claim_assignment(ROOT, APP)
+        .await?
+        .context("claim RPM assignment")?;
+    let job: BuildInfo = xml::from_str(&assignment.buildinfo)?;
+    for (name, object) in [("bootstrap", BOOTSTRAP_SHA), ("vm", VM_SHA)] {
+        assert_eq!(
+            dep(&job, name)
+                .annotation
+                .as_deref()
+                .and_then(|value| value.strip_prefix("obsr-buildtime-rpm-sha256:")),
+            Some(object),
+            "{name}",
+        );
+        assert!(dep(&info, name).annotation.is_none(), "{name}");
+    }
+    assert!(dep(&job, "dep").annotation.is_none());
+    for undeclared in ["kernel-obs-build", "obsr-guest-agent", "project-tool"] {
+        assert!(
+            job.build_dependencies
+                .iter()
+                .all(|dep| dep.name.as_deref() != Some(undeclared)),
+            "undeclared bootstrap package {undeclared} must not be injected",
+        );
+    }
     assert_eq!(dependency_inputs(&info), dependency_inputs(&job));
     assert_eq!(info.paths, job.paths);
     assert_eq!(info.versrel, job.versrel);
@@ -529,7 +555,10 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
             .bind(repository_id)
             .fetch_one(f.pool())
             .await?;
-    assert_eq!(stored_xml, job_xml, "requests do not change the queued job");
+    assert_eq!(
+        stored_xml, assignment.buildinfo,
+        "requests do not change the queued job"
+    );
     f.close().await;
     Ok(())
 }
@@ -1330,7 +1359,7 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
         ("BadRecipe", "spec parsing resource limit exceeded"),
         (
             "MissingInstalls",
-            "missing pre/vminstalls: missing-bootstrap, missing-vm",
+            "missing pre/vminstalls: kernel-obs-build, obsr-guest-agent, project-tool",
         ),
     ] {
         let info = f.checker.buildinfo(get(project, APP)).await?;
@@ -1339,6 +1368,12 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
         let details = checked.state.packstatus.packages[&app].details.as_deref();
         assert_eq!(details, Some(error), "{project} scheduler error");
         let expected = if project == "MissingInstalls" {
+            assert_eq!(checked.created, 0);
+            assert_eq!(
+                checked.state.packstatus.packages[&app].code,
+                PackageCode::Unresolvable,
+            );
+            assert!(f.try_claim(project, APP).await?.is_none());
             format!("unresolvable: {error}")
         } else {
             error.to_owned()

@@ -3,7 +3,7 @@ use sqlx::{Acquire, PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
 use super::{
-    RunVersion, active_project, attach_candidate, bump, check_policy, check_stable, read_run, views,
+    Guard, Run, RunVersion, attach_candidate, bump, check_policy, check_stable, read_run, views,
 };
 use crate::build::{
     Target,
@@ -43,19 +43,50 @@ pub enum CompletionStatus {
 }
 
 #[derive(sqlx::FromRow)]
-struct Slot {
+pub(in crate::build) struct Slot {
     repository_id: i64,
     arch: String,
     generation: i64,
     run_id: Option<i64>,
-    outcome: Option<String>,
+    pub(in crate::build) outcome: Option<String>,
+}
+
+impl Slot {
+    pub(in crate::build) fn generation(&self) -> Generation {
+        Generation(self.generation)
+    }
+
+    pub(in crate::build) fn matches(&self, target: &Target) -> bool {
+        self.repository_id == target.repository_id && self.arch == target.arch.as_str()
+    }
+
+    /// The caller holds the target writer lock.
+    pub(in crate::build) async fn live_run(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        target: &Target,
+    ) -> Result<Option<Run>, SccError> {
+        let Some(owner) = self.run_id else {
+            return Ok(None);
+        };
+        let Some(run) = read_run(tx, target, owner).await?.filter(|run| {
+            run.state == RunState::Running && run.version.generation == self.generation()
+        }) else {
+            return Ok(None);
+        };
+        match check_policy(tx, target, &run).await {
+            Ok(()) => Ok(Some(run)),
+            Err(SccError::Stale) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Fences import by committed job attempt, lease, target and generation, not scheduler epoch.
 ///
-/// Run this before locking the job for the ordinary import and in the same outer
-/// transaction. Commit `Stale` to retain the audit without importing the result;
-/// a `Conflict` leaves the attempt recoverable for a recomputed merge.
+/// This only changes the ledger. Use
+/// [`crate::build::jobs::PgBuildJobs::settle_private_import`] to also finalize a
+/// committed job and its history. Commit `Stale` to retain the audit.
 ///
 /// # Errors
 ///
@@ -79,32 +110,48 @@ pub async fn settle(
     let attempt = i32::try_from(job.attempt.get()).map_err(|_| SccError::InvalidInput)?;
     let mut tx = tx.begin().await?;
     lock_repository_writer(&mut tx, target).await?;
-    let slot = sqlx::query_as::<_, Slot>(
-        "SELECT s.repository_id, s.arch, s.generation, s.outcome, m.run_id
-         FROM scc_slot s LEFT JOIN scc_member m USING (repository_id, arch, generation, member)
-         WHERE s.job_id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(slot) = slot else {
+    let Some(slot) = import_slot(&mut tx, id).await? else {
         tx.commit().await?;
         return Ok(CompletionStatus::Untracked);
     };
     let outcome = record(&mut tx, target, slot, completion, id, attempt, lease).await?;
     if outcome == CompletionStatus::Stale {
-        sqlx::query(
-            "INSERT INTO scc_late_completion (job_id, attempt, lease_id) VALUES ($1,$2,$3)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(id)
-        .bind(attempt)
-        .bind(lease)
-        .execute(&mut *tx)
-        .await?;
+        audit_late_completion(&mut tx, id, attempt, lease).await?;
     }
     tx.commit().await?;
     Ok(outcome)
+}
+
+pub(in crate::build) async fn import_slot(
+    connection: &mut PgConnection,
+    job: i64,
+) -> Result<Option<Slot>, SccError> {
+    Ok(sqlx::query_as(
+        "SELECT s.repository_id, s.arch, s.generation, s.outcome, m.run_id
+         FROM scc_slot s LEFT JOIN scc_member m USING (repository_id, arch, generation, member)
+         WHERE s.job_id = $1",
+    )
+    .bind(job)
+    .fetch_optional(connection)
+    .await?)
+}
+
+pub(in crate::build) async fn audit_late_completion(
+    connection: &mut PgConnection,
+    job: i64,
+    attempt: i32,
+    lease: i64,
+) -> Result<(), SccError> {
+    sqlx::query(
+        "INSERT INTO scc_late_completion (job_id, attempt, lease_id) VALUES ($1,$2,$3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(job)
+    .bind(attempt)
+    .bind(lease)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 async fn record(
@@ -116,7 +163,7 @@ async fn record(
     attempt: i32,
     lease: i64,
 ) -> Result<CompletionStatus, SccError> {
-    if slot.repository_id != target.repository_id || slot.arch != target.arch.as_str() {
+    if !slot.matches(target) {
         return Ok(CompletionStatus::Stale);
     }
     let Some(result) = valid_result(tx, job, attempt, lease).await? else {
@@ -134,42 +181,48 @@ async fn record(
             CompletionStatus::Stale
         });
     }
-    let Some(owner) = slot.run_id else {
+    let Some(run) = slot.live_run(tx, target).await? else {
         return Ok(CompletionStatus::Stale);
     };
-    let Some(run) = read_run(tx, target, owner).await?.filter(|run| {
-        run.state == RunState::Running && run.version.generation == Generation(slot.generation)
-    }) else {
-        return Ok(CompletionStatus::Stale);
-    };
-    match active_project(tx, target).await {
-        Err(SccError::Stale) => return Ok(CompletionStatus::Stale),
-        result => result?,
-    };
-    match check_policy(tx, target, &run).await {
-        Err(SccError::Stale) => return Ok(CompletionStatus::Stale),
-        result => result?,
-    }
-    if let Completion::Imported {
+    let merge = if let Completion::Imported {
         expected,
         candidate,
         ..
     } = completion
     {
-        if expected.run != run.version {
-            return Err(SccError::Conflict);
-        }
-        check_stable(tx, target, expected.stable).await?;
         if (result == "succeeded" && candidate.is_none())
             || (outcome == "failed" && candidate.is_some())
         {
             return Err(SccError::InvalidInput);
         }
+        Some((expected, candidate))
+    } else {
+        None
+    };
+    Ok(CompletionStatus::Accepted(
+        apply_outcome(tx, target, run.version, job, outcome == "succeeded", merge).await?,
+    ))
+}
+
+/// Records a slot outcome after validating the job result and active run under the writer lock.
+pub(in crate::build) async fn apply_outcome(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    run: RunVersion,
+    job: i64,
+    succeeded: bool,
+    merge: Option<(Guard, Option<ViewRevision>)>,
+) -> Result<RunVersion, SccError> {
+    if let Some((expected, candidate)) = merge {
+        if expected.run != run {
+            return Err(SccError::Conflict);
+        }
+        check_stable(tx, target, expected.stable).await?;
         if let Some(candidate) = candidate {
             views::ensure_candidate(tx, target, expected.stable, candidate).await?;
-            attach_candidate(tx, target, run.version, candidate, &[]).await?;
+            attach_candidate(tx, target, run, candidate, &[]).await?;
             sqlx::query("UPDATE scc_run SET candidate_view = $2, base_view = $3 WHERE id = $1")
-                .bind(owner)
+                .bind(run.id)
                 .bind(candidate.0)
                 .bind(expected.stable.map(|view| view.0))
                 .execute(&mut **tx)
@@ -178,10 +231,10 @@ async fn record(
     }
     sqlx::query("UPDATE scc_slot SET outcome = $2, input_view = NULL WHERE job_id = $1")
         .bind(job)
-        .bind(outcome)
+        .bind(if succeeded { "succeeded" } else { "failed" })
         .execute(&mut **tx)
         .await?;
-    Ok(CompletionStatus::Accepted(bump(tx, run.version).await?))
+    bump(tx, run).await
 }
 
 async fn valid_result(

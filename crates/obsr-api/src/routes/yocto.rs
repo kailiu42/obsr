@@ -12,7 +12,7 @@ use axum::{
     routing::get,
 };
 use obsr_model::{
-    types::{Arch, Login, MultibuildName, ProjectName, RepoName, Sha256},
+    types::{Arch, Login, MultibuildName, PackageName, ProjectName, RepoName, Sha256},
     xml::{
         ApiStatus,
         status::{StatusData, StatusItem},
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     app::AppState,
     auth::Principal,
-    error::ApiError,
+    error::{ApiError, XML_CONTENT_TYPE},
     mcp::conditional::Condition,
     source::{api_ok, invalid, scm, unsupported, xml, yocto, yocto_plan},
 };
@@ -40,6 +40,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/source/{project}/_yocto/plan", get(plan_status))
         .route("/source/{project}/_yocto/sync", get(sync_status))
         .route("/source/{project}/_yocto/why", get(why))
+        .route(
+            "/source/{project}/_yocto/check/{package}",
+            get(read_check).put(write_check),
+        )
 }
 
 #[derive(Deserialize)]
@@ -419,4 +423,48 @@ async fn history(
             })
             .collect(),
     })
+}
+
+async fn read_check(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<(ProjectName, PackageName)>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path((project, package)) = path.map_err(|_| invalid("project/package"))?;
+    Ok(check_response(
+        yocto::check::read(&state, &principal, &project, &package).await?,
+    ))
+}
+
+async fn write_check(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<(ProjectName, PackageName)>, PathRejection>,
+    mut request: Request,
+) -> Result<Response, ApiError> {
+    let Path((project, package)) = path.map_err(|_| invalid("project/package"))?;
+    let expected = yocto::check::required_if_match(request.headers())?;
+    DefaultBodyLimit::max(state.max_body_size).apply(&mut request);
+    let body = Bytes::from_request(request, &state)
+        .await
+        .map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                ApiError::body_too_large()
+            } else {
+                invalid("body")
+            }
+        })?;
+    let flags = yocto::check::parse_xml(&body)?;
+    Ok(check_response(
+        yocto::check::write(&state, &principal, &project, &package, &expected, flags).await?,
+    ))
+}
+
+fn check_response(document: yocto::check::Document) -> Response {
+    (
+        document.headers,
+        [(header::CONTENT_TYPE, XML_CONTENT_TYPE)],
+        document.xml,
+    )
+        .into_response()
 }

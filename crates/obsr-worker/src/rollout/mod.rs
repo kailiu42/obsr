@@ -183,6 +183,11 @@ impl Config {
 
 type AssignmentKey = (String, String);
 
+pub(crate) struct CheckRoute {
+    key: AssignmentKey,
+    jobs: u32,
+}
+
 impl Rollout {
     pub(crate) fn load(config: &WorkerConfig, boot: Option<&BootPlan>) -> Result<Option<Self>> {
         let Some(settings) = &config.rollout else {
@@ -300,6 +305,34 @@ impl Rollout {
                         .evidence
                         .is_some_and(|e| time < e.valid_until)
                 }))
+        })
+    }
+
+    pub(crate) fn check_route(&self, assign: &AssignJob) -> Option<CheckRoute> {
+        Some(CheckRoute {
+            key: assignment_key(assign, &self.architecture)?,
+            jobs: assign.grant.as_ref()?.jobs,
+        })
+    }
+
+    pub(crate) fn check_route_available(&self, route: &CheckRoute) -> Result<bool> {
+        store::transact(&self.state_dir, |state| {
+            Ok(select(state, self.groups.get(&route.key), route.jobs)? == Route::Native)
+        })
+    }
+
+    pub(crate) fn check_launch(
+        &self,
+        info: &BuildInfo,
+        grant: Option<&ResourceGrant>,
+    ) -> Result<bool> {
+        let Some(grant) = grant else { return Ok(false) };
+        let Some(key) = group_key(info, grant) else {
+            return Ok(false);
+        };
+        self.check_route_available(&CheckRoute {
+            key,
+            jobs: grant.jobs,
         })
     }
 
@@ -563,9 +596,12 @@ fn assignment_key(assign: &AssignJob, architecture: &str) -> Option<AssignmentKe
         return None;
     }
     let info: BuildInfo = xml::from_str(std::str::from_utf8(&assign.buildinfo).ok()?).ok()?;
-    let configuration = hash(info.config.as_deref()?.as_bytes());
     // Static sizing has no equivalent dispatcher grant to attest against.
-    let grant: &ResourceGrant = assign.grant.as_ref()?;
+    group_key(&info, assign.grant.as_ref()?)
+}
+
+fn group_key(info: &BuildInfo, grant: &ResourceGrant) -> Option<AssignmentKey> {
+    let configuration = hash(info.config.as_deref()?.as_bytes());
     let quota = hash(&grant.encode_to_vec());
     Some((configuration, quota))
 }

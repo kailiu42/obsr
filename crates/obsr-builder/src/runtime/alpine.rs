@@ -135,7 +135,10 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<Expected> {
     checked(context, status, "build")?;
 
     context.phase(Phase::Check)?;
-    if spec.spec().checks.as_ref().and_then(|c| c.recipe_checks) != Some(false) {
+    if spec.spec().checks.as_ref().and_then(|c| c.recipe_checks) == Some(false) {
+        context.log(b"recipe_checks=disabled format=alpine action=skip-obsr_check\n")?;
+    } else {
+        context.log(b"recipe_checks=enabled format=alpine action=obsr_check-tool-decides\n")?;
         let status = context.command(abuild(context, &epoch).arg("obsr_check"))?;
         checked(context, status, "check")?;
     }
@@ -337,7 +340,36 @@ pub(super) fn roles(
 
 #[cfg(test)]
 mod tests {
-    use super::expected_outputs;
+    use super::{CONFIG, expected_outputs};
+    use std::process::Command;
+
+    #[test]
+    fn abuild_check_dispatch_respects_recipe_policy_and_checkroot() -> anyhow::Result<()> {
+        let script = format!(
+            r#"{CONFIG}
+want_check() {{ [ "$check_enabled" = yes ]; }}
+options_has() {{ [ "$1" = checkroot ] && [ "$check_root" = yes ]; }}
+check_fakeroot() {{ printf root; return 17; }}
+runpart() {{ printf '%s' "$1"; return 18; }}
+check_enabled=$1
+check_root=$2
+obsr_check
+"#
+        );
+        for (enabled, root, status, marker) in [
+            ("yes", "yes", 17, "root"),
+            ("yes", "no", 18, "check"),
+            ("no", "yes", 0, ""),
+        ] {
+            let output = Command::new("/bin/sh")
+                .env_clear()
+                .args(["-ec", &script, "obsr-check", enabled, root])
+                .output()?;
+            assert_eq!(output.status.code(), Some(status));
+            assert_eq!(output.stdout, marker.as_bytes());
+        }
+        Ok(())
+    }
 
     #[test]
     fn abuild_list_preserves_main_and_rejects_non_flat_or_repeated_entries() -> anyhow::Result<()> {

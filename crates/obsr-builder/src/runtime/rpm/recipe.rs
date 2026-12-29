@@ -10,7 +10,12 @@ use obsr_proto::builder::v1::BuildSpec;
 
 const MAX_SPEC_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(super) fn rpmbuild_argv(command: &mut Command, spec: &BuildSpec, jobs: u32, recipe: &str) {
+pub(super) fn rpmbuild_argv(
+    command: &mut Command,
+    spec: &BuildSpec,
+    jobs: u32,
+    recipe: &str,
+) -> bool {
     command.args(["-ba", "--target", &spec.target_arch]);
     command.env("RPM_BUILD_NCPUS", jobs.to_string());
     if let Some(options) = &spec.options {
@@ -43,10 +48,13 @@ pub(super) fn rpmbuild_argv(command: &mut Command, spec: &BuildSpec, jobs: u32, 
     define(command, "_smp_build_ncpus", &jobs.to_string());
     define(command, "jobs", &jobs.to_string());
     define(command, "_smp_mflags", &format!("-j{jobs}"));
-    if spec.checks.as_ref().and_then(|checks| checks.recipe_checks) == Some(false) {
+    let suppress_checks =
+        spec.checks.as_ref().and_then(|checks| checks.recipe_checks) == Some(false);
+    if suppress_checks {
         command.arg("--nocheck");
     }
     command.arg(recipe);
+    suppress_checks
 }
 
 fn define(command: &mut Command, name: &str, value: &str) {
@@ -217,6 +225,47 @@ fn release_value(original: &str, release: Option<&str>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use obsr_proto::builder::v1::{BuildOptions, CheckPolicy, MacroDefinition};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn disabling_recipe_checks_only_adds_nocheck() {
+        let mut spec = BuildSpec {
+            target_arch: "x86_64".into(),
+            options: Some(BuildOptions {
+                macros: vec![MacroDefinition {
+                    name: "_with_tests".into(),
+                    value: "1".into(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut default = Command::new("rpmbuild");
+        assert!(!rpmbuild_argv(&mut default, &spec, 2, "checks.spec"));
+        let normal: Vec<_> = default.get_args().collect();
+        assert!(normal.contains(&OsStr::new("_with_tests 1")));
+        assert!(!normal.contains(&OsStr::new("--nocheck")));
+        for recipe_checks in [None, Some(true), Some(false)] {
+            spec.checks = Some(CheckPolicy {
+                recipe_checks,
+                ..Default::default()
+            });
+            let mut command = Command::new("rpmbuild");
+            let suppress = recipe_checks == Some(false);
+            assert_eq!(
+                rpmbuild_argv(&mut command, &spec, 2, "checks.spec"),
+                suppress
+            );
+            let mut expected = normal.clone();
+            if suppress {
+                expected.insert(expected.len() - 1, OsStr::new("--nocheck"));
+            }
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+        }
+    }
+
     #[test]
     fn replaces_release_tags_but_not_shell_content() -> anyhow::Result<()> {
         let input = "Name: @OBS_PACKAGE@\nRelease: 1.<RELEASE42>\n%description\n@BUILD_FLAVOR@\n%build\nRelease: keep\n";

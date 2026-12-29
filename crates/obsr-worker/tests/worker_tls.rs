@@ -2008,6 +2008,40 @@ async fn unavailable_slots_and_malformed_capabilities_are_rejected() {
 }
 
 #[tokio::test]
+async fn legacy_worker_refuses_recipe_check_disable_and_invalid_policy_before_start() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    assert!(
+        !session
+            .hello
+            .capabilities
+            .iter()
+            .any(|cap| obsr_proto::recipe_check::RecipeCheckFormat::from_capability(cap).is_some())
+    );
+    for (job, value) in [(1, "0"), (2, "invalid")] {
+        let mut message = assign(job, LEASE);
+        let xml = String::from_utf8(message.buildinfo).unwrap();
+        message.buildinfo = xml
+            .replace(
+                "</buildinfo>",
+                &format!("<check>{value}</check></buildinfo>"),
+            )
+            .into_bytes();
+        session.send(ToWorker::AssignJob(message)).await;
+        let frame = control_frame(&mut session).await;
+        let FromWorker::JobFinished(finished) = frame else {
+            panic!("unsupported policy reached execution: {frame:?}");
+        };
+        assert_eq!(finished.job_id, job);
+        outcome(&finished, JobOutcome::Badhost, false);
+        worker.gateway.check_publication(job, 0, |_| {});
+        assert_eq!(session.ready().await.free_slots, 1);
+    }
+    begin(&worker, &mut session, 3).await.finish();
+    outcome(&session.finished(3).await, JobOutcome::Succeeded, true);
+}
+
+#[tokio::test]
 async fn inherited_build_pipes_do_not_drain_the_worker() {
     let mut worker = Worker::start(1, 120).await;
     let mut session = ready(&mut worker, 1).await;

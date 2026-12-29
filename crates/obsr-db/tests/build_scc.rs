@@ -1,12 +1,17 @@
 #![cfg(feature = "testing")]
 
+#[path = "build_scc/imports.rs"]
+mod imports;
 #[path = "build_scc/lease.rs"]
 mod lease;
+#[path = "build_scc/publication.rs"]
+mod publication;
 
 use std::{error::Error, time::Duration};
 
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobSelector, JobLease, NewBuildJob, PgBuildJobQueue, PgBuildJobs,
+    BuildJobRepository, BuildJobSelector, FailureStage, ImportKey, JobLease, NewBuildJob,
+    PgBuildJobQueue, PgBuildJobs, PrivateImport,
 };
 use obsr_db::build::meta::meta_md5;
 use obsr_db::build::scc::{
@@ -481,22 +486,48 @@ async fn job_purge_preserves_inputs_until_slots_and_comparisons_are_retired() ->
     let lease = fixture.finish_job(job).await?;
     let candidate = fixture.candidate(None, "old-candidate").await?;
     let mut tx = fixture.begin().await?;
-    let CompletionStatus::Accepted(settled) = ledger::settle(
-        &mut tx,
-        &fixture.target,
-        Completion::Imported {
+    let shard = PgBuildJobs
+        .locate(&mut tx, job)
+        .await?
+        .expect("finished job")
+        .repo_shard_id;
+    assert!(
+        PgBuildJobs
+            .claim_imports(&mut tx, shard, 1)
+            .await?
+            .is_empty()
+    );
+    assert!(matches!(
+        PgBuildJobs
+            .mark_imported_with_files(&mut tx, lease.job, &[])
+            .await,
+        Err(BuildError::InvalidTransition)
+    ));
+    assert!(matches!(
+        PgBuildJobs
+            .mark_failed(&mut tx, lease.job, FailureStage::Import, "legacy")
+            .await,
+        Err(BuildError::InvalidTransition)
+    ));
+    let key = ImportKey {
+        job: lease.job,
+        target: fixture.target.clone(),
+        shard,
+    };
+    let CompletionStatus::Accepted(settled) = PgBuildJobs
+        .settle_private_import(
+            &mut tx,
+            &key,
             lease,
-            expected: guard(dispatched, None),
-            candidate: Some(candidate),
-        },
-    )
-    .await?
+            PrivateImport::Result {
+                expected: guard(dispatched, None),
+                candidate: Some(candidate),
+            },
+        )
+        .await?
     else {
         panic!("accepted attempt");
     };
-    PgBuildJobs
-        .mark_imported_with_files(&mut tx, lease.job, &[])
-        .await?;
     tx.commit().await?;
 
     let cutoff = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);

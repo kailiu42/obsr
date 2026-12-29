@@ -284,19 +284,44 @@ pub struct LocalRun {
     inputs: Inputs,
     profile: LocalProfile,
     budget: LocalBudget,
+    check_source: &'static str,
 }
 
 impl LocalRun {
-    /// Validate the public metadata against the selected native profile.
+    /// Validate the public metadata against the selected native profile with recipe checks enabled.
     ///
     /// # Errors
     /// Rejects unsupported inputs, wrong profiles or invalid resource limits.
     pub fn new(inputs: PublicInputs, profile: LocalProfile, budget: LocalBudget) -> Result<Self> {
+        Self::new_with_checks(inputs, profile, budget, None, None)
+    }
+
+    /// Validate local inputs with a recipe check policy.
+    ///
+    /// A one-run override takes precedence over the buildinfo snapshot; if both
+    /// are absent, recipe checks are enabled. This policy does not change the
+    /// installation or output verification.
+    ///
+    /// # Errors
+    /// Rejects unsupported inputs, wrong profiles or invalid resource limits.
+    pub fn new_with_checks(
+        inputs: PublicInputs,
+        profile: LocalProfile,
+        budget: LocalBudget,
+        snapshot_checks: Option<bool>,
+        override_checks: Option<bool>,
+    ) -> Result<Self> {
         budget.validate()?;
+        let recipe_checks = override_checks.or(snapshot_checks).unwrap_or(true);
         Ok(Self {
-            inputs: Inputs::new(inputs, &profile, budget)?,
+            inputs: Inputs::new(inputs, &profile, budget, recipe_checks)?,
             profile,
             budget,
+            check_source: match (override_checks, snapshot_checks) {
+                (Some(_), _) => "override",
+                (None, Some(_)) => "buildinfo",
+                (None, None) => "default",
+            },
         })
     }
 
@@ -369,6 +394,13 @@ impl LocalRun {
             path,
         } = prepared;
         let run_id = &run_id;
+        if mode == LocalMode::Build {
+            let message = format!(
+                "local_run={run_id} engine=native-{:?} recipe_check_source={}\n",
+                session.backend, self.check_source,
+            );
+            (session.events)(LocalEvent::Log(message.as_bytes()));
+        }
         let request = RunRequest {
             run_id,
             start,

@@ -16,13 +16,13 @@
 //! digest or image ID (it needs `/usr/bin/mount`, `/usr/bin/setpriv`, and
 //! `/usr/bin/chroot`; the pinned QA Leap image works).
 //!
-//! `cargo test -p obsr-builder --test local_root native_alpine:: -- --ignored --nocapture`
+//! `cargo test -p obsr-builder --test local_root native_alpine:: -- --ignored --nocapture --test-threads=1`
 
 use super::{
-    ARCH, Command, Dependency, File, Harness, ID_MAP, INTERRUPT, InputObject, InstallFlags,
-    LocalBudget, LocalCancellation, LocalEvent, LocalProfile, LocalRun, Podman, PublicInputs,
-    PublicOrigin, Root, RootIdentity, Session, ShellExit, Source, TerminalAction, WAIT, bind,
-    budget, checked, fingerprint, log_tail, podman_unshare, required_path, terminal,
+    ARCH, CheckCase, Command, Dependency, File, Harness, ID_MAP, INTERRUPT, InputObject,
+    InstallFlags, LocalBudget, LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin, Root,
+    RootIdentity, Session, ShellExit, Source, TerminalAction, WAIT, assert_check_marker, bind,
+    budget, checked, fingerprint, log_tail, podman_unshare, required_path, source_bytes, terminal,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use obsr_builder::local::VerifiedOutputs;
@@ -90,20 +90,6 @@ fn source(name: &str, object: InputObject) -> Source {
         object,
         md5: None,
     }
-}
-
-fn recipe_source(contents: &[u8]) -> Result<Source> {
-    let mut recipe = tempfile()?;
-    recipe.write_all(contents)?;
-    recipe.rewind()?;
-    Ok(source(
-        "APKBUILD",
-        InputObject {
-            file: recipe,
-            size_bytes: contents.len().try_into()?,
-            sha256: Sha256::digest(contents).into(),
-        },
-    ))
 }
 
 fn dependency(
@@ -294,18 +280,7 @@ impl Setup {
     }
 
     fn observe<T>(&mut self, f: impl FnOnce(Session<'_>) -> Result<T>) -> (Result<T>, Vec<u8>) {
-        let mut log = Vec::new();
-        let result = f(Session {
-            backend: self.harness.backend(),
-            cancellation: &LocalCancellation::default(),
-            events: &mut |event| {
-                if let LocalEvent::Log(bytes) = event {
-                    log.extend_from_slice(bytes);
-                }
-            },
-            staging: self.staging.path(),
-        });
-        (result, log)
+        self.harness.observe(self.staging.path(), f)
     }
 
     fn shell(
@@ -499,28 +474,60 @@ package() {
 }
 "#;
 
-const SPLIT_RECIPE: &[u8] = br#"# Maintainer: OBSR <build@obsr.invalid>
-pkgname=obsr-alpine-limits
-pkgver=1
-pkgrel=0
-pkgdesc='Exercise Alpine process limits and noarch subpackages'
-url='https://example.invalid/'
-arch='noarch'
-license='MIT'
-subpackages="$pkgname-doc"
-
-check() {
-    test "$(ulimit -n)" = 1024
-    test "$JOBS:$MAKEFLAGS:$CARGO_BUILD_JOBS:$CMAKE_BUILD_PARALLEL_LEVEL:$GOMAXPROCS" = '2:-j2:2:2:2'
+fn limits_inputs(fixture: &Path, status: &str, options: &str, uid: &str) -> Result<PublicInputs> {
+    let recipe = include_str!("../fixtures/recipe_checks/APKBUILD")
+        .replace("@CHECK_STATUS@", status)
+        .replace("@CHECK_OPTIONS@", options)
+        .replace("@CHECK_UID@", uid);
+    inputs(
+        fixture,
+        "obsr-alpine-limits",
+        vec![source_bytes("APKBUILD", recipe.as_bytes())?],
+    )
 }
 
-package() {
-    install -dm755 "$pkgdir/usr/bin" "$pkgdir/usr/share/doc/$pkgname"
-    printf '%s\n' '#!/bin/sh' 'echo obsr-alpine-limits' >"$pkgdir/usr/bin/$pkgname"
-    chmod 755 "$pkgdir/usr/bin/$pkgname"
-    printf 'OBSR acceptance fixture\n' >"$pkgdir/usr/share/doc/$pkgname/README"
+fn recipe_checks(test: &mut Setup, pristine: &Root, identity: RootIdentity) -> Result<()> {
+    const MARKER: &str = "obsr-alpine-recipe-check-ran";
+    const PRODUCTS: &[&str] = &[
+        "obsr-alpine-limits-1-r0.apk",
+        "obsr-alpine-limits-doc-1-r0.apk",
+    ];
+    let work_slot = test.mounts.join("working");
+    for case in CheckCase::ALL {
+        let (options, uid) = match case {
+            CheckCase::Passes => ("checkroot", "0"),
+            _ => ("", "399"),
+        };
+        let run = case.run(
+            limits_inputs(&test.fixture, case.status(), options, uid)?,
+            test.profile.clone(),
+            test.budget,
+        )?;
+        let working = pristine.snapshot(&work_slot)?;
+        let (result, log) = test.observe(|session| run.build(working.work(identity), session));
+        assert_no_key(&working, &log)?;
+        case.verify(result, &log, MARKER, PRODUCTS)?;
+        test.assert_no_staging()?;
+    }
+
+    let native_opt_out = LocalRun::new_with_checks(
+        limits_inputs(&test.fixture, CheckCase::Fails.status(), "!check", "399")?,
+        test.profile.clone(),
+        test.budget,
+        Some(true),
+        None,
+    )?;
+    let working = pristine.snapshot(&work_slot)?;
+    let (result, log) =
+        test.observe(|session| native_opt_out.build(working.work(identity), session));
+    assert_check_marker(&log, MARKER, false)?;
+    assert_no_key(&working, &log)?;
+    let products =
+        result.with_context(|| format!("build Alpine with !check:\n{}", log_tail(&log)))?;
+    assert_products(&products, PRODUCTS)?;
+    drop(products);
+    test.assert_no_staging()
 }
-"#;
 
 fn negatives(
     test: &mut Setup,
@@ -572,41 +579,20 @@ fn negatives(
     )?;
     test.assert_no_staging()?;
 
-    let work_slot = test.mounts.join("working");
-    let split = LocalRun::new(
-        inputs(
-            &test.fixture,
-            "obsr-alpine-limits",
-            vec![recipe_source(SPLIT_RECIPE)?],
-        )?,
-        test.profile.clone(),
-        test.budget,
-    )?;
-    let working = pristine.snapshot(&work_slot)?;
-    let (result, log) = test.observe(|session| split.build(working.work(identity), session));
-    let outputs =
-        result.with_context(|| format!("build Alpine limits fixture:\n{}", log_tail(&log)))?;
-    assert_products(
-        &outputs,
-        &[
-            "obsr-alpine-limits-1-r0.apk",
-            "obsr-alpine-limits-doc-1-r0.apk",
-        ],
-    )?;
-    assert_no_key(&working, &log)?;
-    drop(outputs);
-    drop(working);
-    test.assert_no_staging()?;
+    recipe_checks(test, pristine, identity)?;
 
+    let work_slot = test.mounts.join("working");
     let working = pristine.snapshot(&work_slot)?;
-    let failure = LocalRun::new(
+    let failure = LocalRun::new_with_checks(
         inputs(
             &test.fixture,
             "obsr-alpine-failure",
-            vec![recipe_source(FAILED_RECIPE)?],
+            vec![source_bytes("APKBUILD", FAILED_RECIPE)?],
         )?,
         test.profile.clone(),
         test.budget,
+        Some(false),
+        None,
     )?;
     ensure!(
         patch.install_key() == failure.install_key(),
@@ -625,7 +611,7 @@ fn negatives(
     let mut failure_inputs = inputs(
         &test.fixture,
         "obsr-alpine-failure",
-        vec![recipe_source(FAILED_RECIPE)?],
+        vec![source_bytes("APKBUILD", FAILED_RECIPE)?],
     )?;
     let mut payload = tempfile()?;
     for _ in 0..256 {

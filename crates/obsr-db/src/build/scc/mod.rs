@@ -32,7 +32,9 @@ pub enum SccError {
     InvalidInput,
 }
 
-async fn require_read_committed(tx: &mut PgTransaction<'_>) -> Result<(), SccError> {
+pub(in crate::build) async fn require_read_committed(
+    tx: &mut PgTransaction<'_>,
+) -> Result<(), SccError> {
     let read_committed: bool =
         sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
             .fetch_one(&mut **tx)
@@ -64,8 +66,7 @@ pub async fn lock_targets(
         if target.arch != epoch.arch {
             return Err(BuildError::Fenced.into());
         }
-        lock_repository_writer(tx, target).await?;
-        active_project(tx, target).await?;
+        lock_active_writer(tx, target).await?;
     }
     Ok(())
 }
@@ -76,6 +77,10 @@ async fn lock_target(
     target: &Target,
 ) -> Result<(), SccError> {
     epoch.fence_arch(tx, &target.arch).await?;
+    lock_active_writer(tx, target).await
+}
+
+async fn lock_active_writer(tx: &mut PgTransaction<'_>, target: &Target) -> Result<(), SccError> {
     lock_repository_writer(tx, target).await?;
     active_project(tx, target).await?;
     Ok(())

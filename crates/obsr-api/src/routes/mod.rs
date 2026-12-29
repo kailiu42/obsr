@@ -8,6 +8,7 @@ pub(crate) mod keys;
 mod person;
 pub(crate) mod projects;
 mod published;
+pub(crate) mod scc_policy;
 mod search;
 pub(crate) mod tokens;
 pub(crate) mod trigger;
@@ -35,6 +36,7 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(build::router())
         .merge(build_isolation::router())
         .merge(published::router())
+        .merge(scc_policy::router())
         .merge(search::router())
         .merge(worker::router())
         .merge(yocto::router())

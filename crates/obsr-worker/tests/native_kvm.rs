@@ -77,8 +77,9 @@ use obsr_builder::{
     kvm::{self, BootPlan, VmBudget},
 };
 use obsr_proto::builder::v1::{
-    CheckOutcome, ExecutionProfile, FileRole, IsolationClass, Outcome, Phase, Sample, SampleKind,
-    SampleProvenance, Start, StopReason, build_limits, envelope::Body, tool_status,
+    BuildLane, CheckOutcome, ExecutionProfile, FileRole, IsolationClass, Outcome, Phase, Sample,
+    SampleKind, SampleProvenance, ServerIdentity, Start, StopReason, build_limits,
+    build_spec::Identity, envelope::Body, tool_status,
 };
 use prost::Message;
 use rustix::{
@@ -98,6 +99,7 @@ const VM: VmBudget = VmBudget {
 const STOP_MARKER: &str = "obsr-native-kvm-ready-to-stop";
 const ISOLATION_MARKER: &str = "obsr-native-kvm-isolation-ok";
 const MEMORY_MARKER: &str = "obsr-native-kvm-memory-pressure";
+const RECIPE_CHECK_MARKER: &str = "obsr-rpm-recipe-check-ran";
 const LOW_MEMORY: u64 = 128 * 1024 * 1024;
 const PROBE_ISOLATION: &str = r#"set -e
 test "$(wc -l </proc/swaps)" -eq 1
@@ -131,6 +133,39 @@ enum Scenario {
     LowMemory,
     InsufficientAllocation,
     Buildtime(buildtime::Case, buildtime::Tools),
+    RecipeChecks(RecipeChecks),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecipeChecks {
+    EnabledFailure,
+    Disabled,
+    EnabledSuccess,
+    DisabledInvalidFileGroup,
+}
+
+impl RecipeChecks {
+    const fn enabled(self) -> bool {
+        matches!(self, Self::EnabledFailure | Self::EnabledSuccess)
+    }
+
+    fn recipe(self, recipe: &str) -> String {
+        let status = if matches!(self, Self::EnabledSuccess) {
+            0
+        } else {
+            42
+        };
+        let recipe = recipe.replacen(
+            "\n%files\n",
+            &format!("\n%check\necho {RECIPE_CHECK_MARKER}\nexit {status}\n\n%files\n"),
+            1,
+        );
+        if matches!(self, Self::DisabledInvalidFileGroup) {
+            recipe.replace("%attr(0751,root,root)", "%attr(0751,root,obsrbuild)")
+        } else {
+            recipe
+        }
+    }
 }
 
 impl Scenario {
@@ -144,6 +179,12 @@ impl Scenario {
             Self::LowMemory => "native-kvm-low-memory",
             Self::InsufficientAllocation => "native-kvm-insufficient-allocation",
             Self::Buildtime(..) => "native-kvm-buildtime-services",
+            Self::RecipeChecks(RecipeChecks::EnabledFailure) => "native-kvm-check-fails",
+            Self::RecipeChecks(RecipeChecks::Disabled) => "native-kvm-check-skipped",
+            Self::RecipeChecks(RecipeChecks::EnabledSuccess) => "native-kvm-check-passes",
+            Self::RecipeChecks(RecipeChecks::DisabledInvalidFileGroup) => {
+                "native-kvm-check-skipped-invalid-file-group"
+            }
         }
     }
 
@@ -154,6 +195,7 @@ impl Scenario {
                 Cow::Owned(format!("sleep 180 &\necho {STOP_MARKER}\nwait"))
             }
             Self::LowMemory => Cow::Borrowed(PRESSURE_MEMORY),
+            Self::RecipeChecks(case) => return Cow::Owned(case.recipe(recipe)),
             _ => return Cow::Borrowed(recipe),
         };
         recipe
@@ -257,6 +299,18 @@ fn run(bundle: &BootPlan, fixture: &mut Fixture, scenario: Scenario) -> Result<A
         Scenario::Buildtime(case, tools) => case.spec(fixture, run_id, profile, tools)?,
         _ => fixture.spec(run_id, profile, true, |recipe| scenario.recipe(recipe))?,
     };
+    if let Scenario::RecipeChecks(case) = scenario {
+        spec.identity = Some(Identity::Server(ServerIdentity {
+            job_id: 1,
+            attempt: 1,
+            lease_generation: 1,
+            lane: BuildLane::Primary.into(),
+        }));
+        spec.checks
+            .as_mut()
+            .context("fixture check policy")?
+            .recipe_checks = Some(case.enabled());
+    }
     let limits = spec.limits.as_mut().context("fixture limits")?;
     limits.handshake_timeout_ms = 60_000;
     if matches!(scenario, Scenario::FileLimit) {
@@ -493,6 +547,57 @@ fn builds_rpm_and_srpm_and_installs_offline() -> Result<()> {
         &artifact(replay, &patch.binary, FileRole::MainPackage)?,
         &source,
     )
+}
+
+#[test]
+#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
+fn server_lane_recipe_check_policy_preserves_fatal_file_validation() -> Result<()> {
+    let bundle = host_boot_plan()?;
+    let mut fixture = Fixture::prepare(true)?;
+    for case in [
+        RecipeChecks::EnabledFailure,
+        RecipeChecks::Disabled,
+        RecipeChecks::EnabledSuccess,
+        RecipeChecks::DisabledInvalidFileGroup,
+    ] {
+        let attempt = run(&bundle, &mut fixture, Scenario::RecipeChecks(case))?;
+        ensure!(
+            has_log_line(&attempt.log, RECIPE_CHECK_MARKER) == case.enabled(),
+            "unexpected recipe check marker for {case:?}:\n{}",
+            log_tail(&attempt.log)
+        );
+        match case {
+            RecipeChecks::EnabledFailure => {
+                let failed = attempt.expect(Outcome::RecipeFailure)?;
+                ensure!(
+                    failed.report.failure_stage == Some(Phase::Build.into()),
+                    "recipe check failed outside rpmbuild: {:?}",
+                    failed.report
+                );
+            }
+            RecipeChecks::Disabled | RecipeChecks::EnabledSuccess => {
+                let built = attempt.expect(Outcome::Success)?;
+                artifact(built, &fixture.binary, FileRole::MainPackage)?;
+                artifact(built, &fixture.source_rpm, FileRole::SourcePackage)?;
+            }
+            RecipeChecks::DisabledInvalidFileGroup => {
+                let failed = attempt.expect(Outcome::RecipeFailure)?;
+                ensure!(
+                    failed.report.failure_stage == Some(Phase::Check.into())
+                        && failed.report.checks.iter().any(|check| {
+                            check.name == "file_validation"
+                                && check.outcome == CheckOutcome::Failed as i32
+                        })
+                        && String::from_utf8_lossy(&attempt.log).contains(
+                            "build user or group owns RPM file obsr-file-attributes-helper"
+                        ),
+                    "disabling recipe checks bypassed fatal RPM file validation:\n{}",
+                    log_tail(&attempt.log)
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
