@@ -50,6 +50,7 @@ message Hello {
   ResourceVector capacity = 15;
   ExecutionClass execution_class = 16;
   // "yocto" advertises support for the Yocto messages at revision 3 or later.
+  // "recipe-check-v1:<format>" advertises check-disable support for that format.
   repeated string capabilities = 17;
   // Opaque process ID, unchanged on reconnect and replaced on process restart.
   // If present, use 1–128 UTF-8 bytes without NUL. Legacy workers omit it.
@@ -210,7 +211,8 @@ message AssignJob {
   // Unix seconds.
   uint64 lease_expires_at = 4;
   string job_name = 5;
-  // OBS buildinfo XML, including the expanded project configuration.
+  // Nonempty OBS buildinfo XML for an ordinary job, including the expanded
+  // project configuration and the optional frozen <check> value.
   bytes buildinfo = 6;
   // Opaque bearer credential. Do not log.
   string capability_token = 7;
@@ -231,10 +233,13 @@ message YoctoTask {
   // Pinned snapshots in layer order.
   repeated YoctoLayerSnapshot layers = 5;
   repeated YoctoInputRef inputs = 6;
-  // Required for schema version 1. An assignment without it is incomplete.
+  // Required for schema versions 1 and 2.
   YoctoExecution execution = 7;
   // BitBake PNs for which the worker's sstate relay must report cache misses.
   repeated string ignore_sstate = 8;
+  // Strictly ascending OBS units in the execution closure. Must be omitted in
+  // schema 1 and nonempty in schema 2, which requires "recipe-check-v1:yocto".
+  repeated string check_disabled_units = 9;
 }
 
 enum YoctoMode {

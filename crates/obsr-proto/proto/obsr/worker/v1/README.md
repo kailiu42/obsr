@@ -62,10 +62,11 @@ and dependency lists can make an assignment several MiB.
    reports each slot as idle or busy and identifies its job and attempt if
    busy. Heartbeats are liveness reports, not completion or lease authority.
 3. **Assign and start.** `AssignJob` carries the job ID, attempt, lease ID and
-   expiry, job name, buildinfo, and capability token. `buildinfo` is bytes of
-   OBS-compatible `<buildinfo>` XML, including expanded project configuration;
-   the worker parses it using the `obsr-model` DTO. At revision 2 the assignment
-   can also carry a resource grant. `JobStarted` reports the
+   expiry, job name, and capability token. Exactly one payload is required:
+   nonempty `buildinfo` or `yocto_task`. `buildinfo` is bytes of OBS-compatible
+   `<buildinfo>` XML, including expanded project configuration; the worker
+   parses it using the `obsr-model` DTO. At revision 2 the assignment can also
+   carry a resource grant. `JobStarted` reports the
    slot selected for that assignment. The job ID is a nonzero `uint64`; the
    `uint32` attempt starts at 1. Lease IDs are `uint64` generation identifiers:
    the dispatcher issues a new generation on initial assignment and when
@@ -205,10 +206,11 @@ ordinary single-package publication for a Yocto job.
 
 ### Yocto execution context
 
-Dispatcher and worker use `obsr_proto::yocto::validate_task` to check the
-payload. Old revision 3 messages still decode, but a Yocto task without
-`execution` or any required snapshot `storage_url` is incomplete. For any
-invalid task, the worker sends
+Dispatcher and worker use `obsr_proto::yocto::validate_task_for_session` with
+the negotiated revision and effective capabilities to check the payload.
+Old revision 3 messages still decode, but a Yocto task without `execution`
+or any required snapshot `storage_url` is incomplete. For any invalid or
+unsupported task, the worker sends
 `RejectJob(REJECT_REASON_INVALID_GRANT)` before `JobStarted`; do not run the
 runner or call `CommitResult`.
 
@@ -218,9 +220,11 @@ runner or call `CommitResult`.
   The dispatcher checks the exact response size before sending; if it is
   too large, it releases the lease as `InvalidGrant` without sending the
   assignment.
-- `schema_version` must be `1`, `plan_id` positive, and `mode` either `BATCH`
-  or `PRECISE`. The `units` list must be nonempty, with nonempty, distinct
-  entries. Units are OBS identifiers, not BitBake targets.
+- `schema_version` must be `1` or `2` and obey the
+  [recipe check policy](#recipe-check-policy). `plan_id` must be positive,
+  and `mode` either `BATCH` or `PRECISE`. The `units` list must be nonempty,
+  with nonempty, distinct entries. Units are OBS identifiers, not BitBake
+  targets.
 - `release` must be `KIRKSTONE` or `SCARTHGAP`. `executor_image` is an OCI
   **manifest** digest (`sha256:` followed by 64 lowercase hex digits).
   `context_digest` is the frozen `yocto_contexts.digest` (64 lowercase hex
@@ -265,7 +269,7 @@ in the runner JSON. Construct the runner's `build` request as follows:
 
 | Runner field | Source |
 | --- | --- |
-| `schema_version` | `YoctoTask.schema_version` (`1`) |
+| `schema_version` | The runner's own schema version (`1` for the existing runner), not the worker protocol's `YoctoTask.schema_version` |
 | `bitbake_commit` | `execution.bitbake.commit` |
 | `core_project` | `execution.core_project` when present; otherwise omit |
 | `machine`, `distro`, `targets`, `local_conf`, `revisions` | Corresponding `execution` fields, unchanged |
@@ -289,6 +293,58 @@ the first domain for sstate writes and bbserv. Payload validation does not
 confer grants or prove ancestry. The dispatcher must use the authoritative
 chain and refuse to dispatch if the required grants exceed the capability
 limits (256 grants combined or 8 KiB per token).
+
+## Recipe check policy
+
+This policy controls the recipe's own checks, not post-build validation.
+It is frozen with the assignment and must not change on retry or resume.
+For ordinary jobs it is the optional `<check>` element inside `buildinfo`
+XML, still carried at `AssignJob` tag 6. Omitted means the legacy
+checks-enabled default, `0` disables checks, and `1` enables them.
+Reject all other values. A prior protobuf decoder still reads the same
+opaque XML bytes; that does not mean the prior worker can honor `0`.
+
+Yocto carries the exact excluded units in `YoctoTask.check_disabled_units`
+(repeated string, tag 9). Use schema `1` if and only if the list is empty
+(tag omitted), and schema `2` if and only if it is nonempty. Reject any
+other version and either noncanonical version/list combination. Each
+entry is an OBS multibuild name, including its flavor when present. The
+list is strictly ascending by the full name, with no duplicates. Each
+entry must belong to the frozen execution closure; exclusions can name
+dependencies outside the assignment's `units` list. Do not widen an
+exclusion to other flavors or treat it as an `ignore_sstate` entry.
+A prior protobuf decoder skips tag 9 but still sees schema `2`, which a
+schema-1-only worker must reject, not run with checks enabled.
+
+The following are recipe-check eligibility rules; the usual job, worker
+and resource matching rules also apply. Labels are exact and
+case-sensitive entries in `Hello.capabilities`, not prefixes or aliases.
+
+| Assignment | Minimum negotiated revision for this policy | Required capabilities |
+| --- | --- | --- |
+| Ordinary, `<check>` omitted or `1` | No additional requirement | None for recipe checks |
+| RPM, `<check>0</check>` | No additional requirement | `recipe-check-v1:rpm` |
+| Debian, `<check>0</check>` | No additional requirement | `recipe-check-v1:debian` |
+| Arch, `<check>0</check>` | No additional requirement | `recipe-check-v1:arch` |
+| Alpine, `<check>0</check>` | No additional requirement | `recipe-check-v1:alpine` |
+| Yocto, schema `1` | 3 | `yocto` |
+| Yocto, schema `2` | 3 | `yocto` and `recipe-check-v1:yocto` |
+
+Apply these rules using the **current** session's negotiated revision and
+effective capabilities both before initial assignment and on reacquisition
+or resume. A previous `Hello` or lease does not establish support on a
+reconnected session. If any requirement is missing, do not send or resume
+that assignment on the session. Do not strip `<check>0</check>`, clear the
+exclusions, or downgrade the Yocto schema to make a worker eligible.
+Reject missing, conflicting, or invalid payloads rather than inferring
+their job type or treating them as checks enabled.
+
+Deploy the assignment gates to all dispatchers before enabling producers
+to freeze disabled checks. Roll out workers with end-to-end executor support
+for each format before advertising its `recipe-check-v1:*` capability (using
+the exact labels above). Enable disabled-check jobs only after both are in
+place. Older workers can still take eligible checks-enabled work; jobs
+requiring suppression must wait for a capable worker.
 
 ## Job RPCs
 
