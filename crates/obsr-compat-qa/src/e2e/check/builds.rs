@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read as _,
+    num::NonZeroU64,
     path::Path,
 };
 
@@ -22,6 +23,8 @@ const ENTER: &str = "OBSR_CHECK_POLICY_FIXTURE_ENTER";
 const FAIL: &str = "OBSR_CHECK_POLICY_FIXTURE_FAIL";
 const PASS: &str = "OBSR_CHECK_POLICY_FIXTURE_PASS";
 const PROBE: &str = "obsr-check-probe";
+const DEBIAN_DECLARATION: &str = "obsr-check-probe_1.0.dsc";
+const DEBIAN_ARCHIVE: &str = "obsr-check-probe_1.0.tar.xz";
 const PAYLOAD: &[u8] = include_bytes!("../../../e2e/check/recipes/obsr-check-probe");
 const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -485,6 +488,59 @@ fn local_command(attempt: &Attempt, case: &OrdinaryCase, log: &str) -> Result<()
     Ok(())
 }
 
+fn source_digest_failure(cell: &BuildCell, log: &str, inputs: &[EvidenceFile]) -> bool {
+    let lines = || log.lines().map(str::trim_ascii);
+    match (cell.format.as_str(), cell.mode.as_str()) {
+        ("debian", _) => lines().any(|line| {
+            line.rsplit_once(": ").is_some_and(|(context, cause)| {
+                matches!(
+                    cause,
+                    "declared MD5 does not match"
+                        | "declared SHA-1 does not match"
+                        | "declared SHA-256 does not match"
+                ) && context
+                    .rsplit(": ")
+                    .next()
+                    .and_then(|context| context.strip_prefix("verifying Debian artifact "))
+                    == Some(DEBIAN_ARCHIVE)
+            })
+        }),
+        ("rpm", "server") => line(
+            log,
+            "obsr-worker: input preparation failed: source file MD5 differs from the input manifest",
+        ),
+        ("rpm", "local") => lines().any(|line| {
+            line.rsplit(": ")
+                .next()
+                .and_then(|cause| cause.strip_prefix("source "))
+                .and_then(|cause| cause.strip_suffix(" MD5 mismatch"))
+                .is_some_and(|source| {
+                    // The native runner prints the numbered source object ID.
+                    source.parse::<NonZeroU64>().is_ok()
+                        || inputs.iter().any(|file| file.name == source)
+                })
+        }),
+        ("arch", _) => {
+            line(log, "==> Validating source files with sha256sums...")
+                && lines().any(|line| line == "run-check ... FAILED")
+                && line(
+                    log,
+                    "==> ERROR: One or more files did not pass the validity check!",
+                )
+        }
+        ("alpine", _) => {
+            line(log, "run-check: FAILED")
+                && [
+                    "sha512sum: WARNING: 1 computed checksum did NOT match",
+                    "sha512sum: WARNING: 1 of 1 computed checksums did NOT match",
+                ]
+                .into_iter()
+                .any(|warning| line(log, warning))
+        }
+        _ => false,
+    }
+}
+
 fn ordinary_attempt(
     scope: &Scope<'_>,
     cell: &BuildCell,
@@ -529,27 +585,8 @@ fn ordinary_attempt(
     }
 
     if case.name == "bad-digest" {
-        let lower = log.to_ascii_lowercase();
-        let input = match cell.format.as_str() {
-            "debian" => "obsr-check-probe_1.0.tar.xz",
-            "arch" | "alpine" => "run-check",
-            _ => "source",
-        };
         ensure!(
-            lower.contains(input)
-                && [
-                    "checksum mismatch",
-                    "digest mismatch",
-                    "did not pass the validity check",
-                    "failed to verify checksum",
-                    "sha256 mismatch",
-                    "sha512 mismatch",
-                    "failed to verify sha512 checksum",
-                    "sha256 checksum failed",
-                    "sha512 checksum failed"
-                ]
-                .into_iter()
-                .any(|diagnostic| lower.contains(diagnostic)),
+            source_digest_failure(cell, &log, &attempt.inputs),
             "missing source integrity failure"
         );
     } else if executed {
@@ -671,7 +708,7 @@ fn fixture_inputs(scope: &Scope<'_>, attempt: &Attempt, cell: &BuildCell) -> Res
         "rpm" => &["obsr-check-probe.spec"],
         "arch" => &["PKGBUILD"],
         "alpine" => &["APKBUILD"],
-        "debian" => &["obsr-check-probe_1.0.dsc", "obsr-check-probe_1.0.tar.xz"],
+        "debian" => &[DEBIAN_DECLARATION, DEBIAN_ARCHIVE],
         _ => bail!("unknown ordinary fixture format"),
     };
     ensure!(
@@ -679,6 +716,27 @@ fn fixture_inputs(scope: &Scope<'_>, attempt: &Attempt, cell: &BuildCell) -> Res
             .iter()
             .all(|name| attempt.inputs.iter().any(|file| file.name == *name)),
         "missing recipe declaration or source archive"
+    );
+    Ok(())
+}
+
+fn debian_digest_declaration(good: &str, bad: &str, archive_sha256: &str) -> Result<()> {
+    fn archive_pin(declaration: &str) -> Option<(&str, &str, &str)> {
+        let (prefix, entry) = declaration.split_once("\nChecksums-Sha256:\n ")?;
+        let (digest, suffix) = entry.split_once(' ')?;
+        Some((prefix, digest, suffix))
+    }
+
+    let (prefix, digest, suffix) = archive_pin(good).context("missing baseline Debian SHA-256")?;
+    let (bad_prefix, bad_digest, bad_suffix) =
+        archive_pin(bad).context("missing bad-digest Debian SHA-256")?;
+    ensure!(
+        digest == archive_sha256
+            && sha(bad_digest)
+            && bad_digest != digest
+            && prefix == bad_prefix
+            && suffix == bad_suffix,
+        "Debian bad-digest must change only the declared archive SHA-256"
     );
     Ok(())
 }
@@ -745,6 +803,32 @@ fn verify_ordinary(scope: &Scope<'_>, cell: &BuildCell, ids: &mut BTreeSet<Strin
             &seen["ignore-nocheck"] != fail,
             "nonconforming rules did not change"
         );
+        let bad = &seen["bad-digest"];
+        ensure!(
+            fail.iter()
+                .filter(|(name, _)| **name != DEBIAN_DECLARATION)
+                .eq(bad.iter().filter(|(name, _)| **name != DEBIAN_DECLARATION)),
+            "Debian bad-digest changed the source archive or other fixture inputs"
+        );
+        let declaration = |case| {
+            evidence
+                .attempts
+                .iter()
+                .find(|attempt| attempt.case == case)
+                .and_then(|attempt| {
+                    attempt
+                        .inputs
+                        .iter()
+                        .find(|file| file.name == DEBIAN_DECLARATION)
+                })
+                .context("missing Debian source declaration")?
+                .text(&scope.child(case))
+        };
+        debian_digest_declaration(
+            &declaration("enabled-fail")?,
+            &declaration("bad-digest")?,
+            fail[DEBIAN_ARCHIVE],
+        )?;
         debian::verify_configured(&scope.child("debian-configured"), pass, ids)?;
     }
     if cell.format == "alpine" {

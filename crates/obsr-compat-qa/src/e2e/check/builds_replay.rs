@@ -9,6 +9,12 @@ use super::*;
 
 const RECIPE: &str = include_str!("../../../e2e/check/recipes/alpine/APKBUILD");
 const SCRIPT: &str = include_str!("../../../e2e/check/recipes/run-check");
+const ALPINE_BAD_DIGEST: &str = "\
+>>> obsr-check-probe: Checking sha512sums...
+sha512sum: WARNING: 1 computed checksum did NOT match
+run-check: FAILED
+abuild build failed: exit status: 1
+";
 
 fn file(dir: &Path, name: &str, bytes: impl AsRef<[u8]>) -> Result<Value> {
     let bytes = bytes.as_ref();
@@ -189,7 +195,7 @@ fn alpine(root: &Path, cell: &BuildCell) -> Result<Value> {
             format!("Recipe checks: {effective} ({source})\n")
         };
         if marker == "digest" {
-            text.push_str("failed to verify SHA512 checksum for run-check\n");
+            text.push_str(ALPINE_BAD_DIGEST);
         } else if !rejected {
             text.push_str(&format!(
                 "recipe_checks={policy} format=alpine action={action}\n"
@@ -514,6 +520,122 @@ fn yocto(root: &Path, cell: &BuildCell) -> Result<Value> {
     });
     save(&dir, "evidence.json", &evidence)?;
     Ok(evidence)
+}
+
+#[test]
+fn source_integrity_diagnostics_identify_the_format_and_fixture_source() {
+    let debian = cell("debian", "13", "server", "none", "none");
+    for algorithm in ["MD5", "SHA-1", "SHA-256"] {
+        let diagnostic = format!(
+            "worker: verifying Debian artifact {DEBIAN_ARCHIVE}: declared {algorithm} does not match"
+        );
+        assert!(source_digest_failure(&debian, &diagnostic, &[]));
+    }
+    let size = format!(
+        "verifying Debian artifact {DEBIAN_ARCHIVE}: declared size does not match file size"
+    );
+    assert!(!source_digest_failure(&debian, &size, &[]));
+    let wrong_archive = format!(
+        "unpacking {DEBIAN_ARCHIVE}\nverifying Debian artifact other.tar.xz: declared MD5 does not match"
+    );
+    assert!(!source_digest_failure(&debian, &wrong_archive, &[]));
+
+    let rpm = cell("rpm", "42", "server", "none", "none");
+    let server = concat!(
+        "obsr-worker: input preparation failed: ",
+        "source file MD5 differs from the input manifest\n",
+    );
+    assert!(source_digest_failure(&rpm, server, &[]));
+    assert!(!source_digest_failure(
+        &rpm,
+        "obsr-worker: input preparation failed: source file length differs from the input manifest",
+        &[],
+    ));
+    let local = cell("rpm", "42", "local", "none", "none");
+    assert!(source_digest_failure(
+        &local,
+        "builder: source 2 MD5 mismatch",
+        &[],
+    ));
+    let input = EvidenceFile {
+        name: "run-check".into(),
+        bytes: 1,
+        sha256: digest("x"),
+    };
+    assert!(source_digest_failure(
+        &local,
+        "source run-check MD5 mismatch",
+        std::slice::from_ref(&input),
+    ));
+    assert!(!source_digest_failure(
+        &local,
+        "source unrelated.rpm MD5 mismatch",
+        &[input],
+    ));
+    assert!(!source_digest_failure(&local, server, &[]));
+    assert!(!source_digest_failure(
+        &local,
+        "local input size or SHA-256 changed",
+        &[],
+    ));
+
+    let arch = cell("arch", "rolling", "local", "none", "none");
+    let makepkg = "\
+==> Validating source files with sha256sums...
+    obsr-check-probe ... Passed
+    run-check ... FAILED
+==> ERROR: One or more files did not pass the validity check!
+makepkg --nobuild failed: exit status: 1
+";
+    assert!(source_digest_failure(&arch, makepkg, &[]));
+    assert!(!source_digest_failure(
+        &arch,
+        &makepkg
+            .replace("obsr-check-probe ... Passed", "obsr-check-probe ... FAILED")
+            .replace("run-check ... FAILED", "run-check ... Passed"),
+        &[],
+    ));
+    assert!(!source_digest_failure(
+        &arch,
+        "==> ERROR: One or more files did not pass the validity check!\n==> ERROR: run-check failed in build()",
+        &[],
+    ));
+
+    let alpine = cell("alpine", "3.22", "local", "none", "none");
+    assert!(source_digest_failure(&alpine, ALPINE_BAD_DIGEST, &[]));
+    assert!(source_digest_failure(
+        &alpine,
+        "obsr-check-probe: OK\nrun-check: FAILED\nsha512sum: WARNING: 1 of 1 computed checksums did NOT match",
+        &[],
+    ));
+    assert!(!source_digest_failure(
+        &alpine,
+        "sha512sum: run-check: No such file or directory\nrun-check: FAILED open or read",
+        &[],
+    ));
+    assert!(!source_digest_failure(
+        &alpine,
+        "WARNING: run-check checksum mismatch in an unrelated dependency build\nabuild build failed: exit status: 1",
+        &[],
+    ));
+}
+
+#[test]
+fn debian_bad_digest_declaration_preserves_the_archive_entry() -> Result<()> {
+    let actual = digest("the original source archive");
+    let altered = digest("different bytes");
+    let expected = format!(
+        "Format: 3.0 (native)\nChecksums-Sha256:\n {actual} 146 {DEBIAN_ARCHIVE}\nFiles:\n abcd 146 {DEBIAN_ARCHIVE}\n"
+    );
+    let changed = expected.replace(&actual, &altered);
+    debian_digest_declaration(&expected, &changed, &actual)?;
+    assert!(debian_digest_declaration(&expected, &expected, &actual).is_err());
+    assert!(debian_digest_declaration(&expected, &changed.replace("146", "147"), &actual).is_err());
+    assert!(
+        debian_digest_declaration(&expected, &changed.replace("abcd", "a000"), &actual).is_err()
+    );
+    assert!(debian_digest_declaration(&expected, &changed, &altered).is_err());
+    Ok(())
 }
 
 #[test]

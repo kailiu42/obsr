@@ -122,8 +122,8 @@ def copy_inputs(scope, paths, format):
     if format == "debian" and files:
         archive = next(path for path in files if path.name == f"{PROBE}_1.0.tar.xz")
         members = {PROBE, "run-check"}
-        # Stream only the archived fixture members. The bad-digest input
-        # intentionally keeps the original archive followed by trailing bytes.
+        # Stream only the fixture members. The Debian bad-digest case
+        # changes the declaration, not the archive.
         with tarfile.open(archive, mode="r|xz") as tar:
             for member in tar:
                 name = member.name.removeprefix("./").removeprefix(f"{PROBE}-1.0/")

@@ -449,7 +449,7 @@ class Cell:
             cursors = [self.rebuild()]
             self.wait("paused", gate=read)
             pending = self.start_write(scope, enabled)
-            change, cursor = self.write_commit(scope, pending)
+            change, write_cursor = self.write_commit(scope, pending)
             self.release(read)
         elif trigger == "commit_after_snapshot":
             # Start the real write transaction, but do not acquire locks that
@@ -465,37 +465,37 @@ class Cell:
             if outcome["outcome"] == "blocked":
                 lock = self.lock_observation(outcome)
                 self.release(read)
-                change, cursor = self.write_commit(scope, pending)
+                change, write_cursor = self.write_commit(scope, pending)
             else:
                 require(outcome["outcome"] == "committed", "unrecognized write outcome")
-                change, cursor = self.write_commit(scope, pending)
+                change, write_cursor = self.write_commit(scope, pending)
                 self.release(read)
         else:
             # Park target evaluation, not the consumer transaction: both input
             # notifications must be able to reach the scheduler before enqueue.
             mixed = self.arm("evaluation_before_mixed_inputs") if trigger == "mixed" else None
             pending = self.start_write(scope, enabled)
-            change, cursor = self.write_commit(scope, pending)
+            change, write_cursor = self.write_commit(scope, pending)
             if mixed is None:
-                write = self.write_barriers(change, cursor, enabled)
+                write = self.write_barriers(change, write_cursor, enabled)
             cursors = []
             for role in ("source", "dependency"):
                 if trigger in (role, "mixed"):
-                    event = self.mutate("change_input", role=role)["cursor"]
-                    cursors.append(event)
-                    self.wait("input_installed", role=role, cursor=event)
+                    input_cursor = self.mutate("change_input", role=role)["cursor"]
+                    cursors.append(input_cursor)
+                    self.wait("input_installed", role=role, cursor=input_cursor)
             if trigger == "manual":
                 cursors.append(self.rebuild())
             if mixed is not None:
-                for cursor in cursors:
-                    self.wait("event_consumed", cursor=cursor)
+                for input_cursor in cursors:
+                    self.wait("event_consumed", cursor=input_cursor)
                 self.release(mixed)
         enqueue = self.wait("enqueue_committed", cursors=cursors)
         job = enqueue["job_id"]
         row = self.project_row(self.job_row(job))
         events = [self.event(c) for c in cursors]
         if trigger in ("mixed", "commit_before_snapshot", "commit_after_snapshot"):
-            write = self.write_barriers(change, cursor, enabled)
+            write = self.write_barriers(change, write_cursor, enabled)
         inputs_after = self.inputs()
         hold = self.arm("execution_after_start", job_id=job)
         self.mutate("allow_dispatch")
