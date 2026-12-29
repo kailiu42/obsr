@@ -206,7 +206,10 @@ function Targets({
   project: string;
   sessionKey: string;
 }) {
-  const { canWrite } = useCompositionPermissions(project, sessionKey);
+  const { canWrite, mayEdit, refreshPermissions } = useCompositionPermissions(
+    project,
+    sessionKey,
+  );
   const { requests, mutation, submitting } = usePlanRequests(
     project,
     sessionKey,
@@ -260,7 +263,14 @@ function Targets({
       ) : !query.isFetchedAfterMount || !query.data ? (
         <p role="status">Loading build targets…</p>
       ) : !query.data.length ? (
-        <p>No Yocto build targets are configured.</p>
+        <>
+          <p>No Yocto build targets are configured.</p>
+          <CompositionCheckEditor
+            project={project}
+            mayEdit={mayEdit}
+            refreshPermissions={refreshPermissions}
+          />
+        </>
       ) : (
         <>
           {canWrite && (

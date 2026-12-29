@@ -264,6 +264,7 @@ test("clears departed Check rules through the composition, not the Layer", async
   page,
 }) => {
   await mockYoctoBuild(page);
+  await page.route(plansApi, (route) => route.fulfill({ json: [] }));
   await page.route(`${projectApi}/flag-baseline`, (route) =>
     route.fulfill({ json: { version: "project-v1", targets: [] } }),
   );
@@ -272,6 +273,7 @@ test("clears departed Check rules through the composition, not the Layer", async
     flags: [{ kind: "check", state: "disable" }],
   };
   const writes: string[] = [];
+  let mapped = false;
   page.on("request", (request) => {
     if (request.method() === "PUT")
       writes.push(new URL(request.url()).pathname);
@@ -285,16 +287,21 @@ test("clears departed Check rules through the composition, not the Layer", async
       expect(headers["x-csrf-token"]).toBe(authenticated.csrf_token);
       expect(request.postDataJSON()).toEqual({ flags: [] });
       rules = { flags: [] };
+    } else if (!rules.flags.length && !mapped) {
+      return route.fulfill({ status: 404 });
     }
     return route.fulfill({
       json: rules,
       headers: {
         ETag: rules.flags.length ? '"check-v1"' : '"check-v2"',
-        "X-OBSR-Check-Unmatched": "true",
+        ...(rules.flags.length ? { "X-OBSR-Check-Unmatched": "true" } : {}),
       },
     });
   });
-  await page.goto(targetPath);
+  await page.goto(chooser);
+  await expect(
+    page.getByText("No Yocto build targets are configured."),
+  ).toBeVisible();
   await page
     .getByRole("textbox", { name: "Logical mother package name" })
     .fill("departed-recipe");
@@ -310,6 +317,20 @@ test("clears departed Check rules through the composition, not the Layer", async
   await check.selectOption("inherit");
   await page.getByRole("button", { name: "Save flags" }).click();
   await expect(page.getByText("Flags saved")).toBeVisible();
+  await expect(
+    page.getByText("No saved Check rules remain for this name."),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit flags" })).toHaveCount(0);
+  await expect(check).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Check package availability" })
+    .click();
+  const retry = page.getByRole("button", { name: "Retry loading flags" });
+  await expect(retry).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit flags" })).toHaveCount(0);
+  mapped = true;
+  await retry.click();
+  await expect(page.getByRole("button", { name: "Edit flags" })).toBeVisible();
   expect(writes).toEqual([checkPath]);
 });
 

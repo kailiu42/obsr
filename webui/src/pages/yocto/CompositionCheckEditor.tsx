@@ -82,6 +82,8 @@ function PackageCheckRules({
     refetchOnMount: "always",
   });
   const save = useReplaceCompositionCheck(project, packageName);
+  const clearedUnmatched =
+    source.data?.body.unmatched && source.data.body.flags.length === 0;
   const inherited =
     baseline.isFetchedAfterMount && !baseline.isError
       ? baseline.data
@@ -123,7 +125,7 @@ function PackageCheckRules({
           isPending: !source.isFetchedAfterMount || source.isPending,
         }}
         save={save}
-        mayEdit={mayEdit && Boolean(inherited?.version)}
+        mayEdit={mayEdit && Boolean(inherited?.version) && !clearedUnmatched}
         baselineVersion={inherited?.version || undefined}
         refreshBaseline={async () => {
           const latest = await baseline.refetch();
@@ -137,12 +139,28 @@ function PackageCheckRules({
           const unmatched = body.unmatched || source.data?.body.unmatched;
           return (
             <>
-              {unmatched && (
-                <p className="tw:max-w-prose tw:text-sm tw:text-muted-foreground">
-                  This name no longer maps to a unique package in the
-                  composition. You can remove saved rules, but cannot add or
-                  change overrides.
-                </p>
+              {clearedUnmatched ? (
+                <div className="core-toolbar">
+                  <p role="status">
+                    No saved Check rules remain for this name.
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={source.isFetching}
+                    onClick={() => void source.refetch()}
+                  >
+                    Check package availability
+                  </Button>
+                </div>
+              ) : (
+                unmatched && (
+                  <p className="tw:max-w-prose tw:text-sm tw:text-muted-foreground">
+                    This name no longer maps to a unique package in the
+                    composition. You can remove saved rules, but cannot add or
+                    change overrides.
+                  </p>
+                )
               )}
               <FlagTables
                 mode="check"
