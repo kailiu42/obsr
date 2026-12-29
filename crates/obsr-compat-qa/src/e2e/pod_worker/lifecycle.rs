@@ -95,11 +95,7 @@ impl Workload {
             .send()
             .await?
             .error_for_status()?;
-        if config(run)?.mode == "kata" {
-            run.require_pod_vm(&[&self.project]).await
-        } else {
-            run.allow_containers(&[&self.project]).await
-        }
+        run.require_pod_policy(&[&self.project]).await
     }
 
     async fn submit(&self, run: &Run, case: &str) -> Result<()> {

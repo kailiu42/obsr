@@ -267,7 +267,7 @@ impl Run {
         self.project_meta("prjconf", BASE, "alpine/prjconf").await?;
         self.project_meta("prj", PROJECT, "alpine/project.xml")
             .await?;
-        self.allow_containers(&[PROJECT]).await
+        self.require_pod_policy(&[PROJECT]).await
     }
 
     async fn verify_alpine_seed(&self, staging: &Path, packages: &[Package<'_>]) -> Result<()> {

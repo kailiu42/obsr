@@ -37,7 +37,7 @@ pub(in crate::e2e) async fn step(run: &mut Run, id: &str) -> Result<()> {
             run.base_project().await?;
             run.project_meta("prj", HELLO_PROJECT, "meta/hello.xml")
                 .await?;
-            run.allow_containers(&[HELLO_PROJECT]).await?;
+            run.require_pod_policy(&[HELLO_PROJECT]).await?;
             run.hello_package().await?;
             run.signkey().await?;
             run.base_upload().await?;
