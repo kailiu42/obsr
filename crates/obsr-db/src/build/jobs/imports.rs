@@ -77,11 +77,12 @@ pub enum ImportOwnership {
 /// Importer's decision for a bounded committed result.
 #[derive(Debug, Clone, Copy)]
 pub enum PrivateImport<'a> {
-    /// Apply the actual committed outcome. Only a success can attach a new candidate.
+    /// Apply the actual committed outcome. Failed results cannot attach a candidate.
     Result {
         /// Run and stable base used to prepare the result.
         expected: Guard,
-        /// View containing the validated artifacts and metadata of a successful build.
+        /// Required for `Succeeded`; optional for `Unchanged` to update metadata
+        /// and logs without replacing the last successful artifact receipt.
         candidate: Option<ViewRevision>,
         /// Complete final index files, after signing, excluding log and metadata.
         /// Only a successful build may supply files.
@@ -320,9 +321,12 @@ async fn finish_private(
             candidate,
             files,
         } => {
-            if (outcome == "succeeded") != candidate.is_some()
-                || (candidate.is_none() && !files.is_empty())
-            {
+            let valid = match outcome {
+                "succeeded" => candidate.is_some(),
+                "unchanged" => files.is_empty(),
+                _ => candidate.is_none() && files.is_empty(),
+            };
+            if !valid {
                 return Err(SccError::InvalidInput);
             }
             (expected, candidate, files, None)
@@ -333,7 +337,7 @@ async fn finish_private(
     let succeeded = reason.is_none() && matches!(outcome, "succeeded" | "unchanged");
     let version =
         ledger::apply_outcome(tx, target, run, id, succeeded, Some((expected, candidate))).await?;
-    if let Some(candidate) = candidate {
+    if let Some(candidate) = candidate.filter(|_| outcome == "succeeded") {
         promotion::record_receipt(tx, run, (id, attempt), candidate, files).await?;
     } else if succeeded {
         sqlx::query("UPDATE scc_slot SET promotion_no_files = true WHERE job_id = $1")

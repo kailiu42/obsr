@@ -412,6 +412,7 @@ pub async fn finish_sweep(pool: &PgPool, id: SweepPermitId) -> Result<bool, SccE
 /// Commits a prepare pin before the caller writes or reuses volume objects.
 /// One pending prepare prevents any sweep admission, even during assembly of
 /// the referenced object. Check that reused objects still exist after pinning.
+/// Use [`register_prepare`] if the pin ID must be journaled before commit.
 ///
 /// # Errors
 ///
@@ -425,9 +426,30 @@ pub async fn begin_prepare(
     ))
 }
 
-/// Releases the prepare in the same transaction that binds its durable roots.
-/// An abandoned prepare may be released only after reconciling its work and
-/// ensuring that no writer is still using it.
+/// Inserts a prepare pin and returns its ID without committing.
+///
+/// Record the returned ID and the operation owner in the local journal and
+/// fsync it before committing `tx`. Do not access shared objects until the
+/// commit is known to have succeeded. After commit, check that any reused
+/// objects still exist. Bind the durable roots and call [`release_prepare`]
+/// in the same business transaction.
+///
+/// # Errors
+///
+/// Rejects invalid references and propagates admission or database failures.
+pub async fn register_prepare(
+    tx: &mut PgTransaction<'_>,
+    artifact: &ArtifactRef,
+) -> Result<PreparePinId, SccError> {
+    Ok(PreparePinId(insert_pin(tx, artifact, true).await?))
+}
+
+/// Releases the exact prepare pin in the same transaction that binds its
+/// durable roots. Returns `false` if that pin is absent, so release is idempotent.
+///
+/// In recovery, release an abandoned pin only after the original writer has
+/// stopped and the prepare and business transaction outcomes have been
+/// reconciled with the operation journal.
 ///
 /// # Errors
 ///

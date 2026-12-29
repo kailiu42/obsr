@@ -165,6 +165,28 @@ async fn private_imports_are_atomic_and_do_not_publish_after_epoch_rollover() ->
             .await,
         Err(SccError::InvalidInput)
     ));
+    for (index, candidate, files) in [
+        (0, None, &[][..]),
+        (1, Some(candidate), &files[..]),
+        (1, None, &files[..]),
+        (2, Some(candidate), &[][..]),
+    ] {
+        assert!(matches!(
+            PgBuildJobs
+                .settle_private_import(
+                    &mut tx,
+                    &keys[index],
+                    leases[index],
+                    PrivateImport::Result {
+                        expected: guard(run, None),
+                        candidate,
+                        files,
+                    },
+                )
+                .await,
+            Err(SccError::InvalidInput)
+        ));
+    }
     let result = PrivateImport::Result {
         expected: guard(run, None),
         candidate: Some(candidate),
@@ -349,12 +371,17 @@ async fn only_the_exact_committed_attempt_can_retire_a_stale_import() -> TestRes
         .await?
         .lease;
     tx.commit().await?;
-    commit(&fixture, lease, &BuildOutcome::Succeeded, &[]).await?;
+    commit(&fixture, lease, &BuildOutcome::Unchanged, &[]).await?;
     let shard = shard(&fixture).await?;
     let key = ImportKey {
         job: lease.job,
         target: fixture.target.clone(),
         shard,
+    };
+    let metadata = PrivateImport::Result {
+        expected: guard(run, None),
+        candidate: Some(fixture.candidate(None, "manifests/late-unchanged").await?),
+        files: &[],
     };
 
     let mut tx = fixture.begin().await?;
@@ -407,19 +434,19 @@ async fn only_the_exact_committed_attempt_can_retire_a_stale_import() -> TestRes
         assert!(PgBuildJobs.claim_import(&mut tx, &wrong).await?.is_none());
         assert_eq!(
             PgBuildJobs
-                .settle_private_import(&mut tx, &wrong, wrong_lease, PrivateImport::Stale)
+                .settle_private_import(&mut tx, &wrong, wrong_lease, metadata)
                 .await?,
             CompletionStatus::Stale
         );
     }
     assert_eq!(
         PgBuildJobs
-            .settle_private_import(&mut tx, &key, old_lease, PrivateImport::Stale)
+            .settle_private_import(&mut tx, &key, old_lease, metadata)
             .await?,
         CompletionStatus::Stale
     );
     tx.commit().await?;
-    assert_job(&fixture, job, ("finished", Some("succeeded"), None, None)).await?;
+    assert_job(&fixture, job, ("finished", Some("unchanged"), None, None)).await?;
     assert_eq!(
         late_audit_count(&fixture, lease).await?,
         0,
@@ -439,7 +466,7 @@ async fn only_the_exact_committed_attempt_can_retire_a_stale_import() -> TestRes
     for _ in 0..2 {
         assert_eq!(
             PgBuildJobs
-                .settle_private_import(&mut tx, &key, lease, PrivateImport::Stale)
+                .settle_private_import(&mut tx, &key, lease, metadata)
                 .await?,
             CompletionStatus::Stale
         );
