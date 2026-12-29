@@ -226,6 +226,15 @@ impl Controller {
         self.native_quarantined.load(Ordering::Acquire)
     }
 
+    pub(crate) fn recipe_check_profile(&self) -> Option<(&str, &str, &str)> {
+        let native = self
+            .cfg
+            .native
+            .as_ref()
+            .filter(|_| !self.native_quarantined())?;
+        Some((&native.runtime, &native.profile_digest, &self.cfg.image))
+    }
+
     fn quarantine_native(
         &self,
         job: &Job,

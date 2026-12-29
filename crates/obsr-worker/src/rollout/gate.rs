@@ -948,6 +948,10 @@ mod tests {
                 Ok(route)
             })
         };
+        let check_route = rollout
+            .check_route(&assign)
+            .context("matched check route")?;
+        assert!(!rollout.check_route_available(&check_route)?);
         assert_eq!(admit(assign.clone())?, Route::Legacy);
         let generation = store::transact(&state_dir, |state| {
             state.compare("test")?;
@@ -999,12 +1003,14 @@ mod tests {
             Ok(state.read("test").evidence.is_none())
         })?);
         assert_eq!(admit(assign.clone())?, Route::Native);
+        assert!(rollout.check_route_available(&check_route)?);
         let unmatched = AssignJob {
             grant: None,
             ..assign.clone()
         };
         assert_eq!(admit(unmatched.clone())?, Route::Legacy);
         rollout.stop()?;
+        assert!(!rollout.check_route_available(&check_route)?);
         assert_eq!(
             rollout.admit(assign.clone(), |_, route, _, _| Ok(route))?,
             Route::Stopped
@@ -1018,6 +1024,7 @@ mod tests {
             state.resume();
             state.compare("test")
         })?;
+        assert!(!rollout.check_route_available(&check_route)?);
         assert!(matches!(admit(assign)?, Route::Compare(_)));
         Ok(())
     }

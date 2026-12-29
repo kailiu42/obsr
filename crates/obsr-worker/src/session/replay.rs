@@ -309,6 +309,7 @@ impl Port {
             revision: 1,
             advertised_pesign: false,
             advertised_yocto: false,
+            recipe_checks: None,
             persistence: None,
             yocto: None,
         }
@@ -347,6 +348,7 @@ fn assignment(job_id: u64) -> AssignJob {
             .expect("Unix wall clock")
             .as_secs(),
         capability_token: "obsrcap.lifecycle".into(),
+        buildinfo: b"<buildinfo/>".to_vec(),
         ..Default::default()
     }
 }

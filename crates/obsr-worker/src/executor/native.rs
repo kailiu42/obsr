@@ -377,6 +377,15 @@ fn build(
         group_path,
         request,
         |objects, spec| {
+            if attempt.info.check == Some(false) {
+                ensure!(
+                    crate::recipe_checks::accepted(runtime)
+                        && runtime
+                            .resources
+                            .check_native_launch(&attempt.info, attempt.grant.as_ref())?,
+                    crate::recipe_checks::NATIVE_REQUIRED
+                );
+            }
             let selected = boot::select(
                 fixed,
                 policy,

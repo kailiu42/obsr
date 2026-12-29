@@ -100,6 +100,7 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
     info.arch = Some("x86_64".parse()?);
     info.file = Some(recipe_name.into());
     info.config = Some(config.into());
+    info.check = Some(false);
     info.release = Some(String::new());
     info.vcs = Some(String::new());
     let listing = format!("{recipe_md5}  {recipe_name}\n{empty_md5}  empty\n");
@@ -156,6 +157,10 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
     assert_eq!(validated.budget().jobs, 2);
     assert!(validated.bootstrap().runscripts.is_empty());
     let spec = validated.spec();
+    assert_eq!(
+        spec.checks.as_ref().and_then(|policy| policy.recipe_checks),
+        Some(false)
+    );
     let Some(v1::build_spec::Identity::Server(identity)) = &spec.identity else {
         anyhow::bail!("expected server identity");
     };

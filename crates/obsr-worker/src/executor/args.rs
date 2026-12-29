@@ -30,6 +30,10 @@ pub(crate) fn validate<'a>(
     pesign_admitted: bool,
     execution: Execution,
 ) -> Result<BuildPlan<'a>> {
+    ensure!(
+        info.check != Some(false) || execution == Execution::NativeKvm,
+        crate::recipe_checks::NATIVE_REQUIRED
+    );
     validate_assignment(
         &cfg.worker.hostarch,
         info,

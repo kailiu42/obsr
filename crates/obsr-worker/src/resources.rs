@@ -300,6 +300,31 @@ impl Resources {
             .map_or(Ok(false), Rollout::native_active)
     }
 
+    pub(crate) fn check_route(&self, assign: &AssignJob) -> Option<crate::rollout::CheckRoute> {
+        self.rollout.as_ref()?.check_route(assign)
+    }
+
+    pub(crate) fn check_route_available(&self, route: &crate::rollout::CheckRoute) -> bool {
+        self.rollout.as_ref().is_some_and(|rollout| {
+            rollout
+                .check_route_available(route)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot confirm recipe check route");
+                    false
+                })
+        })
+    }
+
+    pub(crate) fn check_native_launch(
+        &self,
+        info: &obsr_model::xml::BuildInfo,
+        grant: Option<&ResourceGrant>,
+    ) -> Result<bool> {
+        self.rollout
+            .as_ref()
+            .map_or(Ok(false), |rollout| rollout.check_launch(info, grant))
+    }
+
     pub(crate) fn stop_rollout(&self) -> Result<()> {
         self.rollout.as_ref().map_or(Ok(()), Rollout::stop)
     }

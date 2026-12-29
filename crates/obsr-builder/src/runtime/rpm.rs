@@ -115,7 +115,13 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
         return Err(error.context("prepare RPM recipe"));
     }
     let mut build = chroot(context.root, RPMBUILD, true);
-    recipe::rpmbuild_argv(&mut build, wire, spec.budget().jobs, &inside_recipe);
+    let suppress_checks =
+        recipe::rpmbuild_argv(&mut build, wire, spec.budget().jobs, &inside_recipe);
+    context.log(if suppress_checks {
+        b"recipe_checks=disabled format=rpm action=--nocheck\n"
+    } else {
+        b"recipe_checks=enabled format=rpm action=tool-decides\n"
+    })?;
     let (status, stderr) = context.capture_stderr(&mut build)?;
     if !status.success() {
         if launcher_failure(status) {

@@ -21,7 +21,7 @@ use obsr_proto::worker::v1::{JobOutcome, ResolveInputsResponse, ResourceTelemetr
 
 use crate::{
     executor::{
-        BuildResult, args, meta,
+        BuildResult, args,
         result_metadata::{BUILDENV, BuildClock, Metadata, ObsStatistics, STATISTICS},
     },
     inputs,
@@ -121,20 +121,12 @@ fn storage_result(phase: &str, result: Result<(), storage::PhaseError>) {
     }
 }
 
-fn parse_buildinfo(bytes: &[u8]) -> Result<BuildInfo> {
+pub(crate) fn parse_buildinfo(bytes: &[u8]) -> Result<BuildInfo> {
     xml::from_str(std::str::from_utf8(bytes)?).context("invalid buildinfo XML")
 }
 
 fn local_arch() -> Result<String> {
     Ok(rustix::system::uname().machine().to_str()?.to_owned())
-}
-
-/// Renders trusted OBS dependency metadata for controller publication.
-///
-/// # Errors
-/// Returns an error for invalid buildinfo or dependency checksums.
-pub fn render_meta(buildinfo: &[u8]) -> Result<String> {
-    meta::render(&parse_buildinfo(buildinfo)?)
 }
 
 /// Controller-known context for generated OBS result metadata.

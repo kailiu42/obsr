@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+pkgname=obsr-recipe-check
+pkgver=1
+pkgrel=1
+pkgdesc='Exercise the native Arch check phase'
+arch=(any)
+license=(MIT)
+
+check() {
+    echo obsr-arch-recipe-check-ran
+    return @CHECK_STATUS@
+}
+
+package() {
+    install -dm755 "$pkgdir/usr/share"
+    echo 'Arch recipe check fixture' > "$pkgdir/usr/share/$pkgname"
+}
