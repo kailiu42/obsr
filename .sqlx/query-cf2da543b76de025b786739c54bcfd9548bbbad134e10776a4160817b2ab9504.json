@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, attempt, arch, repository_id,\n                  resource_floor AS \"resource_floor: Json<ResourceVector>\", retry_jobs_cap,\n                  (task_spec #>> '{execution,domain_chain,0}')::bigint AS domain_id,\n                  CASE WHEN badhosts <> '{}'::jsonb\n                       THEN active_badhost_generations(badhosts, badhost_generations) END\n                      AS \"active_badhosts: Json<BTreeMap<String, i64>>\"\n           FROM build_jobs\n           WHERE id > $1 AND kind = 'yocto_build' AND state = 'scheduled' AND attempt < max_attempts\n           ORDER BY id LIMIT $2",
+  "query": "SELECT id, attempt, arch, repository_id, package_name, buildinfo, recipe_type,\n                resource_floor AS \"resource_floor: Json<ResourceVector>\", retry_jobs_cap,\n                CASE WHEN badhosts <> '{}'::jsonb\n                     THEN active_badhost_generations(badhosts, badhost_generations) END\n                    AS \"active_badhosts: Json<BTreeMap<String, i64>>\"\n         FROM build_jobs\n         WHERE id > $1 AND kind = 'package' AND state = 'scheduled' AND attempt < max_attempts\n         ORDER BY id LIMIT $2",
   "describe": {
     "columns": [
       {
@@ -49,6 +49,39 @@
       },
       {
         "ordinal": 4,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "buildinfo",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "buildinfo"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "recipe_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "recipe_type"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "resource_floor: Json<ResourceVector>",
         "type_info": "Jsonb",
         "origin": {
@@ -59,7 +92,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 8,
         "name": "retry_jobs_cap",
         "type_info": "Int4",
         "origin": {
@@ -70,13 +103,7 @@
         }
       },
       {
-        "ordinal": 6,
-        "name": "domain_id",
-        "type_info": "Int8",
-        "origin": "Expression"
-      },
-      {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "active_badhosts: Json<BTreeMap<String, i64>>",
         "type_info": "Jsonb",
         "origin": "Expression"
@@ -93,11 +120,13 @@
       false,
       false,
       false,
+      false,
       true,
       true,
-      null,
+      true,
+      true,
       null
     ]
   },
-  "hash": "de7653282e9207c4daff54d0894982988c4a940b15ce8499765145db92878f2c"
+  "hash": "cf2da543b76de025b786739c54bcfd9548bbbad134e10776a4160817b2ab9504"
 }

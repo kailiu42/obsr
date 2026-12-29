@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use obsr_db::advisory;
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CancelOutcome, JobAttempt,
-    MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, YoctoClaim, YoctoCommit,
-    YoctoDomainCaps, kill_building_job, yocto_control_jobs,
+    BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CancelOutcome, CheckFormat,
+    FrozenCheck, JobAttempt, MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs,
+    YoctoClaim, YoctoCommit, YoctoDomainCaps, kill_building_job, yocto_control_jobs,
 };
 use obsr_db::build::reservations::{self, ReservationRequest};
 use obsr_db::build::workers::PgWorkers;
-use obsr_db::build::{BuildError, SchedulerEpoch, Target};
+use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
+use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::lease::Claim;
 use obsr_db::testing::{TestDb, expire_build_job_lease, yocto_execution};
 use obsr_db::yocto::results::{YoctoWaveJob, enqueue_precise_wave};
@@ -26,6 +27,7 @@ use obsr_model::types::{
 use obsr_model::yocto::{
     YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef, YoctoSchemaVersion,
 };
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::types::Json;
 use time::OffsetDateTime;
@@ -452,6 +454,214 @@ async fn precise_wave_preserves_each_jobs_frozen_payload_through_claim() {
 }
 
 #[tokio::test]
+async fn frozen_check_projection_preserves_legacy_empty_and_disabled_payloads_on_retry() {
+    let f = Fixture::new().await;
+    let (leader, fence) = f.reaper().await;
+    let selector = selector(ARCH);
+    let cases = [
+        (f.primary, None, FrozenCheck::Enabled),
+        (f.fallback, Some(json!([])), FrozenCheck::Enabled),
+        (
+            f.fallback,
+            Some(json!(["alpha:variant", "beta"])),
+            FrozenCheck::Disabled(CheckFormat::Yocto),
+        ),
+    ];
+
+    for (slot, (domain, units, expected)) in (1..).zip(cases) {
+        let id = f.schedule(ARCH, slot, domain, 0, 0.0).await;
+        f.set_task_field(id, &["check_disabled_units"], units).await;
+        let frozen: Json<Value> =
+            sqlx::query_scalar("SELECT task_spec FROM build_jobs WHERE id = $1")
+                .bind(id.get())
+                .fetch_one(f.pool())
+                .await
+                .unwrap();
+
+        let mut waiting = None;
+        f.queue
+            .refresh_yocto_wait_reasons(&fence, None, 10, &caps(), |job| {
+                assert_eq!(job.domain.as_ref().map(|domain| domain.id), Some(domain));
+                waiting = Some((job.id, job.check));
+                None
+            })
+            .await
+            .unwrap();
+        assert_eq!(waiting, Some((id, expected)));
+
+        for attempt in 1..=2 {
+            let lease = f
+                .queue
+                .claim_yocto_priced(
+                    &selector,
+                    LEASE,
+                    WORKER,
+                    &mut MatchCursor::default(),
+                    &caps(),
+                    |page| {
+                        let entry = &page[0];
+                        assert_eq!(entry.candidate.id, id);
+                        assert_eq!(entry.candidate.check, expected);
+                        assert_eq!(entry.domain.as_ref().map(|domain| domain.id), Some(domain));
+                        Some((id, grant()))
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("lease a valid frozen task spec")
+                .item
+                .lease;
+            assert_eq!(lease.job.attempt, Attempt::new(attempt));
+            if attempt == 1 {
+                assert!(expire_build_job_lease(f.pool(), id).await.unwrap());
+                assert_eq!(f.queue.requeue_expired(&fence, 1).await.unwrap(), 1);
+            }
+            let unchanged: bool =
+                sqlx::query_scalar("SELECT task_spec = $2 FROM build_jobs WHERE id = $1")
+                    .bind(id.get())
+                    .bind(&frozen)
+                    .fetch_one(f.pool())
+                    .await
+                    .unwrap();
+            assert!(unchanged, "attempt {attempt} rewrote the frozen task spec");
+        }
+    }
+    drop(leader);
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn invalid_frozen_checks_are_diagnosable_but_never_priced() {
+    let f = Fixture::new().await;
+    let malformed = [
+        (&["check_disabled_units"][..], Some(json!("alpha"))),
+        (&["check_disabled_units"], Some(json!(null))),
+        (&["check_disabled_units"], Some(json!([3]))),
+        (&["check_disabled_units"], Some(json!(["bad/unit"]))),
+        (&["check_disabled_units"], Some(json!(["alpha", "alpha"]))),
+        (&["check_disabled_units"], Some(json!(["beta", "alpha"]))),
+        (&["execution", "domain_chain"], Some(json!([]))),
+        (&["execution", "domain_chain"], Some(json!([0]))),
+        (&["execution", "domain_chain"], Some(json!(["not an ID"]))),
+        (&["execution"], None),
+        (&["version"], None),
+        (&["version"], Some(json!(2))),
+    ];
+    let mut expected = Vec::new();
+    for (slot, (path, value)) in (1..).zip(malformed) {
+        let id = f.schedule(ARCH, slot, f.primary, 0, 10.0).await;
+        f.set_task_field(id, path, value).await;
+        expected.push((id, FrozenCheck::Invalid));
+    }
+    let removed = f.schedule(ARCH, 100, f.fallback, 0, 0.0).await;
+    sqlx::query("DELETE FROM yocto_domains WHERE id = $1")
+        .bind(f.fallback)
+        .execute(f.pool())
+        .await
+        .expect("remove an unreferenced domain after freezing its ID");
+    expected.push((removed, FrozenCheck::Enabled));
+
+    let (leader, fence) = f.reaper().await;
+    let mut waiting = Vec::new();
+    f.queue
+        .refresh_yocto_wait_reasons(&fence, None, 32, &caps(), |job| {
+            waiting.push((job.id, job.check));
+            if job.id == removed {
+                assert!(job.domain.is_none());
+                assert!(!job.domain_full);
+            }
+            None
+        })
+        .await
+        .expect("diagnose corrupt persisted jobs without aborting the page");
+    assert_eq!(waiting, expected);
+
+    let mut priced = Vec::new();
+    let claim = f
+        .queue
+        .claim_yocto_priced(
+            &selector(ARCH),
+            LEASE,
+            WORKER,
+            &mut MatchCursor::default(),
+            &caps(),
+            |page| {
+                for entry in page {
+                    priced.push((entry.candidate.id, entry.candidate.check));
+                    assert!(entry.domain.is_none());
+                }
+                Some((removed, grant()))
+            },
+        )
+        .await
+        .expect("reject the attempt to select the removed domain");
+    assert_eq!(priced, [(removed, FrozenCheck::Enabled)]);
+    assert!(claim.is_none());
+    drop(leader);
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn rejected_high_score_yocto_rows_do_not_charge_or_block_later_pages() {
+    let f = Fixture::new().await;
+    let invalid = f.schedule(ARCH, 1, f.primary, 0, 10.0).await;
+    f.set_task_field(invalid, &["check_disabled_units"], Some(json!([false])))
+        .await;
+    // Fill a raw scan budget (4096), plus another whole rejected page (64).
+    sqlx::query(
+        "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id, job_name,
+                                 srcmd5, versrel, bcnt, epoch, kind, task_spec, dispatch_score)
+         SELECT repository_id, arch, '_yocto_build:rejected-' || n, repo_shard_id, job_name,
+                srcmd5, versrel, bcnt, epoch, kind, task_spec, dispatch_score
+         FROM build_jobs CROSS JOIN generate_series(1, 4159) AS rejected(n)
+         WHERE id = $1",
+    )
+    .bind(invalid.get())
+    .execute(f.pool())
+    .await
+    .expect("seed higher-scored jobs with corrupt task specs");
+    let eligible = f.schedule(ARCH, 2, f.primary, 0, 0.0).await;
+    let selector = selector(ARCH);
+    let mut cursor = MatchCursor::default();
+    assert!(
+        f.queue
+            .claim_yocto_priced(&selector, LEASE, WORKER, &mut cursor, &caps(), |_| {
+                panic!("a raw scan full of invalid rows must not ask for a grant")
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let claim = f
+        .queue
+        .claim_yocto_priced(&selector, LEASE, WORKER, &mut cursor, &caps(), |page| {
+            let [entry] = page else {
+                panic!("only the lower-scored valid job may be priced");
+            };
+            assert_eq!(entry.candidate.id, eligible);
+            Some((eligible, grant()))
+        })
+        .await
+        .unwrap()
+        .expect("resume past the scan budget and skip another rejected page");
+    assert_eq!(claim.item.lease.job.id, eligible);
+    let charged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM build_jobs
+         WHERE dispatch_score > 0
+           AND (state <> 'scheduled' OR attempt <> 0 OR lease_id IS NOT NULL
+                OR resource_grant IS NOT NULL)",
+    )
+    .fetch_one(f.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        charged, 0,
+        "rejected jobs must remain unleased and uncharged"
+    );
+    f.db.close().await;
+}
+
+#[tokio::test]
 async fn assignment_checks_routes_membership_and_the_exact_live_lease() {
     let f = Fixture::new().await;
     let first = f.schedule(ARCH, 1, f.primary, 0, -1.0).await;
@@ -670,7 +880,20 @@ async fn legacy_rows_never_get_leases_and_unassignable_failure_is_fenced() {
         PgBuildJobs.yocto_assignment_preflight(&mut tx, job).await,
         Err(BuildError::InvalidInput),
     ));
-    assert!(f.first_claim(ARCH).await.is_none());
+    assert!(
+        f.queue
+            .claim_yocto_priced(
+                &selector(ARCH),
+                LEASE,
+                WORKER,
+                &mut MatchCursor::default(),
+                &caps(),
+                |_| panic!("a job without execution context must not be priced"),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     let epoch = f.epoch(ARCH);
     let wrong = JobAttempt {
         attempt: Attempt::new(1),
@@ -812,6 +1035,32 @@ impl Fixture {
 
     fn pool(&self) -> &PgPool {
         self.db.db().pool()
+    }
+
+    async fn reaper(&self) -> (Leadership, ReaperEpoch) {
+        let leader = LeaderElector::new(self.db.db())
+            .acquire(ReaperEpoch::ELECTION_NAME, "yocto-frozen-check-test")
+            .await
+            .expect("elect reaper")
+            .expect("become reaper");
+        let fence = ReaperEpoch {
+            epoch: leader.epoch(),
+        };
+        (leader, fence)
+    }
+
+    async fn set_task_field(&self, id: JobId, path: &[&str], value: Option<Value>) {
+        sqlx::query(
+            "UPDATE build_jobs SET task_spec = CASE WHEN $3::jsonb IS NULL
+                 THEN task_spec #- $2::text[] ELSE jsonb_set(task_spec, $2, $3) END
+             WHERE id = $1",
+        )
+        .bind(id.get())
+        .bind(path)
+        .bind(value.map(Json))
+        .execute(self.pool())
+        .await
+        .expect("simulate a task spec persisted by an older or faulty scheduler");
     }
 
     fn target(&self, arch: &str) -> Target {

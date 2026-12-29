@@ -7,7 +7,9 @@ use sqlx::PgTransaction;
 use sqlx::types::Json;
 
 use super::super::scheduling::WaitDiagnostic;
-use super::{BuildError, PgBuildJobQueue, ReaperEpoch, job_write, policies, pool};
+use super::{
+    BuildError, FrozenCheck, PgBuildJobQueue, ReaperEpoch, check, job_write, policies, pool,
+};
 
 /// A scheduled job and the effective policy a worker must satisfy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,8 @@ pub struct WaitingJob {
     pub repository_id: i64,
     /// Source package, with its flavor if applicable.
     pub package_name: MultibuildName,
+    /// Check setting from the frozen buildinfo, including invalid payloads.
+    pub check: FrozenCheck,
     /// Bounds from resource failures of this job, if any.
     pub resource_floor: Option<ResourceVector>,
     /// Parallelism ceiling on the next retry, if any.
@@ -67,7 +71,7 @@ async fn refresh_in_tx(
 ) -> Result<Option<JobId>, BuildError> {
     fence.fence(tx).await?;
     let rows = sqlx::query!(
-        r#"SELECT id, attempt, arch, repository_id, package_name,
+        r#"SELECT id, attempt, arch, repository_id, package_name, buildinfo, recipe_type,
                 resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
                 CASE WHEN badhosts <> '{}'::jsonb
                      THEN active_badhost_generations(badhosts, badhost_generations) END
@@ -108,6 +112,7 @@ async fn refresh_in_tx(
             arch: row.arch.try_into()?,
             repository_id: row.repository_id,
             package_name,
+            check: check::package(row.buildinfo.as_deref(), row.recipe_type.as_deref()),
             resource_floor: row.resource_floor.map(|value| value.0),
             retry_jobs_cap: row
                 .retry_jobs_cap

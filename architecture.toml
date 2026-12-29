@@ -8,7 +8,7 @@ allowed-dependencies = ["obsr-model"]
 
 [crates.obsr-db]
 domain = "obsr-data-db"
-allowed-dependencies = ["obsr-model", "obsr-config"]
+allowed-dependencies = ["obsr-model", "obsr-config", "obsr-buildrecipe"]
 
 [crates.obsr-telemetry]
 domain = "obsr-data-db"
