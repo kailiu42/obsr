@@ -66,9 +66,5 @@ serde_json.workspace = true
 name = "native_kvm"
 harness = false
 
-[[test]]
-name = "mbt_lifecycle"
-required-features = ["mbt"]
-
 [lints]
 workspace = true

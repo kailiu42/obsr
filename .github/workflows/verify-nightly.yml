@@ -421,9 +421,7 @@ jobs:
         run: cargo test --locked -p obsr-publisher --features mbt --test mbt_publish -- --nocapture
       - name: Replay worker lifecycle traces
         if: ${{ !cancelled() && steps.mbt-env.outcome == 'success' }}
-        run: |
-          cargo test --locked -p obsr-worker --features mbt --lib lifecycle
-          cargo test --locked -p obsr-worker --features mbt --test mbt_lifecycle -- --nocapture
+        run: cargo test --locked -p obsr-worker --features mbt --lib lifecycle
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:

@@ -13,6 +13,12 @@ use trace::{Event, Phase, State};
 
 const JOB: u64 = 1;
 const ATTEMPT: u32 = 1;
+const REVISION: u32 = PROJECT_BOOT_PROTOCOL_REVISION;
+const SLOT_RESOURCES: ResourceVector = ResourceVector {
+    cpu_millis: 1_000,
+    memory_bytes: resources::MIB,
+    disk_bytes: resources::MIB,
+};
 
 #[tokio::test]
 async fn lifecycle_supervisor_slots_and_receipts() -> Result<()> {
@@ -60,10 +66,10 @@ impl Replay {
                     &Welcome {
                         session_id: "lifecycle-mbt".into(),
                         heartbeat_interval: 1,
-                        protocol_revision: 1,
+                        protocol_revision: REVISION,
                     },
-                    1,
-                    false,
+                    REVISION,
+                    true,
                 )?;
                 self.port = Some(Port::new());
                 if self.supervisor.drain_source.is_some() {
@@ -89,6 +95,7 @@ impl Replay {
                 supervisor.slots.assign(
                     port.sink(),
                     &supervisor.runtime.resources,
+                    &supervisor.runtime.config,
                     supervisor.mode,
                     assignment(JOB),
                     |_, _, cap, launch| {
@@ -99,19 +106,19 @@ impl Replay {
                         }));
                         let (cap, _) = watch::channel(cap);
                         let (cancel, _) = watch::channel(CancelMode::Unspecified);
-                        let (sysrq, _) = mpsc::channel(1);
-                        slot::Handle {
-                            lease,
-                            cap,
-                            cancel,
-                            sysrq,
-                        }
+                        slot::Handle { lease, cap, cancel }
                     },
                 )?;
                 self.port()?.expect(Outgoing::JobStarted(JobStarted {
                     job_id: JOB,
                     attempt: ATTEMPT,
                     slot: 0,
+                }))?;
+                // Admission also sends a Ready on the resource-aware wire.
+                // The trace projects the separate Ready event, not this frame.
+                self.port()?.expect(Outgoing::Ready(Ready {
+                    free_slots: 1,
+                    free: Some(SLOT_RESOURCES),
                 }))?;
             }
             Event::AdminDrain => {
@@ -265,10 +272,10 @@ impl Replay {
                 message:
                     Some(Outgoing::Ready(Ready {
                         free_slots,
-                        free: None,
+                        free: Some(_),
                     })),
             })) => free_slots,
-            frame => bail!("expected legacy Ready, got {frame:?}"),
+            frame => bail!("expected resource-aware Ready, got {frame:?}"),
         };
         Ok(())
     }
@@ -306,12 +313,11 @@ impl Port {
         SessionSink {
             outbox: &self.outbox,
             telemetry: None,
-            revision: 1,
+            revision: REVISION,
             advertised_pesign: false,
             advertised_yocto: false,
             advertised_yocto_checks: false,
             recipe_checks: None,
-            host_arch: "x86_64",
             persistence: None,
             yocto: None,
         }
@@ -350,7 +356,7 @@ fn assignment(job_id: u64) -> AssignJob {
             .expect("Unix wall clock")
             .as_secs(),
         capability_token: "obsrcap.lifecycle".into(),
-        buildinfo: b"<buildinfo/>".to_vec(),
+        buildinfo: tests::buildinfo("sample.spec", "Type: spec"),
         ..Default::default()
     }
 }
@@ -369,11 +375,11 @@ async fn runtime(root: &std::path::Path) -> Result<Arc<Runtime>> {
     // covers the real network path without adding test hooks to Runtime.
     let config: crate::config::WorkerConfig = serde_saphyr::from_str(&format!(
         r#"
-worker: {{pool: lifecycle-mbt, slots: 2}}
+worker: {{pool: lifecycle-mbt, slots: 2, hostarch: x86_64}}
 gateway: {{url: "https://localhost:1"}}
 oidc: {{issuer: "https://localhost:1", client_id: lifecycle-mbt, client_secret_file: /unused}}
 storage: {{trusted_origins: ["https://localhost:1"]}}
-build: {{obs_build: /bin/false, root_dir: "{root}/build", vm_type: podman}}
+build: {{root_dir: "{root}/build", vm_type: kvm, native_kvm: {{}}}}
 cache: {{dir: "{root}/cache"}}
 "#,
         root = root.display(),
@@ -384,11 +390,7 @@ cache: {{dir: "{root}/cache"}}
             memory_bytes: 2 * resources::MIB,
             disk_bytes: 2 * resources::MIB,
         },
-        ResourceVector {
-            cpu_millis: 1_000,
-            memory_bytes: resources::MIB,
-            disk_bytes: resources::MIB,
-        },
+        SLOT_RESOURCES,
     );
     Ok(Arc::new(Runtime {
         gateway: gateway::Gateway::new(&config).await?,

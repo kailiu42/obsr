@@ -4,18 +4,12 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-#[expect(
+#[allow(
     dead_code,
-    unused_imports,
     reason = "this target uses only the PESIGN parts of the shared TLS harness"
 )]
 #[path = "support/native_pesign_kvm.rs"]
 mod support;
-
-#[test]
-fn native_pesign_emits_valid_worker_config() -> anyhow::Result<()> {
-    support::check_native_pesign_config()
-}
 
 #[tokio::test]
 async fn native_pesign_storage_rejects_wrong_job_or_lease_for_inputs() -> anyhow::Result<()> {

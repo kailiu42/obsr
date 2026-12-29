@@ -6,15 +6,12 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use md5::{Digest, Md5};
-use obsr_proto::dataplane::validate_result_name;
 use rustix::io::Errno;
 use rustix::mount::{self, UnmountFlags};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
 
-/// Supported obs-build isolation backends.
+/// Supported worker isolation backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum VmType {
@@ -31,100 +28,13 @@ impl VmType {
             Self::Kube => "kube",
         }
     }
-
-    pub(super) fn supports_sysrq(self) -> bool {
-        self == Self::Kvm
-    }
-}
-
-pub(crate) fn build_root(root: &Path) -> PathBuf {
-    // --clean is allowed to wipe the build root, not the inputs and control files.
-    root.join(".mount")
-}
-
-pub(super) async fn directory_exists(path: &Path) -> Result<bool> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) => {
-            ensure!(meta.is_dir(), "{} is not a build directory", path.display());
-            Ok(true)
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
-    }
-}
-
-/// The recipe alias supplies Podman's globally scoped container name.
-pub(super) struct PodmanRecipe(String);
-
-impl PodmanRecipe {
-    const STATE: &str = ".podman-recipe";
-
-    // obs-build's build-vm-podman names the container after RECIPEFILE, then
-    // the second-stage build strips OBS source-service prefixes from the recipe.
-    fn prefix(root: &Path) -> String {
-        let hash: [u8; 16] = Md5::digest(root.as_os_str().as_bytes()).into();
-        format!("_service:obsr-{:032x}:", u128::from_be_bytes(hash))
-    }
-
-    pub(super) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub(super) fn new(root: &Path, recipe: &str) -> Result<Self> {
-        let basename = recipe
-            .strip_prefix("_service:")
-            .and_then(|service_output| service_output.rsplit_once(':'))
-            .map_or(recipe, |(_, basename)| basename);
-        let alias = format!("{}{basename}", Self::prefix(root));
-        validate_result_name(&alias).context("invalid Podman recipe alias")?;
-        Ok(Self(alias))
-    }
-
-    pub(super) async fn materialize(&self, root: &Path, path: &Path, alias: &Path) -> Result<()> {
-        tokio::fs::rename(path, alias)
-            .await
-            .context("assigning Podman recipe alias")?;
-        tokio::fs::write(root.join(Self::STATE), self.as_str())
-            .await
-            .context("recording Podman recipe alias")?;
-        Ok(())
-    }
-
-    pub(super) async fn load(root: &Path) -> Result<Option<Self>> {
-        use rustix::fs::{Mode, OFlags, open};
-
-        let path = root.join(Self::STATE);
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let fd = match open(&path, flags, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(error) => return Err(error).context("opening Podman recipe state"),
-        };
-        let file = tokio::fs::File::from_std(fs::File::from(fd));
-        ensure!(
-            file.metadata().await?.is_file(),
-            "invalid Podman recipe state"
-        );
-        let mut alias = String::new();
-        file.take(256).read_to_string(&mut alias).await?;
-        ensure!(
-            alias.starts_with(&Self::prefix(root)) && validate_result_name(&alias).is_ok(),
-            "invalid Podman recipe state"
-        );
-        Ok(Some(Self(alias)))
-    }
-}
-
-pub(super) async fn detach_mounts(root: &Path) -> Result<()> {
-    let root = root.to_owned();
-    tokio::task::spawn_blocking(move || detach_mounts_sync(&root)).await?
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("detaching slot mounts")]
 pub(crate) struct MountDetach;
 
-/// Remove a slot only after obs-build has stopped and no mount remains below it.
+/// Remove a quiescent slot only after confirming no mount remains below it.
 pub(crate) async fn clear_root(root: &Path) -> Result<()> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {

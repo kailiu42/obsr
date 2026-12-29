@@ -24,7 +24,7 @@ use super::{BINARY, BINARY_MD5, RECIPE, RECIPE_NAME, hex_md5, hex_sha256};
 const FIXTURE_CHUNK: usize = 16;
 const REPLAY_CHUNK: usize = 256 * 1024;
 
-pub(super) struct ReplayInputs {
+pub(crate) struct ReplayInputs {
     pub(super) sources: &'static [(&'static str, &'static [u8])],
     pub(super) binaries: Vec<LockedBinary>,
 }
@@ -121,8 +121,8 @@ struct SourceUnauthorized {
 struct StorageState {
     downloads: BTreeMap<String, Arc<Download>>,
     chunk: usize,
-    // Upload bytes are isolated by job, just like the real staging directories.
-    staged: BTreeMap<(u64, String), Vec<u8>>,
+    // Upload bytes are isolated by job and attempt, like the real staging directories.
+    staged: BTreeMap<(u64, u32), BTreeMap<String, Vec<u8>>>,
     binary_fetches: usize,
     source_leases: Vec<u64>,
     source_unauthorized: Option<SourceUnauthorized>,
@@ -139,14 +139,14 @@ pub(super) struct Storage(Arc<Mutex<StorageState>>);
 
 pub(crate) struct StoreServer {
     state: Storage,
-    pub(super) origin: String,
+    pub(crate) origin: String,
     pub(super) chunk: usize,
     inputs: ResolveInputsResponse,
     task: JoinHandle<()>,
 }
 
 impl StoreServer {
-    pub(super) async fn start(pki: &Pki, replay: Option<ReplayInputs>) -> Self {
+    pub(crate) async fn start(pki: &Pki, replay: Option<ReplayInputs>) -> Self {
         Self::start_with_sources(pki, replay, &[(RECIPE_NAME, RECIPE)]).await
     }
 
@@ -293,19 +293,20 @@ impl StoreServer {
         std::mem::take(&mut self.state.0.lock().expect("storage state").seen)
     }
 
-    pub(crate) fn staged(&self, job: u64, name: &str) -> Vec<u8> {
-        self.state.0.lock().expect("storage state").staged[&(job, name.into())].clone()
+    pub(crate) fn staged(&self, job: u64, attempt: u32, name: &str) -> Vec<u8> {
+        self.state.0.lock().expect("storage state").staged[&(job, attempt)][name].clone()
     }
 
-    pub(crate) fn staged_names(&self, job: u64) -> Vec<String> {
+    pub(crate) fn staged_names(&self, job: u64, attempt: u32) -> Vec<String> {
         self.state
             .0
             .lock()
             .expect("storage state")
             .staged
-            .keys()
-            .filter(|(id, _)| *id == job)
-            .map(|(_, name)| name.clone())
+            .get(&(job, attempt))
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .cloned()
             .collect()
     }
 
@@ -325,7 +326,8 @@ impl Storage {
                 let matches = unique.insert(file.name.as_str())
                     && store
                         .staged
-                        .get(&(commit.job_id, file.name.clone()))
+                        .get(&(commit.job_id, commit.attempt))
+                        .and_then(|files| files.get(&file.name))
                         .is_some_and(|bytes| {
                             bytes.len() as u64 == file.size
                                 && hex_sha256(bytes) == file.sha256
@@ -449,16 +451,16 @@ async fn upload(
         return unauthorized();
     };
     let mut path = parts.uri.path().splitn(5, '/').skip(1);
-    if path.next() != Some("upload")
-        || path.next().and_then(|job| job.parse().ok()) != Some(job)
-        || path.next() != Some("1")
-    {
+    if path.next() != Some("upload") || path.next().and_then(|job| job.parse().ok()) != Some(job) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(attempt) = path.next().and_then(|attempt| attempt.parse::<u32>().ok()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     let Some(name) = path.next() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let key = (job, name.to_owned());
+    let key = (job, attempt);
     let offset = parts
         .headers
         .get(UPLOAD_OFFSET)
@@ -480,10 +482,14 @@ async fn upload(
         }
         match parts.method {
             Method::HEAD => {
-                return store.staged.get(&key).map_or_else(
-                    || StatusCode::NOT_FOUND.into_response(),
-                    |bytes| offset_response(StatusCode::OK, bytes.len()),
-                );
+                return store
+                    .staged
+                    .get(&key)
+                    .and_then(|files| files.get(name))
+                    .map_or_else(
+                        || StatusCode::NOT_FOUND.into_response(),
+                        |bytes| offset_response(StatusCode::OK, bytes.len()),
+                    );
             }
             Method::PATCH => (store.patches.pop_front(), store.chunk),
             _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -511,7 +517,12 @@ async fn upload(
             .into_response();
     }
     let mut store = store.0.lock().expect("storage state");
-    let staged = store.staged.entry(key).or_default();
+    let staged = store
+        .staged
+        .entry(key)
+        .or_default()
+        .entry(name.to_owned())
+        .or_default();
     if offset != Some(staged.len()) {
         return offset_response(StatusCode::CONFLICT, staged.len());
     }

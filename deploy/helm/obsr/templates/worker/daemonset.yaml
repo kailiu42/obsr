@@ -102,10 +102,6 @@ spec:
               mountPath: /var/lib/obsr-worker
             - name: tmp
               mountPath: /tmp
-            {{- if eq $worker.config.build.vm_type "podman" }}
-            - name: podman
-              mountPath: /var/lib/containers/storage
-            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -155,8 +151,4 @@ spec:
           {{- end }}
         - name: tmp
           emptyDir: {}
-        {{- if eq $worker.config.build.vm_type "podman" }}
-        - name: podman
-          emptyDir: {}
-        {{- end }}
 {{- end }}

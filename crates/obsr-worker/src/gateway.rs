@@ -154,20 +154,5 @@ pub(crate) fn job_request<T>(body: T, cap: &CapabilityToken) -> Result<Request<T
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capability_is_sent_as_sensitive_job_metadata() -> Result<()> {
-        let capability = CapabilityToken::try_from("obsrcap.v1.secret-capability".to_owned())?;
-        let request = job_request((), &capability)?;
-        let metadata = request
-            .metadata()
-            .get(CAPABILITY_METADATA_KEY)
-            .context("missing job capability")?;
-        assert_eq!(metadata.to_str()?, capability.as_str());
-        assert!(metadata.is_sensitive());
-        assert!(!format!("{request:?}").contains("secret-capability"));
-        Ok(())
-    }
-}
+#[path = "../tests/support/worker_tls.rs"]
+mod tests;

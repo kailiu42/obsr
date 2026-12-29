@@ -143,11 +143,6 @@ impl BinaryCache {
             .saturating_sub(u64::try_from(bytes).unwrap_or(u64::MAX))
     }
 
-    /// The filesystem on which new cache entries are written.
-    pub(crate) fn directory(&self) -> &Path {
-        &self.dir
-    }
-
     /// Uses an entry only after verifying its SHA-256, or fetches it through the data plane.
     ///
     /// The destination must be a fresh path in the caller's private staging directory.
@@ -472,23 +467,6 @@ fn open_artifact(path: &Path) -> io::Result<(File, fs::Metadata)> {
     Ok((file, metadata))
 }
 
-/// Replaces a staged package's shared inode without writing through any existing link.
-pub(super) fn detach_artifact(path: &Path) -> io::Result<()> {
-    let (mut file, metadata) = open_artifact(path)?;
-    if metadata.nlink() <= 1 {
-        return Ok(());
-    }
-    let directory = path
-        .parent()
-        .expect("staged package has a parent directory");
-    let mut copy = tempfile::NamedTempFile::new_in(directory)?;
-    io::copy(&mut file, copy.as_file_mut())?;
-    copy.as_file()
-        .set_permissions(Permissions::from_mode(READ_ONLY))?;
-    copy.persist(path)?;
-    Ok(())
-}
-
 fn used_now() -> FileTimes {
     FileTimes::new().set_modified(SystemTime::now())
 }
@@ -628,39 +606,6 @@ mod tests {
         assert_eq!(fs::read(gamma).expect("new cache entry"), b"gamma");
         assert_eq!(fs::read(alpha).expect("recent cache hit"), b"alpha");
         assert_eq!(fs::read(path).expect("materialized binary"), b"alpha");
-    }
-
-    #[tokio::test]
-    async fn exposed_package_writes_cannot_change_the_cache_or_another_slot() {
-        let dir = tempfile::tempdir().expect("cache directory");
-        let shared = seed(dir.path(), ALPHA, b"alpha", 1);
-        let first = tempfile::tempdir_in(dir.path()).expect("first build root");
-        let second = tempfile::tempdir_in(dir.path()).expect("second build root");
-        let exposed = first.path().join("alpha.rpm");
-        let other = second.path().join("alpha.rpm");
-        for path in [&exposed, &other] {
-            Materialized::stage(&shared, path)
-                .expect("stage a cached package on the same filesystem")
-                .finish(path)
-                .await
-                .expect("materialize a cached package");
-        }
-
-        let packages = BTreeMap::from([("alpha".into(), exposed.clone())]);
-        crate::inputs::isolate_packages(&packages)
-            .await
-            .expect("prepare exposed archives");
-        assert_eq!(fs::read(&exposed).expect("isolated archive"), b"alpha");
-        assert_eq!(
-            fs::metadata(&exposed).expect("isolated permissions").mode() & 0o222,
-            0
-        );
-        fs::set_permissions(&exposed, Permissions::from_mode(0o644))
-            .expect("change permissions on this slot's archive");
-        fs::write(exposed, b"changed").expect("update this slot's archive");
-
-        assert_eq!(fs::read(shared).expect("cache entry"), b"alpha");
-        assert_eq!(fs::read(other).expect("other slot's archive"), b"alpha");
     }
 
     #[tokio::test]

@@ -1,8 +1,6 @@
 //! Kubernetes worker phases and the wire contract with their controller.
 
-mod build;
 mod frames;
-mod isolation;
 mod native;
 mod payload;
 mod storage;
@@ -21,7 +19,7 @@ use obsr_proto::worker::v1::{JobOutcome, ResolveInputsResponse, ResourceTelemetr
 
 use crate::{
     executor::{
-        BuildResult, args,
+        BuildPlan, BuildResult,
         result_metadata::{BUILDENV, BuildClock, Metadata, ObsStatistics, STATISTICS},
     },
     inputs,
@@ -29,7 +27,6 @@ use crate::{
 
 pub(crate) use crate::executor::result_metadata::STAGED_METADATA as METADATA_DIR;
 pub use frames::{BuildLog, BuildSample, MAX_FRAME_BYTES, Manifest};
-pub use isolation::PREFLIGHT_EXIT_CODE;
 pub(crate) use obsr_builder::runtime::POD_PREFLIGHT_EXIT_CODE as NATIVE_PREFLIGHT_EXIT_CODE;
 pub use payload::{NativeInput, Payload};
 
@@ -43,22 +40,12 @@ pub(crate) const PHASE_FENCED_EXIT_CODE: i32 = 73;
 pub enum Phase {
     /// Download and verify build inputs.
     Fetch,
-    /// Run the selected build engine without network access or credentials.
+    /// Run the native builder without network access or credentials.
     Build,
     /// Upload the staged result to storage.
     Transfer,
     /// Check the node's worker sandbox prerequisites.
     Preflight,
-    #[doc(hidden)]
-    #[command(hide = true)]
-    Isolated {
-        #[arg(long)]
-        net: u64,
-        #[arg(long)]
-        mount: u64,
-        #[arg(long)]
-        preflight: bool,
-    },
 }
 
 /// Runs the requested container phase.
@@ -68,46 +55,20 @@ pub async fn run(phase: Phase) -> Result<()> {
     match phase {
         Phase::Fetch => storage_result("fetch", storage::fetch().await),
         Phase::Transfer => storage_result("transfer", storage::transfer().await),
-        Phase::Build | Phase::Preflight => match payload::native_engine() {
-            Ok(true) if matches!(phase, Phase::Build) => {
-                if let Err(error) = native::run().await {
-                    if error.is::<native::PreflightFailure>() {
-                        eprintln!("worker native sandbox checks failed: {error:#}");
-                        std::process::exit(NATIVE_PREFLIGHT_EXIT_CODE);
-                    }
-                    isolation::build_error(error);
+        Phase::Preflight => {
+            if let Err(error) = native::preflight().await {
+                eprintln!("worker sandbox could not start: {error:#}");
+                std::process::exit(NATIVE_PREFLIGHT_EXIT_CODE);
+            }
+        }
+        Phase::Build => {
+            if let Err(error) = native::run().await {
+                if error.is::<native::PreflightFailure>() {
+                    eprintln!("worker native sandbox checks failed: {error:#}");
+                    std::process::exit(NATIVE_PREFLIGHT_EXIT_CODE);
                 }
-            }
-            mode => {
-                let result = match mode {
-                    Ok(true) => native::preflight().await,
-                    Ok(false) => isolation::enter(matches!(phase, Phase::Preflight)),
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = result {
-                    eprintln!("worker sandbox could not start: {error:#}");
-                    std::process::exit(PREFLIGHT_EXIT_CODE);
-                }
-            }
-        },
-        Phase::Isolated {
-            net,
-            mount,
-            preflight,
-        } => {
-            let verify = async {
-                anyhow::ensure!(
-                    !payload::native_engine()?,
-                    "native RPM cannot use obs-build"
-                );
-                isolation::verify(net, mount, preflight).await
-            };
-            if let Err(error) = verify.await {
-                eprintln!("worker sandbox checks failed: {error:#}");
-                std::process::exit(PREFLIGHT_EXIT_CODE);
-            }
-            if !preflight && let Err(error) = build::run().await {
-                isolation::build_error(error);
+                eprintln!("worker build infrastructure failed: {error:#}");
+                std::process::exit(70);
             }
         }
     }
@@ -149,10 +110,10 @@ pub struct MetadataContext<'a> {
 /// Generates reserved OBS result metadata in the controller's private directory.
 ///
 /// # Errors
-/// Returns an error for invalid build or input manifests, serialization or local I/O.
-pub async fn render_metadata(
+/// Returns an error for invalid input manifests, serialization or local I/O.
+pub(crate) async fn render_metadata(
     root: &Path,
-    buildinfo: &[u8],
+    plan: &BuildPlan<'_>,
     resolved: &ResolveInputsResponse,
     context: MetadataContext<'_>,
 ) -> Result<BTreeMap<String, PathBuf>> {
@@ -163,12 +124,10 @@ pub async fn render_metadata(
     ) {
         return Ok(result.files);
     }
-    let info = parse_buildinfo(buildinfo)?;
-    let plan = args::validate_for_arch(context.hostarch, &info)?;
     let config = plan.effective_config();
-    let dependencies = inputs::provenance(&plan, resolved)?;
+    let dependencies = inputs::provenance(plan, resolved)?;
     let metadata = Metadata {
-        info: &info,
+        info: plan.info,
         config: std::str::from_utf8(&config)?,
         dependencies: &dependencies,
         hostarch: context.hostarch,
@@ -177,8 +136,8 @@ pub async fn render_metadata(
         recipe: plan.name,
         clock: BuildClock::from_wall_clock(context.started),
     };
-    let mut stats = ObsStatistics::from_sample(context.telemetry);
-    metadata.write(root, &mut result, &mut stats).await?;
+    let stats = ObsStatistics::from_sample(context.telemetry);
+    metadata.write(root, &mut result, &stats).await?;
     Ok(result.files)
 }
 

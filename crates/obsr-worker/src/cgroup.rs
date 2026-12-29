@@ -5,72 +5,38 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use rustix::mount::{MountPropagationFlags, mount_bind, mount_change};
-use tokio::process::Command;
 use tokio::time::{self, Instant};
 
-use crate::executor::{VmType, clear_root};
+use crate::executor::VmType;
 
 const SUPERVISOR: &str = "obsr-supervisor";
 const JOBS: &str = "obsr-jobs";
 const CPU_PERIOD_US: u64 = 1_000_000;
 const EMPTY_POLL: Duration = Duration::from_millis(50);
 
-// Keep paths and obs-build arguments separate from shell source. The namespaced
-// shell moves off the slot root before enabling controllers for its children.
-const ENTER: &str = r#"
-printf '%s\n' "$$" > "$1/cgroup.procs" || exit 3
-shift
-exec "$@"
-"#;
-const ENTER_PODMAN: &str = r#"
-mount -t cgroup2 -o nosuid,nodev,noexec none /sys/fs/cgroup || exit 3
-printf '%s\n' "$$" > /sys/fs/cgroup/tool/cgroup.procs || exit 3
-printf '%s\n' '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control || exit 3
-touch -- .podman-namespaces-ready || exit 3
-exec "$@"
-"#;
-const CGROUP_NS: &str = ".podman-cgroup-ns";
-const MOUNT_NS: &str = ".podman-mount-ns";
-const NS_READY: &str = ".podman-namespaces-ready";
-
 /// Worker-owned subtree. The worker itself is kept in a separate leaf.
 #[derive(Debug)]
 pub(crate) struct Cgroups {
     jobs: PathBuf,
     vm: VmType,
-    memory: bool,
 }
 
 /// An attempt's cgroup stays present until the supervisor has sampled its final counters.
 #[derive(Debug)]
 pub(crate) struct JobCgroup {
     path: PathBuf,
-    vm: VmType,
     cpu_quota: Option<u64>,
-    memory_bytes: Option<u64>,
 }
 
 impl Cgroups {
     /// Prepare the subtree before accepting work. A populated delegation shared
     /// with unrelated processes is not usable (the kernel rejects enabling controllers).
-    pub(crate) async fn setup(vm: VmType, build_root: &Path) -> Result<Self> {
-        let groups = Self::setup_at(vm, &current_path()?, false)
-            .context("setting up cgroup v2 for the worker (systemd service needs Delegate=yes)")?;
-        if vm == VmType::Podman {
-            let probe =
-                tempfile::tempdir_in(build_root).context("creating namespace probe root")?;
-            let result = probe_podman_namespace(probe.path()).await;
-            clear_root(probe.path())
-                .await
-                .context("cleaning up the Podman namespace probe")?;
-            result?;
-        }
-        Ok(groups)
+    pub(crate) fn setup_native() -> Result<Self> {
+        Self::setup_at(VmType::Kvm, &current_path()?, false)
+            .context("setting up native KVM cgroup v2 (systemd service needs Delegate=yes)")
     }
 
     pub(crate) fn setup_yocto(vm: VmType) -> Result<Self> {
@@ -93,7 +59,7 @@ impl Cgroups {
         let controllers = read_control(root, "cgroup.controllers")?;
         let needed: &[&str] = match vm {
             VmType::Kvm if yocto => &["cpu", "memory", "pids"],
-            VmType::Kvm => &["cpu"],
+            VmType::Kvm => &["cpu", "memory"],
             VmType::Podman => &["cpu", "memory", "pids"],
             VmType::Kube => anyhow::bail!("Kubernetes jobs do not use host cgroup setup"),
         };
@@ -111,11 +77,9 @@ impl Cgroups {
         if current != supervisor {
             write_control(&supervisor, "cgroup.procs", std::process::id().to_string())?;
         }
-        let memory = controllers.split_whitespace().any(|name| name == "memory");
         let enable = match vm {
             VmType::Kvm if yocto => "+cpu +memory +pids",
-            VmType::Kvm if memory => "+cpu +memory",
-            VmType::Kvm => "+cpu",
+            VmType::Kvm => "+cpu +memory",
             VmType::Podman => "+cpu +memory +pids",
             VmType::Kube => unreachable!("Kubernetes does not use host cgroup setup"),
         };
@@ -128,11 +92,7 @@ impl Cgroups {
             .open(jobs.join("cgroup.kill"))
             .context("checking cgroup.kill is available")?;
 
-        Ok(Self { jobs, vm, memory })
-    }
-
-    pub(crate) fn has_memory(&self) -> bool {
-        self.memory
+        Ok(Self { jobs, vm })
     }
 
     /// Create a fresh slot. Neither an old cgroup nor a failed limit is reusable.
@@ -173,12 +133,7 @@ impl Cgroups {
             }
             return Err(error);
         }
-        Ok(JobCgroup {
-            path,
-            vm: self.vm,
-            cpu_quota,
-            memory_bytes,
-        })
+        Ok(JobCgroup { path, cpu_quota })
     }
 
     pub(crate) fn create_yocto(
@@ -212,9 +167,7 @@ impl Cgroups {
         match fs::metadata(&path) {
             Ok(_) => Ok(Some(JobCgroup {
                 path,
-                vm: self.vm,
                 cpu_quota: None,
-                memory_bytes: None,
             })),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
@@ -262,67 +215,7 @@ impl JobCgroup {
             .find_map(|line| line.strip_prefix("oom_kill ")?.parse().ok())
     }
 
-    /// Build the argv prefix. Launch has the only write access to its namespace
-    /// handles; they live beside the trusted obs-build arguments, not in `.mount`.
-    pub(crate) fn launcher(&self, root: &Path) -> Result<Vec<OsString>> {
-        let mut argv: Vec<OsString> = ["/bin/sh", "-c", ENTER, "obsr-cgroup"]
-            .into_iter()
-            .map(OsString::from)
-            .collect();
-        argv.push(self.path.as_os_str().to_owned());
-        if self.vm == VmType::Podman {
-            // The extra success marker is created only after both namespace
-            // handles were bound and the tool was placed below the slot.
-            argv.extend(podman_unshare(root)?);
-            argv.extend(
-                ["--", "/bin/sh", "-c", ENTER_PODMAN, "obsr-podman"]
-                    .into_iter()
-                    .map(OsString::from),
-            );
-        }
-        Ok(argv)
-    }
-
-    /// Run a control command in the build's namespaces, if the build got that far.
-    pub(crate) fn namespace_prefix(&self, root: &Path) -> Option<Vec<OsString>> {
-        if self.vm != VmType::Podman || !self.launch_ready(root) {
-            return None;
-        }
-        Some(vec![
-            "/usr/bin/nsenter".into(),
-            namespace_arg("--cgroup=", &root.join(CGROUP_NS)),
-            namespace_arg("--mount=", &root.join(MOUNT_NS)),
-            "--".into(),
-        ])
-    }
-
-    pub(crate) fn launch_ready(&self, root: &Path) -> bool {
-        self.vm != VmType::Podman || root.join(NS_READY).is_file()
-    }
-
-    /// Keep this handle alive for the command's lifetime. Only fields relevant
-    /// to cgroup enforcement override the worker's existing containers.conf.
-    pub(crate) fn podman_config(&self, root: &Path) -> Result<Option<tempfile::NamedTempFile>> {
-        if self.vm != VmType::Podman {
-            return Ok(None);
-        }
-        let mut file =
-            tempfile::NamedTempFile::new_in(root).context("creating Podman config override")?;
-        writeln!(file, "[engine]\ncgroup_manager = \"cgroupfs\"")?;
-        if self.cpu_quota.is_some() || self.memory_bytes.is_some() {
-            write!(file, "[containers]\ncgroup_conf = [")?;
-            if let Some(quota) = self.cpu_quota {
-                write!(file, "\"cpu.max={quota} {CPU_PERIOD_US}\", ")?;
-            }
-            if let Some(bytes) = self.memory_bytes {
-                write!(file, "\"memory.max={bytes}\", \"memory.swap.max=0\", ")?;
-            }
-            writeln!(file, "]")?;
-        }
-        Ok(Some(file))
-    }
-
-    pub(crate) fn populated(&self) -> Result<bool> {
+    fn populated(&self) -> Result<bool> {
         let events = read_control(&self.path, "cgroup.events")?;
         match events
             .lines()
@@ -363,56 +256,6 @@ impl JobCgroup {
         }
         Ok(true)
     }
-}
-
-fn podman_unshare(root: &Path) -> Result<[OsString; 3]> {
-    // The kernel rejects binding a mount namespace handle below a shared
-    // mount. Keep the worker and its parent mounts unchanged.
-    mount_bind(root, root).context("binding the Podman slot root")?;
-    mount_change(root, MountPropagationFlags::PRIVATE)
-        .context("making the Podman slot root private")?;
-    for name in [CGROUP_NS, MOUNT_NS] {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(root.join(name))?;
-    }
-    Ok([
-        "/usr/bin/unshare".into(),
-        namespace_arg("--cgroup=", &root.join(CGROUP_NS)),
-        namespace_arg("--mount=", &root.join(MOUNT_NS)),
-    ])
-}
-
-async fn probe_podman_namespace(root: &Path) -> Result<()> {
-    let [program, cgroup, mount] = podman_unshare(root)?;
-    let output = Command::new(program)
-        .args([cgroup, mount])
-        .args([
-            "--",
-            "/bin/sh",
-            "-c",
-            "mount -t cgroup2 none /sys/fs/cgroup",
-        ])
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("probing persistent Podman namespaces")?;
-    ensure!(
-        output.status.success(),
-        "cannot mount and persist the Podman namespaces: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
-}
-
-fn namespace_arg(option: &str, path: &Path) -> OsString {
-    let mut arg = OsString::from(option);
-    arg.push(path);
-    arg
 }
 
 fn mkdir(path: &Path) -> Result<()> {

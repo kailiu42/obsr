@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, Permissions},
     io,
-    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -15,29 +15,24 @@ use obsr_model::{
 };
 use obsr_proto::{
     capability::CapabilityToken,
-    worker::v1::{BinaryInput, JobOutcome, ResolveInputsResponse, ResourceGrant, SourceInput},
+    worker::v1::{BinaryInput, JobOutcome, ResolveInputsResponse, SourceInput},
 };
 use obsr_storage_client::worker::{ConflictKind, DataPlaneError, InputFile, WorkerDataPlane};
-use rustix::fs::statvfs;
 use tokio::{io::AsyncReadExt as _, sync::watch};
 
 use crate::{
     Runtime,
-    cache::{BinaryCache, BinaryFile, detach_artifact, digest_eq, disk},
+    cache::{BinaryCache, BinaryFile, digest_eq},
     executor::{
-        BuildPlan,
-        args::vm_disk_mib,
-        pesign,
+        BuildPlan, pesign,
         recipe::{MAX_RECIPE_BYTES, RecipeError, RecipeFeatures},
     },
     project_certificate::{ProjectCertificate, source_name_conflicts},
     project_public_key::{self, ProjectPublicKey},
-    resources::MIB,
 };
 
 pub(crate) const SOURCES: &str = ".build-srcdir";
 const PACKAGES: &str = ".pkgs";
-const FOLLOWUP_DISK_OVERFLOW: &str = "pesign follow-up disk budget overflows";
 
 /// A failed input preparation. Use `diagnostic` for logging, not `Display`.
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +40,7 @@ pub(crate) enum InputError {
     #[error("{0}")]
     Manifest(&'static str),
     #[error(transparent)]
-    Recipe(RecipeError),
+    Recipe(#[from] RecipeError),
     #[error(transparent)]
     Storage(#[from] DataPlaneError),
 }
@@ -122,14 +117,6 @@ pub(crate) fn classify(error: &DataPlaneError) -> Option<JobOutcome> {
     }
 }
 
-/// Selects whether verified input hashes must be retained for native execution.
-#[derive(Clone, Copy)]
-pub(crate) enum Capture {
-    Legacy,
-    Native(u64),
-    Compare(u64),
-}
-
 /// Stages the verified source tree and packages under a slot's build root.
 ///
 /// A rejected credential leaves neither directory published, so a caller can wait
@@ -140,67 +127,18 @@ pub(crate) async fn prepare(
     plan: &BuildPlan<'_>,
     resolved: &ResolveInputsResponse,
     cap: &watch::Receiver<CapabilityToken>,
-    capture: Capture,
-    grant: Option<&ResourceGrant>,
+    native_input_cap: u64,
 ) -> Result<PreparedInputs, InputError> {
-    let budget = match capture {
-        Capture::Native(bytes) => StageBudget::Native(bytes),
-        _ if plan.mode.is_followup() => {
-            // Native admission reserves its input, output and staging allowance
-            // separately from the guest disk; this is the legacy KVM budget.
-            let config = &runtime.config.build;
-            let disk = vm_disk_mib(config.vm.disk, grant)
-                .map_err(|_| InputError::Recipe(RecipeError("missing resource charge")))?;
-            StageBudget::Followup(FollowupDisk {
-                guest_disk: disk
-                    .checked_mul(MIB)
-                    .ok_or(InputError::Manifest(FOLLOWUP_DISK_OVERFLOW))?,
-                swap: u64::from(config.vm.swap) * MIB,
-                log: config.logsizelimit,
-            })
-        }
-        Capture::Legacy => StageBudget::Unbounded,
-        Capture::Compare(bytes) => StageBudget::Compare(bytes),
-    };
-    let mut prepared = stage_with_budget(
+    stage_with_budget(
         &runtime.plane,
         Some(&runtime.cache),
         root,
         plan,
         resolved,
         cap,
-        budget,
+        native_input_cap,
     )
-    .await?;
-    prepared.recipe = inspect_recipe(&root.join(SOURCES).join(plan.name)).await?;
-    if prepared.recipe.needs_project_public_key {
-        if plan.mode.is_followup() {
-            return Err(InputError::Recipe(RecipeError(
-                "needspubkeyforbuild is not supported for pesign follow-up",
-            )));
-        }
-        if resolved
-            .sources
-            .iter()
-            .any(|source| project_public_key::source_name_conflicts(&source.name))
-        {
-            return Err(InputError::Recipe(RecipeError(
-                "source file collides with _pubkey",
-            )));
-        }
-    }
-    if !plan.mode.is_followup()
-        && prepared.recipe.needs_project_certificate
-        && resolved
-            .sources
-            .iter()
-            .any(|source| source_name_conflicts(&source.name))
-    {
-        return Err(InputError::Recipe(RecipeError(
-            "source file collides with _projectcert.crt",
-        )));
-    }
-    Ok(prepared)
+    .await
 }
 
 /// Stages verified inputs inside a build pod.
@@ -210,25 +148,9 @@ pub(crate) async fn stage(
     plan: &BuildPlan<'_>,
     resolved: &ResolveInputsResponse,
     cap: &watch::Receiver<CapabilityToken>,
-    native_input_cap: Option<u64>,
+    native_input_cap: u64,
 ) -> Result<PreparedInputs, InputError> {
-    stage_with_budget(
-        plane,
-        None,
-        root,
-        plan,
-        resolved,
-        cap,
-        native_input_cap.map_or(StageBudget::Unbounded, StageBudget::Native),
-    )
-    .await
-}
-
-enum StageBudget {
-    Unbounded,
-    Native(u64),
-    Compare(u64),
-    Followup(FollowupDisk),
+    stage_with_budget(plane, None, root, plan, resolved, cap, native_input_cap).await
 }
 
 async fn stage_with_budget(
@@ -238,7 +160,7 @@ async fn stage_with_budget(
     plan: &BuildPlan<'_>,
     resolved: &ResolveInputsResponse,
     cap: &watch::Receiver<CapabilityToken>,
-    budget: StageBudget,
+    native_input_cap: u64,
 ) -> Result<PreparedInputs, InputError> {
     let sources = Source::check_manifest(plan, &resolved.sources)?;
     let pesign_rpms = plan
@@ -248,36 +170,18 @@ async fn stage_with_budget(
         .transpose()
         .map_err(InputError::Recipe)?;
     let binaries = binaries(plan, resolved)?;
-    let (capture_native, native_staged_bytes) = match budget {
-        StageBudget::Unbounded => (false, 0),
-        StageBudget::Native(limit) | StageBudget::Compare(limit) => {
-            // Cache materialization can copy across filesystems or retain an
-            // unlinked inode. Charge the full staged size before downloading.
-            let sizes = resolved
-                .sources
-                .iter()
-                .map(|input| input.size)
-                .chain(resolved.binaries.iter().map(|input| input.size));
-            match sum_staged(sizes, 4096).filter(|&size| size <= limit) {
-                Some(size) => (true, size),
-                None if matches!(budget, StageBudget::Compare(_)) => (false, 0),
-                None => {
-                    return Err(InputError::Manifest(
-                        "native input staging exceeds its budget",
-                    ));
-                }
-            }
-        }
-        StageBudget::Followup(ref limits) => {
-            let slot = DiskSpace::inspect(root)?;
-            let cache = cache
-                .filter(|_| !binaries.is_empty())
-                .map(|cache| DiskSpace::inspect(cache.directory()))
-                .transpose()?;
-            limits.check(slot, cache, resolved)?;
-            (false, 0)
-        }
-    };
+    // Cache materialization can copy across filesystems or retain an unlinked
+    // inode. Charge the full staged size before downloading.
+    let sizes = resolved
+        .sources
+        .iter()
+        .map(|input| input.size)
+        .chain(resolved.binaries.iter().map(|input| input.size));
+    let native_staged_bytes = sum_staged(sizes, 4096)
+        .filter(|&size| size <= native_input_cap)
+        .ok_or(InputError::Manifest(
+            "native input staging exceeds its budget",
+        ))?;
     let root = if root.is_absolute() {
         Cow::Borrowed(root)
     } else {
@@ -291,25 +195,25 @@ async fn stage_with_budget(
     fs::create_dir(&staged_sources)?;
     fs::create_dir(&staged_packages)?;
 
-    let mut prepared_sources = Vec::new();
+    let mut prepared_sources = Vec::with_capacity(sources.len());
     for source in sources {
         let path = staged_sources.join(&source.record.name);
         let outcome = plane.download(&source.input, cap, &path).await?;
         metrics::counter!("obsr_worker_download_bytes_total").increment(outcome.size);
         verify_source(&path, &source.record.md5).await?;
-        if capture_native {
-            prepared_sources.push(PreparedSource {
-                name: source.record.name.clone(),
-                md5: source.record.md5.clone(),
-                path: root.join(SOURCES).join(&source.record.name),
-                size: outcome.size,
-                sha256: outcome.sha256,
-            });
-        }
+        prepared_sources.push(PreparedSource {
+            name: source.record.name.clone(),
+            md5: source.record.md5.clone(),
+            path: root.join(SOURCES).join(&source.record.name),
+            size: outcome.size,
+            sha256: outcome.sha256,
+        });
     }
 
+    let recipe = inspect_recipe(&staged_sources.join(plan.name)).await?;
+    check_recipe(plan, recipe, &resolved.sources, cache.is_some())?;
     let mut inputs = PreparedInputs {
-        recipe: RecipeFeatures::default(),
+        recipe,
         project_certificate: None,
         project_public_key: None,
         packages: BTreeMap::new(),
@@ -340,14 +244,10 @@ async fn stage_with_budget(
                 .await?;
             metrics::counter!("obsr_worker_download_bytes_total").increment(outcome.size);
         }
-        if capture_native {
-            if matches!(budget, StageBudget::Native(_)) {
-                dependency.srcmd5 = plan.info.build_dependencies[index].srcmd5.clone();
-            }
-            inputs
-                .package_pins
-                .insert(file.name().to_owned(), (record.size, record.sha256.clone()));
-        }
+        dependency.srcmd5 = plan.info.build_dependencies[index].srcmd5.clone();
+        inputs
+            .package_pins
+            .insert(file.name().to_owned(), (record.size, record.sha256.clone()));
         inputs.packages.insert(
             file.name().to_owned(),
             packages.join(index_path).join(file.filename()),
@@ -360,101 +260,6 @@ async fn stage_with_budget(
     Ok(inputs)
 }
 
-struct DiskSpace {
-    device: u64,
-    available: u64,
-    block: u64,
-}
-
-impl DiskSpace {
-    fn inspect(path: &Path) -> io::Result<Self> {
-        let stat = statvfs(path).map_err(io::Error::from)?;
-        let available = stat
-            .f_bavail
-            .checked_mul(stat.f_frsize)
-            .ok_or_else(|| io::Error::other("available disk space overflows"))?;
-        Ok(Self {
-            device: fs::metadata(path)?.dev(),
-            available,
-            block: stat.f_frsize.max(4096),
-        })
-    }
-}
-
-struct FollowupDisk {
-    guest_disk: u64,
-    swap: u64,
-    log: u64,
-}
-
-impl FollowupDisk {
-    fn check(
-        &self,
-        slot: DiskSpace,
-        cache: Option<DiskSpace>,
-        resolved: &ResolveInputsResponse,
-    ) -> Result<(), InputError> {
-        let (slot_bytes, cache_bytes) = self
-            .requirements(&slot, cache.as_ref(), resolved)
-            .ok_or(InputError::Manifest(FOLLOWUP_DISK_OVERFLOW))?;
-        match cache {
-            Some(cache) if slot.device == cache.device => {
-                let combined = slot_bytes
-                    .checked_add(cache_bytes)
-                    .ok_or(InputError::Manifest(FOLLOWUP_DISK_OVERFLOW))?;
-                require_disk_space(combined, slot.available.min(cache.available))?;
-            }
-            Some(cache) => {
-                require_disk_space(slot_bytes, slot.available)?;
-                require_disk_space(cache_bytes, cache.available)?;
-            }
-            None => require_disk_space(slot_bytes, slot.available)?,
-        }
-        Ok(())
-    }
-
-    fn requirements(
-        &self,
-        slot: &DiskSpace,
-        cache: Option<&DiskSpace>,
-        resolved: &ResolveInputsResponse,
-    ) -> Option<(u64, u64)> {
-        let block = slot.block;
-        let mut source_bytes = 0_u64;
-        let mut rpm_bytes = 0_u64;
-        for source in &resolved.sources {
-            let bytes = staged_bytes(source.size, block)?;
-            source_bytes = source_bytes.checked_add(bytes)?;
-            if source.name.ends_with(".rpm") {
-                rpm_bytes = rpm_bytes.checked_add(bytes)?;
-            }
-        }
-        let binary_bytes = sum_staged(resolved.binaries.iter().map(|binary| binary.size), block)?;
-        let cache_bytes = if let Some(cache) = cache {
-            // Even on a shared filesystem, count a cache write and a staged
-            // copy: linking is optional and build scripts can isolate packages.
-            sum_staged(
-                resolved.binaries.iter().map(|binary| binary.size),
-                cache.block,
-            )?
-        } else {
-            0
-        };
-        // KVM returns results through the swap image and extracts them on the
-        // host. Leave room for either its full contents or growth on repack.
-        let result_bytes = self.swap.max(rpm_bytes.checked_mul(2)?);
-        let slot_bytes = self
-            .guest_disk
-            .checked_add(self.swap)?
-            .checked_add(result_bytes)?
-            .checked_add(self.log.checked_next_multiple_of(block)?)?
-            .checked_add(block.checked_mul(8)?)? // staging directories and build metadata
-            .checked_add(source_bytes)?
-            .checked_add(binary_bytes)?;
-        Some((slot_bytes, cache_bytes))
-    }
-}
-
 fn staged_bytes(size: u64, block: u64) -> Option<u64> {
     // Charge one extra block for staging metadata, even for an empty file.
     size.checked_next_multiple_of(block)?.checked_add(block)
@@ -464,17 +269,6 @@ fn sum_staged(mut sizes: impl Iterator<Item = u64>, block: u64) -> Option<u64> {
     sizes.try_fold(0_u64, |total, size| {
         total.checked_add(staged_bytes(size, block)?)
     })
-}
-
-fn require_disk_space(required: u64, available: u64) -> Result<(), InputError> {
-    if required > available {
-        return Err(io::Error::new(
-            io::ErrorKind::StorageFull,
-            "insufficient disk space for pesign follow-up",
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Verified inputs and their publishable dependency provenance in build order.
@@ -514,6 +308,9 @@ async fn inspect_recipe(path: &Path) -> Result<RecipeFeatures, InputError> {
     let file = tokio::fs::File::open(path).await?;
     let length = file.metadata().await?.len();
     let too_large = || InputError::Recipe(RecipeError("build recipe exceeds 16 MiB"));
+    if length == 0 {
+        return Err(InputError::Recipe(RecipeError("empty native build recipe")));
+    }
     if length > MAX_RECIPE_BYTES {
         return Err(too_large());
     }
@@ -524,22 +321,50 @@ async fn inspect_recipe(path: &Path) -> Result<RecipeFeatures, InputError> {
     if bytes.len() as u64 > MAX_RECIPE_BYTES {
         return Err(too_large());
     }
+    std::str::from_utf8(&bytes)
+        .map_err(|_| InputError::Recipe(RecipeError("native recipe is not UTF-8")))?;
     RecipeFeatures::inspect(&bytes).map_err(InputError::Recipe)
 }
 
-/// Gives archives that obs-build exposes their own inodes before it can link them into the build.
-pub(crate) async fn isolate_packages(packages: &BTreeMap<String, PathBuf>) -> io::Result<()> {
-    if packages.is_empty() {
-        return Ok(());
+fn check_recipe(
+    plan: &BuildPlan<'_>,
+    recipe: RecipeFeatures,
+    sources: &[SourceInput],
+    kvm: bool,
+) -> Result<(), RecipeError> {
+    RecipeError::check(
+        !recipe.needs_binaries,
+        "native builder does not support requested OBS recipe inputs",
+    )?;
+    if recipe.needs_project_public_key {
+        RecipeError::check(
+            !plan.mode.is_followup(),
+            "needspubkeyforbuild is not supported for pesign follow-up",
+        )?;
+        RecipeError::check(
+            kvm && plan.dependencies == RecipeType::Spec,
+            "needspubkeyforbuild requires native KVM RPM builds",
+        )?;
+        RecipeError::check(
+            !sources
+                .iter()
+                .any(|source| project_public_key::source_name_conflicts(&source.name)),
+            "source file collides with _pubkey",
+        )?;
     }
-    let paths: Vec<_> = packages.values().cloned().collect();
-    disk(move || {
-        for path in paths {
-            detach_artifact(&path)?;
-        }
-        Ok(())
-    })
-    .await
+    if !plan.mode.is_followup() && recipe.needs_project_certificate {
+        RecipeError::check(
+            kvm && plan.dependencies == RecipeType::Spec,
+            "needssslcertforbuild requires native KVM RPM builds",
+        )?;
+        RecipeError::check(
+            !sources
+                .iter()
+                .any(|source| source_name_conflicts(&source.name)),
+            "source file collides with _projectcert.crt",
+        )?;
+    }
+    Ok(())
 }
 
 async fn verify_source(path: &Path, expected: &str) -> Result<(), InputError> {
@@ -599,16 +424,6 @@ impl<'a> Source<'a> {
         {
             return Err(InputError::Manifest(
                 "build recipe is missing from the source manifest",
-            ));
-        }
-        if recipe.ends_with("debian.control")
-            && !inputs
-                .iter()
-                .any(|source| source.record.name.ends_with(".obscpio") && source.record.size != 0)
-        {
-            // Only obs-build, inside the build root, expands the source tree.
-            return Err(InputError::Manifest(
-                "debian.control requires a nonempty .obscpio source archive",
             ));
         }
         let mut revision = Md5::new();
@@ -983,97 +798,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let result = stage_with_budget(
-            &plane,
-            None,
-            root.path(),
-            &plan,
-            &manifest,
-            &cap,
-            StageBudget::Followup(FollowupDisk {
-                guest_disk: MIB,
-                swap: MIB,
-                log: MIB,
-            }),
-        )
-        .await;
+        let result =
+            stage_with_budget(&plane, None, root.path(), &plan, &manifest, &cap, 2 * 4096).await;
         assert!(matches!(
             result,
             Err(InputError::Recipe(error))
                 if error.to_string() == "source file collides with _projectcert.crt"
         ));
         assert_eq!(fs::read_dir(root.path()).expect("slot entries").count(), 0);
-    }
-
-    #[test]
-    fn followup_checks_combined_or_separate_disk_budgets_at_the_space_boundary() {
-        const BLOCK: u64 = 4096;
-        let budget = FollowupDisk {
-            guest_disk: 10 * BLOCK,
-            swap: 4 * BLOCK,
-            log: BLOCK + 1,
-        };
-        let rpm = SourceInput {
-            name: "kernel-default.x86_64.rpm".to_owned(),
-            size: BLOCK + 1,
-            ..Default::default()
-        };
-        let manifest = ResolveInputsResponse {
-            sources: vec![
-                rpm,
-                SourceInput {
-                    name: "pesign-repackage.spec".to_owned(),
-                    size: 1,
-                    ..Default::default()
-                },
-            ],
-            binaries: vec![BinaryInput {
-                size: BLOCK + 1,
-                ..Default::default()
-            }],
-        };
-        let space = |device, available| DiskSpace {
-            device,
-            available,
-            block: BLOCK,
-        };
-        // Slot: 10 guest + 4 swap + 6 results + 2 log + 8 metadata
-        //       + 5 staged sources + 3 staged binaries.
-        let slot_bytes = 38 * BLOCK;
-        let cache_bytes = 3 * BLOCK;
-        let shared_bytes = slot_bytes + cache_bytes;
-        budget
-            .check(
-                space(1, shared_bytes),
-                Some(space(1, shared_bytes)),
-                &manifest,
-            )
-            .expect("shared filesystem fits both copies exactly");
-        budget
-            .check(space(1, slot_bytes), Some(space(2, cache_bytes)), &manifest)
-            .expect("separate filesystems each fit their copy exactly");
-        for (slot, cache) in [
-            (space(1, shared_bytes - 1), space(1, shared_bytes - 1)),
-            (space(1, slot_bytes - 1), space(2, cache_bytes)),
-            (space(1, slot_bytes), space(2, cache_bytes - 1)),
-        ] {
-            let error = budget
-                .check(slot, Some(cache), &manifest)
-                .expect_err("one byte short on either relevant filesystem");
-            assert!(matches!(
-                &error,
-                InputError::Storage(DataPlaneError::Io(error))
-                    if error.kind() == io::ErrorKind::StorageFull
-            ));
-            assert_eq!(error.outcome(), Some(JobOutcome::Badhost));
-        }
-
-        let mut oversized = manifest;
-        oversized.sources[0].size = u64::MAX;
-        assert!(matches!(
-            budget.check(space(1, u64::MAX), None, &oversized),
-            Err(InputError::Manifest(FOLLOWUP_DISK_OVERFLOW))
-        ));
     }
 
     #[test]
@@ -1093,26 +825,6 @@ mod tests {
                 "build recipe is missing from the source manifest"
             ))
         ));
-    }
-
-    #[test]
-    fn debian_control_requires_an_archive_for_the_source_tree() {
-        let mut info = source_info("_service:gen:debian.control");
-        let control = source("_service:gen:debian.control", ALPHA_MD5, ALPHA_SHA256);
-        let archive = source("source.obscpio", OMEGA_MD5, OMEGA_SHA256);
-        let listing = format!(
-            "{}  {}\n{}  {}\n",
-            control.md5, control.name, archive.md5, archive.name
-        );
-        let digest = u128::from_be_bytes(Md5::digest(listing).into());
-        info.verifymd5 = Some(format!("{digest:032x}").try_into().unwrap());
-        assert!(matches!(
-            Source::check_manifest(&plan(&info), std::slice::from_ref(&control)),
-            Err(InputError::Manifest(
-                "debian.control requires a nonempty .obscpio source archive"
-            ))
-        ));
-        assert!(Source::check_manifest(&plan(&info), &[control, archive]).is_ok());
     }
 
     #[test]
@@ -1435,7 +1147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apk_inputs_reuse_verified_cache_bytes_and_reject_a_corrupt_entry() {
+    async fn rpm_inputs_reuse_verified_cache_bytes_and_reject_a_corrupt_entry() {
         let dir = tempfile::tempdir().expect("cache and sibling slot directories");
         let cache_dir = dir.path().join("cache");
         for sha in [ALPHA_SHA256, OMEGA_SHA256] {
@@ -1461,13 +1173,14 @@ mod tests {
         let (_, cap) = watch::channel(
             CapabilityToken::try_from("obsrcap.v1.test-token".to_owned()).expect("capability"),
         );
-        let (info, resolved) = binary_fixture("APKBUILD", APK_CONFIG, "example-1.2-r0.apk");
+        let (info, resolved) =
+            binary_fixture("example.spec", "Type: spec", "example-1.2-1.x86_64.rpm");
         let plan = plan(&info);
         let mut manifest = ResolveInputsResponse {
             binaries: vec![resolved],
             ..Default::default()
         };
-        let valid = binaries(&plan, &manifest).expect("valid APK input");
+        let valid = binaries(&plan, &manifest).expect("valid RPM input");
         let file = &valid[0].1.file;
         let first_dest = first.path().join(file.filename());
         let second_dest = second.path().join(file.filename());
@@ -1475,21 +1188,21 @@ mod tests {
             cache.materialize(&plane, &cap, file, &first_dest),
             cache.materialize(&plane, &cap, file, &second_dest),
         );
-        one.expect("first slot reuses verified APK bytes");
-        two.expect("second slot reuses verified APK bytes");
+        one.expect("first slot reuses verified RPM bytes");
+        two.expect("second slot reuses verified RPM bytes");
         for path in [first_dest, second_dest] {
-            assert_eq!(fs::read(path).expect("materialized APK bytes"), b"alpha");
+            assert_eq!(fs::read(path).expect("materialized RPM bytes"), b"alpha");
         }
         manifest.binaries[0].sha256 = OMEGA_SHA256.into();
-        let corrupt = binaries(&plan, &manifest).expect("well-formed APK input");
-        let dest = second.path().join("corrupt.apk");
+        let corrupt = binaries(&plan, &manifest).expect("well-formed RPM input");
+        let dest = second.path().join("corrupt.rpm");
         assert!(matches!(
             cache
                 .materialize(&plane, &cap, &corrupt[0].1.file, &dest)
                 .await,
             Err(DataPlaneError::UntrustedUrl)
         ));
-        assert!(!dest.exists(), "the corrupt APK cannot reach the executor");
+        assert!(!dest.exists(), "the corrupt RPM cannot reach the executor");
         let corrupt_cache_path = cache_dir.join(&OMEGA_SHA256[..2]).join(OMEGA_SHA256);
         assert!(!corrupt_cache_path.exists(), "evicted the corrupt entry");
     }
@@ -1503,25 +1216,7 @@ mod tests {
                 &["example.rpm"][..],
                 "example.src.rpm",
             ),
-            (
-                "example.spec",
-                "Type: spec\nBinaryType: deb\nBuildEngine: debbuild",
-                &["example.deb"],
-                "example.rpm",
-            ),
-            (
-                "example.spec",
-                "Type: spec\nBinaryType: deb\nBuildFlags: buildengine.spec:debbuild",
-                &["example.deb"],
-                "example.rpm",
-            ),
             ("example.dsc", "Type: dsc", &["example.deb"], "example.rpm"),
-            (
-                "_service:gen:debian.control",
-                "Type: dsc",
-                &["example.deb"],
-                "example.apk",
-            ),
             (
                 "_service:gen:PKGBUILD",
                 "Type: arch",

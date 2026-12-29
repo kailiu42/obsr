@@ -4,8 +4,7 @@ Build from the repository root with a running Docker daemon and Buildx, or
 with Podman using Buildah 1.38 or newer. The service image examples target
 Linux amd64, matching CI and GHCR. Cold builds need registry and package
 repository access (Docker Hub, SUSE, Rust, plus npm for `webui`,
-openSUSE:Tools for `worker`, `pod-worker`, and `source-services`, and openSUSE
-Backports for `source-services`). Node.js 24 and pnpm 12.29.0 are installed
+and openSUSE:Tools and Backports for `source-services`). Node.js 24 and pnpm 12.29.0 are installed
 inside the asset build stage; no host Node.js, pnpm, or prebuilt frontend
 assets are needed.
 
@@ -42,23 +41,20 @@ for target in worker pod-worker; do
 done
 ```
 
-Use `worker` for the existing DaemonSet and host worker. The `pod-worker`
-target contains the pinned OBS build tools, but not QEMU or nested Podman.
+Use `worker` for the native RPM/KVM DaemonSet on x86-64 or AArch64. The
+worker needs `/dev/kvm`, `/dev/vhost-vsock`, and writable cgroup v2 CPU and
+memory delegation. It uses project boot RPMs and does not mount host boot
+files. Dedicated Yocto workers use their own
+[host setup](../worker/README.md#yocto-workers-kvm-or-rootless-podman).
+
+The `pod-worker` target runs native RPM, Debian `.dsc`, Arch, and Alpine
+builds on the certified Kubernetes scratch platform.
 It provides `/usr/local/bin/obsr-worker` for both the dedicated controller and
 its build Jobs. Push it to the configured registry and set `podWorker.image.digest`
 to the published manifest digest; do not deploy this target by mutable tag alone.
+Neither target includes obs-build.
 
-The openSUSE:Tools repository can retire old builds. If a pinned URL
-returns 404, select a matching `build` and `build-mkbaselibs` release from
-the same repository and distribution. Verify the repository signing key
-fingerprint against the trusted project key, check both RPM signatures
-with `rpmkeys --checksig --verbose`, then compute `sha256sum` for both
-packages. Update `version` and both RPM digests together in the `worker-obs-build`
-stage of `Containerfile`. Review any key rotation separately; do not
-replace the trusted key digest just to make a build pass. Run the build
-and smoke commands above before submitting the pin update.
-
-The Base images workflow checks the shared worker and `source-services`
+The Base images workflow checks the `source-services`
 openSUSE:Tools and Backports pins daily at 03:47 Asia/Shanghai. It downloads
 the pinned `noarch` and `x86_64` binary RPMs, source RPMs and repository
 keys, and reports which files are unavailable or no longer match their
@@ -68,9 +64,9 @@ SHA-256 pins. Run the same check from the repository root:
 bash deploy/container/rpm-pins.sh check
 ```
 
-If a pin fails, follow the signature verification and pin update steps
-for the affected image. The daily check does not update pins or replace
-the build's RPM signature checks.
+If a pin fails, verify the replacement RPM signatures with the trusted
+repository key before updating the `source-services` inventory. The daily
+check does not update pins or replace the build's RPM signature checks.
 
 To load the Docker-built admin image and exercise the migration Job in a
 restricted namespace, follow the [kind setup](../kind/README.md), then run:
@@ -119,9 +115,9 @@ the same origin; `obsr-webui` only serves static content.
   no setuid files. They support a read-only root filesystem and dropped
   capabilities. Mount an `emptyDir` at `/tmp` in the workload if it
   requires temporary writes.
-- The `worker` and `pod-worker` images run as UID 0 on `bci-base` and share
-  signature-verified, version-pinned obs-build. Only `worker` adds Podman
-  with `vfs` storage for nested containers and native QEMU for KVM. Run
+- The `worker` and `pod-worker` images run as UID 0 on `bci-base` and
+  neither contains the obs-build executable or RPM. `worker` includes
+  QEMU for KVM; guest boot artifacts come from verified project inputs. Run
   builds only on isolated nodes with the [worker chart settings](../helm/obsr/README.md#build-workers).
 - The chart mounts configuration at `/etc/obsr/<component>.yaml`,
   credentials at `/etc/obsr/secrets/<name>/<key>`, and CA bundles at

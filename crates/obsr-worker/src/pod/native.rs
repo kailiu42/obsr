@@ -4,7 +4,7 @@ use std::{
     io::{self, Read as _, Write as _},
     os::{fd::OwnedFd, unix::fs::PermissionsExt as _},
     path::Path,
-    process::{Child, Stdio},
+    process::{Child, Command, Stdio},
     rc::Rc,
     thread,
     time::{Duration, Instant},
@@ -29,9 +29,8 @@ use sha2::{Digest as _, Sha256};
 use super::{
     NATIVE_PREFLIGHT_EXIT_CODE,
     frames::{BuildLog, BuildSample, LOG_CHUNK_BYTES},
-    isolation::{self, Runtime},
     local_arch,
-    payload::{INPUT, NativeInput, OUTPUT, WORK},
+    payload::{INPUT, NativeInput, OUTPUT, WORK, is_kata, require_native_engine},
     storage::{Handoff, open_phase_file},
 };
 use crate::{
@@ -55,19 +54,21 @@ pub(super) const GENERATED_MAX_BYTES: usize = 100_000;
 pub(super) struct PreflightFailure(#[source] anyhow::Error);
 
 fn profile() -> Result<(TrustedProfile, &'static str, &'static [u8])> {
-    let (id, isolation, runtime, marker) = match isolation::runtime()? {
-        Runtime::Userns => (
-            "obsr-scratch-userns",
-            wire::IsolationClass::Container,
-            "userns",
-            &b"[worker] native RPM Pod (userns)\n"[..],
-        ),
-        Runtime::Kata => (
+    require_native_engine()?;
+    let (id, isolation, runtime, marker) = if is_kata()? {
+        (
             "obsr-scratch-kata",
             wire::IsolationClass::Kata,
             "kata",
-            &b"[worker] native RPM Pod (kata)\n"[..],
-        ),
+            &b"[worker] native Pod (kata)\n"[..],
+        )
+    } else {
+        (
+            "obsr-scratch-userns",
+            wire::IsolationClass::Container,
+            "userns",
+            &b"[worker] native Pod (userns)\n"[..],
+        )
     };
     Ok((
         TrustedProfile {
@@ -82,6 +83,45 @@ fn profile() -> Result<(TrustedProfile, &'static str, &'static [u8])> {
         runtime,
         marker,
     ))
+}
+
+fn no_credentials() -> Result<()> {
+    for path in [
+        "/ticket",
+        "/job",
+        "/var/run/secrets/kubernetes.io/serviceaccount",
+    ] {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => anyhow::bail!("unexpected credential or controller volume at {path}"),
+            Err(error) => {
+                return Err(error).with_context(|| format!("checking absent volume {path}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sandbox_command() -> Command {
+    let mut command = Command::new("/usr/bin/unshare");
+    command
+        .args([
+            "--mount",
+            "--propagation",
+            "unchanged",
+            "--pid",
+            "--fork",
+            "--kill-child=KILL",
+            "--net",
+            "--",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .env("LIBMOUNT_FORCE_MOUNT2", "always")
+        .current_dir(WORK)
+        .stdin(Stdio::null());
+    command
 }
 
 pub(super) fn scratch(path: &Path, readonly: bool, expected: Option<u64>) -> Result<(u64, u64)> {
@@ -232,10 +272,10 @@ pub(super) fn pack(
 }
 
 pub(super) async fn preflight() -> Result<()> {
-    isolation::no_credentials()?;
+    no_credentials()?;
     let (_, runtime, _) = profile()?;
     let (disk, _) = scratch(Path::new(WORK), false, None)?;
-    let mut command = tokio::process::Command::from(isolation::native_command());
+    let mut command = tokio::process::Command::from(sandbox_command());
     let status = command
         .kill_on_drop(true)
         .args([RUNNER, "--pod-preflight", runtime, &disk.to_string()])
@@ -252,7 +292,7 @@ pub(super) async fn run() -> Result<()> {
 fn build() -> Result<()> {
     use wire::envelope::Body;
     let (profile, runtime, marker) = profile().map_err(PreflightFailure)?;
-    isolation::no_credentials().map_err(PreflightFailure)?;
+    no_credentials().map_err(PreflightFailure)?;
     let input = Path::new(INPUT);
     let output = Path::new(OUTPUT);
     let (disk, _) = scratch(Path::new(WORK), false, None)?;
@@ -324,6 +364,7 @@ fn build() -> Result<()> {
     }
     let run = run?;
     let report = run.report;
+    let format = format.get().context("missing validated recipe format")?;
     let outcome = match wire::Outcome::try_from(report.outcome)? {
         wire::Outcome::Success => JobOutcome::Succeeded,
         wire::Outcome::RecipeFailure | wire::Outcome::Timeout | wire::Outcome::Canceled => {
@@ -342,12 +383,7 @@ fn build() -> Result<()> {
     if outcome == JobOutcome::Succeeded {
         let manifest = report.manifest.context("missing verified manifest")?;
         let artifacts = run.artifacts.context("missing verified staging")?;
-        verify_artifacts(
-            artifacts.path(),
-            &manifest,
-            format.get().context("missing validated recipe format")?,
-            &profile.architecture,
-        )?;
+        verify_artifacts(artifacts.path(), &manifest, format, &profile.architecture)?;
         fs::rename(artifacts.path(), &results)?;
         for artifact in manifest.files {
             let path = results.join(&artifact.relative_name);
@@ -361,7 +397,7 @@ fn build() -> Result<()> {
         result.files.insert(GENERATED.into(), path);
         result.outcome = JobOutcome::Genbuildreqs;
     }
-    Handoff::write(output, result)
+    Handoff::write(output, result, format)
 }
 
 fn launch(
@@ -381,7 +417,7 @@ fn launch(
     // Never forward unframed child output into Kubernetes' protocol log.
     let drain =
         thread::Builder::new().spawn(move || io::copy(&mut diagnostics, &mut io::sink()))?;
-    let child = isolation::native_command()
+    let child = sandbox_command()
         .args([
             RUNNER,
             "--pod",
@@ -400,7 +436,7 @@ fn launch(
         runner_refused.set(reap(child, success)?);
         drain
             .join()
-            .map_err(|_| anyhow::anyhow!("native RPM diagnostic drain panicked"))??;
+            .map_err(|_| anyhow::anyhow!("native diagnostic drain panicked"))??;
         Ok(())
     }))
 }

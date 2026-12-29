@@ -45,7 +45,15 @@ impl Acceptance {
             && skipped != passed
     }
 
-    fn matches_kvm(&self, arch: &str, pin: &str, selected: Option<&[u8; 32]>) -> bool {
+    fn matches_kvm(&self, arch: &str, selected: Option<&[u8; 32]>) -> bool {
+        let pin = &self.profile;
+        if pin.len() != 64
+            || !pin
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return false;
+        }
         if let Some(selected) = selected {
             let mut encoded = [0; 64];
             if hex::encode_to_slice(selected, &mut encoded).is_err() || pin.as_bytes() != encoded {
@@ -111,9 +119,7 @@ fn accepted_for(runtime: &Runtime, selected: Option<&[u8; 32]>) -> bool {
                 evidence.matches(arch, isolation, profile, image)
             });
     }
-    runtime.config.rollout.as_ref().is_some_and(|rollout| {
-        evidence.matches_kvm(arch, rollout.comparison_composition(), selected)
-    })
+    runtime.native_kvm.is_some() && evidence.matches_kvm(arch, selected)
 }
 
 #[cfg(test)]
@@ -144,13 +150,17 @@ mod tests {
         assert!(!evidence.matches("x86_64", "kata", "composition", "composition"));
         assert!(!evidence.matches("x86_64", "kvm", "other-profile", "composition"));
         assert!(!evidence.matches("x86_64", "kvm", "composition", "other-image"));
+        assert!(
+            !evidence.matches_kvm("x86_64", None),
+            "only canonical composition pins qualify"
+        );
         let selected = [7; 32];
         let pin = hex::encode(selected);
         evidence.profile.clone_from(&pin);
         evidence.image.clone_from(&pin);
-        assert!(evidence.matches_kvm("x86_64", &pin, None));
-        assert!(evidence.matches_kvm("x86_64", &pin, Some(&selected)));
-        assert!(!evidence.matches_kvm("x86_64", &pin, Some(&[8; 32])));
+        assert!(evidence.matches_kvm("x86_64", None));
+        assert!(evidence.matches_kvm("x86_64", Some(&selected)));
+        assert!(!evidence.matches_kvm("x86_64", Some(&[8; 32])));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
         assert!(load(&path).is_err());
         fs::remove_file(&path)?;

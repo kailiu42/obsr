@@ -19,30 +19,19 @@
   {{- fail "podWorker requires networkPolicy.enabled" -}}
 {{- end -}}
 {{- if and .root.Values.networkPolicy.egress.enabled (not ((get .root.Values.networkPolicy.allow "podWorker") | default dict).egress) -}}
-  {{- fail "networkPolicy.allow.podWorker.egress must allow the Kubernetes API, DNS, worker gateway, OIDC, storage and the scratch broker when native is configured" -}}
+  {{- fail "networkPolicy.allow.podWorker.egress must allow the Kubernetes API, DNS, worker gateway, OIDC, storage and the scratch broker" -}}
 {{- end -}}
-{{- if $native -}}
-  {{- if or (ne $kube.namespace "obsr-scratch-builds") $kube.runtime_class -}}
-    {{- fail "podWorker native requires the platform namespace obsr-scratch-builds and no legacy runtime_class" -}}
-  {{- end -}}
-  {{- if or (and (eq $native.runtime "obsr-scratch-userns") (ne $kube.apparmor_profile "obsr-pod-build"))
-            (and (eq $native.runtime "obsr-scratch-kata") $kube.apparmor_profile) -}}
-    {{- fail "podWorker native userns requires the shipped AppArmor profile; native Kata must omit it" -}}
-  {{- end -}}
-  {{- if or (gt (int64 $native.cpu_request_millis) (int64 $native.cpu_limit_millis))
-            (gt (int64 $native.cpu_limit_millis) (int64 $config.capacity.cpu_millis))
-            (gt (int64 $native.memory_bytes) (mul (int64 $config.capacity.memory) 1048576)) -}}
-    {{- fail "podWorker native certified CPU and memory must fit the controller's capacity" -}}
-  {{- end -}}
-  {{- $_ := required "podWorker.scratch.existingSecret is required for native" $worker.scratch.existingSecret -}}
-  {{- $_ := set $native "ca" "/etc/obsr/secrets/scratch/ca.crt" -}}
-  {{- $_ := set $native "identity" "/etc/obsr/secrets/scratch/identity.pem" -}}
-{{- else if or (eq $kube.namespace "obsr-scratch-builds")
-              (has $kube.runtime_class (list "obsr-scratch-userns" "obsr-scratch-kata")) -}}
-  {{- fail "podWorker legacy cannot use the reserved scratch namespace or RuntimeClasses" -}}
-{{- else if not (or $kube.runtime_class $kube.apparmor_profile) -}}
-  {{- fail "podWorker user namespaces require the shipped AppArmor profile" -}}
+{{- if or (and (eq $native.runtime "obsr-scratch-userns") (ne $kube.apparmor_profile "obsr-pod-build"))
+          (and (eq $native.runtime "obsr-scratch-kata") $kube.apparmor_profile) -}}
+  {{- fail "podWorker native userns requires the shipped AppArmor profile; native Kata must omit it" -}}
 {{- end -}}
+{{- if or (gt (int64 $native.cpu_request_millis) (int64 $native.cpu_limit_millis))
+          (gt (int64 $native.cpu_limit_millis) (int64 $config.capacity.cpu_millis))
+          (gt (int64 $native.memory_bytes) (mul (int64 $config.capacity.memory) 1048576)) -}}
+  {{- fail "podWorker native certified CPU and memory must fit the controller's capacity" -}}
+{{- end -}}
+{{- $_ := set $native "ca" "/etc/obsr/secrets/scratch/ca.crt" -}}
+{{- $_ := set $native "identity" "/etc/obsr/secrets/scratch/identity.pem" -}}
 {{- if ge (int64 $kube.disk_overhead_mib) (int64 $config.capacity.disk) -}}
   {{- fail "podWorker.config.capacity.disk must exceed kubernetes.disk_overhead_mib" -}}
 {{- end -}}
@@ -56,14 +45,13 @@
   {{- fail "podWorker storage must use only https://<kubernetes.storage_hostname> and job-scoped tickets, not a client identity" -}}
 {{- end -}}
 {{- $_ := set $kube "image" (include "obsr.image" .) -}}
-{{- if not $native -}}{{- $_ := unset $kube "native" -}}{{- end -}}
-{{- range $key := list "runtime_class" "apparmor_profile" -}}
-  {{- if not (get $kube $key) -}}{{- $_ := unset $kube $key -}}{{- end -}}
+{{- if not $kube.apparmor_profile -}}
+  {{- $_ := unset $kube "apparmor_profile" -}}
 {{- end -}}
 {{- $mounts := dict
     "worker" (dict "id" $kube.owner)
     "oidc" (dict "client_secret_file" "/etc/obsr/secrets/oidc/client-secret")
-    "build" (dict "obs_build" "/usr/lib/build/build" "root_dir" "/var/lib/obsr-worker/roots" "vm_type" "kube")
+    "build" (dict "root_dir" "/var/lib/obsr-worker/roots")
     "cache" (dict "dir" "/var/lib/obsr-worker/cache")
     "telemetry" (dict "listen" (printf "0.0.0.0:%s" (include "obsr.adminPort" .)))
 -}}

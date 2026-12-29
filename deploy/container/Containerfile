@@ -47,8 +47,13 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p obsr-webui \
     && install -Dm755 -t /out target/release/obsr-webui
 
-# The worker has no native backend dependencies.
-FROM builder AS worker-binary
+# Builds the Linux guest agent embedded in the worker and osc binaries.
+FROM builder AS guest-agent-builder
+RUN zypper --non-interactive install --no-recommends --download-as-needed \
+      binutils glibc-devel-static \
+    && zypper clean --all
+
+FROM guest-agent-builder AS worker-binary
 ARG TARGETARCH
 COPY --exclude=webui . .
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
@@ -63,7 +68,7 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p obsr-builder --bin obsr-builder-runner \
     && install -Dm755 -t /out target/release/obsr-builder-runner
 
-FROM builder AS osc-binary
+FROM guest-agent-builder AS osc-binary
 ARG TARGETARCH
 COPY --exclude=webui . .
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
@@ -121,12 +126,9 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
          --output-file /out/THIRD-PARTY-LICENSES.html deploy/container/about.hbs \
     && install -m644 crates/obsr-solv-sys/vendor/libsolv/LICENSE.BSD /out/libsolv-LICENSE.BSD
 
-FROM builder AS release-build
+FROM guest-agent-builder AS release-build
 ARG BUILDARCH
 ARG TARGETARCH
-RUN zypper --non-interactive install --no-recommends --download-as-needed \
-      binutils glibc-devel-static \
-    && zypper clean --all
 COPY --exclude=webui . .
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
@@ -234,70 +236,42 @@ ENV CURL_HOME=/etc/obsr/source-services
 COPY --from=source-services-rootfs /target/ /
 COPY --from=service-runner-binary /out/obsr-source-service /out/obsr-layer-fetch /out/obsr-scm-bridge /usr/bin/
 
-FROM bci-base AS worker-obs-build
+FROM bci-base AS worker-base
 LABEL org.opencontainers.image.source="https://github.com/kailiu42/obsr" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
-# Pin the openSUSE:Tools signing key (FCAD AFC8 1273 B9E7 F184 F2B0 8266 59A9 013E 5B65)
-# and package bytes, and verify the RPM signatures before installation.
-RUN set -eu; \
-    zypper --non-interactive install --no-recommends --download-as-needed \
-        curl dpkg util-linux bzip2 cpio gzip xz zstd; \
-    repo=https://download.opensuse.org/repositories/openSUSE:/Tools/16.1; \
-    version=20261221-bp161.1.3; \
-    tmp=$(mktemp -d); \
-    trap 'rm -rf "$tmp"' EXIT; \
-    cd "$tmp"; \
-    curl -fsSLo tools.key "$repo/repodata/repomd.xml.key"; \
-    curl -fsSLo build.rpm "$repo/noarch/build-$version.noarch.rpm"; \
-    curl -fsSLo build-mkbaselibs.rpm "$repo/noarch/build-mkbaselibs-$version.noarch.rpm"; \
-    printf '%s\n' \
-        'cd995054b1ae0e9662b61ad41b7bb926d48e72a5acf38812160351f5606b5c23  tools.key' \
-        'bd7840832582f06e89b959f72bdeeeaca04b731ea0d8057982d27dfa3951a3e4  build.rpm' \
-        'd84187cf2aced1d24bc88bf03ddb0b113e7b9f23604ec28f8be4dee6783372fa  build-mkbaselibs.rpm' \
-        | sha256sum --check --strict; \
-    rpmkeys --import tools.key; \
-    rpmkeys --checksig --verbose build.rpm build-mkbaselibs.rpm; \
-    zypper --non-interactive install --no-recommends --download-as-needed \
-        "$tmp/build.rpm" "$tmp/build-mkbaselibs.rpm"; \
-    zypper clean --all
+RUN zypper --non-interactive install --no-recommends --download-as-needed \
+        util-linux \
+    && zypper clean --all
 
-FROM worker-obs-build AS worker
+FROM worker-base AS worker
 RUN set -eu; \
     case "$(uname -m)" in \
         x86_64) set -- qemu-x86 qemu-seabios ;; \
         aarch64) set -- qemu-arm ;; \
-        ppc64le) set -- qemu-ppc qemu-skiboot ;; \
-        s390x) set -- qemu-s390x ;; \
-        *) echo 'Unsupported worker image architecture' >&2; exit 1 ;; \
+        *) echo 'Native RPM/KVM requires x86_64 or aarch64' >&2; exit 1 ;; \
     esac; \
     zypper --non-interactive install --no-recommends --download-as-needed \
-        "$@" podman runc e2fsprogs xfsprogs btrfsprogs; \
+        "$@" e2fsprogs; \
     zypper clean --all
-RUN --mount=type=bind,source=deploy/worker/obs-build-podman-dsc.patch,target=/tmp/obs-build-podman-dsc.patch \
-    set -eu; \
-    cd /usr/lib/build; \
-    printf '%s\n' \
-        'a799736aadde0a6b09573071d841cb81e36371505293fbb6b38a99c7ecf94e91  build-vm-podman' \
-        '2751836166bdf3fc2f02c8609612e78dd8a6df6715faaa4c78f0be8773afc634  unpackarchive' \
-        | sha256sum --check --strict; \
-    patch --batch --forward --fuzz=0 -p1 < /tmp/obs-build-podman-dsc.patch
-# Nested Podman must not depend on an overlay mount or on systemd running as PID 1.
-RUN mkdir -p /etc/containers/containers.conf.d \
-    && printf '[engine]\ncgroup_manager = "cgroupfs"\n' \
-        > /etc/containers/containers.conf.d/90-obsr-worker.conf \
-    && printf '[storage]\ndriver = "vfs"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' \
-        > /etc/containers/storage.conf
 COPY --from=licenses /out/ /usr/share/licenses/obsr/
 COPY --from=worker-binary /out/obsr-worker /usr/bin/
+RUN set -eu; \
+    test ! -e /usr/bin/build; \
+    test ! -L /usr/bin/build; \
+    packages="$(rpm -qa --qf '%{NAME}\n')"; \
+    ! printf '%s\n' "$packages" | grep -Ex 'build|build-mkbaselibs|obs-build'
 USER 0:0
 ENTRYPOINT ["/usr/bin/obsr-worker"]
 
-FROM worker-obs-build AS pod-worker
-# OBS build helpers use this marker; the container root filesystem is read-only.
-RUN mkdir -p /run && touch /run/.containerenv
+FROM worker-base AS pod-worker
 COPY --from=licenses /out/ /usr/share/licenses/obsr/
 COPY --from=worker-binary /out/obsr-worker /usr/local/bin/
 COPY --from=builder-runner-binary /out/obsr-builder-runner /usr/local/bin/
+RUN set -eu; \
+    test ! -e /usr/bin/build; \
+    test ! -L /usr/bin/build; \
+    packages="$(rpm -qa --qf '%{NAME}\n')"; \
+    ! printf '%s\n' "$packages" | grep -Ex 'build|build-mkbaselibs|obs-build'
 USER 0:0
 ENTRYPOINT ["/usr/local/bin/obsr-worker"]
 

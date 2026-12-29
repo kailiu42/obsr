@@ -138,6 +138,9 @@ expect_schema_error /api/session/key 'api.session.key=bad/key'
 expect_schema_error_args /dispatcher/capability/existingSecret --set dispatcher.enabled=true
 expect_schema_error /dispatcher/tls/existingSecret dispatcher.tls.clientCaKey=clients.pem
 expect_schema_error_args /routing/routes/worker/backend/port --set routing.routes.worker.backend.port=8080
+expect_schema_error /worker/config/build/vm_type worker.config.build.vm_type=podman
+expect_schema_error_args /worker/config/build --set worker.config.build.vm.swap=128
+expect_schema_error_args /worker/config --set worker.config.rollout.state_dir=/tmp/rollout
 expect_schema_error /worker/config/capacity/cpu_millis worker.config.capacity.cpu_millis=500m
 expect_schema_error_args /worker/config/capacity/memory --set worker.config.capacity.memory=0
 expect_schema_error_args /pesign/allowedPackages \
@@ -199,13 +202,17 @@ layer_sync_values=("${service_runner_values[@]}" --set serviceRunner.layerSync.e
   --set serviceRunner.proxy.enabled=true --set networkPolicy.egress.enabled=true \
   --set-json 'serviceRunner.controllerEgress=[{"to":[{"podSelector":{"matchLabels":{"app":"ci-dependency"}}}],"ports":[{"protocol":"TCP","port":443}]}]')
 pod_worker_values=(--values "$fixtures/pod-worker-values.yaml")
-native_pod_worker_values=("${pod_worker_values[@]}" --values "$fixtures/pod-worker-native-values.yaml")
 expect_schema_error_args /podWorker/image --set podWorker.enabled=true
 expect_schema_error_args /podWorker/config/capacity "${pod_worker_values[@]}" --set podWorker.config.capacity.disk=null
 expect_schema_error_args /podWorker/config/kubernetes/apparmor_profile "${pod_worker_values[@]}" \
   --set-string podWorker.config.kubernetes.apparmor_profile=unreviewed
-expect_schema_error_args /podWorker/config/kubernetes/native "${native_pod_worker_values[@]}" \
+expect_schema_error_args /podWorker/config/kubernetes/native "${pod_worker_values[@]}" \
   --set-string podWorker.config.kubernetes.native.runtime=unreviewed
+expect_schema_error_args /podWorker/config/kubernetes "${pod_worker_values[@]}" \
+  --set podWorker.config.kubernetes.native=null
+expect_schema_error /podWorker/config/kubernetes podWorker.config.kubernetes.runtime_class=kata
+expect_schema_error_args /podWorker/scratch/existingSecret "${pod_worker_values[@]}" \
+  --set-string podWorker.scratch.existingSecret=
 expect_schema_error_args /signer/kek/existingSecret --set signer.enabled=true
 expect_schema_error_args /cachestore/replicas "${cachestore_values[@]}" --set cachestore.replicas=2
 expect_schema_error_args /cachestore/tls/existingSecret "${cachestore_values[@]}" \
@@ -671,17 +678,12 @@ for version in 1.34.0 1.37.0; do
     --set-json 'worker.config.capacity={"cpu_millis":3500,"memory":8192,"disk":65536}' \
     --set-json 'worker.resources.limits={"devices.example.net/kvm":1}'
   if [[ "$version" == 1.37.0 ]]; then
-    render_case "$version" "$render_dir" pod-worker "${pod_worker_values[@]}"
+    render_case "$version" "$render_dir" pod-worker-userns "${pod_worker_values[@]}"
     render_case "$version" "$render_dir" pod-worker-kata "${pod_worker_values[@]}" \
-      --set-string podWorker.config.kubernetes.runtime_class=kata-build \
-      --set-string podWorker.config.kubernetes.apparmor_profile=
-    render_case "$version" "$render_dir" pod-worker-native "${native_pod_worker_values[@]}"
-    render_case "$version" "$render_dir" pod-worker-native-kata "${native_pod_worker_values[@]}" \
       --set-string podWorker.config.kubernetes.native.runtime=obsr-scratch-kata \
       --set-string podWorker.config.kubernetes.apparmor_profile=
     python3 "$chart_dir/tests/pod_worker_contract.py" "$render_dir/default.yaml" \
-      "$render_dir/pod-worker.yaml" "$render_dir/pod-worker-kata.yaml" \
-      "$render_dir/pod-worker-native.yaml" "$render_dir/pod-worker-native-kata.yaml"
+      "$render_dir/pod-worker-userns.yaml" "$render_dir/pod-worker-kata.yaml"
   fi
   validate_signer_policy_selector "$render_dir/dev.yaml" "$signer_policy"
   cp "$signer_policy" "$render_dir/"

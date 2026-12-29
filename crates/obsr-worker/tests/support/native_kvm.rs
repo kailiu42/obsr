@@ -1,26 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Compile the existing TLS harness in this module so the native-only setup
-// can reuse its private storage, TLS, IdP, and worker process helpers.
 include!("mod.rs");
 
+#[path = "worker.rs"]
+mod worker;
+
+use std::fs::{self, File};
 use std::io::Read as _;
-use std::os::unix::fs::DirBuilderExt as _;
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result, ensure};
-use obsr_builder::kvm::{
-    BootPlan, PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES, PROJECT_BOOT_OVERLAY_MAX_BYTES,
-    PROJECT_BOOT_PAIR_MAX_BYTES,
-};
 use obsr_proto::PROJECT_BOOT_PROTOCOL_REVISION;
-use obsr_proto::builder::v1::{Manifest, Outcome};
 use obsr_proto::worker::v1::{
     BinaryInput, ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
     session_response::Message as ToWorker,
 };
 use prost::Message as _;
-use serde_json::Value;
+use storage::ReplayInputs;
+use tempfile::TempDir;
+use worker::{MIB, Settings, Worker};
 
 use crate::fixture::{
     ARCH, DISK, IMAGE, LOCK, MEMORY, docker, has_log_line, install_and_apply, log_tail,
@@ -42,17 +41,8 @@ const PROJECT: &str = "openSUSE:Leap:16.0";
 const REPOSITORY: &str = "standard";
 const CERT_CHECKED: &str = "obsr-native-project-certificate-verified";
 const PUBLIC_KEY_CHECKED: &str = "obsr-native-project-public-key-verified";
-const OBS_BUILD: &str = "/usr/bin/build";
 const BUILD_CONFIG: &str = "Type: spec";
-const MIB: u64 = 1024 * 1024;
-const INPUT_MIB: u64 = 1024;
-const MAX_OUTPUT_MIB: u64 = 32;
-const FILESYSTEM_MIB: u64 = 272;
-const GUEST_RESERVED_MIB: u64 = 128;
-const HOST_OVERHEAD_MIB: u64 = 256;
-const MAX_SHADOW_LOG: u64 = 64 * 1024;
 const RPM_MAGIC: [u8; 4] = [0xed, 0xab, 0xee, 0xdb];
-const LEGACY_BOOT_LOCK: &str = include_str!("../fixtures/legacy-kvm-rpms.lock");
 
 pub(super) async fn check_native_project_certificate(boot: &FrozenBoot) -> Result<()> {
     static RECIPE: OnceLock<String> = OnceLock::new();
@@ -62,9 +52,9 @@ pub(super) async fn check_native_project_certificate(boot: &FrozenBoot) -> Resul
             .get_or_init(|| CERTIFICATE_SPEC.replace("@SHA256@", &hex_sha256(PROJECT_CERTIFICATE)));
         [(CERTIFICATE_FILENAME, recipe.as_bytes())]
     });
-    check_compare(
+    check_build(
         boot,
-        CompareCase {
+        BuildCase {
             package: CERTIFICATE_PACKAGE,
             job: 41,
             spec: CERTIFICATE_FILENAME,
@@ -72,7 +62,7 @@ pub(super) async fn check_native_project_certificate(boot: &FrozenBoot) -> Resul
             certificate: Some(PROJECT_CERTIFICATE),
             public_key: None,
             version_release: "1-1",
-            baseline: &hex_sha256(sources[0].1),
+            source_pin: &hex_sha256(sources[0].1),
             recipe_log: &[CERT_CHECKED],
         },
     )
@@ -84,9 +74,9 @@ pub(super) async fn check_native_project_public_key(boot: &FrozenBoot) -> Result
     static SOURCES: OnceLock<[SourceView; 1]> = OnceLock::new();
     let key = project_public_key_armor();
     let recipe = RECIPE.get_or_init(|| PUBLIC_KEY_SPEC.replace("@SHA256@", &hex_sha256(key)));
-    check_compare(
+    check_build(
         boot,
-        CompareCase {
+        BuildCase {
             package: PUBLIC_KEY_PACKAGE,
             job: 43,
             spec: PUBLIC_KEY_FILENAME,
@@ -94,18 +84,18 @@ pub(super) async fn check_native_project_public_key(boot: &FrozenBoot) -> Result
             certificate: None,
             public_key: Some(key),
             version_release: "1-1",
-            baseline: &hex_sha256(recipe.as_bytes()),
+            source_pin: &hex_sha256(recipe.as_bytes()),
             recipe_log: &[PUBLIC_KEY_CHECKED],
         },
     )
     .await
 }
 
-pub(super) async fn check_rpm_compare(boot: &FrozenBoot) -> Result<()> {
-    let (baseline, version_release, sources) = patch_sources()?;
-    check_compare(
+pub(super) async fn check_native_rpm(boot: &FrozenBoot) -> Result<()> {
+    let (source_pin, version_release, sources) = patch_sources()?;
+    check_build(
         boot,
-        CompareCase {
+        BuildCase {
             package: PATCH_PACKAGE,
             job: 42,
             spec: PATCH_SPEC,
@@ -113,7 +103,7 @@ pub(super) async fn check_rpm_compare(boot: &FrozenBoot) -> Result<()> {
             certificate: None,
             public_key: None,
             version_release: &version_release,
-            baseline,
+            source_pin,
             recipe_log: PATCH_TESTS,
         },
     )
@@ -122,7 +112,7 @@ pub(super) async fn check_rpm_compare(boot: &FrozenBoot) -> Result<()> {
 
 type SourceView = (&'static str, &'static [u8]);
 
-struct CompareCase<'a> {
+struct BuildCase<'a> {
     package: &'a str,
     job: u64,
     spec: &'a str,
@@ -130,13 +120,13 @@ struct CompareCase<'a> {
     certificate: Option<&'a [u8]>,
     public_key: Option<&'a [u8]>,
     version_release: &'a str,
-    baseline: &'a str,
+    source_pin: &'a str,
     recipe_log: &'a [&'a str],
 }
 
-async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
+async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
     const LEASE: u64 = 11;
-    let CompareCase {
+    let BuildCase {
         package,
         job,
         spec,
@@ -144,11 +134,10 @@ async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
         certificate,
         public_key,
         version_release,
-        baseline,
+        source_pin,
         recipe_log,
     } = case;
     let revision = source_revision(sources);
-    let bundle = boot.comparison_plan()?;
     let (binaries, dependencies) = native_rpms(boot)?;
     let capture = if package == PATCH_PACKAGE {
         std::env::var_os("OBSR_NATIVE_KVM_RAW_CAPTURE")
@@ -193,12 +182,22 @@ async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
         jobs: 1,
         cpu_limit_millis: 1_000,
     };
-    let (mut worker, group) = native_worker(
-        &bundle,
+    let mut worker = Worker::start(
         ReplayInputs { sources, binaries },
-        &grant,
-        baseline,
-        public_key.is_some(),
+        ProjectServices {
+            certificate: certificate.is_some(),
+            public_key: public_key.is_some(),
+        },
+        &Settings {
+            memory_mib: MEMORY / MIB,
+            root_mib: DISK / MIB,
+            input_mib: 1024,
+            output_mib: 32,
+            filesystem_mib: 272,
+            guest_reserved_mib: 128,
+            max_output_files: 4,
+            cache_mib: 512,
+        },
     )
     .await?;
     if let Some(pem) = certificate {
@@ -208,21 +207,17 @@ async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
         worker.gateway.project_public_key(key.to_vec());
     }
     worker.storage.require_lease(LEASE);
-    let session = tokio::select! {
-        session = worker.gateway.accept_within(Duration::from_secs(45)) => session,
-        _ = worker.child.wait() => None,
-    };
-    let mut session =
-        session.with_context(|| format!("compare worker did not connect: {}", worker.output()))?;
+    worker.storage.require_input_capability(job, LEASE);
+    let mut session = worker.connect().await?;
     ensure!(
         session.hello.execution_class() == ExecutionClass::Kvm
             && session.hello.protocol_revision == PROJECT_BOOT_PROTOCOL_REVISION
-            && !session
+            && session
                 .hello
                 .capabilities
                 .iter()
                 .any(|c| c == "native-kvm-rpm-v1"),
-        "an unpromoted compare worker must not advertise native primary: {:?}",
+        "worker did not negotiate the native RPM capability: {:?}",
         session.hello
     );
     session
@@ -230,13 +225,13 @@ async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
         .await;
     ensure!(
         session.ready().await.free_slots == 1,
-        "compare worker was not ready"
+        "native worker was not ready"
     );
     if let Some(capture) = &capture {
         fs::write(capture.path().join("buildinfo.xml"), &buildinfo)?;
         fs::write(
             capture.path().join("source.sha256"),
-            format!("{baseline}\n"),
+            format!("{source_pin}\n"),
         )?;
         fs::write(capture.path().join("grant.pb"), grant.encode_to_vec())?;
     }
@@ -247,21 +242,26 @@ async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
     let finished = session
         .finished_within(job, Duration::from_secs(1_260))
         .await;
-    let sample = worker.root.path().join("capture/sample");
+    let daemon_log = worker.output();
     ensure!(
         finished.outcome() == JobOutcome::Succeeded && finished.committed,
-        "obs-build primary did not succeed and commit: {finished:?}\n{}\n{}\nshadow: {}\n{}",
-        worker.output(),
+        "native worker did not succeed and commit: {finished:?}\n{daemon_log}\n{}",
         log_tail(&worker.gateway.live_log(job)),
-        fs::read_to_string(sample.join("observation.json"))
-            .unwrap_or_else(|error| error.to_string()),
-        log_tail(&fs::read(sample.join("logfile")).unwrap_or_default()),
     );
+    let boot_sha256 = hex::encode(boot.sha256);
+    ensure!(
+        daemon_log.lines().any(|line| {
+            line.contains("selected native KVM boot inputs") && line.contains(&boot_sha256)
+        }),
+        "worker did not boot the pinned project RPM {boot_sha256}:\n{daemon_log}"
+    );
+    let active_lease = [(job, 1, session.access_generation, LEASE)];
+    assert_eq!(worker.gateway.resolve_requests(), active_lease);
     let requests = worker.gateway.certificate_requests();
     if certificate.is_some() {
         ensure!(
-            requests == [(job, 1, session.access_generation, LEASE)],
-            "expected one project certificate lookup for both builds: {requests:?}"
+            requests == active_lease,
+            "expected one project certificate lookup under the active lease: {requests:?}"
         );
     } else {
         ensure!(
@@ -272,8 +272,8 @@ async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
     let requests = worker.gateway.public_key_requests();
     if public_key.is_some() {
         ensure!(
-            requests == [(job, 1, session.access_generation, LEASE)],
-            "expected one project public key lookup for both builds: {requests:?}"
+            requests == active_lease,
+            "expected one project public key lookup under the active lease: {requests:?}"
         );
     } else {
         ensure!(
@@ -291,22 +291,22 @@ async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
             format!("{package}-debugsource-{version_release}.{ARCH}.rpm"),
         ]);
     }
-    let shadow_log = check_shadow(&sample, &bundle, job, &group, recipe_log, &artifacts)
-        .with_context(|| worker.output())?;
-    let primary = capture
+    let outputs = capture
         .as_ref()
         .map_or(worker.root.path(), TempDir::path)
-        .join("primary");
-    fs::create_dir(&primary)?;
+        .join("native");
+    fs::create_dir(&outputs)?;
     assert_eq!(worker.gateway.starts(job), 1);
     assert_eq!(worker.gateway.begin_count(), 1);
     let mut expected = vec!["_buildenv", "_statistics", "logfile", "meta"];
     expected.extend(artifacts.iter().map(String::as_str));
     expected.sort_unstable();
-    assert_eq!(worker.storage.staged_names(job), expected);
+    assert_eq!(worker.storage.staged_names(job, 1), expected);
     worker.gateway.check_publication(job, 1, |calls| {
         let commit = calls[0];
         assert_eq!(commit.request.outcome(), JobOutcome::Succeeded);
+        assert_eq!(commit.access_generation, session.access_generation);
+        assert_eq!(commit.capability_generation, LEASE);
         assert_eq!(
             (commit.request.attempt, commit.request.lease_id),
             (1, LEASE)
@@ -319,48 +319,24 @@ async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
             .collect();
         published.sort_unstable();
         assert_eq!(published, expected);
-        let (log, _) = replay::verified_upload(&worker, commit, "logfile");
-        let text = String::from_utf8_lossy(&log);
+        let (log, _) = replay::verified_upload(&worker.storage, commit, "logfile");
         assert!(
-            text.contains("booting kvm..."),
-            "obs-build did not boot KVM:\n{}",
+            recipe_log.iter().all(|marker| has_log_line(&log, marker)),
+            "native recipe output missing:\n{}",
             log_tail(&log)
-        );
-        let recipe_lines = || {
-            text.lines().map(|line| {
-                if let Some((_, line)) = line
-                    .strip_prefix('[')
-                    .and_then(|line| line.split_once("] "))
-                {
-                    line
-                } else {
-                    line
-                }
-            })
-        };
-        assert!(
-            recipe_log
-                .iter()
-                .all(|marker| recipe_lines().filter(|line| line == marker).count() == 1),
-            "obs-build recipe output missing:\n{}",
-            log_tail(&log)
-        );
-        assert!(
-            !contains_bytes(&log, &shadow_log),
-            "primary archived the shadow log"
         );
         for name in expected.iter().copied().filter(|name| *name != "logfile") {
-            let (bytes, _) = replay::verified_upload(&worker, commit, name);
+            let (bytes, _) = replay::verified_upload(&worker.storage, commit, name);
             if name.ends_with(".rpm") {
                 assert!(
                     bytes.starts_with(&RPM_MAGIC),
-                    "primary result {name} is not an RPM"
+                    "native result {name} is not an RPM"
                 );
             }
-            fs::write(primary.join(name), bytes).expect("save verified primary upload");
+            fs::write(outputs.join(name), bytes).expect("save verified upload");
         }
-        fs::write(primary.join("logfile"), log).expect("save verified primary log");
-        let meta = fs::read_to_string(primary.join("meta")).expect("read verified metadata");
+        fs::write(outputs.join("logfile"), log).expect("save verified native log");
+        let meta = fs::read_to_string(outputs.join("meta")).expect("read verified metadata");
         assert_eq!(
             meta.lines().next(),
             Some(format!("{revision}  {package}").as_str()),
@@ -368,63 +344,27 @@ async fn check_compare(boot: &FrozenBoot, case: CompareCase<'_>) -> Result<()> {
         );
         if capture.is_some() {
             fs::write(
-                primary.join("commit-request.pb"),
+                outputs.join("commit-request.pb"),
                 commit.request.encode_to_vec(),
             )
             .expect("save the accepted harness commit request");
         }
     });
-    ensure!(
-        !contains_bytes(&worker.gateway.live_log(job), &shadow_log),
-        "shadow log went to the live gateway stream"
-    );
     if package == PATCH_PACKAGE {
-        for directory in [&primary, &sample.join("artifacts")] {
-            install_and_apply(
-                &directory.join(&artifacts[0]),
-                &directory.join(&artifacts[1]),
-            )?;
-        }
+        install_and_apply(&outputs.join(&artifacts[0]), &outputs.join(&artifacts[1]))?;
     }
-    if let Some(capture) = capture {
-        let shadow = capture.path().join("shadow");
-        fs::create_dir(&shadow)?;
-        fs::create_dir(shadow.join("artifacts"))?;
-        for artifact in &artifacts {
-            let path = Path::new("artifacts").join(artifact);
-            fs::copy(sample.join(&path), shadow.join(path))?;
-        }
-        for file in ["logfile", "observation.json", "_buildenv", "_statistics"] {
-            fs::copy(sample.join(file), shadow.join(file))?;
-        }
+    if let Some(capture) = &capture {
+        fs::write(capture.path().join("worker.log"), &daemon_log)?;
         fs::write(
             capture.path().join("job-finished.pb"),
             finished.encode_to_vec(),
         )?;
+    }
+    worker.stop(session).await?;
+    if let Some(capture) = capture {
         eprintln!("private KVM harness capture: {}", capture.keep().display());
     }
-    worker.terminate();
-    ensure!(
-        worker.exited().await.success(),
-        "compare worker failed to stop: {}",
-        worker.output()
-    );
-    let cgroup = worker
-        .replay_group
-        .as_deref()
-        .context("missing test cgroup")?;
-    for child in fs::read_dir(cgroup)? {
-        let child = child?;
-        if child.file_type()?.is_dir() {
-            fs::remove_dir(child.path())?;
-        }
-    }
-    fs::remove_dir(cgroup)?;
     Ok(())
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|part| part == needle)
 }
 
 fn patch_sources() -> Result<(&'static str, String, &'static [SourceView])> {
@@ -515,261 +455,6 @@ fn patch_sources() -> Result<(&'static str, String, &'static [SourceView])> {
     Ok((digest, version_release, views))
 }
 
-fn check_shadow(
-    sample: &Path,
-    bundle: &BootPlan,
-    job: u64,
-    group: &str,
-    markers: &[&str],
-    artifacts: &[String],
-) -> Result<Vec<u8>> {
-    let observation: Value = serde_json::from_reader(
-        File::open(sample.join("observation.json"))
-            .context("missing private shadow observation")?,
-    )?;
-    let mut log = Vec::new();
-    File::open(sample.join("logfile"))?
-        .take(MAX_SHADOW_LOG + 1)
-        .read_to_end(&mut log)?;
-    ensure!(
-        observation["job_id"] == job
-            && observation["attempt"] == 1
-            && observation["group"] == group
-            && observation["outcome"] == Outcome::Success.as_str_name()
-            && observation["composition_sha256"]
-                == hex::encode(bundle.identity().composition_sha256),
-        "shadow observation did not report success for this attempt and frozen project boot: {observation}\n{}",
-        log_tail(&log)
-    );
-    ensure!(
-        log.len() as u64 <= MAX_SHADOW_LOG
-            && markers.iter().all(|marker| has_log_line(&log, marker))
-            && !String::from_utf8_lossy(&log).contains("booting kvm..."),
-        "unexpected private shadow log:\n{}",
-        log_tail(&log)
-    );
-    let encoded = observation["manifest_protobuf"]
-        .as_str()
-        .context("successful shadow observation has no manifest")?;
-    let manifest = Manifest::decode(hex::decode(encoded)?.as_slice())?;
-    ensure!(
-        manifest.files.len() == artifacts.len(),
-        "shadow manifest contains unexpected files"
-    );
-    let mut remaining = MAX_OUTPUT_MIB * MIB;
-    let mut count = 0;
-    for entry in fs::read_dir(sample.join("artifacts"))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let size = entry.metadata()?.len();
-        ensure!(
-            artifacts.iter().any(|expected| name == expected.as_str())
-                && entry.file_type()?.is_file(),
-            "unexpected shadow artifact: {name:?}"
-        );
-        remaining = remaining
-            .checked_sub(size)
-            .context("shadow artifacts exceeded their byte budget")?;
-        let declared = manifest
-            .files
-            .iter()
-            .find(|file| name == file.relative_name.as_str())
-            .with_context(|| format!("shadow artifact not in manifest: {name:?}"))?;
-        let bytes = fs::read(entry.path())?;
-        ensure!(
-            bytes.starts_with(&RPM_MAGIC)
-                && bytes.len() as u64 == declared.size_bytes
-                && Sha256::digest(&bytes)[..] == declared.sha256,
-            "shadow artifact {name:?} is not the verified RPM in the manifest"
-        );
-        count += 1;
-    }
-    ensure!(
-        count == artifacts.len(),
-        "expected a shadow RPM and SRPM, found {count} files"
-    );
-    Ok(log)
-}
-
-async fn native_worker(
-    bundle: &BootPlan,
-    replay: ReplayInputs,
-    grant: &ResourceGrant,
-    baseline: &str,
-    public_key_service: bool,
-) -> Result<(Worker, String)> {
-    ensure!(
-        rustix::process::geteuid().is_root() && Path::new(OBS_BUILD).is_file(),
-        "run as root on a disposable KVM worker with {OBS_BUILD} installed"
-    );
-    let delegated = fs::canonicalize(
-        std::env::var_os("OBSR_NATIVE_KVM_CGROUP").context("set OBSR_NATIVE_KVM_CGROUP")?,
-    )?;
-    ensure!(
-        delegated.join("cgroup.type").is_file(),
-        "OBSR_NATIVE_KVM_CGROUP must refer to a dedicated cgroup v2 directory"
-    );
-    let pki = Pki::new();
-    let storage = StoreServer::start(&pki, Some(replay)).await;
-    let idp = Idp::start(&pki, 1_800).await;
-    let gateway = GatewayServer::start_with_project_inputs(
-        &pki,
-        idp.credentials.clone(),
-        &storage,
-        ProjectServices {
-            certificate: true,
-            public_key: public_key_service,
-        },
-    )
-    .await;
-    let root = tempfile::tempdir()?;
-    let ca = root.path().join("ca.pem");
-    let cert = root.path().join("client.pem");
-    let key = root.path().join("client.key");
-    let secret = root.path().join("secret");
-    fs::write(&ca, pki.ca)?;
-    fs::write(&cert, pki.client_cert)?;
-    write_private(&key, &pki.client_key);
-    write_private(&secret, SECRET);
-
-    let config = root.path().join("worker.yaml");
-    let capture_dir = root.path().join("capture");
-    let evidence_dir = root.path().join("evidence");
-    for dir in [&capture_dir, &evidence_dir] {
-        fs::DirBuilder::new().mode(0o700).create(dir)?;
-    }
-    let manifest = hex::encode(bundle.identity().composition_sha256);
-    let configuration = hex_sha256(BUILD_CONFIG.as_bytes());
-    let quota = hex_sha256(&grant.encode_to_vec());
-    fs::write(
-        &config,
-        format!(
-            r#"
-capacity: {{cpu_millis: 2000, memory: 8192, disk: 4096}}
-worker:
-  id: integration-worker
-  pool: integration
-  hostarch: {ARCH}
-  slots: 1
-  jobs: 1
-  shutdown_grace: 3s
-gateway:
-  url: "{gateway_url}"
-  ca_file: "{ca}"
-  cert_file: "{cert}"
-  key_file: "{key}"
-oidc:
-  issuer: "{issuer}"
-  client_id: "{CLIENT_ID}"
-  client_secret_file: "{secret}"
-  ca_file: "{ca}"
-storage:
-  trusted_origins: ["{origin}"]
-  ca_file: "{ca}"
-build:
-  obs_build: {OBS_BUILD}
-  root_dir: "{roots}"
-  vm_type: kvm
-  timeout: 20m
-  logidlelimit: 5m
-  logsizelimit: 8388608
-  kill_grace: 3s
-  vm: {{memory: {memory}, disk: {disk}, swap: 128, overhead: {HOST_OVERHEAD_MIB}, filesystem: ext4}}
-  native_kvm:
-    input_mib: {INPUT_MIB}
-    output_mib: {MAX_OUTPUT_MIB}
-    filesystem_mib: {FILESYSTEM_MIB}
-    guest_reserved_mib: {GUEST_RESERVED_MIB}
-    max_output_files: 4
-rollout:
-  state_dir: {state_dir:?}
-  evidence_dir: {evidence_dir:?}
-  capture_dir: {capture_dir:?}
-  evidence_ttl_secs: 3600
-  kvm_manifest_sha256: "{manifest}"
-  groups:
-    - pool: integration
-      format: rpm
-      arch: {ARCH}
-      profile: "kvm:{manifest}"
-      configuration: "{configuration}"
-      baseline: "{baseline}"
-      legacy_version: acceptance
-      legacy_worker_image: "sha256:{legacy_image}"
-      candidate_engine: native
-      candidate_version: acceptance
-      candidate_worker_image: "sha256:{candidate_image}"
-      quota: "{quota}"
-  shadow: {{cpu_millis: 1000, memory_bytes: {shadow_memory}, disk_bytes: {shadow_disk}}}
-cache:
-  dir: "{cache}"
-  size: 536870912
-telemetry:
-  listen: "127.0.0.1:0"
-"#,
-            gateway_url = gateway.url,
-            issuer = idp.issuer,
-            origin = storage.origin,
-            ca = ca.display(),
-            cert = cert.display(),
-            key = key.display(),
-            secret = secret.display(),
-            roots = root.path().join("roots").display(),
-            cache = root.path().join("cache").display(),
-            memory = MEMORY / MIB,
-            disk = DISK / MIB,
-            state_dir = root.path().join("state"),
-            // Test-local group labels only; the empty evidence directory never permits promotion.
-            legacy_image = hex_sha256(b"acceptance:obs-build"),
-            candidate_image = hex_sha256(b"acceptance:native"),
-            shadow_memory = MEMORY
-                + (GUEST_RESERVED_MIB + HOST_OVERHEAD_MIB) * MIB
-                + (INPUT_MIB * MIB)
-                    .min(PROJECT_BOOT_PAIR_MAX_BYTES + PROJECT_BOOT_OVERLAY_MAX_BYTES + 3)
-                + PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES,
-            shadow_disk = DISK + (INPUT_MIB + FILESYSTEM_MIB + 2 * MAX_OUTPUT_MIB + 3) * MIB,
-        ),
-    )?;
-    rollout(&config, &["init"]).await?;
-    let status: Value = serde_json::from_slice(&rollout(&config, &["status"]).await?)?;
-    let groups = status["groups"]
-        .as_object()
-        .context("missing rollout groups")?;
-    ensure!(groups.len() == 1, "expected one configured rollout group");
-    let group = groups.keys().next().context("missing rollout group ID")?;
-    rollout(&config, &["compare", group]).await?;
-
-    let replay_group = delegated.join(root.path().file_name().context("unnamed fixture root")?);
-    fs::create_dir(&replay_group).context("create delegated cgroup for the compare worker")?;
-    let child = Worker::spawn(root.path(), Some(&replay_group));
-    Ok((
-        Worker {
-            child,
-            root,
-            replay_group: Some(replay_group),
-            gateway,
-            storage,
-            idp,
-        },
-        group.to_owned(),
-    ))
-}
-
-async fn rollout(config: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_obsr-worker"))
-        .args(["rollout", "--config"])
-        .arg(config)
-        .args(args)
-        .output()
-        .await?;
-    ensure!(
-        output.status.success(),
-        "rollout {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(output.stdout)
-}
-
 fn native_rpms(boot: &FrozenBoot) -> Result<(Vec<storage::LockedBinary>, String)> {
     let cache = fs::canonicalize(
         std::env::var_os("OBSR_LEAP_PATCH_FIXTURE").context("set OBSR_LEAP_PATCH_FIXTURE")?,
@@ -788,7 +473,7 @@ fn native_rpms(boot: &FrozenBoot) -> Result<(Vec<storage::LockedBinary>, String)
         "%|SIGMD5?{%{SIGMD5}}:{%{SHA256HEADER}}|\n",
     ]);
     let mut rpms = Vec::new();
-    for line in LOCK.lines().chain(LEGACY_BOOT_LOCK.lines()) {
+    for line in LOCK.lines() {
         let mut columns = line.split_ascii_whitespace();
         let [
             Some(sha256),
@@ -864,32 +549,8 @@ fn native_rpms(boot: &FrozenBoot) -> Result<(Vec<storage::LockedBinary>, String)
         if name == BOOT_NAME {
             dependencies.push_str(r#" vminstall="1""#);
         }
-        // obs-build must boot and initialize the RPM database before installing
-        // the normal dependency set. The native replay sees the same directives.
-        if name.starts_with("lib")
-            || matches!(
-                name,
-                "bash"
-                    | "bash-sh"
-                    | "compat-usrmerge-tools"
-                    | "coreutils"
-                    | "cpio"
-                    | "diffutils"
-                    | "filesystem"
-                    | "findutils"
-                    | "gawk"
-                    | "glibc"
-                    | "grep"
-                    | "hostname"
-                    | "perl"
-                    | "perl-base"
-                    | "rpm"
-                    | "sed"
-                    | "tar"
-                    | "util-linux"
-            )
-        {
-            dependencies.push_str(r#" preinstall="1""#);
+        if name == "filesystem" {
+            dependencies.push_str(r#" preinstall="1" runscripts="1""#);
         }
         dependencies.push_str("/>\n");
         binaries.push(storage::LockedBinary {

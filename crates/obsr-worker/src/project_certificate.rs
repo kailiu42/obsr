@@ -1,10 +1,9 @@
 //! Validates the public signing certificate before handing it to a build.
 
-use std::{fmt, io, path::Path, str};
+use std::{fmt, str};
 
 use obsr_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES;
 use thiserror::Error;
-use tokio::{fs, io::AsyncWriteExt as _};
 use x509_parser::oid_registry::OID_PKCS1_SHA256WITHRSA;
 use x509_parser::public_key::PublicKey;
 use x509_parser::time::ASN1Time;
@@ -59,13 +58,6 @@ impl ProjectCertificate {
     /// Returns the original validated PEM without changing its encoding.
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
-    }
-
-    /// Writes the certificate in a private source directory without replacing any entry.
-    pub(crate) async fn write_new(&self, source_dir: &Path) -> io::Result<()> {
-        let mut file = fs::File::create_new(source_dir.join(FILE_NAME)).await?;
-        file.write_all(self.as_bytes()).await?;
-        file.flush().await
     }
 
     fn parse_at(pem: Vec<u8>, now: ASN1Time) -> Result<Self, CertificateError> {
@@ -151,37 +143,6 @@ mod tests {
         let cert = at(pem.as_bytes(), NOT_BEFORE).expect("valid CRLF PEM");
         assert_eq!(cert.as_bytes(), pem.as_bytes());
         assert_eq!(format!("{cert:?}"), "ProjectCertificate { .. }");
-    }
-
-    #[tokio::test]
-    async fn refuses_directory_and_link_collisions_when_installing_the_pem() -> anyhow::Result<()> {
-        let cert = at(PEM.as_bytes(), NOT_BEFORE)?;
-        let sources = tempfile::tempdir()?;
-        let reserved = sources.path().join(FILE_NAME);
-        let target = sources.path().join("tracked-source");
-        fs::write(&target, b"keep").await?;
-        for entry in ["directory", "hard link", "dangling symlink"] {
-            match entry {
-                "directory" => fs::create_dir(&reserved).await?,
-                "hard link" => fs::hard_link(&target, &reserved).await?,
-                _ => fs::symlink("missing", &reserved).await?,
-            }
-            assert_eq!(
-                cert.write_new(sources.path()).await.unwrap_err().kind(),
-                io::ErrorKind::AlreadyExists,
-                "replaced a {entry}"
-            );
-            if entry == "directory" {
-                fs::remove_dir(&reserved).await?;
-            } else {
-                fs::remove_file(&reserved).await?;
-            }
-        }
-        assert_eq!(fs::read(target).await?, b"keep");
-        assert!(!sources.path().join("missing").exists());
-        cert.write_new(sources.path()).await?;
-        assert_eq!(fs::read(reserved).await?, PEM.as_bytes());
-        Ok(())
     }
 
     #[test]

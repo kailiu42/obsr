@@ -3,7 +3,6 @@ worker:
   pool: default
   slots: 1
   jobs: 2
-  threads: 1
   capabilities: []
   shutdown_grace: 5m
 
@@ -31,15 +30,13 @@ storage:
   # client_identity_file: /etc/obsr/secrets/storage/identity.pem
 
 build:
-  obs_build: /usr/bin/build  # Omit for native-only KVM workers; required for an executor rollout.
   root_dir: /var/lib/obsr-worker/roots
-  # Supported backends: kvm for production, podman for development and end-to-end testing.
   vm_type: kvm
+  # The project's frozen VMinstall inputs supply the boot RPMs.
+  native_kvm: {}
   vm:
     overhead: 512  # MiB reserved per KVM build for QEMU
-  # Enable native RPM/KVM execution with native_kvm: {} and supply
-  # kernel-obs-build in the project's frozen VMinstall list. Without this
-  # block, the worker runs obs-build. The budget overrides below are optional.
+  # Optional budget settings under native_kvm:
   # native_kvm:
   #   input_mib: 4096
   #   output_mib: 2048

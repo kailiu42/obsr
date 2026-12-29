@@ -1,6 +1,6 @@
 //! Domain: `obsr-worker`.
 //!
-//! Owns build worker sessions, executor abstractions, obs-build input
+//! Owns build worker sessions, native build input
 //! preparation, log streaming, and the binary cache.
 //!
 //! RFC-0001 §§4, 8–9; OBSR-23.
@@ -20,20 +20,12 @@ mod project_certificate;
 mod project_public_key;
 mod recipe_checks;
 mod resources;
-mod rollout;
 mod session;
 mod slot;
 mod upload;
 mod yocto;
 
-use std::{
-    collections::BTreeSet,
-    ffi::OsStr,
-    fs::{self, OpenOptions},
-    os::unix::fs::FileTypeExt,
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::BTreeSet, ffi::OsStr, path::Path, sync::Arc};
 
 use anyhow::{Result, ensure};
 use obsr_builder::core::TrustedProfile;
@@ -49,7 +41,6 @@ use obsr_telemetry::{
 use tokio::sync::watch;
 
 use config::WorkerConfig;
-pub use rollout::{Command as RolloutCommand, control as control_rollout};
 
 mod component {
     include!(concat!(env!("OUT_DIR"), "/component.rs"));
@@ -79,7 +70,6 @@ pub fn schema() -> schemars::Schema {
 pub async fn validate(path: &Path) -> Result<()> {
     let config = WorkerConfig::load(path)?;
     executor::native::load(&config)?;
-    rollout::Rollout::load(&config)?;
     config.plane()?;
     if let Some(settings) = &config.yocto {
         settings.clients(&config)?;
@@ -123,37 +113,8 @@ pub async fn run(path: &Path) -> Result<()> {
         } else if kube.is_some() {
             None
         } else {
-            match cgroup::Cgroups::setup(vm, &config.build.root_dir).await {
-                Ok(cgroups) => Some(Arc::new(cgroups)),
-                Err(error) => {
-                    let error = error.context(
-                        "build cgroup v2 delegation unavailable (systemd needs Delegate=yes)",
-                    );
-                    if native_kvm.is_some() {
-                        return Err(
-                            error.context("native KVM requires CPU and memory cgroup delegation")
-                        );
-                    }
-                    match vm {
-                        executor::VmType::Podman if config.capacity.is_some() => return Err(error),
-                        executor::VmType::Podman => tracing::warn!(
-                            error = %format_args!("{error:#}"),
-                            "Podman is using static sizing and worker protocol revision 1"
-                        ),
-                        executor::VmType::Kvm => tracing::warn!(
-                            error = %format_args!("{error:#}"),
-                            "KVM cgroup metrics and CPU caps below guest vCPU count are unavailable"
-                        ),
-                        executor::VmType::Kube => unreachable!("Kubernetes uses remote cgroups"),
-                    }
-                    None
-                }
-            }
+            Some(Arc::new(cgroup::Cgroups::setup_native()?))
         };
-        ensure!(
-            native_kvm.is_none() || cgroups.as_deref().is_some_and(cgroup::Cgroups::has_memory),
-            "native KVM requires cgroup v2 memory controller delegation"
-        );
         // Remove containers before touching stale cgroups or mount sources.
         let yocto = match &config.yocto {
             Some(settings) => Some(yocto::Host::open(settings, &config).await?),
@@ -171,9 +132,6 @@ pub async fn run(path: &Path) -> Result<()> {
                         && root.join(slot::OWNER).symlink_metadata()?.is_file(),
                     "refusing cleanup of an unmanaged slot directory"
                 );
-            }
-            if yocto.is_none() && !config.native_only() {
-                executor::cleanup(&config, slot, cgroups.as_deref()).await?;
             }
             if let Some(groups) = &cgroups {
                 groups.cleanup(slot, config.build.kill_grace).await?;
@@ -219,6 +177,11 @@ pub async fn run(path: &Path) -> Result<()> {
             }
             if native_kvm.is_some() {
                 hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
+                hello
+                    .capabilities
+                    .push(executor::native::CAPABILITY.to_owned());
+            } else if kube.is_some() {
+                hello.capabilities.push(kube::NATIVE_CAPABILITY.to_owned());
             }
             advertise_pesign(&mut hello, &config, EMBEDDED_AGENT);
         }
@@ -258,49 +221,12 @@ fn advertise_pesign(hello: &mut Hello, config: &WorkerConfig, embedded_agent: &[
     if config.build.vm_type != executor::VmType::Kvm || config.yocto.is_some() {
         return;
     }
-    let capable = if config.native_only() {
-        // The shipped agent implements both stages. The project boot inputs
-        // aren't known yet; whichever guest boots must negotiate the feature
-        // required by the individual run.
-        !embedded_agent.is_empty()
-    } else {
-        // Dynamic rollout does not offer PESIGN; keep the legacy-only check.
-        config.build.native_kvm.is_none() && probe_obs_build_kvm()
-    };
-    if capable {
+    // Project guests must negotiate the required PESIGN feature at run time.
+    if !embedded_agent.is_empty() {
         hello
             .capabilities
             .push(executor::pesign::CAPABILITY.to_owned());
     }
-}
-
-fn probe_obs_build_kvm() -> bool {
-    let device = OpenOptions::new().read(true).write(true).open("/dev/kvm");
-    if !device
-        .and_then(|file| file.metadata())
-        .is_ok_and(|meta| meta.file_type().is_char_device())
-    {
-        return false;
-    }
-    // Match build-vm-kvm's emulator selection. A build can provide its own
-    // guest kernel via VMinstall, so there needn't be a host kernel pair.
-    let qemu: &[&str] = match std::env::consts::ARCH {
-        "x86" | "x86_64" => &[
-            "/usr/bin/qemu-kvm",
-            "/usr/bin/kvm",
-            "/usr/bin/qemu-system-x86_64",
-        ],
-        "arm" => &["/usr/bin/qemu-system-arm"],
-        "aarch64" => &["/usr/bin/qemu-system-aarch64"],
-        "powerpc" | "powerpc64" => &["/usr/bin/qemu-system-ppc64"],
-        "s390x" => &["/usr/bin/qemu-system-s390x"],
-        "riscv64" => &["/usr/bin/qemu-system-riscv64"],
-        _ => return false,
-    };
-    qemu.iter().any(|&path| {
-        fs::metadata(path).is_ok_and(|meta| meta.is_file())
-            && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
-    })
 }
 
 fn stale_slots(config: &WorkerConfig, cgroups: Option<&cgroup::Cgroups>) -> Result<BTreeSet<u32>> {

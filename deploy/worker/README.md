@@ -1,17 +1,12 @@
 # Run an OBSR worker with systemd
 
-Use a dedicated Linux build host. Install `obsr-worker` and the host tools
-for your chosen backend. The systemd examples run as root. Legacy builds
-also require obs-build (usually the `build` package on openSUSE). For
+Use a dedicated Linux build host. The systemd examples run as root. For
 official Linux packages, follow the
 [release verification and installation guide](../release/README.md) before
-installing the worker. The only supported `build.vm_type`
-values are `kvm` for production and `podman` for development and end-to-end
-testing. For KVM,
-enable host virtualization, make `/dev/kvm` available, and install native
-QEMU and the filesystem tools for the configured VM disk format. For
-Podman, install rootful Podman and an OCI runtime. Per-build cgroups also
-require `unshare` and `mount` from util-linux.
+installing the worker. Systemd package workers use native KVM for RPM
+builds. Use the [Pod worker](../helm/obsr/docs/k3s-pod-worker.md) for Debian,
+Arch, or Alpine builds. The separate [Yocto pools](#yocto-workers-kvm-or-rootless-podman)
+keep their own backends.
 
 Provide a WorkerGateway URL, an OIDC client authorized for workers and
 the HTTPS origins serving source inputs, binary inputs and result uploads.
@@ -23,32 +18,17 @@ streams over HTTP/2.
 
 ## Worker isolation
 
-For the opt-in Kubernetes Job backend (`kube`), use the
-[Pod worker deployment guide](../helm/obsr/docs/k3s-pod-worker.md) instead
-of the host and DaemonSet deployment examples below.
-
 Projects without an explicit isolation policy require a VM (`vm`).
-KVM workers satisfy the default, including revision 1 workers reporting
-`kvm` as their sandbox. Ordinary Podman workers do not. If no worker
-matches, jobs stay `scheduled` and the build result has a `details`
-message rather than falling back to weaker isolation.
-
-For trusted Podman-only development builds, an administrator must opt in
-the relevant projects before upgrading the dispatcher. Use the
-[kind command](../kind/README.md#deploy-a-development-worker) only on
-managed kind; elsewhere use
-`PUT /ui-api/v1/projects/{project}/resource-policy` with a browser
-administrator session. See the [upgrade guide](../helm/obsr/README.md#upgrade-for-worker-isolation)
-for the request and the migration, repostore, scheduler, dispatcher and
-worker rollout order. Do not downgrade to a dispatcher that ignores
-isolation policies.
+KVM workers satisfy the default. Route the RPM repositories intended for
+KVM to a dedicated RPM worker pool; use a separate Pod worker pool for
+other package formats. See [worker pool routing](../helm/obsr/README.md#build-workers).
+If no worker matches the effective policy, jobs stay `scheduled` with a
+`details` message rather than falling back to weaker isolation.
 
 ## Recipe check qualification
 
-Ordinary builds leave recipe tests to the tool unless the job freezes them
-off. A worker without a qualified native route rejects such jobs rather than
-using obs-build's broader `--no-checks`. The server currently routes only RPM
-to the native worker profiles; local native builds support all four formats.
+Builds leave recipe tests to the tool by default. A job that disables
+recipe tests requires an accepted worker profile for its package format.
 
 After verifying a native profile against RFC-0009 §8, an operator can set
 `recipe_check_acceptance` to an absolute path to a protected JSON record. Keep
@@ -56,18 +36,18 @@ the failed enabled build (with the marker), successful disabled build (without
 the marker and with all packages), and successful enabled build (with the
 marker) as separate, reviewable runs of the exact profile. Record their IDs
 as `enabled_failure_run`, `disabled_success_run`, and `enabled_success_run`.
-The record also needs `capability` (`recipe-check-v1:rpm`), `architecture`,
-`isolation`, `profile`, and `image`. For native KVM, use `kvm` and the
-rollout boot-composition SHA-256 for both `profile` and `image`. For native
-Kubernetes, use the native runtime name, `profile_digest`, and the exact
-digest-pinned build image. The record is an operator sign-off on the evidence,
-not a substitute for running acceptance. It must be a regular file owned by
-root or the worker account and not writable by group or other users.
+The record also needs `capability` (`recipe-check-v1:<format>`), `architecture`,
+`isolation`, `profile`, and `image`. For native KVM, use `recipe-check-v1:rpm`,
+`kvm`, and the boot-composition SHA-256 for both `profile` and `image`.
+For native Kubernetes, use the native runtime name, `profile_digest`, and
+the exact digest-pinned build image. The record is an operator sign-off on
+the evidence, not a substitute for running acceptance. It must be a regular
+file owned by root or the worker account and not writable by group or
+other users.
 
 Absent, invalid, or mismatched records leave the capability off. Removing
 the record prevents new admission and lease recovery; disconnected workers
-drop the capability from their next Hello. KVM still requires the job's
-native rollout route; this setting does not promote a rollout group.
+drop the capability from their next Hello.
 
 ## Yocto workers: KVM or rootless Podman
 
@@ -109,7 +89,7 @@ Podman pool can only serve jobs the dispatcher permits to use container
 isolation (`any`).
 
 Both backends advertise `yocto` after preflight; do not add it to
-`worker.capabilities`. Neither uses `build.obs_build`. The source shard
+`worker.capabilities`. The source shard
 origins use the existing `storage` TLS settings and the cachestore has its
 own trust roots.
 
@@ -126,8 +106,8 @@ the disposable ext4 job disk and staging on the host. Guests have no NIC.
 
 ## Native RPM/KVM worker
 
-Set `build.native_kvm` to run native RPM builds. Outside an executor rollout,
-the worker does not need obs-build and does not dispatch legacy builds:
+Set `build.native_kvm` to run native RPM builds on x86-64 or AArch64.
+The worker does not need obs-build:
 
 ```yaml
 build:
@@ -145,7 +125,9 @@ does not read host boot files or retry with another boot chain. Missing
 or unusable project boot inputs are reported as failed builds
 (`ProjectBoot`); host faults and cancellation are handled separately.
 See the [Leap 16 initrd inspection](kernel-obs-build-initrd.md) for
-observed package contents and limitations.
+observed package contents and limitations and the
+[native KVM acceptance fixture](../../crates/obsr-worker/tests/native_kvm.rs)
+for validating a project boot RPM on a disposable host.
 
 * The host needs QEMU, accessible `/dev/kvm` and `/dev/vhost-vsock`, and
   delegated cgroup v2 `cpu` and `memory` controllers (`Delegate=yes` with
@@ -164,87 +146,13 @@ observed package contents and limitations.
   for example `input_mib: 8192`, `output_mib: 8192`, `filesystem_mib: 2048`,
   and `guest_reserved_mib: 1024`.
 
-Upgrade the dispatcher to worker protocol revision 3 first. Drain workers
-before upgrading, update the project inputs, and remove `policy`,
-`trusted_pool`, `runner`, `fallback_kernel`, `fallback_initrd`, and any
-older signed-bundle settings from `build.native_kvm`. Validate the worker
-configuration, then restart and check `/readyz`. Every native worker,
-including a rollout worker, requires revision 3 on every connection.
-To go back to independent obs-build execution, drain first, remove
-`build.native_kvm` and `rollout`, and configure `build.obs_build`.
-Do not downgrade the dispatcher while native workers can still reconnect.
-
-## RPM/KVM executor rollout
-
-Ordinary workers continue to run obs-build. An RPM/KVM rollout worker needs
-both `build.obs_build` and `build.native_kvm`. The legacy primary and native
-shadow have separate roots and cgroups; the shadow selects boot inputs from
-the frozen snapshot of the same attempt. Keep the legacy image pinned and
-available for rollback. Native Kubernetes production builds remain
-closed; this rollout does not change sizing, resource policy, or S9.
-
-The `rollout` configuration has these fields:
-
-| Field | Value |
-|---|---|
-| `state_dir` | Protected shared directory with cross-host `flock`, atomic rename and directory `fsync`. Every replica of a managed pool must use this authority and the same configuration. Never substitute per-host directories or restore a stale snapshot. |
-| `evidence_dir` | Protected directory only the trusted QA collector can update. Packages and guests must have no access. |
-| `capture_dir` | One `0700` directory per daemon on the build-root filesystem. The worker reserves `output_mib + 3 MiB` for at most one retained sample. Move `sample` out before collecting the next one. |
-| `evidence_ttl_secs` | Maximum validity, in seconds, of a QA attestation. |
-| `kvm_manifest_sha256` | Lowercase SHA-256 of the selected project boot composition for the comparison; a different composition is not captured for that group. This pin is for evidence, not primary boot selection. |
-| `groups` | Exact QA v1 group keys. Use `format: rpm`, `candidate_engine: native`, the worker's pool and architecture, and `profile: kvm:<composition digest>`. `configuration` hashes the decoded expanded `<config>` bytes; `quota` hashes the worker v1 `ResourceGrant` encoded with prost. `baseline` is the trusted collector's digest of the locked source snapshot (for Leap `patch`, the pinned SRPM); report that exact digest as `input.source` for the fixed baseline pairs. Use lowercase SHA-256 for these three fields. Deploy the pinned legacy and native versions and images. |
-| `shadow` | `cpu_millis`, `memory_bytes`, and `disk_bytes` budget for one independent replay. Both runs must fit the worker's remaining capacity, including executor overhead. Delegate CPU and memory controllers. |
-
-Use the worker service identity for these commands:
-
-```sh
-obsr-worker rollout --config /etc/obsr/worker.yaml init
-obsr-worker rollout --config /etc/obsr/worker.yaml status
-obsr-worker rollout --config /etc/obsr/worker.yaml compare "$GROUP"
-```
-
-`status` prints group IDs, generations and transition history. Compare
-continues to run obs-build as the only publisher. A missing grant,
-unsupported assignment or lack of extra capacity cannot produce a sample.
-The private `sample` directory contains the shadow artifact staging,
-bounded log prefix, original `_buildenv` and `_statistics` on success,
-and an observation record. Its contents are not a QA
-verdict. The collector must independently pair them with the matching
-legacy captures, complete the same-input/same-grant provenance, make
-fresh roots for offline installation, measure host and guest resources,
-and run `obsr-compat-qa builder compare` on the complete bundle.
-
-Install the exact report bytes as `<group>.builder-report.json` and its
-collector attestation as `<group>.attestation.json`, using atomic renames.
-The attestation contains `schema_version: 1`, `generation`, `report_sha256`
-(hex of the exact report bytes), and `collected_at` and `expires_at` (Unix
-seconds). Attest only samples collected for that generation; rewrapping an
-earlier bundle is not fresh evidence. The next qualifying assignment
-triggers automatic promotion only if it can be admitted using the native
-grant and the pool is still running. At least 30 distinct pairs and all QA
-scenarios must pass, including two fresh cold installs of the pinned
-baseline. The reported job parallelism must match the grant, and every
-machine/cache/jobs bucket must be within 10% of the legacy total-time p95.
-The worker will not combine reports.
-
-Use `rollout … stop` to refuse new assignments pool-wide and cancel
-in-flight work. An attempt predating a stop cannot regain a lease on
-reconnect, even if the pool has since resumed. Before resuming after an
-executor or isolation failure, confirm all replicas have observed the stop
-and cleaned up their runs.
-Run `rollout … rollback "$GROUP"` before `resume` to return that group to
-the verified legacy path. An isolation failure without a safe legacy path
-must remain stopped. Rollback changes the comparison generation; use
-`compare` and collect fresh evidence before attempting another promotion.
-Do not change engines under an existing lease.
-
-## Project signing certificate in local worker builds
+## Project signing certificate in KVM builds
 
 A recipe can request the effective project signing certificate with a
 standalone `# needssslcertforbuild` or `Obs: needssslcertforbuild` line.
 The worker fetches it from the dispatcher for that build attempt and makes
 the public PEM available as `_projectcert.crt` in the build's source
-directory for local obs-build and native KVM builds. Kubernetes builds
+directory for native KVM builds. Kubernetes builds
 do not support this directive. The file is not part of the stored source
 snapshot; recipes that request it must not supply a source of the same name.
 
@@ -258,9 +166,8 @@ log reports certificate failures without printing the PEM.
 
 ## Native KVM PESIGN
 
-Native-only RPM/KVM workers can run both rounds of the Leap PESIGN flow
-without obs-build. Configure `build.native_kvm` and omit `build.obs_build`
-and `rollout`. Upgrade the dispatcher and workers before enabling PESIGN
+Native RPM/KVM workers can run both rounds of the Leap PESIGN flow.
+Upgrade the dispatcher and workers before enabling PESIGN
 for the project or package. Each round independently uses its own frozen
 project boot inputs under its own lease. The worker checks the required
 PESIGN feature over the authenticated vsock session before starting that
@@ -373,20 +280,27 @@ verified uploads to the second daemon, and checks the exact final commit.
 It verifies the signatures in the repackaged kernel module and EFI image
 and compares the source and exempt RPMs byte for byte.
 
-## Upgrade from a removed backend
+## Upgrade package workers
 
-Workers configured with `build.vm_type: chroot`, `lxc`, or `qemu` will
-not start on the new version. Stop the affected units and let the old
-workers drain before replacing their binary. Then update each worker's
-configuration to `kvm` for production or `podman` for development and
-end-to-end testing. Before upgrading the installed worker, validate each
-updated configuration with the new binary:
+Upgrade the dispatcher to worker protocol revision 3 first. Drain the old
+workers before replacing their binaries. For RPM/KVM, set `build.vm_type: kvm`,
+set `build.native_kvm: {}` (or use the budget overrides above), and supply
+project VM-install inputs before restoring service. Remove `build.obs_build`,
+`build.vm.swap`, `build.vm.filesystem`, `worker.threads`, `rollout`, and any
+old runner, fallback boot, or signed-bundle settings under `build.native_kvm`.
+Ordinary `podman`, `chroot`, `lxc`, and `qemu` worker configurations no
+longer start. Move Debian, Arch, and Alpine repositories to a compatible
+native Pod pool without relaxing existing VM requirements.
+
+Validate each updated configuration with the new binary:
 
 ```sh
 sudo /path/to/new/obsr-worker config validate --config /etc/obsr/worker.yaml
 ```
 
 For an instance unit, pass its `/etc/obsr/worker-<instance>.yaml` instead.
+Restart and check `/readyz`. Do not downgrade the dispatcher while native
+workers can still reconnect.
 
 ## Build capacity and cgroup delegation
 
@@ -403,8 +317,7 @@ capacity that exceeds available resources.
 `worker.slots` remains the maximum number of concurrent builds, but builds
 with a resource grant must also fit the remaining budget. When sizing a
 KVM worker for full concurrency, add `build.vm.overhead` (default 512 MiB)
-to each guest's memory. For ordinary KVM also add twice `build.vm.swap`
-to each build's disk. Native KVM charges `build.native_kvm.guest_reserved_mib`
+to each guest's memory. Native KVM charges `build.native_kvm.guest_reserved_mib`
 separately from QEMU overhead, and reserves additional memory
 for preparing the project kernel and initrd.
 For static builds, use `build.vm.memory` and `build.vm.disk` as the
@@ -413,20 +326,10 @@ warns at startup. Builds without a grant still use the static arguments
 and are admitted by slot count. Set `worker.capabilities` to the list of
 capabilities the worker should advertise to the dispatcher.
 
-When upgrading, install the updated systemd unit (both variants now set
-`Delegate=yes`), run `systemctl daemon-reload`, and restart the drained
-worker. Delegation lets the worker create per-build cgroups. On cgroup v2,
-Podman needs writable delegation with the `cpu`, `memory` and `pids`
-controllers. Without it, Podman falls back to revision 1 and fixed build
-specs **only if the entire `capacity` block is omitted**; otherwise startup
-fails. KVM stays on revision 2 without delegation and still applies guest
-specs through QEMU, but loses cgroup measurement and enforcement. This
-revision 2 behavior is for ordinary KVM; native KVM requires revision 3
-and delegation as above.
-
-Podman builds in delegated cgroups are subject to the worker's service
-limits, including `MemoryMax`. Check the limits before upgrading if past
-builds relied on running outside them.
+Install the systemd unit with `Delegate=yes`, run `systemctl daemon-reload`,
+and restart the drained worker. Native KVM requires writable cgroup v2
+delegation for CPU and memory and worker protocol revision 3; it does not
+fall back to a less restrictive setup.
 
 ### Native KVM sparse root disks
 
@@ -436,7 +339,7 @@ metadata. To opt in to charging less than the full root disk for admission,
 set `build.native_kvm.root_overcommit_ratio` to an integer from 2 to 4.
 The default is 1 (charge the full root disk). No other disk charge is
 discounted: staging, output and filesystem reservations still count in
-full, and builds routed to legacy obs-build receive no discount.
+full.
 
 Let `B` be the worker's `capacity.disk` budget after accounting for host
 headroom and other startup reservations, `D` the per-build logical disk
@@ -540,7 +443,6 @@ worker:
   pool: staging-primary
   slots: 1
   jobs: 2
-  threads: 1
 gateway:
   url: https://grpc.obsr-stag.jcsmt.com:443
 oidc:
@@ -552,14 +454,12 @@ storage:
     - https://srcstore.obsr-stag.jcsmt.com
     - https://repostore.obsr-stag.jcsmt.com
 build:
-  obs_build: /usr/bin/build
   root_dir: /var/lib/obsr-worker-staging/roots
   vm_type: kvm
+  native_kvm: {}
   vm:
     memory: 2048
     disk: 16384
-    swap: 1024
-    filesystem: ext4
 cache:
   dir: /var/cache/obsr-worker-staging
   size: 10737418240
@@ -575,7 +475,6 @@ worker:
   pool: prod-builders
   slots: 1
   jobs: 2
-  threads: 1
 gateway:
   url: https://grpc.prod.example.invalid:443
 oidc:
@@ -587,14 +486,12 @@ storage:
     - https://srcstore.prod.example.invalid
     - https://repostore.prod.example.invalid
 build:
-  obs_build: /usr/bin/build
   root_dir: /var/lib/obsr-worker-prod/roots
   vm_type: kvm
+  native_kvm: {}
   vm:
     memory: 2048
     disk: 16384
-    swap: 1024
-    filesystem: ext4
 cache:
   dir: /var/cache/obsr-worker-prod
   size: 10737418240
@@ -656,15 +553,13 @@ Use the same procedure with the names and ports swapped to drain `prod`.
 
 Keep each instance's `build.root_dir` and `cache.dir` separate from each
 other and from all other instances. The examples use the template's
-instance-specific state and cache directories. KVM creates `.vm-disk` and
-`.vm-swap` under each numbered slot directory in `build.root_dir` (for
-example, `/var/lib/obsr-worker-staging/roots/0/.vm-disk` and
-`/var/lib/obsr-worker-prod/roots/0/.vm-disk`). No VM image paths
-need to be configured separately. Both instances share `/dev/kvm`.
+instance-specific state and cache directories. Native KVM creates disposable
+disks under `build.root_dir`; no VM image paths need to be configured
+separately. Both instances share `/dev/kvm` and `/dev/vhost-vsock`.
 
 `worker.slots` is per instance; the example permits two concurrent builds
 on the host. Budget CPU, memory and disk for the sum of all instances'
-slots (including KVM overhead and swap), caches and host overhead.
+slots (including KVM overhead), caches and host overhead.
 Inferred budgets do not reserve resources for other worker instances.
 Set per-instance capacity and cgroup limits when sharing a host. To
 control CPU, memory and I/O on a cgroup v2 host, use
@@ -678,19 +573,3 @@ version. Coordinate upgrades across both instances; each uses the new
 binary on its next start.
 
 For Kubernetes, see [the chart's worker settings](../helm/obsr/README.md#build-workers).
-
-The OBSR worker image supports merged-`/usr` Debian builds with Podman for
-both `.dsc` and `debian.control` sources. It lets Debian's maintainer scripts
-merge the build root's directories inside the container and retains the
-per-slot `/usr/src/packages` output after the container is removed. This
-compatibility fix is applied only to the verified obs-build scripts in the
-worker image; a separate systemd installation uses the host's obs-build.
-
-To test this path, run `bash deploy/worker/test-podman-dsc.sh BUILDCONFIG
-RPMLIST OBSR_SUPPORT_SOURCE_DIR` in a disposable x86_64 worker container
-with nested Podman. Supply the canonical `Type: dsc` build config and
-obs-build package list for the locked Bookworm root. Generate the
-`obsr-support` source directory with
-`crates/obsr-compat-qa/e2e/fixtures/debian/recipes/prepare.sh`. The test
-builds the same source in two concurrent slots and checks the `.deb` in
-each slot after container removal.

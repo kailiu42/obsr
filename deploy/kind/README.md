@@ -16,17 +16,18 @@ Do not use this setup in production.
 Run the following commands from the repository root:
 
 ```sh
-deploy/kind/obsr-kind.sh quickstart
+deploy/kind/obsr-kind.sh quickstart "$boot_rpm"
 # Reuse the seven obsr-*:quickstart images already built from this checkout:
-deploy/kind/obsr-kind.sh quickstart --skip-build
+deploy/kind/obsr-kind.sh quickstart --skip-build "$boot_rpm"
 ```
 
 `quickstart` starts the cluster, builds and loads the local images, rolls out
 OBSR, MCP and the worker, and seeds the `obsr-quickstart:base` build root. It writes
 `deploy/kind/.state/oscrc` with the API URL and CA path, not credentials.
-It uses a privileged worker with nested Podman; see the
-[quickstart prerequisites](../../docs/quickstart.md#prerequisites) before
-running it.
+It uses a privileged native RPM/KVM worker. See the
+[quickstart prerequisites](../../docs/quickstart.md#prerequisites) for
+required host devices, cgroup delegation, and the trusted project boot RPM
+to pass as `boot_rpm`.
 
 `build-images TAG [TARGET...]` only builds local images. With no targets
 specified, it builds `admin`, `backend`, `api`, `webui`, `mcp`, `publisher` and
@@ -314,8 +315,10 @@ authentication, not builds or artifact signing.
 After `up`, [build the worker image](../container/README.md) and load its
 local tag. The worker runs in a separate privileged `obsr-workers`
 namespace; the `obsr` namespace stays restricted. The command selects the
-disposable kind node, projects its generated OIDC credential and development
-CA, and defaults to nested Podman with the image's `vfs` storage driver.
+disposable kind node and projects its generated OIDC credential and
+development CA. The node needs `/dev/kvm`, `/dev/vhost-vsock`, and writable
+cgroup v2 CPU and memory controllers. Supply a compatible boot RPM via the
+build project's `VMinstall` inputs, not as a host boot mount.
 
 ```sh
 deploy/kind/obsr-kind.sh load-image obsr-worker:dev-1
@@ -333,27 +336,11 @@ build queue, storage shards and signer. Override `worker.config.gateway.url` and
 Use the same kind provider for all commands, and do not enable privileged
 workloads on a shared cluster.
 
-Projects with no explicit isolation policy require a VM (`vm`). The kind
-Podman worker cannot run those builds. After creating your test projects,
-allow containers for them before submitting sources:
-
-```sh
-deploy/kind/obsr-kind.sh allow-containers home:alice
-```
-
-The command requires a migrated kind database and the development `admin`
-user (sign in as `admin` if it has not been created yet). It accepts one or
-more existing project names and sets only their project-level isolation to
-`any`. Package restrictions still apply. If no worker matches the effective
-policy, the build remains `scheduled`; read `details` in `osc results --xml`
-for the reason. Outside the managed kind cluster, use the
-[administrator UI API](../helm/obsr/README.md#upgrade-for-worker-isolation)
-instead of editing the database.
-
-For an existing Podman-only kind cluster, apply migrations and run the
-command for each intended project before replacing the dispatcher. Follow
-the [component upgrade order](../helm/obsr/README.md#upgrade-for-worker-isolation)
-when keeping an existing database.
+This worker runs RPM builds only and satisfies default VM isolation (`vm`).
+Do not relax the project isolation policy. If no worker matches the
+effective policy, the build remains `scheduled`; read `details` in
+`osc results --xml` for the reason. For a separate test of a certified
+native Pod worker, use the [Pod worker guide](../helm/obsr/docs/k3s-pod-worker.md).
 
 ## Deploy and tear down
 

@@ -16,12 +16,14 @@ use axum::{
     serve::Listener,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use md5::{Digest as _, Md5};
 use obsr_proto::{
     capability::{CAPABILITY_METADATA_KEY, CapabilityToken},
     worker::v1::{
         BeginUploadRequest, BeginUploadResponse, CancelMode, CommitResultRequest,
         CommitResultResponse, JobOutcome, ResolveInputsRequest, ResolveInputsResponse,
-        ResourceGrant, SessionRequest, SessionResponse, StreamLogRequest, StreamLogResponse,
+        ResourceGrant, ResultFile, SessionRequest, SessionResponse, SourceInput, StreamLogRequest,
+        StreamLogResponse,
         worker_gateway_server::{WorkerGateway, WorkerGatewayServer},
     },
 };
@@ -46,10 +48,10 @@ use tonic::{
 use super::*;
 use crate::{Runtime, cache::BinaryCache, config::WorkerConfig, gateway::Gateway, resources, slot};
 
-const JOBS: &str = "/apis/batch/v1/namespaces/builds/jobs";
-const PODS: &str = "/api/v1/namespaces/builds/pods";
-const CONFIGMAPS: &str = "/api/v1/namespaces/builds/configmaps";
-const SECRETS: &str = "/api/v1/namespaces/builds/secrets";
+const JOBS: &str = "/apis/batch/v1/namespaces/obsr-scratch-builds/jobs";
+const PODS: &str = "/api/v1/namespaces/obsr-scratch-builds/pods";
+const CONFIGMAPS: &str = "/api/v1/namespaces/obsr-scratch-builds/configmaps";
+const SECRETS: &str = "/api/v1/namespaces/obsr-scratch-builds/secrets";
 const TOKEN: &str = "fixture-projected-identity";
 const ACCESS: &str = "fixture-access";
 const CAPABILITY: &str = "obsrcap.fixture.lease";
@@ -65,70 +67,64 @@ const BUILDINFO: &[u8] = br#"<buildinfo project="home:test" repository="standard
 const LIVE_LOG: &[u8] = b"build running\n";
 const FINAL_LOG: &[u8] = b"final build bytes \xff\n";
 const BOOT_ID: &str = "80feef34-b19d-4f4a-a8f5-aa9e49485ea8";
+const DISK: u64 = 1 << 30;
+const MEMORY: u64 = 512 << 20;
 
 #[tokio::test]
-async fn restart_preserves_active_round_cleans_owned_orphans_and_deletes_on_discard() -> Result<()>
-{
+async fn native_preflight_requires_reservation_and_erases_its_scratch() -> Result<()> {
+    let api = Api::start().await?;
+    let root = tempfile::tempdir()?;
+    let config = api.config(root.path())?;
+    let cfg = config.kubernetes.as_ref().context("Kubernetes settings")?;
+    let controller = api.controller(cfg, root.path()).await?;
+    timeout(Duration::from_secs(3), controller.preflight()).await??;
+    let state = api.state.lock().expect("fake API state");
+    assert_eq!(state.pod_polls[PREFLIGHT_JOB], 2);
+    let scratch = state.scratch.as_ref().context("preflight reservation")?;
+    assert_eq!(scratch.release_count, 1);
+    assert!(scratch.revoked && !state.jobs.contains_key(PREFLIGHT_JOB));
+    assert!(scratch::Attempt::load(&controller.root.join(".scratch-preflight"))?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_preserves_matching_reservation_and_refuses_unrecorded_owned_jobs() -> Result<()> {
     let api = Api::start().await?;
     let root = tempfile::tempdir()?;
     let config = api.config(root.path())?;
     let cfg = config.kubernetes.as_ref().context("Kubernetes settings")?;
     let initial = api.controller(cfg, root.path()).await?;
-    api.put(PREFLIGHT_JOB, "controller", "preflight-old");
-    initial.preflight().await.context("run startup preflight")?;
-    {
-        let state = api.state.lock().expect("fake API state");
-        assert!(
-            state.preflight_pod_read,
-            "preflight did not observe its new Job's Pod"
-        );
-        assert!(
-            !state.jobs.contains_key(PREFLIGHT_JOB),
-            "preflight Job was left behind"
-        );
-    }
-
-    const CURRENT: &str = "obsrb-29-2-1";
+    const ORPHAN: &str = "obsrb-29-2-1";
     const FOREIGN: &str = "obsrb-2a-1-0";
-    let mut assignment = AssignJob {
-        job_id: JOB_ID,
-        attempt: ATTEMPT,
-        lease_id: 10,
-        ..Default::default()
-    };
+    let mut assignment = assignment();
     initial.initialize(SLOT, &assignment)?;
     let mut progress = state::Progress::default();
-    progress.retry("old-node");
     progress.started = true;
+    progress.deadline = state::now() + 300;
     progress.save(&initial.slot_root(SLOT))?;
+    seed_job(&api, &initial, progress.deadline, true).await?;
     assignment.lease_id = 11;
     initial.persist_lease(SLOT, assignment.lease_id)?;
-    api.put(CURRENT, "controller", "active-uid");
-    api.put(FIRST_JOB, "controller", "orphan-uid");
+    api.put(ORPHAN, "controller", "orphan-uid");
     api.put(FOREIGN, "another-controller", "foreign-uid");
     drop(initial);
 
     let restarted = api.controller(cfg, root.path()).await?;
+    assert!(restarted.recover().await.is_err());
+    {
+        let mut state = api.state.lock().expect("fake API state");
+        assert!(state.jobs.contains_key(FIRST_JOB));
+        assert!(state.jobs.contains_key(FOREIGN));
+        assert!(
+            state.jobs.remove(ORPHAN).is_some(),
+            "controller deleted an orphan without reservation evidence"
+        );
+    }
     assert_eq!(
         restarted.recover().await?,
         vec![(SLOT, assignment.clone(), true)],
         "restart did not restore the active slot, lease, and started state"
     );
-    {
-        let state = api.state.lock().expect("fake API state");
-        assert!(
-            state.jobs.contains_key(CURRENT),
-            "restart deleted the active retry round"
-        );
-        assert!(
-            !state.jobs.contains_key(FIRST_JOB),
-            "restart retained an owned orphan"
-        );
-        assert!(
-            state.jobs.contains_key(FOREIGN),
-            "restart deleted another controller's Job"
-        );
-    }
 
     let runtime = runtime(config, restarted).await?;
     let (events, mut received) = mpsc::unbounded_channel();
@@ -151,7 +147,7 @@ async fn restart_preserves_active_round_cleans_owned_orphans_and_deletes_on_disc
     );
     let state = api.state.lock().expect("fake API state");
     assert!(
-        !state.jobs.contains_key(CURRENT),
+        !state.jobs.contains_key(FIRST_JOB),
         "discard left the recovered Job running"
     );
     assert!(
@@ -161,8 +157,8 @@ async fn restart_preserves_active_round_cleans_owned_orphans_and_deletes_on_disc
     Ok(())
 }
 
-fn configure_scratch(api: &Api, controller: &mut Controller) -> Result<()> {
-    let profile: NativePod = serde_json::from_value(json!({
+pub(super) fn native_config() -> Value {
+    json!({
         "runtime":"obsr-scratch-userns",
         "profile_digest":format!("sha256:{}", "0".repeat(64)),
         "node_name":"native-node",
@@ -172,17 +168,85 @@ fn configure_scratch(api: &Api, controller: &mut Controller) -> Result<()> {
         "cpu_request_millis":500, "cpu_limit_millis":1000, "memory_bytes":536870912,
         "input_bytes":1073741824, "output_bytes":1073741824, "preflight_bytes":1073741824,
         "geometry":{"1073741824":{"length":1107296256,"free_blocks":200000,"inodes":65536,"journal_blocks":16384}}
-    }))?;
-    let roots =
-        reqwest::Certificate::from_pem_bundle(&fs::read(api.account.path().join("ca.crt"))?)?;
-    controller.scratch = Some(scratch::Scratch::fixture(
-        reqwest::Client::builder()
-            .no_proxy()
-            .tls_certs_only(roots)
-            .build()?,
-        Url::parse(&format!("https://{}", api.address))?,
-    ));
-    controller.cfg.native = Some(profile);
+    })
+}
+
+fn assignment() -> AssignJob {
+    AssignJob {
+        job_id: JOB_ID,
+        attempt: ATTEMPT,
+        lease_id: 10,
+        grant: Some(ResourceGrant {
+            charged: Some(ResourceVector {
+                cpu_millis: 500,
+                memory_bytes: MEMORY,
+                disk_bytes: DISK,
+            }),
+            jobs: 1,
+            cpu_limit_millis: 1000,
+        }),
+        ..Default::default()
+    }
+}
+
+async fn seed_job(api: &Api, controller: &Controller, deadline: u64, released: bool) -> Result<()> {
+    let mut attempt =
+        controller
+            .cfg
+            .native
+            .plan(&controller.cfg, FIRST_JOB.into(), Some(DISK), deadline);
+    let id = Id::new_random();
+    attempt.id = Some(id);
+    let object = controller
+        .create(
+            "jobs",
+            FIRST_JOB,
+            &manifest::native_job(&controller.cfg, &job_spec(), &id.to_string()),
+        )
+        .await?;
+    let release = Release {
+        job_uid: uid(&object)?.to_owned(),
+        pod_uid: "native-pod".into(),
+        attempt_nonce: attempt.request.attempt_nonce,
+        evidence_revision: Id::new_random(),
+    };
+    attempt.job_uid = Some(release.job_uid.clone());
+    attempt.release = released.then(|| release.clone());
+    attempt.save(&controller.slot_root(SLOT))?;
+    api.state.lock().expect("fake API state").scratch = Some(ScratchState {
+        request: attempt.request,
+        id,
+        accept_revoke: true,
+        revoked: false,
+        reserve_count: 0,
+        release: Some(release),
+        release_count: 0,
+        released,
+    });
+    Ok(())
+}
+
+fn job_spec() -> manifest::JobSpec<'static> {
+    manifest::JobSpec {
+        name: FIRST_JOB,
+        charged_cpu_millis: 500,
+        cpu_limit_millis: 1000,
+        memory_bytes: MEMORY,
+        disk_bytes: DISK,
+        deadline_seconds: 300,
+    }
+}
+
+#[tokio::test]
+async fn existing_job_without_scratch_intent_is_not_replaced_or_run() -> Result<()> {
+    let execution = ExecutionFixture::start(Scenario::FetchInfra).await?;
+    execution.api.put(FIRST_JOB, "controller", "unrecorded-uid");
+    execution.report(JobOutcome::Badhost).await?;
+    let cluster = execution.api.state.lock().expect("fake API state");
+    assert!(cluster.jobs.contains_key(FIRST_JOB));
+    assert!(cluster.scratch.is_none());
+    assert!(cluster.created.is_empty());
+    assert!(cluster.pod_polls.is_empty());
     Ok(())
 }
 
@@ -192,12 +256,11 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
     let root = tempfile::tempdir()?;
     let config = api.config(root.path())?;
     let configured = config.kubernetes.as_ref().context("Kubernetes settings")?;
-    let mut controller = api.controller(configured, root.path()).await?;
-    configure_scratch(&api, &mut controller)?;
-    let mut intent = controller.native().0.plan(
+    let controller = api.controller(configured, root.path()).await?;
+    let mut intent = controller.cfg.native.plan(
         &controller.cfg,
         FIRST_JOB.to_owned(),
-        Some(1 << 30),
+        Some(DISK),
         state::now() + 300,
     );
     let id = Id::new_random();
@@ -209,13 +272,9 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
         reserve_count: 0,
         release: None,
         release_count: 0,
+        released: false,
     });
-    let assignment = AssignJob {
-        job_id: JOB_ID,
-        attempt: ATTEMPT,
-        lease_id: 10,
-        ..Default::default()
-    };
+    let assignment = assignment();
     controller.initialize(SLOT, &assignment)?;
     let path = controller.slot_root(SLOT);
     intent.save(&path)?;
@@ -257,20 +316,11 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
     // Simulate a separately resumed cancellation after Kubernetes had created
     // the authorized Job, but before the controller's revoke was acknowledged.
     intent.id = Some(id);
-    let spec = manifest::JobSpec {
-        name: FIRST_JOB,
-        charged_cpu_millis: 500,
-        cpu_limit_millis: 1000,
-        memory_bytes: 512 << 20,
-        disk_bytes: 1 << 30,
-        deadline_seconds: 120,
-        excluded_nodes: &[],
-    };
     let object = controller
         .create(
             "jobs",
             FIRST_JOB,
-            &manifest::native_job(&controller.cfg, &spec, &id.to_string(), "native-node"),
+            &manifest::native_job(&controller.cfg, &job_spec(), &id.to_string()),
         )
         .await?;
     intent.job_uid = Some(uid(&object)?.to_owned());
@@ -350,32 +400,10 @@ async fn check_native_terminal(scenario: Scenario, drain_reason: Option<&str>) -
     let root = tempfile::tempdir()?;
     let mut config = api.config(root.path())?;
     config.worker.hostarch = "x86_64".into();
-    assert!(crate::executor::native::supports(
-        BUILDINFO,
-        &config.worker.hostarch,
-        false,
-    ));
-    let mut controller = api
+    let controller = api
         .controller(config.kubernetes.as_ref().context("settings")?, root.path())
         .await?;
-    configure_scratch(&api, &mut controller)?;
-    let disk = 1 << 30;
-    let memory = 512 << 20;
-    let assignment = AssignJob {
-        job_id: JOB_ID,
-        attempt: ATTEMPT,
-        lease_id: 10,
-        grant: Some(ResourceGrant {
-            charged: Some(ResourceVector {
-                cpu_millis: 500,
-                memory_bytes: memory,
-                disk_bytes: disk,
-            }),
-            jobs: 1,
-            cpu_limit_millis: 1000,
-        }),
-        ..Default::default()
-    };
+    let assignment = assignment();
     controller.initialize(SLOT, &assignment)?;
     let path = controller.slot_root(SLOT);
     let now = state::now();
@@ -391,66 +419,8 @@ async fn check_native_terminal(scenario: Scenario, drain_reason: Option<&str>) -
     progress.started = !before_first_release;
     progress.last_log = now;
     progress.save(&path)?;
-    let mut attempt = controller.native().0.plan(
-        &controller.cfg,
-        FIRST_JOB.into(),
-        Some(disk),
-        progress.deadline,
-    );
-    let id = Id::new_random();
-    attempt.id = Some(id);
-    let spec = manifest::JobSpec {
-        name: FIRST_JOB,
-        charged_cpu_millis: 500,
-        cpu_limit_millis: 1000,
-        memory_bytes: memory,
-        disk_bytes: disk,
-        deadline_seconds: 300,
-        excluded_nodes: &[],
-    };
-    let object = controller
-        .create(
-            "jobs",
-            FIRST_JOB,
-            &manifest::native_job(&controller.cfg, &spec, &id.to_string(), "native-node"),
-        )
-        .await?;
-    let job_uid = uid(&object)?;
-    attempt.job_uid = Some(job_uid.to_owned());
-    let release = Release {
-        job_uid: job_uid.to_owned(),
-        pod_uid: "native-pod".into(),
-        attempt_nonce: attempt.request.attempt_nonce,
-        evidence_revision: Id::new_random(),
-    };
-    if !before_first_release {
-        attempt.release = Some(release.clone());
-    }
-    attempt.save(&path)?;
-    {
-        let mut cluster = api.state.lock().expect("fake API state");
-        cluster.scenario = Some(scenario);
-        cluster.scratch = Some(ScratchState {
-            request: attempt.request,
-            id,
-            accept_revoke: true,
-            revoked: false,
-            reserve_count: 0,
-            release: Some(release),
-            release_count: 0,
-        });
-        for collection in [CONFIGMAPS, SECRETS] {
-            cluster.companions.insert(
-                format!("{collection}/{FIRST_JOB}"),
-                json!({
-                    "metadata":{
-                        "name":FIRST_JOB,"labels":manifest::labels(&controller.cfg),
-                        "ownerReferences":[{"kind":"Job","uid":job_uid}],"resourceVersion":"1"
-                    }
-                }),
-            );
-        }
-    }
+    seed_job(&api, &controller, progress.deadline, !before_first_release).await?;
+    api.state.lock().expect("fake API state").scenario = Some(scenario);
     let runtime = runtime(config, controller).await?;
     let (job, _cancel) = slot::Job::kube_fixture(
         Arc::clone(&runtime),
@@ -535,50 +505,69 @@ async fn check_native_terminal(scenario: Scenario, drain_reason: Option<&str>) -
 }
 
 #[tokio::test]
-async fn node_pressure_rebuilds_twice_on_other_nodes_then_reports_badhost() -> Result<()> {
-    check_node_rebuilds(Scenario::NodePressure, 1).await
+async fn all_native_recipe_formats_reach_the_reserved_pod() -> Result<()> {
+    for (recipe, config, artifact) in [
+        ("demo.spec", "Type: spec", "demo-1-1.x86_64.rpm"),
+        ("demo.dsc", "Type: deb", "demo_1-1_amd64.deb"),
+        ("PKGBUILD", "Type: arch", "demo-1-1-x86_64.pkg.tar.zst"),
+        (
+            "APKBUILD",
+            "Type: apk\nBinarytype: apk\nRepotype: apk",
+            "demo-1-r0.apk",
+        ),
+    ] {
+        let execution = ExecutionFixture::start(Scenario::NativeSuccess(artifact)).await?;
+        let source = SourceInput {
+            name: recipe.into(),
+            md5: "0".repeat(32),
+            sha256: "0".repeat(64),
+            size: 1,
+            url: "https://storage.example.invalid/source".into(),
+        };
+        let revision = Md5::digest(format!("{}  {recipe}\n", source.md5).as_bytes());
+        let buildinfo = std::str::from_utf8(BUILDINFO)?
+            .replace("demo.spec", recipe)
+            .replace("Type: spec", config)
+            .replace("0123456789abcdef0123456789abcdef", &hex::encode(revision));
+        state::atomic(
+            &execution.job.root,
+            "inputs.pb",
+            &ResolveInputsResponse {
+                sources: vec![source],
+                binaries: Vec::new(),
+            }
+            .encode_to_vec(),
+        )?;
+        let Completion::Report(report) = execution.execute_buildinfo(buildinfo.as_bytes()).await?
+        else {
+            bail!("expected native recipe report for {recipe}");
+        };
+        assert_eq!(report.outcome, JobOutcome::Succeeded as i32, "{recipe}");
+        assert_eq!(report.files[0].name, artifact);
+        assert!(crate::pod::metadata_paths(&execution.job.root).contains_key("_buildenv"));
+        assert!(scratch::Attempt::load(&execution.job.root)?.is_none());
+        assert_eq!(
+            state::read_optional(&execution.job.root, state::NATIVE_RESULT)?,
+            Some(report.encode_to_vec()),
+        );
+        execution.assert_not_rebuilt(1);
+    }
+    Ok(())
 }
 
 #[tokio::test]
-async fn image_pull_waits_five_minutes_per_node_then_stops_after_two_rebuilds() -> Result<()> {
-    check_node_rebuilds(Scenario::ImagePull, 3).await
+async fn pinned_node_pressure_reports_badhost_without_replacement() -> Result<()> {
+    let execution = ExecutionFixture::start(Scenario::NodePressure).await?;
+    execution.report(JobOutcome::Badhost).await?;
+    execution.assert_not_rebuilt(1);
+    Ok(())
 }
 
-async fn check_node_rebuilds(scenario: Scenario, polls_per_node: usize) -> Result<()> {
-    let execution = ExecutionFixture::start(scenario).await?;
+#[tokio::test]
+async fn image_pull_waits_five_minutes_without_replacing_the_pinned_node() -> Result<()> {
+    let execution = ExecutionFixture::start(Scenario::ImagePull).await?;
     execution.report(JobOutcome::Badhost).await?;
-    let state = execution.api.state.lock().expect("fake API state");
-    assert_eq!(
-        state
-            .created
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect::<Vec<_>>(),
-        [FIRST_JOB, "obsrb-29-2-1", "obsrb-29-2-2"],
-        "initial Job plus precisely two rebuilds"
-    );
-    for (round, (name, exclusions)) in state.created.iter().enumerate() {
-        assert_eq!(state.pod_polls[name], polls_per_node, "{name}");
-        let expected = if round == 0 {
-            Value::Null
-        } else {
-            let fields: Vec<_> = (0..round)
-                .map(|old| {
-                    json!({
-                        "key": "metadata.name",
-                        "operator": "NotIn",
-                        "values": [format!("node-{old}")]
-                    })
-                })
-                .collect();
-            json!([{"matchFields": fields}])
-        };
-        assert_eq!(
-            exclusions, &expected,
-            "{name} did not exclude all previous nodes"
-        );
-    }
-    assert!(state.jobs.is_empty(), "terminal Job was left behind");
+    execution.assert_not_rebuilt(3);
     Ok(())
 }
 
@@ -686,22 +675,22 @@ impl ExecutionFixture {
         let config = api.config(root.path())?;
         let cfg = config.kubernetes.as_ref().context("Kubernetes settings")?;
         let controller = api.controller(cfg, root.path()).await?;
-        let assignment = AssignJob {
-            job_id: JOB_ID,
-            attempt: ATTEMPT,
-            lease_id: 10,
-            grant: Some(ResourceGrant {
-                charged: Some(ResourceVector {
-                    cpu_millis: 1000,
-                    memory_bytes: 128 * 1024 * 1024,
-                    disk_bytes: 256 * 1024 * 1024,
-                }),
-                jobs: 1,
-                cpu_limit_millis: 1000,
-            }),
-            ..Default::default()
-        };
+        let assignment = assignment();
         controller.initialize(SLOT, &assignment)?;
+        if matches!(
+            scenario,
+            Scenario::TransferInfra
+                | Scenario::TransferNodeLoss
+                | Scenario::TransferFenced
+                | Scenario::NativeSuccess(_)
+        ) {
+            let mut progress = state::Progress::default();
+            progress.began = api.state.lock().expect("fake API state").now;
+            progress.deadline = progress.began + 900;
+            progress.last_log = progress.began;
+            progress.save(&controller.slot_root(SLOT))?;
+            seed_job(&api, &controller, progress.deadline, true).await?;
+        }
         let runtime = runtime(config, controller).await?;
         let cap = CapabilityToken::try_from(CAPABILITY.to_owned())?;
         let (job, cancel) = slot::Job::kube_fixture(runtime, SLOT, assignment, cap);
@@ -714,6 +703,10 @@ impl ExecutionFixture {
     }
 
     async fn execute(&self) -> Result<Completion> {
+        self.execute_buildinfo(BUILDINFO).await
+    }
+
+    async fn execute_buildinfo(&self, buildinfo: &[u8]) -> Result<Completion> {
         let controller = self
             .job
             .runtime
@@ -721,29 +714,18 @@ impl ExecutionFixture {
             .as_ref()
             .context("Kubernetes controller")?;
         let (events, _received) = mpsc::unbounded_channel();
-        let result = if matches!(
-            self.api.state.lock().expect("fake API state").scenario,
-            Some(Scenario::NodePressure | Scenario::DiskLimit | Scenario::FetchInfra)
-        ) {
-            timeout(
-                Duration::from_secs(3),
-                controller.execute(&self.job, BUILDINFO, &events),
-            )
-            .await
-        } else {
-            timeout(
-                Duration::from_secs(3),
-                controller.execute_with_clock(
-                    &self.job,
-                    BUILDINFO,
-                    &events,
-                    || self.api.state.lock().expect("fake API state").now,
-                    Duration::ZERO,
-                ),
-            )
-            .await
-        };
-        result.context("Kubernetes fixture did not finish")
+        timeout(
+            Duration::from_secs(3),
+            controller.execute_with_clock(
+                &self.job,
+                buildinfo,
+                &events,
+                || self.api.state.lock().expect("fake API state").now,
+                Duration::ZERO,
+            ),
+        )
+        .await
+        .context("Kubernetes fixture did not finish")
     }
 
     async fn report(&self, expected: JobOutcome) -> Result<Report> {
@@ -770,7 +752,7 @@ impl ExecutionFixture {
             1,
             "terminal attempt scheduled another Job"
         );
-        assert_eq!(state.created[0].0, FIRST_JOB);
+        assert_eq!(state.created[0], FIRST_JOB);
         assert!(state.jobs.is_empty(), "terminal Job was left behind");
         assert_eq!(
             state.pod_polls.get(FIRST_JOB),
@@ -792,6 +774,7 @@ enum Scenario {
     ScratchLateSuccess,
     NativeSandbox,
     NativeRecipe,
+    NativeSuccess(&'static str),
     ScratchGeometry,
     ScratchUnavailable,
     ScratchReleaseUnavailable,
@@ -801,10 +784,9 @@ enum Scenario {
 struct Cluster {
     jobs: BTreeMap<String, Value>,
     companions: BTreeMap<String, Value>,
-    created: Vec<(String, Value)>,
+    created: Vec<String>,
     pod_polls: BTreeMap<String, usize>,
     build_log_requests: Vec<(usize, bool)>,
-    preflight_pod_read: bool,
     scenario: Option<Scenario>,
     now: u64,
     scratch: Option<ScratchState>,
@@ -818,6 +800,7 @@ struct ScratchState {
     reserve_count: u32,
     release: Option<Release>,
     release_count: u32,
+    released: bool,
 }
 
 impl ScratchState {
@@ -831,11 +814,15 @@ impl ScratchState {
             "length":"1107296256", "bytes":self.request.d, "blockSize":"4096",
             "freeBlocks":"200000", "inodes":"65536", "journalBlocks":"16384",
             "mountMode":"userns-idmapped-ext4", "mountID":(202+idx).to_string(),
-            "major":"253", "minor":(11+idx).to_string(), "readOnly":role=="I",
+            "major":"253", "minor":(11+idx).to_string(),
+            "readOnly":role=="I" && self.request.job_name != PREFLIGHT_JOB,
             "expiry":self.request.expiry,
         })).collect();
-        json!({"status":"ReleasedForRun","jobUID":release.job_uid,"podUID":release.pod_uid,
-            "evidenceRevision":release.evidence_revision,"consumed":true,"evidence":evidence})
+        json!({
+            "status": if self.released { "ReleasedForRun" } else { "Published" },
+            "jobUID":release.job_uid, "podUID":release.pod_uid,
+            "evidenceRevision":release.evidence_revision,"consumed":self.released,"evidence":evidence
+        })
     }
 }
 
@@ -940,7 +927,7 @@ impl Api {
     fn config(&self, root: &Path) -> Result<WorkerConfig> {
         let ca = self.account.path().join("ca.crt");
         Ok(serde_json::from_value(json!({
-            "worker": {"id": "test-controller", "pool": "test"},
+            "worker": {"id": "test-controller", "pool": "test", "hostarch": "x86_64"},
             "gateway": {"url": format!("https://{}", self.gateway), "ca_file": ca},
             "oidc": {
                 "issuer": format!("https://{}/issuer", self.address),
@@ -949,16 +936,17 @@ impl Api {
                 "ca_file": ca
             },
             "storage": {"trusted_origins": ["https://storage.example.invalid"], "ca_file": ca},
-            "build": {"obs_build": "/usr/bin/obs-build", "root_dir": root, "vm_type": "kube"},
+            "build": {"root_dir": root, "vm_type": "kube"},
             "cache": {"dir": root.join("cache")},
             "kubernetes": {
-                "namespace": "builds",
+                "namespace": scratch::NAMESPACE,
                 "owner": "controller",
                 "image": format!("registry.example.invalid/worker@sha256:{}", "1".repeat(64)),
                 "apparmor_profile": "obsr-pod-build",
                 "storage_ip": "192.0.2.10",
                 "storage_hostname": "storage.example.invalid",
-                "node_selector": {"obsr.io.node-restriction.kubernetes.io/build": "true"}
+                "node_selector": {"obsr.io.node-restriction.kubernetes.io/build": "true"},
+                "native": native_config()
             }
         }))?)
     }
@@ -968,7 +956,16 @@ impl Api {
             ns != cfg.namespace
         })
         .await?;
-        Controller::with_client(cfg, root.to_owned(), client).await
+        let roots =
+            reqwest::Certificate::from_pem_bundle(&fs::read(self.account.path().join("ca.crt"))?)?;
+        let broker = scratch::Scratch::fixture(
+            reqwest::Client::builder()
+                .no_proxy()
+                .tls_certs_only(roots)
+                .build()?,
+            Url::parse(&format!("https://{}", self.address))?,
+        );
+        Controller::with_broker(cfg, root.to_owned(), client, broker).await
     }
 
     fn put(&self, name: &str, owner: &str, uid: &str) {
@@ -1116,14 +1113,32 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         };
         let mut cluster = state.lock().expect("fake API state");
-        let empty = cluster.jobs.is_empty();
+        if parts.headers.contains_key(header::AUTHORIZATION) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if parts.method == Method::POST && path == "/v1/reservations" && cluster.scratch.is_none() {
+            let Ok(request) = serde_json::from_slice(&bytes) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            cluster.scratch = Some(ScratchState {
+                request,
+                id: Id::new_random(),
+                accept_revoke: true,
+                revoked: false,
+                reserve_count: 0,
+                release: None,
+                release_count: 0,
+                released: false,
+            });
+        }
+        let empty = cluster
+            .scratch
+            .as_ref()
+            .is_none_or(|node| !cluster.jobs.contains_key(&node.request.job_name));
         let scenario = cluster.scenario;
         let Some(node) = &mut cluster.scratch else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        if parts.headers.contains_key(header::AUTHORIZATION) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
         return match (parts.method, path) {
             (Method::POST, "/v1/reservations")
                 if serde_json::from_slice::<Reserve>(&bytes)
@@ -1161,22 +1176,38 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
                     return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"code":"unavailable"}))).into_response();
                 }
                 let mut evidence = node.evidence(node.release.as_ref().expect("release fixture"));
-                if matches!(scenario, Some(Scenario::ScratchGeometry | Scenario::ScratchReleaseUnavailable)) {
-                    evidence["status"] = json!("Published");
-                    evidence["consumed"] = json!(false);
-                }
                 if matches!(scenario, Some(Scenario::ScratchGeometry)) {
                     evidence["evidence"][0]["length"] = json!("1107292160");
                 }
                 Json(evidence).into_response()
             }
-            (Method::PUT, path) if path == format!("/v1/reservations/{}/job", node.id) =>
-                StatusCode::NO_CONTENT.into_response(),
+            (Method::PUT, path) if path == format!("/v1/reservations/{}/job", node.id) => {
+                let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let Some(job_uid) = body["jobUID"].as_str() else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let release = node.release.get_or_insert_with(|| Release {
+                    job_uid: job_uid.into(),
+                    pod_uid: "native-pod".into(),
+                    attempt_nonce: node.request.attempt_nonce,
+                    evidence_revision: Id::new_random(),
+                });
+                if release.job_uid != job_uid {
+                    return StatusCode::CONFLICT.into_response();
+                }
+                StatusCode::NO_CONTENT.into_response()
+            }
             (Method::POST, path) if path == format!("/v1/reservations/{}/release", node.id) => {
                 node.release_count += 1;
+                if serde_json::from_slice::<Release>(&bytes).ok().as_ref() != node.release.as_ref() {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
                 if matches!(scenario, Some(Scenario::ScratchReleaseUnavailable)) {
                     return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"code":"unavailable"}))).into_response();
                 }
+                node.released = true;
                 StatusCode::NO_CONTENT.into_response()
             }
             _ => StatusCode::BAD_REQUEST.into_response(),
@@ -1221,15 +1252,18 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
                 .collect();
             Json(json!({"kind": "JobList", "items": owned})).into_response()
         }
-        (Method::POST, JOBS) if body["metadata"]["name"] == PREFLIGHT_JOB => {
-            if cluster.jobs.contains_key(PREFLIGHT_JOB) {
-                return StatusCode::CONFLICT.into_response();
+        (Method::POST, JOBS) if parts.uri.query() == Some("dryRun=All") => {
+            let requested = &body["spec"]["template"]["spec"]["volumes"][0]["csi"]["volumeAttributes"]
+                ["reservationID"];
+            if cluster
+                .scratch
+                .as_ref()
+                .is_none_or(|node| *requested != node.id.to_string())
+            {
+                StatusCode::FORBIDDEN.into_response()
+            } else {
+                Json(body).into_response()
             }
-            let mut body = body;
-            body["metadata"]["uid"] = json!("preflight-new");
-            let response = Json(&body).into_response();
-            cluster.jobs.insert(PREFLIGHT_JOB.to_owned(), body);
-            response
         }
         (Method::POST, JOBS) => {
             let Some(name) = body["metadata"]["name"].as_str() else {
@@ -1240,10 +1274,7 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
             }
             let name = name.to_owned();
             let mut body = body;
-            let exclusions = body["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]
-                ["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
-                .clone();
-            cluster.created.push((name.clone(), exclusions));
+            cluster.created.push(name.clone());
             body["metadata"]["uid"] = json!(format!("{name}-uid"));
             let response = Json(&body).into_response();
             cluster.jobs.insert(name, body);
@@ -1257,25 +1288,7 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
             else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
-            if job != PREFLIGHT_JOB {
-                return cluster.pod(job);
-            }
-            if cluster
-                .jobs
-                .get(PREFLIGHT_JOB)
-                .is_none_or(|job| job["metadata"]["uid"] != "preflight-new")
-            {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-            cluster.preflight_pod_read = true;
-            Json(json!({"kind": "PodList", "items": [{
-                "metadata": {
-                    "name": "node-preflight",
-                    "ownerReferences": [{"kind": "Job", "uid": "preflight-new"}]
-                },
-                "status": {"phase": "Succeeded"}
-            }]}))
-            .into_response()
+            cluster.pod(job)
         }
         (Method::GET, "/api/v1/nodes/native-node") => Json(json!({
             "metadata":{"name":"native-node","uid":"80feef34-b19d-4f4a-a8f5-aa9e49485ea7"},
@@ -1327,13 +1340,28 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
 
 impl Cluster {
     fn pod(&mut self, job: &str) -> Response {
-        let Some(round) = self.created.iter().position(|(name, _)| name == job) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
         let Some(object) = self.jobs.get(job) else {
             return StatusCode::NOT_FOUND.into_response();
         };
         let uid = &object["metadata"]["uid"];
+        let Some(scratch) = &mut self.scratch else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let poll = self.pod_polls.entry(job.to_owned()).or_default();
+        *poll += 1;
+        let result = |status| {
+            Json(json!({"kind": "PodList", "items": [{
+                "metadata": {"name": job, "uid":"native-pod", "ownerReferences": [{"kind": "Job", "uid": uid}]},
+                "spec": {"nodeName": "native-node", "runtimeClassName":"obsr-scratch-userns"},
+                "status": status
+            }]}))
+            .into_response()
+        };
+        if job == PREFLIGHT_JOB {
+            return result(
+                json!({"phase": if scratch.released { "Succeeded" } else { "Pending" }}),
+            );
+        }
         let companions_ready = [CONFIGMAPS, SECRETS].into_iter().all(|collection| {
             self.companions
                 .get(&format!("{collection}/{job}"))
@@ -1345,17 +1373,15 @@ impl Cluster {
         let Some(scenario) = self.scenario else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        let poll = self.pod_polls.entry(job.to_owned()).or_default();
-        *poll += 1;
         let status = match scenario {
             Scenario::NodePressure => node_pressure(),
             Scenario::DiskLimit => json!({
                 "phase": "Failed", "reason": "Evicted",
-                "message": "Usage of EmptyDir volume \"work\" exceeds the limit \"256Mi\"."
+                "message": "Container build exceeded its local ephemeral storage limit \"4Gi\"."
             }),
             Scenario::ImagePull => {
                 // The controller sees elapsed times of 0, 299, and 300 seconds
-                // on every round. In particular, neither early poll may rebuild.
+                // before it can fail the pinned attempt.
                 self.now += match *poll {
                     1 => 299,
                     2 => 1,
@@ -1375,10 +1401,12 @@ impl Cluster {
                 "phase":"Running", "initContainerStatuses":[terminated("build", 0)],
                 "containerStatuses":[{"name":"transfer","state":{"running":{}}}]
             }),
-            Scenario::ScratchLateSuccess | Scenario::NativeRecipe => json!({
-                "phase":"Succeeded", "initContainerStatuses":[terminated("build", 0)],
-                "containerStatuses":[terminated("transfer", 0)]
-            }),
+            Scenario::ScratchLateSuccess | Scenario::NativeRecipe | Scenario::NativeSuccess(_) => {
+                json!({
+                    "phase":"Succeeded", "initContainerStatuses":[terminated("build", 0)],
+                    "containerStatuses":[terminated("transfer", 0)]
+                })
+            }
             Scenario::NativeSandbox => json!({
                 "phase":"Failed", "initContainerStatuses":[terminated("build", crate::pod::NATIVE_PREFLIGHT_EXIT_CODE)]
             }),
@@ -1399,19 +1427,9 @@ impl Cluster {
             }),
         };
         if matches!(scenario, Scenario::ScratchLateSuccess) && *poll == 2 {
-            self.scratch.as_mut().expect("scratch fixture").revoked = true;
+            scratch.revoked = true;
         }
-        let node = if self.scratch.is_some() {
-            "native-node".to_owned()
-        } else {
-            format!("node-{round}")
-        };
-        Json(json!({"kind": "PodList", "items": [{
-            "metadata": {"name": job, "uid":"native-pod", "ownerReferences": [{"kind": "Job", "uid": uid}]},
-            "spec": {"nodeName": node, "runtimeClassName":"obsr-scratch-userns"},
-            "status": status
-        }]}))
-        .into_response()
+        result(status)
     }
 
     fn companion(&mut self, method: Method, path: &str, mut body: Value) -> Response {
@@ -1457,10 +1475,21 @@ impl Cluster {
                 _ => {}
             }
         }
-        if container.as_deref() == Some("transfer")
-            && matches!(self.scenario, Some(Scenario::NativeRecipe))
-        {
-            let report = super::Report::failure(JobOutcome::Failed);
+        if container.as_deref() == Some("transfer") {
+            let report = match self.scenario {
+                Some(Scenario::NativeRecipe) => Report::failure(JobOutcome::Failed),
+                Some(Scenario::NativeSuccess(artifact)) => Report {
+                    outcome: JobOutcome::Succeeded as i32,
+                    files: vec![ResultFile {
+                        name: artifact.into(),
+                        sha256: "0".repeat(64),
+                        md5: "0".repeat(32),
+                        size: 1,
+                    }],
+                    telemetry: None,
+                },
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            };
             return format!(
                 "OBSR_WORKER_RESULT_V1 {}\n",
                 STANDARD.encode(report.encode_to_vec())
@@ -1483,6 +1512,7 @@ impl Cluster {
                     | Scenario::ScratchLateSuccess
                     | Scenario::NativeSandbox
                     | Scenario::NativeRecipe
+                    | Scenario::NativeSuccess(_)
             )
         ) {
             return StatusCode::BAD_REQUEST.into_response();

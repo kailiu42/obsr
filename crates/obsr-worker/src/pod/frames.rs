@@ -18,7 +18,7 @@ pub(super) const LOG_CHUNK_BYTES: usize = 8 * 1024;
 /// Upper bound on a complete Pod protocol line, including its framing prefix.
 pub const MAX_FRAME_BYTES: usize = MAX_RESULT_FILES * 600 + 16 * 1024;
 
-/// An offset-addressed slice of obs-build's log. Consumers can discard replay.
+/// An offset-addressed slice of the builder's log. Consumers can discard replay.
 #[derive(Debug, PartialEq, Eq)]
 pub struct BuildLog {
     /// Starting offset of these bytes in the archived log.

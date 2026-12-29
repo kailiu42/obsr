@@ -1,9 +1,11 @@
 # Build workers on K3s
 
 `podWorker` is off by default. It uses an OBSR controller Deployment and a
-dedicated build Job per attempt. Do not enable it before independent
-security signoff for the target runtime and cluster. Start in an isolated
-pilot pool once signoff is complete.
+dedicated native build Job per attempt for RPM, Debian, Arch, and Alpine.
+Install and certify the [dedicated scratch platform](../../../obsr-scratch/README.md)
+before enabling it, including the [Kata setup](../../../obsr-scratch/kata/README.md)
+for Kata. Do not enable a pool before independent security signoff for the
+target runtime and cluster.
 
 ## Prerequisites
 
@@ -14,9 +16,9 @@ pilot pool once signoff is complete.
   `obsr.io.node-restriction.kubernetes.io/build` label on the selected nodes.
   The runtime, filesystem and kubelet must support the configured Pod
   isolation, ephemeral-storage accounting and Pod PID limits.
-- Use either **Kubernetes user namespaces** on a compatible CRI and
-  filesystem, or an installed **Kata RuntimeClass** with the expected VM
-  handler and declared `overhead.podFixed` CPU and memory. Select your
+- Use either the certified **Kubernetes user namespace** RuntimeClass or
+  the certified **Kata** RuntimeClass with the expected VM handler and
+  declared `overhead.podFixed` CPU and memory. Select your
   dedicated node pool with `node_selector` in either case. For a tainted Kata
   pool, put the necessary toleration in the RuntimeClass scheduling section.
   Do not use a RuntimeClass that falls back to the node's normal runtime.
@@ -34,11 +36,13 @@ pilot pool once signoff is complete.
   NetworkPolicy. Storage must support the worker's long-running GETs and
   8 MiB PATCH bodies. Jobs authenticate with their rotating, job-scoped
   tickets, not storage mTLS keys.
-- Use a fresh, dedicated namespace for the build Jobs, managed by the
-  chart. Do not inject sidecars, service-account tokens, registry credentials,
-  mesh, or cloud workload identity there. Give no tenant or unrelated
-  controller direct write access. Audit Job inputs, ticket Secrets and Pod
-  data at metadata level, without request or response bodies. The release
+- Use the platform-managed `obsr-scratch-builds` namespace and storage-only
+  NetworkPolicy. Helm does not create or adopt these or the dynamic
+  `obsr-scratch-native` webhook. Do not inject sidecars, service-account
+  tokens, registry credentials, mesh, or cloud workload identity there.
+  Give no tenant or unrelated controller direct write access. Audit Job
+  inputs, ticket Secrets and Pod data at metadata level, without request
+  or response bodies. The release
   namespace needs to permit the trusted controller's UID 0 for its mode
   `0600` secret files and its volume; the controller is not privileged and
   drops all capabilities.
@@ -87,6 +91,8 @@ podWorker:
     ops.example.net/pool: trusted-services
   oidc:
     existingSecret: build-controller-oidc
+  scratch:
+    existingSecret: build-controller-scratch
   workspace:
     size: 32Gi
   config:
@@ -105,7 +111,7 @@ podWorker:
       memory: 8192
       disk: 65536
     kubernetes:
-      namespace: obsr-build-jobs
+      namespace: obsr-scratch-builds
       owner: k3s-pilot-controller
       apparmor_profile: obsr-pod-build
       storage_ip: 192.0.2.17
@@ -113,59 +119,39 @@ podWorker:
       node_selector:
         obsr.io.node-restriction.kubernetes.io/build: userns
       disk_overhead_mib: 4096
+      # Fill native with the exact certified settings listed below.
 ```
 
-For Kata, replace `apparmor_profile` with `runtime_class: <your-kata-class>`
-and select the Kata node pool. Match the namespace, selector and image
-digest to one controller; `owner` is its stable worker ID. Set
+For Kata, omit `apparmor_profile`, select the Kata node pool, and set
+`native.runtime: obsr-scratch-kata`. Do not set `runtime_class` for either
+runtime; the certified native profile selects it. Match the namespace,
+selector and image digest to one controller; `owner` is its stable worker ID. Set
 `podWorker.nodeSelector` to your trusted services node pool separately.
-Do not share the owner (or the OIDC client) with another controller.
+Install only one Pod worker controller release for the cluster's scratch
+namespace. Do not share the owner or OIDC client with another controller.
 Keep the owner and its claim unchanged through restarts and upgrades.
 A `ReadWriteOnce` claim holds controller state and cache, not Job volumes. For recovery across
 loss of the controller node, use a StorageClass that can reattach its
 volume on another eligible node; K3s `local-path` cannot do that.
 All three capacity fields are required. Memory and disk are in MiB, CPU
-in millicores. Budget disk overhead for each concurrent build and Kata
-overhead for the selected runtime. Budget `podWorker.resources` separately
+in millicores. Budget scratch and runtime overhead for each concurrent
+build, including Kata VM overhead. Budget `podWorker.resources` separately
 for the controller.
 
 When restricting release egress with `networkPolicy.egress.enabled`,
 set `networkPolicy.allow.podWorker.egress` to the DNS, Kubernetes API,
-worker gateway, issuer and storage endpoints. The separate build
-namespace always has deny-by-default ingress and egress, with the single
+worker gateway, issuer, storage and scratch broker endpoints. The separate
+build namespace always has deny-by-default ingress and egress, with the single
 storage IP exception. Interactive Pod access and port forwarding are denied.
-It uses a narrowly scoped fail-closed admission
-policy instead of restricted Pod Security Admission, because the
-build phase needs explicit namespace-local build capabilities. Do not
-grant general privileged Pods access to this namespace.
+It uses narrowly scoped fail-closed admission because the build phase
+needs explicit namespace-local build capabilities. Do not grant general
+privileged Pods access to this namespace.
 
-```sh
-helm upgrade --install pilot deploy/helm/obsr --namespace obsr \
-  --values ./pod-worker-values.yaml --wait --timeout 5m
-```
+### Certified scratch settings
 
-## Native RPM on dedicated scratch (not available in production)
-
-Leave `podWorker.config.kubernetes.native` unset. The worker refuses to
-start a native Pod controller until credential-free shadow replay and
-per-profile rollout qualification are available. The platform details
-below describe the dedicated scratch pilot, not a production opt-in.
-
-Leave `podWorker.config.kubernetes.native` unset for the existing Pod executor.
-Native is a separate worker pool; it does not fall back to the existing executor
-or run an uncertified resource grant. Install and certify the
-[dedicated scratch platform](../../../obsr-scratch/README.md) first, including
-the [Kata setup](../../../obsr-scratch/kata/README.md) when using that runtime.
-Use the platform-managed `obsr-scratch-builds` namespace and its storage-only
-NetworkPolicy with the same `/32` storage IP configured in the worker. Helm does
-not create or adopt those objects or the dynamic `obsr-scratch-native` webhook.
-Do not use this namespace for other workloads or migrate a legacy release
-in place; drain it and install a separately owned native pool.
-
-Start with the controller values above. Set `config.kubernetes.namespace` to
-`obsr-scratch-builds`; leave `runtime_class` unset. Use the shipped
-`apparmor_profile: obsr-pod-build` for user namespaces, and omit the profile for
-Kata. Set `config.kubernetes.native` to the certified settings:
+If replacing an older Pod worker, drain it and install a separately owned
+native pool; do not reuse its build namespace. Set
+`podWorker.config.kubernetes.native` to the certified settings:
 
 | Key | Value |
 |---|---|
@@ -218,6 +204,28 @@ If a native preflight fails, keep the pool out of rotation and inspect the
 controller logs, workload events and scratch service. Do not switch the profile,
 runtime, or webhook to a permissive mode to make it pass.
 
+```sh
+helm upgrade --install pilot deploy/helm/obsr --namespace obsr \
+  --values ./pod-worker-values.yaml --wait --timeout 5m
+```
+
+### Route builds to the pool
+
+Use a dispatcher that supports worker protocol revision 3. Pod workers
+require an explicit `AssignJob.grant` that matches the certified CPU,
+memory, and disk geometry. Configure sizing and verify the grants for
+the intended projects before directing builds to the pool. An absent or
+uncertified grant is not a request for static defaults.
+
+Group repositories by intended pool and set `worker_pool` and any
+required capability on their project or package policies. The dispatcher
+does not select pools by package format. Kata
+satisfies the default VM requirement; user namespaces do not. A strict
+`kvm` policy does not select Kata. Do not automatically relax isolation
+to migrate a project; see [Build workers](../README.md#build-workers).
+Debian builds require `.dsc` and its declared sources; convert standalone
+`debian.control` recipes before migrating. `debbuild` is not supported.
+
 ## Benign validation
 
 On the selected K3s cluster, confirm the policies have no CEL
@@ -225,11 +233,11 @@ type-checking warnings and that the controller became ready:
 
 ```sh
 for kind in job pod input ticket access; do
-  kubectl get validatingadmissionpolicy "obsr-build-obsr-build-jobs-$kind" -o json |
+  kubectl get validatingadmissionpolicy "obsr-build-obsr-scratch-builds-$kind" -o json |
     jq -e '.status.typeChecking and ((.status.typeChecking.expressionWarnings // []) | length == 0)'
 done
 kubectl -n obsr rollout status deployment/pilot-pod-worker --timeout=90s
-kubectl -n obsr-build-jobs get jobs,pods -l obsr.build/owner=k3s-pilot-controller
+kubectl -n obsr-scratch-builds get jobs,pods -l obsr.build/owner=k3s-pilot-controller
 ```
 
 The controller starts by running a credential-free preflight Job. The
@@ -250,7 +258,7 @@ the only regular container. Check that successful runs remove their Job
 and companion objects; finished Jobs have a fallback TTL of 15 minutes.
 Do not print ticket data or dump Secret objects as part of validation.
 
-For the native pilot, seed the reviewed Leap patch and file-attributes fixtures
+For RPM acceptance, seed the reviewed Leap patch and file-attributes fixtures
 in a disposable project routed exclusively to the native worker. Set
 `OBSR_NATIVE_POD_API`, `OBSR_NATIVE_POD_PROJECT`, `OBSR_NATIVE_POD_REPOSITORY`,
 `OBSR_NATIVE_POD_WORKER` and `OBSR_NATIVE_POD_RUNTIME` (`userns` or `kata`).
@@ -280,9 +288,8 @@ The acceptance test rebuilds `patch` twice and the file-attributes package once,
 checks each new build history entry and native worker log marker, and downloads
 and installs the resulting RPMs to verify patch application and file attributes.
 
-Drain the pilot pool and wait for builds to exit before updating the
-isolation contract or uninstalling. The dedicated namespace, its
-admission policies and deny-all NetworkPolicy are retained to preserve
-the isolation boundary during removal. Only remove them after the
-controller and all build Pods and Jobs have stopped. Back up the claim
-if the controller state is needed after uninstall.
+Drain the pool and wait for builds to exit before updating the
+isolation contract or uninstalling. Keep the dedicated namespace,
+both admission layers and the storage-only NetworkPolicy active until
+the controller and all build Pods and Jobs have stopped. Back up the
+claim if the controller state is needed after uninstall.
