@@ -72,6 +72,7 @@ pub struct Root {
 pub struct RootScan<'a> {
     pool: &'a PgPool,
     epoch: i64,
+    epoch_called: bool,
     postmaster_started_at: OffsetDateTime,
     cursor: Cursor,
 }
@@ -256,16 +257,19 @@ pub async fn begin_scan(pool: &PgPool) -> Result<Option<RootScan<'_>>, SccError>
     }
     // An in-flight writer may already have bumped the nontransactional
     // sequence. Do not sample it until that writer has committed or aborted.
+    // The first nextval changes is_called without changing last_value.
     // A crash can rewind an uncommitted sequence advance. Never carry this
     // token across a postmaster restart even if the epoch matches.
-    let (epoch, postmaster_started_at) =
-        sqlx::query_as("SELECT last_value, pg_postmaster_start_time() FROM scc_root_epoch")
-            .fetch_one(&mut *tx)
-            .await?;
+    let (epoch, epoch_called, postmaster_started_at) = sqlx::query_as(
+        "SELECT last_value, is_called, pg_postmaster_start_time() FROM scc_root_epoch",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Some(RootScan {
         pool,
         epoch,
+        epoch_called,
         postmaster_started_at,
         cursor: Cursor::Views(None),
     }))
@@ -335,14 +339,15 @@ impl RootScan<'_> {
         let admitted: Option<i64> = sqlx::query_scalar(
             "INSERT INTO scc_root_sweep (max_objects)
              SELECT $1
-             WHERE (SELECT last_value FROM scc_root_epoch) = $2
-               AND pg_postmaster_start_time() = $3
+             WHERE ($2, $3) = (SELECT last_value, is_called FROM scc_root_epoch)
+               AND pg_postmaster_start_time() = $4
                AND NOT EXISTS (SELECT FROM scc_root_pin WHERE is_prepare)
                AND NOT EXISTS (SELECT FROM scc_root_sweep)
              RETURNING id",
         )
         .bind(i64::from(max_objects.get()))
         .bind(self.epoch)
+        .bind(self.epoch_called)
         .bind(self.postmaster_started_at)
         .fetch_optional(&mut *tx)
         .await?;

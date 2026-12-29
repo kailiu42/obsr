@@ -97,6 +97,32 @@ async fn shared_kinds(pool: &PgPool) -> TestResult<Vec<RootKind>> {
 }
 
 #[tokio::test]
+async fn first_reader_registration_invalidates_an_empty_scan() -> TestResult {
+    let db = obsr_db::testing::TestDb::start().await;
+    let pool = db.db().pool();
+    // Reserve a separate connection for the writer before reading any roots.
+    let mut writer = pool.begin().await?;
+    let (empty, roots_before) = scan(pool).await?;
+    assert!(roots_before.is_empty());
+
+    let artifact = artifact("first-reader");
+    let pin = roots::pin_reader(&mut writer, &artifact).await?;
+    writer.commit().await?;
+
+    assert!(empty.admit(PAGE).await?.is_none());
+    assert_eq!(
+        scan(pool).await?.1,
+        [Root {
+            kind: RootKind::Reader,
+            artifact,
+        }]
+    );
+    assert!(roots::release_reader(pool, pin).await?);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn global_pages_keep_shared_objects_until_each_retention_path_releases() -> TestResult {
     let fixture = Fixture::start(1, OnLimit::Held, PolicyMode::Bounded).await?;
     let pool = fixture.pool();
