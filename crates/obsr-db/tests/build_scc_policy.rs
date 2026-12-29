@@ -243,8 +243,8 @@ async fn concurrent_first_writes_have_one_winner_and_validate_exact_project_targ
 #[tokio::test]
 async fn policy_migration_preserves_existing_projects_and_xml_jobs() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
-    const PRE_POLICY: i64 = 20261228120100;
-    const POLICY: i64 = 20261229000100;
+    const PRE_POLICY: i64 = 20261229000100;
+    const POLICY: i64 = 20261229000101;
     let db = TestDb::empty().await;
     let pool = db.db().pool();
     MIGRATOR.run_to(PRE_POLICY, pool).await.unwrap();
