@@ -1,5 +1,6 @@
 //! Import discovery does not take row locks. A directed writer claims one exact attempt.
 
+use obsr_model::events::SccSlotOutcome;
 use obsr_model::scc::{Generation, ViewRevision};
 use obsr_model::types::{JobId, Md5, SrcMd5};
 use sqlx::{Acquire, PgConnection, PgTransaction, types::Json};
@@ -207,12 +208,15 @@ impl PgBuildJobs {
     }
 
     /// Settles the bounded slot, run, job and history together without public
-    /// result indexes, file provenance, or a public completion event.
+    /// result indexes, file provenance, or a public completion event. Only an
+    /// accepted settlement appends the scheduler's private slot signal.
     ///
     /// Use the claim transaction or start a new `READ COMMITTED` transaction.
-    /// The target writer lock is always taken before locking the job. Commit
-    /// `Stale` to retain the audit. A still-matching finished attempt with no
-    /// active run is cancelled to remove it from the import queue.
+    /// The target writer lock is always taken before locking the job. The
+    /// caller commits the outer transaction to retain an accepted settlement
+    /// and its signal, or to retain the audit for `Stale`. A still-matching
+    /// finished attempt with no active run is cancelled to remove it from the
+    /// import queue.
     ///
     /// # Errors
     ///
@@ -334,12 +338,23 @@ async fn finish_private(
         PrivateImport::Invalid { expected, reason } => (expected, None, &[][..], Some(reason)),
         PrivateImport::Stale => return Err(SccError::InvalidInput),
     };
-    let succeeded = reason.is_none() && matches!(outcome, "succeeded" | "unchanged");
-    let version =
-        ledger::apply_outcome(tx, target, run, id, succeeded, Some((expected, candidate))).await?;
+    let slot_outcome = if reason.is_none() && matches!(outcome, "succeeded" | "unchanged") {
+        SccSlotOutcome::Succeeded
+    } else {
+        SccSlotOutcome::Failed
+    };
+    let version = ledger::apply_outcome(
+        tx,
+        target,
+        run,
+        (id, attempt),
+        slot_outcome,
+        Some((expected, candidate)),
+    )
+    .await?;
     if let Some(candidate) = candidate.filter(|_| outcome == "succeeded") {
         promotion::record_receipt(tx, run, (id, attempt), candidate, files).await?;
-    } else if succeeded {
+    } else if slot_outcome == SccSlotOutcome::Succeeded {
         sqlx::query("UPDATE scc_slot SET promotion_no_files = true WHERE job_id = $1")
             .bind(id)
             .execute(&mut **tx)

@@ -1,3 +1,4 @@
+use obsr_model::events::{EventPayload, SccSlotOutcome, SccSlotSettledV1};
 use obsr_model::scc::{Generation, RunState, ViewRevision};
 use sqlx::{Acquire, PgConnection, PgTransaction};
 use time::OffsetDateTime;
@@ -7,10 +8,11 @@ use super::{
 };
 use crate::build::{
     Target,
-    jobs::{JobAttempt, JobLease},
+    jobs::{JobAttempt, JobLease, from_db_attempt},
     lock_repository_writer,
     scc::{SccError, require_read_committed},
 };
+use crate::events::{self, NewEvent};
 
 /// Attempt credential and any private candidate prepared by the importer.
 #[derive(Debug, Clone, Copy)]
@@ -25,7 +27,7 @@ pub enum Completion {
         /// Optional new private view; unchanged or failed results can keep the old one.
         candidate: Option<ViewRevision>,
     },
-    /// A cancelled or exhausted job with no importable result.
+    /// A current attempt already recorded as cancelled or failed, with no importable result.
     Failed(JobAttempt),
 }
 
@@ -84,9 +86,12 @@ impl Slot {
 
 /// Fences import by committed job attempt, lease, target and generation, not scheduler epoch.
 ///
-/// This only changes the ledger. Use
-/// [`crate::build::jobs::PgBuildJobs::settle_private_import`] to also finalize a
-/// committed job and its history. Commit `Stale` to retain the audit.
+/// An accepted completion advances the ledger and appends a scheduler outbox
+/// signal. A failed completion requires the exact current attempt to already
+/// be `cancelled` or `failed`; expiry or a cancellation request is not enough.
+/// Use [`crate::build::jobs::PgBuildJobs::settle_private_import`] to also finalize a
+/// committed job and its history. The caller commits the outer transaction to
+/// retain the settlement and signal, or to retain the audit for `Stale`.
 ///
 /// # Errors
 ///
@@ -133,7 +138,7 @@ pub async fn settle(
         tx.commit().await?;
         return Ok(status);
     };
-    let outcome = record(&mut tx, target, slot, completion, id, attempt, lease).await?;
+    let outcome = record(&mut tx, target, slot, completion, (id, attempt), lease).await?;
     if outcome == CompletionStatus::Stale {
         audit_late_completion(&mut tx, id, attempt, lease).await?;
     }
@@ -178,8 +183,7 @@ async fn record(
     target: &Target,
     slot: Slot,
     completion: Completion,
-    job: i64,
-    attempt: i32,
+    (job, attempt): (i64, i32),
     lease: i64,
 ) -> Result<CompletionStatus, SccError> {
     if !slot.matches(target) {
@@ -189,12 +193,12 @@ async fn record(
         return Ok(CompletionStatus::Stale);
     };
     let outcome = if matches!(result.as_str(), "succeeded" | "unchanged") {
-        "succeeded"
+        SccSlotOutcome::Succeeded
     } else {
-        "failed"
+        SccSlotOutcome::Failed
     };
     if let Some(stored) = slot.outcome {
-        return Ok(if stored == outcome {
+        return Ok(if stored == outcome.as_str() {
             CompletionStatus::Duplicate
         } else {
             CompletionStatus::Stale
@@ -210,7 +214,7 @@ async fn record(
     } = completion
     {
         if (result == "succeeded" && candidate.is_none())
-            || (outcome == "failed" && candidate.is_some())
+            || (outcome == SccSlotOutcome::Failed && candidate.is_some())
         {
             return Err(SccError::InvalidInput);
         }
@@ -218,21 +222,13 @@ async fn record(
     } else {
         None
     };
-    let succeeded = outcome == "succeeded";
-    let version = apply_outcome(tx, target, run.version, job, succeeded, merge).await?;
-    if succeeded {
-        // This path has no signed-file receipt. Only a result known to have no
-        // new files may be used to complete a publication without provenance.
-        sqlx::query(
-            "UPDATE scc_slot SET promotion_no_files = true
-             WHERE job_id = $1 AND EXISTS (
-                 SELECT FROM build_jobs WHERE id = $1
-                 AND (result = 'unchanged' OR (result = 'succeeded' AND manifest = '[]'::jsonb))
-             )",
-        )
-        .bind(job)
-        .execute(&mut **tx)
-        .await?;
+    let version = apply_outcome(tx, target, run.version, (job, attempt), outcome, merge).await?;
+    if result == "unchanged" {
+        // A replacement needs a receipt even if its file set is empty.
+        sqlx::query("UPDATE scc_slot SET promotion_no_files = true WHERE job_id = $1")
+            .bind(job)
+            .execute(&mut **tx)
+            .await?;
     }
     Ok(CompletionStatus::Accepted(version))
 }
@@ -242,8 +238,8 @@ pub(in crate::build) async fn apply_outcome(
     tx: &mut PgTransaction<'_>,
     target: &Target,
     run: RunVersion,
-    job: i64,
-    succeeded: bool,
+    (id, attempt): (i64, i32),
+    outcome: SccSlotOutcome,
     merge: Option<(Guard, Option<ViewRevision>)>,
 ) -> Result<RunVersion, SccError> {
     if let Some((expected, candidate)) = merge {
@@ -262,12 +258,38 @@ pub(in crate::build) async fn apply_outcome(
                 .await?;
         }
     }
-    sqlx::query("UPDATE scc_slot SET outcome = $2, input_view = NULL WHERE job_id = $1")
-        .bind(job)
-        .bind(if succeeded { "succeeded" } else { "failed" })
-        .execute(&mut **tx)
-        .await?;
-    bump(tx, run).await
+    let settled = sqlx::query(
+        "UPDATE scc_slot SET outcome = $2, input_view = NULL
+         WHERE job_id = $1 AND outcome IS NULL",
+    )
+    .bind(id)
+    .bind(outcome.as_str())
+    .execute(&mut **tx)
+    .await?;
+    if settled.rows_affected() == 0 {
+        return Err(SccError::Conflict);
+    }
+    let version = bump(tx, run).await?;
+    let job = from_db_attempt(id, attempt)?;
+    let payload = serde_json::to_value(SccSlotSettledV1::new(
+        target.repository_id,
+        target.arch.clone(),
+        run.generation,
+        job.id,
+        job.attempt,
+        outcome,
+    ))?;
+    events::append(
+        tx,
+        &NewEvent {
+            kind: SccSlotSettledV1::TYPE,
+            version: i16::try_from(SccSlotSettledV1::VERSION)
+                .map_err(|_| SccError::InvalidInput)?,
+            payload: &payload,
+        },
+    )
+    .await?;
+    Ok(version)
 }
 
 async fn valid_result(
@@ -277,7 +299,7 @@ async fn valid_result(
     lease: i64,
 ) -> Result<Option<String>, SccError> {
     Ok(sqlx::query_scalar(
-        "SELECT coalesce(result, 'failed')
+        "SELECT CASE WHEN $3 = 0 THEN 'failed' ELSE coalesce(result, 'failed') END
          FROM build_jobs WHERE id = $1 AND attempt = $2 AND
            (($3 > 0 AND committed_lease_id = $3 AND state IN ('finished', 'done'))
              OR ($3 = 0 AND state IN ('cancelled', 'failed')))

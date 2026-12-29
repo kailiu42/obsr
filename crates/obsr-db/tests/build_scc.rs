@@ -1,5 +1,7 @@
 #![cfg(feature = "testing")]
 
+#[path = "build_scc/frozen.rs"]
+mod frozen;
 #[path = "build_scc/imports.rs"]
 mod imports;
 #[path = "build_scc/lease.rs"]
@@ -312,6 +314,81 @@ async fn old_project_and_job_survive_migration_without_acquiring_a_budget() -> T
 }
 
 #[tokio::test]
+async fn freeze_upgrade_recovers_only_the_latest_effective_membership() -> TestResult {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    let db = TestDb::empty().await;
+    let pool = db.db().pool();
+    MIGRATOR.run_to(20261229000600, pool).await?;
+    let (target, project) = seed(pool).await?;
+    let mut tx = pool.begin().await?;
+    let policy = write_policy(
+        &mut tx,
+        project,
+        PolicyRevision(0),
+        PolicyOptions {
+            mode: Some(PolicyMode::Bounded),
+            ..PolicyOptions::default()
+        },
+        &"scheduler-test".parse()?,
+    )
+    .await?;
+    for (key, policy_revision, state, members) in [
+        ("obsolete", 0, "held", &["obsolete"][..]),
+        (
+            "previous",
+            policy.effective_revision.0,
+            "held",
+            &["retained:debug", "reopened"][..],
+        ),
+        (
+            "current",
+            policy.effective_revision.0,
+            "running",
+            &["reopened"][..],
+        ),
+    ] {
+        sqlx::query(
+            "WITH generation AS (
+                 INSERT INTO scc_generation
+                    (repository_id, arch, policy_revision, effective_policy_revision, policy, wave_limit)
+                 VALUES ($1,$2,$3,$3,$4,2) RETURNING id
+             ), run AS (
+                 INSERT INTO scc_run
+                     (repository_id, arch, generation, component, graph_hash,
+                      wave, state, diagnostic, finished_at)
+                 SELECT $1, $2, id, $5, $5, 1, $6, jsonb_build_object('run', $5::text),
+                     CASE WHEN $6 <> 'running' THEN now() END
+                 FROM generation RETURNING id, generation
+             )
+             INSERT INTO scc_member (repository_id, arch, generation, run_id, member)
+             SELECT $1, $2, generation, id, unnest($7::text[]) FROM run",
+        )
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .bind(policy_revision)
+        .bind(sqlx::types::Json(&policy.effective))
+        .bind(key)
+        .bind(state)
+        .bind(members)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    MIGRATOR.run(pool).await?;
+    let mut conn = pool.acquire().await?;
+    let frozen = ledger::frozen_members(&mut conn, &target).await?;
+    let [held] = frozen.as_slice() else {
+        panic!("only the latest effective held membership should survive: {frozen:?}");
+    };
+    assert_eq!(held.member.as_str(), "retained:debug");
+    assert_eq!(held.state, RunState::Held);
+    assert_eq!(held.diagnostic, Some(json!({"run": "previous"})));
+    drop(conn);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn slot_job_and_inputs_are_atomic_and_epoch_does_not_fence_valid_import() -> TestResult {
     let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
     let names = ["one:debug".parse()?, "two".parse()?];
@@ -444,6 +521,19 @@ async fn slot_job_and_inputs_are_atomic_and_epoch_does_not_fence_valid_import() 
             .len(),
         1
     );
+    assert!(matches!(
+        ledger::promote(
+            &mut tx,
+            &successor,
+            &fixture.target,
+            guard(settled, None),
+            candidate,
+            &[],
+            None,
+        )
+        .await,
+        Err(SccError::InvalidInput)
+    ));
     let advanced =
         ledger::advance(&mut tx, &successor, &fixture.target, guard(settled, None)).await?;
     let Started::Duplicate = ledger::start(

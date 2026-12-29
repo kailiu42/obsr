@@ -1,8 +1,10 @@
 //! Durable logical slots and run transitions. Attempt retries stay in `build_jobs`.
 
+mod frozen;
 mod inputs;
 mod settlement;
 
+pub use frozen::{FrozenMember, frozen_members};
 pub use inputs::{
     JobInputs, Suppression, actual_inputs, collect_actual_inputs, inputs_for_lease,
     inputs_for_worker_download, record_actual_inputs, record_suppression, suppressed,
@@ -135,6 +137,9 @@ pub async fn active_runs(
 ///
 /// Call when reconciling project policy change events. A delayed replay cannot
 /// stop a run on the current policy, and explicit-only edits do not cancel work.
+/// Removes obsolete current freezes and releases their held view references,
+/// without changing terminal diagnostics or the stable pointer. Returns the
+/// number of running runs superseded, not the number of freezes removed.
 ///
 /// # Errors
 ///
@@ -147,19 +152,7 @@ pub async fn invalidate_policy(
     lock_target(tx, epoch, target).await?;
     let project = active_project(tx, target).await?;
     let current = policy::lock_policy(tx, project).await?;
-    Ok(sqlx::query(
-        "UPDATE scc_run r SET state = 'superseded', revision = r.revision + 1,
-             finished_at = now(), base_view = NULL, candidate_view = NULL
-         FROM scc_generation g
-         WHERE r.repository_id = $1 AND r.arch = $2 AND r.state = 'running'
-           AND r.generation = g.id AND g.effective_policy_revision <> $3",
-    )
-    .bind(target.repository_id)
-    .bind(target.arch.as_str())
-    .bind(current.effective_revision.0)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected())
+    frozen::invalidate(tx, target, current.effective_revision).await
 }
 
 /// Read the durable state or diagnostic of a specific run within its target.
@@ -242,7 +235,7 @@ pub struct Start<'a> {
     pub stable: Option<ViewRevision>,
     /// Affected active runs to fence; unrelated components keep running.
     pub replaces: &'a [RunVersion],
-    /// Components covered by the new external input.
+    /// Components affected by the unseen external inputs, not by replayed events.
     pub components: &'a [Component<'a>],
 }
 
@@ -256,6 +249,9 @@ pub enum Started {
 }
 
 /// Deduplicates genuine external work before creating a new generation.
+///
+/// A new generation starts from the stable view and thaws only the concrete
+/// members installed by this accepted event batch.
 ///
 /// # Errors
 ///
@@ -338,18 +334,21 @@ pub async fn start(
         &[],
     )
     .await?;
+    frozen::thaw_generation(&mut tx, target, generation).await?;
     tx.commit().await?;
     Ok(Started::New(generation, runs))
 }
 
 /// Reassigns topology without allocating new slots or forgetting an existing member.
 ///
-/// Split and merge only runs in the same generation. Use `Stop::GraphChanged` when
-/// topology cannot safely be attributed to that generation.
+/// Split and merge only runs in the same generation. The caller prepares each
+/// successor's private overlay; receipts authorize only their original concrete
+/// member in the successor that owns that overlay. Use `Stop::GraphChanged`
+/// when topology cannot safely be attributed to the generation.
 ///
 /// # Errors
 ///
-/// Rejects stale revision or view, lost/duplicate members and invalid candidates.
+/// Rejects stale revision or view, frozen/lost/duplicate members and invalid candidates.
 pub async fn reconcile(
     tx: &mut PgTransaction<'_>,
     epoch: &SchedulerEpoch,
@@ -364,55 +363,49 @@ pub async fn reconcile(
     let generation = replaced.first().ok_or(SccError::InvalidInput)?.generation;
     let mut wave = 1;
     let owners: Vec<_> = replaced.iter().map(|run| run.id).collect();
-    let mut old_members: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT member FROM scc_member WHERE run_id = ANY($1)")
-            .bind(&owners)
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .collect();
-    let member_count = old_members.len();
-    for component in components {
-        for member in component.members {
-            old_members.remove(member.as_str());
-        }
-    }
-    if !old_members.is_empty() {
-        return Err(SccError::InvalidInput);
-    }
-    let mut carry_rebase = false;
+    let has_candidate = components
+        .iter()
+        .any(|component| component.candidate.is_some());
     for version in replaced {
         let run = checked_run(&mut tx, target, *version).await?;
         if run.version.generation != generation {
             return Err(SccError::InvalidInput);
         }
-        if run.policy.mode != PolicyMode::Bounded
-            && components
-                .iter()
-                .any(|component| component.candidate.is_some())
-        {
+        if run.policy.mode != PolicyMode::Bounded && has_candidate {
             return Err(SccError::InvalidInput);
         }
         check_policy(&mut tx, target, &run).await?;
-        if let ([_], [component]) = (replaced, components) {
-            carry_rebase = run.component == component.key
-                && run.graph_hash == component.graph_hash
-                && member_count == component.members.len();
-        }
         wave = wave.max(run.wave);
         finish_row(&mut tx, &run, RunState::Superseded, None).await?;
     }
-    sqlx::query("DELETE FROM scc_member WHERE run_id = ANY($1)")
-        .bind(&owners)
-        .execute(&mut *tx)
-        .await?;
+    let mut new_members: Vec<_> = components
+        .iter()
+        .flat_map(|component| component.members.iter().map(MultibuildName::as_str))
+        .collect();
+    new_members.sort_unstable();
+    frozen::reject_reconcile(&mut tx, target, generation, &new_members).await?;
+    let old_members: Vec<(String, i64)> = sqlx::query_as(
+        "DELETE FROM scc_member
+         WHERE repository_id = $1 AND arch = $2 AND generation = $3 AND run_id = ANY($4)
+         RETURNING member, run_id",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(generation.0)
+    .bind(&owners)
+    .fetch_all(&mut *tx)
+    .await?;
+    if old_members
+        .iter()
+        .any(|(member, _)| new_members.binary_search(&member.as_str()).is_err())
+    {
+        return Err(SccError::InvalidInput);
+    }
     let runs = install(
         &mut tx, target, generation, wave, stable, components, &owners,
     )
     .await?;
-    if carry_rebase {
-        promotion::carry_rebase(&mut tx, replaced[0], runs[0]).await?;
-    }
+    promotion::carry_members(&mut tx, target, generation, &old_members).await?;
     tx.commit().await?;
     Ok(runs)
 }
@@ -701,6 +694,7 @@ pub async fn stop(
         }
     };
     finish_row(&mut tx, &run, state, Some(diagnostic)).await?;
+    frozen::record(&mut tx, &run, state, diagnostic).await?;
     if matches!(state, RunState::Held | RunState::Discarded) {
         let payload = serde_json::to_value(SccRunStoppedV1::new(
             target.repository_id,

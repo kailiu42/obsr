@@ -1,9 +1,13 @@
+use std::num::NonZeroU32;
+
 use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryOrigin};
 use obsr_db::build::jobs::{ImportKey, ImportOwnership, PrivateImport, ResultFile};
 use obsr_db::build::scc::lock_targets;
+use obsr_db::events::EventConsumer;
+use obsr_model::events::{Event, EventPayload, SccSlotOutcome, SccSlotSettledV1};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use super::*;
 
@@ -85,18 +89,19 @@ async fn event_count(fixture: &Fixture) -> TestResult<i64> {
         .await?)
 }
 
-async fn assert_no_publication(fixture: &Fixture, events_before: i64) -> TestResult {
+async fn assert_no_publication(fixture: &Fixture, expected_events: i64) -> TestResult {
     let published: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM repo_stable_view)
              OR EXISTS (SELECT FROM binaries)
              OR EXISTS (SELECT FROM binary_full_entries)
              OR EXISTS (SELECT FROM prpa_full_state)
-             OR EXISTS (SELECT FROM binary_provenance)",
+             OR EXISTS (SELECT FROM binary_provenance)
+             OR EXISTS (SELECT FROM events WHERE kind IN ('build.finished', 'repo.finished'))",
     )
     .fetch_one(fixture.pool())
     .await?;
     assert!(!published, "private import touched the ordinary repository");
-    assert_eq!(event_count(fixture).await?, events_before);
+    assert_eq!(event_count(fixture).await?, expected_events);
     Ok(())
 }
 
@@ -207,12 +212,34 @@ async fn private_imports_are_atomic_and_do_not_publish_after_epoch_rollover() ->
             .await,
         Err(SccError::Conflict)
     ));
+    // Receipt validation runs after the slot and outbox writes. A rejected
+    // receipt must roll back the settlement savepoint, not leave a wake-up.
+    assert!(matches!(
+        PgBuildJobs
+            .settle_private_import(
+                &mut tx,
+                &keys[0],
+                leases[0],
+                PrivateImport::Result {
+                    expected: guard(run, None),
+                    candidate: Some(candidate),
+                    files: &[],
+                },
+            )
+            .await,
+        Err(SccError::InvalidInput)
+    ));
+    let after_rejected_receipt: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(after_rejected_receipt, events_before);
     assert!(matches!(
         PgBuildJobs
             .settle_private_import(&mut tx, &keys[0], leases[0], result)
             .await?,
         CompletionStatus::Accepted(_)
     ));
+    assert_eq!(event_count(&fixture).await?, events_before);
     tx.rollback().await?;
     assert_job(
         &fixture,
@@ -321,18 +348,71 @@ async fn private_imports_are_atomic_and_do_not_publish_after_epoch_rollover() ->
     assert_eq!(stored.version, run);
     assert_eq!(stored.candidate_view, Some(candidate));
     let slots = ledger::spent_slots(&mut conn, &fixture.target, run.generation).await?;
-    for (name, expected) in names
-        .iter()
-        .zip(["succeeded", "succeeded", "failed", "failed"])
-    {
+    let outcomes = [
+        SccSlotOutcome::Succeeded,
+        SccSlotOutcome::Succeeded,
+        SccSlotOutcome::Failed,
+        SccSlotOutcome::Failed,
+    ];
+    for (name, expected) in names.iter().zip(outcomes) {
         let slot = slots
             .iter()
             .find(|slot| slot.member == name.as_str())
             .expect("spent slot");
-        assert_eq!(slot.outcome.as_deref(), Some(expected), "member {name}");
+        assert_eq!(
+            slot.outcome.as_deref(),
+            Some(expected.as_str()),
+            "member {name}"
+        );
     }
     drop(conn);
-    assert_no_publication(&fixture, events_before).await?;
+    assert_no_publication(&fixture, events_before + i64::try_from(outcomes.len())?).await?;
+
+    let consumer = EventConsumer::register(
+        fixture.pool(),
+        "bounded-imports",
+        Some(&[SccSlotSettledV1::TYPE.to_owned()]),
+    )
+    .await?;
+    let limit = NonZeroU32::new(10).expect("nonzero batch size");
+    let batch = timeout(DEADLINE, async {
+        loop {
+            let batch = consumer.begin(limit).await?;
+            if batch.events().len() >= keys.len() {
+                break Ok::<_, sqlx::Error>(batch);
+            }
+            // Other test databases on the same server can hold back xmin.
+            batch.rollback().await?;
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let delivered = batch.events().to_vec();
+    assert_eq!(delivered.len(), keys.len());
+    for ((event, key), outcome) in delivered.iter().zip(keys).zip(outcomes) {
+        assert_eq!(
+            Event::decode(
+                &event.kind,
+                u16::try_from(event.version)?,
+                event.payload.clone()
+            )?,
+            Event::SccSlotSettledV1(SccSlotSettledV1::new(
+                fixture.target.repository_id,
+                fixture.target.arch.clone(),
+                run.generation,
+                key.job.id,
+                key.job.attempt,
+                outcome,
+            )),
+        );
+    }
+    batch.rollback().await?;
+    let replay = consumer.begin(limit).await?;
+    assert_eq!(replay.events(), delivered);
+    replay.commit().await?;
+    let acknowledged = consumer.begin(limit).await?;
+    assert!(acknowledged.events().is_empty());
+    acknowledged.commit().await?;
     fixture.close().await;
     Ok(())
 }
@@ -504,6 +584,7 @@ async fn discovery_does_not_lock_and_a_waiting_claim_rechecks_the_finished_row()
     let lease = fixture.finish_job(job).await?;
     let candidate = fixture.candidate(None, "manifests/locked").await?;
     let shard = shard(&fixture).await?;
+    let events_before = event_count(&fixture).await?;
 
     let mut tx = fixture.begin().await?;
     let ordinary = PgBuildJobs
@@ -562,10 +643,21 @@ async fn discovery_does_not_lock_and_a_waiting_claim_rechecks_the_finished_row()
 
     let mut waiting = fixture.begin().await?;
     let waiting_pid = pid(&mut waiting).await?;
+    let result = PrivateImport::Result {
+        expected: guard(run, None),
+        candidate: Some(candidate),
+        files: &[],
+    };
     let (competing, ()) = timeout(DEADLINE, async {
         tokio::try_join!(
             async {
                 let competing = PgBuildJobs.claim_import(&mut waiting, &key).await?;
+                assert_eq!(
+                    PgBuildJobs
+                        .settle_private_import(&mut waiting, &key, lease, result)
+                        .await?,
+                    CompletionStatus::Duplicate
+                );
                 waiting.commit().await?;
                 Ok::<_, Box<dyn Error>>(competing)
             },
@@ -597,16 +689,7 @@ async fn discovery_does_not_lock_and_a_waiting_claim_rechecks_the_finished_row()
                 assert_eq!(claimed.lease, lease);
                 assert!(matches!(
                     PgBuildJobs
-                        .settle_private_import(
-                            &mut scheduler,
-                            &key,
-                            lease,
-                            PrivateImport::Result {
-                                expected: guard(run, None),
-                                candidate: Some(candidate),
-                                files: &[],
-                            },
-                        )
+                        .settle_private_import(&mut scheduler, &key, lease, result)
                         .await?,
                     CompletionStatus::Accepted(_)
                 ));
@@ -629,7 +712,14 @@ async fn discovery_does_not_lock_and_a_waiting_claim_rechecks_the_finished_row()
         .expect("ordinary claim");
     assert_eq!(claimed.lease, ordinary_lease);
     assert!(matches!(claimed.ownership, ImportOwnership::Ordinary));
-    tx.rollback().await?;
+    assert_eq!(
+        PgBuildJobs
+            .settle_private_import(&mut tx, &ordinary_key, ordinary_lease, result)
+            .await?,
+        CompletionStatus::Untracked
+    );
+    tx.commit().await?;
+    assert_no_publication(&fixture, events_before + 1).await?;
     fixture.close().await;
     Ok(())
 }
