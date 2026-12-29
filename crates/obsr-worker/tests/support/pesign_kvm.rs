@@ -109,7 +109,7 @@ pub(super) async fn check_pesign_followup() -> Result<()> {
     let mut worker = start_worker(
         ReplayInputs { sources, binaries },
         WorkerSettings {
-            build_backend: &format!("  obs_build: {OBS_BUILD}\n"),
+            build_backend: format!("  obs_build: {OBS_BUILD}\n"),
             disk_capacity: DISK + VM_OVERHEAD,
             memory_capacity: MEMORY + VM_OVERHEAD,
             cache_mib: 1024,
@@ -365,7 +365,7 @@ fn resolved_binaries(rpms: &Path, info: &BuildInfo) -> Result<Vec<storage::Locke
 }
 
 struct WorkerSettings<'a> {
-    build_backend: &'a str,
+    build_backend: String,
     disk_capacity: u64,
     memory_capacity: u64,
     cache_mib: u64,
@@ -373,13 +373,6 @@ struct WorkerSettings<'a> {
 }
 
 async fn start_worker(replay: ReplayInputs, settings: WorkerSettings<'_>) -> Result<Worker> {
-    let WorkerSettings {
-        build_backend,
-        disk_capacity,
-        memory_capacity,
-        cache_mib,
-        delegated_cgroup,
-    } = settings;
     let pki = Pki::new();
     let storage = StoreServer::start(&pki, Some(replay)).await;
     let idp = Idp::start(&pki, 1800).await;
@@ -387,16 +380,58 @@ async fn start_worker(replay: ReplayInputs, settings: WorkerSettings<'_>) -> Res
         GatewayServer::start_with_project_certificate(&pki, idp.credentials.clone(), &storage)
             .await;
     let root = tempfile::tempdir()?;
-    let ca = root.path().join("ca.pem");
-    let cert = root.path().join("client.pem");
-    let key = root.path().join("client.key");
-    let secret = root.path().join("secret");
-    fs::write(&ca, pki.ca)?;
-    fs::write(&cert, pki.client_cert)?;
+    write_worker_config(
+        root.path(),
+        &pki,
+        &gateway.url,
+        &idp.issuer,
+        &storage.origin,
+        &settings,
+    )?;
+    let replay_group = if let Some(parent) = settings.delegated_cgroup {
+        let group = parent.join(root.path().file_name().context("unnamed fixture root")?);
+        fs::create_dir(&group).with_context(|| format!("create {}", group.display()))?;
+        Some(group)
+    } else {
+        None
+    };
+    let child = Worker::spawn(root.path(), replay_group.as_deref());
+    Ok(Worker {
+        child,
+        root,
+        replay_group,
+        gateway,
+        storage,
+        idp,
+    })
+}
+
+fn write_worker_config(
+    root: &Path,
+    pki: &Pki,
+    gateway_url: &str,
+    issuer: &str,
+    origin: &str,
+    settings: &WorkerSettings<'_>,
+) -> Result<PathBuf> {
+    let WorkerSettings {
+        build_backend,
+        disk_capacity,
+        memory_capacity,
+        cache_mib,
+        ..
+    } = settings;
+    let ca = root.join("ca.pem");
+    let cert = root.join("client.pem");
+    let key = root.join("client.key");
+    let secret = root.join("secret");
+    fs::write(&ca, &pki.ca)?;
+    fs::write(&cert, &pki.client_cert)?;
     write_private(&key, &pki.client_key);
     write_private(&secret, SECRET);
+    let config = root.join("worker.yaml");
     fs::write(
-        root.path().join("worker.yaml"),
+        &config,
         format!(
             r#"
 capacity: {{cpu_millis: 1000, memory: {memory_capacity}, disk: {disk_capacity}}}
@@ -433,34 +468,16 @@ cache:
 telemetry:
   listen: "127.0.0.1:0"
 "#,
-            gateway_url = gateway.url,
-            issuer = idp.issuer,
-            origin = storage.origin,
             ca = ca.display(),
             cert = cert.display(),
             key = key.display(),
             secret = secret.display(),
-            roots = root.path().join("roots").display(),
-            cache = root.path().join("cache").display(),
+            roots = root.join("roots").display(),
+            cache = root.join("cache").display(),
             cache_bytes = cache_mib * MIB,
         ),
     )?;
-    let replay_group = if let Some(parent) = delegated_cgroup {
-        let group = parent.join(root.path().file_name().context("unnamed fixture root")?);
-        fs::create_dir(&group).with_context(|| format!("create {}", group.display()))?;
-        Some(group)
-    } else {
-        None
-    };
-    let child = Worker::spawn(root.path(), replay_group.as_deref());
-    Ok(Worker {
-        child,
-        root,
-        replay_group,
-        gateway,
-        storage,
-        idp,
-    })
+    Ok(config)
 }
 
 fn digest_file(path: &Path) -> Result<[u8; 32]> {

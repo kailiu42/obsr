@@ -73,6 +73,10 @@ pub fn validate_output_name(name: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+pub(crate) fn optional_empty_pesign_handoff(name: &str) -> bool {
+    name.ends_with("rpmlintrc") || name == "pesign-spec-macros"
+}
+
 /// Validate a successful result manifest before verifying any file bytes.
 ///
 /// # Errors

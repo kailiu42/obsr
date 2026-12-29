@@ -16,14 +16,18 @@ use md5::Md5;
 use obsr_proto::builder::{
     PROTOCOL_MAJOR, PROTOCOL_MINOR, decode_frame, encode_frame, frame_body_len,
     v1::{
-        BuildReport, Cancel, Envelope, Manifest, Outcome, Phase, Sample, SampleKind,
-        SampleProvenance, Start, StopReason, VerifiedAck, WindowAck, envelope::Body, window_ack,
+        BuildReport, Cancel, Envelope, FileEntry, FileRole, Manifest, Outcome, Phase, Sample,
+        SampleKind, SampleProvenance, Start, StopReason, VerifiedAck, WindowAck, envelope::Body,
+        window_ack,
     },
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use crate::core::{TrustedProfile, ValidatedSpec, checked_chunk_end, validate, validate_manifest};
+use crate::core::{
+    TrustedProfile, ValidatedSpec, checked_chunk_end, optional_empty_pesign_handoff, validate,
+    validate_manifest,
+};
 
 /// A host-owned cancellation latch, independent of the runner's control channel.
 #[derive(Debug, Default)]
@@ -415,8 +419,13 @@ fn receive_run(
                     "unexpected output manifest"
                 );
                 validate_manifest(&manifest, limits.max_output_bytes, limits.max_output_files)?;
-                let stage = Stage::new(staging, manifest, message.seq)?;
-                for entry in &stage.manifest.files {
+                let stage = Stage::new(staging, manifest, message.seq, spec.pesign_handoff())?;
+                for entry in stage
+                    .manifest
+                    .files
+                    .iter()
+                    .filter(|entry| entry.size_bytes > 0)
+                {
                     control.grant(
                         window_ack::Stream::FileId(entry.id),
                         entry.size_bytes,
@@ -775,17 +784,39 @@ struct PendingFile {
     md5: Md5,
 }
 
+impl PendingFile {
+    fn verify(self, entry: &FileEntry) -> Result<()> {
+        ensure!(
+            self.sha.finalize().as_slice() == entry.sha256
+                && self.md5.finalize().as_slice() == entry.md5,
+            "output digest mismatch"
+        );
+        Ok(())
+    }
+}
+
 impl Stage {
-    fn new(parent: &Path, manifest: Manifest, seq: u64) -> Result<Self> {
+    fn new(parent: &Path, manifest: Manifest, seq: u64, pesign_handoff: bool) -> Result<Self> {
         let dir = tempfile::tempdir_in(parent)?;
         let mut files = HashMap::with_capacity(manifest.files.len());
         for (index, entry) in manifest.files.iter().enumerate() {
-            ensure!(entry.size_bytes != 0, "empty RPM artifact");
+            let pending = PendingFile::default();
+            if entry.size_bytes == 0 {
+                ensure!(
+                    pesign_handoff
+                        && entry.role() == FileRole::Auxiliary
+                        && optional_empty_pesign_handoff(&entry.relative_name),
+                    "empty output artifact: {}",
+                    entry.relative_name,
+                );
+                pending.verify(entry)?;
+            } else {
+                files.insert(entry.id, (index, pending));
+            }
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(dir.path().join(&entry.relative_name))?;
-            files.insert(entry.id, (index, PendingFile::default()));
         }
         Ok(Self {
             dir,
@@ -820,11 +851,7 @@ impl Stage {
                 .files
                 .remove(&chunk.id)
                 .context("file already verified")?;
-            ensure!(
-                pending.sha.finalize().as_slice() == entry.sha256
-                    && pending.md5.finalize().as_slice() == entry.md5,
-                "output digest mismatch"
-            );
+            pending.verify(entry)?;
         }
         Ok(())
     }
@@ -899,14 +926,20 @@ mod tests {
 
     use super::{
         Body, Cancellation, Deadlines, ReapError, RunPlan, RunRequest, RunResult, Stage,
-        StartTimeout, Transport, envelope, execute_with_clock,
+        StartTimeout, Transport, envelope, execute_with_clock, window_ack,
     };
-    use crate::core::tests::{RUN, profile, spec, start};
+    use crate::core::{
+        PESIGN_HANDOFF_FEATURE, TrustedProfile,
+        tests::{RUN, pesign_repackage_spec, profile, project_material_spec, spec, start},
+    };
+
+    const ARTIFACT_DATA: &[u8] = b"rpm fixture";
 
     #[derive(Default)]
     struct Trace {
         start_sent: Cell<bool>,
         verified: Cell<Option<u64>>,
+        file_windows: RefCell<Vec<(u64, u64)>>,
         sent: RefCell<Vec<u64>>,
         reaped: Cell<bool>,
         cancel: Cell<Option<StopReason>>,
@@ -942,6 +975,14 @@ mod tests {
             match message.body {
                 Some(Body::Start(_)) => self.trace.start_sent.set(true),
                 Some(Body::VerifiedAck(ack)) => self.trace.verified.set(Some(ack.manifest_seq)),
+                Some(Body::WindowAck(ack)) => {
+                    if let Some(window_ack::Stream::FileId(id)) = ack.stream {
+                        self.trace
+                            .file_windows
+                            .borrow_mut()
+                            .push((id, ack.window_bytes));
+                    }
+                }
                 Some(Body::Cancel(cancel)) => self.trace.cancel.set(Some(cancel.reason())),
                 _ => {}
             }
@@ -1032,20 +1073,24 @@ mod tests {
         }
 
         fn artifacts(&mut self) -> Manifest {
+            let manifest = manifest(ARTIFACT_DATA);
+            self.stream_artifacts(&manifest);
+            manifest
+        }
+
+        fn stream_artifacts(&mut self, manifest: &Manifest) {
             use v1::Phase::{Build, Check, Collect, Install};
             for phase in [Install, Build, Check] {
                 self.begin(phase);
                 self.end(phase);
             }
             self.begin(Collect);
-            let manifest = manifest(b"rpm fixture");
             self.push(Body::Manifest(manifest.clone()));
             self.push(Body::File(File {
                 id: 1,
                 offset: 0,
-                data: b"rpm fixture".to_vec(),
+                data: ARTIFACT_DATA.to_vec(),
             }));
-            manifest
         }
 
         fn success(&mut self, manifest: Manifest) {
@@ -1067,12 +1112,26 @@ mod tests {
         trace: &Trace,
         frames: impl FnOnce(&mut RunFrames),
     ) -> Result<RunResult> {
-        let mut candidate = spec();
+        execute_replay_with_spec(staging, trace, (spec(), profile()), frames)
+    }
+
+    fn execute_replay_with_spec(
+        staging: &std::path::Path,
+        trace: &Trace,
+        (mut candidate, profile): (v1::BuildSpec, TrustedProfile),
+        frames: impl FnOnce(&mut RunFrames),
+    ) -> Result<RunResult> {
         let limits = candidate.limits.as_mut().context("missing test limits")?;
         limits.handshake_timeout_ms = 1_000;
         limits.heartbeat_timeout_ms = 350;
         limits.log_idle_timeout_ms = 500;
         limits.wall_timeout_ms = 2_000;
+        let object_count = candidate
+            .inputs
+            .as_ref()
+            .context("missing test inputs")?
+            .objects
+            .len();
         let start = start(candidate.encode_to_vec());
         let mut run = RunFrames::new(start.spec_sha256.clone(), trace.prefix);
         run.begin(v1::Phase::Prepare);
@@ -1080,7 +1139,7 @@ mod tests {
         run.begin(v1::Phase::Bootstrap);
         frames(&mut run);
         let objects = tempfile::tempfile()?;
-        objects.set_len(1)?;
+        objects.set_len(u64::try_from(object_count)?)?;
         let cancellation = Cancellation::default();
         let started = Instant::now();
         let clock = Cell::new(started);
@@ -1089,7 +1148,7 @@ mod tests {
                 run_id: RUN,
                 start,
                 objects: &objects,
-                profile: &profile(),
+                profile: &profile,
                 staging,
                 cancellation: &cancellation,
             },
@@ -1465,10 +1524,126 @@ mod tests {
         }
     }
 
+    fn pesign_handoff_spec() -> (v1::BuildSpec, TrustedProfile) {
+        let (mut spec, profile) = project_material_spec(&["_projectcert.crt"]);
+        spec.required_features.push(PESIGN_HANDOFF_FEATURE.into());
+        (spec, profile)
+    }
+
+    fn empty_sidecar_manifest(name: &str, role: FileRole) -> Manifest {
+        let mut manifest = manifest(ARTIFACT_DATA);
+        manifest.files.push(FileEntry {
+            id: 2,
+            relative_name: name.into(),
+            size_bytes: 0,
+            sha256: Sha256::digest(b"").to_vec(),
+            md5: Md5::digest(b"").to_vec(),
+            role: role.into(),
+        });
+        manifest
+    }
+
+    #[test]
+    fn pesign_handoff_verifies_empty_sidecars_without_file_chunks_or_credit() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        for name in ["pesign-spec-macros", "demo.rpmlintrc"] {
+            let trace = Trace::default();
+            let mut manifest_seq = 0;
+            let result =
+                execute_replay_with_spec(staging.path(), &trace, pesign_handoff_spec(), |run| {
+                    run.end(v1::Phase::Bootstrap);
+                    let manifest = empty_sidecar_manifest(name, FileRole::Auxiliary);
+                    run.stream_artifacts(&manifest);
+                    manifest_seq = run.control;
+                    run.success(manifest);
+                })?;
+            let artifacts = result.artifacts.context("expected verified artifacts")?;
+            assert_eq!(
+                std::fs::read(artifacts.path().join("patch.rpm"))?,
+                ARTIFACT_DATA
+            );
+            assert_eq!(std::fs::metadata(artifacts.path().join(name))?.len(), 0);
+            assert_eq!(
+                *trace.file_windows.borrow(),
+                [(1, ARTIFACT_DATA.len() as u64)]
+            );
+            assert_eq!(trace.verified.get(), Some(manifest_seq));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pesign_handoff_requires_both_empty_sidecar_digests_before_granting_credit() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        for bad_sha in [false, true] {
+            let trace = Trace::default();
+            let error =
+                execute_replay_with_spec(staging.path(), &trace, pesign_handoff_spec(), |run| {
+                    run.end(v1::Phase::Bootstrap);
+                    let mut manifest =
+                        empty_sidecar_manifest("pesign-spec-macros", FileRole::Auxiliary);
+                    let sidecar = &mut manifest.files[1];
+                    let digest = if bad_sha {
+                        &mut sidecar.sha256
+                    } else {
+                        &mut sidecar.md5
+                    };
+                    digest[0] ^= 1;
+                    run.stream_artifacts(&manifest);
+                })
+                .expect_err("a sidecar with the wrong empty digest must be rejected");
+            assert!(error.to_string().contains("output digest mismatch"));
+            assert!(trace.file_windows.borrow().is_empty());
+            assert_eq!(trace.verified.get(), None);
+            assert_eq!(staging.path().read_dir()?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_pesign_handoff_auxiliary_sidecars_can_be_empty() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        for (spec, name, role) in [
+            (
+                project_material_spec(&["_projectcert.crt"]),
+                "pesign-spec-macros",
+                FileRole::Auxiliary,
+            ),
+            (
+                pesign_repackage_spec(),
+                "demo.rpmlintrc",
+                FileRole::Auxiliary,
+            ),
+            (pesign_handoff_spec(), "demo.rpmlintrc", FileRole::Package),
+            (
+                pesign_handoff_spec(),
+                "pesign-repackage.spec",
+                FileRole::Auxiliary,
+            ),
+            (pesign_handoff_spec(), "demo.rpm", FileRole::Package),
+            (
+                pesign_handoff_spec(),
+                "demo.src.rpm",
+                FileRole::SourcePackage,
+            ),
+        ] {
+            let trace = Trace::default();
+            let error = execute_replay_with_spec(staging.path(), &trace, spec, |run| {
+                run.end(v1::Phase::Bootstrap);
+                run.stream_artifacts(&empty_sidecar_manifest(name, role));
+            })
+            .expect_err("zero-byte artifact outside the sidecar exception must be rejected");
+            assert!(error.to_string().contains("empty output artifact"));
+            assert!(trace.file_windows.borrow().is_empty());
+            assert_eq!(trace.verified.get(), None);
+        }
+        Ok(())
+    }
+
     #[test]
     fn stage_requires_contiguous_verified_file_data() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut stage = Stage::new(root.path(), manifest(b"abcdef"), 5)?;
+        let mut stage = Stage::new(root.path(), manifest(b"abcdef"), 5, false)?;
         assert!(
             stage
                 .write(File {
@@ -1516,7 +1691,7 @@ mod tests {
     #[test]
     fn stage_rejects_digest_mismatch() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut stage = Stage::new(root.path(), manifest(b"abcdef"), 5)?;
+        let mut stage = Stage::new(root.path(), manifest(b"abcdef"), 5, false)?;
         assert!(
             stage
                 .write(File {

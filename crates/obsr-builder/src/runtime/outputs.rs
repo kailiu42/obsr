@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Context, IO_BUFFER, alpine, arch as arch_packages, debian, rpm};
 use crate::core::{
-    PESIGN_HANDOFF_FEATURE, PESIGN_RECIPE, PESIGN_REPACKAGE_FEATURE, PESIGN_REQUEST_SUFFIX,
+    PESIGN_RECIPE, PESIGN_REPACKAGE_FEATURE, PESIGN_REQUEST_SUFFIX, optional_empty_pesign_handoff,
     validate_manifest, validate_output_name,
 };
 
@@ -135,10 +135,13 @@ pub(super) fn collect(
     let mut max_files = limits.max_output_files;
     let mut max_bytes = limits.max_output_bytes;
     let format = context.spec.spec().format();
-    let features = &context.spec.spec().required_features;
-    let requires = |feature: &str| features.iter().any(|name| name == feature);
-    let repackage = requires(PESIGN_REPACKAGE_FEATURE);
-    let handoff = requires(PESIGN_HANDOFF_FEATURE);
+    let repackage = context
+        .spec
+        .spec()
+        .required_features
+        .iter()
+        .any(|name| name == PESIGN_REPACKAGE_FEATURE);
+    let handoff = context.spec.pesign_handoff();
     let mut stage_two_inputs = HashMap::new();
     let (rpm_name, package_roles) = match format {
         RecipeFormat::Rpm if handoff || repackage => {
@@ -443,10 +446,6 @@ fn scan_pesign(
 fn pesign_request(name: &str) -> bool {
     name.strip_suffix(PESIGN_REQUEST_SUFFIX)
         .is_some_and(|stem| !stem.is_empty())
-}
-
-fn optional_empty_pesign_handoff(name: &str) -> bool {
-    name.ends_with("rpmlintrc") || name == "pesign-spec-macros"
 }
 
 fn pesign_handoff(name: &str) -> bool {

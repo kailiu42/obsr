@@ -1,20 +1,99 @@
 //! Input and certificate checks for the single OBS pesign repackage step.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::{io::Read as _, path::Path};
 
+use anyhow::{Context as _, Result, ensure};
 use obsr_proto::worker::v1::SourceInput;
+use regex::bytes::{Regex, RegexBuilder};
+use sha2::{Digest as _, Sha256};
 use tokio::{fs::File, io::AsyncReadExt as _};
 use x509_parser::pem::parse_x509_pem;
 
 use super::recipe::{MAX_RECIPE_BYTES, RecipeError};
-use crate::project_certificate::{ProjectCertificate, source_name_conflicts};
+use crate::{
+    cache::digest_eq,
+    inputs::PreparedSource,
+    project_certificate::{ProjectCertificate, source_name_conflicts},
+};
 
 pub(crate) const CAPABILITY: &str = "pesign-followup-v1";
 pub(crate) const RECIPE: &str = "pesign-repackage.spec";
 const REQUEST: &str = ".cpio.rsasign";
 const SIGNATURE: &str = ".cpio.rsasign.sig";
 const CERT_START: &str = "cat >cert.crt <<EOF";
+
+/// The pinned Leap BRP template assigns this filter as a shell word. Read
+/// its static assignment, not shell or spec expansions, on the worker.
+pub(super) fn repackage_filter(source: &PreparedSource) -> Result<Option<Regex>> {
+    let mut file = std::fs::File::open(&source.path)?.take(MAX_RECIPE_BYTES + 1);
+    let mut recipe = String::new();
+    file.read_to_string(&mut recipe)?;
+    ensure!(
+        recipe.len() as u64 <= MAX_RECIPE_BYTES
+            && digest_eq(&Sha256::digest(recipe.as_bytes()), &source.sha256),
+        "PESIGN filter recipe differs from the verified handoff"
+    );
+    parse_filter(&recipe)
+}
+
+fn parse_filter(recipe: &str) -> Result<Option<Regex>> {
+    let mut assignments = recipe
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("rpms_filter="));
+    let value = assignments
+        .next()
+        .context("missing Leap PESIGN RPM filter")?;
+    ensure!(assignments.next().is_none(), "duplicate PESIGN RPM filter");
+    let quoted = value
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''));
+    let pattern = quoted.unwrap_or(value);
+    if pattern.is_empty() {
+        return Ok(None);
+    }
+    // POSIX ERE subset shared with Rust's regex engine. Reject shell/RPM
+    // expansions and regex extensions rather than guessing which RPMs to copy.
+    ensure!(
+        pattern.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || b"_~+.,^$*?[]:-/".contains(&byte)
+                || (quoted.is_some() && b"|(){}".contains(&byte))
+        }) && !pattern.contains("(?")
+            && !pattern.contains("--")
+            && !pattern.contains("~~")
+            && !pattern.contains("[[.")
+            && !pattern.contains("[[=")
+            && (quoted.is_some()
+                || (!pattern.starts_with('~')
+                    && !pattern.strip_suffix('$').unwrap_or(pattern).contains('$'))),
+        "unsupported Leap PESIGN RPM filter"
+    );
+    Ok(Some(RegexBuilder::new(pattern).unicode(false).build()?))
+}
+
+pub(super) fn is_passthrough_rpm(name: &str, filter: Option<&Regex>) -> bool {
+    if name.ends_with(".src.rpm")
+        || name.ends_with(".nosrc.rpm")
+        || name.contains("-debuginfo-")
+        || name.contains("-debugsource-")
+    {
+        return true;
+    }
+    let identity = name
+        .strip_suffix(".rpm")
+        .and_then(|stem| stem.rsplit_once('.'))
+        .and_then(|(nvr, arch)| nvr.rsplitn(3, '-').nth(2).map(|package| (package, arch)));
+    if identity.is_some_and(|(package, arch)| match arch {
+        "x86_64" | "s390x" | "ppc64" => package.ends_with("-32bit"),
+        "ppc" | "aarch64_ilp32" => package.ends_with("-64bit"),
+        "ia64" => package.ends_with("-x86"),
+        _ => false,
+    }) {
+        return true;
+    }
+    filter.is_some_and(|filter| !filter.is_match(format!("/obsr-build/SOURCES/{name}").as_bytes()))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Mode {
@@ -196,6 +275,42 @@ fn check_embedded_certificate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leap_filter_classifies_static_exemptions_without_running_the_recipe() -> Result<()> {
+        let filter = parse_filter("rpms_filter='(kernel|shim)-1-1[.]x86_64[.]rpm$'\n")?;
+        assert!(!is_passthrough_rpm(
+            "kernel-1-1.x86_64.rpm",
+            filter.as_ref()
+        ));
+        assert!(!is_passthrough_rpm("shim-1-1.x86_64.rpm", filter.as_ref()));
+        assert!(is_passthrough_rpm(
+            "kernel-doc-1-1.noarch.rpm",
+            filter.as_ref()
+        ));
+        for name in [
+            "kernel-1-1.nosrc.rpm",
+            "kernel-debuginfo-1-1.x86_64.rpm",
+            "kernel-debugsource-1-1.x86_64.rpm",
+            "kernel-32bit-1-1.x86_64.rpm",
+        ] {
+            assert!(is_passthrough_rpm(name, None), "{name}");
+        }
+        assert!(!is_passthrough_rpm(
+            "kernel-doc-1-1.noarch.rpm",
+            parse_filter("rpms_filter=\n")?.as_ref()
+        ));
+        for recipe in [
+            "",
+            "rpms_filter=one\nrpms_filter=two\n",
+            "rpms_filter=$rpm_pattern\n",
+            "rpms_filter='%{_target_cpu}'\n",
+            "rpms_filter='(?i:kernel)'\n",
+        ] {
+            assert!(parse_filter(recipe).is_err(), "{recipe:?}");
+        }
+        Ok(())
+    }
 
     const VALID: &[&str] = &[
         RECIPE,

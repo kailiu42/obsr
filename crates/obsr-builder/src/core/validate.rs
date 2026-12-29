@@ -82,6 +82,13 @@ impl ValidatedSpec {
         &self.spec
     }
 
+    pub(crate) fn pesign_handoff(&self) -> bool {
+        self.spec
+            .required_features
+            .iter()
+            .any(|name| name == PESIGN_HANDOFF_FEATURE)
+    }
+
     /// Return resource ceilings and project-capped jobs.
     #[must_use]
     pub const fn budget(&self) -> Budget {
