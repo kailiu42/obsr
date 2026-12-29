@@ -2,19 +2,29 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use obsr_db::build::aggregate::{AggregateInput, AggregateSelector, PgAggregateInputs};
+use obsr_db::build::scc::{roots, views};
 use obsr_db::build::transfers::{
-    InputFile, PgTransfers, Receipt, Selection, TargetSelection, TransferInput, TransferPlan,
-    TransferTarget,
+    InputFile, Lease, PgTransfers, Receipt, Selection, TargetSelection, TransferInput,
+    TransferPlan, TransferTarget, TransferViewUpdate,
 };
+use obsr_db::leader::Leadership;
 use obsr_db::source::revisions::{NewRevision, PgSources, SourceRepository, TreeEntry};
+use obsr_filestore::StoreError;
 use obsr_model::types::{Producer, Rev, TransferKind};
+use obsr_storage_client::routes::{TRANSFER_PREPARE_PATH, TRANSFER_PREPARE_VIEWS_PATH};
 use obsr_storage_client::sign::SignClient;
-use obsr_storage_client::v1::transfer::{TRANSFER_LEASE_SECONDS, TransferAttempt, TransferView};
+use obsr_storage_client::v1::transfer::{
+    PreparedView, TRANSFER_LEASE_SECONDS, TransferAttempt, TransferView,
+};
 use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardRouter, StorageClient,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgTransaction;
+
+use crate::importer::candidate::{Manifest, store_view};
+use crate::transfer::Journal;
 
 use super::*;
 
@@ -69,28 +79,53 @@ async fn create_revision(tx: &mut PgTransaction<'_>, package_id: i64, name: &str
         .id)
 }
 
-#[tokio::test]
-async fn transfer_rejects_same_size_wrong_bytes_and_replays_without_finalize() -> Result<()> {
-    let fixture = Fixture::start().await?;
-    let db = fixture.db();
-    let store = &fixture.store.state;
-    let target = &fixture.target;
-    let leader = LeaderElector::new(db)
+async fn build_source(fixture: &Fixture) -> Result<i64> {
+    let mut tx = fixture.db().pool().begin().await?;
+    let revision = create_revision(&mut tx, fixture.package_id, "pkg.spec").await?;
+    tx.commit().await?;
+    let build = fixture
+        .schedule_job_from_revision(
+            &format!("{SRC}  {PACKAGE}\n"),
+            false,
+            "<buildinfo/>",
+            Some(&"1".parse()?),
+        )
+        .await?;
+    let files = fixture.stage_rpm(build, RPM_1).await;
+    assert_eq!(
+        settlement(fixture.commit(build, BuildOutcome::Succeeded, files).await).await,
+        CommitResponse::Accepted
+    );
+    assert!(importer::import_package(&fixture.store.state).await?);
+    Ok(revision)
+}
+
+async fn aggregate_leadership(fixture: &Fixture) -> Result<Leadership> {
+    LeaderElector::new(fixture.db())
         .acquire(
-            &SchedulerEpoch::election_name(&target.arch),
+            &SchedulerEpoch::election_name(&fixture.target.arch),
             "register-aggregate",
         )
         .await?
-        .context("scheduler leader")?;
+        .context("scheduler leader")
+}
+
+async fn register_aggregate(
+    fixture: &Fixture,
+    leader: &Leadership,
+    name: &str,
+    build_head: i64,
+) -> Result<Lease> {
+    let db = fixture.db();
+    let target = &fixture.target;
     let mut tx = db.pool().begin().await?;
     let project = PgProjects
         .get_by_name(&mut tx, &PROJECT.parse()?)
         .await?
         .context("project")?;
-    let aggregate = "aggregate".parse()?;
+    let aggregate = name.parse()?;
     let aggregate_package = PgPackages.create(&mut tx, project.id, &aggregate).await?;
     let head = create_revision(&mut tx, aggregate_package.id, "_aggregate").await?;
-    let build_head = create_revision(&mut tx, fixture.package_id, "pkg.spec").await?;
     PgAggregateInputs
         .replace(
             &mut tx,
@@ -109,24 +144,7 @@ async fn transfer_rejects_same_size_wrong_bytes_and_replays_without_finalize() -
         )
         .await?;
     tx.commit().await?;
-    drop(leader);
 
-    let build = fixture
-        .schedule_job_from_revision(
-            &format!("{SRC}  {PACKAGE}\n"),
-            false,
-            "<buildinfo/>",
-            Some(&"1".parse()?),
-        )
-        .await?;
-    let files = fixture.stage_rpm(build, RPM_1).await;
-    assert_eq!(
-        settlement(fixture.commit(build, BuildOutcome::Succeeded, files).await).await,
-        CommitResponse::Accepted
-    );
-    assert!(importer::import_package(store).await?);
-
-    let producer: MultibuildName = "aggregate".parse()?;
     let binary_name = "payload.rpm".parse()?;
     let mut tx = db
         .pool()
@@ -164,7 +182,7 @@ async fn transfer_rejects_same_size_wrong_bytes_and_replays_without_finalize() -
         targets: vec![TransferTarget {
             repository_id: target.repository_id,
             arch: target.arch.clone(),
-            producer: producer.clone(),
+            producer: name.parse()?,
             package_id: Some(aggregate_package.id),
             head_id: Some(head),
             generation,
@@ -179,30 +197,51 @@ async fn transfer_rejects_same_size_wrong_bytes_and_replays_without_finalize() -
     let transfer = PgTransfers
         .register(db.pool(), plan, conditions, Value::Null)
         .await?;
-    let lease = PgTransfers
+    Ok(PgTransfers
         .claim(
             db.pool(),
             transfer.id,
             "coordinator",
             TRANSFER_LEASE_SECONDS,
         )
-        .await?;
-    let request = serde_json::to_vec(&TransferAttempt {
-        transfer_id: transfer.id,
+        .await?)
+}
+
+fn prepare_request(lease: &Lease) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&TransferAttempt {
+        transfer_id: lease.id,
         attempt: lease.attempt,
         owner: lease.owner.clone(),
-    })?;
+    })?)
+}
+
+fn transfer_app(fixture: &Fixture) -> Result<Router> {
     let storage = StorageClient::new(ShardRouter::new(Arc::new(NoPeers)), ServiceToken::default())?;
     let signer = SignClient::new("http://127.0.0.1:1", fixture.dir.path().join("sign-token"))?;
-    let app = fixture
+    Ok(fixture
         .app
         .clone()
-        .merge(fixture.store.transfer_router(storage, signer));
+        .merge(fixture.store.transfer_router(storage, signer)))
+}
+
+#[tokio::test]
+async fn transfer_rejects_same_size_wrong_bytes_and_replays_without_finalize() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let db = fixture.db();
+    let store = &fixture.store.state;
+    let target = &fixture.target;
+    let producer: MultibuildName = "aggregate".parse()?;
+    let build_head = build_source(&fixture).await?;
+    let leader = aggregate_leadership(&fixture).await?;
+    let lease = register_aggregate(&fixture, &leader, producer.as_str(), build_head).await?;
+    drop(leader);
+    let request = prepare_request(&lease)?;
+    let app = transfer_app(&fixture)?;
     let prepare = || {
         send(
             &app,
             Method::POST,
-            obsr_storage_client::routes::TRANSFER_PREPARE_PATH,
+            TRANSFER_PREPARE_PATH,
             SERVICE,
             &[("content-type", "application/json")],
             request.clone(),
@@ -265,10 +304,117 @@ async fn transfer_rejects_same_size_wrong_bytes_and_replays_without_finalize() -
     assert_eq!(
         found,
         Some(TransferView {
-            transfer_id: transfer.id,
+            transfer_id: lease.id,
             attempt: lease.attempt,
             generation: result[0].generation,
         })
     );
+    Ok(())
+}
+
+async fn assert_prepare_blocks_collection(db: &Db) -> Result<()> {
+    let mut scan = roots::begin_scan(db.pool())
+        .await?
+        .context("no concurrent collector on this database")?;
+    let page_size = NonZeroU32::new(16).unwrap();
+    while !scan.next_page(page_size).await?.is_empty() {}
+    assert!(
+        scan.admit(NonZeroU32::MIN).await?.is_none(),
+        "an unsettled transfer must exclude collection"
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct VersionedPrepare {
+    receipts: Vec<Receipt>,
+    views: Vec<PreparedView>,
+}
+
+#[tokio::test]
+async fn restart_reclaims_transfer_preparation_abandoned_before_copy() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let db = fixture.db();
+    let store = &fixture.store.state;
+    let target = &fixture.target;
+    let base = store_view(&store.volume, &Manifest::default()).await?;
+    let mut tx = db.pool().begin().await?;
+    let base = views::create_view(&mut tx, target, views::ViewKind::Ordinary, None, &base).await?;
+    views::publish_ordinary_with_writer(&mut tx, target, None, base).await?;
+    tx.commit().await?;
+    let build_head = build_source(&fixture).await?;
+    let leader = aggregate_leadership(&fixture).await?;
+    let abandoned = register_aggregate(&fixture, &leader, "abandoned", build_head).await?;
+    let live = register_aggregate(&fixture, &leader, "aggregate", build_head).await?;
+    drop(leader);
+
+    let contents = b"unreferenced immutable bytes left by an interrupted writer";
+    let orphan = format!("scc/objects/{}", hex::encode(Sha256::digest(contents))).parse()?;
+    importer::journal::write(&store.volume, &orphan, contents).await?;
+    let stage = RepoLayout::repository_staging()?.join("100")?;
+    Journal::new(target, abandoned.id, abandoned.attempt)?
+        .register_prepare(store, &stage)
+        .await?;
+    assert_prepare_blocks_collection(db).await?;
+
+    let app = transfer_app(&fixture)?;
+    let response = send(
+        &app,
+        Method::POST,
+        TRANSFER_PREPARE_VIEWS_PATH,
+        SERVICE,
+        &[("content-type", "application/json")],
+        prepare_request(&live)?,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let VersionedPrepare { receipts, views } =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    let [view]: [_; 1] = views.try_into().expect("one prepared stable view");
+
+    // The process stopped after registration of the private stage, before copying or arming it.
+    importer::recovery::clear_staging(store).await?;
+    importer::recover(store).await?;
+    crate::scc::recover_prepares(store).await?;
+    assert!(!store.volume.tree_exists(&stage).await?);
+    assert_prepare_blocks_collection(db).await?;
+
+    PgTransfers.verify(db.pool(), &live, &receipts, &[]).await?;
+    PgTransfers
+        .commit_checked_with_views(
+            db.pool(),
+            &live,
+            &[TransferViewUpdate {
+                target: target.clone(),
+                expected: Some(view.expected),
+                manifest: view.manifest,
+            }],
+            async |_, _, _| Ok(()),
+        )
+        .await?;
+    importer::recover(store).await?;
+
+    // The abandoned lease is still live. Only startup recovery could have
+    // retired its pin; the other transfer retired its pin when replayed.
+    timeout(Duration::from_secs(3), async {
+        let mut retry = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            retry.tick().await;
+            if crate::scc::gc::sweep(store).await? != 0 {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .context("collector never reclaimed the abandoned transfer's orphan")??;
+    assert!(matches!(
+        store.volume.open_object(&orphan).await,
+        Err(StoreError::NotFound)
+    ));
+    let downloaded = fixture
+        .download(&format!("{REPO_URL}/aggregate/payload.rpm"))
+        .await;
+    assert_eq!(downloaded.status(), StatusCode::OK);
+    assert_eq!(to_bytes(downloaded.into_body(), RPM_1.len()).await?, RPM_1);
     Ok(())
 }

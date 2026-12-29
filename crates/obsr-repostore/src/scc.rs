@@ -39,7 +39,8 @@ pub(crate) struct PrepareGuard {
 struct PreparedPin {
     db: Db,
     id: PreparePinId,
-    marker: Option<(Volume, VolumePath)>,
+    volume: Volume,
+    marker: VolumePath,
 }
 
 impl PrepareGuard {
@@ -47,7 +48,8 @@ impl PrepareGuard {
         self.inner.as_ref().expect("live prepare guard").id
     }
 
-    /// Transfers ownership to a journal that can settle even after a restart.
+    /// Leaves the durable registration for recovery instead of running Drop.
+    #[cfg(test)]
     pub(crate) fn persist(mut self) -> PreparePinId {
         self.inner.take().expect("live prepare guard").id
     }
@@ -64,9 +66,7 @@ impl Drop for PrepareGuard {
             tokio::spawn(async move {
                 let result = async {
                     release(&pin.db, pin.id).await?;
-                    if let Some((volume, marker)) = pin.marker {
-                        volume.remove_file(&marker).await?;
-                    }
+                    pin.volume.remove_file(&pin.marker).await?;
                     Ok::<_, anyhow::Error>(())
                 }
                 .await;
@@ -79,46 +79,52 @@ impl Drop for PrepareGuard {
 }
 
 pub(crate) async fn prepare(state: &RepostoreState) -> Result<PrepareGuard> {
-    prepare_inner(state, Some(state.volume.clone())).await
-}
-
-// A transfer can outlive an individual repostore process. Its own journal,
-// rather than the startup registry of local operations, owns its pin.
-pub(crate) async fn prepare_transfer(state: &RepostoreState) -> Result<PrepareGuard> {
-    prepare_inner(state, None).await
+    let db = state.db.clone();
+    let shard = state.shard.id;
+    let volume = state.volume.clone();
+    // Own registration through completion if the originating request is canceled.
+    tokio::spawn(async move {
+        let (id, marker) = register_prepare(
+            &db,
+            format!("prepare/{shard}/{}", uuid::Uuid::new_v4()),
+            async |id| {
+                let marker: VolumePath = format!("{PREPARE_JOURNAL}/{}", id.0).parse()?;
+                crate::importer::journal::write(&volume, &marker, b"local-v1").await?;
+                Ok(marker)
+            },
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(PrepareGuard {
+            inner: Some(PreparedPin {
+                db,
+                id,
+                volume,
+                marker,
+            }),
+        })
+    })
+    .await?
 }
 
 const PREPARE_JOURNAL: &str = "scc/local-prepares";
 
-async fn prepare_inner(state: &RepostoreState, volume: Option<Volume>) -> Result<PrepareGuard> {
-    let db = state.db.clone();
-    let shard = state.shard.id;
-    // The Prepare root globally excludes sweeping until exact roots are bound.
-    // It names the operation rather than any one of its as-yet-unknown objects.
-    let pin = ArtifactRef {
-        key: format!("prepare/{shard}/{}", uuid::Uuid::new_v4()),
+/// Commits a prepare pin only after its owner durably records the assigned ID.
+/// A lost COMMIT response is safe because the owner can replay its release.
+pub(crate) async fn register_prepare<T>(
+    db: &Db,
+    key: String,
+    record: impl AsyncFnOnce(PreparePinId) -> Result<T>,
+) -> Result<(PreparePinId, T)> {
+    let artifact = ArtifactRef {
+        key,
         sha256: hex::encode(Hash::digest([])),
         size_bytes: 0,
     };
-    // Own registration through completion if the originating request is canceled.
-    tokio::spawn(async move {
-        let (id, marker) = if let Some(volume) = volume {
-            let mut tx = db.pool().begin().await?;
-            let id = roots::register_prepare(&mut tx, &pin).await?;
-            let marker: VolumePath = format!("{PREPARE_JOURNAL}/{}", id.0).parse()?;
-            // If COMMIT is lost, the exclusive volume's next owner can replay
-            // the release. A pre-COMMIT crash leaves only a harmless marker.
-            crate::importer::journal::write(&volume, &marker, b"local-v1").await?;
-            tx.commit().await?;
-            (id, Some((volume, marker)))
-        } else {
-            (roots::begin_prepare(db.pool(), &pin).await?, None)
-        };
-        Ok::<_, anyhow::Error>(PrepareGuard {
-            inner: Some(PreparedPin { db, id, marker }),
-        })
-    })
-    .await?
+    let mut tx = db.pool().begin().await?;
+    let id = roots::register_prepare(&mut tx, &artifact).await?;
+    let marker = record(id).await?;
+    tx.commit().await?;
+    Ok((id, marker))
 }
 
 /// Releases pins left by the previous owner of the exclusively opened volume.

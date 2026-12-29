@@ -86,50 +86,23 @@ async fn prepare_local(
             if let Some(saved) = journal.read(&store.volume).await? {
                 let view = match journal.read_view(&store.volume).await? {
                     Some(view) => {
-                        if view.is_some()
-                            && !super::journal::has_pin(&store.volume, journal.staged_path())
-                                .await?
-                        {
-                            let guard = crate::scc::prepare_transfer(store).await?;
-                            let saved = super::journal::save_pin(
-                                &store.volume,
-                                journal.staged_path(),
-                                guard.id(),
-                            )
-                            .await;
-                            if let Err(error) = saved {
-                                // A failed sync may still have published the marker.
-                                std::mem::forget(guard);
-                                return Err(error);
-                            }
-                            guard.persist();
-                        }
+                        journal
+                            .require_prepare_for_view(&store.volume, &view)
+                            .await?;
                         view
                     }
                     None => {
-                        super::journal::clear_pin(store, journal.staged_path()).await?;
-                        let (view, guard) = prepare_view(
+                        journal.clear_prepare(store).await?;
+                        let view = prepare_view(
                             store,
                             &target,
                             &transfer,
                             group,
+                            &journal,
                             journal.staged_path(),
                             &saved,
                         )
                         .await?;
-                        if let Some(guard) = guard {
-                            let saved = super::journal::save_pin(
-                                &store.volume,
-                                journal.staged_path(),
-                                guard.id(),
-                            )
-                            .await;
-                            if let Err(error) = saved {
-                                std::mem::forget(guard);
-                                return Err(error);
-                            }
-                            guard.persist();
-                        }
                         journal.save_view(&store.volume, &view).await?;
                         view
                     }
@@ -171,8 +144,8 @@ async fn prepare_local(
         for (receipt, selections) in ready.iter_mut().zip(full) {
             receipt.full = selections;
         }
-        let (stable_view, guard) =
-            prepare_view(store, &target, &transfer, group, stage, &ready).await?;
+        let stable_view =
+            prepare_view(store, &target, &transfer, group, &journal, stage, &ready).await?;
 
         PgTransfers
             .renew(store.db.pool(), &lease(request)?, TRANSFER_LEASE_SECONDS)
@@ -183,14 +156,6 @@ async fn prepare_local(
         // the complete directory and its in-memory reader fence are visible together.
         let (ready, stable_view) = tokio::spawn(async move {
             let _import = import;
-            if let Some(guard) = guard {
-                let saved = super::journal::save_pin(&install.volume, &stage, guard.id()).await;
-                if let Err(error) = saved {
-                    std::mem::forget(guard);
-                    return Err(error);
-                }
-                guard.persist();
-            }
             journal
                 .arm(&install, &target, &stage, &ready, &stable_view)
                 .await?;
@@ -211,17 +176,18 @@ async fn prepare_view(
     target: &Target,
     transfer: &Transfer,
     group: &[TransferTarget],
+    journal: &Journal,
     stage: &VolumePath,
     receipts: &[Receipt],
-) -> Result<(Option<PreparedView>, Option<crate::scc::PrepareGuard>)> {
+) -> Result<Option<PreparedView>> {
     let mut tx = store.db.pool().begin().await?;
     let Some((expected, mut manifest)) =
         crate::scc::promotion::stable(store, &mut tx, target).await?
     else {
         tx.commit().await?;
-        return Ok((None, None));
+        return Ok(None);
     };
-    let guard = crate::scc::prepare_transfer(store).await?;
+    journal.register_prepare(store, stage).await?;
     for (destination, receipt) in group.iter().zip(receipts) {
         let mut files_by_id = HashMap::new();
         for &position in &destination.inputs {
@@ -266,15 +232,12 @@ async fn prepare_view(
     }
     tx.commit().await?;
     let reference = crate::importer::candidate::store_view(&store.volume, &manifest).await?;
-    Ok((
-        Some(PreparedView {
-            repository_id: target.repository_id,
-            arch: target.arch.clone(),
-            expected,
-            manifest: reference,
-        }),
-        Some(guard),
-    ))
+    Ok(Some(PreparedView {
+        repository_id: target.repository_id,
+        arch: target.arch.clone(),
+        expected,
+        manifest: reference,
+    }))
 }
 
 async fn stage_group(
