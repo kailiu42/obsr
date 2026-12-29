@@ -285,8 +285,18 @@ struct Fields<'a> {
 }
 
 trait Section: Serialize + Sized {
+    const EXPOSE_CONFLICT_ETAG: bool = false;
+
     fn extract(users: Vec<PersonSpec>, groups: Vec<GroupSpec>, flags: Vec<FlagSpec>) -> Self;
     fn replace(self, fields: Fields<'_>);
+
+    fn conflict_response(error: ApiError) -> ApiError {
+        if Self::EXPOSE_CONFLICT_ETAG {
+            error.expose_current_validator()
+        } else {
+            error
+        }
+    }
 }
 
 impl Section for RoleBindings {
@@ -377,6 +387,8 @@ impl BuildRules {
 }
 
 impl Section for BuildRules {
+    const EXPOSE_CONFLICT_ETAG: bool = true;
+
     fn extract(_: Vec<PersonSpec>, _: Vec<GroupSpec>, flags: Vec<FlagSpec>) -> Self {
         Self::from_flags(flags)
     }
@@ -424,7 +436,8 @@ impl Owner {
                         });
                     },
                 )
-                .await?
+                .await
+                .map_err(T::conflict_response)?
             } else {
                 let subject = state.authz.subject(principal).await?;
                 state.authz.package(&subject, project, package).await?;
@@ -444,7 +457,8 @@ impl Owner {
                         flags: &mut c.flags,
                     });
                 })
-                .await?
+                .await
+                .map_err(T::conflict_response)?
             } else {
                 let subject = state.authz.subject(principal).await?;
                 state.authz.project(&subject, project).await?;
@@ -464,7 +478,7 @@ macro_rules! section_routes {
     (@schema_v2 $headers:ident) => { true };
     (@schema_v2 $headers:ident, $schema_header:literal) => { flags_schema_v2(&$headers) };
     ($path:literal, $section:ident, $read:ident, $read_id:literal, $write:ident, $write_id:literal,
-        $($param:literal),+ $(; $schema_header:literal, $conflict:literal)?) => {
+        $($param:literal),+ $(; $schema_header:literal, $conflict:literal, $validator:literal)?) => {
         #[utoipa::path(get, path = $path, operation_id = $read_id,
             params($(($param = String, Path)),+), security((), ("sessionCookie" = [])),
             responses((status = 200, body = $section, headers(("ETag" = String)))))]
@@ -478,7 +492,7 @@ macro_rules! section_routes {
             security(("sessionCookie" = [])), request_body = $section,
             responses((status = 200, body = $section, headers(("ETag" = String))),
                 $((status = 409, description = $conflict, body = Problem<'_>, content_type = "application/problem+json"),)?
-                (status = 412, description = "Stale or weak ETag", body = Problem<'_>, content_type = "application/problem+json", headers(("ETag" = String))),
+                (status = 412, description = "Stale or weak ETag", body = Problem<'_>, content_type = "application/problem+json" $(, headers(($validator = String)))?),
                 (status = 428, description = "Missing If-Match", body = Problem<'_>, content_type = "application/problem+json")))]
         async fn $write(State(state): State<AppState>, Extension(principal): Extension<Principal>, Path(owner): Path<Owner>, headers: HeaderMap, Json(body): Json<$section>) -> Result<Response, UiError> {
             let edit = ConditionalEdit { expected: required_if_match(&headers)?, comment: None };
@@ -505,7 +519,7 @@ section_routes!(
     put_project_flags,
     "putProjectFlags",
     "project";
-    "X-OBSR-Flags-Schema", "Flags schema is outdated or changes to check rules are disabled"
+    "X-OBSR-Flags-Schema", "Flags schema is outdated or changes to check rules are disabled", "ETag"
 );
 section_routes!(
     "/ui-api/v1/projects/{project}/packages/{package}/roles",
@@ -526,5 +540,5 @@ section_routes!(
     "putPackageFlags",
     "project",
     "package";
-    "X-OBSR-Flags-Schema", "Flags schema is outdated or changes to check rules are disabled"
+    "X-OBSR-Flags-Schema", "Flags schema is outdated or changes to check rules are disabled", "ETag"
 );

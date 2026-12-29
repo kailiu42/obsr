@@ -446,6 +446,7 @@ fn check_rule_contract_documents_legacy_client_conflicts_and_baseline() {
             .expect("flags schema header");
         assert_eq!(schema_header["in"], "header");
         assert_ne!(schema_header["required"], true);
+        assert!(put["responses"]["412"]["headers"]["ETag"].is_object());
         assert_eq!(
             put["responses"]["409"]["content"]["application/problem+json"]["schema"]["$ref"],
             "#/components/schemas/Problem"

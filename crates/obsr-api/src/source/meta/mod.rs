@@ -129,10 +129,7 @@ pub(crate) fn check_match(expected: &HeaderValue, content: &str) -> Result<(), A
             "precondition_failed",
             "Content has changed; reload before saving",
         )
-        .header(
-            header::ETAG,
-            HeaderValue::try_from(current).map_err(ApiError::internal)?,
-        ));
+        .with_current_validator(HeaderValue::try_from(current).map_err(ApiError::internal)?));
     }
     Ok(())
 }
@@ -278,7 +275,8 @@ async fn put_project(
                 .map_or(Precondition::Unconditional, Precondition::IfMatch),
         },
     )
-    .await?;
+    .await
+    .map_err(ApiError::expose_current_validator)?;
     // source_project_meta_controller.rb:86 renders the write receipt locally.
     Ok(api_ok())
 }
@@ -755,7 +753,8 @@ async fn put_package(
                 .map_or(Precondition::Unconditional, Precondition::IfMatch),
         },
     )
-    .await?;
+    .await
+    .map_err(ApiError::expose_current_validator)?;
     // source_package_meta_controller.rb:62 renders the write receipt locally.
     Ok(api_ok())
 }
