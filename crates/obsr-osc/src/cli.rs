@@ -141,9 +141,9 @@ pub(crate) enum Command {
     /// Request that the server rebuild a package.
     #[command(visible_alias = "rebuildpac")]
     Rebuild(commands::rebuild::Args),
-    /// Build a package locally using obs-build.
+    /// Build a package locally with a native Linux backend.
     Build(commands::build::Args),
-    /// Enter the local build environment.
+    /// Enter a registered native build root.
     Chroot(commands::build::Args),
     /// Print build dependencies and build information as XML.
     Buildinfo(commands::buildinfo::Args),

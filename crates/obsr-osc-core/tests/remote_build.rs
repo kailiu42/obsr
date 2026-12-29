@@ -125,11 +125,15 @@ async fn alpine_dependencies_download_as_one_batch_and_report_offline_cache_dama
         )
         .await
         .unwrap();
-    let list = downloaded.rpmlist().unwrap();
-    assert!(list.contains("/package-binaries/apk/"));
-    assert!(list.contains("preinstall: busybox\n"));
+    let [busybox, binsh] = downloaded.packages() else {
+        panic!("expected busybox followed by busybox-binsh");
+    };
+    assert_eq!(busybox.name, "busybox");
+    assert_eq!(busybox.selection.preinstall, Some(true));
+    assert_eq!(busybox.path.file_name().unwrap(), BUSYBOX);
+    assert_eq!(binsh.name, "busybox-binsh");
+    assert_eq!(binsh.path.file_name().unwrap(), BINSH);
     let staged = dir.path().join(BINSH);
-    let binsh = &downloaded.packages()[1];
     std::fs::copy(&binsh.path, &staged).unwrap();
     let digest = Sha256::digest(std::fs::read(&staged).unwrap()).into();
     assert_eq!(
@@ -146,15 +150,15 @@ async fn alpine_dependencies_download_as_one_batch_and_report_offline_cache_dama
             .contains("SHA-256 mismatch")
     );
 
-    assert_eq!(
-        deps.prepare(offline(), Kind::Alpine)
-            .await
-            .unwrap()
-            .rpmlist()
-            .unwrap(),
-        list
+    let cached = deps.prepare(offline(), Kind::Alpine).await.unwrap();
+    assert!(
+        cached
+            .packages()
+            .iter()
+            .map(|package| &package.path)
+            .eq([&busybox.path, &binsh.path])
     );
-    std::fs::remove_file(&downloaded.packages()[0].path).unwrap();
+    std::fs::remove_file(&busybox.path).unwrap();
     std::fs::write(&binsh.path, b"tampered").unwrap();
     let error = deps
         .prepare(offline(), Kind::Alpine)

@@ -52,7 +52,7 @@ const ID_MAP: &str = "0:0:65536";
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
-pub(super) struct ProfileMismatch(pub(super) &'static str);
+struct ProfileMismatch(&'static str);
 
 impl fmt::Display for ProfileMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -61,10 +61,6 @@ impl fmt::Display for ProfileMismatch {
 }
 
 impl std::error::Error for ProfileMismatch {}
-
-pub(super) fn is_profile_mismatch(error: &anyhow::Error) -> bool {
-    error.is::<ProfileMismatch>()
-}
 
 #[derive(Debug)]
 pub(super) enum Runtime {
@@ -77,10 +73,9 @@ impl Runtime {
         context: &CliContext,
         backend: BackendChoice,
         arch: &str,
-        expected_profile: String,
-        mismatch: &'static str,
+        expected: Option<(String, &'static str)>,
     ) -> Result<Self> {
-        Self::load_for_profile(context, backend, arch, expected_profile, mismatch, false).await
+        Self::load_for_profile(context, backend, arch, expected, false).await
     }
 
     /// Reenter a registered root whose profile may predate four-format bootstrap.
@@ -91,15 +86,21 @@ impl Runtime {
         expected_profile: String,
         mismatch: &'static str,
     ) -> Result<Self> {
-        Self::load_for_profile(context, backend, arch, expected_profile, mismatch, true).await
+        Self::load_for_profile(
+            context,
+            backend,
+            arch,
+            Some((expected_profile, mismatch)),
+            true,
+        )
+        .await
     }
 
     async fn load_for_profile(
         context: &CliContext,
         backend: BackendChoice,
         arch: &str,
-        expected_profile: String,
-        mismatch: &'static str,
+        expected: Option<(String, &'static str)>,
         allow_legacy_bootstrap: bool,
     ) -> Result<Self> {
         let host_arch = super::host_arch();
@@ -116,8 +117,9 @@ impl Runtime {
                                 let kvm = Kvm::load_for_profile(
                                     |name| env::var_os(name),
                                     host_arch,
-                                    &expected_profile,
-                                    mismatch,
+                                    expected
+                                        .as_ref()
+                                        .map(|(id, message)| (id.as_str(), *message)),
                                     cancel,
                                 )?;
                                 kvm.probe(cancel)?;
@@ -132,8 +134,15 @@ impl Runtime {
                     .await
             }
             BackendChoice::Podman => {
-                let podman = Podman::load(arch, &expected_profile, allow_legacy_bootstrap)?;
-                ensure!(podman.id == expected_profile, ProfileMismatch(mismatch));
+                let legacy_profile = if allow_legacy_bootstrap {
+                    expected.as_ref().map(|(id, _)| id.as_str())
+                } else {
+                    None
+                };
+                let podman = Podman::load(arch, legacy_profile)?;
+                if let Some((id, message)) = expected {
+                    ensure!(podman.id == id, ProfileMismatch(message));
+                }
                 Ok(Self::Podman(podman))
             }
         }
@@ -311,8 +320,7 @@ impl Kvm {
     fn load_for_profile(
         lookup: impl Fn(&str) -> Option<OsString>,
         arch: &str,
-        expected_profile: &str,
-        mismatch: &'static str,
+        expected: Option<(&str, &'static str)>,
         cancel: &LocalCancellation,
     ) -> Result<Self> {
         ensure!(
@@ -330,7 +338,9 @@ impl Kvm {
             "local operation canceled"
         );
         let kvm = loaded?;
-        ensure!(kvm.id == expected_profile, ProfileMismatch(mismatch));
+        if let Some((id, message)) = expected {
+            ensure!(kvm.id == id, ProfileMismatch(message));
+        }
         Ok(kvm)
     }
 
@@ -355,7 +365,7 @@ pub(super) struct Podman {
 }
 
 impl Podman {
-    fn load(arch: &str, expected_profile: &str, allow_legacy_bootstrap: bool) -> Result<Self> {
+    fn load(arch: &str, legacy_profile: Option<&str>) -> Result<Self> {
         ensure!(
             !geteuid().is_root(),
             "local Podman builds must run rootless"
@@ -432,7 +442,7 @@ impl Podman {
         let current = fingerprint(Some(BOOTSTRAP));
         let current_id = profile_id(current);
         let (id, bootstrap, fingerprint) =
-            if allow_legacy_bootstrap && current_id != expected_profile {
+            if let Some(expected_profile) = legacy_profile.filter(|id| *id != current_id) {
                 let legacy = fingerprint(None);
                 let legacy_id = profile_id(legacy);
                 if legacy_id == expected_profile {

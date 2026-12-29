@@ -26,8 +26,8 @@ use rustix::process::geteuid;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    KVM_INITRD, KVM_KERNEL, KVM_RUNNER, Kvm, KvmBootSelection, LocalCancellation, Runtime,
-    is_profile_mismatch,
+    KVM_INITRD, KVM_KERNEL, KVM_RUNNER, Kvm, KvmBootSelection, LocalCancellation, ProfileMismatch,
+    Runtime,
 };
 
 #[path = "../../../../tests/fixtures/kvm/support.rs"]
@@ -105,8 +105,7 @@ fn fixed_kvm_preflight_stops_before_lookup_when_canceled() {
     let error = Kvm::load_for_profile(
         |_| panic!("canceled preflight looked up boot paths"),
         ARCH,
-        "unused profile",
-        "unused mismatch",
+        None,
         &cancel,
     )
     .unwrap_err();
@@ -179,9 +178,16 @@ fn host_managed_fixed_kvm_when_running_as_root() -> Result<()> {
     fs::write(&k2, kvm_fixture::kernel_image(ARCH, 2))?;
     let mismatch = "native KVM lock profile mismatch; run --clean online";
     let cancel = LocalCancellation::default();
-    let error = Kvm::load_for_profile(lookup, ARCH, old_profile, mismatch, &cancel).unwrap_err();
+    let discovered = Kvm::load_for_profile(lookup, ARCH, None, &cancel)?;
+    assert_ne!(&discovered.id, old_profile);
+    assert_eq!(
+        discovered.id,
+        Kvm::load_fixed(Some(&r2), Some((&k2, &i2)), ARCH)?.id
+    );
+    let expected = Some((old_profile.as_str(), mismatch));
+    let error = Kvm::load_for_profile(lookup, ARCH, expected, &cancel).unwrap_err();
     assert_eq!(error.to_string(), mismatch);
-    assert!(is_profile_mismatch(&error));
+    assert!(error.is::<ProfileMismatch>());
     fs::write(&k2, kvm_fixture::kernel_image(ARCH, 1))?;
     let replacement = second.join("replacement");
     fs::write(
@@ -190,9 +196,9 @@ fn host_managed_fixed_kvm_when_running_as_root() -> Result<()> {
     )?;
     fs::set_permissions(&replacement, fs::Permissions::from_mode(0o644))?;
     fs::rename(&replacement, &r2)?;
-    let error = Kvm::load_for_profile(lookup, ARCH, old_profile, mismatch, &cancel).unwrap_err();
+    let error = Kvm::load_for_profile(lookup, ARCH, expected, &cancel).unwrap_err();
     assert_eq!(error.to_string(), mismatch);
-    assert!(is_profile_mismatch(&error));
+    assert!(error.is::<ProfileMismatch>());
     let missing_runner = second.join("missing-runner");
     let error = Kvm::load_for_profile(
         |name| match name {
@@ -200,8 +206,7 @@ fn host_managed_fixed_kvm_when_running_as_root() -> Result<()> {
             _ => lookup(name),
         },
         ARCH,
-        old_profile,
-        mismatch,
+        expected,
         &cancel,
     )
     .unwrap_err();
@@ -211,7 +216,7 @@ fn host_managed_fixed_kvm_when_running_as_root() -> Result<()> {
             .contains("local KVM boot materials are invalid"),
         "{error:#}"
     );
-    assert!(!is_profile_mismatch(&error));
+    assert!(!error.is::<ProfileMismatch>());
     fs::set_permissions(&r2, fs::Permissions::from_mode(0o664))?;
     assert!(Kvm::load_fixed(Some(&r2), Some((&k2, &i2)), ARCH).is_err());
     fs::remove_file(&r2)?;

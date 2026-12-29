@@ -886,55 +886,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offline_selects_each_profile_independently_of_write_order() -> Result<()> {
-        use super::super::{
-            BackendChoice, activation::Qualification, offline_profile, profile_snapshot,
-        };
+    fn offline_preserves_each_profile_independently_of_write_order() -> Result<()> {
+        use super::super::{offline_locks, profile_snapshot};
 
-        let profiles = [
-            Qualification {
-                backend: BackendChoice::Podman,
-                profile: "podman:fixture".into(),
-                format: "rpm".into(),
-                revocation_key: String::new(),
-            },
-            Qualification {
-                backend: BackendChoice::Kvm,
-                profile: "kvm:fixture".into(),
-                format: "rpm".into(),
-                revocation_key: String::new(),
-            },
-        ];
+        let checkout = tempfile::tempdir()?;
+        let spec = checkout.path().join("pkg.spec");
+        fs::write(&spec, "Name: pkg\n")?;
+        let recipes = recipe::Recipes::explicit(spec)?;
+        let profiles = ["podman:fixture", "kvm:fixture"];
         for order in [[0, 1], [1, 0]] {
             let target = tempfile::tempdir()?;
             for index in order {
-                let profile = &profiles[index].profile;
+                let profile = profiles[index];
                 save_lock(
                     &profile_snapshot(target.path(), "rpm", profile),
                     &Snapshot {
                         identity: [0; 32],
                         config: format!("Type: spec\n# {profile}"),
                         policy: IsolationPolicy::Any,
-                        profile_id: profile.clone(),
+                        profile_id: profile.into(),
                         recipe: "pkg.spec".into(),
                         sources: Vec::new(),
                         packages: Vec::new(),
                     },
                 )?;
             }
-            for profile in &profiles {
-                let locked =
-                    offline_profile(target.path(), &profiles, Some(profile.backend), None)?
-                        .context("the other backend's write replaced this profile")?;
-                assert_eq!(locked.profile_id, profile.profile);
-                assert_eq!(
-                    locked.config,
-                    format!("Type: spec\n# {}", profile.profile).as_bytes()
-                );
+            let (_, locks) = offline_locks(target.path(), &recipes, "x86_64")?;
+            for profile in profiles {
+                let locked = locks
+                    .iter()
+                    .find(|lock| lock.profile_id == profile)
+                    .context("the other backend's write replaced this profile")?;
+                assert_eq!(locked.config, format!("Type: spec\n# {profile}").as_bytes());
             }
-            let default = offline_profile(target.path(), &profiles, None, None)?
-                .context("missing default offline profile")?;
-            assert_eq!(default.profile_id, profiles[0].profile);
         }
         Ok(())
     }

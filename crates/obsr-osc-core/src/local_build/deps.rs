@@ -1,4 +1,4 @@
-//! OBS build dependency resolution, integrity checks, and obs-build package lists.
+//! OBS build dependency resolution and integrity checks.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -180,28 +180,6 @@ impl<'a> PreparedDependencies<'a> {
     #[must_use]
     pub fn packages(&self) -> &[PreparedDependency<'a>] {
         &self.0
-    }
-
-    /// Render these dependencies for the legacy external build command.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a path cannot be represented in the legacy list format.
-    pub fn rpmlist(&self) -> Result<String, DependencyError> {
-        let mut list = String::new();
-        for package in self.packages() {
-            let path = package
-                .path
-                .to_str()
-                .filter(|path| !path.contains(['\0', '\r', '\n', '\\']))
-                .ok_or_else(|| invalid("invalid dependency cache path for rpmlist"))?;
-            if package.selection.sysroot == Some(true) {
-                list.push_str("sysroot: ");
-            }
-            writeln!(list, "{} {path}", package.name).expect("writing to String cannot fail");
-        }
-        append_flags(&mut list, self.packages());
-        Ok(list)
     }
 }
 
@@ -1077,33 +1055,6 @@ fn publish_selection(
     }
 }
 
-fn append_flags(list: &mut String, packages: &[PreparedDependency<'_>]) {
-    type Flag = fn(&BuildDependency) -> Option<bool>;
-    let flags: [(&str, Flag, bool); 5] = [
-        ("preinstall", |dep| dep.preinstall, true),
-        ("vminstall", |dep| dep.vminstall, true),
-        ("runscripts", |dep| dep.runscripts, true),
-        ("noinstall", |dep| dep.noinstall, false),
-        ("installonly", |dep| dep.installonly, false),
-    ];
-    for (key, flag, always) in flags {
-        let mut marked = packages
-            .iter()
-            .filter(|package| flag(package.selection) == Some(true));
-        if let Some(first) = marked.next() {
-            write!(list, "{key}: {}", first.name).expect("writing to String cannot fail");
-            for package in marked {
-                write!(list, " {}", package.name).expect("writing to String cannot fail");
-            }
-        } else if always {
-            write!(list, "{key}: ").expect("writing to String cannot fail");
-        } else {
-            continue;
-        }
-        list.push('\n');
-    }
-}
-
 fn cache_miss(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -1472,7 +1423,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rpmlist_uses_source_coordinates_and_preserves_install_flags() {
+    async fn prepare_uses_source_coordinates_and_preserves_install_flags() {
         let cache = tempfile::tempdir().expect("dependency cache");
         let options = offline(cache.path());
         let deps = BuildDependencies::parse(FIXTURE.as_bytes()).expect("buildinfo");
@@ -1480,7 +1431,6 @@ mod tests {
             .path()
             .join(api_cache_key(options.api_url))
             .join("binaries");
-        let mut expected = String::new();
         for (dep, expected_source, filename) in [
             (
                 &deps.0.build_dependencies[0],
@@ -1508,15 +1458,7 @@ mod tests {
             );
             std::fs::create_dir_all(path.parent().expect("cache parent")).expect("cache directory");
             std::fs::write(&path, fake_rpm(b"test payload")).expect("cache entry");
-            let prefix = if package.name == "toolchain" {
-                "sysroot: "
-            } else {
-                ""
-            };
-            writeln!(expected, "{prefix}{} {}", package.name, path.display())
-                .expect("write rpmlist");
         }
-        expected.push_str("preinstall: filesystem\nvminstall: toolchain\nrunscripts: filesystem\nnoinstall: debugger\ninstallonly: toolchain\n");
         let inputs = deps.prepare(options, Kind::Rpm).await.expect("inputs");
         let [filesystem, toolchain, debugger] = inputs.packages() else {
             panic!("expected three binaries and no extra source input");
@@ -1526,9 +1468,14 @@ mod tests {
         assert_eq!(debugger.name, "debugger");
         assert_eq!(toolchain.source.arch, "aarch64");
         assert_eq!(toolchain.source.package, "compiler:bootstrap");
+        assert_eq!(filesystem.selection.preinstall, Some(true));
+        assert_eq!(filesystem.selection.runscripts, Some(true));
         assert_eq!(toolchain.selection.sysroot, Some(true));
+        assert_eq!(toolchain.selection.vminstall, Some(true));
+        assert_eq!(toolchain.selection.installonly, Some(true));
+        assert_eq!(toolchain.selection.noinstall, Some(false));
+        assert_eq!(debugger.selection.noinstall, Some(true));
         assert_eq!(toolchain.rpm_signature, RpmSignature::Skipped);
-        assert_eq!(inputs.rpmlist().expect("rpmlist"), expected);
     }
 
     #[tokio::test]

@@ -21,55 +21,6 @@ const FORMAT: &[u8; 8] = b"OSCRG\0\x01\n";
 const ID_LEN: usize = 108;
 const ROOT_NAME: &str = "root";
 
-#[derive(Debug)]
-enum NonEngineFailure {
-    Recipe,
-    Canceled,
-    RootSelection,
-    Registration,
-    Publication,
-    Display,
-}
-
-impl std::fmt::Display for NonEngineFailure {
-    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        output.write_str(match self {
-            Self::Recipe => "native recipe failed",
-            Self::Canceled => "native operation canceled",
-            Self::RootSelection => "open the selected native build root",
-            Self::Registration => "register published working root",
-            Self::Publication => "publish verified native artifacts",
-            Self::Display => "print verified native artifacts",
-        })
-    }
-}
-
-/// Local root selection, recipe, cancellation and bookkeeping failures aren't engine failures.
-pub(super) fn is_non_engine_failure(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<NonEngineFailure>().is_some()
-}
-
-fn classify_failure(error: anyhow::Error, cancel: &LocalCancellation) -> anyhow::Error {
-    if error.downcast_ref::<ReapError>().is_some() {
-        return error;
-    }
-    // LocalRun currently reports the terminal outcome as a formatted error.
-    // Do not match runner log messages, arbitrary substrings, or timeouts.
-    let cause = error.root_cause().to_string();
-    match cause.as_str() {
-        "local build failed: OUTCOME_RECIPE_FAILURE" => error.context(NonEngineFailure::Recipe),
-        "local build failed: OUTCOME_CANCELED" | "local install failed: OUTCOME_CANCELED" => {
-            error.context(NonEngineFailure::Canceled)
-        }
-        "local operation canceled" | "local shell canceled before isolation exited"
-            if cancel.as_driver().reason().is_some() =>
-        {
-            error.context(NonEngineFailure::Canceled)
-        }
-        _ => error,
-    }
-}
-
 /// Identify a native registry without opting an existing legacy root into it.
 pub(super) fn registered(root: &Path) -> Result<bool> {
     let registry = root.join(REGISTRY);
@@ -96,7 +47,7 @@ pub(super) fn build(
     cancel: &LocalCancellation,
     register: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let store = Store::open(root, key, true).context(NonEngineFailure::RootSelection)?;
+    let store = Store::open(root, key, true).context("open the selected native build root")?;
     let kvm = runtime.is_kvm();
     let baseline = store.baseline(run.install_key());
     let working = store.working();
@@ -137,7 +88,6 @@ pub(super) fn build(
                 staging: staging.path(),
             },
         )
-        .map_err(|error| classify_failure(error, cancel))
     };
     let outputs = pending.publish_build(
         &working,
@@ -152,8 +102,8 @@ pub(super) fn build(
     )?;
     let (published, artifacts) = store
         .publish_outputs(&staging, outputs.path())
-        .context(NonEngineFailure::Publication)?;
-    print_artifacts(&published, &artifacts).context(NonEngineFailure::Display)
+        .context("publish verified native artifacts")?;
+    print_artifacts(&published, &artifacts).context("print verified native artifacts")
 }
 
 fn print_artifacts(published: &Path, artifacts: &[Artifact]) -> io::Result<()> {
@@ -202,8 +152,7 @@ pub(super) fn enter(
             },
             tty,
         )
-    })()
-    .map_err(|error| classify_failure(error, cancel));
+    })();
     let result = pending.check_reaped(result)?;
     pending.publish(&working)?;
     result
@@ -227,17 +176,15 @@ fn install(
         sync_dir(&entry)?;
         sync_dir(&pending.path)?;
         let mut events = print_event;
-        let clean = run
-            .install(
-                target.fresh(),
-                local::Session {
-                    backend: runtime.backend(),
-                    cancellation: cancel,
-                    events: &mut events,
-                    staging: staging.path(),
-                },
-            )
-            .map_err(|error| classify_failure(error, cancel))?;
+        let clean = run.install(
+            target.fresh(),
+            local::Session {
+                backend: runtime.backend(),
+                cancellation: cancel,
+                events: &mut events,
+                staging: staging.path(),
+            },
+        )?;
         if let Target::Raw(file) = target {
             file.sync_all()?;
         }
@@ -446,7 +393,7 @@ impl Pending {
         self.publish(destination)?;
         match (result, register()) {
             (result, Ok(())) => result,
-            (Ok(_), Err(error)) => Err(error).context(NonEngineFailure::Registration),
+            (Ok(_), Err(error)) => Err(error).context("register published working root"),
             (Err(build_error), Err(error)) => Err(build_error).with_context(|| {
                 format!("also failed to register published working root: {error:#}")
             }),
@@ -873,29 +820,6 @@ mod tests {
         private_dir(&target)?;
         assert!(read_entry(entry, false).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn revocation_does_not_treat_recipe_failure_or_cancel_as_engine_failure() {
-        let cancel = LocalCancellation::default();
-        let failure = "local build failed: OUTCOME_RECIPE_FAILURE";
-        assert!(is_non_engine_failure(&classify_failure(
-            anyhow::anyhow!(failure),
-            &cancel
-        )));
-        assert!(!is_non_engine_failure(&classify_failure(
-            anyhow::anyhow!("local build failed: OUTCOME_TIMEOUT"),
-            &cancel
-        )));
-        cancel.cancel();
-        assert!(is_non_engine_failure(&classify_failure(
-            anyhow::anyhow!("local operation canceled"),
-            &cancel
-        )));
-        assert!(!is_non_engine_failure(&classify_failure(
-            anyhow::anyhow!(failure).context(ReapError::new(anyhow::anyhow!("cleanup failed"))),
-            &cancel
-        )));
     }
 
     #[test]

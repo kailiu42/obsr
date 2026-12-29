@@ -1,4 +1,4 @@
-//! Prepare local build inputs for the system obs-build executable.
+//! Prepare recipes and resolved dependencies for local builds.
 
 mod cpio;
 pub mod deps;
