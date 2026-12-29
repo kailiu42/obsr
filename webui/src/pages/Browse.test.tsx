@@ -190,9 +190,8 @@ test("stars an accessible project without metadata or edit rights and records on
     await user.click(star);
     expect(star).toHaveAttribute("aria-pressed", "true");
     expect(favorites.getByRole("link", { name: "Factory" })).toBeVisible();
-    await user.click(
-      favorites.getByRole("button", { name: "Remove Factory from favorites" }),
-    );
+    expect(favorites.queryByRole("button")).not.toBeInTheDocument();
+    await user.click(star);
     expect(star).toHaveAttribute("aria-pressed", "false");
     expect(favorites.getByText("Star a project to add it here.")).toBeVisible();
 

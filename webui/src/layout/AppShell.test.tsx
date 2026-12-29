@@ -128,7 +128,10 @@ test("a session-expired response prompts for sign-in without leaving the current
     await screen.findByRole("button", { name: "Favorite project" }),
   );
   expect(
-    sidebar().getByRole("button", { name: "Remove Factory from favorites" }),
+    within(sidebar().getByRole("region", { name: "Favorites" })).getByRole(
+      "link",
+      { name: "Factory" },
+    ),
   ).toBeVisible();
   await user.click(await screen.findByRole("button", { name: "alice" }));
   await user.click(await screen.findByRole("menuitem", { name: "Log Out" }));
@@ -138,7 +141,10 @@ test("a session-expired response prompts for sign-in without leaving the current
     ).toBeNull(),
   );
   expect(
-    sidebar().queryByRole("button", { name: "Remove Factory from favorites" }),
+    within(sidebar().getByRole("region", { name: "Favorites" })).queryByRole(
+      "link",
+      { name: "Factory" },
+    ),
   ).toBeNull();
 
   const alert = await screen.findByRole("alert");

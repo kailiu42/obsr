@@ -1,8 +1,12 @@
 import { Link, useLinkProps, useLocation } from "@tanstack/react-router";
-import { Folders, House, X } from "lucide-react";
+import { Clock, Folders, House, Star } from "lucide-react";
 import { useId } from "react";
 import { Pagination } from "../components/Pagination";
-import { Button } from "../components/ui/button";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "../components/ui/tooltip";
 import { pageSizes } from "../pagination/pageSizePreference";
 import { useClientPagination } from "../pagination/usePagination";
 import { homeProjectName, places } from "./places";
@@ -11,8 +15,48 @@ import "../styles/quick-access.css";
 
 const exactPage = { exact: true, includeSearch: false };
 
+function ProjectLinks({
+  projects,
+  icon: Icon,
+}: {
+  projects: readonly string[];
+  icon: typeof Star;
+}) {
+  return (
+    <ul className="quick-access-projects">
+      {projects.map((project) => (
+        <li key={project}>
+          <Tooltip>
+            <TooltipTrigger
+              delay={400}
+              render={
+                <Link
+                  to="/project/show/$project"
+                  params={{ project }}
+                  activeOptions={exactPage}
+                  preload={false}
+                />
+              }
+            >
+              <Icon size={14} aria-hidden="true" />
+              <span className="quick-access-project-name">{project}</span>
+            </TooltipTrigger>
+            <TooltipContent
+              role="tooltip"
+              side="inline-end"
+              className="tw:wrap-anywhere"
+            >
+              <span aria-hidden="true">{project}</span>
+            </TooltipContent>
+          </Tooltip>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function QuickAccess() {
-  const { identity, favorites, recent, removeFavorite } = useProjectShortcuts();
+  const { identity, favorites, recent } = useProjectShortcuts();
   const { items, pagination } = useClientPagination(favorites, identity);
   const login = identity?.startsWith("user:") ? identity.slice(5) : undefined;
   const onProjectList = useLocation({
@@ -50,28 +94,7 @@ export function QuickAccess() {
       <section aria-labelledby={favoritesHeading}>
         <h2 id={favoritesHeading}>Favorites</h2>
         {favorites.length ? (
-          <ul>
-            {items.map((project) => (
-              <li key={project}>
-                <Link
-                  to="/project/show/$project"
-                  params={{ project }}
-                  activeOptions={exactPage}
-                  preload={false}
-                >
-                  {project}
-                </Link>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label={`Remove ${project} from favorites`}
-                  onClick={() => removeFavorite(project)}
-                >
-                  <X aria-hidden="true" />
-                </Button>
-              </li>
-            ))}
-          </ul>
+          <ProjectLinks projects={items} icon={Star} />
         ) : (
           <p>Star a project to add it here.</p>
         )}
@@ -82,20 +105,7 @@ export function QuickAccess() {
       <section aria-labelledby={recentHeading}>
         <h2 id={recentHeading}>Recent</h2>
         {recent.length ? (
-          <ul>
-            {recent.map((project) => (
-              <li key={project}>
-                <Link
-                  to="/project/show/$project"
-                  params={{ project }}
-                  activeOptions={exactPage}
-                  preload={false}
-                >
-                  {project}
-                </Link>
-              </li>
-            ))}
-          </ul>
+          <ProjectLinks projects={recent} icon={Clock} />
         ) : (
           <p>Projects you visit appear here.</p>
         )}
