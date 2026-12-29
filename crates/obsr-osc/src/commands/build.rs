@@ -74,13 +74,17 @@ pub(crate) struct Args {
     engine: EngineChoice,
     /// Select the native backend (default: rootless Podman unless policy requires KVM).
     ///
-    /// KVM boots a guest controlled by the build project, using its kernel-obs-build.
+    /// On x86_64 Linux, KVM supports RPM, Debian, Arch, and Alpine. It boots
+    /// the project's kernel-obs-build package; only use it with trusted projects.
     #[arg(long, value_enum)]
     backend: Option<BackendChoice>,
     /// Clean the build root before initializing it.
     #[arg(long)]
     clean: bool,
     /// Use cached build metadata and dependencies without contacting the API.
+    ///
+    /// KVM requires the verified project boot composition from an earlier
+    /// online build. --clean does not bypass this verification.
     #[arg(long)]
     offline: bool,
     /// Enable recipe checks for this local build only.
@@ -392,8 +396,17 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         let cache = NativeCache::open(&client, &base, &snapshot_key, true).await?;
         (config, recipe, package, policy, backend, podman, cache)
     } else {
-        let cache = NativeCache::open(&client, &base, &snapshot_key, false).await?;
-        let (backend, podman, metadata) = cache.offline_runtime(&recipes, args.backend, arch)?;
+        let offline = async {
+            let cache = NativeCache::open(&client, &base, &snapshot_key, false).await?;
+            let runtime = cache.offline_runtime(&recipes, args.backend, arch)?;
+            Ok::<_, anyhow::Error>((cache, runtime))
+        }
+        .await;
+        let (cache, (backend, podman, metadata)) = if args.backend == Some(BackendChoice::Kvm) {
+            offline.context(KVM_REBUILD)?
+        } else {
+            offline?
+        };
         if backend == BackendChoice::Kvm {
             session::announce_kvm();
             if args.backend.is_none() {
@@ -442,11 +455,6 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     let input_key = scoped_root_key(&domain, &cache.scope, verify);
     let snapshot = cache.snapshot(format, &cache_profile);
     let offline_kvm = args.offline && backend == BackendChoice::Kvm;
-    let kvm_refresh = || {
-        format!(
-            "refresh the trusted KVM lock online: osc build --backend kvm --clean {repo} {arch}"
-        )
-    };
     let resolved = native::inputs(native::InputRequest {
         target,
         checkout: &cwd,
@@ -470,7 +478,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     })
     .await;
     let (inputs, boot_lock, snapshot_checks) = if offline_kvm {
-        resolved.with_context(kvm_refresh)?
+        resolved.context(KVM_REBUILD)?
     } else {
         resolved?
     };
@@ -514,16 +522,18 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
             })
             .await;
             let (plan, run, staging) = if offline_kvm {
-                selected.with_context(kvm_refresh)?
+                selected.context(KVM_REBUILD)?
             } else {
                 selected?
             };
             let composition = plan.composition_sha256();
-            boot_lock.verify(composition).with_context(kvm_refresh)?;
-            obsr_builder::kvm::check_host()?;
+            boot_lock.verify(composition).context(KVM_REBUILD)?;
+            session::record_kvm_boot(&plan);
+            // The lock records verified inputs, not whether this host can launch QEMU.
             boot_lock
                 .publish(&snapshot, composition, cache.authenticator, &cache.scope)
                 .await?;
+            obsr_builder::kvm::check_host()?;
             (session::Runtime::Kvm(plan), run, Some(staging))
         }
     };
@@ -590,6 +600,9 @@ const EMBEDDED_AGENT: &[u8] = include_bytes!(env!("OBSR_EMBEDDED_AGENT"));
 // Working roots use the selected composition instead.
 #[cfg(target_os = "linux")]
 const KVM_CACHE_PROFILE: &str = "kvm:project-v1";
+
+#[cfg(target_os = "linux")]
+const KVM_REBUILD: &str = "refresh the trusted KVM lock: rerun osc build --backend kvm --clean without --offline for the same target";
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

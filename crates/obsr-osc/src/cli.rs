@@ -145,9 +145,10 @@ pub(crate) enum Command {
     Rebuild(commands::rebuild::Args),
     /// Build a package locally with a native Linux backend.
     ///
-    /// Podman is the default when policy permits it. With KVM, the project
-    /// controls the entire guest. Offline KVM builds require the same verified
-    /// boot inputs as an earlier online build.
+    /// Podman is the default when policy permits it. On x86_64 Linux, KVM
+    /// supports RPM, Debian, Arch, and Alpine. The project controls the entire
+    /// guest. Offline KVM builds require the same verified boot composition as
+    /// an earlier online build; a mismatch requires an online rebuild.
     Build(commands::build::Args),
     /// Enter a registered native build root.
     ///
