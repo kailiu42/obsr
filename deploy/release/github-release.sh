@@ -31,28 +31,49 @@ check_tag() {
     fi
 }
 
+check_protection() {
+    if [[ "$GITHUB_REF_PROTECTED" != true ]]; then
+        echo '::error::Configure and enforce a version tag ruleset before publishing.' >&2
+        exit 1
+    fi
+}
+
 case "${1:-}" in
     prepare)
-        if [[ "$GITHUB_REF_PROTECTED" != true ]]; then
-            echo '::error::Configure and enforce a version tag ruleset before publishing.' >&2
-            exit 1
-        fi
+        check_protection
         check_tag
         git merge-base --is-ancestor "$GITHUB_SHA" origin/main
         check_unused
         ;;
     publish)
+        check_protection
         cd -- "$2"
+        shopt -s dotglob nullglob
+        assets=(./*)
+        if [[ ${#assets[@]} -ne 5 ]]; then
+            echo '::error::Expected four archives and SHA256SUMS.' >&2
+            exit 1
+        fi
+        version=${GITHUB_REF_NAME#v}
+        assets=(./SHA256SUMS)
+        for arch in aarch64 x86_64; do
+            for program in osc worker; do
+                assets+=("./obsr-$program-$version-$arch.tar.gz")
+            done
+        done
+        for asset in "${assets[@]}"; do
+            [[ -f "$asset" && ! -L "$asset" ]]
+        done
         check_tag
         check_unused
-        gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
+        gh release create "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --notes-from-tag
         id=$(release_ids)
         if [[ ! "$id" =~ ^[0-9]+$ ]]; then
             echo "::error::Expected exactly one release draft for $GITHUB_REF_NAME." >&2
             exit 1
         fi
-        expected=$(sha256sum -- * | awk '{print $2, "sha256:" $1, "uploaded"}' | sort)
+        expected=$(sha256sum -- "${assets[@]#./}" | awk '{print $2, "sha256:" $1, "uploaded"}' | sort)
         actual=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" \
             --jq '.[] | [.name, .digest, .state] | join(" ")' | sort)
         if [[ "$actual" != "$expected" ]]; then
