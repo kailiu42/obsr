@@ -16,7 +16,8 @@ use obsr_db::build::reservations::{self as stored_reservations, WorkerReservatio
 use obsr_db::build::workers::WorkerHello;
 use obsr_db::lease::Claim;
 use obsr_model::types::{
-    Arch, GrantRecord, JobId, ResourceGrant, ResourceVector, SizingMode, WaitReason,
+    Arch, ExecutionClass, GrantRecord, IsolationPolicy, JobId, ResourceGrant, ResourceVector,
+    SizingMode, WaitReason,
 };
 use obsr_sizing::packing::{self, Candidate, Selection, Window};
 use obsr_sizing::{RetryDimensions, SizingParams};
@@ -123,14 +124,18 @@ pub(crate) enum Scan {
 }
 
 pub(crate) enum Offer {
-    Package(Claim<BuildAssignment>),
+    Package {
+        claim: Claim<BuildAssignment>,
+        arch: Arch,
+        requires_kvm: bool,
+    },
     Yocto(Claim<YoctoClaim>),
 }
 
 impl Offer {
     pub(crate) fn lease(&self) -> JobLease {
         match self {
-            Self::Package(claim) => claim.item.lease,
+            Self::Package { claim, .. } => claim.item.lease,
             Self::Yocto(claim) => claim.item.lease,
         }
     }
@@ -362,7 +367,31 @@ struct Round<'a> {
 }
 
 impl Round<'_> {
+    fn supports_format<P>(&self, candidate: &PricedCandidate<P>, arch: &Arch) -> bool {
+        matching::supports_check(candidate.check, self.profile)
+            && (self.kind != JobLane::Package
+                || candidate.pesign_followup
+                || matching::supports_package_candidate(
+                    candidate.recipe_type.as_deref(),
+                    arch,
+                    &candidate.policy,
+                    self.profile,
+                ))
+    }
+
     fn quote<P>(
+        &self,
+        candidate: &PricedCandidate<P>,
+        snapshot: &sizing::PageSnapshot<'_>,
+    ) -> Option<(GrantRecord, Option<u64>)> {
+        if !self.supports_format(candidate, &self.selector.arch) {
+            MatchSkip::Policy(WaitReason::Capabilities).record();
+            return None;
+        }
+        self.quote_supported(candidate, snapshot)
+    }
+
+    fn quote_supported<P>(
         &self,
         candidate: &PricedCandidate<P>,
         snapshot: &sizing::PageSnapshot<'_>,
@@ -378,10 +407,6 @@ impl Round<'_> {
         }
         if let Err(reason) = self.kind.admit(&candidate.policy, self.profile) {
             MatchSkip::Policy(reason).record();
-            return None;
-        }
-        if !matching::supports_check(candidate.check, self.profile) {
-            MatchSkip::Policy(WaitReason::Capabilities).record();
             return None;
         }
         let floor = candidate
@@ -430,7 +455,7 @@ impl Round<'_> {
         &self,
         queue: &PgBuildJobQueue,
         hold: &WorkerReservation,
-    ) -> Result<(ReservedClaim, Admission), BuildError> {
+    ) -> Result<(ReservedClaim, Admission, bool), BuildError> {
         let worker = &self.profile.worker_id;
         // The worker's hold takes precedence even if it belongs to a different
         // architecture than the current lane, including before native backfill.
@@ -446,15 +471,24 @@ impl Round<'_> {
             self.profile.protocol_revision,
         );
         let mut admission = Admission::Slot;
-        let mut check_mismatch = false;
+        let mut requires_kvm = false;
+        let mut format_mismatch = false;
         let claim = queue
             .claim_reserved(
                 &selector,
                 self.gateway.0.settings.lease_duration.as_std(),
                 worker,
                 |_, candidate| {
-                    if !matching::supports_check(candidate.check, self.profile) {
-                        check_mismatch = true;
+                    if !candidate.pesign_followup
+                        && candidate.policy.isolation_policy == IsolationPolicy::Kvm
+                        && matching::execution_class(self.profile) != ExecutionClass::Kvm
+                    {
+                        format_mismatch = true;
+                        MatchSkip::Policy(WaitReason::Isolation).record();
+                        return None;
+                    }
+                    if !self.supports_format(candidate, &selector.arch) {
+                        format_mismatch = true;
                         MatchSkip::Policy(WaitReason::Capabilities).record();
                         return None;
                     }
@@ -462,16 +496,17 @@ impl Round<'_> {
                         std::slice::from_ref(candidate),
                         &self.gateway.0.sizing.params,
                     );
-                    let (record, _) = self.quote(candidate, &snapshot)?;
+                    let (record, _) = self.quote_supported(candidate, &snapshot)?;
                     if !self.fits_now(&record) {
                         return None;
                     }
                     admission = self.admission(&record);
+                    requires_kvm = candidate.policy.isolation_policy == IsolationPolicy::Kvm;
                     Some(record)
                 },
             )
             .await?;
-        if check_mismatch && let ReservedClaim::Held(hold) = &claim {
+        if format_mismatch && let ReservedClaim::Held(hold) = &claim {
             // A worker which reconnects without its old capability cannot use
             // the hold, even when its backfill window has already closed.
             let mut tx = self.gateway.0.db.pool().begin().await?;
@@ -479,10 +514,10 @@ impl Round<'_> {
             tx.commit().await?;
             if released {
                 reservations::record(&hold.pool, "released");
-                return Ok((ReservedClaim::None, admission));
+                return Ok((ReservedClaim::None, admission, false));
             }
         }
-        Ok((claim, admission))
+        Ok((claim, admission, requires_kvm))
     }
 }
 
@@ -515,14 +550,21 @@ async fn claim_package(
             .iter()
             .find(|hold| hold.worker_id == round.profile.worker_id)
         {
-            let (reserved, admission) = round.reserved(queue, hold).await?;
+            let (reserved, admission, requires_kvm) = round.reserved(queue, hold).await?;
             match reserved {
                 ReservedClaim::None => None,
                 ReservedClaim::Held(hold) => Some(hold),
                 ReservedClaim::Claimed(claim) => {
                     reservations::record(&round.profile.pool, "dispatched");
                     *cursor = MatchCursor::default();
-                    return Ok(Some((Offer::Package(claim), admission)));
+                    return Ok(Some((
+                        Offer::Package {
+                            claim,
+                            arch: hold.arch.clone(),
+                            requires_kvm,
+                        },
+                        admission,
+                    )));
                 }
             }
         } else {
@@ -546,6 +588,7 @@ async fn claim_package(
         }
         let mut requested = None;
         let mut admission = Admission::Slot;
+        let mut requires_kvm = false;
         let claim = queue
             .claim_priced(
                 round.selector,
@@ -564,13 +607,16 @@ async fn claim_package(
                                 return None;
                             }
                             admission = round.admission(&record);
+                            requires_kvm =
+                                candidate.policy.isolation_policy == IsolationPolicy::Kvm;
                             Some((candidate.id, record))
                         });
                     };
                     match packer.choose(page, round, &snapshot, capacity, &mut window) {
                         Selection::Dispatch(index) => {
-                            let (id, record) = packer.records.swap_remove(index);
+                            let (id, record, kvm) = packer.records.swap_remove(index);
                             admission = round.admission(&record);
+                            requires_kvm = kvm;
                             Some((id, record))
                         }
                         Selection::Reserve(index) => {
@@ -587,7 +633,14 @@ async fn claim_package(
             if let Some(hold) = holds.iter().find(|hold| hold.job_id.get() == claim.id) {
                 reservations::record(&hold.pool, "dispatched");
             }
-            return Ok(Some((Offer::Package(claim), admission)));
+            return Ok(Some((
+                Offer::Package {
+                    claim,
+                    arch: round.selector.arch.clone(),
+                    requires_kvm,
+                },
+                admission,
+            )));
         }
         let (Some(capacity), Some((id, demand))) = (capacity, requested) else {
             return Ok(None);
@@ -650,7 +703,7 @@ async fn claim_yocto(
 #[derive(Default)]
 struct Packer {
     candidates: Vec<Candidate>,
-    records: Vec<(JobId, GrantRecord)>,
+    records: Vec<(JobId, GrantRecord, bool)>,
 }
 
 impl Packer {
@@ -683,7 +736,11 @@ impl Packer {
                     demand: record.actual.charged,
                     duration_ms,
                 });
-                self.records.push((candidate.id, record));
+                self.records.push((
+                    candidate.id,
+                    record,
+                    candidate.policy.isolation_policy == IsolationPolicy::Kvm,
+                ));
             }
             match select_packed(
                 &self.candidates,

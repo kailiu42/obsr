@@ -3,17 +3,21 @@ use std::collections::BTreeMap;
 use obsr_db::build::{
     jobs::{CheckFormat, FrozenCheck},
     scheduling::WaitDiagnostic,
-    workers::WorkerHardware,
+    workers::{WorkerHardware, WorkerHello},
 };
 use obsr_model::types::{
     EffectivePolicy, ExecutionClass, IsolationPolicy, ResourceVector, WaitReason,
 };
+use obsr_model::xml::BuildInfo;
 use obsr_proto::worker::v1::{self as wire, Hello};
-use obsr_proto::{RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
+use obsr_proto::{
+    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY,
+    YOCTO_PROTOCOL_REVISION,
+};
 use proptest::prelude::*;
 
 use super::policy::{admit, classify_wait};
-use super::{JobLane, execution_class, profile, supports_yocto};
+use super::{JobLane, PackageRoute, RouteError, execution_class, profile, supports_yocto};
 
 fn worker() -> Hello {
     Hello {
@@ -89,7 +93,7 @@ fn disabled_checks_explain_why_otherwise_eligible_workers_cannot_claim() {
                 false,
                 &BTreeMap::new(),
                 &[worker],
-                |_| true,
+                (|_: &WorkerHello| true, |_: &WorkerHello| true),
             )
         };
         assert_eq!(classify(FrozenCheck::Enabled, &hello), None);
@@ -99,6 +103,79 @@ fn disabled_checks_explain_why_otherwise_eligible_workers_cannot_claim() {
         );
         hello.capabilities.push(capability.into());
         assert_eq!(classify(FrozenCheck::Disabled(format), &hello), None);
+    }
+}
+
+#[test]
+fn native_non_rpm_requires_the_exact_format_and_frozen_bootstrap() {
+    let target = "x86_64".parse().expect("valid target arch");
+    for (file, kind, binary, repo, suffix, label) in [
+        ("sample.dsc", "dsc", "deb", "debian", "deb", "deb"),
+        ("PKGBUILD", "arch", "arch", "arch", "pkg.tar.zst", "arch"),
+        ("APKBUILD", "apk", "apk", "apk", "apk", "apk"),
+    ] {
+        let digest = "a".repeat(64);
+        let pin = format!(r#"annotation="obsr-bootstrap-sha256:{digest}""#);
+        let binary_arch = if binary == "deb" { "amd64" } else { "x86_64" };
+        let info = |file: &str, binary: &str, pin: &str| {
+            BuildInfo::from_job_xml(&format!(
+                r#"<buildinfo><arch>x86_64</arch><file>{file}</file><config>Type: {kind}
+Binarytype: {binary}
+Repotype: {repo}
+</config><path project="Toolchain" repository="standard"/>
+<bdep name="kernel-obs-build" vminstall="1" arch="{binary_arch}" repoarch="x86_64" version="1"
+ project="Toolchain" repository="standard" package="kernel-obs-build"
+ binary="kernel-obs-build-1.{suffix}" hdrmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {pin}/>
+</buildinfo>"#,
+            ))
+            .expect("valid buildinfo")
+        };
+        let cap = format!("native-kvm-{label}-v1");
+        let mut hello = Hello {
+            hostarch: "x86_64".into(),
+            buildarch: vec!["x86_64".into()],
+            execution_class: wire::ExecutionClass::Kvm.into(),
+            protocol_revision: PROJECT_BOOT_PROTOCOL_REVISION,
+            capabilities: vec![cap.clone()],
+            ..worker()
+        };
+        let valid = PackageRoute::from_info(&info(file, binary, &pin), &target);
+        let route = |payload: &PackageRoute, hello: &Hello, requires_kvm| {
+            payload.native_boot(
+                &target,
+                requires_kvm,
+                &profile(hello).expect("valid worker"),
+            )
+        };
+        assert_eq!(route(&valid, &hello, true), Ok(true), "{label}");
+        assert_eq!(
+            route(
+                &PackageRoute::from_info(&info(file, binary, ""), &target),
+                &hello,
+                true,
+            ),
+            Err(RouteError::UnfrozenBootstrap),
+            "{label}",
+        );
+        for malformed in [info("other.spec", binary, &pin), info(file, "rpm", &pin)] {
+            assert_eq!(
+                route(&PackageRoute::from_info(&malformed, &target), &hello, true),
+                Err(RouteError::Unsupported),
+                "{label}",
+            );
+        }
+        hello.capabilities = vec!["native-kvm-rpm-v1".into()];
+        assert_eq!(route(&valid, &hello, false), Err(RouteError::Unsupported));
+        hello.capabilities = vec![cap];
+        hello.protocol_revision = RESOURCE_PROTOCOL_REVISION;
+        assert_eq!(route(&valid, &hello, false), Err(RouteError::Unsupported));
+        hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
+        hello.hostarch = "aarch64".into();
+        assert_eq!(route(&valid, &hello, false), Err(RouteError::Unsupported));
+        hello.hostarch = "x86_64".into();
+        hello.execution_class = wire::ExecutionClass::Container.into();
+        assert_eq!(route(&valid, &hello, true), Err(RouteError::Unsupported));
+        assert_eq!(route(&valid, &hello, false), Ok(false));
     }
 }
 
@@ -328,7 +405,7 @@ proptest! {
             yocto && domain_full,
             &exclusions,
             &workers,
-            |worker| worker.slots == 2,
+            (|_: &WorkerHello| true, |worker: &WorkerHello| worker.slots == 2),
         );
         if !eligible.is_empty() && !(yocto && domain_full) {
             let expected = (!found_available).then_some(WaitDiagnostic::Badhost(eligible));

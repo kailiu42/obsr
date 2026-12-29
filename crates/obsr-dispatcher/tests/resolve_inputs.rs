@@ -26,15 +26,15 @@ use obsr_dispatcher::testing::{
     FakeWorker, FaultLiveness, JobFixture, Loopback, WORKER_BEARER, gateway, hello, rpc_request,
     settings,
 };
-use obsr_model::types::{Attempt, JobId, Producer, Prpa, Rev};
+use obsr_model::types::{Attempt, IsolationPolicy, JobId, Producer, Prpa, ResourcePolicy, Rev};
 use obsr_model::xml::{self, BuildInfo};
-use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::recipe_check::RecipeCheckFormat;
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use obsr_proto::worker::v1::{
-    BeginUploadRequest, BinaryInput, ExecutionClass, Ready, ResolveInputsRequest, SourceInput,
-    session_request, session_response,
+    BeginUploadRequest, BinaryInput, ExecutionClass, Hello, Ready, ResolveInputsRequest,
+    ResourceVector, SourceInput, session_request, session_response,
 };
+use obsr_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
 use obsr_storage_client::v1::MAX_UPLOAD_CHUNK_BYTES;
 use time::OffsetDateTime;
 use tokio::time::{sleep, timeout};
@@ -169,14 +169,14 @@ async fn startup_rpms_require_exact_objects_before_and_after_offer() -> anyhow::
     let mut client = loopback.client();
     let cap = RecipeCheckFormat::Rpm.capability();
     let missing_worker = ready_worker(&mut client, "missing-rpm-worker", &[cap]).await?;
-    let attempt = released_startup_claim(db.db(), job_id, 0)
+    let attempt = released_claim(db.db(), job_id, 0)
         .await
         .context("dispatcher did not release the claim with a missing startup RPM")?;
     drop(missing_worker);
 
     index(db.db(), &far, PRODUCER, &[tar(CURRENT_SHA)?], true).await?;
     let stale_worker = ready_worker(&mut client, "stale-rpm-worker", &[cap]).await?;
-    released_startup_claim(db.db(), job_id, attempt)
+    released_claim(db.db(), job_id, attempt)
         .await
         .context("dispatcher did not release the claim with a replaced startup RPM")?;
     drop(stale_worker);
@@ -280,7 +280,166 @@ async fn startup_rpms_require_exact_objects_before_and_after_offer() -> anyhow::
     Ok(())
 }
 
-async fn released_startup_claim(db: &Db, job: JobId, after: u32) -> anyhow::Result<u32> {
+#[tokio::test]
+async fn deb_bootstrap_is_bound_at_offer_and_resolve_inputs() -> anyhow::Result<()> {
+    const BOOT: &str = "kernel-obs-build";
+    const FILE: &str = "kernel-obs-build_1-1_amd64.deb";
+    const PRODUCER: &str = "boot-producer:flavor";
+    let db = TestDb::start().await;
+    let jobs = JobFixture::seed(db.db()).await?;
+    store_source(db.db(), false).await?;
+    let repo = repository(db.db(), "Repo:Far", "https://far.test/cache/far/").await?;
+    let binary = |sha256| -> anyhow::Result<BinaryFile> {
+        let mut binary = file(BOOT, FILE, PIN, sha256)?;
+        let BinaryKind::Package(header) = &mut binary.kind else {
+            anyhow::bail!("expected a boot package");
+        };
+        header.arch = "amd64".parse()?;
+        Ok(binary)
+    };
+    // The expected bytes under a different producer cannot satisfy the pin.
+    index(db.db(), &repo, "wrong-producer", &[binary(PIN_SHA)?], true).await?;
+    let buildinfo = format!(
+        r#"<buildinfo project="Source:Upstream" repository="standard" package="demo:feature">
+            <arch>x86_64</arch>
+            <srcmd5>{TREE}</srcmd5>
+            <file>demo.dsc</file>
+            <config>Type: dsc
+VMinstall: {BOOT}</config>
+            <path project="Repo:Far" repository="standard"/>
+            <bdep name="{BOOT}" vminstall="1" arch="amd64" repoarch="x86_64"
+                project="Repo:Far" repository="standard" package="{PRODUCER}"
+                version="1" release="1"
+                binary="{FILE}" hdrmd5="{PIN}" annotation="obsr-bootstrap-sha256:{PIN_SHA}"/>
+            <bdep name="container:image" annotation="unrelated"/>
+        </buildinfo>"#
+    );
+    let job_id = enqueue_buildinfo(db.db(), &jobs, &buildinfo).await?;
+    let loopback = Loopback::start(
+        gateway(
+            db.db().clone(),
+            None,
+            settings(),
+            Arc::new(ManualClock::new(OffsetDateTime::now_utc())),
+            Arc::new(FaultLiveness::new()),
+            CancellationToken::new(),
+        )
+        .await?,
+    )
+    .await?;
+    let mut client = loopback.client();
+    let profile = |id| Hello {
+        protocol_revision: PROJECT_BOOT_PROTOCOL_REVISION,
+        execution_class: ExecutionClass::Kvm.into(),
+        capacity: Some(ResourceVector {
+            cpu_millis: 16_000,
+            memory_bytes: 64 << 30,
+            disk_bytes: 128 << 30,
+        }),
+        capabilities: vec!["native-kvm-deb-v1".into()],
+        ..hello(id, 1)
+    };
+    let wrong_producer = ready_profile(&mut client, profile("wrong-producer-worker")).await?;
+    let rejected = released_claim(db.db(), job_id, 0)
+        .await
+        .context("offer accepted the boot input from the wrong producer")?;
+    drop(wrong_producer);
+
+    let mut wrong_version = binary(PIN_SHA)?;
+    let BinaryKind::Package(header) = &mut wrong_version.kind else {
+        anyhow::bail!("expected a boot package");
+    };
+    header.version = "2".into();
+    index(db.db(), &repo, PRODUCER, &[wrong_version], true).await?;
+    let invalid = ready_profile(&mut client, profile("wrong-boot-version-worker")).await?;
+    released_claim(db.db(), job_id, rejected)
+        .await
+        .context("offer accepted the wrong indexed version despite identical other pins")?;
+    drop(invalid);
+
+    index(db.db(), &repo, PRODUCER, &[binary(PIN_SHA)?], true).await?;
+    let mut worker = ready_profile(&mut client, profile("exact-boot-worker")).await?;
+    let Some(session_response::Message::AssignJob(assigned)) =
+        timeout(Duration::from_secs(5), worker.recv()).await??
+    else {
+        anyhow::bail!("expected the job with the exact boot input to be assigned");
+    };
+    assert_eq!(assigned.job_id, u64::try_from(job_id.get())?);
+    let offer: BuildInfo = xml::from_str(std::str::from_utf8(&assigned.buildinfo)?)?;
+    let mut expected_offer: BuildInfo = xml::from_str(&buildinfo)?;
+    expected_offer.build_dependencies[0].annotation = None;
+    assert_eq!(offer, expected_offer);
+    {
+        let mut conn = db.db().pool().acquire().await?;
+        let queued = PgBuildJobs
+            .dispatch_inputs(&mut conn, job_id)
+            .await?
+            .context("fixture job is missing")?;
+        assert_eq!(queued.buildinfo, buildinfo);
+    }
+
+    let request = || {
+        rpc_request(
+            ResolveInputsRequest {
+                job_id: assigned.job_id,
+                attempt: assigned.attempt,
+            },
+            WORKER_BEARER,
+            Some(assigned.capability_token.as_str()),
+        )
+    };
+    let resolved = client.resolve_inputs(request()?).await?.into_inner();
+    assert_eq!(
+        resolved.binaries,
+        [BinaryInput {
+            project: "Repo:Far".into(),
+            repository: "standard".into(),
+            arch: "x86_64".into(),
+            package: PRODUCER.into(),
+            name: BOOT.into(),
+            filename: FILE.into(),
+            hdrmd5: PIN.into(),
+            sha256: PIN_SHA.into(),
+            size: 5,
+            url: concat!(
+                "https://far.test/cache/far/v1/worker/repo/Repo:Far/standard/x86_64/",
+                "boot-producer:flavor/kernel-obs-build_1-1_amd64.deb"
+            )
+            .into(),
+        }]
+    );
+
+    index(db.db(), &repo, PRODUCER, &[binary(CURRENT_SHA)?], true).await?;
+    let error = client
+        .resolve_inputs(request()?)
+        .await
+        .expect_err("the changed bytes have the same filename and header");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains(PIN_SHA));
+
+    // Model a live attempt handed off from a dispatcher that assigned the
+    // legacy XML without enforcing the native boot contract.
+    let mut legacy = expected_offer;
+    legacy.config = Some("Type: dsc".into());
+    legacy.build_dependencies.remove(0);
+    sqlx::query("UPDATE build_jobs SET buildinfo = $1 WHERE id = $2")
+        .bind(xml::to_string(&legacy)?)
+        .bind(job_id.get())
+        .execute(db.db().pool())
+        .await?;
+    let error = client
+        .resolve_inputs(request()?)
+        .await
+        .expect_err("the KVM grant requires a boot pin even on undeclared legacy XML");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains(BOOT));
+
+    drop((worker, loopback, jobs));
+    db.close().await;
+    Ok(())
+}
+
+async fn released_claim(db: &Db, job: JobId, after: u32) -> anyhow::Result<u32> {
     timeout(Duration::from_secs(5), async {
         loop {
             let mut conn = db.pool().acquire().await?;
@@ -313,6 +472,13 @@ async fn ready_worker(
     profile
         .capabilities
         .extend(capabilities.iter().map(ToString::to_string));
+    ready_profile(client, profile).await
+}
+
+async fn ready_profile(
+    client: &mut WorkerGatewayClient<Channel>,
+    profile: Hello,
+) -> anyhow::Result<FakeWorker> {
     let mut worker = FakeWorker::connect(client, WORKER_BEARER, profile).await?;
     assert!(matches!(
         timeout(Duration::from_secs(5), worker.recv()).await??,
@@ -334,6 +500,11 @@ async fn resolve_fixture(
 ) -> anyhow::Result<()> {
     let db = TestDb::start().await;
     let jobs = JobFixture::seed(db.db()).await?;
+    jobs.set_policy(&ResourcePolicy {
+        isolation_policy: Some(IsolationPolicy::Any),
+        ..ResourcePolicy::default()
+    })
+    .await?;
     update_job_shard(db.db()).await?;
     let source_file = store_source(db.db(), inherited_service).await?;
     let near = repository(db.db(), "Repo:Near", "https://near.test/cache/near/").await?;
@@ -429,7 +600,16 @@ async fn resolve_fixture(
     )
     .await?;
     let mut client = loopback.client();
-    let mut worker = ready_worker(&mut client, "input-worker", &[]).await?;
+    let mut worker = ready_profile(
+        &mut client,
+        Hello {
+            sandbox: "podman".into(),
+            protocol_revision: RESOURCE_PROTOCOL_REVISION,
+            execution_class: ExecutionClass::Container.into(),
+            ..hello("input-worker", 1)
+        },
+    )
+    .await?;
     let Some(session_response::Message::AssignJob(assigned)) =
         timeout(Duration::from_secs(5), worker.recv()).await??
     else {

@@ -31,6 +31,7 @@ use time::OffsetDateTime;
 
 use crate::conflict::{CheckConflict, ConflictCause};
 use crate::core::rebuild::{ChangeKind, MetaComparison, PackageChange, retry_due};
+use crate::expand::is_boot_package;
 use crate::sources::recipe_format;
 
 // Large, immutable metadata objects may be shared across all packages of an architecture.
@@ -42,6 +43,7 @@ const JOB_FORMAT_CACHE_ENTRIES: u64 = 4096;
 const DIFF_BATCH_SIZE: usize = 32;
 const MD5_LEN: usize = 32;
 const META_PATH_OFFSET: usize = MD5_LEN + 2;
+pub(super) const REBUILD_OBJECT_PREFIX: &str = "obsr-rebuild-sha256:";
 
 /// Dependency fingerprints from the previous check, keyed by source package.
 pub type QuickChecks = BTreeMap<MultibuildName, Md5>;
@@ -333,6 +335,7 @@ impl Metadata {
         candidate: Option<&Snapshot>,
     ) -> Result<Comparisons> {
         let mode = target.rebuild.unwrap_or(RebuildMode::Transitive);
+        let native_boot_arch = target.target.arch.as_str() == "x86_64";
         let mut output = BTreeMap::new();
         let mut work = Vec::new();
         let mut local = BTreeSet::new();
@@ -381,8 +384,13 @@ impl Metadata {
                 quick: None,
             };
             if generate {
-                let dependencies = dependencies(target, request.dependencies, batch.summaries)
-                    .with_context(|| format!("resolve metadata inputs for {package}"))?;
+                let dependencies = dependencies(
+                    target,
+                    request.dependencies,
+                    batch.summaries,
+                    native_boot_arch && is_boot_package(package),
+                )
+                .with_context(|| format!("resolve metadata inputs for {package}"))?;
                 let mut key = previous
                     .filter(|_| check_dependencies && candidate.is_none())
                     .map(|digest| {
@@ -420,6 +428,7 @@ impl Metadata {
                             .map(|dep| BuildInput {
                                 name: dep.name.to_owned(),
                                 header: dep.header.clone(),
+                                object_checksum: dep.object.map(meta_md5),
                                 local: dep.local.map(|local| local.package.clone()),
                             })
                             .collect(),
@@ -699,6 +708,7 @@ struct Generation {
 struct BuildInput {
     name: String,
     header: Md5,
+    object_checksum: Option<Md5>,
     local: Option<MultibuildName>,
 }
 
@@ -711,6 +721,7 @@ struct PendingCheck {
 struct Dependency<'a> {
     name: &'a str,
     header: &'a Md5,
+    object: Option<&'a str>,
     local: Option<LocalDependency<'a>>,
 }
 
@@ -759,6 +770,7 @@ fn dependencies<'a>(
     target: &SchedulingTarget,
     inputs: &'a [BuildDependency],
     summaries: &'a BTreeMap<MultibuildName, BuildMetaSummary>,
+    track_objects: bool,
 ) -> Result<Vec<Dependency<'a>>> {
     let mut dependencies = Vec::new();
     for input in inputs.iter().filter(|input| input.notmeta != Some(true)) {
@@ -770,6 +782,16 @@ fn dependencies<'a>(
             .hdrmd5
             .as_ref()
             .with_context(|| format!("{name} has no header checksum"))?;
+        let object = if track_objects {
+            input.annotation.as_deref().and_then(|annotation| {
+                annotation
+                    .strip_prefix(REBUILD_OBJECT_PREFIX)
+                    .or_else(|| annotation.strip_prefix("obsr-bootstrap-sha256:"))
+                    .or_else(|| annotation.strip_prefix("obsr-buildtime-rpm-sha256:"))
+            })
+        } else {
+            None
+        };
         let local = input.project.as_ref() == Some(&target.project)
             && input.repository.as_ref() == Some(&target.repository)
             && input
@@ -789,11 +811,18 @@ fn dependencies<'a>(
         dependencies.push(Dependency {
             name,
             header,
+            object,
             local,
         });
     }
-    dependencies
-        .sort_unstable_by_key(|dep| (dep.name, dep.header, dep.local.map(|local| local.package)));
+    dependencies.sort_unstable_by_key(|dep| {
+        (
+            dep.name,
+            dep.header,
+            dep.local.map(|local| local.package),
+            dep.object,
+        )
+    });
     Ok(dependencies)
 }
 
@@ -830,6 +859,11 @@ fn fingerprint(
             }
         }
         hash.update([0]);
+        if let Some(object) = dep.object {
+            hash.update(REBUILD_OBJECT_PREFIX);
+            hash.update(object);
+            hash.update([0]);
+        }
     }
     let digest = u128::from_be_bytes(hash.finalize().into());
     format!("{digest:032x}")
@@ -928,6 +962,19 @@ fn generate_meta(
             let mut line = Vec::with_capacity(META_PATH_OFFSET + dependency.name.len());
             line.extend_from_slice(dependency.header.as_str().as_bytes());
             line.extend_from_slice(b"  ");
+            line.extend_from_slice(dependency.name.as_bytes());
+            lines.push(line);
+        }
+        if let Some(checksum) = &dependency.object_checksum {
+            // Keep the header or rebased local metadata, and record the object
+            // separately at direct depth using the legacy 32-hex row format.
+            // Older metadata lacks this row and will rebuild once on rollout.
+            let mut line = Vec::with_capacity(
+                META_PATH_OFFSET + REBUILD_OBJECT_PREFIX.len() + dependency.name.len(),
+            );
+            line.extend_from_slice(checksum.as_str().as_bytes());
+            line.extend_from_slice(b"  ");
+            line.extend_from_slice(REBUILD_OBJECT_PREFIX.as_bytes());
             line.extend_from_slice(dependency.name.as_bytes());
             lines.push(line);
         }
@@ -1148,11 +1195,13 @@ mod tests {
                 BuildInput {
                     name: "zlib".into(),
                     header: rpm_header,
+                    object_checksum: None,
                     local: Some(no_success_record),
                 },
                 BuildInput {
                     name: "lib".into(),
                     header: D.parse()?,
+                    object_checksum: None,
                     local: Some(provider.clone()),
                 },
             ],
@@ -1205,6 +1254,7 @@ mod tests {
                 dependencies: vec![BuildInput {
                     name: "lib".into(),
                     header: D.parse()?,
+                    object_checksum: None,
                     local: Some(provider.clone()),
                 }],
                 check: None,
@@ -1307,11 +1357,13 @@ mod tests {
         let original = [Dependency {
             name: "helper",
             header: &header,
+            object: None,
             local: None,
         }];
         let newer = [Dependency {
             name: "helper",
             header: &new_header,
+            object: None,
             local: None,
         }];
         let transitive = RebuildMode::Transitive;
@@ -1337,6 +1389,62 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_object_changes_even_when_local_success_metadata_is_identical() -> Result<()> {
+        const FIRST_OBJECT: &str =
+            "1111111111111111111111111111111111111111111111111111111111111111";
+        const NEXT_OBJECT: &str =
+            "2222222222222222222222222222222222222222222222222222222222222222";
+        let provider: MultibuildName = "provider".parse()?;
+        let header: Md5 = D.parse()?;
+        let local = BTreeMap::from([(
+            provider.clone(),
+            Ok(Text::Inline(format!("{B}  provider\n{C}  tool\n"))),
+        )]);
+        let render = |object: Option<&str>| {
+            generate_meta(
+                &Generation {
+                    package: "kernel-obs-build".parse()?,
+                    source: A.parse()?,
+                    subpackages: Vec::new(),
+                    dependencies: vec![BuildInput {
+                        name: "kernel-image".into(),
+                        header: header.clone(),
+                        object_checksum: object.map(meta_md5),
+                        local: Some(provider.clone()),
+                    }],
+                    check: None,
+                },
+                &local,
+            )?
+            .map_err(anyhow::Error::from)
+        };
+        let legacy = render(None)?;
+        let initial = render(Some(FIRST_OBJECT))?;
+        let updated = render(Some(NEXT_OBJECT))?;
+        for (before, after) in [(&legacy, &initial), (&initial, &updated)] {
+            let Comparison::Changed { packagechange, .. } =
+                compare_text(&before.text, &after.text, RebuildMode::Direct)?
+            else {
+                anyhow::bail!("the selected object must change direct metadata");
+            };
+            assert_eq!(packagechange.len(), 1);
+            assert_eq!(
+                packagechange[0].key, "obsr-rebuild-sha256:kernel-image",
+                "the local provider's regular metadata is unchanged",
+            );
+        }
+        assert_eq!(
+            compare_text(
+                &updated.text,
+                &render(Some(NEXT_OBJECT))?.text,
+                RebuildMode::Direct,
+            )?,
+            Comparison::Unchanged
+        );
+        Ok(())
+    }
+
+    #[test]
     fn another_import_of_the_same_binary_invalidates_the_consumers_quick_check() -> Result<()> {
         let import_checksum = A.parse()?;
         let last_meta = B.parse()?;
@@ -1345,6 +1453,7 @@ mod tests {
         let dep = |timestamp| Dependency {
             name: "helper",
             header: &header,
+            object: None,
             local: Some(LocalDependency {
                 package: &package,
                 last_import: Some((&import_checksum, timestamp)),

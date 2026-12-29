@@ -11,11 +11,11 @@ use obsr_db::build::jobs::{
     BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, JobLease, MatchCursor,
     PgBuildJobQueue, PgBuildJobs,
 };
-use obsr_db::build::{profiles, sizing_pools, telemetry};
+use obsr_db::build::{profiles, scheduling::list_target_jobs, sizing_pools, telemetry};
 use obsr_db::testing::{TestRedis, expire_build_job_badhost};
 use obsr_dispatcher::liveness::{Heartbeat, Liveness, RedisLiveness};
 use obsr_dispatcher::testing::{FakeWorker, WORKER_BEARER, hello, rpc_request, settings};
-use obsr_model::types::{BuildOutcome, FailureClass, IsolationPolicy, ResourcePolicy};
+use obsr_model::types::{BuildOutcome, FailureClass, IsolationPolicy, ResourcePolicy, WaitReason};
 use obsr_proto::PROJECT_BOOT_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::session_request::Message;
 use obsr_proto::worker::v1::session_response;
@@ -43,6 +43,146 @@ fn kvm(worker: &str) -> Hello {
         capacity: Some(CAPACITY),
         ..hello(worker, 1)
     }
+}
+
+fn deb_buildinfo(package: &str, pin: &str) -> String {
+    format!(
+        r#"<buildinfo project="Test" repository="standard" package="{package}">
+<arch>x86_64</arch><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5>
+<file>{package}.dsc</file><config>Type: dsc
+Binarytype: deb
+Repotype: debian
+VMinstall: kernel-obs-build
+</config><path project="Toolchain" repository="standard"/>
+<bdep name="kernel-obs-build" vminstall="1" arch="amd64" repoarch="x86_64" version="1"
+ project="Toolchain" repository="standard" package="kernel-obs-build"
+ binary="kernel-obs-build_1_amd64.deb" hdrmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {pin}/>
+</buildinfo>"#,
+    )
+}
+
+#[tokio::test]
+async fn legacy_deb_without_bootstrap_pin_is_not_offered_to_native_kvm() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let redis = TestRedis::start().await;
+    let replica = fixture.replica(Some(redis.redis().clone())).await;
+    let id = fixture
+        .jobs
+        .enqueue_with_buildinfo("legacy-deb", false, &deb_buildinfo("legacy-deb", ""))
+        .await?;
+    let mut profile = kvm("native-deb");
+    profile.capabilities.push("native-kvm-deb-v1".into());
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
+    worker
+        .send(Message::Heartbeat(
+            obsr_proto::worker::v1::Heartbeat::default(),
+        ))
+        .await?;
+    timeout(DEADLINE, async {
+        while redis.redis().heartbeat("native-deb").await?.is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+
+    let leader = tokio::spawn(obsr_dispatcher::reaper::run(replica.gateway.clone()));
+    timeout(DEADLINE, async {
+        let mut conn = fixture.db().pool().acquire().await?;
+        loop {
+            let jobs = list_target_jobs(&mut conn, &fixture.jobs.target).await?;
+            if jobs
+                .iter()
+                .any(|job| job.job.id == id && job.wait_reason == Some(WaitReason::Capabilities))
+            {
+                return anyhow::Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+
+    worker
+        .send(Message::Ready(Ready {
+            free_slots: 1,
+            free: None,
+        }))
+        .await?;
+    timeout(DEADLINE, async {
+        loop {
+            let location = fixture.location(id).await;
+            if location.job.attempt.get() > 0 && location.state == BuildJobState::Scheduled {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(
+        timeout(Duration::from_millis(30), worker.recv())
+            .await
+            .is_err()
+    );
+
+    drop((worker, replica));
+    leader.await?;
+    redis.close().await;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rpm_only_kvm_session_cannot_resume_a_deb_attempt() -> anyhow::Result<()> {
+    const WORKER: &str = "debian-reconnect";
+    let fixture = Fixture::start().await;
+    let redis = TestRedis::start().await;
+    let replica = fixture.replica(Some(redis.redis().clone())).await;
+    let pin = format!(r#"annotation="obsr-bootstrap-sha256:{}""#, "a".repeat(64));
+    let id = fixture
+        .jobs
+        .enqueue_with_buildinfo("debian", false, &deb_buildinfo("debian", &pin))
+        .await?;
+    let arch = &fixture.jobs.target.arch;
+    let original = PgBuildJobQueue::new(fixture.db())
+        .claim_matching(
+            &BuildJobSelector {
+                arch: arch.clone(),
+                host_arch: arch.clone(),
+                session_id: "old-session".into(),
+                worker_incarnation: None,
+            },
+            1,
+            settings().lease_duration.as_std(),
+            WORKER,
+            &mut MatchCursor::default(),
+            |candidate| candidate.id == id,
+        )
+        .await?
+        .pop()
+        .expect("one grantless attempt")
+        .item
+        .lease;
+    let mut profile = kvm(WORKER);
+    profile.capabilities.push("native-kvm-rpm-v1".into());
+    profile.resume.push(ResumeJob {
+        job_id: id.get().cast_unsigned(),
+        attempt: original.job.attempt.get(),
+        lease_id: original.lease_id.get(),
+    });
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
+    let session_response::Message::CancelJob(cancel) = reply(&mut worker).await else {
+        panic!("wrong-format worker must not take over the Debian attempt");
+    };
+    assert_eq!(
+        (cancel.job_id, cancel.attempt),
+        (id.get().cast_unsigned(), original.job.attempt.get())
+    );
+    assert_eq!(fixture.location(id).await.job, original.job);
+
+    drop((worker, replica));
+    redis.close().await;
+    fixture.close().await;
+    Ok(())
 }
 
 fn file(name: &str) -> ResultFile {

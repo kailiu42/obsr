@@ -714,6 +714,162 @@ projects:
 }
 
 #[tokio::test]
+async fn kernel_bootstrap_rebuilds_on_a_debian_build_dependency_object_change() -> Result<()> {
+    const ROOT: &str = "Bootstrap";
+    const INPUTS: &str = "DebianInputs";
+    const BOOTSTRAP: &str = "kernel-obs-build";
+    const CONSUMER: &str = "Consumer";
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  DebianInputs:
+    config: "Type: dsc"
+  Bootstrap:
+    paths: [DebianInputs]
+    rebuild: direct
+    config: |
+      Type: dsc
+      Support: system-tool
+    packages:
+      kernel-obs-build:
+        files:
+          kernel-obs-build.dsc: |
+            Format: 3.0 (native)
+            Source: kernel-obs-build
+            Version: 1
+            Build-Depends: kernel-meta
+      app:
+        files:
+          app.dsc: |
+            Format: 3.0 (native)
+            Source: app
+            Version: 1
+            Build-Depends: kernel-meta
+  Consumer:
+    paths: [Bootstrap]
+    config: "VMinstall: kernel-obs-build\n"
+    packages:
+      app:
+        files:
+          app.dsc: |
+            Format: 3.0 (native)
+            Source: app
+            Version: 1
+"#,
+    )
+    .await?;
+    let selection = |kernel_sha: &str, system_sha: &str, system_header: &str| -> Result<_> {
+        let mut meta = binary("kernel-meta", "kernel-meta", HDR);
+        meta.arch = "all".into();
+        meta.requires.push("kernel-image".into());
+        let mut kernel = binary("kernel-image", "kernel-image", HDR);
+        kernel.arch = "amd64".into();
+        let mut system = binary("system-tool", "system-tool", system_header);
+        system.arch = "all".into();
+        Ok([
+            (meta, None),
+            (kernel, Some(kernel_sha.parse()?)),
+            (system, Some(system_sha.parse()?)),
+        ])
+    };
+    let old_kernel = "1".repeat(64);
+    let new_kernel = "2".repeat(64);
+    let old_system = "3".repeat(64);
+    let new_system = "4".repeat(64);
+    let boot_binary = |version: &str| {
+        let mut kernel = binary(BOOTSTRAP, BOOTSTRAP, HDR);
+        kernel.version = version.to_owned();
+        kernel.arch = "amd64".to_owned();
+        kernel
+    };
+    f.update_selection(
+        INPUTS,
+        selection(&old_kernel, &old_system, HDR)?,
+        RepositoryFormat::Debian,
+    )
+    .await?;
+    assert_eq!(f.check(ROOT).await?.created, 2);
+    let bootstrap = f.claim(ROOT, BOOTSTRAP).await?;
+    let mut conn = f.pool().acquire().await?;
+    let job = PgBuildJobs
+        .dispatch_inputs(&mut conn, bootstrap.job.id)
+        .await?
+        .context("queued bootstrap inputs")?;
+    drop(conn);
+    let info: BuildInfo = xml::from_str(&job.buildinfo)?;
+    let system = info
+        .build_dependencies
+        .iter()
+        .find(|dep| dep.name.as_deref() == Some("system-tool"))
+        .context("the system-only tool must still be installed")?;
+    assert_eq!(system.notmeta, Some(true));
+    f.import_binary(ROOT, bootstrap, boot_binary("1"), RepositoryFormat::Debian)
+        .await?;
+    f.import(f.claim(ROOT, APP).await?, BuildOutcome::Succeeded)
+        .await?;
+    assert_eq!(f.check(ROOT).await?.created, 0);
+
+    f.update_selection(
+        INPUTS,
+        selection(&old_kernel, &new_system, CHANGED_HDR)?,
+        RepositoryFormat::Debian,
+    )
+    .await?;
+    assert_eq!(
+        f.check(ROOT).await?.created,
+        0,
+        "a system-only binary must not affect bootstrap metadata"
+    );
+    f.update_selection(
+        INPUTS,
+        selection(&new_kernel, &new_system, CHANGED_HDR)?,
+        RepositoryFormat::Debian,
+    )
+    .await?;
+    let checked = f.check(ROOT).await?;
+    assert_eq!(
+        checked.created, 1,
+        "an object change below the metapackage must rebuild only kernel-obs-build"
+    );
+    f.import_binary(
+        ROOT,
+        f.claim(ROOT, BOOTSTRAP).await?,
+        boot_binary("2"),
+        RepositoryFormat::Debian,
+    )
+    .await?;
+    assert_eq!(f.check(ROOT).await?.created, 0);
+    assert_eq!(f.check(ROOT).await?.created, 0);
+    assert_eq!(f.job_count(ROOT).await?, 3);
+
+    // A failed rebuild leaves the last usable binary visible to a fresh solve.
+    f.update_selection(
+        INPUTS,
+        selection(&"5".repeat(64), &new_system, CHANGED_HDR)?,
+        RepositoryFormat::Debian,
+    )
+    .await?;
+    assert_eq!(f.check(ROOT).await?.created, 1);
+    f.import(f.claim(ROOT, BOOTSTRAP).await?, BuildOutcome::Failed)
+        .await?;
+    assert_eq!(f.check(CONSUMER).await?.created, 1);
+    let assigned = f
+        .claim_assignment(CONSUMER, APP)
+        .await?
+        .context("claim consumer after failed bootstrap rebuild")?;
+    let info: BuildInfo = xml::from_str(&assigned.buildinfo)?;
+    let kernel = info
+        .build_dependencies
+        .iter()
+        .find(|dep| dep.name.as_deref() == Some(BOOTSTRAP))
+        .context("consumer retains the successfully published boot binary")?;
+    assert_eq!(kernel.vminstall, Some(true));
+    assert_eq!(kernel.version.as_deref(), Some("2"));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn meta_change_propagates_according_to_repository_rebuild_policy() -> Result<()> {
     let mut f = Fixture::start("rebuild").await?;
     for project in ["Transitive", "Direct", "Local"] {

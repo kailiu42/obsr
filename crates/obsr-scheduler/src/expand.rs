@@ -25,7 +25,7 @@ use obsr_model::{
         Arch, FileName, FlagKind, FlagState, LinkedBuildMode, Md5, MultibuildName, Producer, Prpa,
         Sha256,
     },
-    xml::BuildInfo,
+    xml::{BuildInfo, buildinfo::BuildDependency},
 };
 use obsr_solv::{
     BinaryInfo, Pool, PreparedHashes, RepoOrder,
@@ -44,11 +44,14 @@ use crate::{
     buildtime,
     conflict::{CheckConflict, ConflictCause},
     core::{LinkOrigin, check::REASON_PREFIX_LIMIT, flags},
+    meta::REBUILD_OBJECT_PREFIX,
     solv::{CandidateFile, CandidateOverlay, pool_for},
-    sources::{Prepared, PreparedPackage, PreparedRecipe, recipe_format},
+    sources::{Prepared, PreparedPackage, PreparedRecipe, base_name, recipe_format},
 };
 
 type CandidateInputs = BTreeMap<MultibuildName, Vec<InputSelection>>;
+
+const BOOT_PACKAGE: &str = "kernel-obs-build";
 
 /// Dependency order and per-package build inputs for a single scheduler target.
 #[derive(Debug)]
@@ -132,6 +135,7 @@ impl Expanded {
                         file: Some(BinaryObject {
                             filename: input.filename.clone(),
                             arch: file.arch.clone(),
+                            published_version: None,
                             hdrmd5: file.hdrmd5.clone(),
                             sha256: input.sha256.clone(),
                         }),
@@ -188,6 +192,11 @@ impl Expanded {
                     Some(BinaryObject {
                         filename: stored.file.filename,
                         arch: header.arch,
+                        published_version: Some(BinaryVersion {
+                            epoch: header.epoch,
+                            version: header.version,
+                            release: header.release,
+                        }),
                         hdrmd5: header.hdrmd5,
                         sha256: stored.file.sha256,
                     })
@@ -216,27 +225,29 @@ impl Expanded {
                 );
             }
         }
-        if !exact
-            && origins.is_empty()
-            && self.buildtime.is_empty()
-            && self.format != RepositoryFormat::Rpm
-        {
-            return Ok((replaced, selections));
-        }
+        let project_boot_arch = path[0].target.arch.as_str() == "x86_64";
         for (package, result) in &mut self.packages {
             let Ok(info) = result else { continue };
+            let track_objects = project_boot_arch && is_boot_package(package);
             let mut missing = BTreeSet::new();
             let mut inputs = Vec::new();
             let collect = exact && !self.build_errors.contains_key(package);
+            let mut boot_error = None;
             for dep in &mut info.build_dependencies {
                 let Some(name) = dep.name.as_deref() else {
                     continue;
                 };
                 let origin = origins.get(name);
-                let pin_rpm = self.format == RepositoryFormat::Rpm
+                let boot = project_boot_arch && is_boot_dependency(dep);
+                let rpm_install = self.format == RepositoryFormat::Rpm
                     && (dep.preinstall == Some(true) || dep.vminstall == Some(true));
-                if pin_rpm || collect {
+                let rebuild_input = track_objects && dep.notmeta != Some(true);
+                if boot || rpm_install || rebuild_input || collect {
                     let Some(origin) = origin else {
+                        if !rpm_install && !collect {
+                            boot_error = Some(format!("{name} has no indexed object"));
+                            break;
+                        }
                         missing.insert(name);
                         continue;
                     };
@@ -249,11 +260,44 @@ impl Expanded {
                         || dep.repoarch.as_ref() != Some(origin.target.arch())
                         || dep.hdrmd5.as_ref() != Some(&file.hdrmd5)
                         || dep.arch.as_ref() != Some(&file.arch)
+                        || ((boot || rebuild_input)
+                            && file
+                                .published_version
+                                .as_ref()
+                                .is_some_and(|version| !version.matches(dep)))
                     {
                         return Err(CheckConflict::new(ConflictCause::Producers).into());
                     }
-                    if pin_rpm {
+                    if boot {
+                        let arch = if self.format == RepositoryFormat::Debian {
+                            "amd64"
+                        } else {
+                            "x86_64"
+                        };
+                        let producer = origin.producer.as_package();
+                        // Private SCC artefacts are not published boot inputs.
+                        if file.arch.as_str() != arch
+                            || producer.is_none()
+                            || file.published_version.is_none()
+                        {
+                            boot_error = Some(format!(
+                                "VMinstall: {BOOT_PACKAGE} must be a published {arch} binary"
+                            ));
+                            break;
+                        }
+                        if origin.local && producer == Some(package) {
+                            boot_error = Some(format!(
+                                "VMinstall: {BOOT_PACKAGE} makes {package} depend on itself"
+                            ));
+                            break;
+                        }
+                    }
+                    if rpm_install {
                         dep.annotation = Some(buildtime::rpm_pin_annotation(&file.sha256));
+                    } else if boot {
+                        dep.annotation = Some(format!("obsr-bootstrap-sha256:{}", file.sha256));
+                    } else if rebuild_input {
+                        dep.annotation = Some(format!("{REBUILD_OBJECT_PREFIX}{}", file.sha256));
                     }
                     if collect {
                         let selection = origin
@@ -267,7 +311,7 @@ impl Expanded {
                     dep.binary = origin.file.as_ref().map(|file| file.filename.clone());
                     match &origin.producer {
                         Producer::Package(owner)
-                            if (origin.local || self.format != RepositoryFormat::Rpm)
+                            if (boot || origin.local || self.format != RepositoryFormat::Rpm)
                                 && dep.package.as_ref() != Some(owner) =>
                         {
                             let source = dep.package.replace(owner.clone());
@@ -286,7 +330,9 @@ impl Expanded {
                     }
                 }
             }
-            if !missing.is_empty() {
+            if let Some(error) = boot_error {
+                *result = Err(error);
+            } else if !missing.is_empty() {
                 let what = if exact {
                     "build inputs"
                 } else {
@@ -331,8 +377,31 @@ struct BinaryOrigin<'a> {
 struct BinaryObject {
     filename: FileName,
     arch: Arch,
+    published_version: Option<BinaryVersion>,
     hdrmd5: Md5,
     sha256: Sha256,
+}
+
+struct BinaryVersion {
+    epoch: u32,
+    version: String,
+    release: String,
+}
+
+impl BinaryVersion {
+    fn matches(&self, dep: &BuildDependency) -> bool {
+        dep.version.as_deref() == Some(self.version.as_str())
+            && dep.release.as_deref().unwrap_or_default() == self.release
+            && dep.epoch.as_deref().unwrap_or("0").parse() == Ok(self.epoch)
+    }
+}
+
+pub(super) fn is_boot_package(package: &MultibuildName) -> bool {
+    base_name(package).is_ok_and(|base| base == BOOT_PACKAGE)
+}
+
+fn is_boot_dependency(dep: &BuildDependency) -> bool {
+    dep.vminstall == Some(true) && dep.name.as_deref() == Some(BOOT_PACKAGE)
 }
 
 #[derive(Debug)]
@@ -604,6 +673,12 @@ fn expand_with(input: &Prepared, candidate: Option<&CandidateOverlay<'_>>) -> Re
     let hashes = pool.prepare_full_hashes(&input.target.prp().to_string(), &Default::default());
     let (excluded, only) = build_filters(&input.config);
     let target = &input.target;
+    let boot_declared = target.arch().as_str() == "x86_64"
+        && input
+            .config
+            .vminstall
+            .iter()
+            .any(|name| name.as_slice() == BOOT_PACKAGE.as_bytes());
     let project_build = flags::enabled(
         &input.project_flags,
         FlagKind::Build,
@@ -714,11 +789,16 @@ fn expand_with(input: &Prepared, candidate: Option<&CandidateOverlay<'_>>) -> Re
                 buildtime.insert(name.clone(), recipe.buildtime);
             }
             let result = result.and_then(|pending| {
+                if boot_declared && is_boot_package(name) {
+                    return Err(format!(
+                        "VMinstall: {BOOT_PACKAGE} is not allowed in its own bootstrap build"
+                    ));
+                }
                 let installs = state
                     .installs
                     .as_ref()
                     .expect("dependencies resolved after install checks");
-                if format == RepositoryFormat::Rpm
+                if (boot_declared || format == RepositoryFormat::Rpm)
                     && let Some(missing) = &installs.missing_declared
                 {
                     return Err(missing.details.clone());
@@ -734,6 +814,14 @@ fn expand_with(input: &Prepared, candidate: Option<&CandidateOverlay<'_>>) -> Re
                         tracked
                     }
                 };
+                if boot_declared
+                    && !build_errors.contains_key(name)
+                    && !build_dependencies.iter().any(is_boot_dependency)
+                {
+                    return Err(format!(
+                        "VMinstall: {BOOT_PACKAGE} did not select a real binary named {BOOT_PACKAGE}"
+                    ));
+                }
                 let mut info = job.package(
                     name,
                     package,

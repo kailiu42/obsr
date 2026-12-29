@@ -7,14 +7,18 @@ use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease,
     PgBuildJobs, YoctoClaim,
 };
-use obsr_db::build::reservations;
 use obsr_db::build::workers::{
     PgWorkers, Worker, WorkerHello, WorkerRepository, next_component_registration,
 };
+use obsr_db::build::{policies, reservations};
+use obsr_db::events::{self, NewEvent};
 use obsr_db::lease::Claim;
 use obsr_db::wakeup::{Topic, WakeupBus};
 use obsr_db::yocto::results;
-use obsr_model::types::{ExecutionClass, JobId, ResourceGrant, ResourceVector, SizingMode};
+use obsr_model::events::{EventPayload, RepoScanV1};
+use obsr_model::types::{
+    Arch, ExecutionClass, IsolationPolicy, JobId, ResourceGrant, ResourceVector, SizingMode,
+};
 use obsr_model::xml::BuildInfo;
 use obsr_proto::recipe_check;
 use obsr_proto::worker::v1::session_request::Message as Request;
@@ -461,7 +465,11 @@ impl Actor<'_> {
                         self.release(claim.lease(), None).await?;
                     } else {
                         match claim {
-                            Offer::Package(claim) => self.assign(claim, admission).await?,
+                            Offer::Package {
+                                claim,
+                                arch,
+                                requires_kvm,
+                            } => self.assign(claim, &arch, requires_kvm, admission).await?,
                             Offer::Yocto(claim) => self.assign_yocto(claim, admission).await?,
                         }
                     }
@@ -859,6 +867,43 @@ impl Actor<'_> {
                 return Ok(Err(CancelMode::Discard));
             }
         };
+        // Handover rotates the lease, not the executor recorded for the attempt.
+        let original_grant = PgBuildJobs
+            .resource_grant(&mut tx, previous.job)
+            .await
+            .map_err(unavailable)?;
+        let original_kvm = original_grant
+            .as_ref()
+            .is_some_and(|grant| grant.execution_class == ExecutionClass::Kvm);
+        if !followup {
+            let route = matching::PackageRoute::from_info(&buildinfo, &inputs.target.arch);
+            let policies = policies::load_effective_batch(
+                &mut tx,
+                &[(inputs.target.repository_id, &inputs.package_name)],
+            )
+            .await
+            .map_err(unavailable)?;
+            let requires_kvm = policies
+                .first()
+                .is_some_and(|policy| policy.isolation_policy == IsolationPolicy::Kvm)
+                || (original_kvm && route.needs_native_grant());
+            match route.native_boot(&inputs.target.arch, requires_kvm, &self.profile) {
+                Ok(true) if original_grant.is_some() && !original_kvm => {
+                    return Ok(Err(CancelMode::Discard));
+                }
+                Err(matching::RouteError::UnfrozenBootstrap) => {
+                    let payload =
+                        serde_json::to_value(RepoScanV1::new(inputs.prpa)).map_err(unavailable)?;
+                    events::append(&mut tx, &recheck_event(&payload))
+                        .await
+                        .map_err(unavailable)?;
+                    tx.commit().await.map_err(unavailable)?;
+                    return Ok(Err(CancelMode::Discard));
+                }
+                Err(matching::RouteError::Unsupported) => return Ok(Err(CancelMode::Discard)),
+                Ok(_) => {}
+            }
+        }
         let handed = PgBuildJobs
             .hand_over(
                 &mut tx,
@@ -901,13 +946,8 @@ impl Actor<'_> {
             }
             Err(error) => return Err(unavailable(error)),
         };
-        // Handover rotates the lease, not the executor recorded for the attempt.
-        let project_boot_capable = self.supports_project_boot()
-            && PgBuildJobs
-                .resource_grant(&mut tx, handed.lease.job)
-                .await
-                .map_err(unavailable)?
-                .is_none_or(|grant| grant.execution_class == ExecutionClass::Kvm);
+        let project_boot_capable =
+            self.supports_project_boot() && (original_grant.is_none() || original_kvm);
         let Some(grants) = self.grants(
             handed.lease,
             handed.lease_expires_at,
@@ -1068,6 +1108,8 @@ impl Actor<'_> {
     async fn assign(
         &mut self,
         claim: Claim<BuildAssignment>,
+        arch: &Arch,
+        requires_kvm: bool,
         admission: Admission,
     ) -> Result<(), Status> {
         // Package claim queries only return this XML payload. A typed claim
@@ -1078,15 +1120,13 @@ impl Actor<'_> {
             mut buildinfo,
         } = claim.item;
         let deadline = claim.lease_expires_at;
-        let prepared = async {
-            let followup =
-                pesign::prepare_offer(self.gateway, &self.profile, lease, &mut buildinfo).await?;
-            inputs::prepare_offer(self.gateway, lease, &mut buildinfo).await?;
-            let info = inputs::buildinfo_for_session(&buildinfo, &self.profile)?;
-            Ok::<_, Status>((followup, info))
-        }
-        .await;
-        let (followup, info) = match prepared {
+        let prepared = pesign::prepare_offer(self.gateway, &self.profile, lease, &mut buildinfo)
+            .await
+            .and_then(|followup| {
+                inputs::buildinfo_for_session(&buildinfo, &self.profile)
+                    .map(|info| (followup, info))
+            });
+        let (followup, mut info) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 tracing::warn!(job = ?lease.job, %error, "could not prepare job offer");
@@ -1095,6 +1135,42 @@ impl Actor<'_> {
                 return Ok(());
             }
         };
+        let requires_bootstrap = if followup {
+            false
+        } else {
+            match matching::PackageRoute::from_info(&info, arch).native_boot(
+                arch,
+                requires_kvm,
+                &self.profile,
+            ) {
+                Ok(required) => required,
+                Err(reason) => {
+                    tracing::warn!(job = ?lease.job, ?reason, "cannot route package offer");
+                    self.release_assignment(
+                        lease,
+                        Some(RejectReason::InvalidGrant),
+                        reason == matching::RouteError::UnfrozenBootstrap,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        };
+        if let Err(error) = inputs::prepare_offer(
+            self.gateway,
+            lease,
+            &mut buildinfo,
+            &mut info,
+            requires_bootstrap,
+            followup,
+        )
+        .await
+        {
+            tracing::warn!(job = ?lease.job, %error, "could not prepare job offer");
+            self.release(lease, Some(RejectReason::InvalidGrant))
+                .await?;
+            return Ok(());
+        }
         let Some(grants) = self.grants(
             lease,
             deadline,
@@ -1382,6 +1458,15 @@ impl Actor<'_> {
         lease: JobLease,
         rejection: Option<RejectReason>,
     ) -> Result<bool, Status> {
+        self.release_assignment(lease, rejection, false).await
+    }
+
+    async fn release_assignment(
+        &mut self,
+        lease: JobLease,
+        rejection: Option<RejectReason>,
+        recheck: bool,
+    ) -> Result<bool, Status> {
         let mut tx = self
             .gateway
             .0
@@ -1394,6 +1479,19 @@ impl Actor<'_> {
             Ok(()) => {}
             Err(BuildError::Fenced) => return Ok(false),
             Err(error) => return Err(unavailable(error)),
+        }
+        if recheck
+            && let Some(inputs) = PgBuildJobs
+                .dispatch_inputs(&mut tx, lease.job.id)
+                .await
+                .map_err(unavailable)?
+            && inputs.state == BuildJobState::Scheduled
+        {
+            let payload =
+                serde_json::to_value(RepoScanV1::new(inputs.prpa)).map_err(unavailable)?;
+            events::append(&mut tx, &recheck_event(&payload))
+                .await
+                .map_err(unavailable)?;
         }
         let mut released_hold = None;
         if let Some(reason) = rejection {
@@ -1604,6 +1702,14 @@ fn report_id(id: u64) -> Option<JobId> {
 
 fn wire_id(id: JobId) -> u64 {
     id.get().cast_unsigned()
+}
+
+fn recheck_event(payload: &serde_json::Value) -> NewEvent<'_> {
+    NewEvent {
+        kind: RepoScanV1::TYPE,
+        version: RepoScanV1::VERSION as i16,
+        payload,
+    }
 }
 
 fn wire_time(time: OffsetDateTime) -> Result<u64, Status> {

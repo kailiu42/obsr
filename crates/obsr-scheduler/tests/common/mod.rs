@@ -1017,7 +1017,7 @@ impl Fixture {
         Ok(())
     }
 
-    async fn update_selection(
+    pub(super) async fn update_selection(
         &self,
         project: &str,
         binaries: impl IntoIterator<Item = (BinaryInfo, Option<Sha256>)>,
