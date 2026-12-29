@@ -90,7 +90,7 @@ async fn prepare_local(
                             && !super::journal::has_pin(&store.volume, journal.staged_path())
                                 .await?
                         {
-                            let guard = crate::scc::prepare(store).await?;
+                            let guard = crate::scc::prepare_transfer(store).await?;
                             let saved = super::journal::save_pin(
                                 &store.volume,
                                 journal.staged_path(),
@@ -221,7 +221,7 @@ async fn prepare_view(
         tx.commit().await?;
         return Ok((None, None));
     };
-    let guard = crate::scc::prepare(store).await?;
+    let guard = crate::scc::prepare_transfer(store).await?;
     for (destination, receipt) in group.iter().zip(receipts) {
         let mut files_by_id = HashMap::new();
         for &position in &destination.inputs {
@@ -254,6 +254,7 @@ async fn prepare_view(
                 crate::scc::store_binary(&store.volume, reader, &file.sha256, file.size).await?;
             files.push(crate::importer::candidate::File::new(file, reference));
         }
+        manifest.unchanged.remove(&destination.producer);
         manifest.packages.insert(
             destination.producer.clone(),
             crate::importer::candidate::Package {

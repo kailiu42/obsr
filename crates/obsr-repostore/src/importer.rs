@@ -346,6 +346,7 @@ async fn write_settlement(
             meta,
         )
         .await?;
+        manifest.unchanged.remove(&import.package_name);
         manifest
             .packages
             .insert(import.package_name.clone(), package);

@@ -9,7 +9,7 @@ use obsr_db::build::binaries::{BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin,
 use obsr_db::build::jobs::{
     BuildImport, ImportKey, ImportOwnership, JobLease, PgBuildJobs, PrivateImport,
 };
-use obsr_db::build::meta::{BuildMetaContents, INLINE_META_LIMIT, meta_md5};
+use obsr_db::build::meta::{BuildMeta, BuildMetaContents, INLINE_META_LIMIT, meta_md5};
 use obsr_db::build::scc::ledger::{CompletionStatus, Guard};
 use obsr_db::build::scc::views::{self, ViewKind};
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository as _};
@@ -26,8 +26,9 @@ use time::OffsetDateTime;
 
 use crate::{headers::lower_hex, state::RepostoreState};
 
+use super::attempt_logs;
 use super::extract::{self, InvalidResult, LOG, META};
-use super::journal::{ResultStage, read_prefix, validate_result};
+use super::journal::{ResultStage, read_prefix, retry_log, validate_result};
 
 const OBJECTS: &str = "scc/objects/";
 const VIEWS: &str = "scc/views/";
@@ -38,6 +39,9 @@ const VIEWS: &str = "scc/views/";
 pub(crate) struct Manifest {
     /// Complete replacement result for each package represented in this view.
     pub(crate) packages: BTreeMap<MultibuildName, Package>,
+    /// Last attempts that did not produce a replacement package.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) unchanged: BTreeMap<MultibuildName, Unchanged>,
 }
 
 /// Latest successful files and metadata for one package in a view.
@@ -50,6 +54,47 @@ pub(crate) struct Package {
     pub(crate) metadata: Option<Metadata>,
     /// Successful build log, when available.
     pub(crate) log: Option<ArtifactRef>,
+}
+
+/// The latest attempt of an unchanged package, separate from its success state.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Unchanged {
+    /// Last attempt metadata, including the legacy fake-meta bit.
+    #[serde(with = "LastMetadataWire")]
+    pub(crate) metadata: BuildMeta,
+    /// Complete external metadata text for `OnVolume` contents.
+    pub(crate) external: Option<ArtifactRef>,
+    /// Compatibility logfile made from the retained log and a retry note.
+    log: ArtifactRef,
+    /// Exact uploaded worker log, independent of the compatibility logfile.
+    raw_log: Option<ArtifactRef>,
+}
+
+impl Unchanged {
+    /// Returns every immutable object referenced by the last attempt.
+    pub(crate) fn objects(self) -> impl Iterator<Item = ArtifactRef> {
+        std::iter::once(self.log)
+            .chain(self.external)
+            .chain(self.raw_log)
+    }
+
+    /// Materializes the latest log and exact job identity into a staged package.
+    pub(crate) async fn project_attempt(&self, volume: &Volume, dir: &VolumePath) -> Result<()> {
+        let job = obsr_db::build::jobs::JobAttempt {
+            id: self.metadata.job_id,
+            attempt: self.metadata.job_attempt,
+        };
+        attempt_logs::clear_current(volume, dir).await?;
+        if let Some(raw_log) = &self.raw_log {
+            attempt_logs::link_current(volume, dir, job, &object_path(raw_log)?).await?;
+        }
+        volume
+            .link_replace(&object_path(&self.log)?, &dir.join(LOG)?)
+            .await?;
+        let marker = format!("{}/{}", job.id, job.attempt);
+        super::journal::write(volume, &dir.join(".job")?, marker.as_bytes()).await
+    }
 }
 
 /// Indexed file and its immutable bytes, independent of the public projection.
@@ -184,28 +229,52 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<()> {
             );
         }
         if let Some(meta) = &package.metadata {
-            match (&meta.success.contents, &meta.external) {
-                (BuildMetaContents::Inline(text), None) => {
-                    ensure!(
-                        text.len() <= INLINE_META_LIMIT
-                            && !text.contains('\0')
-                            && meta_md5(text) == meta.success.meta_md5,
-                        "invalid inline SCC success metadata"
-                    );
-                }
-                (BuildMetaContents::OnVolume { size }, Some(reference)) => {
-                    validate_address(OBJECTS, reference)?;
-                    ensure!(
-                        i64::try_from(*size)? == reference.size_bytes,
-                        "SCC success metadata size mismatch"
-                    );
-                }
-                _ => anyhow::bail!("SCC success metadata and its backing object disagree"),
-            }
+            validate_metadata(
+                &meta.success.contents,
+                &meta.success.meta_md5,
+                meta.external.as_ref(),
+            )?;
         }
         if let Some(log) = &package.log {
             validate_address(OBJECTS, log)?;
         }
+    }
+    for attempt in manifest.unchanged.values() {
+        validate_metadata(
+            &attempt.metadata.contents,
+            &attempt.metadata.meta_md5,
+            attempt.external.as_ref(),
+        )?;
+        validate_address(OBJECTS, &attempt.log)?;
+        if let Some(log) = &attempt.raw_log {
+            validate_address(OBJECTS, log)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_metadata(
+    contents: &BuildMetaContents,
+    digest: &Md5,
+    external: Option<&ArtifactRef>,
+) -> Result<()> {
+    match (contents, external) {
+        (BuildMetaContents::Inline(text), None) => {
+            ensure!(
+                text.len() <= INLINE_META_LIMIT
+                    && !text.contains('\0')
+                    && meta_md5(text) == *digest,
+                "invalid inline SCC metadata"
+            );
+        }
+        (BuildMetaContents::OnVolume { size }, Some(reference)) => {
+            validate_address(OBJECTS, reference)?;
+            ensure!(
+                i64::try_from(*size)? == reference.size_bytes,
+                "SCC metadata size mismatch"
+            );
+        }
+        _ => anyhow::bail!("SCC metadata and its backing object disagree"),
     }
     Ok(())
 }
@@ -220,8 +289,10 @@ pub(super) async fn settle(
     ownership: ImportOwnership,
 ) -> Result<()> {
     let prepare_pin = if matches!(ownership, ImportOwnership::Bounded { .. })
-        && import.outcome == BuildOutcome::Succeeded
-    {
+        && matches!(
+            import.outcome,
+            BuildOutcome::Succeeded | BuildOutcome::Unchanged
+        ) {
         Some(crate::scc::prepare(state).await?)
     } else {
         None
@@ -323,67 +394,49 @@ async fn prepare(
     guard: Guard,
     prior: Option<ViewRevision>,
 ) -> Result<Option<(ArtifactRef, Vec<BinaryFile>)>> {
-    if import.outcome == BuildOutcome::Succeeded {
-        let id = state.staging_id.fetch_add(1, Ordering::Relaxed);
-        let _guard = state.staging_lock(id).lock_owned().await;
-        let path = RepoLayout::repository_staging()?.join(&id.to_string())?;
-        let staged = async {
+    match import.outcome {
+        BuildOutcome::Succeeded | BuildOutcome::Unchanged => {}
+        BuildOutcome::Failed => {
+            validate_result(state, tx, import, &extract::flattened(import)?).await?;
+            return Ok(None);
+        }
+        _ => return Err(InvalidResult("unsupported private build outcome").into()),
+    }
+    let volume = &state.volume;
+    let mut manifest = match prior {
+        Some(revision) => revision_manifest(volume, tx, &import.target, revision).await?,
+        None => Manifest::default(),
+    };
+    let id = state.staging_id.fetch_add(1, Ordering::Relaxed);
+    let _guard = state.staging_lock(id).lock_owned().await;
+    let path = RepoLayout::repository_staging()?.join(&id.to_string())?;
+    let staged = async {
+        let files = if import.outcome == BuildOutcome::Succeeded {
             let package = stage_success(state, tx, import, &path).await?;
             let files = package
                 .files
                 .iter()
                 .map(|file| file.binary().clone())
                 .collect();
-            let mut manifest = match prior {
-                Some(revision) => {
-                    revision_manifest(&state.volume, tx, &import.target, revision).await?
-                }
-                None => Manifest::default(),
-            };
+            manifest.unchanged.remove(&import.package_name);
             manifest
                 .packages
                 .insert(import.package_name.clone(), package);
-            Ok::<_, anyhow::Error>((store_view(&state.volume, &manifest).await?, files))
-        }
-        .await;
-        let cleanup = state.volume.remove_tree(&path).await;
-        let result = staged?;
-        cleanup?;
-        return Ok(Some(result));
+            files
+        } else {
+            let attempt = stage_unchanged(state, tx, import, &path, guard, &manifest).await?;
+            manifest
+                .unchanged
+                .insert(import.package_name.clone(), attempt);
+            Vec::new()
+        };
+        Ok::<_, anyhow::Error>((store_view(volume, &manifest).await?, files))
     }
-    let names = extract::flattened(import)?;
-    validate_result(state, tx, import, &names).await?;
-    match import.outcome {
-        BuildOutcome::Failed => Ok(None),
-        BuildOutcome::Unchanged => {
-            for revision in [prior, guard.stable].into_iter().flatten() {
-                let manifest =
-                    revision_manifest(&state.volume, tx, &import.target, revision).await?;
-                if manifest
-                    .packages
-                    .get(&import.package_name)
-                    .is_some_and(|package| package.metadata.is_some())
-                {
-                    return Ok(None);
-                }
-            }
-            // The stable manifest is an overlay. Packages that have not had
-            // a versioned update still use the stable legacy success record.
-            if PgSuccessMeta
-                .get_many(
-                    tx,
-                    &import.target,
-                    std::slice::from_ref(&import.package_name),
-                )
-                .await?
-                .contains_key(&import.package_name)
-            {
-                return Ok(None);
-            }
-            Err(InvalidResult("unchanged private result has no previous successful package").into())
-        }
-        _ => Err(InvalidResult("unsupported private build outcome").into()),
-    }
+    .await;
+    let cleanup = volume.remove_tree(&path).await;
+    let result = staged?;
+    cleanup?;
+    Ok(Some(result))
 }
 
 async fn revision_manifest(
@@ -396,6 +449,96 @@ async fn revision_manifest(
         .await?
         .context("SCC view revision is missing its manifest reference")?;
     load_view(volume, &reference).await
+}
+
+async fn stage_unchanged(
+    state: &RepostoreState,
+    tx: &mut PgTransaction<'_>,
+    import: &mut BuildImport,
+    path: &VolumePath,
+    guard: Guard,
+    manifest: &Manifest,
+) -> Result<Unchanged> {
+    let job_meta = import.meta.take().zip(import.meta_md5.take());
+    let names = extract::flattened(import)?;
+    validate_result(state, tx, import, &names).await?;
+    let target = &import.target;
+    let name = &import.package_name;
+    let volume = &state.volume;
+    let previous = manifest.unchanged.get(name);
+    let log_sources = if let Some(package) = manifest.packages.get(name)
+        && package.metadata.is_some()
+    {
+        [
+            package.log.as_ref().map(object_path).transpose()?,
+            previous
+                .map(|attempt| object_path(&attempt.log))
+                .transpose()?,
+            None,
+        ]
+    } else {
+        // The stable view is itself an overlay; an ordinary successful build
+        // need not have an entry in it.
+        let versioned_success = if let Some(revision) = guard.stable {
+            revision_manifest(volume, tx, target, revision)
+                .await?
+                .packages
+                .get(name)
+                .is_some_and(|package| package.metadata.is_some())
+        } else {
+            false
+        };
+        if !versioned_success
+            && !PgSuccessMeta
+                .get_many(tx, target, std::slice::from_ref(name))
+                .await?
+                .contains_key(name)
+        {
+            return Err(InvalidResult(
+                "unchanged private result has no previous successful package",
+            )
+            .into());
+        }
+        let id = target.repository_id;
+        let arch = &target.arch;
+        [
+            Some(RepoLayout::success_log(id, arch, name)?),
+            previous
+                .map(|attempt| object_path(&attempt.log))
+                .transpose()?,
+            Some(RepoLayout::package_logfile(id, arch, name)?),
+        ]
+    };
+    let stage = ResultStage {
+        path,
+        job: import.job,
+    };
+    let metadata = stage
+        .metadata(
+            volume,
+            import,
+            job_meta,
+            names.get(META).map(|file| file.name.as_str()),
+            0,
+        )
+        .await?;
+    let external = metadata_object(volume, path, &metadata.contents, &metadata.meta_md5).await?;
+    let log_path = path.join(LOG)?;
+    retry_log(volume, log_sources.into_iter().flatten(), &log_path).await?;
+    let log = store_object(volume, &log_path).await?;
+    let raw_log = if let Some(worker_log) = names.get(LOG) {
+        let raw = path.join("attempt-log")?;
+        extract::stage_file(volume, import.job, &worker_log.name, &raw).await?;
+        Some(store_object(volume, &raw).await?)
+    } else {
+        None
+    };
+    Ok(Unchanged {
+        metadata,
+        external,
+        log,
+        raw_log,
+    })
 }
 
 async fn stage_success(
@@ -452,22 +595,7 @@ pub(super) async fn package_from_staging(
     binaries: Vec<BinaryFile>,
     success: SuccessMeta,
 ) -> Result<Package> {
-    let external = match &success.contents {
-        BuildMetaContents::Inline(text) => {
-            if text.contains('\0') || meta_md5(text) != success.meta_md5 {
-                return Err(InvalidResult("invalid inline success metadata").into());
-            }
-            None
-        }
-        BuildMetaContents::OnVolume { size } => {
-            let reference = store_object(volume, &stage.join(META)?).await?;
-            ensure!(
-                reference.size_bytes == i64::try_from(*size)?,
-                "staged success metadata size changed"
-            );
-            Some(reference)
-        }
-    };
+    let external = metadata_object(volume, stage, &success.contents, &success.meta_md5).await?;
     let mut files = Vec::with_capacity(binaries.len());
     for binary in binaries {
         let reader = volume
@@ -482,6 +610,30 @@ pub(super) async fn package_from_staging(
         files,
         metadata: Some(Metadata::new(success, external)),
         log: Some(log),
+    })
+}
+
+async fn metadata_object(
+    volume: &Volume,
+    stage: &VolumePath,
+    contents: &BuildMetaContents,
+    digest: &Md5,
+) -> Result<Option<ArtifactRef>> {
+    Ok(match contents {
+        BuildMetaContents::Inline(text) => {
+            if text.contains('\0') || meta_md5(text) != *digest {
+                return Err(InvalidResult("invalid inline build metadata").into());
+            }
+            None
+        }
+        BuildMetaContents::OnVolume { size } => {
+            let reference = store_object(volume, &stage.join(META)?).await?;
+            ensure!(
+                reference.size_bytes == i64::try_from(*size)?,
+                "staged build metadata size changed"
+            );
+            Some(reference)
+        }
     })
 }
 
@@ -576,6 +728,20 @@ struct MetadataWire {
     contents: BuildMetaContents,
     job_id: JobId,
     job_attempt: Attempt,
+}
+
+/// On-volume identity and location of the latest unchanged build metadata.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "BuildMeta")]
+struct LastMetadataWire {
+    srcmd5: SrcMd5,
+    meta_md5: Md5,
+    is_fake: bool,
+    #[serde(with = "ContentsWire")]
+    contents: BuildMetaContents,
+    job_id: JobId,
+    job_attempt: Attempt,
+    consecutive_failures: u32,
 }
 
 /// Storage encoding for inline text or external metadata length.

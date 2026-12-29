@@ -11,6 +11,32 @@ use obsr_storage_client::scc::FixedInput;
 
 use super::*;
 
+mod freeze;
+mod unchanged;
+
+#[tokio::test]
+async fn restart_reclaims_an_unbound_local_prepare() -> anyhow::Result<()> {
+    let f = Fixture::start().await?;
+    let state = &f.store.state;
+    let pin = crate::scc::prepare(state).await?;
+    let contents = b"candidate staged before process exit";
+    let hash = hex::encode(Sha256::digest(contents));
+    let path = format!("scc/objects/{hash}").parse()?;
+    importer::journal::write(&state.volume, &path, contents).await?;
+    assert_eq!(crate::scc::gc::sweep(state).await?, 0);
+
+    // Disarm normal Drop: the old producer stopped before binding its root.
+    pin.persist();
+    crate::scc::recover_prepares(state).await?;
+    crate::scc::recover_prepares(state).await?;
+    assert_eq!(crate::scc::gc::sweep(state).await?, 1);
+    assert!(matches!(
+        state.volume.open_object(&path).await,
+        Err(obsr_filestore::StoreError::NotFound)
+    ));
+    Ok(())
+}
+
 async fn dispatch(
     tx: &mut sqlx::PgTransaction<'_>,
     f: &Fixture,
@@ -362,17 +388,40 @@ async fn bounded_import_is_private_until_promoted_and_worker_input_stays_fixed()
         .store
         .rebase_scc_candidate(&scheduler, &f.target, independent, stable)
         .await?;
-    f.store
-        .promote_scc(
+    let interrupted = f
+        .store
+        .interrupt_scc_projection(
             &scheduler,
             &f.target,
             Guard {
                 run: rebased,
                 stable,
             },
-            None,
         )
-        .await?;
+        .await
+        .expect_err("second promotion committed before projecting its files");
+    assert_eq!(
+        interrupted.to_string(),
+        "interrupted after committing SCC promotion"
+    );
+    let mut tx = f.db().pool().begin().await?;
+    assert!(
+        ledger::retire_terminal(
+            &mut tx,
+            &f.target,
+            time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+        )
+        .await?
+            > 0
+    );
+    assert!(
+        ledger::read_run(&mut tx, &f.target, rebased.id)
+            .await?
+            .is_none()
+    );
+    tx.commit().await?;
+    importer::recover(&f.store.state).await?;
+    importer::recover(&f.store.state).await?;
     for (member, rpm) in [(&f.package, RPM_2), (&other, RPM_1)] {
         let url = format!("{REPO_URL}/{member}/payload.rpm");
         let response = f.download(&url).await;
@@ -389,19 +438,17 @@ async fn bounded_import_is_private_until_promoted_and_worker_input_stays_fixed()
         .expect_err("obsolete generation");
     assert!(stale.is::<SccError>());
 
-    let mut tx = f.db().pool().begin().await?;
-    ledger::retire_terminal(
-        &mut tx,
-        &f.target,
-        time::OffsetDateTime::now_utc() + time::Duration::hours(1),
-    )
-    .await?;
-    assert!(
-        ledger::read_run(&mut tx, &f.target, expected.run.id)
-            .await?
-            .is_none()
-    );
-    tx.commit().await?;
+    let mut conn = f.db().pool().acquire().await?;
+    let meta = PgBuildMeta
+        .get(&mut conn, &f.target, &other)
+        .await?
+        .context("second promoted metadata")?;
+    assert_eq!(meta.metadata.job_id, second.job.id);
+    let rows = PgBinaries
+        .list_package(&mut conn, &f.target, &Producer::from(other))
+        .await?;
+    assert_eq!(rows[0].file.sha256, file("payload.rpm", RPM_1).sha256);
+    drop(conn);
     let retired = send(
         &f.app,
         Method::GET,

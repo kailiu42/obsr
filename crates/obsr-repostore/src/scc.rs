@@ -1,5 +1,6 @@
 //! Immutable repository inputs for bounded SCC jobs.
 
+mod freeze;
 pub(crate) mod gc;
 pub(crate) mod promotion;
 pub use promotion::{Snapshot, SnapshotPackage};
@@ -32,17 +33,23 @@ use sqlx::PgTransaction;
 use crate::{Repostore, RepostoreHandle, RepostoreState};
 
 pub(crate) struct PrepareGuard {
-    inner: Option<(Db, PreparePinId)>,
+    inner: Option<PreparedPin>,
+}
+
+struct PreparedPin {
+    db: Db,
+    id: PreparePinId,
+    marker: Option<(Volume, VolumePath)>,
 }
 
 impl PrepareGuard {
     pub(crate) fn id(&self) -> PreparePinId {
-        self.inner.as_ref().expect("live prepare guard").1
+        self.inner.as_ref().expect("live prepare guard").id
     }
 
     /// Transfers ownership to a journal that can settle even after a restart.
     pub(crate) fn persist(mut self) -> PreparePinId {
-        self.inner.take().expect("live prepare guard").1
+        self.inner.take().expect("live prepare guard").id
     }
 
     pub(crate) async fn release_in(&self, tx: &mut PgTransaction<'_>) -> Result<()> {
@@ -53,10 +60,18 @@ impl PrepareGuard {
 
 impl Drop for PrepareGuard {
     fn drop(&mut self) {
-        if let Some((db, id)) = self.inner.take() {
+        if let Some(pin) = self.inner.take() {
             tokio::spawn(async move {
-                if let Err(error) = release(&db, id).await {
-                    tracing::warn!(prepare_pin = id.0, %error, "SCC prepare pin release deferred");
+                let result = async {
+                    release(&pin.db, pin.id).await?;
+                    if let Some((volume, marker)) = pin.marker {
+                        volume.remove_file(&marker).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    tracing::warn!(prepare_pin = pin.id.0, %error, "SCC prepare pin release deferred");
                 }
             });
         }
@@ -64,6 +79,18 @@ impl Drop for PrepareGuard {
 }
 
 pub(crate) async fn prepare(state: &RepostoreState) -> Result<PrepareGuard> {
+    prepare_inner(state, Some(state.volume.clone())).await
+}
+
+// A transfer can outlive an individual repostore process. Its own journal,
+// rather than the startup registry of local operations, owns its pin.
+pub(crate) async fn prepare_transfer(state: &RepostoreState) -> Result<PrepareGuard> {
+    prepare_inner(state, None).await
+}
+
+const PREPARE_JOURNAL: &str = "scc/local-prepares";
+
+async fn prepare_inner(state: &RepostoreState, volume: Option<Volume>) -> Result<PrepareGuard> {
     let db = state.db.clone();
     let shard = state.shard.id;
     // The Prepare root globally excludes sweeping until exact roots are bound.
@@ -74,13 +101,48 @@ pub(crate) async fn prepare(state: &RepostoreState) -> Result<PrepareGuard> {
         size_bytes: 0,
     };
     // Own registration through completion if the originating request is canceled.
-    Ok(tokio::spawn(async move {
-        let id = roots::begin_prepare(db.pool(), &pin).await?;
-        Ok::<_, obsr_db::build::scc::SccError>(PrepareGuard {
-            inner: Some((db, id)),
+    tokio::spawn(async move {
+        let (id, marker) = if let Some(volume) = volume {
+            let mut tx = db.pool().begin().await?;
+            let id = roots::register_prepare(&mut tx, &pin).await?;
+            let marker: VolumePath = format!("{PREPARE_JOURNAL}/{}", id.0).parse()?;
+            // If COMMIT is lost, the exclusive volume's next owner can replay
+            // the release. A pre-COMMIT crash leaves only a harmless marker.
+            crate::importer::journal::write(&volume, &marker, b"local-v1").await?;
+            tx.commit().await?;
+            (id, Some((volume, marker)))
+        } else {
+            (roots::begin_prepare(db.pool(), &pin).await?, None)
+        };
+        Ok::<_, anyhow::Error>(PrepareGuard {
+            inner: Some(PreparedPin { db, id, marker }),
         })
     })
-    .await??)
+    .await?
+}
+
+/// Releases pins left by the previous owner of the exclusively opened volume.
+/// Committed operations retain their actual DB roots independently of this pin.
+pub(super) async fn recover_prepares(state: &RepostoreState) -> Result<()> {
+    let dir = PREPARE_JOURNAL.parse()?;
+    let files = match state.volume.list_tree(&dir, usize::MAX).await {
+        Ok(files) => files,
+        Err(StoreError::NotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for file in files {
+        let id: i64 = file.parse().context("invalid SCC prepare journal file")?;
+        ensure!(id > 0, "invalid SCC prepare pin");
+        let marker = dir.join(&file)?;
+        let kind = crate::importer::journal::read_small(&state.volume, &marker).await?;
+        ensure!(
+            kind.as_deref() == Some(b"local-v1"),
+            "invalid SCC prepare journal"
+        );
+        release_prepare(state, PreparePinId(id)).await?;
+        state.volume.remove_file(&marker).await?;
+    }
+    Ok(())
 }
 
 async fn release(db: &Db, id: PreparePinId) -> Result<()> {
@@ -210,6 +272,7 @@ pub(crate) async fn store_binary(
 
 pub(super) fn routes() -> Router<RepostoreHandle> {
     Router::new()
+        .merge(freeze::routes())
         .route(SCC_MANIFEST_PATH, get(serve_manifest))
         .route(SCC_READINESS_PATH, get(readiness))
 }
@@ -302,7 +365,12 @@ fn manifest_unavailable(error: impl std::fmt::Display) -> ApiError {
 /// # Errors
 ///
 /// Returns an error if the manifest is invalid, exceeds its size limit, or cannot be persisted.
+#[cfg(test)]
 pub(crate) async fn store_inputs(volume: &Volume, inputs: &[FixedInput]) -> Result<ArtifactRef> {
+    store_input_bytes(volume, &encode_inputs(inputs)?).await
+}
+
+fn encode_inputs(inputs: &[FixedInput]) -> Result<Vec<u8>> {
     ensure!(
         inputs.iter().all(FixedInput::is_valid),
         "invalid SCC input entry"
@@ -312,7 +380,11 @@ pub(crate) async fn store_inputs(volume: &Volume, inputs: &[FixedInput]) -> Resu
         bytes.len() <= MAX_INPUT_MANIFEST_BYTES,
         "SCC input manifest too large"
     );
-    let digest = hex::encode(Hash::digest(&bytes));
+    Ok(bytes)
+}
+
+async fn store_input_bytes(volume: &Volume, bytes: &[u8]) -> Result<ArtifactRef> {
+    let digest = hex::encode(Hash::digest(bytes));
     let reference = ArtifactRef {
         key: format!("scc/inputs/{digest}"),
         sha256: digest,
@@ -320,7 +392,7 @@ pub(crate) async fn store_inputs(volume: &Volume, inputs: &[FixedInput]) -> Resu
     };
     let path = path("scc/inputs", &reference)?;
     let mut writer = volume.writer().await?;
-    writer.write_chunk(&bytes).await?;
+    writer.write_chunk(bytes).await?;
     let info = writer.info();
     writer.commit_verified_sha256(&path, info.sha256).await?;
     Ok(reference)
@@ -349,7 +421,7 @@ impl PreparedInputs {
 }
 
 impl Repostore {
-    /// Persists a job's exact input manifest under a committed preparation pin.
+    /// Verifies existing immutable dependencies and stores the exact job input manifest.
     ///
     /// Keep the returned value until the dispatch transaction has bound the
     /// manifest. Its pin protects cross-repository objects during assembly.
@@ -358,8 +430,42 @@ impl Repostore {
     ///
     /// Returns an error if the references are invalid or cannot be protected or stored.
     pub async fn prepare_scc_inputs(&self, inputs: &[FixedInput]) -> Result<PreparedInputs> {
+        let bytes = encode_inputs(inputs)?;
         let pin = prepare(&self.state).await?;
-        let reference = store_inputs(&self.state.volume, inputs).await?;
-        Ok(PreparedInputs { reference, pin })
+        for input in inputs {
+            freeze::verify(&self.state, input).await?;
+        }
+        let state = self.state.clone();
+        // The filestore can finish publication after its caller stops waiting.
+        // Retain the pin in the task until publication has settled.
+        tokio::spawn(async move {
+            let reference = store_input_bytes(&state.volume, &bytes).await?;
+            Ok(PreparedInputs { reference, pin })
+        })
+        .await?
+    }
+
+    /// Freezes legacy selections and verifies immutable selections on their source shards.
+    ///
+    /// The exact ordered manifest lives on this (consumer) shard. Keep the
+    /// returned preparation until dispatch binds the manifest in its transaction.
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing, stale or unverifiable selections and fails if the
+    /// inputs or consumption manifest cannot be stored under the pin.
+    pub async fn prepare_scc_selections(
+        &self,
+        selections: Vec<obsr_storage_client::scc::InputSelection>,
+    ) -> Result<PreparedInputs> {
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let pin = prepare(&state).await?;
+            let inputs = freeze::resolve(&state, selections).await?;
+            let bytes = encode_inputs(&inputs)?;
+            let reference = store_input_bytes(&state.volume, &bytes).await?;
+            Ok(PreparedInputs { reference, pin })
+        })
+        .await?
     }
 }

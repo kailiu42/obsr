@@ -71,9 +71,21 @@ pub const TRANSFER_VIEW_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}
 pub const SCC_MANIFEST_PATH: &str = "/v1/scc/{kind}/{sha256}";
 /// Service-only readiness probe for the SCC repository storage contract.
 pub const SCC_READINESS_PATH: &str = "/v1/scc/readiness";
+/// Service-only freeze of an exact public catalog entry on its source shard.
+pub const SCC_FREEZE_INPUT_PATH: &str = "/v1/scc/freeze-input";
+/// Service-only verification of an immutable dependency on its owning shard.
+pub const SCC_VERIFY_INPUT_PATH: &str = "/v1/scc/verify-input";
 
 pub(crate) fn scc_readiness_url(base: &Url) -> Result<Url, RouteError> {
     append(base, ["v1", "scc", "readiness"])
+}
+
+pub(crate) fn scc_freeze_input_url(base: &Url) -> Result<Url, RouteError> {
+    append(base, ["v1", "scc", "freeze-input"])
+}
+
+pub(crate) fn scc_verify_input_url(base: &Url) -> Result<Url, RouteError> {
+    append(base, ["v1", "scc", "verify-input"])
 }
 
 pub(crate) fn scc_manifest_url(base: &Url, kind: &str, digest: &str) -> Result<Url, RouteError> {

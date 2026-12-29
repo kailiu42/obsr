@@ -189,8 +189,10 @@ impl Journal {
         if matches!(archive, Archive::Unchanged) {
             retry_log(
                 volume,
-                &RepoLayout::success_log(id, arch, package)?,
-                &existing.join(LOG)?,
+                [
+                    RepoLayout::success_log(id, arch, package)?,
+                    existing.join(LOG)?,
+                ],
                 &logfile,
             )
             .await?;
@@ -560,9 +562,9 @@ impl Journal {
     }
 }
 
-async fn inherit_success_marker(
+pub(crate) async fn inherit_success_marker(
     volume: &Volume,
-    tx: &mut PgTransaction<'_>,
+    conn: &mut sqlx::PgConnection,
     target: &Target,
     package: &MultibuildName,
     marker: &VolumePath,
@@ -583,7 +585,7 @@ async fn inherit_success_marker(
     // A legacy view's `.job` may already identify a failed import rather than
     // the build that produced the retained files.
     let success = PgSuccessMeta
-        .get_many(tx, target, std::slice::from_ref(package))
+        .get_many(conn, target, std::slice::from_ref(package))
         .await?;
     if let Some(success) = success.get(package) {
         let previous = job_marker(JobAttempt {
@@ -664,27 +666,24 @@ async fn meta_md5_object(reader: ObjectReader) -> Result<Md5> {
     Ok(lower_hex(&digest.finalize()).try_into()?)
 }
 
-async fn retry_log(
+pub(super) async fn retry_log(
     volume: &Volume,
-    archived: &VolumePath,
-    current: &VolumePath,
+    sources: impl IntoIterator<Item = VolumePath>,
     output: &VolumePath,
 ) -> Result<()> {
-    let log = match volume.open_object(archived).await {
-        Err(StoreError::NotFound) => volume.open_object(current).await,
-        log => log,
-    };
     let mut writer = volume.writer().await?;
-    match log {
-        Ok(log) => {
-            let len = log.len();
-            let mut chunks = log.range(0, len).await?;
-            while let Some(chunk) = chunks.try_next().await? {
-                writer.write_bytes(chunk).await?;
-            }
+    for source in sources {
+        let log = match volume.open_object(&source).await {
+            Ok(log) => log,
+            Err(StoreError::NotFound) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let size = log.len();
+        let mut chunks = log.range(0, size).await?;
+        while let Some(chunk) = chunks.try_next().await? {
+            writer.write_bytes(chunk).await?;
         }
-        Err(StoreError::NotFound) => {}
-        Err(error) => return Err(error.into()),
+        break;
     }
     let now = OffsetDateTime::now_utc();
     let note = format!("\nRetried build at {now} returned same result, skipped\n");
