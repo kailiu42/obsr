@@ -5,6 +5,7 @@ pub mod build;
 pub mod collaboration;
 pub(crate) mod commit;
 pub mod person;
+pub mod scc_policy;
 pub mod search;
 pub mod service;
 pub mod source;
