@@ -341,10 +341,22 @@ async fn freeze_upgrade_recovers_only_the_latest_effective_membership() -> TestR
             &["retained:debug", "reopened"][..],
         ),
         (
+            "old-component",
+            policy.effective_revision.0,
+            "running",
+            &[][..],
+        ),
+        (
             "current",
             policy.effective_revision.0,
             "running",
             &["reopened"][..],
+        ),
+        (
+            "newer-generation",
+            policy.effective_revision.0,
+            "stable",
+            &["regrouped:debug"][..],
         ),
     ] {
         sqlx::query(
@@ -373,16 +385,50 @@ async fn freeze_upgrade_recovers_only_the_latest_effective_membership() -> TestR
         .execute(&mut *tx)
         .await?;
     }
+    // A later topology install in a still-live older generation can take a
+    // member once its newer-generation run has published.
+    let (older_generation, held_run): (i64, i64) = sqlx::query_as(
+        "WITH predecessor AS (
+             UPDATE scc_run SET state = 'superseded', revision = 1, finished_at = now()
+             WHERE repository_id = $1 AND arch = $2 AND component = 'old-component'
+             RETURNING repository_id, arch, generation
+         ), successor AS (
+             INSERT INTO scc_run
+                 (repository_id, arch, generation, component, graph_hash,
+                  wave, state, diagnostic, finished_at)
+             SELECT repository_id, arch, generation, 'regrouped', 'changed',
+                 2, 'held', '{\"run\":\"regrouped\"}'::jsonb, now()
+             FROM predecessor
+             RETURNING repository_id, arch, generation, id
+         ), assigned AS (
+             INSERT INTO scc_member (repository_id, arch, generation, run_id, member)
+             SELECT repository_id, arch, generation, id, member FROM successor
+             CROSS JOIN (VALUES ('still-present'), ('regrouped:debug')) AS members(member)
+         )
+         SELECT generation, id FROM successor",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     MIGRATOR.run(pool).await?;
     let mut conn = pool.acquire().await?;
     let frozen = ledger::frozen_members(&mut conn, &target).await?;
-    let [held] = frozen.as_slice() else {
-        panic!("only the latest effective held membership should survive: {frozen:?}");
+    let [regrouped, held, still_present] = frozen.as_slice() else {
+        panic!("only the latest effective held memberships should survive: {frozen:?}");
     };
     assert_eq!(held.member.as_str(), "retained:debug");
     assert_eq!(held.state, RunState::Held);
     assert_eq!(held.diagnostic, Some(json!({"run": "previous"})));
+    assert_eq!(regrouped.member.as_str(), "regrouped:debug");
+    assert_eq!(regrouped.generation.0, older_generation);
+    assert_eq!(regrouped.source_run_id, held_run);
+    assert_eq!(regrouped.wave, 2);
+    assert_eq!(regrouped.state, RunState::Held);
+    assert_eq!(regrouped.diagnostic, Some(json!({"run": "regrouped"})));
+    assert_eq!(still_present.member.as_str(), "still-present");
+    assert_eq!(still_present.source_run_id, held_run);
     drop(conn);
     db.close().await;
     Ok(())

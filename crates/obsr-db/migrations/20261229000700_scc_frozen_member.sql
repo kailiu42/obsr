@@ -1,5 +1,17 @@
 SET LOCAL lock_timeout = '5s';
 
+-- Earlier settlements also marked empty replacements as fileless. Only a
+-- surviving job that proves Unchanged can keep the promotion exemption.
+UPDATE scc_slot s
+SET promotion_no_files = false
+WHERE s.promotion_no_files
+  AND NOT EXISTS (
+      SELECT FROM build_jobs j
+      WHERE (j.id, j.repository_id, j.arch, j.scc_generation, j.package_name)
+          = (s.job_id, s.repository_id, s.arch, s.generation, s.member)
+        AND j.result = 'unchanged'
+  );
+
 -- Current freezes survive normal retention of the originating runs and views.
 CREATE TABLE scc_frozen_member (
     repository_id bigint NOT NULL,
@@ -19,13 +31,14 @@ CREATE INDEX scc_frozen_member_generation_idx ON scc_frozen_member (generation);
 CREATE INDEX scc_frozen_member_held_run_idx ON scc_frozen_member (source_run_id)
     WHERE state = 'held';
 
--- Pick the newest surviving ownership first, even if it no longer freezes the
--- member. Older history must not re-freeze members an external event advanced.
+-- Pick the last surviving member assignment under the target writer lock.
+-- Reconcile can install a new run in an older generation, so generation alone
+-- does not order assignments. Filter out nonfreezing states only afterwards.
 WITH latest AS (
     SELECT DISTINCT ON (repository_id, arch, member)
         repository_id, arch, member, generation, run_id
     FROM scc_member
-    ORDER BY repository_id, arch, member, generation DESC
+    ORDER BY repository_id, arch, member, run_id DESC
 )
 INSERT INTO scc_frozen_member
     (repository_id, arch, member, generation, source_run_id, wave, state, diagnostic)
