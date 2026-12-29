@@ -4178,6 +4178,8 @@ dependencies = [
  "obsr-builder",
  "obsr-model",
  "obsr-osc-core",
+ "obsr-proto",
+ "prost",
  "qrcode",
  "quick-xml",
  "reqwest",

@@ -28,11 +28,16 @@ use obsr_osc_core::testing::{ScriptedServer, ScriptedStep};
 use tempfile::TempDir;
 use tokio::process::Command;
 
-const SPEC: &[u8] = b"Name: pkg\nVersion: 1\nRelease: 1\nSummary: Local build test\nLicense: MIT\n";
+#[path = "fixtures/local_build.rs"]
+mod fixture;
+use fixture::{SPEC, configure_command, setup};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[path = "fixtures/multiformat/local_kvm.rs"]
+#[path = "fixtures/multiformat/local_kvm_cases.rs"]
 mod local_kvm;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "fixtures/multiformat/local_kvm.rs"]
+mod local_kvm_fixture;
 
 #[cfg(all(
     target_os = "linux",
@@ -46,45 +51,8 @@ const LEGACY_KVM_ENV: [&str; 5] = [
     "OBSR_NATIVE_KVM_PUBLIC_KEY",
 ];
 
-fn setup(server: &ScriptedServer) -> Result<TempDir> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path();
-    let api = server.uri();
-    fs::write(
-        path.join("oscrc"),
-        format!(
-            "[general]\napiurl={api}\npackagecachedir=cache\nbuild-root=roots/%(repo)s-%(arch)s\n[{api}]\nallow_http=1\noidc_token_store=file\n"
-        ),
-    )?;
-    let store = path.join(".osc");
-    fs::create_dir_all(store.join("sources"))?;
-    for (name, value) in [
-        ("_project", "P\n".to_owned()),
-        ("_package", "pkg\n".to_owned()),
-        ("_apiurl", format!("{api}\n")),
-        ("_osclib_version", "2.0\n".to_owned()),
-    ] {
-        fs::write(store.join(name), value)?;
-    }
-    fs::write(path.join("pkg.spec"), SPEC)?;
-    Ok(dir)
-}
-
 fn command(dir: &TempDir, args: &[&str]) -> Command {
     configure_command(Command::new(env!("CARGO_BIN_EXE_osc")), dir, args)
-}
-
-fn configure_command(mut command: Command, dir: &TempDir, args: &[&str]) -> Command {
-    command
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", dir.path())
-        .env("OSC_CONFIG", dir.path().join("oscrc"))
-        .env("XDG_STATE_HOME", dir.path().join("state"))
-        .current_dir(dir.path())
-        .args(args)
-        .kill_on_drop(true);
-    command
 }
 
 fn assert_exit(output: &Output, code: i32) {
