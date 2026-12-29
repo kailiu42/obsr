@@ -14,18 +14,34 @@ const packageRule = { kind: "build", state: "disable" } as const;
 async function mockPackageFlags(page: Page) {
   let rules: Schema["BuildRules"] = { flags: [] };
   let version = 1;
+  let baseline = flagBaseline;
+  let checkConflict:
+    "flag_schema_outdated" | "check_writes_disabled" | undefined;
   const writes: { etag: string | undefined; body: Schema["BuildRules"] }[] = [];
   await page.route(`${projectApi}/flag-baseline`, (route) =>
-    route.fulfill({ json: flagBaseline }),
+    route.fulfill({ json: baseline }),
   );
   await page.route(`${packageApi}/flags`, (route) => {
     const request = route.request();
     if (request.method() === "PUT") {
       const headers = request.headers();
       expect(headers["x-csrf-token"]).toBe(authenticated.csrf_token);
+      expect(headers["x-obsr-flags-schema"]).toBe("2");
       const body = request.postDataJSON() as Schema["BuildRules"];
       const etag = headers["if-match"];
       writes.push({ etag, body });
+      if (checkConflict) {
+        return route.fulfill({
+          status: 409,
+          contentType: "application/problem+json",
+          json: {
+            type: "about:blank",
+            status: 409,
+            title: "Save rejected",
+            code: checkConflict,
+          },
+        });
+      }
       if (etag !== `"package-${version}"`) {
         return route.fulfill({
           status: 412,
@@ -48,11 +64,88 @@ async function mockPackageFlags(page: Page) {
   });
   return {
     writes,
+    changeBaseline() {
+      baseline = {
+        ...baseline,
+        version: "baseline-v2",
+        targets: baseline.targets.map((target) => ({
+          ...target,
+          check: {
+            state: "disable",
+            source: "project",
+            repository: target.repository,
+            arch: target.arch,
+          },
+        })),
+      };
+    },
+    rejectCheck(code: NonNullable<typeof checkConflict>) {
+      checkConflict = code;
+    },
     replace(flags: Schema["BuildRule"][]) {
       rules = { flags };
       version++;
     },
   };
+}
+
+test("rechecks a changed project baseline before writing with the unchanged package tag", async ({
+  page,
+}) => {
+  const state = await mockPackageFlags(page);
+  await page.goto(packageFlags);
+  await page.getByRole("button", { name: "Edit flags" }).click();
+  const check = page.getByRole("combobox", {
+    name: "Check for All",
+    exact: true,
+  });
+  const save = page.getByRole("button", { name: "Save flags" });
+  await check.selectOption("enable");
+  state.changeBaseline();
+  await save.click();
+  const confirm = page.getByRole("button", {
+    name: "Confirm updated inherited values",
+  });
+  await expect(confirm).toBeVisible();
+  await expect(save).toBeDisabled();
+  await expect(check).toHaveValue("enable");
+  expect(state.writes).toEqual([]);
+  await confirm.click();
+  await save.click();
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  expect(state.writes).toEqual([
+    {
+      etag: '"package-1"',
+      body: {
+        flags: [
+          { kind: "check", state: "enable", repository: null, arch: null },
+        ],
+      },
+    },
+  ]);
+});
+
+for (const [code, message] of [
+  ["flag_schema_outdated", /older flags schema/],
+  ["check_writes_disabled", /Check changes are not enabled on this server/],
+] as const) {
+  test(`keeps the Check draft on ${code}`, async ({ page }) => {
+    const state = await mockPackageFlags(page);
+    state.rejectCheck(code);
+    await page.goto(packageFlags);
+    await page.getByRole("button", { name: "Edit flags" }).click();
+    const check = page.getByRole("combobox", {
+      name: "Check for All",
+      exact: true,
+    });
+    await check.selectOption("disable");
+    await page.getByRole("button", { name: "Save flags" }).click();
+    await expect(
+      page.getByRole("alert").filter({ hasText: message }),
+    ).toBeVisible();
+    await expect(check).toHaveValue("disable");
+    expect(state.writes).toHaveLength(1);
+  });
 }
 
 function buildTarget(page: Page) {

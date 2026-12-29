@@ -12,6 +12,8 @@ export const keys = {
     ["project", project, "flagBaseline"] as const,
   packageFlags: (project: string, pkg: string) =>
     ["project", project, "package", pkg, "flags"] as const,
+  compositionCheck: (project: string, pkg: string) =>
+    ["project", project, "yocto", "package", pkg, "check"] as const,
   roles: (project: string, pkg?: string) =>
     pkg
       ? (["project", project, "package", pkg, "roles"] as const)

@@ -231,6 +231,8 @@ test("writes only package rules with the package ETag and falls back to the proj
     screen.getByText(/^Project flags changed while you were editing\./),
   ).toBeVisible();
   expect(debug()).toHaveValue("enable");
+  expect(screen.getByRole("button", { name: "Save flags" })).toBeDisabled();
+  expect(writes).toHaveLength(2);
 });
 
 test("can remove a draft override for a target removed by a baseline refresh", async () => {
@@ -277,7 +279,12 @@ test("can remove a draft override for a target removed by a baseline refresh", a
     screen.queryByRole("combobox", { name: removed }),
   ).not.toBeInTheDocument();
   expect(screen.getByRole("combobox", { name: kept })).toHaveValue("disable");
-  await user.click(screen.getByRole("button", { name: "Save flags" }));
+  const save = screen.getByRole("button", { name: "Save flags" });
+  expect(save).toBeDisabled();
+  await user.click(
+    screen.getByRole("button", { name: "Confirm updated inherited values" }),
+  );
+  await user.click(save);
   expect(await screen.findByText("Flags saved")).toBeVisible();
   expect(writes).toEqual([
     {
@@ -291,6 +298,29 @@ test("can remove a draft override for a target removed by a baseline refresh", a
       ],
     },
   ]);
+});
+
+test("shows Check as unavailable and read-only when an older baseline omits it", async () => {
+  server.use(
+    http.get(`${projectPath}/flag-baseline`, () =>
+      HttpResponse.json({
+        ...flagBaseline,
+        targets: flagBaseline.targets.map((target) => ({
+          ...target,
+          check: undefined,
+        })),
+      }),
+    ),
+    http.get(flagsPath, () =>
+      HttpResponse.json({ flags: [] }, { headers: { ETag: '"pkg-v1"' } }),
+    ),
+  );
+  const { user } = open();
+  await user.click(await screen.findByRole("button", { name: "Edit flags" }));
+  const row = within(screen.getByRole("row", { name: /^standard \/ x86_64/ }));
+  expect(row.getByText("Final: Unknown (Unavailable)")).toBeVisible();
+  expect(row.queryByRole("combobox", { name: /^Check for / })).toBeNull();
+  expect(row.getByRole("combobox", { name: /^Build for / })).toBeEnabled();
 });
 
 test.each(["layer", "bitbake"])(

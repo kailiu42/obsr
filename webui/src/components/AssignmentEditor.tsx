@@ -24,6 +24,7 @@ type Props<T> = {
   save: UseMutationResult<AssignmentSnapshot<T>, Error, AssignmentWrite<T>>;
   mayEdit: boolean;
   baselineVersion?: string;
+  refreshBaseline?: () => Promise<string | undefined>;
   refreshPermissions: () => Promise<boolean | undefined>;
   children: (body: T, update?: (change: (body: T) => T) => void) => ReactNode;
 };
@@ -34,6 +35,7 @@ export function AssignmentEditor<T>({
   save,
   mayEdit,
   baselineVersion,
+  refreshBaseline,
   refreshPermissions,
   children,
 }: Props<T>) {
@@ -43,6 +45,8 @@ export function AssignmentEditor<T>({
   >(null);
   const [reloading, setReloading] = useState(false);
   const [reloadFailed, setReloadFailed] = useState(false);
+  const [checkingBaseline, setCheckingBaseline] = useState(false);
+  const [baselineFailed, setBaselineFailed] = useState(false);
   const panel = useRef<HTMLFieldSetElement>(null);
   const editButton = useRef<HTMLButtonElement>(null);
   const reloadButton = useRef<HTMLButtonElement>(null);
@@ -51,17 +55,38 @@ export function AssignmentEditor<T>({
   const wasEditing = useRef(false);
   const reloadFocus = useRef<"edit" | "status" | "retry" | null>(null);
   const editing = draft !== null;
-  const busy = save.isPending || reloading;
-  const status = save.error instanceof ProblemError ? save.error.status : null;
+  const busy = save.isPending || reloading || checkingBaseline;
+  const problem = save.error instanceof ProblemError ? save.error : null;
+  const status = problem?.status;
+  const outdatedSchema =
+    title === "Flags" &&
+    status === 409 &&
+    problem?.code === "flag_schema_outdated";
   const preconditionFailed = status === 412 || status === 428;
   const snapshot = source.data;
-  const mayWrite = mayEdit && !session.isError && Boolean(session.data?.user);
+  const mayWrite =
+    mayEdit &&
+    !session.isError &&
+    Boolean(session.data?.user) &&
+    (title !== "Flags" || Boolean(session.data?.csrf_token));
   const canEdit = mayWrite && !source.error && Boolean(snapshot?.etag);
+  const baselineChanged =
+    draft !== null &&
+    baselineVersion !== undefined &&
+    draft.baselineVersion !== baselineVersion;
   const needsReload =
     preconditionFailed ||
     reloadFailed ||
     Boolean(mayWrite && snapshot && !canEdit);
   const label = title.toLowerCase();
+  const writeAllowed = useRef(false);
+
+  useLayoutEffect(() => {
+    writeAllowed.current = canEdit && !needsReload && !outdatedSchema;
+    return () => {
+      writeAllowed.current = false;
+    };
+  }, [canEdit, needsReload, outdatedSchema]);
 
   useEffect(() => {
     if (editing && !wasEditing.current) panel.current?.focus();
@@ -101,7 +126,29 @@ export function AssignmentEditor<T>({
 
   function cancel() {
     if (!preconditionFailed) save.reset();
+    setBaselineFailed(false);
     setDraft(null);
+  }
+
+  async function submit() {
+    if (!draft || busy || !canEdit || needsReload || outdatedSchema) return;
+    if (refreshBaseline) {
+      setCheckingBaseline(true);
+      const latest = await refreshBaseline().finally(() =>
+        setCheckingBaseline(false),
+      );
+      setBaselineFailed(latest === undefined);
+      if (
+        latest === undefined ||
+        latest !== draft.baselineVersion ||
+        !writeAllowed.current
+      )
+        return;
+    }
+    save.mutate(
+      { body: draft.body, etag: draft.etag },
+      { onSuccess: () => setDraft(null) },
+    );
   }
 
   async function reload() {
@@ -119,6 +166,7 @@ export function AssignmentEditor<T>({
       latestSession.isSuccess
     ) {
       save.reset();
+      setBaselineFailed(false);
       setDraft(null);
       reloadFocus.current =
         editAllowed && latestSession.data.user ? "edit" : "status";
@@ -189,7 +237,13 @@ export function AssignmentEditor<T>({
           tabIndex={-1}
           ref={needsReload || reloading ? undefined : errorSummary}
         >
-          {problemMessage(save.error)}
+          {outdatedSchema
+            ? "This page uses an older flags schema. Refresh the page before editing flags again; refreshing discards this draft."
+            : title === "Flags" &&
+                status === 409 &&
+                problem?.code === "check_writes_disabled"
+              ? "Check changes are not enabled on this server. No flags were saved."
+              : problemMessage(save.error)}
         </div>
       )}
       <div className="core-toolbar">
@@ -209,33 +263,57 @@ export function AssignmentEditor<T>({
                   ? `Editing ${label}`
                   : null}
         </span>
-        {!editing && canEdit && !needsReload && !busy && (
-          <Button
-            type="button"
-            ref={editButton}
-            onClick={() => {
-              if (!snapshot.etag) return;
-              save.reset();
-              setDraft({
-                body: snapshot.body,
-                etag: snapshot.etag,
-                baselineVersion,
-              });
-            }}
-          >
-            Edit {label}
-          </Button>
-        )}
+        {!editing &&
+          canEdit &&
+          !needsReload &&
+          !busy &&
+          (!refreshBaseline || baselineVersion !== undefined) && (
+            <Button
+              type="button"
+              ref={editButton}
+              onClick={() => {
+                if (!snapshot.etag) return;
+                save.reset();
+                setDraft({
+                  body: snapshot.body,
+                  etag: snapshot.etag,
+                  baselineVersion,
+                });
+              }}
+            >
+              Edit {label}
+            </Button>
+          )}
       </div>
       {draft ? (
         <>
-          {baselineVersion !== undefined &&
-            draft.baselineVersion !== baselineVersion && (
+          {baselineChanged && (
+            <div className="tw:space-y-2">
               <p role="status" className="tw:m-0 tw:text-sm">
                 Project flags changed while you were editing. Review the updated
                 inherited values before saving.
               </p>
-            )}
+              {refreshBaseline && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => {
+                    setDraft({ ...draft, baselineVersion });
+                    panel.current?.focus();
+                  }}
+                >
+                  Confirm updated inherited values
+                </Button>
+              )}
+            </div>
+          )}
+          {baselineFailed && (
+            <p role="alert" className="tw:m-0 tw:text-sm">
+              Could not verify current project flags. Retry after the project
+              flags have reloaded; your edits are kept.
+            </p>
+          )}
           <fieldset
             className="tw:m-0 tw:grid tw:min-w-0 tw:gap-4 tw:border-0 tw:p-0 tw:focus-visible:outline-2 tw:focus-visible:outline-offset-4 tw:focus-visible:outline-focus"
             disabled={!mayWrite || busy}
@@ -254,13 +332,17 @@ export function AssignmentEditor<T>({
             {mayWrite && (
               <Button
                 type="button"
-                disabled={!canEdit || busy || needsReload}
-                onClick={() =>
-                  save.mutate(
-                    { body: draft.body, etag: draft.etag },
-                    { onSuccess: () => setDraft(null) },
+                disabled={
+                  !canEdit ||
+                  busy ||
+                  needsReload ||
+                  outdatedSchema ||
+                  Boolean(
+                    refreshBaseline &&
+                    (baselineChanged || baselineVersion === undefined),
                   )
                 }
+                onClick={() => void submit()}
               >
                 {save.isPending ? "Saving…" : `Save ${label}`}
               </Button>

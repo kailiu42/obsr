@@ -1,4 +1,4 @@
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
@@ -6,6 +6,7 @@ import { ProblemError } from "../../api/problem";
 import { problemMessage } from "../../api/problemMessage";
 import { useReplaceRepositories } from "../../api/queries/create";
 import { projectOptions } from "../../api/queries/projects";
+import { yoctoRoleOptions } from "../../api/queries/yocto";
 import { useSession } from "../../auth";
 import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
@@ -70,6 +71,7 @@ function RepositoryPaths({
 
 function ProjectRepositories({ project }: { project: string }) {
   const source = useSuspenseQuery(projectOptions(project));
+  const role = useQuery(yoctoRoleOptions(project));
   const { repositories, permissions, meta_etag: etag } = source.data;
   const { items, pagination } = useClientPagination(repositories);
   const session = useSession();
@@ -292,6 +294,7 @@ function ProjectRepositories({ project }: { project: string }) {
       <FlagMatrix
         project={project}
         repositories={repositories}
+        showCheck={role.isSuccess && role.data.role !== "layer"}
         mayEdit={!source.isRefetchError && permissions.edit_meta}
         refreshPermissions={async () => {
           const latest = await source.refetch();

@@ -17,6 +17,7 @@ export function PackageFlagsPage() {
       project={project}
       packageName={packageName}
       repositories={parent.repositories}
+      showCheck
       mayEdit={!source.isRefetchError && source.data.permissions.edit_meta}
       refreshPermissions={async () => {
         const latest = await source.refetch();

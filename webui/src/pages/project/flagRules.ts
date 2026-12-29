@@ -4,6 +4,8 @@ import type { PackageFlags, ProjectFlags } from "../../api/queries/assignments";
 type BuildRule = Schema["BuildRule"];
 type FlagKind = BuildRule["kind"];
 export type FlagChoice = BuildRule["state"] | "inherit";
+type Scope = Partial<Pick<BuildRule, "repository" | "arch">>;
+type Target = Pick<Schema["ProjectFlagTarget"], "repository" | "arch">;
 type FlagSettings = PackageFlags &
   Partial<Pick<ProjectFlags, "maintenanceRelease" | "targets">>;
 
@@ -26,8 +28,9 @@ type PackageFlagSource = Omit<FlagSource, "level"> & {
 };
 
 function indexRules(
-  flags: PackageFlags["flags"],
+  flags: readonly BuildRule[],
   level: "package" | "project",
+  only?: FlagKind,
 ) {
   const states = new Map<
     string,
@@ -35,6 +38,7 @@ function indexRules(
   >();
   let buildScopes = 0;
   for (const { kind, repository, arch, state } of flags) {
+    if (only !== undefined && kind !== only) continue;
     const key = scopeKey(kind, repository, arch);
     if (kind === "build" && !states.has(key)) buildScopes++;
     // The scheduler gives disable precedence for rules with identical scope.
@@ -59,12 +63,111 @@ function indexRules(
       ? (at(kind, repository) ?? at(kind, null, arch))
       : undefined) ??
     (repository !== null || arch !== null ? at(kind) : undefined);
-  return { at, wider, buildScopes };
+  return { at, wider, buildScopes, atKey: (key: string) => states.get(key) };
 }
 
 const defaultSource: FlagSource = { level: "default" };
 
-export function flagCells(settings: ProjectFlags) {
+function targetBaseline(targets: readonly Schema["ProjectFlagTarget"][]) {
+  const baseline = new Map<string, Schema["ProjectFlagTarget"]>();
+  for (const target of targets) {
+    baseline.set(JSON.stringify([target.repository, target.arch]), target);
+  }
+  return baseline;
+}
+
+function baselineValue(flag?: Schema["InheritedFlag"]) {
+  const source: PackageFlagSource =
+    flag?.source === "project"
+      ? {
+          level: flag.source,
+          repository: flag.repository,
+          arch: flag.arch,
+        }
+      : { level: flag?.source ?? "unavailable" };
+  return { state: flag?.state ?? null, source };
+}
+
+export function checkCells(
+  flags: readonly BuildRule[],
+  level: "project" | "package",
+  columns: readonly Target[],
+  inheritedTargets: readonly Schema["ProjectFlagTarget"][],
+) {
+  const rules = indexRules(flags, level, "check");
+  const baseline =
+    level === "package" ? targetBaseline(inheritedTargets) : undefined;
+  const scopes = new Map<string, Target[]>();
+  for (const target of columns) {
+    const { repository, arch } = target;
+    for (const key of [
+      scopeKey("check", repository, arch),
+      scopeKey("check", repository),
+      scopeKey("check", null, arch),
+      scopeKey("check"),
+    ]) {
+      const list = scopes.get(key);
+      if (list) list.push(target);
+      else scopes.set(key, [target]);
+    }
+  }
+  return ({ repository, arch }: Scope) => {
+    const key = scopeKey("check", repository, arch);
+    const direct = rules.at("check", repository, arch);
+    const matched = scopes.get(key) ?? [];
+    function resolve(target: Target, omit?: string) {
+      const { repository, arch } = target;
+      const at = (repo?: string | null, architecture?: string | null) => {
+        const key = scopeKey("check", repo, architecture);
+        return key === omit ? undefined : rules.atKey(key);
+      };
+      return (
+        at(repository, arch) ??
+        at(repository) ??
+        at(null, arch) ??
+        at() ??
+        (level === "project"
+          ? { state: "enable" as const, source: defaultSource }
+          : baselineValue(
+              baseline?.get(JSON.stringify([repository, arch]))?.check,
+            ))
+      );
+    }
+    function summarize(omit?: string) {
+      const first = matched[0];
+      if (!first) return null;
+      const { state, source } = resolve(first, omit);
+      let stateVaries = false;
+      let sourceVaries = false;
+      for (const target of matched) {
+        if (target === first) continue;
+        const value = resolve(target, omit);
+        stateVaries ||= value.state !== state;
+        sourceVaries ||=
+          value.source.level !== source.level ||
+          value.source.repository !== source.repository ||
+          value.source.arch !== source.arch;
+        if (stateVaries && sourceVaries) break;
+      }
+      return {
+        state: stateVaries ? ("varies" as const) : state,
+        source: sourceVaries ? ("varies" as const) : source,
+      };
+    }
+    const effective = summarize();
+    return {
+      direct: direct?.state ?? ("inherit" as const),
+      directSource: direct?.source,
+      effective,
+      afterRemoval: direct ? summarize(key) : effective,
+    };
+  };
+}
+
+export function flagCells(settings: {
+  flags: readonly BuildRule[];
+  maintenanceRelease: boolean;
+}) {
   const current = indexRules(settings.flags, "project");
   return (kind: FlagKind, repository: string | null, arch: string | null) => {
     const direct = current.at(kind, repository, arch);
@@ -87,14 +190,11 @@ export function flagCells(settings: ProjectFlags) {
 }
 
 export function packageFlagCells(
-  flags: PackageFlags["flags"],
+  flags: readonly BuildRule[],
   targets: readonly Schema["ProjectFlagTarget"][],
 ) {
   const current = indexRules(flags, "package");
-  const baseline = new Map<string, Schema["ProjectFlagTarget"]>();
-  for (const target of targets) {
-    baseline.set(JSON.stringify([target.repository, target.arch]), target);
-  }
+  const baseline = targetBaseline(targets);
   return (kind: FlagKind, repository: string | null, arch: string | null) => {
     const direct = current.at(kind, repository, arch);
     const wider = current.wider(kind, repository, arch);
@@ -104,16 +204,8 @@ export function packageFlagCells(
       !wider && repository !== null && arch !== null
         ? baseline.get(JSON.stringify([repository, arch]))?.[kind]
         : undefined;
-    const inherited = wider?.state ?? project?.state ?? null;
-    const inheritedSource: PackageFlagSource =
-      wider?.source ??
-      (project?.source === "project"
-        ? {
-            level: project.source,
-            repository: project.repository,
-            arch: project.arch,
-          }
-        : { level: project?.source ?? "unavailable" });
+    const fallback = wider ?? baselineValue(project);
+    const { state: inherited, source: inheritedSource } = fallback;
     return {
       direct: direct?.state ?? ("inherit" as const),
       inherited,
