@@ -8,6 +8,7 @@ use obsr_db::sign::SignTaskState;
 use obsr_db::source::scm::ScmState;
 use obsr_db::testing::TestDb;
 use obsr_db::transitions::StateMachine;
+use obsr_model::scc::RunState;
 use obsr_model::types::TransferState;
 use sqlx::PgPool;
 
@@ -25,6 +26,7 @@ async fn state_sets_match_the_live_postgres_check_constraints() {
     check_states::<PublishState>(pool).await;
     check_states::<TransferState>(pool).await;
     check_states::<ScmState>(pool).await;
+    check_states::<RunState>(pool).await;
     db.close().await;
 }
 

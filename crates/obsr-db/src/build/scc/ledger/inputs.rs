@@ -1,0 +1,217 @@
+use obsr_model::{
+    scc::{ArtifactRef, ViewRevision},
+    types::{JobId, MultibuildName},
+};
+use sqlx::{PgConnection, PgTransaction, types::Json};
+
+use super::{Guard, guarded_run};
+use crate::build::{
+    SchedulerEpoch, Target,
+    jobs::JobLease,
+    lock_repository_writer,
+    scc::{
+        SccError, lock_target,
+        views::{self, PinKind, ViewPinId},
+    },
+};
+
+/// Exact input snapshot and any view pinned for a live job's retrieval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobInputs {
+    /// Exact consumption snapshot.
+    pub actual: ArtifactRef,
+    /// Revision of this target's view and durable pin for the reader to release.
+    pub input_view: Option<(ViewRevision, ViewPinId)>,
+}
+
+/// Resolves private inputs from a live assignment, not a caller-chosen view or generation.
+///
+/// The caller must still authorize the existing worker session and requested artifact.
+/// Commit the transaction before reading the returned view, then release its reader pin.
+///
+/// # Errors
+///
+/// Returns stale for a superseded or expired bounded assignment, or a database error.
+/// A normal job with no bounded slot returns `None`.
+pub async fn inputs_for_lease(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    lease: JobLease,
+) -> Result<Option<JobInputs>, SccError> {
+    lock_repository_writer(tx, target).await?;
+    let id = lease.job.id.get();
+    let attempt = i32::try_from(lease.job.attempt.get()).map_err(|_| SccError::InvalidInput)?;
+    let lease_id = i64::try_from(lease.lease_id.get()).map_err(|_| SccError::InvalidInput)?;
+    let bounded: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM scc_slot WHERE job_id = $1)")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if !bounded {
+        return Ok(None);
+    }
+    let (Json(actual), input): (Json<ArtifactRef>, Option<i64>) = sqlx::query_as(
+        "SELECT i.actual_ref, s.input_view FROM scc_slot s
+         JOIN scc_member m USING (repository_id, arch, generation, member)
+         JOIN scc_run r ON r.id = m.run_id
+         JOIN scc_generation g ON g.id = s.generation
+         JOIN repositories repo ON repo.id = s.repository_id
+         JOIN projects p ON p.id = repo.project_id AND p.deleted_at IS NULL
+         LEFT JOIN scc_project_policy policy ON policy.project_id = p.id
+         JOIN build_jobs j ON j.id = s.job_id
+         JOIN scc_job_input i ON i.job_id = j.id
+         WHERE j.id = $1 AND j.attempt = $2 AND j.lease_id = $3
+         AND s.repository_id = $4 AND s.arch = $5 AND r.state = 'running'
+         AND coalesce(policy.effective_revision, 0) = g.effective_policy_revision
+         AND j.cancel_mode IS NULL AND j.lease_expires_at > clock_timestamp()
+         FOR SHARE OF j",
+    )
+    .bind(id)
+    .bind(attempt)
+    .bind(lease_id)
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(SccError::Stale)?;
+    let input_view = if let Some(revision) = input.map(ViewRevision) {
+        let pin = views::pin_view(tx, target, revision, PinKind::Reader)
+            .await?
+            .ok_or(SccError::Stale)?;
+        Some((revision, pin))
+    } else {
+        None
+    };
+    Ok(Some(JobInputs { actual, input_view }))
+}
+
+/// Pins the exact input snapshot of an existing job, including unbudgeted jobs.
+///
+/// Repeat writes with identical references are idempotent. A comparison result
+/// must never replace the actual input snapshot.
+///
+/// # Errors
+///
+/// Rejects conflicting snapshots, invalid artifact envelopes and database errors.
+pub async fn record_actual_inputs(
+    tx: &mut PgTransaction<'_>,
+    job: JobId,
+    actual: &ArtifactRef,
+) -> Result<(), SccError> {
+    if !actual.is_valid() {
+        return Err(SccError::InvalidInput);
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO scc_job_input (job_id, actual_ref) VALUES ($1, $2)
+         ON CONFLICT (job_id) DO NOTHING",
+    )
+    .bind(job.get())
+    .bind(Json(actual))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if inserted == 0 && actual_inputs(tx, job).await?.as_ref() != Some(actual) {
+        return Err(SccError::Conflict);
+    }
+    Ok(())
+}
+
+/// Reads the original input snapshot for one job.
+///
+/// # Errors
+///
+/// Returns a database or decoding error.
+pub async fn actual_inputs(
+    connection: &mut PgConnection,
+    job: JobId,
+) -> Result<Option<ArtifactRef>, SccError> {
+    Ok(sqlx::query_scalar::<_, Json<ArtifactRef>>(
+        "SELECT actual_ref FROM scc_job_input WHERE job_id = $1",
+    )
+    .bind(job.get())
+    .fetch_optional(connection)
+    .await?
+    .map(|reference| reference.0))
+}
+
+/// Identifies an exact suppressed comparison relative to real consumption.
+#[derive(Debug, Clone, Copy)]
+pub struct Suppression<'a> {
+    /// Member that consumed the baseline.
+    pub member: &'a MultibuildName,
+    /// Exact previous consumer job.
+    pub baseline: JobId,
+    /// Identity of the proposed input vector and algorithm version.
+    pub key: &'a str,
+    /// Immutable record of the precise suppressed differences.
+    pub differences: &'a ArtifactRef,
+}
+
+/// Looks up an exact previously suppressed comparison.
+///
+/// # Errors
+///
+/// Returns a database or decoding error.
+pub async fn suppressed(
+    connection: &mut PgConnection,
+    target: &Target,
+    guard: Guard,
+    comparison: Suppression<'_>,
+) -> Result<Option<ArtifactRef>, SccError> {
+    Ok(sqlx::query_scalar::<_, Json<ArtifactRef>>(
+        "SELECT differences_ref FROM scc_suppression WHERE repository_id = $1 AND arch = $2
+         AND generation = $3 AND member = $4 AND baseline_job_id = $5 AND comparison_key = $6",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(guard.run.generation.0)
+    .bind(comparison.member.as_str())
+    .bind(comparison.baseline.get())
+    .bind(comparison.key)
+    .fetch_optional(connection)
+    .await?
+    .map(|reference| reference.0))
+}
+
+/// Persists the comparison separately from the baseline job's real inputs.
+///
+/// # Errors
+///
+/// Rejects stale solver decisions, invalid or conflicting differences, and database errors.
+pub async fn record_suppression(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    guard: Guard,
+    comparison: Suppression<'_>,
+) -> Result<(), SccError> {
+    lock_target(tx, epoch, target).await?;
+    let run = guarded_run(tx, target, guard).await?;
+    if comparison.key.is_empty() || !comparison.differences.is_valid() {
+        return Err(SccError::InvalidInput);
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO scc_suppression
+         (repository_id, arch, generation, member, baseline_job_id, comparison_key, differences_ref)
+         SELECT j.repository_id, j.arch, $3, j.package_name, j.id, $6, $7
+         FROM build_jobs j WHERE j.repository_id = $1 AND j.arch = $2
+           AND j.package_name = $4 AND j.id = $5
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(run.version.generation.0)
+    .bind(comparison.member.as_str())
+    .bind(comparison.baseline.get())
+    .bind(comparison.key)
+    .bind(Json(comparison.differences))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if inserted == 0
+        && suppressed(tx, target, guard, comparison).await?.as_ref() != Some(comparison.differences)
+    {
+        return Err(SccError::Conflict);
+    }
+    Ok(())
+}
