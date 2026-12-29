@@ -121,13 +121,6 @@ function createStore(identity: string | undefined) {
           : [...names, project],
       );
     },
-    removeFavorite(project: string) {
-      update("favorites", project, (names) =>
-        names.includes(project)
-          ? names.filter((name) => name !== project)
-          : names,
-      );
-    },
     recordVisit(project: string) {
       update("recent", project, (names) =>
         names[0] === project
@@ -143,7 +136,7 @@ function createStore(identity: string | undefined) {
 
 type Store = ReturnType<typeof createStore>;
 type Shortcuts = Lists &
-  Pick<Store, "identity" | "toggleFavorite" | "removeFavorite" | "recordVisit">;
+  Pick<Store, "identity" | "toggleFavorite" | "recordVisit">;
 const ProjectShortcuts = createContext<Shortcuts | null>(null);
 const unresolved = createStore(undefined);
 const serverSnapshot = () => empty;
@@ -174,7 +167,6 @@ export function ProjectShortcutsProvider({
       ...lists,
       identity,
       toggleFavorite: store.toggleFavorite,
-      removeFavorite: store.removeFavorite,
       recordVisit: store.recordVisit,
     }),
     [lists, identity, store],

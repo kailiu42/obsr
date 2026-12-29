@@ -120,7 +120,7 @@ test("applies current storage events without echoing and uses writes that have n
   expect(writes).not.toHaveBeenCalled();
 
   storage.setItem(favoritesKey, '["Remote","Newer"]');
-  act(() => result.current.removeFavorite("Remote"));
+  act(() => result.current.toggleFavorite("Remote"));
   expect(result.current.favorites).toEqual(["Newer"]);
   expect(storage.getItem(favoritesKey)).toBe('["Newer"]');
 

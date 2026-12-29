@@ -9,7 +9,7 @@ import {
   configuration,
 } from "./support/adminFixtures";
 import { checkA11y, mockProjects } from "./support/mockApi";
-import { computedColors, pinTheme } from "./support/visual";
+import { computedColors, pinTheme, visualCases } from "./support/visual";
 
 declare global {
   interface Window {
@@ -343,14 +343,16 @@ test("shares favorites and recent projects between the project page and mobile q
   await open.click();
   await expect(favorites.getByRole("link", { name: "Factory" })).toBeVisible();
   await expect(recent.getByRole("link", { name: "Factory" })).toBeVisible();
-  await favorites
-    .getByRole("button", { name: "Remove Factory from favorites" })
-    .click();
-  await expect(favorites.getByRole("link", { name: "Factory" })).toHaveCount(0);
-  await expect(page).toHaveURL("/project/show/Factory");
   await checkA11y(page);
   await page.keyboard.press("Escape");
+  await expect(favorites).toBeHidden();
+  await toggle.click();
   await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await open.click();
+  await expect(favorites.getByRole("link", { name: "Factory" })).toHaveCount(0);
+  await expect(recent.getByRole("link", { name: "Factory" })).toBeVisible();
+  await expect(page).toHaveURL("/project/show/Factory");
+  await page.keyboard.press("Escape");
 
   await page.getByRole("button", { name: "Menu", exact: true }).click();
   await page
@@ -367,6 +369,81 @@ test("shares favorites and recent projects between the project page and mobile q
   await recent.getByRole("link", { name: "Factory" }).click();
   await expect(page).toHaveURL("/project/show/Factory");
 });
+
+for (const visual of visualCases) {
+  test(`keeps project shortcuts readable in ${visual.name}`, async ({
+    page,
+  }, info) => {
+    const long =
+      "home:build-team:continuous-integration:staging:rolling-release";
+    await page.setViewportSize(visual.options.viewport);
+    await pinTheme(page, visual.theme);
+    await page.addInitScript((name) => {
+      for (const list of ["favorites", "recent"]) {
+        localStorage.setItem(
+          `obsr:project-shortcuts:anonymous:${list}`,
+          JSON.stringify(["Factory", name]),
+        );
+      }
+    }, long);
+    await page.goto("/project/show/Factory");
+    const mobile = visual.options.viewport.width < 1200;
+    if (mobile) {
+      await page
+        .getByRole("button", { name: "Quick Access", exact: true })
+        .click();
+    }
+    const panel = mobile
+      ? page.getByRole("navigation", { name: "Quick Access", exact: true })
+      : page.getByRole("complementary");
+    for (const section of ["Favorites", "Recent"]) {
+      const group = panel.getByRole("region", { name: section });
+      const full = group.getByRole("link", { name: long, exact: true });
+      const short = group.getByRole("link", { name: "Factory", exact: true });
+      await expect(short).toHaveAttribute("aria-current", "page");
+      await expect(group.getByRole("listitem").getByRole("button")).toHaveCount(
+        0,
+      );
+      const label = full.getByText(long, { exact: true });
+      await expect(label).toHaveCSS("white-space", "nowrap");
+      await expect(label).toHaveCSS("text-overflow", "ellipsis");
+      expect(await label.evaluate((el) => el.scrollWidth)).toBeGreaterThan(
+        await label.evaluate((el) => el.clientWidth),
+      );
+      expect((await full.boundingBox())?.height).toBe(
+        (await short.boundingBox())?.height,
+      );
+      if (section === "Favorites") await full.hover();
+      else {
+        await short.focus();
+        await page.keyboard.press("Tab");
+        await expect(full).toBeFocused();
+      }
+      const tooltip = page.getByRole("tooltip");
+      await expect(tooltip).toBeVisible();
+      await expect(tooltip).toHaveText(long);
+      if (section === "Favorites") await group.getByRole("heading").hover();
+      else await page.keyboard.press("Escape");
+      await expect(tooltip).toBeHidden();
+    }
+    if (
+      mobile &&
+      !(await panel.getByRole("region", { name: "Recent" }).isVisible())
+    ) {
+      await page
+        .getByRole("button", { name: "Quick Access", exact: true })
+        .click();
+    }
+    expect(await panel.evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(
+      await panel.evaluate((el) => el.clientWidth),
+    );
+    await checkA11y(page);
+    await info.attach(`quick-access-${visual.name}`, {
+      body: await panel.screenshot({ animations: "disabled" }),
+      contentType: "image/png",
+    });
+  });
+}
 
 test("keeps account actions on one line and long names inside the viewport", async ({
   page,
