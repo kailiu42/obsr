@@ -58,7 +58,11 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
         worker_id: worker.id.clone(),
         pool: worker.pool.clone(),
         hostarch: worker.hostarch.clone(),
-        buildarch: build_arches(&worker.hostarch, cpu.nativeonly)?,
+        buildarch: if config.native_only() {
+            vec![worker.hostarch.clone()]
+        } else {
+            build_arches(&worker.hostarch, cpu.nativeonly)?
+        },
         hardware: Some(Hardware {
             cpu_flags: cpu.flags.into_iter().map(str::to_owned).collect(),
             processors: cpu.processors,
