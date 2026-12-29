@@ -4,15 +4,49 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use roxmltree::Document;
 use tokio::process::Command;
 
 use super::Run;
 
-const PROJECT: &str = "obsr-e2e:hello";
-const PACKAGE: &str = "obsr-e2e-hello";
+pub(super) const PROJECT: &str = "obsr-e2e:hello";
+pub(super) const PACKAGE: &str = "obsr-e2e-hello";
+const SPEC: &str = "obsr-e2e-hello.spec";
+pub(super) const FILES: [&str; 2] = [SPEC, "hello.sh"];
+const INITIAL_COMMENT: &str = "Add hello package";
+const UPDATE_COMMENT: &str = "Update hello to 2.0";
+const TARGET: [&str; 2] = ["standard", "x86_64"];
+
+fn entries(text: &str, expected: &[&str]) -> Result<()> {
+    let doc = Document::parse(text)?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("directory"),
+        "expected a source directory"
+    );
+    let found = root
+        .children()
+        .filter(|node| node.has_tag_name("entry"))
+        .filter_map(|node| node.attribute("name"));
+    ensure!(
+        expected
+            .iter()
+            .all(|&name| found.clone().any(|entry| name == entry)),
+        "source directory is missing expected entries: {expected:?}"
+    );
+    Ok(())
+}
+
+fn updated_spec(spec: &str) -> Result<String> {
+    ensure!(
+        spec.contains("Version:        1.0"),
+        "fixture has unexpected version"
+    );
+    Ok(spec.replace("Version:        1.0", "Version:        2.0"))
+}
 
 impl Run {
-    pub(super) fn write_configs(&self) -> Result<()> {
+    pub(super) fn write_osc_config(&self) -> Result<()> {
         let ca = self
             .ca
             .as_ref()
@@ -22,24 +56,14 @@ impl Run {
             "[general]\napiurl = {api}\n[{api}]\noidc_client_id = obsr-ci\n{ca}",
             api = self.api
         );
-        // Python osc requires a credential manager even for Bearer-only
-        // requests. Defer password acquisition; never store a Basic password.
-        let python = format!(
-            "[general]\napiurl = {api}\nuse_keyring = 0\n[{api}]\nuser = obsr-e2e\ncredentials_mgr_class = osc.credentials.TransientCredentialsManager\nhttp_headers =\n    Authorization: Bearer {token}\n{ca}",
-            api = self.api,
-            token = self.token,
-        );
-        for (name, content) in [("obsr.oscrc", rust), ("python.oscrc", python)] {
-            let path = self.private.join(name);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)
-                .with_context(|| format!("creating {}", path.display()))?;
-            file.write_all(content.as_bytes())?;
-        }
+        let path = self.private.join("obsr.oscrc");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        file.write_all(rust.as_bytes())?;
         Ok(())
     }
 
@@ -52,23 +76,8 @@ impl Run {
         cmd
     }
 
-    pub(super) fn python_command(&self) -> Command {
-        let mut cmd = Command::new(&self.python_osc);
-        cmd.arg("--config").arg(self.private.join("python.oscrc"));
-        cmd
-    }
-
     pub(super) async fn osc_args(&self, args: &[&str], cwd: Option<&Path>) -> Result<String> {
         let mut cmd = self.osc_command();
-        cmd.args(args);
-        if let Some(cwd) = cwd {
-            cmd.current_dir(cwd);
-        }
-        self.exec(&mut cmd).await
-    }
-
-    pub(super) async fn python_args(&self, args: &[&str], cwd: Option<&Path>) -> Result<String> {
-        let mut cmd = self.python_command();
         cmd.args(args);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
@@ -121,37 +130,25 @@ impl Run {
     pub(super) async fn checkout_commit(&self) -> Result<()> {
         self.osc_args(&["co", PROJECT, PACKAGE], None).await?;
         let wc = self.private.join(PROJECT).join(PACKAGE);
-        for name in ["obsr-e2e-hello.spec", "hello.sh"] {
+        for name in FILES {
             fs::copy(
                 self.root.join("e2e/fixtures/hello").join(name),
                 wc.join(name),
             )?;
         }
-        self.osc_args(&["add", "obsr-e2e-hello.spec", "hello.sh"], Some(&wc))
-            .await?;
+        self.osc_args(&["add", SPEC, "hello.sh"], Some(&wc)).await?;
         let status = self.osc_args(&["status"], Some(&wc)).await?;
         ensure!(
-            status.contains("obsr-e2e-hello.spec") && status.contains("hello.sh"),
+            FILES.iter().all(|name| status.contains(name)),
             "status does not show added sources"
         );
         let diff = self.osc_args(&["diff"], Some(&wc)).await?;
-        ensure!(
-            diff.contains("obsr-e2e-hello.spec"),
-            "diff does not show the spec"
-        );
-        self.osc_args(&["ci", "-m", "Add hello package"], Some(&wc))
+        ensure!(diff.contains(SPEC), "diff does not show the spec");
+        self.osc_args(&["ci", "-m", INITIAL_COMMENT], Some(&wc))
             .await?;
-        let spec_path = wc.join("obsr-e2e-hello.spec");
-        let spec = fs::read_to_string(&spec_path)?;
-        ensure!(
-            spec.contains("Version:        1.0"),
-            "fixture has unexpected version"
-        );
-        fs::write(
-            &spec_path,
-            spec.replace("Version:        1.0", "Version:        2.0"),
-        )?;
-        self.osc_args(&["ci", "-m", "Update hello to 2.0"], Some(&wc))
+        let spec_path = wc.join(SPEC);
+        fs::write(&spec_path, updated_spec(&fs::read_to_string(&spec_path)?)?)?;
+        self.osc_args(&["ci", "-m", UPDATE_COMMENT], Some(&wc))
             .await?;
         self.osc_args(&["up"], Some(&wc)).await?;
         ensure!(
@@ -164,52 +161,96 @@ impl Run {
         Ok(())
     }
 
-    pub(super) async fn readonly(&self) -> Result<()> {
-        for args in [
-            &["api", "/about"][..],
-            &["ls"][..],
-            &["ls", PROJECT][..],
-            &["ls", PROJECT, PACKAGE][..],
-            &["meta", "prj", PROJECT][..],
-            &["meta", "pkg", PROJECT, PACKAGE][..],
-            &["cat", PROJECT, PACKAGE, "obsr-e2e-hello.spec"][..],
-            &["log", PROJECT, PACKAGE][..],
-        ] {
-            self.python_args(args, None).await?;
-        }
-        let upstream = self.private.join("upstream");
-        fs::create_dir_all(&upstream)?;
-        self.python_args(&["co", PROJECT, PACKAGE], Some(&upstream))
-            .await?;
-        let wc = upstream.join(PROJECT).join(PACKAGE);
+    pub(super) async fn source_readonly(&self) -> Result<()> {
+        let about = self.get("/about").await?;
         ensure!(
-            self.osc_args(&["status"], Some(&wc))
-                .await?
-                .trim()
-                .is_empty(),
-            "upstream working copy is not clean in obsr-osc"
+            Document::parse(&about)?
+                .root_element()
+                .has_tag_name("about"),
+            "expected an about document"
+        );
+        let project = format!("/source/{PROJECT}");
+        let package = format!("{project}/{PACKAGE}");
+        entries(&self.get("/source").await?, &[PROJECT])?;
+        entries(&self.get(&project).await?, &[PACKAGE])?;
+        entries(&self.get(&package).await?, &FILES)?;
+        for (path, tag, name) in [
+            (&project, "project", PROJECT),
+            (&package, "package", PACKAGE),
+        ] {
+            let meta = self.get(&format!("{path}/_meta")).await?;
+            let doc = Document::parse(&meta)?;
+            let root = doc.root_element();
+            ensure!(
+                root.has_tag_name(tag) && root.attribute("name") == Some(name),
+                "unexpected metadata for {name}"
+            );
+            if tag == "package" {
+                ensure!(
+                    root.attribute("project") == Some(PROJECT),
+                    "wrong package project"
+                );
+            }
+        }
+        let spec = self.get(&format!("{package}/{SPEC}")).await?;
+        let fixture = self.root.join("e2e/fixtures/hello");
+        ensure!(
+            spec == updated_spec(&fs::read_to_string(fixture.join(SPEC))?)?,
+            "committed spec does not match the updated source fixture"
+        );
+        let history = self.get(&format!("{package}/_history")).await?;
+        let doc = Document::parse(&history)?;
+        let root = doc.root_element();
+        let expected = [("1", INITIAL_COMMENT), ("2", UPDATE_COMMENT)];
+        let revisions = root.children().filter(|node| node.has_tag_name("revision"));
+        ensure!(
+            root.has_tag_name("revisionlist")
+                && revisions
+                    .map(|node| {
+                        let comment = node.children().find(|child| child.has_tag_name("comment"));
+                        (
+                            node.attribute("rev"),
+                            comment.and_then(|child| child.text()),
+                        )
+                    })
+                    .eq(expected.map(|(rev, comment)| (Some(rev), Some(comment)))),
+            "source history does not contain the two expected commits in order"
         );
         Ok(())
     }
 
-    pub(super) async fn upstream_build(&self) -> Result<()> {
-        self.python_args(&["results", PROJECT, PACKAGE], None)
-            .await?;
-        let output = self
-            .python_args(&["rbl", PROJECT, PACKAGE, "standard", "x86_64"], None)
-            .await?;
+    pub(super) async fn build_readonly(&self) -> Result<()> {
+        self.succeeded_build_result().await?;
+        let output = self.osc_args(&["results", PROJECT, PACKAGE], None).await?;
         ensure!(
-            output.contains(".rpm"),
-            "upstream build log does not mention an RPM"
+            output.lines().any(|line| {
+                let mut columns = line.split_whitespace();
+                columns.by_ref().take(3).eq([TARGET[0], TARGET[1], PACKAGE])
+                    && columns
+                        .next()
+                        .is_some_and(|code| code.trim_end_matches('*') == "succeeded")
+            }),
+            "Rust CLI results did not report a succeeded build for the expected target"
         );
         Ok(())
     }
 
     pub(super) async fn build_log(&self) -> Result<()> {
+        let path = format!(
+            "/build/{PROJECT}/{}/{}/{PACKAGE}/_log?nostream=1&last=1",
+            TARGET[0], TARGET[1]
+        );
+        ensure!(
+            self.get(&path).await?.contains(".rpm"),
+            "HTTP build log does not mention an RPM"
+        );
         let output = self
-            .osc_args(&["rbl", PROJECT, PACKAGE, "standard", "x86_64"], None)
+            .osc_args(&["rbl", PROJECT, PACKAGE, TARGET[0], TARGET[1]], None)
             .await?;
-        ensure!(output.contains(".rpm"), "build log does not mention an RPM");
+        ensure!(
+            output.contains(".rpm"),
+            "Rust CLI build log does not mention an RPM"
+        );
         Ok(())
     }
 }

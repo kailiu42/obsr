@@ -214,13 +214,13 @@ OBS `d0db5019`, `src/backend/BSSrcServer/{Service,Link}.pm` and
 `src/backend/BSSrcrep.pm`; see each manifest for the actual commit, image
 digests and RPM versions.
 
-Local selection is a separate upstream CLI observation. Run
-`python3 crates/obsr-compat-qa/tests/p2_source_osc_modes.py /path/to/osc`
-on Linux with bubblewrap and the Python dependencies of the pinned
-`osc` checkout (`5471c710`, reported version `1.28.0`). It compares
-exit status, output streams and generated files for seven commands against
-`tests/fixtures/p2-source/modes-osc.json`. The probes identify which
-services `osc` selects; the real service binaries run in the OBS oracle.
+The [frozen CLI reference](tests/fixtures/p2-source/PROVENANCE) records exit
+status, streams and file observations from osc `5471c710` (version `1.28.0`).
+It covers seven local service mode commands, checkout and update with each of
+`-s` and `-S`, and four commit variants. P2 compares Rust CLI behavior on OBSR
+against this reference and the OBSR mode policy. Server behavior is compared
+over direct HTTP with the independent OBS oracle; neither live target runs a
+Python osc client.
 
 ### Polling
 

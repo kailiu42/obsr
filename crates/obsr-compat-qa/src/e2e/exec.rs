@@ -84,7 +84,10 @@ pub(super) async fn capture(cmd: &mut Command, private: &Path) -> Result<Output>
 
 impl Run {
     pub(super) fn scrub(&self, text: &str) -> String {
-        redact(text, &[&self.admin_token, &self.token, &self.secret])
+        super::oracle::scrub_upstream_auth(redact(
+            text,
+            &[&self.admin_token, &self.token, &self.secret],
+        ))
     }
 
     pub(super) async fn login_admin(&mut self) -> Result<()> {

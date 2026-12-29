@@ -152,4 +152,4 @@ OBSR_QA_POD_WORK=$work target/debug/obsr-compat-qa --root "$here/.." --report-di
     e2e run --scenario "$scenario" --api "$API_URL" \
     --download-url "$DOWNLOAD_URL" --token-url "$issuer/protocol/openid-connect/token" \
     --secret-file "$work/private/client-secret" --ca "$CA_FILE" \
-    --cache "$tools/cache" --osc "$repo/target/debug/osc" --python-osc "$tools/venv/bin/osc"
+    --cache "$tools/cache" --osc "$repo/target/debug/osc"

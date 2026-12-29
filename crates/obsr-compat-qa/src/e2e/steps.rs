@@ -10,7 +10,7 @@ use super::{
 };
 
 // Only block consumers of a failed check. In particular, missing build APIs
-// must not prevent either client from exercising the source API.
+// must not prevent the Rust CLI or the source HTTP probes from running.
 pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("auth.token", &[]),
     ("osc.whois", &["auth.token"]),
@@ -21,7 +21,10 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("hello.package", &["hello.project"]),
     ("hello.signkey", &["hello.project"]),
     ("osc.checkout-commit", &["hello.package"]),
+    ("osc.working-copy", &["osc.checkout-commit"]),
+    ("source.readonly", &["osc.checkout-commit"]),
     ("build.wait", &["base.ready", "osc.checkout-commit"]),
+    ("build.readonly", &["build.wait"]),
     ("build.log", &["build.wait"]),
     ("build.binaries", &["build.wait"]),
     ("sign.rpm-k", &["build.binaries", "hello.signkey"]),
@@ -29,11 +32,6 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("publish.repomd-sig", &["publish.wait", "hello.signkey"]),
     ("install.zypper", &["publish.repomd-sig", "sign.rpm-k"]),
     ("install.dnf", &["publish.repomd-sig", "sign.rpm-k"]),
-    ("upstream-osc.readonly", &["osc.checkout-commit"]),
-    (
-        "upstream-osc.build",
-        &["build.wait", "upstream-osc.readonly"],
-    ),
     ("compat.smoke-replay", &[]),
 ];
 
@@ -151,7 +149,7 @@ impl Run {
         }
         self.refresh().await?;
         match self.step {
-            "auth.token" => Ok(()),
+            "auth.token" => self.write_osc_config(),
             "osc.whois" => self.whois().await,
             "p2.search" => {
                 self.login_admin().await?;
@@ -236,7 +234,10 @@ impl Run {
             "hello.package" => self.hello_package().await,
             "hello.signkey" => self.signkey().await,
             "osc.checkout-commit" => self.checkout_commit().await,
+            "osc.working-copy" => self.working_copy().await,
+            "source.readonly" => self.source_readonly().await,
             "build.wait" => self.build_wait().await,
+            "build.readonly" => self.build_readonly().await,
             "build.log" => self.build_log().await,
             "build.binaries" => self.build_binaries().await,
             "sign.rpm-k" => self.rpm_k().await,
@@ -244,8 +245,6 @@ impl Run {
             "publish.repomd-sig" => self.repomd_sig().await,
             "install.zypper" => self.zypper().await,
             "install.dnf" => self.dnf().await,
-            "upstream-osc.readonly" => self.readonly().await,
-            "upstream-osc.build" => self.upstream_build().await,
             _ => unreachable!("unknown step {}", self.step),
         }
     }

@@ -28,11 +28,13 @@ const MISSING_RPM_PATH: &str = "/mirror/missing.rpm";
 const SEED_PROJECT: &str = "quickstart-test:repo";
 const SEED_DOWNLOAD_URL: &str = "https://download.example.test/packages";
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
+const SPEC: &str = include_str!("../e2e/fixtures/hello/obsr-e2e-hello.spec");
 
 #[derive(Clone, Copy)]
 enum Mode {
     Success,
     FailUpload,
+    StaleSourceSpec,
     Unresolvable,
     MissingRpmAfterRedirect,
     SeedArchive,
@@ -45,6 +47,7 @@ struct Server {
     mode: Mode,
     build_polls: Arc<AtomicUsize>,
     smoke_requests: Arc<AtomicUsize>,
+    readonly_log_requests: Arc<AtomicUsize>,
     downloads: Arc<AtomicUsize>,
     corrupt_download: Arc<AtomicBool>,
     seed_requests: Arc<Mutex<Vec<(Method, String)>>>,
@@ -52,7 +55,9 @@ struct Server {
 
 async fn respond(State(server): State<Server>, request: Request) -> Response {
     let path = request.uri().path();
+    let authorization = request.headers().get(header::AUTHORIZATION);
     if matches!(server.mode, Mode::MissingRpmAfterRedirect) && path == MISSING_RPM_PATH {
+        assert!(authorization.is_none());
         return StatusCode::NOT_FOUND.into_response();
     }
     let rpm = if path.strip_prefix("/x86_64/") == Some(RPM) {
@@ -63,6 +68,7 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
         None
     };
     if let Some(contents) = rpm {
+        assert!(authorization.is_none());
         server.downloads.fetch_add(1, Ordering::SeqCst);
         if matches!(server.mode, Mode::MissingRpmAfterRedirect) {
             return (
@@ -82,8 +88,15 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
     if matches!(server.mode, Mode::SeedArchive | Mode::SeedFallback) {
         return respond_seed(&server, request).await;
     }
+    let bearer = authorization
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
     if path == "/about" {
-        server.smoke_requests.fetch_add(1, Ordering::SeqCst);
+        if authorization.is_none() {
+            server.smoke_requests.fetch_add(1, Ordering::SeqCst);
+        } else if bearer != Some(TOKEN) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         return (
             [(header::CONTENT_TYPE, "application/xml")],
             include_str!("../recordings/upstream/smoke/about/001-about.body.xml"),
@@ -91,19 +104,13 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
             .into_response();
     }
     if path.starts_with("/obsr-e2e:/hello/standard/repodata/") {
-        assert!(!request.headers().contains_key(header::AUTHORIZATION));
+        assert!(authorization.is_none());
         return "published metadata".into_response();
     }
     let admin_request = (path == "/configuration" && request.method() == axum::http::Method::PUT)
         || (path.starts_with("/source/") && request.method() == axum::http::Method::DELETE)
         || (path.ends_with("/base.cpio") && request.method() == axum::http::Method::PUT);
-    let expected = format!("Bearer {}", if admin_request { ADMIN_TOKEN } else { TOKEN });
-    if request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        != Some(expected.as_str())
-    {
+    if bearer != Some(if admin_request { ADMIN_TOKEN } else { TOKEN }) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if request.method() == axum::http::Method::DELETE {
@@ -127,8 +134,34 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
     if path.ends_with("/base.cpio") && matches!(server.mode, Mode::FailUpload) {
         return (StatusCode::INTERNAL_SERVER_ERROR, "upload failed").into_response();
     }
-    let body = if path == "/source/obsr-e2e:hello/obsr-e2e-hello" {
-        "<directory srcmd5=\"abcd\"/>".to_owned()
+    let body = if request.method() == Method::GET && path == "/source" {
+        r#"<directory><entry name="obsr-e2e:hello"/></directory>"#.to_owned()
+    } else if request.method() == Method::GET && path == "/source/obsr-e2e:hello" {
+        r#"<directory><entry name="obsr-e2e-hello"/></directory>"#.to_owned()
+    } else if path == "/source/obsr-e2e:hello/obsr-e2e-hello" {
+        r#"<directory name="obsr-e2e-hello" rev="2" srcmd5="abcd"><entry name="hello.sh"/><entry name="obsr-e2e-hello.spec"/></directory>"#.to_owned()
+    } else if path == "/source/obsr-e2e:hello/_meta" {
+        include_str!("../e2e/fixtures/meta/hello.xml").to_owned()
+    } else if path == "/source/obsr-e2e:hello/obsr-e2e-hello/_meta" {
+        include_str!("../e2e/fixtures/meta/package.xml").to_owned()
+    } else if path == "/source/obsr-e2e:hello/obsr-e2e-hello/obsr-e2e-hello.spec" {
+        return if matches!(server.mode, Mode::StaleSourceSpec) {
+            SPEC.into_response()
+        } else {
+            SPEC.replace("Version:        1.0", "Version:        2.0")
+                .into_response()
+        };
+    } else if path == "/source/obsr-e2e:hello/obsr-e2e-hello/_history" {
+        r#"<revisionlist><revision rev="1"><comment>Add hello package</comment></revision><revision rev="2"><comment>Update hello to 2.0</comment></revision></revisionlist>"#.to_owned()
+    } else if path == "/build/obsr-e2e:hello/standard/x86_64/obsr-e2e-hello/_log" {
+        match request.uri().query() {
+            Some("nostream=1&last=1") => {
+                server.readonly_log_requests.fetch_add(1, Ordering::SeqCst);
+            }
+            Some("nostream=1") => {}
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        }
+        return "Wrote: obsr-e2e-hello-2.0-1.noarch.rpm\n".into_response();
     } else if path.ends_with("/_jobhistory") {
         "<jobhistlist><jobhist package=\"obsr-e2e-hello\" srcmd5=\"abcd\" code=\"succeeded\"/></jobhistlist>".to_owned()
     } else if path.ends_with("/_result") {
@@ -307,6 +340,7 @@ async fn server(mode: Mode) -> Result<Server> {
         mode,
         build_polls: Arc::new(AtomicUsize::new(0)),
         smoke_requests: Arc::new(AtomicUsize::new(0)),
+        readonly_log_requests: Arc::new(AtomicUsize::new(0)),
         downloads: Arc::new(AtomicUsize::new(0)),
         corrupt_download: Arc::new(AtomicBool::new(false)),
         seed_requests: Arc::new(Mutex::new(Vec::new())),
@@ -398,20 +432,15 @@ esac
         fs::write(base.join("keys/mock.asc"), "mock signing key")?;
         fs::write(cache.join(RPM), b"abc")?;
         let script = r#"#!/bin/sh
-case "$0" in
-  */python-osc)
-    [ -z "${OSC_ACCESS_TOKEN+x}" ] && [ -z "${OSC_OIDC_CLIENT_SECRET+x}" ] || exit 1
+[ "$1" = --config ] && grep -Fxq "apiurl = $MOCK_API" "$2" || exit 1
+shift 2
+case " $* " in
+  *" meta prj "*" -F "*|*" meta prjconf "*" -F "*)
+    [ "${OSC_ACCESS_TOKEN:-}" = mock-admin-token ] && [ -z "${OSC_OIDC_CLIENT_SECRET+x}" ] || exit 1
+    echo "$OSC_ACCESS_TOKEN" >&2
     ;;
   *)
-    case " $* " in
-      *" meta prj "*" -F "*|*" meta prjconf "*" -F "*)
-        [ "${OSC_ACCESS_TOKEN:-}" = mock-admin-token ] && [ -z "${OSC_OIDC_CLIENT_SECRET+x}" ] || exit 1
-        echo "$OSC_ACCESS_TOKEN" >&2
-        ;;
-      *)
-        [ -z "${OSC_ACCESS_TOKEN+x}" ] && [ "${OSC_OIDC_CLIENT_SECRET:-}" = mock-client-secret ] || exit 1
-        ;;
-    esac
+    [ -z "${OSC_ACCESS_TOKEN+x}" ] && [ "${OSC_OIDC_CLIENT_SECRET:-}" = mock-client-secret ] || exit 1
     ;;
 esac
 case " $* " in
@@ -420,16 +449,39 @@ case " $* " in
     [ -f "$MOCK_CONTAINER_POLICY" ] || exit 1
     mkdir -p 'obsr-e2e:hello/obsr-e2e-hello'
     ;;
-  *" status "*) if [ ! -f "$HOME/.mock-committed" ]; then printf 'A    hello.sh\nA    obsr-e2e-hello.spec\n'; fi ;;
+  *" status "*)
+    case "$PWD" in
+      */frozen-wc) printf '?    binary\nA    toadd1\n?    toadd2\n' ;;
+      *) if [ ! -f "$HOME/.mock-committed" ]; then printf 'A    hello.sh\nA    obsr-e2e-hello.spec\n'; fi ;;
+    esac
+    ;;
   *" diff "*) echo 'obsr-e2e-hello.spec changed' ;;
-  *" ci "*|*" commit "*) touch "$HOME/.mock-committed" ;;
+  *" ci "*|*" commit "*)
+    if [ -f "$HOME/.mock-committed" ]; then
+      mkdir -p .osc/sources
+      printf '%s\n' "$MOCK_API" > .osc/_apiurl
+      printf '2.0\n' > .osc/_osclib_version
+      printf 'obsr-e2e:hello\n' > .osc/_project
+      printf 'obsr-e2e-hello\n' > .osc/_package
+      {
+        printf '<directory rev="2">\n'
+        for name in obsr-e2e-hello.spec hello.sh; do
+          cp "$name" .osc/sources/
+          digest=$(md5sum "$name")
+          printf '<entry name="%s" md5="%s"/>\n' "$name" "${digest%% *}"
+        done
+        printf '</directory>\n'
+      } > .osc/_files
+    else
+      touch "$HOME/.mock-committed"
+    fi
+    ;;
+  " results obsr-e2e:hello obsr-e2e-hello ") printf '%s\n' 'standard x86_64 obsr-e2e-hello succeeded' ;;
   *" rbl "*) echo 'Wrote: obsr-e2e-hello-2.0-1.noarch.rpm' ;;
   *) : ;;
 esac
 "#;
-        for name in ["osc", "python-osc"] {
-            executable(&bin.join(name), script)?;
-        }
+        executable(&bin.join("osc"), script)?;
         executable(&bin.join("docker"), "#!/bin/sh\nexit 0\n")?;
         executable(
             &bin.join("rpmkeys"),
@@ -555,8 +607,6 @@ esac
             .arg(&self.pending)
             .args(["--engine", "docker", "--osc"])
             .arg(self.bin.join("osc"))
-            .arg("--python-osc")
-            .arg(self.bin.join("python-osc"))
             .arg("--cache")
             .arg(&self.cache)
             .args(extra_args)
@@ -679,15 +729,19 @@ async fn all_steps_pass_and_artifacts_are_redacted() -> Result<()> {
     for step in report["steps"].as_array().context("steps array")? {
         assert_eq!(step["status"], "pass", "unexpected step: {step}");
     }
+    assert_eq!(status(&report, "source.readonly"), "pass");
+    assert_eq!(status(&report, "build.readonly"), "pass");
+    assert_eq!(status(&report, "build.log"), "pass");
     assert_eq!(status(&report, "compat.smoke-replay"), "pass");
     assert!(
         server.smoke_requests.load(Ordering::SeqCst) > 0,
         "smoke replay did not request /about"
     );
     assert!(
-        server.build_polls.load(Ordering::SeqCst) >= 3,
-        "build was not polled through its states"
+        server.build_polls.load(Ordering::SeqCst) >= 4,
+        "build results were not read after polling through the build states"
     );
+    assert_eq!(server.readonly_log_requests.load(Ordering::SeqCst), 1);
     assert_redacted(&fixture.report)?;
     Ok(())
 }
@@ -703,6 +757,8 @@ async fn expected_upload_failure_skips_dependents() -> Result<()> {
     assert_eq!(status(&report, "base.upload"), "xfail");
     assert_eq!(status(&report, "base.ready"), "skipped");
     assert_eq!(status(&report, "build.wait"), "skipped");
+    assert_eq!(status(&report, "build.readonly"), "skipped");
+    assert_eq!(status(&report, "source.readonly"), "pass");
     assert_eq!(status(&report, "compat.smoke-replay"), "pass");
     assert_redacted(&fixture.report)?;
     Ok(())
@@ -733,6 +789,18 @@ async fn unexpected_failure_collects_diagnostics() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_source_after_commit_fails_readonly_check() -> Result<()> {
+    let server = server(Mode::StaleSourceSpec).await?;
+    let fixture = Fixture::new()?;
+    assert_exit(&fixture.run(&server, false)?, 1);
+    let report = fixture.report()?;
+    assert_eq!(status(&report, "osc.checkout-commit"), "pass");
+    assert_eq!(status(&report, "source.readonly"), "fail");
+    assert_eq!(status(&report, "build.wait"), "pass");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unresolvable_build_fails_with_last_result() -> Result<()> {
     let server = server(Mode::Unresolvable).await?;
     let fixture = Fixture::new()?;
@@ -755,7 +823,13 @@ async fn unresolvable_build_fails_with_last_result() -> Result<()> {
             && detail.contains("nothing provides mock-missing"),
         "unexpected build.wait detail: {detail}"
     );
-    for id in ["build.log", "build.binaries", "publish.wait"] {
+    assert_eq!(status(&report, "source.readonly"), "pass");
+    for id in [
+        "build.readonly",
+        "build.log",
+        "build.binaries",
+        "publish.wait",
+    ] {
         assert_eq!(status(&report, id), "skipped", "unexpected step: {id}");
     }
     Ok(())

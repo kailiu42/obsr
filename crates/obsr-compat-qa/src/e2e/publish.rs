@@ -237,6 +237,15 @@ impl Run {
         .with_context(|| progress.timeout_message(limit))?
     }
 
+    pub(super) async fn succeeded_build_result(&self) -> Result<()> {
+        ensure!(
+            package_status(&self.get(RESULT).await?)?
+                .is_some_and(|status| status.code == "succeeded"),
+            "HTTP results did not report a succeeded build for the expected target"
+        );
+        Ok(())
+    }
+
     pub(super) async fn build_binaries(&self) -> Result<()> {
         let name = rpm_name(&self.get(BUILD).await?)?;
         let bytes = self

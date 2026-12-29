@@ -6,6 +6,7 @@ mod base;
 mod debian;
 mod exec;
 mod obs;
+mod oracle;
 mod osc;
 mod p2_source;
 mod pending;
@@ -15,6 +16,7 @@ mod report;
 mod sizing;
 mod steps;
 mod trust;
+mod working_copy;
 
 use std::fs;
 use std::path::PathBuf;
@@ -145,8 +147,6 @@ pub(crate) struct Args {
     cache: PathBuf,
     #[arg(long, default_value = "obsr-osc")]
     osc: PathBuf,
-    #[arg(long, default_value = "osc")]
-    python_osc: PathBuf,
 }
 
 struct Run {
@@ -160,7 +160,6 @@ struct Run {
     ca: Option<PathBuf>,
     engine: String,
     osc: PathBuf,
-    python_osc: PathBuf,
     p2_source_url: Option<Url>,
     pod_worker: Option<pod_worker::Config>,
     client: Client,
@@ -297,7 +296,6 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         ca,
         engine: args.engine,
         osc: program(args.osc)?,
-        python_osc: program(args.python_osc)?,
         p2_source_url,
         pod_worker,
         client,
@@ -318,7 +316,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clients_use_separate_authentication_and_private_files() -> Result<()> {
+    fn rust_osc_config_is_private_and_contains_no_credentials() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
         let run = Run {
@@ -332,7 +330,6 @@ mod tests {
             ca: Some(PathBuf::from("/dev/ca.pem")),
             engine: String::new(),
             osc: PathBuf::new(),
-            python_osc: PathBuf::new(),
             p2_source_url: None,
             pod_worker: None,
             client: Client::new(),
@@ -344,21 +341,15 @@ mod tests {
             poll: Duration::ZERO,
             build_timeout: Duration::from_secs(2),
         };
-        run.write_configs()?;
-        for name in ["obsr.oscrc", "python.oscrc"] {
-            let path = run.private.join(name);
-            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-            let text = fs::read_to_string(path)?;
-            assert!(text.contains("cafile = /dev/ca.pem"));
-            assert!(!text.contains(&run.secret));
-            if name == "python.oscrc" {
-                assert!(text.contains("user = obsr-e2e"));
-                assert!(text.contains("http_headers =\n    Authorization: Bearer token-value"));
-            } else {
-                assert!(text.contains("oidc_client_id = obsr-ci"));
-                assert!(!text.contains(&run.token));
-            }
-        }
+        run.write_osc_config()?;
+        let path = run.private.join("obsr.oscrc");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let text = fs::read_to_string(path)?;
+        assert!(text.contains("cafile = /dev/ca.pem"));
+        assert!(text.contains("oidc_client_id = obsr-ci"));
+        assert!(!text.contains(&run.secret));
+        assert!(!text.contains(&run.token));
+        assert!(!text.contains(&run.admin_token));
         Ok(())
     }
 }

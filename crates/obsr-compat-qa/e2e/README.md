@@ -195,7 +195,7 @@ target/debug/obsr-compat-qa --report-dir "$work/report" e2e run \
   --download-url https://download.obsr.localhost:8443/repositories \
   --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
   --secret-file "$work/private/client-secret" --ca deploy/kind/.state/ca.crt \
-  --cache "$work/cache" --osc target/debug/osc --python-osc "$work/venv/bin/osc"
+  --cache "$work/cache" --osc target/debug/osc
 ```
 
 Trust `deploy/kind/.state/ca.crt` in the disposable runner's system trust
@@ -274,9 +274,8 @@ requirements for dedicated runtime nodes, isolation, admission, PID/accounting
 limits, digest-pinned controller and service images, and transfer/proxy TLS.
 Supply a prepared kind configuration in `OBSR_E2E_P2_KIND_CONFIG` and its
 verified `serviceRunner` Helm values in `OBSR_E2E_P2_RUNNER_VALUES`; the values
-file is not an isolation attestation. Install bubblewrap with `--tmp-overlay`
-and native `obs-service-set_version` for the pinned Python osc. For Rust osc,
-install rootless Podman and preload the digest-pinned local service image named
+file is not an isolation attestation. For Rust osc, install rootless Podman
+and preload the digest-pinned local service image named
 by `OBSR_OSC_SOURCE_SERVICES_IMAGE`. Reserve loopback port 3000 for the OBS
 oracle and resolve `build.obsr.localhost` to loopback for the BFF.
 
@@ -371,7 +370,7 @@ the repository root, after preparing the cluster:
     --download-url https://download.obsr.localhost:8443/repositories \
     --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
     --secret-file "$work/private/client-secret" --ca "$SSL_CERT_FILE" \
-    --cache "$work/cache" --osc target/debug/osc --python-osc "$work/venv/bin/osc" || outcome=1
+    --cache "$work/cache" --osc target/debug/osc || outcome=1
   exit "$outcome"
 )
 ```
@@ -392,8 +391,10 @@ acceptance: a missing sandbox, incomplete upstream/OBSR comparison, or missing
 verified RPM in the destination is a failure to verify. Debian and Arch
 coverage does not replace the RPM acceptance.
 
-The client report covers Python osc and Rust osc against each server. Each
-commit variant uses a separate package and checkout. Compare default commit
+The client report distinguishes direct OBS/OBSR HTTP observations from Rust CLI
+observations on OBSR and from the [frozen CLI baseline](../tests/fixtures/p2-source/PROVENANCE).
+The baseline covers local service modes, checkout and update with `-s` and
+`-S`, and four independent commit variants. Compare default commit
 with `--noservice`: manual, disabled and buildtime steps must not run locally;
 a known localonly step must run with default commit, while a missing localonly
 program must fail before it changes the remote revision. Both variants check
@@ -431,7 +432,7 @@ target/debug/obsr-compat-qa --report-dir "$work/report" e2e run --scenario arch 
   --download-url https://download.obsr.localhost:8443/repositories \
   --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
   --secret-file "$work/private/client-secret" --ca deploy/kind/.state/ca.crt \
-  --cache "$work/cache" --osc target/debug/osc --python-osc "$work/venv/bin/osc"
+  --cache "$work/cache" --osc target/debug/osc
 ```
 
 Arch requires HTTPS and the kind CA. It neither accepts `--pending` nor
@@ -443,8 +444,9 @@ base repository. The maintainer creates a project key and commits the split
 authenticated `_keyinfo` fingerprint must match `_pubkey` before any build.
 The download server's `.key` is never a trust root.
 
-The v1 run compares the same inputs on the pinned upstream OBS stack and
-OBSR using Python osc 1.28.0 and HTTP. Arch requires a disposable Linux
+The v1 run compares the same inputs over HTTP on the pinned upstream OBS
+stack and OBSR. The upstream oracle uses Basic auth; OBSR uses Bearer auth.
+Arch requires a disposable Linux
 Docker host with a local Docker daemon and access to the QA-owned Kind
 cluster, its local-path volume, and the independently started Compose
 oracle. Do not use a shared cluster or allow concurrent writers to the
@@ -609,7 +611,7 @@ clean v2 installation and withdrawal. Negative checks use local copies so
 representation, signature and digest failures cannot be mistaken for network
 failures. The OBS reference uses v2 RSA/SHA-1 where OBSR uses RSA256 (OBSR-220
 decision 4A); this is an intentional signing difference, not an exception to
-the native trust checks. Python `osc` is not used as an APKBUILD executor.
+the native trust checks.
 
 Offline checks from the repository root:
 
@@ -638,9 +640,12 @@ The runner sets the disposable instance's `download_url` through `/configuration
 uploads the locked Leap build root, commits the hello sources twice,
 waits for a build of the current `srcmd5`, checks the RPM and repository
 signatures, then installs and runs version 2.0 in Leap and Fedora containers.
-Python osc reads back source and build data using a private Bearer configuration;
-Rust osc checks the Python working copy. The smoke replay compares `/about`
-against the committed upstream baseline.
+Authenticated HTTP reads back source metadata, revisions, build results and
+logs; the Rust CLI also reads results and logs. The Rust CLI reads a
+[frozen osc v2 working copy](../tests/fixtures/osc-wc/README.md), and QA
+checks the structure and contents of the checkout written by the Rust CLI.
+The smoke replay compares `/about` against the committed upstream baseline;
+the ordinary RPM run does not require the Compose oracle.
 
 `--build-timeout-secs` sets the `build.wait` limit (default 1800, minimum 1).
 Timeouts include the last package status and details, if available. A continuous

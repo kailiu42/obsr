@@ -1,0 +1,138 @@
+{
+  "osc_commit": "5471c710af05139f9e39b2fad3b43e425629e69f",
+  "osc_version": "1.28.0",
+  "samples": [
+    {
+      "id": "checkout-local",
+      "args": [
+        "co",
+        "-s",
+        "@origin@",
+        "service-flags"
+      ],
+      "exit": 0,
+      "stdout": "A    @origin@\nA    @origin@/service-flags\nA    @origin@/service-flags/_service\nA    @origin@/service-flags/probe.spec\nA    @origin@/service-flags/service-input.tar\nAt revision 3.\nRunning all source services local\nRunning source_service 'set_version' ...\n",
+      "stderr": "@root@/@origin@/service-flags/.osc/sources/_service\n@root@/@origin@/service-flags/.osc/sources/probe.spec\n@root@/@origin@/service-flags/.osc/sources/service-input.tar\n",
+      "files": {
+        "_service": "9ba74f825599867f0ce9946966f3b1d43bb5b1de1946321f2c5c0784142f44af",
+        "probe.spec": "7bc3cd01c3492d5fc9933f6679836546c681c84d1baa2c8c9718ff421d898cbe",
+        "service-input.tar": "a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87"
+      }
+    },
+    {
+      "id": "checkout-server",
+      "args": [
+        "co",
+        "-S",
+        "@origin@",
+        "service-flags"
+      ],
+      "exit": 0,
+      "stdout": "A    @origin@\nA    @origin@/service-flags\nA    @origin@/service-flags/_service\nA    @origin@/service-flags/probe.spec\nA    @origin@/service-flags/service-input.tar\nA    @origin@/service-flags/_service:extract_file:payload.txt\nAt revision 3.\n",
+      "stderr": "@root@/@origin@/service-flags/.osc/sources/_service\n@root@/@origin@/service-flags/.osc/sources/probe.spec\n@root@/@origin@/service-flags/.osc/sources/service-input.tar\n@root@/@origin@/service-flags/_service:extract_file:payload.txt\n",
+      "files": {
+        "_service": "9ba74f825599867f0ce9946966f3b1d43bb5b1de1946321f2c5c0784142f44af",
+        "_service:extract_file:payload.txt": "6e5b9b6bd496a45444ebbcb8c84f30a660a2ec82f90c8cf90a8bc1d9f55ffcd1",
+        "probe.spec": "677c9828af73320373ee2d92e111ada2f9f81c58efe1a95ed0837a3bf838e559",
+        "service-input.tar": "a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87"
+      }
+    },
+    {
+      "id": "update-local",
+      "args": [
+        "up",
+        "-s"
+      ],
+      "exit": 0,
+      "stdout": "A    _service\nAt revision 3.\nRunning local source services\nRunning source_service 'set_version' ...\n",
+      "stderr": "@root@/@origin@/service-flags/.osc/sources/_service\n",
+      "files": {
+        "_service": "9ba74f825599867f0ce9946966f3b1d43bb5b1de1946321f2c5c0784142f44af",
+        "probe.spec": "7bc3cd01c3492d5fc9933f6679836546c681c84d1baa2c8c9718ff421d898cbe",
+        "service-input.tar": "a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87"
+      }
+    },
+    {
+      "id": "update-server",
+      "args": [
+        "up",
+        "-S"
+      ],
+      "exit": 0,
+      "stdout": "A    _service\nA    _service:extract_file:payload.txt\nAt revision 3.\n",
+      "stderr": "@root@/@origin@/service-flags/.osc/sources/_service\n@root@/@origin@/service-flags/_service:extract_file:payload.txt\n",
+      "files": {
+        "_service": "9ba74f825599867f0ce9946966f3b1d43bb5b1de1946321f2c5c0784142f44af",
+        "_service:extract_file:payload.txt": "6e5b9b6bd496a45444ebbcb8c84f30a660a2ec82f90c8cf90a8bc1d9f55ffcd1",
+        "probe.spec": "677c9828af73320373ee2d92e111ada2f9f81c58efe1a95ed0837a3bf838e559",
+        "service-input.tar": "a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87"
+      }
+    },
+    {
+      "id": "ci-ordinary",
+      "args": [
+        "ci",
+        "-m",
+        "Run local service"
+      ],
+      "exit": 0,
+      "stdout": "Running source_service 'set_version' ...\nSending    _service\nSending    probe.spec\nTransmitting file data ..\nCommitted revision 4.\n",
+      "stderr": "",
+      "files": {
+        "_service": "caaf9be73423f2e17c2fb3b178f3f6b8fae8798257a201930aba0a259c5d7634",
+        "probe.spec": "7bc3cd01c3492d5fc9933f6679836546c681c84d1baa2c8c9718ff421d898cbe",
+        "service-input.tar": "a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87"
+      }
+    },
+    {
+      "id": "ci-noservice",
+      "args": [
+        "ci",
+        "--noservice",
+        "-m",
+        "Skip local service"
+      ],
+      "exit": 0,
+      "stdout": "Sending    _service\nSending    probe.spec\nTransmitting file data ..\nCommitted revision 4.\n",
+      "stderr": "",
+      "files": {
+        "_service": "caaf9be73423f2e17c2fb3b178f3f6b8fae8798257a201930aba0a259c5d7634",
+        "probe.spec": "068cba365cd91e8d9494a09366f59ad27f2b4693c917721a6bba29733d1e4019",
+        "service-input.tar": "a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87"
+      }
+    },
+    {
+      "id": "ci-unknown-local",
+      "args": [
+        "ci",
+        "-m",
+        "Run local service"
+      ],
+      "exit": 1,
+      "stdout": "ERROR: please install ('obs-service-obsr_compat_missing_localonly',) or use the --noservice option\n",
+      "stderr": "",
+      "files": {
+        "_service": "f5e3822c5121a724155dd00415d52d7361936909c68f2afc2d790fd314d335b9",
+        "probe.spec": "068cba365cd91e8d9494a09366f59ad27f2b4693c917721a6bba29733d1e4019",
+        "service-input.tar": "a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87"
+      }
+    },
+    {
+      "id": "ci-unknown-local-noservice",
+      "args": [
+        "ci",
+        "--noservice",
+        "-m",
+        "Skip local service"
+      ],
+      "exit": 0,
+      "stdout": "Sending    _service\nSending    probe.spec\nTransmitting file data ..\nCommitted revision 4.\n",
+      "stderr": "",
+      "files": {
+        "_service": "f5e3822c5121a724155dd00415d52d7361936909c68f2afc2d790fd314d335b9",
+        "probe.spec": "068cba365cd91e8d9494a09366f59ad27f2b4693c917721a6bba29733d1e4019",
+        "service-input.tar": "a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87"
+      }
+    }
+  ]
+}

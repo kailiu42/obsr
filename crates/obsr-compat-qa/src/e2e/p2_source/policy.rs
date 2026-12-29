@@ -8,7 +8,7 @@ use roxmltree::Document;
 
 use crate::checksum::lowercase_hex;
 use crate::e2e::Run;
-use crate::e2e::arch::oracle::upstream;
+use crate::e2e::oracle::upstream;
 use crate::token::ERROR_CODE;
 
 const REQUEST: Duration = Duration::from_secs(30);
