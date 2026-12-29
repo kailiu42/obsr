@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::{
     ARCH, Api, Evidence, Osc, PACKAGE, REPO, Tools,
     build_writes::{Target, rebuilt},
-    observe_osc, observe_rust_osc, observe_write,
+    observe_rust_osc, observe_write,
 };
 use crate::token::ERROR_CODE;
 
@@ -384,7 +384,7 @@ impl<'a> FixtureToken<'a> {
                 "--arch",
                 ARCH,
             ])
-            .current_dir(osc.cwd(false))
+            .current_dir(osc.cwd())
             .env("LC_ALL", "C")
             .env("XDG_STATE_HOME", osc.private.path())
             .env_remove("OSC_ACCESS_TOKEN")
@@ -562,40 +562,34 @@ async fn compare_osc(
     project: &str,
     evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
-    let mut result = Ok(());
-    for (index, python) in [false, true].into_iter().enumerate() {
-        let cwd = osc.cwd(python);
-        let mut token = FixtureToken::new(project, PACKAGE);
-        // Use the API subcommand so both consumers send the same query. The
-        // issuance response stays in captured memory, never in CLI arguments.
+    let cwd = osc.cwd();
+    let mut token = FixtureToken::new(project, PACKAGE);
+    let outcome = async {
+        // Match the direct creation query; the issuance response stays in
+        // captured memory and never enters CLI arguments or diagnostics.
+        let path = token.create_path(api)?;
         let created = async {
-            let body = osc
-                .command(
-                    python,
-                    &cwd,
-                    &["api", "-X", "POST", &token.create_path(api)?],
-                )
-                .await?;
+            let body = osc.command(cwd, &["api", "-X", "POST", &path]).await?;
             token.read_created_xml(&body, |_| ())?;
             token.readback(api, Some(TokenState::Fresh)).await
         }
         .await;
-        observe_osc(evidence, TOOL, CREATE, index, created.is_ok());
-        if created.is_ok() {
-            let revoked = async {
-                let path = token.path()?;
-                api.body(Method::PUT, &path, Some((XML, EDIT_BODY))).await?;
-                token.readback(api, Some(TokenState::Edited)).await?;
-                osc.command(python, &cwd, &["api", "-X", "DELETE", &path])
-                    .await?;
-                token.revoked(api).await
-            }
-            .await;
-            observe_osc(evidence, TOOL, REVOKE, index, revoked.is_ok());
+        observe_rust_osc(evidence, TOOL, CREATE, created.is_ok());
+        created.context("Rust osc token creation")?;
+
+        let path = token.path()?;
+        api.body(Method::PUT, &path, Some((XML, EDIT_BODY))).await?;
+        token.readback(api, Some(TokenState::Edited)).await?;
+        let revoked = async {
+            osc.command(cwd, &["api", "-X", "DELETE", &path]).await?;
+            token.revoked(api).await
         }
-        result = result.and(token.cleanup(api).await);
+        .await;
+        observe_rust_osc(evidence, TOOL, REVOKE, revoked.is_ok());
+        revoked.context("Rust osc token revocation")
     }
-    result
+    .await;
+    outcome.and(token.cleanup(api).await.context("Rust osc token cleanup"))
 }
 
 pub(super) async fn run(
@@ -732,6 +726,7 @@ pub(super) async fn run_trigger(
         // Its exact post-API history is the osc baseline, not a fresh snapshot
         // that could absorb an unexpected extra job from an earlier trigger.
         let mut token = FixtureToken::new(direct.project, direct.package);
+        let mut attempted = false;
         let outcome = async {
             let secret = token.create_direct(api, str::to_owned).await?;
             ensure!(
@@ -740,6 +735,7 @@ pub(super) async fn run_trigger(
             );
             token.readback(api, Some(TokenState::Fresh)).await?;
             expect_history(api, direct, &direct_history).await?;
+            attempted = true;
             token.trigger_osc(osc, &secret).await?;
             token.readback(api, Some(TokenState::Triggered)).await?;
             let osc_history = trigger_history(api, direct, direct_history).await?;
@@ -759,7 +755,9 @@ pub(super) async fn run_trigger(
             .await
             .context("native osc trigger token cleanup");
         let outcome = outcome.and(cleanup);
-        observe_rust_osc(evidence, TOOL, TRIGGER, outcome.is_ok());
+        if attempted {
+            observe_rust_osc(evidence, TOOL, TRIGGER, outcome.is_ok());
+        }
         outcome.context("native osc token trigger comparison")?;
     }
     Ok(())

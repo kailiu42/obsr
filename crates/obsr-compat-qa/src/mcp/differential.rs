@@ -1,8 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    env, fs,
-    io::{self, Write as _},
+    env, fs, io,
     path::Path,
     time::Duration,
 };
@@ -83,23 +82,53 @@ const XML: &str = "application/xml";
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const MAX_PAGES: usize = 128;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RustOsc {
+    NotApplicable,
+    Missing,
+    Failed,
+    Passed,
+}
+
+impl RustOsc {
+    fn expected(required: bool) -> Self {
+        if required {
+            Self::Missing
+        } else {
+            Self::NotApplicable
+        }
+    }
+
+    fn observed(matched: bool) -> Self {
+        if matched { Self::Passed } else { Self::Failed }
+    }
+
+    fn required(self) -> bool {
+        self != Self::NotApplicable
+    }
+
+    fn passed(self, required: bool) -> bool {
+        self == if required {
+            Self::Passed
+        } else {
+            Self::NotApplicable
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Evidence {
     effect: &'static str,
     comparison: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    osc: Option<[bool; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rust_osc: Option<bool>,
+    rust_osc: RustOsc,
     #[serde(skip_serializing_if = "Option::is_none")]
     sysrq_dispatch: Option<build_writes::SysrqDispatchEvidence>,
 }
 
 impl Evidence {
-    fn passed(&self) -> bool {
-        self.comparison == "matched"
-            && self.osc.is_none_or(|both| both == [true, true])
-            && self.rust_osc != Some(false)
+    fn passed(&self, required: bool) -> bool {
+        self.comparison == "matched" && self.rust_osc.passed(required)
     }
 }
 
@@ -881,7 +910,6 @@ fn valid_poll_etag(tag: &str) -> bool {
 struct Osc<'a> {
     private: tempfile::TempDir,
     api: &'a Api<'a>,
-    common_config: String,
 }
 
 impl<'a> Osc<'a> {
@@ -898,58 +926,26 @@ impl<'a> Osc<'a> {
             "[general]\napiurl = {origin}\nuse_keyring = 0\ncheck_for_request_on_action = 0\n[{origin}]\n{ca}"
         );
         fs::write(private.path().join("rust.oscrc"), &common)?;
-        for file in ["rust", "python"] {
-            fs::create_dir(private.path().join(file))?;
-        }
-        Ok(Self {
-            private,
-            api,
-            common_config: common,
-        })
+        Ok(Self { private, api })
     }
 
-    fn cwd(&self, python: bool) -> std::path::PathBuf {
-        self.private
-            .path()
-            .join(if python { "python" } else { "rust" })
+    fn cwd(&self) -> &Path {
+        self.private.path()
     }
 
-    async fn command(&self, python: bool, cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
-        let (variable, executable) = if python {
-            ("OBSR_MCP_PYTHON_OSC", "osc")
-        } else {
-            ("OBSR_MCP_OSC", "obsr-osc")
-        };
+    async fn command(&self, cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
         let token = self.api.token().await?;
-        let config = if python {
-            let mut file = tempfile::NamedTempFile::new_in(self.private.path())?;
-            write!(
-                file,
-                "{}user = admin\ncredentials_mgr_class = osc.credentials.TransientCredentialsManager\n\
-                 http_headers =\n    Authorization: Bearer {}\n",
-                self.common_config,
-                token.token()
-            )?;
-            Some(file)
-        } else {
-            None
-        };
-        let mut command = Command::new(env::var_os(variable).unwrap_or_else(|| executable.into()));
+        let mut command =
+            Command::new(env::var_os("OBSR_MCP_OSC").unwrap_or_else(|| "obsr-osc".into()));
         command
             .kill_on_drop(true)
-            .args(["--config"])
-            .arg(config.as_ref().map_or_else(
-                || self.private.path().join("rust.oscrc"),
-                |config| config.path().to_owned(),
-            ))
+            .arg("--config")
+            .arg(self.private.path().join("rust.oscrc"))
             .args(args)
             .current_dir(cwd)
-            .env("LC_ALL", "C");
-        if !python {
-            command
-                .env("OSC_ACCESS_TOKEN", token.token())
-                .env_remove("OSC_OIDC_CLIENT_SECRET");
-        }
+            .env("LC_ALL", "C")
+            .env("OSC_ACCESS_TOKEN", token.token())
+            .env_remove("OSC_OIDC_CLIENT_SECRET");
         drop(token);
         let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
@@ -966,11 +962,10 @@ impl<'a> Osc<'a> {
         Ok(output.stdout)
     }
 
-    async fn oracle(&self, python: bool, oracle: &Oracle, direct: &Representation) -> Result<()> {
+    async fn oracle(&self, oracle: &Oracle, direct: &Representation) -> Result<()> {
         let bytes = self
             .command(
-                python,
-                &self.cwd(python),
+                self.cwd(),
                 &["api", "-X", oracle.method.as_str(), &oracle.path],
             )
             .await?;
@@ -983,34 +978,37 @@ impl<'a> Osc<'a> {
         )
     }
 
-    async fn create(&self, python: bool, project: &str) -> Result<()> {
-        let cwd = self.cwd(python);
-        fs::write(
-            cwd.join("project.xml"),
-            format!(
-                r#"<project name="{project}"><title>Differential fixture</title><description>Disposable comparison fixture</description><repository name="{REPO}"><arch>{ARCH}</arch></repository></project>"#
-            ),
-        )?;
-        self.command(python, &cwd, &["meta", "prj", project, "-F", "project.xml"])
-            .await?;
-        fs::write(
-            cwd.join("package.xml"),
-            format!(
-                r#"<package name="{PACKAGE}" project="{project}"><title>Differential package</title><description>Disposable comparison fixture</description></package>"#
-            ),
-        )?;
-        self.command(
-            python,
-            &cwd,
-            &["meta", "pkg", project, PACKAGE, "-F", "package.xml"],
-        )
-        .await?;
-        self.command(python, &cwd, &["co", project, PACKAGE])
-            .await?;
+    async fn create_meta(&self, project: &str, package: bool) -> Result<()> {
+        let cwd = self.cwd();
+        if package {
+            fs::write(
+                cwd.join("package.xml"),
+                format!(
+                    r#"<package name="{PACKAGE}" project="{project}"><title>Differential package</title><description>Disposable comparison fixture</description></package>"#
+                ),
+            )?;
+            self.command(cwd, &["meta", "pkg", project, PACKAGE, "-F", "package.xml"])
+                .await?;
+        } else {
+            fs::write(
+                cwd.join("project.xml"),
+                format!(
+                    r#"<project name="{project}"><title>Differential fixture</title><description>Disposable comparison fixture</description><repository name="{REPO}"><arch>{ARCH}</arch></repository></project>"#
+                ),
+            )?;
+            self.command(cwd, &["meta", "prj", project, "-F", "project.xml"])
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn commit_fixture(&self, project: &str) -> Result<()> {
+        let cwd = self.cwd();
+        self.command(cwd, &["co", project, PACKAGE]).await?;
         let wc = cwd.join(project).join(PACKAGE);
         fs::write(wc.join(FILE), SOURCE)?;
-        self.command(python, &wc, &["add", FILE]).await?;
-        self.command(python, &wc, &["ci", "-m", "Differential fixture"])
+        self.command(&wc, &["add", FILE]).await?;
+        self.command(&wc, &["ci", "-m", "Differential fixture"])
             .await?;
         Ok(())
     }
@@ -1018,7 +1016,8 @@ impl<'a> Osc<'a> {
 
 fn osc_actions() -> Result<BTreeSet<String>> {
     let manifest: Value = serde_json::from_str(OPERATIONS)?;
-    let mut result = BTreeSet::new();
+    // Trigger uses the Rust CLI's dedicated secret-input flow.
+    let mut result = BTreeSet::from([key("obsr_token_write", "trigger")]);
     for operation in manifest["osc"]
         .as_object()
         .context("missing osc inventory")?
@@ -1066,8 +1065,7 @@ async fn read_all(
         let mut observed = Evidence {
             effect: "read",
             comparison: "invalid_oracle_setup",
-            osc: covered_by_osc.then_some([false; 2]),
-            rust_osc: None,
+            rust_osc: RustOsc::expected(covered_by_osc),
             sysrq_dispatch: None,
         };
         if is_deferred(&key) || is_artifact_matrix_action(&key) {
@@ -1146,13 +1144,12 @@ async fn read_all(
                 (Err(_), Err(_)) => "both_failed",
                 (Ok(_), Err(_)) => "mcp_failed",
             };
-            if let (Some(osc), Ok(direct), Some(status)) = (osc, direct, observed.osc.as_mut()) {
-                for (index, python) in [false, true].into_iter().enumerate() {
-                    // BFF-only operations belong to the Web consumer, never to osc.
-                    if !oracle.path.starts_with("/ui-api/v1/") {
-                        status[index] = osc.oracle(python, &oracle, &direct).await.is_ok();
-                    }
-                }
+            if let (Some(osc), Ok(direct)) = (osc, direct)
+                && covered_by_osc
+                // BFF-only routes are exercised by the Web consumer.
+                && !oracle.path.starts_with("/ui-api/v1/")
+            {
+                observed.rust_osc = RustOsc::observed(osc.oracle(&oracle, &direct).await.is_ok());
             }
         }
         details.insert(key.clone(), detail);
@@ -1399,32 +1396,16 @@ fn observe_write(
     }
 }
 
-fn observe_osc(
-    evidence: &mut BTreeMap<String, Evidence>,
-    tool: &str,
-    action: &str,
-    index: usize,
-    matched: bool,
-) {
-    if let Some(status) = evidence
-        .get_mut(&key(tool, action))
-        .and_then(|row| row.osc.as_mut())
-    {
-        status[index] = matched;
-    }
-}
-
 fn observe_rust_osc(
     evidence: &mut BTreeMap<String, Evidence>,
     tool: &str,
     action: &str,
     matched: bool,
 ) {
-    if let Some(status) = evidence
-        .get_mut(&key(tool, action))
-        .and_then(|row| row.rust_osc.as_mut())
+    if let Some(row) = evidence.get_mut(&key(tool, action))
+        && row.rust_osc.required()
     {
-        *status = matched;
+        row.rust_osc = RustOsc::observed(matched);
     }
 }
 
@@ -1979,95 +1960,92 @@ async fn write_twins(
         "put_prjconf",
         amend_prjconf(api, tools, a, b).await,
     );
+    let mut errors = Vec::new();
     if let Some(osc) = osc {
-        for (index, python) in [false, true].into_iter().enumerate() {
-            let other = format!("{b}-osc{}", index + 1);
+        let other = format!("{b}-osc");
+        let created = async {
+            for (package, action, title) in [
+                (false, "create_project", "Differential fixture"),
+                (true, "create_package", "Differential package"),
+            ] {
+                let result = async {
+                    osc.create_meta(&other, package).await?;
+                    assert_meta(api, &other, &other, package, title).await
+                }
+                .await;
+                observe_rust_osc(evidence, "obsr_project_write", action, result.is_ok());
+                result?;
+            }
             let result = async {
-                osc.create(python, &other).await?;
-                assert_meta(api, &other, &other, false, "Differential fixture").await?;
-                assert_meta(api, &other, &other, true, "Differential package").await?;
+                osc.commit_fixture(&other).await?;
                 assert_source(api, &other, SOURCE, "1").await
             }
             .await;
-            if result.is_ok() {
-                for (tool, action) in [
-                    ("obsr_project_write", "create_project"),
-                    ("obsr_project_write", "create_package"),
-                    ("obsr_source_write", "upload_source_blob"),
-                    ("obsr_source_write", "commit_sources"),
-                ] {
-                    observe_osc(evidence, tool, action, index, true);
-                }
-                let dir = osc.cwd(python);
-                for package in [false, true] {
-                    let (action, args) = if package {
-                        (
-                            "put_package_meta",
-                            vec!["meta", "pkg", &other, PACKAGE, "-F", "update.xml"],
-                        )
-                    } else {
-                        (
-                            "put_project_meta",
-                            vec!["meta", "prj", &other, "-F", "update.xml"],
-                        )
-                    };
-                    let result = async {
-                        fs::write(dir.join("update.xml"), updated_meta(&other, package))?;
-                        osc.command(python, &dir, &args).await?;
-                        assert_meta(
-                            api,
-                            a,
-                            &other,
-                            package,
-                            if package {
-                                AFTER_PACKAGE_TITLE
-                            } else {
-                                AFTER_PROJECT_TITLE
-                            },
-                        )
-                        .await
-                    }
-                    .await;
-                    observe_osc(evidence, "obsr_meta_write", action, index, result.is_ok());
-                }
+            for action in ["upload_source_blob", "commit_sources"] {
+                observe_rust_osc(evidence, "obsr_source_write", action, result.is_ok());
+            }
+            result
+        }
+        .await;
+        if created.is_ok() {
+            let dir = osc.cwd();
+            for package in [false, true] {
+                let (action, args) = if package {
+                    (
+                        "put_package_meta",
+                        vec!["meta", "pkg", &other, PACKAGE, "-F", "update.xml"],
+                    )
+                } else {
+                    (
+                        "put_project_meta",
+                        vec!["meta", "prj", &other, "-F", "update.xml"],
+                    )
+                };
                 let result = async {
-                    fs::write(dir.join("prjconf"), CONFIG)?;
-                    osc.command(python, &dir, &["meta", "prjconf", &other, "-F", "prjconf"])
-                        .await?;
-                    assert_prjconf(api, &other).await
+                    fs::write(dir.join("update.xml"), updated_meta(&other, package))?;
+                    osc.command(dir, &args).await?;
+                    assert_meta(
+                        api,
+                        a,
+                        &other,
+                        package,
+                        if package {
+                            AFTER_PACKAGE_TITLE
+                        } else {
+                            AFTER_PROJECT_TITLE
+                        },
+                    )
+                    .await
                 }
                 .await;
-                observe_osc(
-                    evidence,
-                    "obsr_meta_write",
-                    "put_prjconf",
-                    index,
-                    result.is_ok(),
-                );
-                for (action, suffix) in [
-                    ("delete_package", format!("/{PACKAGE}")),
-                    ("delete_project", String::new()),
-                ] {
-                    let path = format!("/source/{other}{suffix}");
-                    let result = async {
-                        osc.command(python, &dir, &["api", "-X", "DELETE", &path])
-                            .await?;
-                        assert_absent(api, &format!("{path}/_meta")).await
-                    }
-                    .await;
-                    observe_osc(
-                        evidence,
-                        "obsr_project_write",
-                        action,
-                        index,
-                        result.is_ok(),
-                    );
-                }
+                observe_rust_osc(evidence, "obsr_meta_write", action, result.is_ok());
             }
-            remove_project(api, &other).await?;
+            let result = async {
+                fs::write(dir.join("prjconf"), CONFIG)?;
+                osc.command(dir, &["meta", "prjconf", &other, "-F", "prjconf"])
+                    .await?;
+                assert_prjconf(api, &other).await
+            }
+            .await;
+            observe_rust_osc(evidence, "obsr_meta_write", "put_prjconf", result.is_ok());
+            for (action, suffix) in [
+                ("delete_package", format!("/{PACKAGE}")),
+                ("delete_project", String::new()),
+            ] {
+                let path = format!("/source/{other}{suffix}");
+                let result = async {
+                    osc.command(dir, &["api", "-X", "DELETE", &path]).await?;
+                    assert_absent(api, &format!("{path}/_meta")).await
+                }
+                .await;
+                observe_rust_osc(evidence, "obsr_project_write", action, result.is_ok());
+            }
+        }
+        if let Err(error) = remove_project(api, &other).await {
+            errors.push(format!("Rust osc fixture cleanup: {error:#}"));
         }
     }
-    let upload_checks = repository_uploads::run(api, tools, [a, b], osc, evidence).await;
+    let upload_checks = repository_uploads::run(api, tools, [a, b], evidence).await;
     observe_write(
         evidence,
         "obsr_project_write",
@@ -2088,15 +2066,14 @@ async fn write_twins(
         );
     }
     let projects = [a, b];
-    let mut errors = Vec::new();
     for (suite, result) in [
         (
             "project",
-            project_writes::run(api, tools, projects, osc, evidence).await,
+            project_writes::run(api, tools, projects, evidence).await,
         ),
         (
             "resource",
-            resource_writes::run(api, tools, projects, osc, evidence).await,
+            resource_writes::run(api, tools, projects, evidence).await,
         ),
         (
             "source",
@@ -2118,10 +2095,7 @@ async fn write_twins(
             "yocto",
             yocto_writes::run(api, tools, projects, osc, evidence).await,
         ),
-        (
-            "scm",
-            scm_writes::run(api, tools, projects, osc, evidence).await,
-        ),
+        ("scm", scm_writes::run(api, tools, projects, evidence).await),
         (
             "build",
             build_writes::run(api, endpoints, projects, osc, evidence, traces).await,
@@ -2299,17 +2273,13 @@ pub(super) async fn run(
     } else {
         for (tool, action) in write_inventory() {
             let key = key(tool, action);
-            // Trigger is an OBSR-specific secret-input path; the other osc
-            // comparators still require both clients.
-            let rust_only = (tool, action) == ("obsr_token_write", "trigger");
-            let osc = (!rust_only && actions.contains(&key)).then_some([false; 2]);
+            let rust_osc = RustOsc::expected(actions.contains(&key));
             evidence.insert(
                 key,
                 Evidence {
                     effect: "write",
                     comparison: "no_write_oracle",
-                    osc,
-                    rust_osc: rust_only.then_some(false),
+                    rust_osc,
                     sysrq_dispatch: None,
                 },
             );
@@ -2400,7 +2370,7 @@ pub(super) async fn run(
             !super::native::is_required(action)
                 && !is_deferred(action)
                 && !is_artifact_matrix_action(action)
-                && !entry.passed()
+                && !entry.passed(actions.contains(*action))
         })
         .map(|(action, _)| action.as_str())
         .collect::<Vec<_>>();
@@ -2474,6 +2444,47 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_acceptance_requires_the_mapped_consumer_and_a_base_match() -> Result<()> {
+        let actions = osc_actions()?;
+        let tool = "obsr_token_write";
+        let trigger = key(tool, "trigger");
+        let required = actions.contains(&trigger);
+        assert!(required, "Rust CLI trigger has a dedicated comparator");
+        let mut rows = BTreeMap::from([(
+            trigger.clone(),
+            Evidence {
+                effect: "write",
+                comparison: "matched",
+                rust_osc: RustOsc::expected(required),
+                sysrq_dispatch: None,
+            },
+        )]);
+        assert!(!rows[&trigger].passed(required));
+        assert_eq!(
+            serde_json::to_value(&rows[&trigger])?["rust_osc"],
+            "missing"
+        );
+
+        observe_rust_osc(&mut rows, tool, "trigger", false);
+        assert!(!rows[&trigger].passed(required));
+        assert_eq!(serde_json::to_value(&rows[&trigger])?["rust_osc"], "failed");
+
+        observe_rust_osc(&mut rows, tool, "trigger", true);
+        assert!(rows[&trigger].passed(required));
+        assert_eq!(serde_json::to_value(&rows[&trigger])?["rust_osc"], "passed");
+
+        let row = rows.get_mut(&trigger).context("missing trigger row")?;
+        row.comparison = "different";
+        assert!(!row.passed(required));
+        row.comparison = "matched";
+        row.rust_osc = RustOsc::NotApplicable;
+        assert!(!row.passed(required));
+        assert!(row.passed(false));
+        assert_eq!(serde_json::to_value(row)?["rust_osc"], "not_applicable");
+        Ok(())
+    }
 
     fn race_reply(status: StatusCode, result: Value) -> Reply {
         Reply {

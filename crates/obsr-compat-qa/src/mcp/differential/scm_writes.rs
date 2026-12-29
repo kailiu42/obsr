@@ -5,7 +5,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{Api, Evidence, Osc, PACKAGE, Tools, confirmed, observe_write, same, web_json};
+use super::{Api, Evidence, PACKAGE, Tools, confirmed, observe_write, same, web_json};
 
 const ADMIN: &str = "obsr_scm_admin_write";
 const SCM: &str = "obsr_scm_write";
@@ -471,7 +471,6 @@ pub(super) async fn run(
     api: &Api<'_>,
     tools: &Tools<'_>,
     projects: [&str; 2],
-    _osc: Option<&Osc<'_>>,
     evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
     let ids = projects.map(|project| {

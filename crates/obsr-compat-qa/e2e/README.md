@@ -24,15 +24,15 @@ they use the same `obsr-dev` cluster name and `deploy/kind/.state` directory.
 ### MCP acceptance
 
 Use an isolated x86-64 Linux runner with Docker or Podman, a free `obsr-dev`
-cluster name, and no existing `deploy/kind/.state` directory. Install `cpio`,
-`binutils`, `rpm` (including `rpmkeys` and Python bindings), `dpkg-dev`, GnuPG,
-`xz`, `jq`, and OpenSSL. Map
+cluster name, and no existing `deploy/kind/.state` directory. Install the
+[Kind prerequisites](../../../deploy/kind/README.md#start-and-inspect)
+and put `kind`, `kubectl`, and `helm` on `PATH`. Install Rust, `cpio`,
+`binutils`, `rpm` (including `rpmkeys`), `dpkg-dev`, GnuPG, `xz`, and
+`xmllint`. Map
 `api`, `build`, `id`, `mcp`, `storage`, `download`, and `worker` under
 `obsr.localhost` to `127.0.0.1` for the duration of the run.
 
 ```sh
-bash crates/obsr-compat-qa/e2e/env.sh tools
-export PATH="$PWD/target/compat/e2e/bin:$PATH"
 bash crates/obsr-compat-qa/e2e/mcp.sh all
 ```
 
@@ -40,7 +40,8 @@ The runner creates and tears down its own cluster. It uses real Keycloak
 sessions, runs the Gateway and Ingress paths, and includes live expiry checks
 (the upload session lifetime is 30 minutes). `all --skip-build` reuses the
 local `smoke` images; use it only when they were built from the tested
-revision.
+revision. It builds the Rust `osc` CLI by default; set `OBSR_MCP_OSC` to
+use an existing Rust `osc` executable.
 
 Use `mcp.sh routes` to verify the switch to Ingress and the subsequent
 MCP-disabled Gateway deployment without provisioning build roots. This is
@@ -67,18 +68,24 @@ numerical queries from a configured monitor.
 Stock Kind acceptance keeps the isolated source-service and Yocto layer
 snapshot cases explicitly unaccepted under OBSR-578. They are not counted
 as passing comparisons. The stock aggregate still requires all other
-comparisons, including the per-format reports from the real RPM/deb
-lifecycle for artifact reads. On an already approved isolated environment,
+comparisons. In `all`, the harness checks signed artifacts and performs
+native RPM and Debian installs. It also runs a separate Rust `osc` build
+lifecycle for each format, compares the resulting binary lists with MCP,
+and confirms project deletion. Each lifecycle has its own log; the report's
+`rust-osc-build.json` records `passed` or `failed` separately for `rpm` and
+`deb`. On an already approved isolated environment,
 `OBSR_MCP_COMPARE_ISOLATED_SERVICES=1` can collect the source-service write
 observations without changing the stock acceptance scope.
 
-Use `mcp.sh compare` to exercise the MCP, Web API and osc operation
-comparisons on synthetic fixtures without running the build or fault
-phases. The report still lists any operation without a passing comparison.
+Use `mcp.sh compare` to exercise MCP, XML API, Web API, and Rust `osc`
+operation comparisons on synthetic fixtures without running the real build,
+native install, or fault phases. The report still lists any operation
+without a passing comparison. Use `mcp.sh all` for real artifact-read
+comparisons and complete acceptance evidence.
 
 Use `mcp.sh controls` for the Gateway Host check, request lifecycle checks,
 and business comparisons that require an RPM build root and worker. It does
-not run the Debian build or the fault matrix.
+not run the RPM and Debian `osc` build lifecycles or the fault matrix.
 
 The request lifecycle checks require evidence of in-flight SSE cancellation
 on both endpoints, a late write reply without automatic replay, and one

@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Api, Evidence, Oracle, Osc, Read, ReadDetail, Representation, Tools, Trace, assert_absent, key,
-    mcp_text, project_body, reads, remove_project, rpc_read, web_json,
+    Api, Evidence, Oracle, Osc, Read, ReadDetail, Representation, RustOsc, Tools, Trace,
+    assert_absent, key, mcp_text, project_body, reads, remove_project, rpc_read, web_json,
 };
 
 const TOOL: &str = "obsr_yocto_read";
@@ -206,10 +206,10 @@ async fn observe(
     row.evidence.comparison = "invalid_oracle_setup";
     check_direct(&before, operation.action, expected)?;
     let reply = rpc_read(tools, operation, &oracle.args, row.trace_log, row.detail).await;
-    if let (Some(osc), Some(status)) = (osc, row.evidence.osc.as_mut()) {
-        for (index, python) in [false, true].into_iter().enumerate() {
-            status[index] = osc.oracle(python, &oracle, &before).await.is_ok();
-        }
+    if let Some(osc) = osc
+        && row.evidence.rust_osc.required()
+    {
+        row.evidence.rust_osc = RustOsc::observed(osc.oracle(&oracle, &before).await.is_ok());
     }
     // Re-read after every ingress attempt, including a rejected or lost reply.
     row.evidence.comparison = "read_state_unverified";
@@ -271,11 +271,9 @@ pub(super) async fn run(
                 let mut observed = Evidence {
                     effect: "read",
                     comparison: "invalid_oracle_setup",
-                    osc: evidence
+                    rust_osc: evidence
                         .get(&name)
-                        .and_then(|row| row.osc)
-                        .map(|_| [false; 2]),
-                    rust_osc: None,
+                        .map_or(RustOsc::NotApplicable, |row| row.rust_osc),
                     sysrq_dispatch: None,
                 };
                 if let Err(error) = observe(

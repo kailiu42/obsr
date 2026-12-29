@@ -8,9 +8,9 @@ use tokio::time::{sleep, timeout};
 
 use super::super::lifecycle;
 use super::{
-    ARCH, Api, Evidence, Oracle, Osc, REPO, ReadDetail, Tools, Trace, canonical_xml, observe_osc,
-    observe_write, reads, remove_project, resource_writes, same, stock_reads, token_writes,
-    web_json,
+    ARCH, Api, Evidence, Oracle, Osc, REPO, ReadDetail, RustOsc, Tools, Trace, canonical_xml,
+    observe_rust_osc, observe_write, reads, remove_project, resource_writes, same, stock_reads,
+    token_writes, web_json,
 };
 
 #[path = "sysrq.rs"]
@@ -247,6 +247,7 @@ async fn evaluate(
     target: Target<'_>,
     osc: Option<&Osc<'_>>,
     evidence: &mut BTreeMap<String, Evidence>,
+    errors: &mut Vec<String>,
 ) -> Result<()> {
     let recipe = SPEC.replacen(PACKAGE, EVALUATED_NAME, 1);
     let path = target.source();
@@ -289,17 +290,17 @@ async fn evaluate(
         );
         Ok(())
     });
+    same(&before, &api.get(&path).await?)?;
     if let Some(osc) = osc {
-        let canonical = canonical_xml(expected.as_bytes(), &[])?;
-        for (index, python) in [false, true].into_iter().enumerate() {
+        let comparison = async {
+            let canonical = canonical_xml(expected.as_bytes(), &[])?;
+            let file = format!("{PACKAGE}.spec");
+            let cwd = osc.cwd();
+            fs::write(cwd.join(&file), &recipe).context("write the evaluated recipe")?;
             let result = async {
-                let cwd = osc.cwd(python);
-                let file = format!("{PACKAGE}.spec");
-                fs::write(cwd.join(&file), &recipe)?;
                 let reply = osc
                     .command(
-                        python,
-                        &cwd,
+                        cwd,
                         &["buildinfo", target.project, PACKAGE, REPO, ARCH, &file],
                     )
                     .await?;
@@ -307,13 +308,17 @@ async fn evaluate(
                     canonical_xml(&reply, &[])? == canonical,
                     "osc evaluated buildinfo differs"
                 );
-                Ok::<_, anyhow::Error>(())
+                same(&before, &api.get(&path).await?)
             }
             .await;
-            observe_osc(evidence, EVALUATE, "buildinfo", index, result.is_ok());
+            observe_rust_osc(evidence, EVALUATE, "buildinfo", result.is_ok());
+            result
+        }
+        .await;
+        if let Err(error) = comparison {
+            errors.push(format!("Rust osc evaluated buildinfo: {error:#}"));
         }
     }
-    same(&before, &api.get(&path).await?)?;
     actual
 }
 
@@ -504,6 +509,37 @@ async fn rebuild(
         .context("direct rebuild fixture")?;
     ensure!(left == right, "MCP and direct rebuild outcomes differ");
     Ok(())
+}
+
+async fn rebuild_osc(
+    api: &Api<'_>,
+    osc: &Osc<'_>,
+    [mcp, direct]: [Target<'_>; 2],
+    evidence: &mut BTreeMap<String, Evidence>,
+) -> Result<()> {
+    let (mcp_before, direct_before) = tokio::try_join!(mcp.jobs(api), direct.jobs(api))?;
+    ensure!(
+        direct_before
+            .last()
+            .is_some_and(|(outcome, _)| successful(outcome)),
+        "osc rebuild requires a successful baseline"
+    );
+    let result = async {
+        osc.command(
+            osc.cwd(),
+            &["rebuild", direct.project, direct.package, REPO, ARCH],
+        )
+        .await?;
+        rebuilt(api, direct, &direct_before).await?;
+        ensure!(
+            mcp.jobs(api).await? == mcp_before,
+            "osc rebuild changed the MCP fixture history"
+        );
+        Ok(())
+    }
+    .await;
+    observe_rust_osc(evidence, WRITE, "rebuild", result.is_ok());
+    result
 }
 
 async fn rpm(api: &Api<'_>, target: Target<'_>) -> Result<String> {
@@ -719,28 +755,33 @@ async fn saved_buildinfo(
     let mut entry = Evidence {
         effect: "read",
         comparison,
-        osc: Some([false; 2]),
-        rust_osc: None,
+        rust_osc: RustOsc::expected(true),
         sysrq_dispatch: None,
     };
-    if let Some(osc) = osc {
+    let osc_result = if let Some(osc) = osc {
         let oracle = Oracle {
             method: Method::GET,
             path: format!("{}/_buildinfo", target.build()),
             args: serde_json::Value::Null,
         };
-        let direct =
-            Api::representation(api.request(Method::GET, &oracle.path, None).await?).await?;
-        entry.osc = Some([
-            osc.oracle(false, &oracle, &direct).await.is_ok(),
-            osc.oracle(true, &oracle, &direct).await.is_ok(),
-        ]);
-    }
-    let passed = entry.passed();
+        match api.get(&oracle.path).await {
+            Ok(direct) => {
+                let result = osc.oracle(&oracle, &direct).await;
+                entry.rust_osc = RustOsc::observed(result.is_ok());
+                result
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(())
+    };
+    let passed = entry.passed(true);
+    let rust_osc = entry.rust_osc;
     evidence.insert(super::key(read.tool, read.action), entry);
+    osc_result.context("saved buildinfo Rust osc comparison")?;
     ensure!(
         passed,
-        "saved buildinfo: {comparison} ({:?})",
+        "saved buildinfo: {comparison} ({:?}), Rust osc: {rust_osc:?}",
         detail.reason
     );
     Ok(())
@@ -765,7 +806,7 @@ async fn exercise(
     left?;
     right?;
     let mut errors = Vec::new();
-    let result = evaluate(api, tools, mcp, osc, evidence).await;
+    let result = evaluate(api, tools, mcp, osc, evidence, &mut errors).await;
     record(evidence, &mut errors, EVALUATE, "buildinfo", result);
 
     let (left, right) = tokio::join!(until(|| mcp.settled(api)), until(|| direct.settled(api)));
@@ -784,21 +825,10 @@ async fn exercise(
             let result = rebuild(api, tools, targets, command).await;
             record(evidence, &mut errors, WRITE, command.action(), result);
         }
-        if let Some(osc) = osc {
-            for (index, python) in [false, true].into_iter().enumerate() {
-                let result = async {
-                    let before = direct.jobs(api).await?;
-                    osc.command(
-                        python,
-                        &osc.cwd(python),
-                        &["rebuild", direct.project, PACKAGE, REPO, ARCH],
-                    )
-                    .await?;
-                    rebuilt(api, direct, &before).await
-                }
-                .await;
-                observe_osc(evidence, WRITE, "rebuild", index, result.is_ok());
-            }
+        if let Some(osc) = osc
+            && let Err(error) = rebuild_osc(api, osc, targets, evidence).await
+        {
+            errors.push(format!("Rust osc rebuild: {error:#}"));
         }
         let names = [rpm(api, mcp).await?, rpm(api, direct).await?];
         let [left_path, right_path] = [

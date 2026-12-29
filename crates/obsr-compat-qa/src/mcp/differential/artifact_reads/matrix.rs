@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, io, path::Path};
 use anyhow::Result;
 use serde::Serialize;
 
-use super::{Format, Observation, osc_actions, report};
+use super::{Format, Observation, RustOsc, osc_actions, report};
 
 struct Requirement {
     action: &'static str,
@@ -118,18 +118,19 @@ impl FormatEvidence {
         if !row.matched {
             return Status::FailedComparison;
         }
-        match row.osc {
-            None if osc_required => Status::MissingOscComparison,
-            Some(results) if results != [true; 2] => Status::FailedOscComparison,
-            _ => Status::Passed,
+        match row.rust_osc {
+            state if state.passed(osc_required) => Status::Passed,
+            RustOsc::Missing | RustOsc::NotApplicable if osc_required => {
+                Status::MissingOscComparison
+            }
+            _ => Status::FailedOscComparison,
         }
     }
 
     fn passed(&self, osc: &BTreeSet<String>) -> bool {
         // The producer also fails a format if any of its supplemental probes fail.
-        matches!(self, Self::Read(rows) if !rows.is_empty() && rows.iter().all(|row| {
-            row.passed() && (row.osc.is_some() || !osc.contains(&row.action))
-        }))
+        matches!(self, Self::Read(rows) if !rows.is_empty()
+            && rows.iter().all(|row| row.passed(osc.contains(&row.action))))
     }
 }
 
@@ -240,21 +241,21 @@ mod tests {
 
     fn report_rows(format: Format) -> Vec<Value> {
         let mut rows = vec![
-            json!({"action":"obsr_artifact_read.binaries_download", "scope":"build_binary", "matched":true, "osc":[true,true]}),
-            json!({"action":"obsr_artifact_read.download_build_binary", "scope":"build_binary", "matched":true}),
-            json!({"action":"obsr_artifact_read.download_build_log", "scope":"archived_log", "matched":true}),
-            json!({"action":"obsr_artifact_read.log_get", "scope":"bounded_archived_log", "matched":true, "osc":[true,true]}),
-            json!({"action":"obsr_artifact_read.log_metadata", "scope":"archived_log_entry", "matched":true, "osc":[true,true]}),
-            json!({"action":"obsr_artifact_read.published_descendant", "scope":"published_binary", "matched":true}),
-            json!({"action":"obsr_artifact_read.published_repository", "scope":"published_directory", "matched":true}),
-            json!({"action":"obsr_artifact_read.stream_build_log", "scope":"completed_attempt_end_only", "matched":true}),
+            json!({"action":"obsr_artifact_read.binaries_download", "scope":"build_binary", "matched":true, "rust_osc":"passed"}),
+            json!({"action":"obsr_artifact_read.download_build_binary", "scope":"build_binary", "matched":true, "rust_osc":"not_applicable"}),
+            json!({"action":"obsr_artifact_read.download_build_log", "scope":"archived_log", "matched":true, "rust_osc":"not_applicable"}),
+            json!({"action":"obsr_artifact_read.log_get", "scope":"bounded_archived_log", "matched":true, "rust_osc":"passed"}),
+            json!({"action":"obsr_artifact_read.log_metadata", "scope":"archived_log_entry", "matched":true, "rust_osc":"passed"}),
+            json!({"action":"obsr_artifact_read.published_descendant", "scope":"published_binary", "matched":true, "rust_osc":"not_applicable"}),
+            json!({"action":"obsr_artifact_read.published_repository", "scope":"published_directory", "matched":true, "rust_osc":"not_applicable"}),
+            json!({"action":"obsr_artifact_read.stream_build_log", "scope":"completed_attempt_end_only", "matched":true, "rust_osc":"not_applicable"}),
         ];
         let index_scopes: &[_] = match format {
             Format::Rpm => &["rpm_repomd"],
             Format::Deb => &["deb_release", "deb_packages"],
         };
         rows.extend(index_scopes.iter().map(|scope| {
-            json!({"action":"obsr_artifact_read.published_descendant", "scope":scope, "matched":true})
+            json!({"action":"obsr_artifact_read.published_descendant", "scope":scope, "matched":true, "rust_osc":"not_applicable"})
         }));
         rows
     }
@@ -316,16 +317,47 @@ mod tests {
         );
 
         let mut deb = report_rows(Format::Deb);
-        for (osc, expected) in [
-            (Value::Null, "missing_osc_comparison"),
-            (json!([true, false]), "failed_osc_comparison"),
-            (json!([true]), "invalid_format"),
+        let valid = deb[0].clone();
+        for (fields, expected) in [
+            (json!({}), "invalid_format"),
+            (json!({"osc": [true, true]}), "invalid_format"),
+            (json!({"rust_osc": true}), "invalid_format"),
+            (
+                json!({"rust_osc": "passed", "osc": [true, true]}),
+                "invalid_format",
+            ),
+            (
+                json!({"rust_osc": "passed", "unexpected": true}),
+                "invalid_format",
+            ),
+            (json!({"rust_osc": "missing"}), "missing_osc_comparison"),
+            (
+                json!({"rust_osc": "not_applicable"}),
+                "missing_osc_comparison",
+            ),
+            (json!({"rust_osc": "failed"}), "failed_osc_comparison"),
         ] {
-            deb[0]["osc"] = osc;
+            deb[0] = json!({"action": artifact, "scope": "build_binary", "matched": true});
+            deb[0]
+                .as_object_mut()
+                .context("expected artifact row")?
+                .extend(
+                    fields
+                        .as_object()
+                        .context("expected status fields")?
+                        .clone(),
+                );
             write_deb(&deb)?;
             assert_eq!(status(artifact, "build_binary")?, expected);
         }
-        deb[0]["osc"] = json!([true, true]);
+        deb[0] = valid;
+        deb[1]["rust_osc"] = json!("passed");
+        write_deb(&deb)?;
+        assert_eq!(
+            status("obsr_artifact_read.download_build_binary", "build_binary")?,
+            "failed_osc_comparison"
+        );
+        deb[1]["rust_osc"] = json!("not_applicable");
         deb[0]["matched"] = json!(false);
         write_deb(&deb)?;
         assert_eq!(status(artifact, "build_binary")?, "failed_comparison");
@@ -345,14 +377,22 @@ mod tests {
             "action": "obsr_artifact_read.cpio",
             "scope": "selected_binary_archive",
             "matched": false,
-            "osc": [true, true],
+            "rust_osc": "passed",
         }));
-        report::write(path.path(), Format::Deb.report(), &deb)?;
-        let outcome = gate(path.path())?;
-        assert!(!outcome.passed());
-        assert!(outcome.actions().all(|(_, passed)| passed));
-        assert!(outcome.formats[0].passed);
-        assert!(!outcome.formats[1].passed);
+        let assert_failed_format = |deb: &[Value]| -> Result<()> {
+            report::write(path.path(), Format::Deb.report(), &deb)?;
+            let outcome = gate(path.path())?;
+            assert!(!outcome.passed());
+            assert!(outcome.actions().all(|(_, passed)| passed));
+            assert!(outcome.formats[0].passed);
+            assert!(!outcome.formats[1].passed);
+            Ok(())
+        };
+        assert_failed_format(&deb)?;
+        let supplemental = deb.last_mut().context("missing supplemental probe")?;
+        supplemental["matched"] = json!(true);
+        supplemental["rust_osc"] = json!("not_applicable");
+        assert_failed_format(&deb)?;
         Ok(())
     }
 }

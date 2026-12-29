@@ -1,11 +1,15 @@
 use std::{
+    fmt,
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeOwned},
+};
 
 const PHASES: &[&str] = &[
     "both",
@@ -85,6 +89,101 @@ pub(super) fn write(report: &Path, name: &str, value: &impl Serialize) -> Result
 pub(super) fn read<T: DeserializeOwned>(report: &Path, name: &str) -> Result<T> {
     let file = File::open(report.join(name)).with_context(|| format!("missing evidence {name}"))?;
     serde_json::from_reader(file).with_context(|| format!("invalid evidence {name}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BuildStatus {
+    Passed,
+    Failed,
+    Missing,
+    Invalid,
+}
+
+impl BuildStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "通过",
+            Self::Failed => "失败",
+            Self::Missing => "缺少证据",
+            Self::Invalid => "无效证据",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RustOscBuild {
+    rpm: BuildStatus,
+    deb: BuildStatus,
+}
+
+impl RustOscBuild {
+    fn load(report: &Path) -> Self {
+        let status = match read(report, "rust-osc-build.json") {
+            Ok(build) => return build,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                BuildStatus::Missing
+            }
+            Err(_) => BuildStatus::Invalid,
+        };
+        Self {
+            rpm: status,
+            deb: status,
+        }
+    }
+
+    fn passed(&self) -> bool {
+        self.rpm == BuildStatus::Passed && self.deb == BuildStatus::Passed
+    }
+}
+
+impl<'de> Deserialize<'de> for RustOscBuild {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum Format {
+            Rpm,
+            Deb,
+        }
+
+        struct BuildVisitor;
+
+        impl<'de> de::Visitor<'de> for BuildVisitor {
+            type Value = RustOscBuild;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object with RPM and deb build statuses")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut build = RustOscBuild {
+                    rpm: BuildStatus::Missing,
+                    deb: BuildStatus::Missing,
+                };
+                while let Some(format) = map.next_key::<Format>()? {
+                    let (key, status) = match format {
+                        Format::Rpm => ("rpm", &mut build.rpm),
+                        Format::Deb => ("deb", &mut build.deb),
+                    };
+                    if *status != BuildStatus::Missing {
+                        return Err(de::Error::duplicate_field(key));
+                    }
+                    *status = match map.next_value::<serde_json::Value>()?.as_str() {
+                        Some("passed") => BuildStatus::Passed,
+                        Some("failed") => BuildStatus::Failed,
+                        _ => BuildStatus::Invalid,
+                    };
+                }
+                Ok(build)
+            }
+        }
+
+        deserializer.deserialize_map(BuildVisitor)
+    }
 }
 
 pub(super) fn summarize(report: &Path) -> Result<()> {
@@ -168,7 +267,8 @@ pub(super) fn summarize(report: &Path) -> Result<()> {
         }
     }
     let artifacts_passed = read::<bool>(report, "native-install.json").is_ok_and(|value| value);
-    let osc_twins_passed = read::<bool>(report, "osc-build-twins.json").is_ok_and(|value| value);
+    let rust_osc_build = RustOscBuild::load(report);
+    let rust_osc_build_passed = rust_osc_build.passed();
     writeln!(
         &mut evidence,
         "- RPM/deb 签名与安装：{}",
@@ -180,12 +280,14 @@ pub(super) fn summarize(report: &Path) -> Result<()> {
     )?;
     writeln!(
         &mut evidence,
-        "- RPM/deb 与两个 osc 客户端的产物对照：{}",
-        if osc_twins_passed {
+        "- Rust osc RPM/deb 构建：{}\n  - RPM：{}\n  - deb：{}",
+        if rust_osc_build_passed {
             "通过"
         } else {
             "未通过或缺少证据"
-        }
+        },
+        rust_osc_build.rpm.label(),
+        rust_osc_build.deb.label(),
     )?;
     let artifact_reads = super::differential::gate_artifact_reads(report)?;
     writeln!(
@@ -226,7 +328,7 @@ pub(super) fn summarize(report: &Path) -> Result<()> {
         && passed_matrix
         && native_passed
         && artifacts_passed
-        && osc_twins_passed
+        && rust_osc_build_passed
         && artifact_reads.passed();
     write(
         report,
@@ -234,7 +336,8 @@ pub(super) fn summarize(report: &Path) -> Result<()> {
         &serde_json::json!({
             "passed": success, "phases": stages, "missing": missing,
             "egress_passed": passed_egress, "matrix_passed": passed_matrix, "artifacts_passed": artifacts_passed,
-            "native_passed": native_passed, "native": native, "osc_twins_passed": osc_twins_passed,
+            "native_passed": native_passed, "native": native,
+            "rust_osc_build": rust_osc_build, "rust_osc_build_passed": rust_osc_build_passed,
             "artifact_reads": artifact_reads, "deferred_actions": deferred,
             "sysrq_kvm_execution": "unaccepted",
         }),
@@ -257,18 +360,103 @@ mod tests {
         let mut phase = Phase::new("both".to_owned());
         phase.observe("catalog", Ok(()));
         phase.finish(report.path())?;
-        assert!(summarize(report.path()).is_err());
+        write(report.path(), "osc-build-twins.json", &true)?;
+        let exit = summarize(report.path());
         let result = read::<serde_json::Value>(report.path(), "report.json")?;
+        assert!(exit.is_err());
         assert_eq!(result["passed"], false);
         assert_eq!(result["artifacts_passed"], false);
         assert_eq!(result["native_passed"], false);
-        assert_eq!(result["osc_twins_passed"], false);
+        assert_eq!(result["rust_osc_build_passed"], false);
+        assert_eq!(
+            result["rust_osc_build"],
+            serde_json::json!({"rpm": "missing", "deb": "missing"}),
+        );
+        assert!(result.get("osc_twins_passed").is_none());
         assert_eq!(result["artifact_reads"]["passed"], false);
         let missing = result["missing"]
             .as_array()
             .context("missing phases array")?;
         assert!(missing.iter().any(|phase| phase == "readonly"));
         assert!(!missing.iter().any(|phase| phase == "both"));
+        Ok(())
+    }
+
+    #[test]
+    fn rust_osc_build_statuses_agree_in_both_reports() -> Result<()> {
+        for (input, rpm, deb, markdown) in [
+            (
+                r#"{"rpm":"passed"}"#,
+                "passed",
+                "missing",
+                "未通过或缺少证据\n  - RPM：通过\n  - deb：缺少证据",
+            ),
+            (
+                // The deb build completed but its project cleanup failed.
+                r#"{"rpm":"passed","deb":"failed"}"#,
+                "passed",
+                "failed",
+                "未通过或缺少证据\n  - RPM：通过\n  - deb：失败",
+            ),
+            (
+                r#"{"rpm":true,"deb":"passed"}"#,
+                "invalid",
+                "passed",
+                "未通过或缺少证据\n  - RPM：无效证据\n  - deb：通过",
+            ),
+            (
+                "true",
+                "invalid",
+                "invalid",
+                "未通过或缺少证据\n  - RPM：无效证据\n  - deb：无效证据",
+            ),
+            (
+                r#"{"rpm":"failed","rpm":"passed","deb":"passed"}"#,
+                "invalid",
+                "invalid",
+                "未通过或缺少证据\n  - RPM：无效证据\n  - deb：无效证据",
+            ),
+            (
+                r#"{"rpm":"passed","deb":"passed","python":true}"#,
+                "invalid",
+                "invalid",
+                "未通过或缺少证据\n  - RPM：无效证据\n  - deb：无效证据",
+            ),
+            (
+                r#"["passed","passed"]"#,
+                "invalid",
+                "invalid",
+                "未通过或缺少证据\n  - RPM：无效证据\n  - deb：无效证据",
+            ),
+            (
+                r#"{"rpm":"passed","deb":"passed"}"#,
+                "passed",
+                "passed",
+                "通过\n  - RPM：通过\n  - deb：通过",
+            ),
+        ] {
+            let report = tempfile::tempdir()?;
+            fs::write(report.path().join("rust-osc-build.json"), input)?;
+            let exit = summarize(report.path());
+            let json = read::<serde_json::Value>(report.path(), "report.json")?;
+            assert_eq!(
+                json["rust_osc_build"],
+                serde_json::json!({"rpm": rpm, "deb": deb}),
+                "{input}",
+            );
+            assert_eq!(
+                json["rust_osc_build_passed"],
+                rpm == "passed" && deb == "passed",
+                "{input}",
+            );
+            assert!(exit.is_err(), "other acceptance evidence is absent");
+            assert_eq!(json["passed"], exit.is_ok(), "{input}");
+            let text = fs::read_to_string(report.path().join("report.md"))?;
+            assert!(
+                text.contains(&format!("Rust osc RPM/deb 构建：{markdown}\n")),
+                "{input}",
+            );
+        }
         Ok(())
     }
 }

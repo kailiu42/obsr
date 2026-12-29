@@ -6,7 +6,7 @@ use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{ARCH, Api, Evidence, Osc, REPO, Representation, Tools, key};
+use super::{ARCH, Api, Evidence, REPO, Representation, Tools, key};
 use crate::checksum::lowercase_hex;
 
 const READ: &str = "obsr_artifact_read";
@@ -193,7 +193,6 @@ pub(super) async fn run(
     api: &Api<'_>,
     tools: &Tools<'_>,
     [mcp, direct]: [&str; 2],
-    _osc: Option<&Osc<'_>>,
     evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
     let (file, digest) = fixture()?;

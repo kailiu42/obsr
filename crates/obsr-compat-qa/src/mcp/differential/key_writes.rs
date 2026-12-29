@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Api, Evidence, Osc, Tools, assert_absent, confirmed, observe_osc, observe_write,
+    Api, Evidence, Osc, Tools, assert_absent, confirmed, observe_rust_osc, observe_write,
     remove_project, web_json,
 };
 
@@ -337,11 +337,8 @@ async fn exercise_osc(
     osc: &Osc<'_>,
     project: &str,
     ancestor: &PublicKey,
-    index: usize,
     evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
-    let python = index == 1;
-    let cwd = osc.cwd(python);
     create_project(api, project).await?;
     let mut before = public_key(api, project).await?;
     inherited(&before, ancestor)?;
@@ -353,13 +350,15 @@ async fn exercise_osc(
         if matches!(action, Action::Extend) {
             before = shorten(api, project, &before).await?;
         }
-        osc.command(python, &cwd, &["signkey", flag, project])
-            .await
-            .with_context(|| format!("osc {}", action.name()))?;
-        let after = public_key(api, project).await?;
-        action.check(&before, &after, ancestor)?;
-        observe_osc(evidence, TOOL, action.name(), index, true);
-        before = after;
+        let result = async {
+            osc.command(osc.cwd(), &["signkey", flag, project]).await?;
+            let after = public_key(api, project).await?;
+            action.check(&before, &after, ancestor)?;
+            Ok::<_, anyhow::Error>(after)
+        }
+        .await;
+        observe_rust_osc(evidence, TOOL, action.name(), result.is_ok());
+        before = result.with_context(|| format!("Rust osc {}", action.name()))?;
     }
     Ok(())
 }
@@ -404,10 +403,8 @@ pub(super) async fn run(
     let root = format!("{}-keys", projects[1]);
     let mcp = format!("{root}:mcp");
     let direct = format!("{root}:direct");
-    let consumers = osc.map(|_| [format!("{root}:rust"), format!("{root}:python")]);
-    let children = [&mcp, &direct]
-        .into_iter()
-        .chain(consumers.iter().flatten());
+    let consumer = osc.map(|_| format!("{root}:rust"));
+    let children = [&mcp, &direct].into_iter().chain(consumer.as_ref());
     for project in children.clone().chain([&root]) {
         assert_absent(api, &format!("/source/{project}/_meta")).await?;
     }
@@ -422,11 +419,9 @@ pub(super) async fn run(
         );
         let mut comparisons =
             exercise_twins(api, tools, [&mcp, &direct], &ancestor, evidence).await;
-        if let Some((osc, consumers)) = osc.zip(consumers.as_ref()) {
-            for (index, project) in consumers.iter().enumerate() {
-                let observed = exercise_osc(api, osc, project, &ancestor, index, evidence).await;
-                comparisons = comparisons.and(observed);
-            }
+        if let Some((osc, project)) = osc.zip(consumer.as_ref()) {
+            let observed = exercise_osc(api, osc, project, &ancestor, evidence).await;
+            comparisons = comparisons.and(observed);
         }
         comparisons
     }

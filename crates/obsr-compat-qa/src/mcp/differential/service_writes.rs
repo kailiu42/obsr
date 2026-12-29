@@ -7,7 +7,7 @@ use roxmltree::{Document, Node};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
-use super::{Api, Evidence, Osc, Tools, XML, assert_absent, key, observe_osc, observe_write};
+use super::{Api, Evidence, Osc, Tools, XML, assert_absent, key, observe_rust_osc, observe_write};
 use crate::checksum::lowercase_hex;
 
 const TOOL: &str = "obsr_service_write";
@@ -454,35 +454,35 @@ async fn direct_merge(
     Ok(())
 }
 
-async fn osc_pair(fixture: Fixture<'_, '_>, osc: &Osc<'_>, python: bool) -> (bool, Result<()>) {
-    let cwd = osc.cwd(python);
+async fn osc_pair(
+    fixture: Fixture<'_, '_>,
+    osc: &Osc<'_>,
+    evidence: &mut BTreeMap<String, Evidence>,
+) -> Result<()> {
+    let before = fixture
+        .seed()
+        .await
+        .context("seed Rust osc service fixture")?;
+    let cwd = osc.cwd();
     let rerun = async {
-        let before = fixture.seed().await?;
         osc.command(
-            python,
-            &cwd,
+            cwd,
             &["service", "remoterun", fixture.project, fixture.package],
         )
         .await?;
-        let run = fixture.rerun(&before).await?;
-        Ok((before, run))
+        fixture.rerun(&before).await
     }
     .await;
-    let (before, run) = match rerun {
-        Ok(states) => states,
-        Err(error) => return (false, Err(error)),
-    };
+    observe_rust_osc(evidence, TOOL, "run", rerun.is_ok());
+    let run = rerun.context("Rust osc service remoterun")?;
     let merged = async {
-        osc.command(
-            python,
-            &cwd,
-            &["service", "merge", fixture.project, fixture.package],
-        )
-        .await?;
+        osc.command(cwd, &["service", "merge", fixture.project, fixture.package])
+            .await?;
         fixture.merged(&before, &run).await
     }
     .await;
-    (true, merged)
+    observe_rust_osc(evidence, TOOL, "merge", merged.is_ok());
+    merged.context("Rust osc service merge")
 }
 
 pub(super) async fn run(
@@ -548,28 +548,15 @@ pub(super) async fn run(
             }
         }
     }
-    if let Some(osc) = osc {
-        let outcomes = tokio::join!(
-            osc_pair(
-                Fixture::new(api, projects[1], "service-write-osc-rust"),
-                osc,
-                false,
-            ),
-            osc_pair(
-                Fixture::new(api, projects[1], "service-write-osc-python"),
-                osc,
-                true,
-            ),
-        );
-        for (index, (ran, merged)) in [outcomes.0, outcomes.1].into_iter().enumerate() {
-            observe_osc(evidence, TOOL, "run", index, ran);
-            observe_osc(evidence, TOOL, "merge", index, merged.is_ok());
-            if let Err(error) = merged {
-                let action = if ran { "merge" } else { "remoterun" };
-                let consumer = ["obsr-osc", "Python osc"][index];
-                errors.push(format!("{consumer} service {action}: {error:#}"));
-            }
-        }
+    if let Some(osc) = osc
+        && let Err(error) = osc_pair(
+            Fixture::new(api, projects[1], "service-write-osc"),
+            osc,
+            evidence,
+        )
+        .await
+    {
+        errors.push(format!("{error:#}"));
     }
     ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())
