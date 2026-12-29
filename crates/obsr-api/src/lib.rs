@@ -26,7 +26,7 @@ mod trigger;
 mod ui;
 mod xml;
 
-pub use app::Api;
+pub use app::{Api, SccPolicyCapabilities};
 pub use build::{
     BuildCommands, BuildInfoError, BuildInfoReads, BuildReads, PublishedReads,
     RepositoryUploadError, RepositoryUploads, WorkerStatusReads,
