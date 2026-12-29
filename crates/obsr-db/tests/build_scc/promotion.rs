@@ -259,7 +259,52 @@ async fn signed_receipt_survives_unchanged_wave_source_recreation_and_exact_reba
         false,
     )
     .await?;
-    let run = settle(&fixture, &unchanged, None, &[]).await?;
+    let mut tx = fixture.begin().await?;
+    let metadata = artifact("manifests/unchanged-meta-and-log");
+    let current = views::create_view(
+        &mut tx,
+        &fixture.target,
+        ViewKind::Candidate,
+        None,
+        &metadata,
+    )
+    .await?;
+    let result = PrivateImport::Result {
+        expected: guard(unchanged.2, None),
+        candidate: Some(current),
+        files: &[],
+    };
+    let CompletionStatus::Accepted(run) = PgBuildJobs
+        .settle_private_import(&mut tx, &unchanged.0, unchanged.1, result)
+        .await?
+    else {
+        panic!("expected a metadata-only settlement");
+    };
+    tx.commit().await?;
+
+    let mut tx = fixture.begin().await?;
+    assert_eq!(
+        PgBuildJobs
+            .settle_private_import(&mut tx, &unchanged.0, unchanged.1, result)
+            .await?,
+        CompletionStatus::Duplicate
+    );
+    let stored = ledger::read_run(&mut tx, &fixture.target, run.id)
+        .await?
+        .expect("bounded run");
+    assert_eq!(stored.version, run);
+    assert_eq!(stored.candidate_view, Some(current));
+    assert_eq!(
+        views::read_view(&mut tx, &fixture.target, current).await?,
+        Some(metadata)
+    );
+    let history: Vec<String> =
+        sqlx::query_scalar("SELECT code FROM build_job_history WHERE job_id = $1")
+            .bind(unchanged.1.job.id.get())
+            .fetch_all(&mut *tx)
+            .await?;
+    assert_eq!(history, ["unchanged"]);
+    tx.commit().await?;
     let job = finished.1.job;
 
     let mut tx = fixture.begin().await?;
@@ -303,7 +348,7 @@ async fn signed_receipt_survives_unchanged_wave_source_recreation_and_exact_reba
             &fixture.epoch,
             &fixture.target,
             guard(run, None),
-            candidate,
+            current,
             &[request],
             None,
         )
@@ -504,6 +549,69 @@ async fn signed_receipt_survives_unchanged_wave_source_recreation_and_exact_reba
     .fetch_one(&mut *reader)
     .await?;
     assert_eq!(counts, (1, 1, 3));
+    drop(reader);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unchanged_bootstrap_promotes_metadata_without_an_artifact_receipt() -> TestResult {
+    let fixture = Fixture::start(1, OnLimit::Held, PolicyMode::Bounded).await?;
+    let members = ["one".parse()?];
+    let initial = fixture
+        .runs("source:legacy-bootstrap", &[component("ring", &members)])
+        .await?[0];
+    let (key, lease, run) = finish(
+        &fixture,
+        initial,
+        &members[0],
+        None,
+        BuildOutcome::Unchanged,
+        &[],
+        false,
+    )
+    .await?;
+    let candidate = fixture.candidate(None, "manifests/bootstrap-meta").await?;
+    let mut tx = fixture.begin().await?;
+    for expected in [guard(initial, None), guard(run, Some(candidate))] {
+        assert!(matches!(
+            PgBuildJobs
+                .settle_private_import(
+                    &mut tx,
+                    &key,
+                    lease,
+                    PrivateImport::Result {
+                        expected,
+                        candidate: Some(candidate),
+                        files: &[],
+                    },
+                )
+                .await,
+            Err(SccError::Conflict)
+        ));
+    }
+    let stored = ledger::read_run(&mut tx, &fixture.target, run.id)
+        .await?
+        .expect("bounded run");
+    assert_eq!(stored.version, run);
+    assert_eq!(stored.candidate_view, None);
+    tx.commit().await?;
+
+    let run = settle(&fixture, &(key, lease, run), Some(candidate), &[]).await?;
+    let mut tx = fixture.begin().await?;
+    ledger::promote(
+        &mut tx,
+        &fixture.epoch,
+        &fixture.target,
+        guard(run, None),
+        candidate,
+        &[],
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    let mut reader = fixture.pool().acquire().await?;
+    assert_eq!(stable(&mut reader, &fixture.target).await?, Some(candidate));
     drop(reader);
     fixture.close().await;
     Ok(())

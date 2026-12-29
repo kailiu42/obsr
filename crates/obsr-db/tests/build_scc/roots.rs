@@ -345,6 +345,85 @@ async fn cross_shard_bind_wins_and_invalidates_in_flight_scans() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn rolled_back_prepare_leaves_no_root_and_allows_sweep() -> TestResult {
+    let db = obsr_db::testing::TestDb::start().await;
+    let pool = db.db().pool();
+    let (before, _) = scan(pool).await?;
+    let mut tx = pool.begin().await?;
+    roots::register_prepare(&mut tx, &artifact("aborted-prepare")).await?;
+    assert!(before.admit(PAGE).await?.is_none());
+    tx.rollback().await?;
+
+    let (after, all) = scan(pool).await?;
+    assert!(all.is_empty());
+    let permit = after
+        .admit(PAGE)
+        .await?
+        .expect("a rolled back prepare cannot block a fresh sweep");
+    assert!(roots::finish_sweep(pool, permit.id).await?);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn committed_prepare_blocks_sweep_until_atomic_binding_and_release() -> TestResult {
+    let fixture = Fixture::start(1, OnLimit::Held, PolicyMode::Bounded).await?;
+    let pool = fixture.pool();
+    let artifact = artifact("prepared-view");
+    let pending = Root {
+        kind: RootKind::Prepare,
+        artifact: artifact.clone(),
+    };
+    let mut tx = fixture.begin().await?;
+    let prepare = roots::register_prepare(&mut tx, &artifact).await?;
+    tx.commit().await?;
+
+    let (while_prepared, all) = scan(pool).await?;
+    assert_eq!(all.as_slice(), std::slice::from_ref(&pending));
+    assert!(while_prepared.admit(PAGE).await?.is_none());
+
+    let mut tx = fixture.begin().await?;
+    ordinary_view(&mut tx, &fixture.target, None, &artifact.key).await?;
+    assert!(roots::release_prepare(&mut tx, prepare).await?);
+    tx.rollback().await?;
+    let (after_rollback, all) = scan(pool).await?;
+    assert_eq!(all.as_slice(), std::slice::from_ref(&pending));
+    assert!(after_rollback.admit(PAGE).await?.is_none());
+
+    let mut tx = fixture.begin().await?;
+    ordinary_view(&mut tx, &fixture.target, None, &artifact.key).await?;
+    assert!(roots::release_prepare(&mut tx, prepare).await?);
+    tx.commit().await?;
+    let bound = Root {
+        kind: RootKind::View,
+        artifact: artifact.clone(),
+    };
+    let (after_binding, all) = scan(pool).await?;
+    assert_eq!(all.as_slice(), std::slice::from_ref(&bound));
+    let permit = after_binding
+        .admit(PAGE)
+        .await?
+        .expect("binding replaced the prepare root");
+    assert!(roots::finish_sweep(pool, permit.id).await?);
+
+    let mut tx = fixture.begin().await?;
+    let successor = roots::register_prepare(&mut tx, &artifact).await?;
+    tx.commit().await?;
+    let mut tx = fixture.begin().await?;
+    assert!(!roots::release_prepare(&mut tx, prepare).await?);
+    tx.commit().await?;
+    let (after_replay, all) = scan(pool).await?;
+    assert_eq!(all, [bound, pending]);
+    assert!(after_replay.admit(PAGE).await?.is_none());
+
+    let mut tx = fixture.begin().await?;
+    assert!(roots::release_prepare(&mut tx, successor).await?);
+    tx.commit().await?;
+    fixture.close().await;
+    Ok(())
+}
+
 fn assert_admission_busy<T>(result: Result<T, SccError>) {
     assert!(matches!(
         result,
@@ -407,6 +486,9 @@ async fn sweep_wins_against_a_statement_with_an_older_snapshot_and_recovers_by_i
     assert!(competing.admit(PAGE).await?.is_none());
     assert!(roots::begin_scan(pool).await?.is_none());
     assert_admission_busy(roots::begin_prepare(pool, &artifact("new-prepare")).await);
+    let mut tx = fixture.begin().await?;
+    assert_admission_busy(roots::register_prepare(&mut tx, &artifact("new-prepare")).await);
+    tx.rollback().await?;
     let mut tx = fixture.begin().await?;
     assert_admission_busy(roots::pin_reader(&mut tx, &artifact("initial-root")).await);
     tx.rollback().await?;
