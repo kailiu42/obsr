@@ -37,7 +37,7 @@ pub(crate) fn buildinfo_for_session(
     buildinfo: &str,
     worker: &WorkerHello,
 ) -> Result<BuildInfo, Status> {
-    let info: BuildInfo = xml::from_str(buildinfo).map_err(invalid_buildinfo)?;
+    let info = BuildInfo::from_job_xml(buildinfo).map_err(invalid_buildinfo)?;
     if info.check == Some(false) {
         let format = match repository_format(&info, capability::build_arch(&info)?)? {
             RepositoryFormat::Rpm => RecipeCheckFormat::Rpm,

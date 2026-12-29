@@ -380,6 +380,10 @@ impl Round<'_> {
             MatchSkip::Policy(reason).record();
             return None;
         }
+        if !matching::supports_check(candidate.check, self.profile) {
+            MatchSkip::Policy(WaitReason::Capabilities).record();
+            return None;
+        }
         let floor = candidate
             .resource_floor
             .filter(|_| self.mode == SizingMode::Enforce)
@@ -442,12 +446,18 @@ impl Round<'_> {
             self.profile.protocol_revision,
         );
         let mut admission = Admission::Slot;
+        let mut check_mismatch = false;
         let claim = queue
             .claim_reserved(
                 &selector,
                 self.gateway.0.settings.lease_duration.as_std(),
                 worker,
                 |_, candidate| {
+                    if !matching::supports_check(candidate.check, self.profile) {
+                        check_mismatch = true;
+                        MatchSkip::Policy(WaitReason::Capabilities).record();
+                        return None;
+                    }
                     let snapshot = snapshot.for_page(
                         std::slice::from_ref(candidate),
                         &self.gateway.0.sizing.params,
@@ -461,6 +471,17 @@ impl Round<'_> {
                 },
             )
             .await?;
+        if check_mismatch && let ReservedClaim::Held(hold) = &claim {
+            // A worker which reconnects without its old capability cannot use
+            // the hold, even when its backfill window has already closed.
+            let mut tx = self.gateway.0.db.pool().begin().await?;
+            let released = stored_reservations::release(&mut tx, hold).await?;
+            tx.commit().await?;
+            if released {
+                reservations::record(&hold.pool, "released");
+                return Ok((ReservedClaim::None, admission));
+            }
+        }
         Ok((claim, admission))
     }
 }
