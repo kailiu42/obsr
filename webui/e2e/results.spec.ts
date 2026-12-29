@@ -1026,11 +1026,10 @@ test("keeps future codes visible and filterable and renders null cells without l
   const count = page.getByRole("link", {
     name: `${code}: 1, standard / x86_64`,
   });
-  await expect(count).toHaveText(`${code}: 1`);
-  await expect(count.locator("[data-tone]")).toHaveAttribute(
-    "data-tone",
-    "neutral",
-  );
+  const pill = count.locator('[data-slot="badge"]');
+  await expect(pill).toHaveText(code);
+  await expect(count.getByText("1", { exact: true })).toBeVisible();
+  await expect(pill).toHaveAttribute("data-tone", "neutral");
   await count.click();
   await expect(page).toHaveURL(new RegExp(`[?&]status=${code}`));
   await expect(page.getByText("1 of 2 packages")).toBeVisible();

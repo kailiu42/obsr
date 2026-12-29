@@ -80,6 +80,57 @@ test("folds the global links into a mobile navigation disclosure", async ({
   await expect(projects).toHaveAttribute("aria-current", "page");
 });
 
+test("opens All Projects by keyboard on desktop and goes back without visiting the alias", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+
+  const shortcut = page
+    .getByRole("complementary")
+    .getByRole("link", { name: "All Projects", exact: true });
+  await expect(shortcut).toHaveAttribute("href", "/projects");
+  await expect(
+    page.getByRole("link", { name: "All Projects", exact: true }),
+  ).toHaveCount(1);
+  await expect(shortcut).not.toHaveAttribute("aria-current");
+  await shortcut.hover();
+  await expect(shortcut).toHaveCSS("text-decoration-line", "none");
+  await shortcut.press("Enter");
+  await expect(page).toHaveURL("/project");
+  await expect(shortcut).toHaveAttribute("aria-current", "page");
+  await expect(shortcut).toHaveCSS("text-decoration-line", "none");
+  await page.goBack();
+  await expect(page).toHaveURL("/");
+  await expect(shortcut).not.toHaveAttribute("aria-current");
+});
+
+test("activates the only mobile All Projects shortcut and closes Quick Access even on the list", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+
+  const open = page.getByRole("button", { name: "Quick Access", exact: true });
+  const shortcut = page
+    .getByRole("navigation", { name: "Quick Access", exact: true })
+    .getByRole("link", { name: "All Projects", exact: true });
+  await expect(shortcut).toBeHidden();
+  await open.press("Enter");
+  await expect(shortcut).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "All Projects", exact: true }),
+  ).toHaveCount(1);
+  await shortcut.press("Enter");
+  await expect(page).toHaveURL("/project");
+  await expect(shortcut).toBeHidden();
+  await open.press("Space");
+  await expect(shortcut).toHaveAttribute("aria-current", "page");
+  await shortcut.press("Enter");
+  await expect(shortcut).toBeHidden();
+  await expect(page).toHaveURL("/project");
+});
+
 test("shows package breadcrumbs and keeps global navigation out of the footer", async ({
   page,
 }) => {

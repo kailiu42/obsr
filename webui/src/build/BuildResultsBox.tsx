@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import type { ComponentProps, ReactNode } from "react";
 import type { Schema } from "../api/client";
+import { Badge } from "../components/ui/badge";
 import { BuildControls } from "./BuildControls";
 import { BuildLogBadge, BuildTargetBadge } from "./BuildStatusBadge";
 import {
@@ -66,14 +67,13 @@ function TargetSummary({
         aria-label={`${label}: ${count}, ${repository} / ${arch}`}
         aria-description={description}
       >
-        <span className="build-summary-label">
-          <span
-            className="build-status-tone"
-            data-tone={tone}
-            aria-hidden="true"
-          />
-          {label}:
-        </span>{" "}
+        <Badge
+          variant="outline"
+          className="build-summary-label build-status-tone"
+          data-tone={tone}
+        >
+          {label}
+        </Badge>{" "}
         <span className="build-summary-count">{count}</span>
       </Link>,
     );
