@@ -3,14 +3,20 @@ use std::collections::HashMap;
 
 use super::{
     Conflict, Fenced, InputFile, InvalidInput, PreparedTree, Receipt, Selection, Transfer,
-    TransferError, TransferPlan, TransferTarget, arch, evidence, inputs, prepared, sources,
+    TransferError, TransferPlan, TransferTarget, TransferViewUpdate, arch, evidence, inputs,
+    prepared, sources,
 };
 use crate::{
     advisory,
     build::{
         Target,
         binaries::{BinaryFile, BinaryKind, BinaryRepository, FullChange, FullEntry, PgBinaries},
-        describe_target, try_lock_repository_writer,
+        describe_target,
+        scc::{
+            SccError,
+            views::{ViewKind, create_view, publish_ordinary_with_writer, stable_revision},
+        },
+        try_lock_repository_writer,
     },
     events::{self, NewEvent},
     publish::{PgPublishedRepos, PublishedRepoRepository},
@@ -227,21 +233,91 @@ pub(super) async fn verified(
     Ok((receipts, trees))
 }
 
+fn destination_groups(plan: &TransferPlan) -> impl Iterator<Item = &[TransferTarget]> {
+    plan.targets
+        .chunk_by(|a, b| a.repository_id == b.repository_id && a.arch == b.arch)
+}
+
+type ViewUpdates<'a> = HashMap<(i64, &'a str), &'a TransferViewUpdate>;
+
+pub(super) fn validate_view_updates<'a>(
+    plan: &TransferPlan,
+    updates: &'a [TransferViewUpdate],
+) -> Result<ViewUpdates<'a>, TransferError> {
+    let mut by_target = HashMap::with_capacity(updates.len());
+    for update in updates {
+        let key = (update.target.repository_id, update.target.arch.as_str());
+        if !update.manifest.is_valid()
+            || update.expected.is_some_and(|revision| revision.0 <= 0)
+            || plan
+                .targets
+                .binary_search_by(|target| (target.repository_id, target.arch.as_str()).cmp(&key))
+                .is_err()
+            || by_target.insert(key, update).is_some()
+        {
+            return Err(InvalidInput);
+        }
+    }
+    Ok(by_target)
+}
+
 pub(super) async fn fence_writers(
     tx: &mut PgTransaction<'_>,
     plan: &TransferPlan,
 ) -> Result<(), TransferError> {
     // Never wait for a writer while holding the result locks it might need.
-    for group in plan
-        .targets
-        .chunk_by(|a, b| a.repository_id == b.repository_id && a.arch == b.arch)
-    {
+    for group in destination_groups(plan) {
         let target = &group[0];
         if !try_lock_repository_writer(tx, target.repository_id, &target.arch).await? {
             return Err(TransferError::WriterBusy);
         }
     }
     Ok(())
+}
+
+pub(super) async fn publish_views(
+    tx: &mut PgTransaction<'_>,
+    plan: &TransferPlan,
+    updates: &ViewUpdates<'_>,
+) -> Result<(), TransferError> {
+    // All destination writer locks are held before any stable revision is read.
+    for group in destination_groups(plan) {
+        let destination = &group[0];
+        let target = Target {
+            repository_id: destination.repository_id,
+            arch: destination.arch.clone(),
+        };
+        let update = updates.get(&(target.repository_id, target.arch.as_str()));
+        let current = stable_revision(tx, &target).await.map_err(view_error)?;
+        if current != update.and_then(|update| update.expected) {
+            return Err(Conflict);
+        }
+        if let Some(update) = update {
+            let new = create_view(
+                tx,
+                &target,
+                ViewKind::Ordinary,
+                update.expected,
+                &update.manifest,
+            )
+            .await
+            .map_err(view_error)?;
+            publish_ordinary_with_writer(tx, &target, update.expected, new)
+                .await
+                .map_err(view_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn view_error(error: SccError) -> TransferError {
+    match error {
+        SccError::Conflict | SccError::Stale => Conflict,
+        SccError::InvalidInput => InvalidInput,
+        SccError::Database(error) => TransferError::Database(error),
+        SccError::Build(error) => TransferError::Build(error),
+        SccError::Json(error) => TransferError::Encoding(error),
+    }
 }
 
 pub(super) async fn apply(

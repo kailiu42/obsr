@@ -14,6 +14,8 @@ mod prepared;
 mod provenance;
 #[path = "transfers/settlement.rs"]
 mod settlement;
+#[path = "transfers/views.rs"]
+mod views;
 
 use std::collections::BTreeSet;
 use std::time::Duration;

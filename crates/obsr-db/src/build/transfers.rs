@@ -16,10 +16,13 @@ pub use evidence::{
 pub use guards::{FrozenConditions, TargetSelection};
 pub use prepared::{PreparedFile, PreparedTree};
 
-use super::BuildError;
+use super::{BuildError, Target};
 use crate::{publish::PublishError, source::revisions::SourceError, transitions::StateMachine};
-use obsr_model::types::{
-    Arch, FileName, Login, MultibuildName, NameError, Sha256, TransferKind, TransferState,
+use obsr_model::{
+    scc::{ArtifactRef, ViewRevision},
+    types::{
+        Arch, FileName, Login, MultibuildName, NameError, Sha256, TransferKind, TransferState,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -260,6 +263,17 @@ impl TransferPlan {
 /// Durable transfer protocol and transaction-scoped evidence queries.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgTransfers;
+
+/// One stable view update for a destination repository and architecture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferViewUpdate {
+    /// Destination shared by all producers transferred into this PRPA.
+    pub target: Target,
+    /// Stable revision used to prepare the manifest, or `None` for initialization.
+    pub expected: Option<ViewRevision>,
+    /// Already-stored immutable manifest for the complete post-transfer view.
+    pub manifest: ArtifactRef,
+}
 
 /// Historical result of one target. These IDs and digests survive subsequent
 /// imports, repository deletion and job retention.
@@ -554,23 +568,50 @@ impl PgTransfers {
         Ok(())
     }
 
-    /// Settles all targets in one transaction after rechecking the frozen conditions.
+    /// Settles a transfer whose targets have no stable views.
     ///
-    /// `recheck` runs under the configuration and input locks, before any
-    /// destination writes. It must compare the caller's frozen facts and reject
-    /// changed facts. Use the supplied transaction only to lock and read any
-    /// additional facts needed for the check. No network, signing or storage
-    /// I/O. A committed attempt returns its saved results without calling
-    /// `recheck` again.
+    /// See [`Self::commit_checked_with_views`] for the `recheck` contract.
     ///
     /// # Errors
     ///
-    /// Rejects a lost lease, a missing or changed precondition, or a failed
-    /// recheck. On [`TransferError::WriterBusy`], retry with a valid lease.
+    /// Returns the same errors as [`Self::commit_checked_with_views`], including
+    /// a conflict if any destination already has a stable view.
     pub async fn commit_checked(
         &self,
         pool: &PgPool,
         lease: &Lease,
+        recheck: impl AsyncFnOnce(
+            &mut PgTransaction<'_>,
+            &Transfer,
+            &Value,
+        ) -> Result<(), TransferError>,
+    ) -> Result<Vec<CommittedTarget>, TransferError> {
+        self.commit_checked_with_views(pool, lease, &[], recheck)
+            .await
+    }
+
+    /// Settles all targets and their stable views in one transaction.
+    ///
+    /// Prepare and store each immutable manifest before calling. Provide one
+    /// update per versioned destination, not per producer. Destinations without
+    /// a stable view may omit the update to keep legacy behavior.
+    ///
+    /// `recheck` runs under the configuration and input locks, before any
+    /// destination writes. It must compare the caller's frozen facts and reject
+    /// changed facts. Use the transaction only to lock and read additional
+    /// facts; do not perform network, signing or storage I/O. A committed
+    /// attempt returns its saved results without rechecking or updating views.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a lost lease, invalid updates, a changed precondition (including
+    /// any missing or stale stable view update), or a failed recheck. On
+    /// [`TransferError::WriterBusy`], retry with a valid lease.
+    pub async fn commit_checked_with_views(
+        &self,
+        pool: &PgPool,
+        lease: &Lease,
+        updates: &[TransferViewUpdate],
         recheck: impl AsyncFnOnce(
             &mut PgTransaction<'_>,
             &Transfer,
@@ -586,6 +627,7 @@ impl PgTransfers {
             if !TransferState::allows(transfer.state, TransferState::Committed) {
                 return Err(Conflict);
             }
+            let updates = settle::validate_view_updates(&transfer.plan, updates)?;
             let frozen = conditions(&mut tx, transfer.id).await?;
             let (receipts, trees) = settle::verified(&mut tx, &transfer).await?;
             guards::lock_and_check(&mut tx, &transfer.plan, &frozen.database).await?;
@@ -593,6 +635,7 @@ impl PgTransfers {
             guards::check_receipts(&mut tx, &transfer.plan, &frozen.database, &receipts).await?;
             settle::apply(&mut tx, &transfer, &receipts, &trees).await?;
             settle::fence_writers(&mut tx, &transfer.plan).await?;
+            settle::publish_views(&mut tx, &transfer.plan, &updates).await?;
             guards::check_signature_expiry(&mut tx, &frozen.database).await?;
             sqlx::query!(
                 "UPDATE artifact_transfers SET state='committed', finished_at=clock_timestamp(),
