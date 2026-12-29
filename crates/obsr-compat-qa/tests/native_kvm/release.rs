@@ -1,40 +1,58 @@
-//! Independent RFC-0009 black-box verifier for the x86_64 release set
-//! (`obsr-worker`, `obsr-osc`, `obsr-native-runner`),
-//! `SHA256SUMS`, and `gh attestation verify --format json` provenance records.
+//! Independent RFC-0009 verifier for the four worker/osc release packages,
+//! SHA256SUMS, and the output of `gh attestation verify --format json`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
-    env,
-    fmt::Write as _,
+    collections::{BTreeMap, BTreeSet},
+    env, fmt,
     fs::{self, File},
-    io::{self, Read as _},
+    io::{BufRead as _, BufReader, Read},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use flate2::read::GzDecoder;
-use serde::{Deserialize, Serialize};
+use flate2::bufread::GzDecoder;
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tar::{Archive, EntryType};
 
-const RELEASE_ARCH: &str = "x86_64";
-const PACKAGES: [&str; 3] = ["obsr-native-runner", "obsr-osc", "obsr-worker"];
+use super::hex_digest;
+
+const ARCHES: [&str; 2] = ["x86_64", "aarch64"];
+const PACKAGES: [&str; 2] = ["obsr-osc", "obsr-worker"];
+const WORKER_PAYLOAD: [&str; 4] = [
+    "bin/obsr-worker",
+    "systemd/obsr-worker.service",
+    "systemd/obsr-worker@.service",
+    "worker.example.yaml",
+];
+const OSC_PAYLOAD: [&str; 1] = ["bin/osc"];
+const LICENSES: [&str; 4] = [
+    "licenses/GPL-2.0.txt",
+    "licenses/GPL-3.0.txt",
+    "licenses/THIRD-PARTY-LICENSES.html",
+    "licenses/libsolv-LICENSE.BSD",
+];
 const CHECKSUMS_FILE: &str = "SHA256SUMS";
 const MANIFEST_FILE: &str = "MANIFEST.json";
 const PREDICATE_TYPE: &str = "https://slsa.dev/provenance/v1";
 const BUILD_TYPE: &str = "https://actions.github.io/buildtypes/workflow/v1";
 const WORKFLOW_PATH: &str = ".github/workflows/release.yml";
-const TRANSPORT: &str = "af-vsock-3lane-v1";
 
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_CPIO_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
-const MAX_ENTRIES: usize = 65_536;
-const MAX_RECORD_BYTES: usize = 4096;
+const ELF_HEADER_SIZE: usize = 64;
+const PROGRAM_HEADER_SIZE: usize = 56;
+const SECTION_HEADER_SIZE: usize = 64;
 
-const EM_X86_64: u16 = 62;
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddedAgent {
+    pub offset: u64,
+    pub length: u64,
+    pub sha256: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +60,8 @@ pub struct PackageRecord {
     pub name: String,
     pub arch: String,
     pub archive_sha256: String,
+    pub embedded_agent: EmbeddedAgent,
+    #[serde(deserialize_with = "unique_map")]
     pub files: BTreeMap<String, String>,
 }
 
@@ -53,7 +73,68 @@ pub struct ReleaseSummary {
     pub commit: String,
     pub repo: String,
     pub checksums_sha256: String,
+    #[serde(deserialize_with = "unique_map")]
     pub packages: BTreeMap<String, PackageRecord>,
+}
+
+impl ReleaseSummary {
+    pub(super) fn validate(
+        &self,
+        version: &str,
+        tag: &str,
+        commit: &str,
+        repo: &str,
+    ) -> Result<()> {
+        validate_identity(version, tag, commit, repo)?;
+        ensure!(
+            self.version == version
+                && self.tag == tag
+                && self.commit == commit
+                && self.repo == repo,
+            "release.json identity does not match the requested release"
+        );
+        ensure!(
+            is_lower_hex(&self.checksums_sha256, 64),
+            "release.json has an invalid SHA256SUMS digest"
+        );
+        ensure!(
+            self.packages.len() == ARCHES.len() * PACKAGES.len(),
+            "release.json must contain exactly four dual-architecture packages"
+        );
+        for (filename, (name, arch)) in release_archives(version) {
+            let record = self
+                .packages
+                .get(&filename)
+                .with_context(|| format!("release.json missing package {filename}"))?;
+            ensure!(
+                record.name == name && record.arch == arch,
+                "release.json {filename} package name or architecture mismatch"
+            );
+            ensure!(
+                is_lower_hex(&record.archive_sha256, 64)
+                    && record.files.values().all(|digest| is_lower_hex(digest, 64))
+                    && record.files.contains_key(payload(name)[0])
+                    && is_lower_hex(&record.embedded_agent.sha256, 64)
+                    && record.embedded_agent.length >= ELF_HEADER_SIZE as u64
+                    && record
+                        .embedded_agent
+                        .offset
+                        .checked_add(record.embedded_agent.length)
+                        .is_some_and(|end| end <= MAX_ARCHIVE_BYTES),
+                "release.json {filename} has invalid file digests or embedded agent metadata"
+            );
+        }
+        for arch in ARCHES {
+            let worker =
+                &self.packages[&format!("obsr-worker-{version}-{arch}.tar.gz")].embedded_agent;
+            let osc = &self.packages[&format!("obsr-osc-{version}-{arch}.tar.gz")].embedded_agent;
+            ensure!(
+                worker.sha256 == osc.sha256 && worker.length == osc.length,
+                "worker and osc embedded agents differ for {arch}"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,35 +146,46 @@ struct PackageManifest {
     repo: String,
     tag: String,
     commit: String,
-    glibc: Option<String>,
+    glibc: String,
+    embedded_agent: EmbeddedAgent,
+    #[serde(deserialize_with = "unique_map")]
     files: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunnerProfile {
-    id: String,
-    bootstrap_id: String,
-    bootstrap_sha256: String,
-    architecture: String,
-}
+fn unique_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Unique<T>(std::marker::PhantomData<T>);
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct RunnerProtocol {
-    version: u64,
-    transport: String,
-    major: u64,
-    minor_min: u64,
-    minor_max: u64,
-}
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Unique<T> {
+        type Value = BTreeMap<String, T>;
 
-fn hex_digest(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object with unique keys")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut result = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, T>()? {
+                match result.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(value);
+                    }
+                    std::collections::btree_map::Entry::Occupied(slot) => {
+                        return Err(de::Error::custom(format!(
+                            "duplicate JSON key {:?}",
+                            slot.key()
+                        )));
+                    }
+                }
+            }
+            Ok(result)
+        }
     }
-    out
+
+    deserializer.deserialize_map(Unique(std::marker::PhantomData))
 }
 
 fn is_lower_hex(text: &str, len: usize) -> bool {
@@ -103,15 +195,19 @@ fn is_lower_hex(text: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn numeric_version(version: &str, components: usize, canonical: bool) -> bool {
+    let mut parts = version.split('.');
+    parts.clone().count() == components
+        && parts.all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (!canonical || part.len() == 1 || !part.starts_with('0'))
+        })
+}
+
 fn validate_identity(version: &str, tag: &str, commit: &str, repo: &str) -> Result<()> {
-    let parts: Vec<_> = version.split('.').collect();
     ensure!(
-        parts.len() == 3
-            && parts.iter().all(|part| {
-                !part.is_empty()
-                    && part.bytes().all(|b| b.is_ascii_digit())
-                    && (part.len() == 1 || !part.starts_with('0'))
-            }),
+        numeric_version(version, 3, true),
         "expected semver version X.Y.Z, got {version:?}"
     );
     ensure!(
@@ -125,10 +221,7 @@ fn validate_identity(version: &str, tag: &str, commit: &str, repo: &str) -> Resu
     ensure!(
         repo.split_once('/').is_some_and(|(owner, name)| {
             !owner.is_empty()
-                && !name.is_empty()
-                && !name.contains('/')
-                && name != "."
-                && name != ".."
+                && !matches!(name, "" | "." | "..")
                 && owner
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
@@ -141,318 +234,295 @@ fn validate_identity(version: &str, tag: &str, commit: &str, repo: &str) -> Resu
     Ok(())
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buf)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buf[..count]);
-    }
-    Ok(hex_digest(&hasher.finalize()))
-}
-
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+fn open_regular(path: &Path) -> Result<(File, u64)> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     ensure!(
         meta.file_type().is_file(),
         "expected regular file: {}",
         path.display()
     );
+    Ok((
+        File::open(path).with_context(|| format!("open {}", path.display()))?,
+        meta.len(),
+    ))
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let (file, _) = open_regular(path)?;
+    Ok(hash_reader(file)?.1)
+}
+
+struct HashingReader<R> {
+    inner: R,
+    digest: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.digest.update(&buffer[..count]);
+        Ok(count)
+    }
+}
+
+fn hash_reader(mut reader: impl Read) -> Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut size = 0;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok((size, hex_digest(&hasher.finalize())));
+        }
+        size += count as u64;
+        hasher.update(&buffer[..count]);
+    }
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let (file, len) = open_regular(path)?;
     ensure!(
-        meta.len() <= limit,
-        "file {} exceeds limit ({} > {limit} bytes)",
-        path.display(),
-        meta.len()
+        len <= limit,
+        "file {} exceeds {limit} bytes",
+        path.display()
     );
-    let file = File::open(path)?;
-    let mut data = Vec::with_capacity(meta.len() as usize);
+    let mut data = Vec::with_capacity(len as usize);
     file.take(limit + 1).read_to_end(&mut data)?;
     ensure!(
         data.len() as u64 <= limit,
-        "file {} grew past limit {limit}",
+        "file {} exceeds {limit} bytes",
         path.display()
     );
     Ok(data)
 }
 
-fn validate_safe_rel_path(path: &str) -> Result<()> {
-    ensure!(
-        !path.is_empty()
-            && !path.starts_with('/')
-            && !path.contains('\\')
-            && !path.bytes().any(|b| b < 32 || b == 127)
-            && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
-        "unsafe archive path: {path:?}"
-    );
-    Ok(())
+fn payload(name: &str) -> &'static [&'static str] {
+    if name == "obsr-worker" {
+        &WORKER_PAYLOAD
+    } else {
+        &OSC_PAYLOAD
+    }
 }
 
-fn is_forbidden_runner_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let parts: Vec<_> = lower.split('/').collect();
-    let leaf = parts.last().copied().unwrap_or("");
-    parts
-        .iter()
-        .any(|part| matches!(*part, "boot" | "modules" | "init"))
-        || [
-            "vmlinuz",
-            "vmlinux",
-            "image",
-            "bzimage",
-            "zimage",
-            "uimage",
-            "initrd",
-            "initramfs",
-        ]
-        .iter()
-        .any(|prefix| leaf.starts_with(prefix))
-        || leaf.ends_with(".ko")
-        || leaf.contains(".ko.")
+fn release_archives(
+    version: &str,
+) -> impl Iterator<Item = (String, (&'static str, &'static str))> + '_ {
+    ARCHES.into_iter().flat_map(move |arch| {
+        PACKAGES
+            .into_iter()
+            .map(move |name| (format!("{name}-{version}-{arch}.tar.gz"), (name, arch)))
+    })
 }
 
-fn check_elf_arch(header: &[u8], label: &str) -> Result<()> {
-    ensure!(
-        header.len() >= 20,
-        "ELF {label} is truncated ({} bytes)",
-        header.len()
-    );
-    ensure!(&header[0..4] == b"\x7fELF", "{label} is not an ELF binary");
-    ensure!(header[4] == 2, "{label} must be ELF64");
-    ensure!(header[5] == 1, "{label} must be little-endian");
-    let e_type = u16::from_le_bytes([header[16], header[17]]);
-    ensure!(
-        matches!(e_type, 2 | 3),
-        "{label} must be an executable or PIE ELF (e_type={e_type})"
-    );
-    let e_machine = u16::from_le_bytes([header[18], header[19]]);
-    ensure!(
-        e_machine == EM_X86_64,
-        "ELF {label} architecture mismatch: e_machine={e_machine}, expected {EM_X86_64} ({RELEASE_ARCH})"
-    );
-    Ok(())
-}
-
-fn release_archives(version: &str) -> impl Iterator<Item = (String, &'static str)> + '_ {
-    PACKAGES
-        .into_iter()
-        .map(move |pkg| (format!("{pkg}-{version}-{RELEASE_ARCH}.tar.gz"), pkg))
-}
-
-fn parse_checksums(
-    path: &Path,
-    expected_archives: &BTreeMap<String, &str>,
-) -> Result<BTreeMap<String, String>> {
-    let raw = read_bounded(path, MAX_CHECKSUMS_BYTES)?;
-    let text = std::str::from_utf8(&raw).context("SHA256SUMS must be valid UTF-8")?;
+fn parse_checksums<'a>(
+    raw: &'a [u8],
+    expected: &BTreeMap<String, (&str, &str)>,
+) -> Result<BTreeMap<&'a str, &'a str>> {
+    let text = std::str::from_utf8(raw).context("SHA256SUMS must be valid UTF-8")?;
     ensure!(
         text.ends_with('\n'),
         "SHA256SUMS must be newline-terminated"
     );
     let mut entries = BTreeMap::new();
-    for line in text.lines() {
-        ensure!(line.len() > 66, "malformed SHA256SUMS line: {line:?}");
-        let (digest, rest) = line.split_at(64);
+    for line in text.split_terminator('\n') {
+        let digest = line
+            .get(..64)
+            .filter(|s| is_lower_hex(s, 64))
+            .with_context(|| format!("invalid SHA-256 digest in SHA256SUMS line: {line:?}"))?;
+        let name = line[64..]
+            .strip_prefix("  ")
+            .or_else(|| line[64..].strip_prefix(" *"))
+            .with_context(|| format!("malformed SHA256SUMS line: {line:?}"))?;
         ensure!(
-            is_lower_hex(digest, 64),
-            "invalid SHA-256 digest in SHA256SUMS: {digest:?}"
-        );
-        let mut chars = rest.chars();
-        let sep1 = chars.next();
-        let sep2 = chars.next();
-        ensure!(
-            sep1 == Some(' ') && matches!(sep2, Some(' ') | Some('*')),
-            "malformed separator in SHA256SUMS line: {line:?}"
-        );
-        let name = chars.as_str();
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')),
-            "invalid filename in SHA256SUMS: {name:?}"
-        );
-        ensure!(
-            expected_archives.contains_key(name),
+            expected.contains_key(name),
             "unexpected package in SHA256SUMS: {name:?}"
         );
         ensure!(
-            entries.insert(name.to_owned(), digest.to_owned()).is_none(),
+            entries.insert(name, digest).is_none(),
             "duplicate entry in SHA256SUMS: {name:?}"
         );
     }
     ensure!(
-        entries.len() == expected_archives.len(),
+        entries.len() == expected.len(),
         "SHA256SUMS must list all {} archives, got {}",
-        expected_archives.len(),
+        expected.len(),
         entries.len()
     );
     Ok(entries)
 }
 
-fn parse_hex_u32(slice: &[u8]) -> Result<u32> {
-    let text = std::str::from_utf8(slice).context("invalid newc hex header")?;
-    u32::from_str_radix(text, 16).context("invalid newc hex field")
+// Callers validate the size of the complete ELF record before reading fields.
+fn elf_field<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
+    *data[offset..]
+        .first_chunk()
+        .expect("field fits in a validated ELF record")
 }
 
-fn check_runner_cpio(bytes: &[u8]) -> Result<()> {
+fn elf_u16(data: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(elf_field(data, offset))
+}
+
+fn elf_u32(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(elf_field(data, offset))
+}
+
+fn elf_u64(data: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(elf_field(data, offset))
+}
+
+fn elf_slice(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
+    let end = usize::try_from(offset.checked_add(size)?).ok()?;
+    data.get(usize::try_from(offset).ok()?..end)
+}
+
+fn static_dynamic_table(data: &[u8], label: &str) -> Result<()> {
     ensure!(
-        bytes.len() as u64 <= MAX_CPIO_BYTES,
-        "native-runner.cpio exceeds {MAX_CPIO_BYTES} bytes"
+        !data.is_empty() && data.len().is_multiple_of(16),
+        "{label}: malformed dynamic table"
     );
-    let mut offset = 0usize;
-    let mut seen = HashSet::new();
-    let mut profile_count = 0usize;
-    let mut protocol_count = 0usize;
-    let mut runner_checked = false;
-    let mut saw_trailer = false;
-
-    while offset < bytes.len() {
-        ensure!(
-            offset + 110 <= bytes.len(),
-            "truncated newc header in native-runner.cpio"
-        );
-        let header = &bytes[offset..offset + 110];
-        ensure!(
-            &header[0..6] == b"070701",
-            "native-runner.cpio must be uncompressed newc (070701)"
-        );
-        let mode = parse_hex_u32(&header[14..22])?;
-        let filesize = parse_hex_u32(&header[54..62])? as usize;
-        let namesize = parse_hex_u32(&header[94..102])? as usize;
-        ensure!(
-            (2..=4096).contains(&namesize),
-            "invalid newc namesize {namesize}"
-        );
-        offset += 110;
-        ensure!(offset + namesize <= bytes.len(), "truncated newc filename");
-        let raw_name = &bytes[offset..offset + namesize];
-        ensure!(
-            raw_name.last() == Some(&0) && !raw_name[..namesize - 1].contains(&0),
-            "invalid newc NUL-terminated name"
-        );
-        let name =
-            std::str::from_utf8(&raw_name[..namesize - 1]).context("non-UTF-8 newc entry name")?;
-        offset += namesize;
-        let name_pad = (4 - ((110 + namesize) % 4)) % 4;
-        ensure!(
-            offset + name_pad <= bytes.len()
-                && bytes[offset..offset + name_pad].iter().all(|&b| b == 0),
-            "invalid newc name padding"
-        );
-        offset += name_pad;
-
-        ensure!(
-            offset + filesize <= bytes.len(),
-            "truncated newc payload for {name:?}"
-        );
-        let data = &bytes[offset..offset + filesize];
-        offset += filesize;
-        let data_pad = (4 - (filesize % 4)) % 4;
-        ensure!(
-            offset + data_pad <= bytes.len()
-                && bytes[offset..offset + data_pad].iter().all(|&b| b == 0),
-            "invalid newc data padding for {name:?}"
-        );
-        offset += data_pad;
-
-        if name == "TRAILER!!!" {
-            ensure!(
-                filesize == 0 && offset == bytes.len(),
-                "invalid newc trailer or trailing bytes after TRAILER!!!"
-            );
-            saw_trailer = true;
-            break;
-        }
-
-        ensure!(
-            seen.len() < MAX_ENTRIES,
-            "native-runner.cpio exceeds {MAX_ENTRIES} entries"
-        );
-        ensure!(
-            seen.insert(name.to_owned()),
-            "duplicate newc entry: {name:?}"
-        );
-
-        if name != "." {
-            validate_safe_rel_path(name)?;
-            ensure!(
-                !is_forbidden_runner_path(name),
-                "forbidden kernel/initrd/boot/module/init entry in native-runner.cpio: {name:?}"
-            );
-        }
-
-        let file_type = mode & 0o170000;
-        let is_reg = file_type == 0o100000;
-        match name {
-            "obsr/profile" => {
-                ensure!(
-                    is_reg && !data.is_empty() && data.len() <= MAX_RECORD_BYTES,
-                    "obsr/profile must be a regular file <= {MAX_RECORD_BYTES} bytes"
-                );
-                let profile: RunnerProfile =
-                    serde_json::from_slice(data).context("parse obsr/profile JSON")?;
-                ensure!(
-                    profile.architecture == RELEASE_ARCH,
-                    "obsr/profile architecture {:?} does not match package arch {RELEASE_ARCH:?}",
-                    profile.architecture
-                );
-                ensure!(
-                    !profile.id.is_empty()
-                        && !profile.bootstrap_id.is_empty()
-                        && is_lower_hex(&profile.bootstrap_sha256, 64),
-                    "invalid obsr/profile fields"
-                );
-                profile_count += 1;
-            }
-            "obsr/protocol" => {
-                ensure!(
-                    is_reg && !data.is_empty() && data.len() <= MAX_RECORD_BYTES,
-                    "obsr/protocol must be a regular file <= {MAX_RECORD_BYTES} bytes"
-                );
-                let protocol: RunnerProtocol =
-                    serde_json::from_slice(data).context("parse obsr/protocol JSON")?;
-                let expected = RunnerProtocol {
-                    version: 1,
-                    transport: TRANSPORT.to_owned(),
-                    major: 1,
-                    minor_min: 0,
-                    minor_max: 0,
-                };
-                ensure!(
-                    protocol == expected,
-                    "obsr/protocol mismatch: got {protocol:?}, expected {expected:?}"
-                );
-                protocol_count += 1;
-            }
-            "obsr/runner" => {
-                ensure!(
-                    is_reg && (mode & 0o111) != 0,
-                    "obsr/runner must be an executable regular file"
-                );
-                check_elf_arch(data, "obsr/runner")?;
-                runner_checked = true;
-            }
+    for record in data.as_chunks::<16>().0 {
+        match elf_u64(record, 0) {
+            0 => return Ok(()), // DT_NULL
+            1 => bail!("{label} is not static (DT_NEEDED)"),
             _ => {}
         }
     }
+    bail!("{label}: unterminated dynamic table")
+}
 
-    ensure!(saw_trailer, "native-runner.cpio missing TRAILER!!!");
+// The manifest describes a literal ELF inside the host's read-only load data.
+// All guest-relative offsets below are bounded by that slice, not by the host.
+fn inspect_elf(
+    data: &[u8],
+    arch: &str,
+    label: &str,
+    embedded: Option<&EmbeddedAgent>,
+) -> Result<()> {
     ensure!(
-        profile_count == 1,
-        "native-runner.cpio must contain exactly one obsr/profile, found {profile_count}"
+        data.len() >= ELF_HEADER_SIZE
+            && data.starts_with(b"\x7fELF\x02\x01\x01")
+            && matches!(elf_u16(data, 16), 2 | 3)
+            && elf_u32(data, 20) == 1
+            && usize::from(elf_u16(data, 52)) == ELF_HEADER_SIZE,
+        "{label}: expected a loadable little-endian ELF64"
     );
+    let machine = elf_u16(data, 18);
     ensure!(
-        protocol_count == 1,
-        "native-runner.cpio must contain exactly one obsr/protocol, found {protocol_count}"
+        matches!((arch, machine), ("x86_64", 62) | ("aarch64", 183)),
+        "{label}: ELF architecture mismatch (e_machine={machine}, expected {arch})"
     );
+    let entry = elf_u64(data, 24);
+    let phoff = elf_u64(data, 32);
+    let phnum = elf_u16(data, 56);
     ensure!(
-        runner_checked,
-        "native-runner.cpio missing obsr/runner executable"
+        phoff >= ELF_HEADER_SIZE as u64
+            && usize::from(elf_u16(data, 54)) == PROGRAM_HEADER_SIZE
+            && !matches!(phnum, 0 | 0xffff),
+        "{label}: invalid program header table"
     );
+    let program = elf_slice(data, phoff, u64::from(phnum) * PROGRAM_HEADER_SIZE as u64)
+        .with_context(|| format!("{label}: out-of-bounds program header table"))?;
+    let mut executable_entry = false;
+    let mut agent_is_mapped = false;
+    for ph in program.as_chunks::<PROGRAM_HEADER_SIZE>().0 {
+        let kind = elf_u32(ph, 0);
+        if kind == 0 {
+            continue;
+        } // PT_NULL
+        let flags = elf_u32(ph, 4);
+        let offset = elf_u64(ph, 8);
+        let addr = elf_u64(ph, 16);
+        let size = elf_u64(ph, 32);
+        let mem_size = elf_u64(ph, 40);
+        let align = elf_u64(ph, 48);
+        let segment = if size == 0 {
+            &[]
+        } else {
+            elf_slice(data, offset, size)
+                .with_context(|| format!("{label}: segment is out of bounds"))?
+        };
+        match kind {
+            1 => {
+                // PT_LOAD
+                ensure!(
+                    size <= mem_size
+                        && addr.checked_add(mem_size).is_some()
+                        && (align <= 1
+                            || (align.is_power_of_two() && addr % align == offset % align)),
+                    "{label}: invalid PT_LOAD"
+                );
+                executable_entry |= flags & 1 != 0 && entry >= addr && entry - addr < size;
+                // PF_R set, PF_W clear; the whole agent must fit in one segment.
+                agent_is_mapped |= flags & 6 == 4
+                    && embedded.is_some_and(|agent| {
+                        agent.offset >= offset
+                            && agent.offset - offset <= size
+                            && agent.length <= size - (agent.offset - offset)
+                    });
+            }
+            2 if embedded.is_none() => static_dynamic_table(segment, label)?, // PT_DYNAMIC
+            3 if embedded.is_none() => bail!("{label} is not static (PT_INTERP)"),
+            _ => {}
+        }
+    }
+    ensure!(
+        executable_entry,
+        "{label}: entry point is not in executable file data"
+    );
+    if let Some(agent) = embedded {
+        ensure!(
+            agent.length >= ELF_HEADER_SIZE as u64,
+            "{label}: truncated embedded agent"
+        );
+        let guest = elf_slice(data, agent.offset, agent.length)
+            .with_context(|| format!("{label}: embedded agent is out of bounds"))?;
+        ensure!(
+            agent_is_mapped,
+            "{label}: embedded agent is outside a readable non-writable PT_LOAD"
+        );
+        ensure!(
+            hex_digest(&Sha256::digest(guest)) == agent.sha256,
+            "{label}: embedded agent digest mismatch"
+        );
+        inspect_elf(guest, arch, "embedded agent", None)?;
+    }
+
+    let shoff = elf_u64(data, 40);
+    let shnum = elf_u16(data, 60);
+    let shstrndx = elf_u16(data, 62);
+    if shoff == 0 {
+        ensure!(
+            shnum == 0 && shstrndx == 0,
+            "{label}: missing section header table"
+        );
+    } else {
+        ensure!(
+            shoff >= ELF_HEADER_SIZE as u64
+                && usize::from(elf_u16(data, 58)) == SECTION_HEADER_SIZE
+                && (1..0xff00).contains(&shnum)
+                && shstrndx < shnum,
+            "{label}: invalid section header table"
+        );
+        let sections = elf_slice(data, shoff, u64::from(shnum) * SECTION_HEADER_SIZE as u64)
+            .with_context(|| format!("{label}: out-of-bounds section header table"))?;
+        for sh in sections.as_chunks::<SECTION_HEADER_SIZE>().0 {
+            let kind = elf_u32(sh, 4);
+            if matches!(kind, 0 | 8) {
+                continue;
+            } // SHT_NULL or SHT_NOBITS
+            let size = elf_u64(sh, 32);
+            let contents = if size == 0 {
+                &[]
+            } else {
+                elf_slice(data, elf_u64(sh, 24), size)
+                    .with_context(|| format!("{label}: section is out of bounds"))?
+            };
+            if kind == 6 && embedded.is_none() {
+                // SHT_DYNAMIC
+                static_dynamic_table(contents, label)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -466,196 +536,188 @@ struct ReleaseIdentity<'a> {
 fn check_archive(
     path: &Path,
     name: &str,
+    arch: &str,
     id: &ReleaseIdentity<'_>,
-    archive_sha256: String,
-) -> Result<PackageRecord> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let decoder = GzDecoder::new(file);
-    let mut archive = Archive::new(decoder);
-    let expected_root = format!("{name}-{}-{RELEASE_ARCH}", id.version);
-
-    let mut files = BTreeMap::new();
-    let mut seen_paths = HashSet::new();
-    let mut entry_count = 0usize;
-    let mut total_bytes = 0u64;
-    let mut manifest_bytes: Option<Vec<u8>> = None;
-    let mut host_elf_header: Option<Vec<u8>> = None;
-    let mut runner_cpio_bytes: Option<Vec<u8>> = None;
-
-    let host_binary = match name {
-        "obsr-worker" => Some("bin/obsr-worker"),
-        "obsr-osc" => Some("bin/osc"),
-        _ => None,
+    expected_sha256: &str,
+) -> Result<(PackageRecord, String)> {
+    let (file, _) = open_regular(path)?;
+    let input = HashingReader {
+        inner: file,
+        digest: Sha256::new(),
     };
-
-    for entry in archive.entries().context("read tar entries")? {
-        let mut entry = entry.context("read tar header")?;
-        entry_count += 1;
+    let mut archive = Archive::new(GzDecoder::new(BufReader::new(input)));
+    let root = format!("{name}-{}-{arch}", id.version);
+    let prefix = format!("{root}/");
+    let binary = payload(name)[0];
+    let expected_files: BTreeSet<_> = payload(name)
+        .iter()
+        .copied()
+        .chain(LICENSES)
+        .chain([MANIFEST_FILE])
+        .collect();
+    let expected_dirs: BTreeSet<_> = expected_files
+        .iter()
+        .filter_map(|rel| rel.rsplit_once('/').map(|(parent, _)| parent))
+        .chain([""])
+        .collect();
+    let mut dirs = BTreeSet::new();
+    let mut files = BTreeMap::new();
+    let mut manifest = None;
+    let mut elf = None;
+    let mut total_bytes = 0;
+    for entry in archive.entries()?.raw(true) {
+        let mut entry = entry.context("read tar member")?;
+        let header = entry.header();
+        ensure!(header.as_ustar().is_some(), "expected a USTAR archive");
+        let kind = header.entry_type();
         ensure!(
-            entry_count <= MAX_ENTRIES,
-            "archive {} exceeds {MAX_ENTRIES} entries",
-            path.display()
+            matches!(kind, EntryType::Directory | EntryType::Regular),
+            "unsupported tar entry type {kind:?}"
         );
-        let entry_type = entry.header().entry_type();
         ensure!(
-            matches!(entry_type, EntryType::Directory | EntryType::Regular),
-            "unsupported tar entry type {entry_type:?} in {}",
-            path.display()
+            header.uid()? == 0 && header.gid()? == 0,
+            "tar member must be owned by root:root"
         );
-        let (trimmed, rel) = {
-            let raw_path = entry.path_bytes();
-            let raw_str = std::str::from_utf8(&raw_path).context("non-UTF-8 tar path")?;
-            let trimmed = raw_str.trim_end_matches('/');
-            validate_safe_rel_path(trimmed)?;
-            let rel = if trimmed == expected_root {
-                String::new()
-            } else if let Some(rest) = trimmed.strip_prefix(&format!("{expected_root}/")) {
-                rest.to_owned()
-            } else {
-                bail!(
-                    "tar entry {trimmed:?} is outside single top-level directory {expected_root:?}"
-                );
-            };
-            (trimmed.to_owned(), rel)
+        let path_bytes = entry.path_bytes().into_owned();
+        let member = std::str::from_utf8(&path_bytes).context("non-UTF-8 tar path")?;
+        let member = if kind == EntryType::Directory {
+            member.strip_suffix('/').unwrap_or(member)
+        } else {
+            member
         };
-        let rel = rel.as_str();
         ensure!(
-            seen_paths.insert(rel.to_owned()),
-            "duplicate tar entry: {trimmed:?}"
+            !member.contains('\\')
+                && !member.bytes().any(|b| b < 32 || b == 127)
+                && member
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | "..")),
+            "unsafe archive path: {member:?}"
         );
-        if entry_type == EntryType::Directory {
+        let rel = if member == root {
+            ""
+        } else {
+            member
+                .strip_prefix(&prefix)
+                .with_context(|| format!("tar member {member:?} is outside {root}"))?
+        };
+        if !rel.is_empty() {
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
             ensure!(
-                entry.size() == 0,
-                "directory entry {trimmed:?} has nonzero size"
+                dirs.contains(parent),
+                "tar member {member:?} is missing its parent directory"
+            );
+        }
+        if kind == EntryType::Directory {
+            let rel = *expected_dirs
+                .get(rel)
+                .with_context(|| format!("unexpected directory {member:?}"))?;
+            ensure!(dirs.insert(rel), "duplicate tar member: {member:?}");
+            ensure!(
+                entry.size() == 0 && header.mode()? == 0o755,
+                "invalid tar directory metadata: {member:?}"
             );
             continue;
         }
-        ensure!(
-            !rel.is_empty(),
-            "top-level entry {expected_root:?} must be a directory"
-        );
-        if name == "obsr-native-runner" {
-            ensure!(
-                !is_forbidden_runner_path(rel),
-                "runner archive contains forbidden host kernel/initrd/boot file: {rel:?}"
-            );
-        }
-
+        let rel = *expected_files
+            .get(rel)
+            .with_context(|| format!("unexpected payload file {member:?}"))?;
+        let mode = if rel == binary { 0o755 } else { 0o644 };
+        ensure!(header.mode()? == mode, "invalid tar file mode: {member:?}");
         let size = entry.size();
-        total_bytes = total_bytes
-            .checked_add(size)
-            .context("archive uncompressed size overflow")?;
         ensure!(
-            total_bytes <= MAX_ARCHIVE_BYTES,
-            "archive {} exceeds uncompressed limit {MAX_ARCHIVE_BYTES}",
-            path.display()
+            size <= MAX_ARCHIVE_BYTES - total_bytes,
+            "archive exceeds uncompressed size limit"
         );
-
-        let mut hasher = Sha256::new();
-        let mut captured: Option<Vec<u8>> = if rel == MANIFEST_FILE {
+        total_bytes += size;
+        if rel == MANIFEST_FILE {
+            ensure!(manifest.is_none(), "duplicate tar member: {member:?}");
             ensure!(
                 size <= MAX_METADATA_BYTES,
-                "MANIFEST.json exceeds {MAX_METADATA_BYTES} bytes"
+                "MANIFEST.json exceeds size limit"
             );
-            Some(Vec::with_capacity(size as usize))
-        } else if name == "obsr-native-runner" && rel == "native-runner.cpio" {
+            let mut bytes = Vec::with_capacity(size as usize);
             ensure!(
-                size <= MAX_CPIO_BYTES,
-                "native-runner.cpio exceeds {MAX_CPIO_BYTES} bytes"
+                entry.read_to_end(&mut bytes)? as u64 == size,
+                "truncated tar member: {member:?}"
             );
-            Some(Vec::with_capacity(size as usize))
-        } else if host_binary == Some(rel) {
-            Some(Vec::with_capacity(64))
+            manifest = Some(
+                serde_json::from_slice::<PackageManifest>(&bytes).context("parse MANIFEST.json")?,
+            );
         } else {
-            None
-        };
-
-        let mut buf = [0u8; 64 * 1024];
-        let mut remaining = size;
-        while remaining > 0 {
-            let to_read = (remaining as usize).min(buf.len());
-            let read = entry.read(&mut buf[..to_read])?;
-            ensure!(read > 0, "truncated tar entry {rel:?}");
-            let chunk = &buf[..read];
-            hasher.update(chunk);
-            if let Some(target) = captured.as_mut() {
-                if host_binary == Some(rel) {
-                    if target.len() < 64 {
-                        let need = (64 - target.len()).min(chunk.len());
-                        target.extend_from_slice(&chunk[..need]);
-                    }
-                } else {
-                    target.extend_from_slice(chunk);
-                }
-            }
-            remaining -= read as u64;
-        }
-        let mut extra = [0u8; 1];
-        ensure!(
-            entry.read(&mut extra)? == 0,
-            "tar entry {rel:?} exceeded declared size"
-        );
-
-        let digest = hex_digest(&hasher.finalize());
-        if rel == MANIFEST_FILE {
-            manifest_bytes = captured;
-        } else {
-            if host_binary == Some(rel) {
-                host_elf_header = captured;
-            } else if name == "obsr-native-runner" && rel == "native-runner.cpio" {
-                runner_cpio_bytes = captured;
-            }
+            ensure!(!files.contains_key(rel), "duplicate tar member: {member:?}");
+            let digest = if rel == binary {
+                let mut bytes = Vec::with_capacity(size as usize);
+                ensure!(
+                    entry.read_to_end(&mut bytes)? as u64 == size,
+                    "truncated tar member: {member:?}"
+                );
+                let digest = hex_digest(&Sha256::digest(&bytes));
+                elf = Some(bytes);
+                digest
+            } else {
+                let (read, digest) = hash_reader(entry)?;
+                ensure!(read == size, "truncated tar member: {member:?}");
+                digest
+            };
             files.insert(rel.to_owned(), digest);
         }
     }
-
-    let manifest_raw = manifest_bytes.context("archive missing MANIFEST.json")?;
-    let manifest: PackageManifest =
-        serde_json::from_slice(&manifest_raw).context("parse MANIFEST.json")?;
+    // tar stops at the first zero block. Consume the second and the optional
+    // USTAR record padding, checking gzip CRC and rejecting appended payload.
+    let mut decoder = archive.into_inner();
+    let mut tail = Vec::new();
+    (&mut decoder).take(10_240).read_to_end(&mut tail)?;
+    let mut input = decoder.into_inner();
+    ensure!(
+        (512..10_240).contains(&tail.len())
+            && tail.len().is_multiple_of(512)
+            && tail.iter().all(|b| *b == 0)
+            && input.fill_buf()?.is_empty(),
+        "unexpected data after the tar terminator"
+    );
+    let archive_sha256 = hex_digest(&input.into_inner().digest.finalize());
+    ensure!(
+        archive_sha256 == expected_sha256,
+        "SHA256SUMS digest mismatch for {root}.tar.gz"
+    );
+    let manifest = manifest.context("archive missing MANIFEST.json")?;
+    ensure!(
+        dirs == expected_dirs && files.len() + 1 == expected_files.len(),
+        "archive has incomplete payload inventory"
+    );
     ensure!(
         manifest.name == name
+            && manifest.arch == arch
             && manifest.version == id.version
-            && manifest.arch == RELEASE_ARCH
             && manifest.repo == id.repo
             && manifest.tag == id.tag
             && manifest.commit == id.commit,
-        "MANIFEST.json identity mismatch in {expected_root}: got {}/{}/{}/{}/{}/{}",
-        manifest.name,
-        manifest.version,
-        manifest.arch,
-        manifest.repo,
-        manifest.tag,
-        manifest.commit
+        "MANIFEST.json identity mismatch in {root}"
     );
     ensure!(
         manifest.files == files,
-        "MANIFEST.json file inventory or digests do not match archive contents in {expected_root}"
+        "MANIFEST.json file inventory or digests do not match archive contents"
     );
-
-    if let Some(binary) = host_binary {
-        ensure!(
-            manifest.glibc.as_deref().is_some_and(|v| !v.is_empty()),
-            "{expected_root}: host binary package must record glibc floor in MANIFEST.json"
-        );
-        let header = host_elf_header
-            .with_context(|| format!("{expected_root} missing required host binary {binary}"))?;
-        check_elf_arch(&header, binary)?;
-    } else {
-        ensure!(
-            manifest.glibc.is_none(),
-            "{expected_root}: runner package must have glibc=null in MANIFEST.json"
-        );
-        let cpio = runner_cpio_bytes
-            .with_context(|| format!("{expected_root} missing native-runner.cpio"))?;
-        check_runner_cpio(&cpio)?;
-    }
-
-    Ok(PackageRecord {
-        name: name.to_owned(),
-        arch: RELEASE_ARCH.to_owned(),
-        archive_sha256,
-        files,
-    })
+    ensure!(
+        numeric_version(&manifest.glibc, 2, false) || numeric_version(&manifest.glibc, 3, false),
+        "invalid builder glibc version in MANIFEST.json"
+    );
+    inspect_elf(
+        &elf.context("missing host binary")?,
+        arch,
+        binary,
+        Some(&manifest.embedded_agent),
+    )?;
+    Ok((
+        PackageRecord {
+            name: name.to_owned(),
+            arch: arch.to_owned(),
+            archive_sha256,
+            embedded_agent: manifest.embedded_agent,
+            files,
+        },
+        manifest.glibc,
+    ))
 }
 
 pub fn check_set(
@@ -666,9 +728,7 @@ pub fn check_set(
     repo: &str,
 ) -> Result<ReleaseSummary> {
     validate_identity(version, tag, commit, repo)?;
-    let expected_archives: BTreeMap<_, _> = release_archives(version).collect();
-    let optional_bundle = format!("obsr-{version}.sigstore.json");
-
+    let expected: BTreeMap<_, _> = release_archives(version).collect();
     let mut actual = BTreeSet::new();
     for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
@@ -676,39 +736,27 @@ pub fn check_set(
             .file_name()
             .into_string()
             .map_err(|_| anyhow::anyhow!("non-UTF-8 filename in release directory"))?;
-        let meta = fs::symlink_metadata(entry.path())?;
         ensure!(
-            meta.file_type().is_file(),
+            entry.file_type()?.is_file(),
             "release directory entry {name:?} must be a regular file"
+        );
+        ensure!(
+            name == CHECKSUMS_FILE || expected.contains_key(&name),
+            "release directory contains unexpected asset {name:?}"
         );
         actual.insert(name);
     }
-
     let missing: Vec<_> = std::iter::once(CHECKSUMS_FILE)
-        .chain(expected_archives.keys().map(String::as_str))
+        .chain(expected.keys().map(String::as_str))
         .filter(|name| !actual.contains(*name))
         .collect();
     ensure!(
         missing.is_empty(),
         "release directory missing required assets: {missing:?}"
     );
-    let unexpected: Vec<_> = actual
-        .iter()
-        .filter(|name| {
-            name.as_str() != CHECKSUMS_FILE
-                && *name != &optional_bundle
-                && !expected_archives.contains_key(*name)
-        })
-        .collect();
-    ensure!(
-        unexpected.is_empty(),
-        "release directory contains unexpected assets: {unexpected:?}"
-    );
 
-    let checksums_path = dir.join(CHECKSUMS_FILE);
-    let checksums = parse_checksums(&checksums_path, &expected_archives)?;
-    let checksums_sha256 = sha256_file(&checksums_path)?;
-
+    let raw = read_bounded(&dir.join(CHECKSUMS_FILE), MAX_CHECKSUMS_BYTES)?;
+    let checksums = parse_checksums(&raw, &expected)?;
     let id = ReleaseIdentity {
         version,
         tag,
@@ -716,29 +764,29 @@ pub fn check_set(
         repo,
     };
     let mut packages = BTreeMap::new();
-    for (filename, pkg) in expected_archives {
-        let archive_path = dir.join(&filename);
-        let actual_sha = sha256_file(&archive_path)?;
-        let expected_sha = checksums
-            .get(&filename)
-            .with_context(|| format!("missing {filename} in SHA256SUMS"))?;
-        ensure!(
-            actual_sha == *expected_sha,
-            "SHA256SUMS digest mismatch for {filename}: expected {expected_sha}, got {actual_sha}"
-        );
-        let record = check_archive(&archive_path, pkg, &id, actual_sha)
+    let mut glibc_versions = BTreeMap::new();
+    for (filename, (name, arch)) in expected {
+        let path = dir.join(&filename);
+        let (package, glibc) = check_archive(&path, name, arch, &id, checksums[filename.as_str()])
             .with_context(|| format!("verify archive {filename}"))?;
-        packages.insert(filename, record);
+        if let Some(other) = glibc_versions.insert(arch, glibc) {
+            ensure!(
+                glibc_versions[arch] == other,
+                "worker and osc builder glibc versions differ for {arch}"
+            );
+        }
+        packages.insert(filename, package);
     }
-
-    Ok(ReleaseSummary {
+    let summary = ReleaseSummary {
         version: version.to_owned(),
         tag: tag.to_owned(),
         commit: commit.to_owned(),
         repo: repo.to_owned(),
-        checksums_sha256,
+        checksums_sha256: hex_digest(&Sha256::digest(raw)),
         packages,
-    })
+    };
+    summary.validate(version, tag, commit, repo)?;
+    Ok(summary)
 }
 
 pub fn check_provenance(
@@ -750,38 +798,23 @@ pub fn check_provenance(
     repo: &str,
     summary: &ReleaseSummary,
 ) -> Result<()> {
-    validate_identity(version, tag, commit, repo)?;
-    ensure!(
-        summary.packages.len() == PACKAGES.len(),
-        "expected {} {RELEASE_ARCH} release packages, got {}",
-        PACKAGES.len(),
-        summary.packages.len()
-    );
-    let mut expected_subjects = BTreeMap::new();
-    for (name, _) in release_archives(version) {
-        let record = summary
-            .packages
-            .get(&name)
-            .with_context(|| format!("release summary is missing package {name}"))?;
-        let local_sha = sha256_file(&dir.join(&name))?;
-        ensure!(
-            local_sha == record.archive_sha256,
-            "local file {name} changed after check_set"
-        );
-        expected_subjects.insert(name, local_sha);
-    }
-    let local_checksums = sha256_file(&dir.join(CHECKSUMS_FILE))?;
-    ensure!(
-        local_checksums == summary.checksums_sha256,
-        "SHA256SUMS changed after check_set"
-    );
-    expected_subjects.insert(CHECKSUMS_FILE.to_owned(), local_checksums);
-
+    summary.validate(version, tag, commit, repo)?;
+    let mut expected_subjects: BTreeMap<&str, &str> = summary
+        .packages
+        .iter()
+        .map(|(name, package)| (name.as_str(), package.archive_sha256.as_str()))
+        .collect();
+    expected_subjects.insert(CHECKSUMS_FILE, &summary.checksums_sha256);
     let repo_url = format!("https://github.com/{repo}");
     let expected_ref = format!("refs/tags/{tag}");
     let expected_signer = format!("{repo_url}/{WORKFLOW_PATH}@{expected_ref}");
+    let expected_uri = format!("git+{repo_url}@{expected_ref}");
 
     for (subject_name, subject_sha) in &expected_subjects {
+        ensure!(
+            sha256_file(&dir.join(subject_name))? == *subject_sha,
+            "local file {subject_name} changed after check_set"
+        );
         let att_path = attestation_dir.join(format!("{subject_name}.json"));
         let raw = read_bounded(&att_path, MAX_METADATA_BYTES)
             .with_context(|| format!("read provenance JSON for {subject_name}"))?;
@@ -793,92 +826,72 @@ pub fn check_provenance(
             .with_context(|| {
                 format!("{subject_name}: expected single verified attestation result")
             })?;
-        let verified = results[0]
-            .get("verificationResult")
-            .with_context(|| format!("{subject_name}: missing verificationResult"))?;
-        let statement = verified
-            .get("statement")
-            .with_context(|| format!("{subject_name}: missing statement"))?;
+        let verified = &results[0]["verificationResult"];
+        let statement = &verified["statement"];
         let cert = verified
             .pointer("/signature/certificate")
             .and_then(Value::as_object)
             .with_context(|| format!("{subject_name}: missing signature.certificate"))?;
-
         ensure!(
-            statement.get("predicateType").and_then(Value::as_str) == Some(PREDICATE_TYPE),
+            statement["predicateType"].as_str() == Some(PREDICATE_TYPE),
             "{subject_name}: predicateType must be {PREDICATE_TYPE}"
         );
 
-        let signed_subjects = statement
-            .get("subject")
-            .and_then(Value::as_array)
+        let subjects = statement["subject"]
+            .as_array()
             .with_context(|| format!("{subject_name}: missing statement.subject"))?;
-        let mut seen_subjects = BTreeMap::new();
-        for item in signed_subjects {
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
+        let mut seen = BTreeSet::new();
+        for item in subjects {
+            let name = item["name"]
+                .as_str()
                 .with_context(|| format!("{subject_name}: malformed subject name"))?;
-            let digest = item
-                .pointer("/digest/sha256")
-                .and_then(Value::as_str)
-                .with_context(|| format!("{subject_name}: malformed subject sha256"))?;
             ensure!(
-                seen_subjects
-                    .insert(name.to_owned(), digest.to_owned())
-                    .is_none(),
-                "{subject_name}: duplicate subject {name:?} in statement"
+                seen.insert(name),
+                "{subject_name}: duplicate subject {name:?}"
+            );
+            let digest = item["digest"]
+                .as_object()
+                .filter(|digest| digest.len() == 1)
+                .and_then(|digest| digest.get("sha256"))
+                .and_then(Value::as_str);
+            ensure!(
+                digest.is_some() && expected_subjects.get(name).copied() == digest,
+                "{subject_name}: statement subject {name:?} does not match the local release asset"
             );
         }
         ensure!(
-            seen_subjects.get(subject_name).map(String::as_str) == Some(subject_sha.as_str()),
-            "{subject_name}: statement does not bind local sha256 {subject_sha}"
-        );
-        ensure!(
-            seen_subjects == expected_subjects,
+            seen.len() == expected_subjects.len(),
             "{subject_name}: statement subject inventory does not match the local release assets"
         );
 
-        let predicate = statement
-            .get("predicate")
-            .with_context(|| format!("{subject_name}: missing predicate"))?;
-        let build_def = predicate
-            .get("buildDefinition")
-            .with_context(|| format!("{subject_name}: missing buildDefinition"))?;
+        let predicate = &statement["predicate"];
+        let build = &predicate["buildDefinition"];
         ensure!(
-            build_def.get("buildType").and_then(Value::as_str) == Some(BUILD_TYPE),
+            build["buildType"].as_str() == Some(BUILD_TYPE),
             "{subject_name}: buildType must be {BUILD_TYPE}"
         );
-
-        let workflow = build_def
-            .pointer("/externalParameters/workflow")
-            .and_then(Value::as_object)
-            .with_context(|| format!("{subject_name}: missing externalParameters.workflow"))?;
+        let workflow = &build["externalParameters"]["workflow"];
         ensure!(
-            workflow.get("ref").and_then(Value::as_str) == Some(expected_ref.as_str())
-                && workflow.get("repository").and_then(Value::as_str) == Some(repo_url.as_str())
-                && workflow.get("path").and_then(Value::as_str) == Some(WORKFLOW_PATH),
+            workflow["ref"].as_str() == Some(expected_ref.as_str())
+                && workflow["repository"].as_str() == Some(repo_url.as_str())
+                && workflow["path"].as_str() == Some(WORKFLOW_PATH),
             "{subject_name}: workflow provenance mismatch"
         );
-
-        let deps = build_def
-            .get("resolvedDependencies")
-            .and_then(Value::as_array)
-            .with_context(|| format!("{subject_name}: missing resolvedDependencies"))?;
-        let expected_uri = format!("git+{repo_url}@{expected_ref}");
+        let deps = build["resolvedDependencies"]
+            .as_array()
+            .filter(|deps| deps.len() == 1)
+            .with_context(|| format!("{subject_name}: expected one resolved dependency"))?;
         ensure!(
-            deps.len() == 1
-                && deps[0].get("uri").and_then(Value::as_str) == Some(expected_uri.as_str())
+            deps[0]["uri"].as_str() == Some(expected_uri.as_str())
                 && deps[0].pointer("/digest/gitCommit").and_then(Value::as_str) == Some(commit),
             "{subject_name}: resolvedDependencies must pin {expected_uri} at {commit}"
         );
-
-        let runner_env = build_def
-            .pointer("/internalParameters/github/runner_environment")
-            .and_then(Value::as_str);
         ensure!(
-            runner_env == Some("github-hosted"),
-            "{subject_name}: runner_environment must be github-hosted (not self-hosted), got {runner_env:?}"
+            build
+                .pointer("/internalParameters/github/runner_environment")
+                .and_then(Value::as_str)
+                == Some("github-hosted"),
+            "{subject_name}: runner_environment must be github-hosted"
         );
         ensure!(
             predicate
@@ -887,7 +900,6 @@ pub fn check_provenance(
                 == Some(expected_signer.as_str()),
             "{subject_name}: builder.id must be {expected_signer}"
         );
-
         for (key, expected) in [
             ("subjectAlternativeName", expected_signer.as_str()),
             ("buildSignerURI", expected_signer.as_str()),
@@ -937,11 +949,9 @@ fn live_release_set() -> Result<()> {
         &repo,
         &summary,
     )?;
-
     let out_path = env::var_os("OBSR_QA_KVM_RELEASE_OUT")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| attestations.join("release.json"));
+        .map_or_else(|| attestations.join("release.json"), PathBuf::from);
     let json = serde_json::to_string_pretty(&summary)?;
     fs::write(&out_path, format!("{json}\n"))
         .with_context(|| format!("write release summary to {}", out_path.display()))?;
@@ -959,240 +969,219 @@ mod tests {
     const TAG: &str = "v0.1.0";
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const REPO: &str = "kailiu42/obsr";
-    const EM_AARCH64: u16 = 183;
+    const ALTERED_PACKAGE: &str = "obsr-osc-0.1.0-aarch64.tar.gz";
+    const AGENT_OFFSET: usize = 192;
 
-    fn fake_elf(arch: &str) -> Vec<u8> {
-        let mut buf = vec![0u8; 64];
-        buf[0..4].copy_from_slice(b"\x7fELF");
-        buf[4] = 2; // ELF64
-        buf[5] = 1; // little-endian
-        buf[6] = 1; // EV_CURRENT
-        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-        let machine = match arch {
-            "x86_64" => EM_X86_64,
-            "aarch64" => EM_AARCH64,
-            _ => 0,
-        };
-        buf[18..20].copy_from_slice(&machine.to_le_bytes());
-        buf
+    #[derive(Clone, Copy)]
+    enum Fault {
+        None,
+        Commit,
+        HostIsa,
+        AgentIsa,
+        AgentDigest,
+        OutOfRangeAgent,
+        WritableAgent,
+        DynamicAgent,
+        TruncatedAgentSegment,
+        MixedAgent,
+        DuplicateTarMember,
+        RunnerPayload,
+        Symlink,
+        Traversal,
     }
 
-    fn append_newc(out: &mut Vec<u8>, ino: u32, mode: u32, name: &str, data: &[u8]) {
-        let namesize = name.len() + 1;
-        let header = format!(
-            "070701{ino:08x}{mode:08x}00000000000000000000000100000000{:08x}00000000000000000000000000000000{namesize:08x}00000000",
-            data.len()
+    fn put16(data: &mut [u8], offset: usize, n: u16) {
+        data[offset..][..2].copy_from_slice(&n.to_le_bytes());
+    }
+
+    fn put32(data: &mut [u8], offset: usize, n: u32) {
+        data[offset..][..4].copy_from_slice(&n.to_le_bytes());
+    }
+
+    fn put64(data: &mut [u8], offset: usize, n: u64) {
+        data[offset..][..8].copy_from_slice(&n.to_le_bytes());
+    }
+
+    fn fixture_elf(arch: &str, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put16(&mut bytes, 16, 3);
+        put16(&mut bytes, 18, if arch == "x86_64" { 62 } else { 183 });
+        put32(&mut bytes, 20, 1);
+        put64(&mut bytes, 24, 176);
+        put64(&mut bytes, 32, 64);
+        put16(&mut bytes, 52, 64);
+        put16(&mut bytes, 54, 56);
+        put16(&mut bytes, 56, 1);
+        put32(&mut bytes, 64, 1);
+        put32(&mut bytes, 68, 5);
+        put64(&mut bytes, 96, len as u64);
+        put64(&mut bytes, 104, len as u64);
+        bytes
+    }
+
+    fn append(
+        tar: &mut Builder<GzEncoder<File>>,
+        member: &str,
+        data: &[u8],
+        mode: u32,
+        kind: EntryType,
+    ) -> Result<()> {
+        let mut header = Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_mode(mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(1234);
+        header.set_size(data.len() as u64);
+        tar.append_data(&mut header, member, data)?;
+        Ok(())
+    }
+
+    fn build_package(
+        dir: &Path,
+        filename: &str,
+        name: &str,
+        arch: &str,
+        fault: Fault,
+    ) -> Result<()> {
+        let mut guest = fixture_elf(
+            if matches!(fault, Fault::AgentIsa) {
+                "x86_64"
+            } else {
+                arch
+            },
+            192,
         );
-        out.extend_from_slice(header.as_bytes());
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-        let name_pad = (4 - ((110 + namesize) % 4)) % 4;
-        out.extend(std::iter::repeat_n(0u8, name_pad));
-        out.extend_from_slice(data);
-        let data_pad = (4 - (data.len() % 4)) % 4;
-        out.extend(std::iter::repeat_n(0u8, data_pad));
-    }
-
-    fn fake_cpio(
-        profile_arch: &str,
-        runner_arch: &str,
-        extra_entry: Option<(&str, &[u8])>,
-    ) -> Vec<u8> {
-        let mut out = Vec::new();
-        let profile = json!({
-            "id": "obsr-leap-15.6",
-            "bootstrap_id": "boot-1",
-            "bootstrap_sha256": "a".repeat(64),
-            "architecture": profile_arch,
-        })
-        .to_string();
-        let protocol = json!({
-            "version": 1,
-            "transport": TRANSPORT,
-            "major": 1,
-            "minor_min": 0,
-            "minor_max": 0,
-        })
-        .to_string();
-        append_newc(&mut out, 1, 0o040755, ".", &[]);
-        append_newc(&mut out, 2, 0o040755, "obsr", &[]);
-        append_newc(&mut out, 3, 0o100644, "obsr/profile", profile.as_bytes());
-        append_newc(&mut out, 4, 0o100644, "obsr/protocol", protocol.as_bytes());
-        append_newc(&mut out, 5, 0o100755, "obsr/runner", &fake_elf(runner_arch));
-        if let Some((name, data)) = extra_entry {
-            append_newc(&mut out, 6, 0o100644, name, data);
+        if matches!(fault, Fault::DynamicAgent) {
+            put16(&mut guest, 56, 2);
+            put32(&mut guest, 120, 2); // PT_DYNAMIC
+            put64(&mut guest, 128, 176);
+            put64(&mut guest, 152, 16);
+            put64(&mut guest, 176, 1); // DT_NEEDED
         }
-        append_newc(&mut out, 0, 0, "TRAILER!!!", &[]);
-        out
-    }
+        if matches!(fault, Fault::MixedAgent) {
+            guest[176] = 33;
+        }
+        if matches!(fault, Fault::TruncatedAgentSegment) {
+            // This exceeds the agent slice despite fitting in the enclosing load.
+            let oversized = guest.len() as u64 + 1;
+            put64(&mut guest, 96, oversized);
+            put64(&mut guest, 104, oversized);
+        }
+        let mut host = fixture_elf(
+            if matches!(fault, Fault::HostIsa) {
+                "x86_64"
+            } else {
+                arch
+            },
+            AGENT_OFFSET + guest.len() + 64,
+        );
+        if matches!(fault, Fault::WritableAgent) {
+            put32(&mut host, 68, 7);
+        }
+        host[AGENT_OFFSET..][..guest.len()].copy_from_slice(&guest);
+        let binary = payload(name)[0];
+        let mut files: BTreeMap<_, _> = payload(name)
+            .iter()
+            .copied()
+            .chain(LICENSES)
+            .map(|member| (member, member.as_bytes()))
+            .collect();
+        files.insert(binary, &host);
+        if matches!(fault, Fault::RunnerPayload) {
+            files.insert("native-runner.cpio", b"runner");
+        }
+        let inventory: BTreeMap<_, _> = files
+            .iter()
+            .map(|(&member, data)| (member, hex_digest(&Sha256::digest(data))))
+            .collect();
+        let manifest = json!({
+            "name": name, "version": VERSION, "arch": arch, "repo": REPO, "tag": TAG,
+            "commit": if matches!(fault, Fault::Commit) { "f".repeat(40) } else { COMMIT.to_owned() },
+            "glibc": "2.38",
+            "embedded_agent": {
+                "offset": if matches!(fault, Fault::OutOfRangeAgent) { host.len() } else { AGENT_OFFSET },
+                "length": guest.len(),
+                "sha256": if matches!(fault, Fault::AgentDigest) { "0".repeat(64) } else { hex_digest(&Sha256::digest(&guest)) },
+            },
+            "files": inventory,
+        });
+        let manifest = serde_json::to_vec(&manifest)?;
+        files.insert(MANIFEST_FILE, &manifest);
 
-    fn write_tar_gz(path: &Path, root: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
-        let file = File::create(path)?;
-        let enc = GzEncoder::new(file, Compression::fast());
-        let mut tar = Builder::new(enc);
-        let mut dirs = BTreeSet::new();
-        dirs.insert(String::new());
-        for rel in files.keys() {
-            let mut cur = rel.as_str();
-            while let Some((parent, _)) = cur.rsplit_once('/') {
-                dirs.insert(parent.to_owned());
-                cur = parent;
+        let root = filename
+            .strip_suffix(".tar.gz")
+            .context("fixture archive name")?;
+        let encoder = GzEncoder::new(File::create(dir.join(filename))?, Compression::fast());
+        let mut tar = Builder::new(encoder);
+        append(&mut tar, root, &[], 0o755, EntryType::Directory)?;
+        for parent in files
+            .keys()
+            .filter_map(|rel| rel.rsplit_once('/').map(|(parent, _)| parent))
+            .collect::<BTreeSet<_>>()
+        {
+            append(
+                &mut tar,
+                &format!("{root}/{parent}"),
+                &[],
+                0o755,
+                EntryType::Directory,
+            )?;
+        }
+        for (member, data) in files {
+            let member_path = format!("{root}/{member}");
+            let mode = if member == binary { 0o755 } else { 0o644 };
+            if member == binary && matches!(fault, Fault::Symlink) {
+                let mut header = Header::new_ustar();
+                header.set_entry_type(EntryType::Symlink);
+                header.set_size(0);
+                tar.append_link(&mut header, &member_path, "/etc/passwd")?;
+            } else if member == binary && matches!(fault, Fault::Traversal) {
+                let mut header = Header::new_ustar();
+                header.set_entry_type(EntryType::Regular);
+                header.set_size(data.len() as u64);
+                header.set_mode(mode);
+                header.set_uid(0);
+                header.set_gid(0);
+                header.as_mut_bytes()[..9].copy_from_slice(b"../escape");
+                header.set_cksum();
+                tar.append(&header, data)?;
+            } else {
+                append(&mut tar, &member_path, data, mode, EntryType::Regular)?;
+                if member == binary && matches!(fault, Fault::DuplicateTarMember) {
+                    append(&mut tar, &member_path, data, mode, EntryType::Regular)?;
+                }
             }
-        }
-        for dir in dirs {
-            let full = if dir.is_empty() {
-                root.to_owned()
-            } else {
-                format!("{root}/{dir}")
-            };
-            let mut header = Header::new_ustar();
-            header.set_entry_type(EntryType::Directory);
-            header.set_mode(0o755);
-            header.set_size(0);
-            header.set_cksum();
-            tar.append_data(&mut header, full, io::empty())?;
-        }
-        for (rel, data) in files {
-            let full = format!("{root}/{rel}");
-            let mut header = Header::new_ustar();
-            header.set_entry_type(EntryType::Regular);
-            header.set_mode(if rel.starts_with("bin/") {
-                0o755
-            } else {
-                0o644
-            });
-            header.set_size(data.len() as u64);
-            header.set_cksum();
-            tar.append_data(&mut header, full, data.as_slice())?;
         }
         tar.into_inner()?.finish()?;
         Ok(())
     }
 
-    struct PkgOverride<'a> {
-        manifest_version: &'a str,
-        manifest_commit: &'a str,
-        elf_arch: &'a str,
-        profile_arch: &'a str,
-        corrupt_manifest_digest: bool,
-        extra_file: Option<(&'a str, Vec<u8>)>,
-    }
+    fn fixture_release(dir: &Path, fault: Fault) -> Result<()> {
+        use std::fmt::Write as _;
 
-    impl<'a> PkgOverride<'a> {
-        fn normal(arch: &'a str) -> Self {
-            Self {
-                manifest_version: VERSION,
-                manifest_commit: COMMIT,
-                elf_arch: arch,
-                profile_arch: arch,
-                corrupt_manifest_digest: false,
-                extra_file: None,
-            }
+        let mut sums = String::new();
+        for (filename, (name, arch)) in release_archives(VERSION) {
+            let mutation = if filename == ALTERED_PACKAGE {
+                fault
+            } else {
+                Fault::None
+            };
+            build_package(dir, &filename, name, arch, mutation)?;
+            writeln!(sums, "{}  {filename}", sha256_file(&dir.join(&filename))?)?;
         }
-    }
-
-    fn build_package(dir: &Path, pkg: &str, arch: &str, ov: &PkgOverride<'_>) -> Result<String> {
-        let filename = format!("{pkg}-{VERSION}-{arch}.tar.gz");
-        let root = format!("{pkg}-{VERSION}-{arch}");
-        let mut payload = BTreeMap::new();
-        let glibc = match pkg {
-            "obsr-worker" => {
-                payload.insert("bin/obsr-worker".to_owned(), fake_elf(ov.elf_arch));
-                payload.insert("worker.example.yaml".to_owned(), b"build: {}\n".to_vec());
-                Some("2.38")
-            }
-            "obsr-osc" => {
-                payload.insert("bin/osc".to_owned(), fake_elf(ov.elf_arch));
-                Some("2.38")
-            }
-            "obsr-native-runner" => {
-                payload.insert(
-                    "native-runner.cpio".to_owned(),
-                    fake_cpio(ov.profile_arch, ov.elf_arch, None),
-                );
-                payload.insert("NOTICE".to_owned(), b"notice\n".to_vec());
-                None
-            }
-            _ => bail!("unknown pkg {pkg}"),
-        };
-        if let Some((rel, bytes)) = &ov.extra_file {
-            payload.insert((*rel).to_owned(), bytes.clone());
-        }
-        let mut manifest_files = BTreeMap::new();
-        for (rel, data) in &payload {
-            let mut digest = hex_digest(&Sha256::digest(data));
-            if ov.corrupt_manifest_digest && rel != "NOTICE" {
-                digest = "0".repeat(64);
-            }
-            manifest_files.insert(rel.clone(), digest);
-        }
-        let manifest = json!({
-            "name": pkg,
-            "version": ov.manifest_version,
-            "arch": arch,
-            "repo": REPO,
-            "tag": TAG,
-            "commit": ov.manifest_commit,
-            "glibc": glibc,
-            "files": manifest_files,
-        });
-        payload.insert(
-            MANIFEST_FILE.to_owned(),
-            serde_json::to_vec_pretty(&manifest)?,
-        );
-        let archive_path = dir.join(&filename);
-        write_tar_gz(&archive_path, &root, &payload)?;
-        Ok(filename)
-    }
-
-    fn write_checksums(dir: &Path) -> Result<()> {
-        let mut lines = String::new();
-        for (name, _) in release_archives(VERSION) {
-            let digest = sha256_file(&dir.join(&name))?;
-            let _ = writeln!(&mut lines, "{digest}  {name}");
-        }
-        fs::write(dir.join(CHECKSUMS_FILE), lines)?;
+        fs::write(dir.join(CHECKSUMS_FILE), sums)?;
         Ok(())
     }
 
-    fn build_valid_release(dir: &Path) -> Result<()> {
-        for pkg in PACKAGES {
-            build_package(dir, pkg, RELEASE_ARCH, &PkgOverride::normal(RELEASE_ARCH))?;
-        }
-        write_checksums(dir)
-    }
-
-    struct ProvSpec<'a> {
-        repo: &'a str,
-        tag: &'a str,
-        commit: &'a str,
-        workflow: &'a str,
-        runner_env: &'a str,
-    }
-
-    fn write_provenance(
-        dir: &Path,
-        att_dir: &Path,
-        summary: &ReleaseSummary,
-        spec: &ProvSpec<'_>,
-    ) -> Result<()> {
-        let ProvSpec {
-            repo,
-            tag,
-            commit,
-            workflow,
-            runner_env,
-        } = *spec;
-        let mut subjects = Vec::new();
-        for (name, rec) in &summary.packages {
-            subjects.push(json!({"name": name, "digest": {"sha256": rec.archive_sha256}}));
-        }
-        let checksums_sha = sha256_file(&dir.join(CHECKSUMS_FILE))?;
-        subjects.push(json!({"name": CHECKSUMS_FILE, "digest": {"sha256": checksums_sha}}));
-
-        let repo_url = format!("https://github.com/{repo}");
-        let ref_name = format!("refs/tags/{tag}");
-        let signer = format!("{repo_url}/{workflow}@{ref_name}");
+    fn fixture_provenance(dir: &Path, release: &ReleaseSummary) -> Result<Value> {
+        let subjects: Vec<_> = release.packages.iter().map(|(name, package)| {
+            json!({"name": name, "digest": {"sha256": package.archive_sha256}})
+        }).chain([json!({"name": CHECKSUMS_FILE, "digest": {"sha256": release.checksums_sha256}})]).collect();
+        let repo = format!("https://github.com/{REPO}");
+        let reference = format!("refs/tags/{TAG}");
+        let signer = format!("{repo}/{WORKFLOW_PATH}@{reference}");
         let doc = json!([{
             "verificationResult": {
                 "statement": {
@@ -1202,102 +1191,68 @@ mod tests {
                         "buildDefinition": {
                             "buildType": BUILD_TYPE,
                             "externalParameters": {
-                                "workflow": {
-                                    "ref": ref_name,
-                                    "repository": repo_url,
-                                    "path": workflow,
-                                }
+                                "workflow": {"ref": reference, "repository": repo, "path": WORKFLOW_PATH}
                             },
-                            "internalParameters": {
-                                "github": {
-                                    "runner_environment": runner_env,
-                                }
-                            },
+                            "internalParameters": {"github": {"runner_environment": "github-hosted"}},
                             "resolvedDependencies": [{
-                                "uri": format!("git+{repo_url}@{ref_name}"),
-                                "digest": {"gitCommit": commit},
+                                "uri": format!("git+{repo}@{reference}"),
+                                "digest": {"gitCommit": COMMIT}
                             }]
                         },
-                        "runDetails": {
-                            "builder": {"id": signer}
-                        }
+                        "runDetails": {"builder": {"id": signer}}
                     }
                 },
-                "signature": {
-                    "certificate": {
-                        "subjectAlternativeName": signer,
-                        "buildSignerURI": signer,
-                        "buildSignerDigest": commit,
-                        "sourceRepositoryURI": repo_url,
-                        "sourceRepositoryDigest": commit,
-                        "sourceRepositoryRef": ref_name,
-                        "runnerEnvironment": runner_env,
-                    }
-                }
+                "signature": {"certificate": {
+                    "subjectAlternativeName": signer, "buildSignerURI": signer,
+                    "buildSignerDigest": COMMIT, "sourceRepositoryURI": repo,
+                    "sourceRepositoryDigest": COMMIT, "sourceRepositoryRef": reference,
+                    "runnerEnvironment": "github-hosted"
+                }}
             }
         }]);
-        let bytes = serde_json::to_vec_pretty(&doc)?;
-        for name in summary
+        let bytes = serde_json::to_vec(&doc)?;
+        for name in release
             .packages
             .keys()
             .map(String::as_str)
-            .chain(std::iter::once(CHECKSUMS_FILE))
+            .chain([CHECKSUMS_FILE])
         {
-            fs::write(att_dir.join(format!("{name}.json")), &bytes)?;
+            fs::write(dir.join(format!("{name}.json")), &bytes)?;
         }
+        Ok(doc)
+    }
+
+    #[test]
+    fn checks_all_dual_architecture_release_subjects() -> Result<()> {
+        let assets = tempfile::tempdir()?;
+        let attestations = tempfile::tempdir()?;
+        fixture_release(assets.path(), Fault::None)?;
+        let report = check_set(assets.path(), VERSION, TAG, COMMIT, REPO)?;
+        fixture_provenance(attestations.path(), &report)?;
+        check_provenance(
+            assets.path(),
+            attestations.path(),
+            VERSION,
+            TAG,
+            COMMIT,
+            REPO,
+            &report,
+        )?;
         Ok(())
     }
 
     #[test]
-    fn valid_x86_64_release_and_provenance_pass() -> Result<()> {
-        let rel = tempfile::tempdir()?;
-        let att = tempfile::tempdir()?;
-        build_valid_release(rel.path())?;
-        let summary = check_set(rel.path(), VERSION, TAG, COMMIT, REPO)?;
-        assert_eq!(
-            summary
-                .packages
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            [
-                "obsr-native-runner-0.1.0-x86_64.tar.gz",
-                "obsr-osc-0.1.0-x86_64.tar.gz",
-                "obsr-worker-0.1.0-x86_64.tar.gz",
-            ]
-        );
-        write_provenance(
-            rel.path(),
-            att.path(),
-            &summary,
-            &ProvSpec {
-                repo: REPO,
-                tag: TAG,
-                commit: COMMIT,
-                workflow: WORKFLOW_PATH,
-                runner_env: "github-hosted",
-            },
-        )?;
-        check_provenance(rel.path(), att.path(), VERSION, TAG, COMMIT, REPO, &summary)?;
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_missing_or_extra_release_assets() -> Result<()> {
-        let rel = tempfile::tempdir()?;
-        build_valid_release(rel.path())?;
-        let arm = build_package(
-            rel.path(),
-            "obsr-osc",
-            "aarch64",
-            &PkgOverride::normal("aarch64"),
-        )?;
-        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("extra ARM archive");
-        assert!(err.to_string().contains("unexpected assets"), "{err:#}");
-        fs::remove_file(rel.path().join(arm))?;
-
-        fs::remove_file(rel.path().join("obsr-osc-0.1.0-x86_64.tar.gz"))?;
-        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("missing osc");
+    fn rejects_runner_assets_and_missing_arm_archive() -> Result<()> {
+        let assets = tempfile::tempdir()?;
+        fixture_release(assets.path(), Fault::None)?;
+        let runner = assets.path().join("obsr-native-runner-0.1.0-x86_64.tar.gz");
+        fs::write(&runner, b"old runner")?;
+        let err = check_set(assets.path(), VERSION, TAG, COMMIT, REPO).expect_err("runner asset");
+        assert!(err.to_string().contains("unexpected asset"), "{err:#}");
+        fs::remove_file(runner)?;
+        fs::remove_file(assets.path().join(ALTERED_PACKAGE))?;
+        let err =
+            check_set(assets.path(), VERSION, TAG, COMMIT, REPO).expect_err("missing arm osc");
         assert!(
             err.to_string().contains("missing required assets"),
             "{err:#}"
@@ -1306,270 +1261,133 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mixed_version_commit_arch_and_manifest_digest() -> Result<()> {
-        for (label, pkg, ov, needle) in [
+    fn rejects_missing_duplicate_or_incorrect_checksum() -> Result<()> {
+        let assets = tempfile::tempdir()?;
+        fixture_release(assets.path(), Fault::None)?;
+        let path = assets.path().join(CHECKSUMS_FILE);
+        let sums = fs::read_to_string(&path)?;
+        let (first, rest) = sums.split_once('\n').context("checksum fixture")?;
+        for (text, message) in [
+            (rest.to_owned(), "must list all 4 archives"),
+            (format!("{sums}{first}\n"), "duplicate entry"),
             (
-                "mixed version",
-                "obsr-worker",
-                PkgOverride {
-                    manifest_version: "0.2.0",
-                    ..PkgOverride::normal("x86_64")
-                },
-                "MANIFEST.json identity mismatch",
-            ),
-            (
-                "mixed commit",
-                "obsr-osc",
-                PkgOverride {
-                    manifest_commit: "ffffffffffffffffffffffffffffffffffffffff",
-                    ..PkgOverride::normal("x86_64")
-                },
-                "MANIFEST.json identity mismatch",
-            ),
-            (
-                "swapped binary arch",
-                "obsr-worker",
-                PkgOverride {
-                    elf_arch: "aarch64",
-                    ..PkgOverride::normal("x86_64")
-                },
-                "architecture mismatch",
-            ),
-            (
-                "swapped runner profile arch",
-                "obsr-native-runner",
-                PkgOverride {
-                    profile_arch: "aarch64",
-                    ..PkgOverride::normal("x86_64")
-                },
-                "obsr/profile architecture",
-            ),
-            (
-                "swapped guest runner binary arch",
-                "obsr-native-runner",
-                PkgOverride {
-                    elf_arch: "aarch64",
-                    ..PkgOverride::normal("x86_64")
-                },
-                "ELF obsr/runner architecture mismatch",
-            ),
-            (
-                "corrupt manifest digest",
-                "obsr-osc",
-                PkgOverride {
-                    corrupt_manifest_digest: true,
-                    ..PkgOverride::normal("x86_64")
-                },
-                "MANIFEST.json file inventory or digests",
-            ),
-            (
-                "runner with host kernel",
-                "obsr-native-runner",
-                PkgOverride {
-                    extra_file: Some(("boot/vmlinuz", b"kernel".to_vec())),
-                    ..PkgOverride::normal("x86_64")
-                },
-                "forbidden host kernel",
+                format!("{}{}\n{rest}", "0".repeat(64), &first[64..]),
+                "digest mismatch",
             ),
         ] {
-            let rel = tempfile::tempdir()?;
-            build_valid_release(rel.path())?;
-            build_package(rel.path(), pkg, RELEASE_ARCH, &ov)?;
-            write_checksums(rel.path())?;
-            let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err(label);
-            assert!(format!("{err:#}").contains(needle), "{label}: {err:#}");
+            fs::write(&path, text)?;
+            let err = check_set(assets.path(), VERSION, TAG, COMMIT, REPO).expect_err(message);
+            assert!(format!("{err:#}").contains(message), "{err:#}");
         }
         Ok(())
     }
 
     #[test]
-    fn rejects_malformed_checksums() -> Result<()> {
-        let rel = tempfile::tempdir()?;
-        build_valid_release(rel.path())?;
-        let sums = fs::read_to_string(rel.path().join(CHECKSUMS_FILE))?;
-
-        // Extra ARM archive in the checksum inventory
-        fs::write(
-            rel.path().join(CHECKSUMS_FILE),
-            format!("{sums}{}  obsr-osc-0.1.0-aarch64.tar.gz\n", "a".repeat(64)),
-        )?;
-        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("extra checksum");
-        assert!(
-            err.to_string().contains("unexpected package in SHA256SUMS"),
-            "{err:#}"
-        );
-
-        // Missing line
-        let (_, fewer) = sums.split_once('\n').context("first checksum line")?;
-        fs::write(rel.path().join(CHECKSUMS_FILE), fewer)?;
-        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("missing checksum");
-        assert!(
-            err.to_string()
-                .contains("SHA256SUMS must list all 3 archives"),
-            "{err:#}"
-        );
-
-        // Digest mismatch
-        let corrupted = format!(
-            "{}  obsr-native-runner-0.1.0-x86_64.tar.gz\n{fewer}",
-            "0".repeat(64),
-        );
-        fs::write(rel.path().join(CHECKSUMS_FILE), corrupted)?;
-        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("digest mismatch");
-        assert!(
-            err.to_string().contains("SHA256SUMS digest mismatch"),
-            "{err:#}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_tar_path_traversal_and_symlinks() -> Result<()> {
-        let rel = tempfile::tempdir()?;
-        build_valid_release(rel.path())?;
-        let target = rel.path().join("obsr-osc-0.1.0-x86_64.tar.gz");
-        {
-            let file = File::create(&target)?;
-            let enc = GzEncoder::new(file, Compression::fast());
-            let mut tar = Builder::new(enc);
-            let mut header = Header::new_ustar();
-            header.set_entry_type(EntryType::Symlink);
-            header.set_mode(0o777);
-            header.set_size(0);
-            tar.append_link(&mut header, "obsr-osc-0.1.0-x86_64/bin/osc", "/etc/passwd")?;
-            tar.into_inner()?.finish()?;
+    fn rejects_archives_with_wrong_identity_or_embedded_agent() -> Result<()> {
+        for (fault, message) in [
+            (Fault::Commit, "MANIFEST.json identity mismatch"),
+            (Fault::HostIsa, "bin/osc: ELF architecture mismatch"),
+            (Fault::AgentIsa, "embedded agent: ELF architecture mismatch"),
+            (Fault::AgentDigest, "embedded agent digest mismatch"),
+            (Fault::OutOfRangeAgent, "embedded agent is out of bounds"),
+            (
+                Fault::WritableAgent,
+                "outside a readable non-writable PT_LOAD",
+            ),
+            (Fault::DynamicAgent, "embedded agent is not static"),
+            (
+                Fault::TruncatedAgentSegment,
+                "embedded agent: segment is out of bounds",
+            ),
+            (Fault::MixedAgent, "worker and osc embedded agents differ"),
+            (Fault::DuplicateTarMember, "duplicate tar member"),
+            (Fault::RunnerPayload, "unexpected payload file"),
+            (Fault::Symlink, "unsupported tar entry type"),
+            (Fault::Traversal, "unsafe archive path"),
+        ] {
+            let assets = tempfile::tempdir()?;
+            fixture_release(assets.path(), fault)?;
+            let err = check_set(assets.path(), VERSION, TAG, COMMIT, REPO).expect_err(message);
+            assert!(format!("{err:#}").contains(message), "{err:#}");
         }
-        write_checksums(rel.path())?;
-        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("symlink in tar");
-        assert!(
-            format!("{err:#}").contains("unsupported tar entry type"),
-            "{err:#}"
-        );
-
-        {
-            let file = File::create(&target)?;
-            let enc = GzEncoder::new(file, Compression::fast());
-            let mut tar = Builder::new(enc);
-            let mut header = Header::new_gnu();
-            header.set_entry_type(EntryType::Regular);
-            header.set_mode(0o644);
-            header.set_size(1);
-            header.as_mut_bytes()[..9].copy_from_slice(b"../escape");
-            header.set_cksum();
-            tar.append(&header, &b"x"[..])?;
-            tar.into_inner()?.finish()?;
-        }
-        write_checksums(rel.path())?;
-        let err = check_set(rel.path(), VERSION, TAG, COMMIT, REPO).expect_err("path traversal");
-        assert!(
-            format!("{err:#}").contains("unsafe archive path"),
-            "{err:#}"
-        );
         Ok(())
     }
 
     #[test]
-    fn rejects_additional_arm_provenance_subject() -> Result<()> {
-        let rel = tempfile::tempdir()?;
-        let att = tempfile::tempdir()?;
-        build_valid_release(rel.path())?;
-        let summary = check_set(rel.path(), VERSION, TAG, COMMIT, REPO)?;
-        write_provenance(
-            rel.path(),
-            att.path(),
-            &summary,
-            &ProvSpec {
-                repo: REPO,
-                tag: TAG,
-                commit: COMMIT,
-                workflow: WORKFLOW_PATH,
-                runner_env: "github-hosted",
-            },
-        )?;
-        let path = att.path().join("SHA256SUMS.json");
-        let mut doc: Value = serde_json::from_slice(&fs::read(&path)?)?;
-        doc.pointer_mut("/0/verificationResult/statement/subject")
-            .and_then(Value::as_array_mut)
-            .context("fixture statement subjects")?
-            .push(json!({
-                "name": "obsr-worker-0.1.0-aarch64.tar.gz",
-                "digest": {"sha256": "a".repeat(64)},
-            }));
-        fs::write(path, serde_json::to_vec(&doc)?)?;
-        let err = check_provenance(rel.path(), att.path(), VERSION, TAG, COMMIT, REPO, &summary)
-            .expect_err("extra ARM subject");
-        assert!(
-            err.to_string().contains("statement subject inventory"),
-            "{err:#}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_bad_provenance_repo_tag_workflow_or_self_hosted() -> Result<()> {
-        let rel = tempfile::tempdir()?;
-        build_valid_release(rel.path())?;
-        let summary = check_set(rel.path(), VERSION, TAG, COMMIT, REPO)?;
-
-        for (label, repo, tag, commit, workflow, runner_env) in [
+    fn rejects_provenance_with_mixed_ref_commit_and_duplicate_subject() -> Result<()> {
+        let assets = tempfile::tempdir()?;
+        let attestations = tempfile::tempdir()?;
+        fixture_release(assets.path(), Fault::None)?;
+        let report = check_set(assets.path(), VERSION, TAG, COMMIT, REPO)?;
+        let correct = fixture_provenance(attestations.path(), &report)?;
+        let path = attestations.path().join(format!("{ALTERED_PACKAGE}.json"));
+        let statement = "/0/verificationResult/statement";
+        let workflow = format!("{statement}/predicate/buildDefinition/externalParameters/workflow");
+        for (pointer, replacement, message) in [
             (
-                "wrong repo",
-                "evil/obsr",
-                TAG,
-                COMMIT,
-                WORKFLOW_PATH,
-                "github-hosted",
+                format!("{workflow}/ref"),
+                json!("refs/tags/v0.2.0"),
+                "workflow provenance mismatch",
             ),
             (
-                "wrong tag",
-                REPO,
-                "v0.9.9",
-                COMMIT,
-                WORKFLOW_PATH,
-                "github-hosted",
+                format!("{workflow}/repository"),
+                json!("https://github.com/other/obsr"),
+                "workflow provenance mismatch",
             ),
             (
-                "wrong commit",
-                REPO,
-                TAG,
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                WORKFLOW_PATH,
-                "github-hosted",
+                format!("{workflow}/path"),
+                json!(".github/workflows/other.yml"),
+                "workflow provenance mismatch",
             ),
             (
-                "wrong workflow",
-                REPO,
-                TAG,
-                COMMIT,
-                ".github/workflows/ci.yml",
-                "github-hosted",
+                format!(
+                    "{statement}/predicate/buildDefinition/resolvedDependencies/0/digest/gitCommit"
+                ),
+                json!("f".repeat(40)),
+                "resolvedDependencies must pin",
             ),
             (
-                "self-hosted",
-                REPO,
-                TAG,
-                COMMIT,
-                WORKFLOW_PATH,
-                "self-hosted",
+                format!(
+                    "{statement}/predicate/buildDefinition/internalParameters/github/runner_environment"
+                ),
+                json!("self-hosted"),
+                "runner_environment must be github-hosted",
+            ),
+            (
+                "/0/verificationResult/signature/certificate/runnerEnvironment".to_owned(),
+                json!("self-hosted"),
+                "certificate.runnerEnvironment mismatch",
+            ),
+            (
+                format!("{statement}/subject/1"),
+                correct
+                    .pointer(&format!("{statement}/subject/0"))
+                    .context("fixture subject")?
+                    .clone(),
+                "duplicate subject",
+            ),
+            (
+                format!("{statement}/subject/0/digest/sha256"),
+                json!("0".repeat(64)),
+                "does not match the local release asset",
             ),
         ] {
-            let att = tempfile::tempdir()?;
-            write_provenance(
-                rel.path(),
-                att.path(),
-                &summary,
-                &ProvSpec {
-                    repo,
-                    tag,
-                    commit,
-                    workflow,
-                    runner_env,
-                },
-            )?;
-            let err =
-                check_provenance(rel.path(), att.path(), VERSION, TAG, COMMIT, REPO, &summary)
-                    .expect_err(label);
-            assert!(!err.to_string().is_empty(), "{label}");
+            let mut changed = correct.clone();
+            *changed
+                .pointer_mut(&pointer)
+                .context("fixture provenance field")? = replacement;
+            fs::write(&path, serde_json::to_vec(&changed)?)?;
+            let err = check_provenance(
+                assets.path(),
+                attestations.path(),
+                VERSION,
+                TAG,
+                COMMIT,
+                REPO,
+                &report,
+            )
+            .expect_err(message);
+            assert!(err.to_string().contains(message), "{err:#}");
         }
         Ok(())
     }

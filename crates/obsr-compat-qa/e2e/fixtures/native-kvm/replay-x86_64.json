@@ -1,0 +1,49 @@
+{
+  "version": 3,
+  "capture_kind": "replay",
+  "provenance": "Synthetic x86_64 verifier replay authored for OBSR-709; no host, guest, RPM or initrd capture.",
+  "arch": "x86_64",
+  "modprobe_required": true,
+  "tools": {
+    "modprobe": {
+      "path": "/sbin/modprobe",
+      "links": {"/sbin/modprobe": "/usr/bin/kmod"},
+      "files": {
+        "/usr/bin/kmod": {
+          "isa": "x86_64",
+          "mode": 33261,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "interpreter": "/lib64/ld-linux-x86-64.so.2",
+          "needed": ["libc.so.6"]
+        },
+        "/lib64/ld-linux-x86-64.so.2": {
+          "isa": "x86_64", "mode": 33261,
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "interpreter": null, "needed": []
+        },
+        "/lib64/libc.so.6": {
+          "isa": "x86_64", "mode": 33188,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "interpreter": null, "needed": []
+        }
+      },
+      "libraries": {"libc.so.6": "/lib64/libc.so.6"},
+      "config": null
+    },
+    "mkfs.ext4": {
+      "path": "/sbin/mkfs.ext4",
+      "links": {"/sbin/mkfs.ext4": "/usr/sbin/mke2fs"},
+      "files": {
+        "/usr/sbin/mke2fs": {
+          "isa": "x86_64", "mode": 33261,
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "interpreter": null, "needed": []
+        }
+      },
+      "libraries": {},
+      "config": null
+    }
+  },
+  "extraction": {"tools": {}, "members": {}, "proof": "synthetic/extraction"},
+  "early_tools": {"modprobe": "/sbin/modprobe", "mkfs_ext4": "/sbin/mkfs.ext4"}
+}

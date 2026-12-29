@@ -16,11 +16,22 @@ mod install;
 mod release;
 
 const KERNEL: &str = "kernel-obs-build";
+const AGENT: &str = "obsr-guest-agent";
 const INSTALL_ONLY: &str = "install-only-buildinfo.xml";
 const TRACKED: &str = "tracked-buildinfo.xml";
 const MISSING: &str = "missing-buildinfo.xml";
 const MISSING_RESULT: &str = "missing-result.xml";
 const MISSING_HISTORY: &str = "missing-history.xml";
+
+fn hex_digest(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 0xf)]));
+    }
+    text
+}
 
 macro_rules! fixture {
     ($name:literal) => {
@@ -107,6 +118,11 @@ fn public_buildinfo_rejects_private_native_boot_fields() -> Result<()> {
             "</buildinfo>",
             r#"<worker:project_boot_capable xmlns:worker="urn:obsr:worker">true</worker:project_boot_capable></buildinfo>"#,
         ),
+        (
+            "agent_rpm_sha256",
+            deps,
+            r#"<bdep agent_rpm_sha256="digest" name="kernel-obs-build""#,
+        ),
     ] {
         let modified = xml.replacen(anchor, replacement, 1);
         let document = Document::parse(&modified).with_context(|| replacement.to_owned())?;
@@ -149,12 +165,75 @@ fn live_buildinfo() -> Result<()> {
         })
         .transpose()?;
 
-    check_kernel_xml(&arch, origin, |file| {
+    let read = |file: &str| {
         let path = dir.join(file);
         fs::read_to_string(&path)
             .map(Cow::Owned)
             .with_context(|| format!("read required live XML capture {}", path.display()))
-    })
+    };
+    check_kernel_xml(&arch, origin, read)?;
+    check_agent_xml(
+        &arch,
+        &read("leap-buildinfo.xml")?,
+        &read("bootstrap-buildinfo.xml")?,
+    )?;
+    check_missing_xml(
+        &arch,
+        AGENT,
+        "missing-agent-buildinfo.xml",
+        "missing-agent-result.xml",
+        "missing-agent-history.xml",
+        read,
+    )
+}
+
+fn check_agent_xml(arch: &str, leap: &str, bootstrap: &str) -> Result<()> {
+    let leap = Document::parse(leap)?;
+    let leap = leap.root_element();
+    let kernel = resolved_vm_dep(leap, KERNEL, arch, true).context("stock Leap boot input")?;
+    ensure!(
+        kernel.arch == arch,
+        "stock Leap {KERNEL} must target {arch}, got {}",
+        kernel.arch
+    );
+    ensure!(
+        named_deps(leap, AGENT).next().is_none(),
+        "stock Leap must not gain a synthetic {AGENT} dependency"
+    );
+    let bootstrap = Document::parse(bootstrap)?;
+    let bootstrap = bootstrap.root_element();
+    let dep = exactly_one(named_deps(bootstrap, AGENT), "bootstrap agent dependency")?;
+    let agent = resolved_vm_dep(
+        bootstrap,
+        AGENT,
+        arch,
+        dep.attribute("notmeta") == Some("1"),
+    )
+    .context("bootstrap boot input")?;
+    ensure!(
+        agent.arch == arch,
+        "bootstrap {AGENT} must target {arch}, got {}",
+        agent.arch
+    );
+    Ok(())
+}
+
+#[test]
+fn public_buildinfo_distinguishes_absent_and_declared_agent() -> Result<()> {
+    let leap = fixture!("install-only-buildinfo.xml").replace("x86_64", "aarch64");
+    let bootstrap = leap.replace(KERNEL, AGENT);
+    check_agent_xml("aarch64", &leap, &bootstrap)?;
+    let undeclared = check_agent_xml("aarch64", &leap, &leap)
+        .expect_err("dropping the bootstrap agent must not permit an embedded fallback");
+    assert_eq!(undeclared.to_string(), "missing bootstrap agent dependency");
+    let wrong_isa = bootstrap.replace(r#"arch="aarch64""#, r#"arch="x86_64""#);
+    let wrong_isa = check_agent_xml("aarch64", &leap, &wrong_isa)
+        .expect_err("a resolved wrong-ISA agent is not a valid bootstrap input");
+    assert_eq!(
+        wrong_isa.to_string(),
+        "bootstrap obsr-guest-agent must target aarch64, got x86_64"
+    );
+    Ok(())
 }
 
 fn check_kernel_xml(
@@ -189,25 +268,38 @@ fn check_kernel_xml(
         );
     }
 
-    let missing_xml = read(MISSING)?;
-    let missing_doc = Document::parse(&missing_xml).with_context(|| format!("parse {MISSING}"))?;
+    check_missing_xml(arch, KERNEL, MISSING, MISSING_RESULT, MISSING_HISTORY, read)
+}
+
+fn check_missing_xml(
+    arch: &str,
+    name: &str,
+    buildinfo_file: &str,
+    result_file: &str,
+    history_file: &str,
+    read: impl Fn(&str) -> Result<Cow<'static, str>>,
+) -> Result<()> {
+    let missing_xml = read(buildinfo_file)?;
+    let missing_doc =
+        Document::parse(&missing_xml).with_context(|| format!("parse {buildinfo_file}"))?;
     let missing_root = missing_doc.root_element();
-    missing_dep(missing_root, KERNEL, arch).context(MISSING)?;
-    let result_xml = read(MISSING_RESULT)?;
+    missing_dep(missing_root, name, arch).with_context(|| buildinfo_file.to_owned())?;
+    let result_xml = read(result_file)?;
     let result_doc =
-        Document::parse(&result_xml).with_context(|| format!("parse {MISSING_RESULT}"))?;
-    missing_result(missing_root, result_doc.root_element(), arch).context(MISSING_RESULT)?;
-    let history_xml = read(MISSING_HISTORY)?;
+        Document::parse(&result_xml).with_context(|| format!("parse {result_file}"))?;
+    missing_result(missing_root, result_doc.root_element(), arch, name)
+        .with_context(|| result_file.to_owned())?;
+    let history_xml = read(history_file)?;
     let history_doc =
-        Document::parse(&history_xml).with_context(|| format!("parse {MISSING_HISTORY}"))?;
+        Document::parse(&history_xml).with_context(|| format!("parse {history_file}"))?;
     let history = history_doc.root_element();
     ensure!(
         history.has_tag_name("buildhistory"),
-        "{MISSING_HISTORY}: expected a public <buildhistory> response"
+        "{history_file}: expected a public <buildhistory> response"
     );
     ensure!(
         !history.children().any(|node| node.is_element()),
-        "{MISSING_HISTORY}: the unresolved package must have an empty build history"
+        "{history_file}: the unresolved package must have an empty build history"
     );
     Ok(())
 }
@@ -289,6 +381,9 @@ fn public_buildinfo(root: Node<'_, '_>, arch: &str) -> Result<()> {
         "initrd_sha256",
         "combined_initrd_sha256",
         "overlay_sha256",
+        "agent_sha256",
+        "agent_rpm_sha256",
+        "tool_closure_sha256",
         "profile_sha256",
         "composition_sha256",
         "cmdline_sha256",
@@ -363,7 +458,7 @@ fn missing_dep(root: Node<'_, '_>, name: &str, arch: &str) -> Result<()> {
     Ok(())
 }
 
-fn missing_result(missing: Node<'_, '_>, root: Node<'_, '_>, arch: &str) -> Result<()> {
+fn missing_result(missing: Node<'_, '_>, root: Node<'_, '_>, arch: &str, name: &str) -> Result<()> {
     ensure!(root.has_tag_name("resultlist"), "expected <resultlist>");
     let project = required_attr(missing, "project")?;
     let repo = required_attr(missing, "repository")?;
@@ -396,8 +491,8 @@ fn missing_result(missing: Node<'_, '_>, root: Node<'_, '_>, arch: &str) -> Resu
     )?;
     let details = details.text().unwrap_or_default();
     ensure!(
-        mentions_dep(details, KERNEL),
-        "unresolvable details must identify {KERNEL}, got {details:?}"
+        mentions_dep(details, name),
+        "unresolvable details must identify {name}, got {details:?}"
     );
     Ok(())
 }

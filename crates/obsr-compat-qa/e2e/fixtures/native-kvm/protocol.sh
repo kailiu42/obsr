@@ -69,7 +69,7 @@ run 1 -p obsr-proto --lib -- --exact \
 
 # Welcome negotiation, in-place capability rotation, and fenced commit replay.
 run 3 -p obsr-worker --lib -- --exact \
-    session::tests::native_welcome_refuses_project_first_downgrades_but_accepts_pinned \
+    session::tests::native_welcome_refuses_downgrades_but_legacy_still_negotiates \
     session::tests::w2_stale_renewal_cannot_resume_but_same_generation_can_rotate_live_capability \
     upload::tests::project_boot_failure_replays_on_the_current_lease_without_downgrading
 

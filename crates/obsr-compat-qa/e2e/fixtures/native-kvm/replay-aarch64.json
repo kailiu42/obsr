@@ -1,0 +1,78 @@
+{
+  "version": 3,
+  "capture_kind": "replay",
+  "provenance": "Synthetic aarch64 verifier replay authored for OBSR-709; no host, guest, RPM or initrd capture.",
+  "arch": "aarch64",
+  "modprobe_required": true,
+  "tools": {
+    "modprobe": {
+      "path": "/usr/sbin/modprobe",
+      "links": {"/usr/sbin/modprobe": "/usr/bin/kmod"},
+      "files": {
+        "/usr/bin/kmod": {
+          "isa": "aarch64", "mode": 33261,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "interpreter": null, "needed": []
+        }
+      },
+      "libraries": {},
+      "config": null
+    }
+  },
+  "extraction": {
+    "tools": {
+      "mkfs.ext4": {
+        "path": "/usr/sbin/mkfs.ext4",
+        "links": {"/usr/sbin/mkfs.ext4": "/usr/sbin/mke2fs"},
+        "files": {
+          "/usr/sbin/mke2fs": {
+            "isa": "aarch64", "mode": 33261,
+            "sha256": "3f5e076a40597b89ecde712c4a3c351826e0cd6055c3e7d6dc5501941e6b4633",
+            "interpreter": "/lib/ld-linux-aarch64.so.1", "needed": ["libc.so.6"]
+          },
+          "/lib/ld-linux-aarch64.so.1": {
+            "isa": "aarch64", "mode": 33261,
+            "sha256": "d47712cceb4c780603026e6325221c1bcff90679ebc076baa51c71ebe796717c",
+            "interpreter": null, "needed": []
+          },
+          "/usr/lib64/libc.so.6": {
+            "isa": "aarch64", "mode": 33188,
+            "sha256": "16c8c6eb85e05438f5d6c60ff9869072a3a3b1618aa1481ac7a0cb049f06f51d",
+            "interpreter": null, "needed": []
+          }
+        },
+        "libraries": {"libc.so.6": "/usr/lib64/libc.so.6"},
+        "config": {
+          "path": "/etc/mke2fs.conf",
+          "sha256": "b79606fb3afea5bd1609ed40b622142f1c98125abcfe89a76a661b0e8e343910"
+        }
+      }
+    },
+    "members": {
+      "/obsr/tools/root/usr/sbin/mkfs.ext4": {
+        "rpm_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sha256": "3f5e076a40597b89ecde712c4a3c351826e0cd6055c3e7d6dc5501941e6b4633"
+      },
+      "/obsr/tools/root/lib/ld-linux-aarch64.so.1": {
+        "rpm_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sha256": "d47712cceb4c780603026e6325221c1bcff90679ebc076baa51c71ebe796717c"
+      },
+      "/obsr/tools/lib/libc.so.6": {
+        "rpm_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sha256": "16c8c6eb85e05438f5d6c60ff9869072a3a3b1618aa1481ac7a0cb049f06f51d"
+      },
+      "/obsr/tools/root/etc/mke2fs.conf": {
+        "rpm_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sha256": "b79606fb3afea5bd1609ed40b622142f1c98125abcfe89a76a661b0e8e343910"
+      }
+    },
+    "proof": "synthetic/extraction"
+  },
+  "early_tools": {
+    "modprobe": "/usr/sbin/modprobe",
+    "mkfs_ext4": "/obsr/tools/root/usr/sbin/mkfs.ext4",
+    "mkfs_ext4_loader": "/obsr/tools/root/lib/ld-linux-aarch64.so.1",
+    "mkfs_ext4_config": "/obsr/tools/root/etc/mke2fs.conf",
+    "tool_library_path": "/obsr/tools/lib"
+  }
+}

@@ -1,15 +1,11 @@
-//! RFC-0009 v2 installation, boot discovery, fixed-pair rotation, and
-//! revision-3 reconnect evidence checks.
+//! RFC-0009 project-only installation, migration, and reconnect evidence.
 
-use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, path::PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use serde::Deserialize;
 
-use super::evidence::{
-    Arch, Boot, FixedLock, Policy, ProjectLock, Selection, Source, Success, Validator, selected,
-    sha256,
-};
+use super::evidence::{Arch, ProjectLock, Success, Validator, sha256};
 use super::release::ReleaseSummary;
 
 pub const DEFAULT_INPUT_MIB: u64 = 4096;
@@ -24,6 +20,19 @@ const FORBIDDEN_ENV_VARS: &[&str] = &[
     "TOOL_ROOT",
 ];
 
+const REMOVED_KEYS: &[&str] = &[
+    "policy",
+    "trusted_pool",
+    "runner",
+    "fallback_kernel",
+    "fallback_initrd",
+    "bundle",
+    "public_key",
+    "verified_manifest_sha256",
+    "fallback",
+    "public_key_file",
+];
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseLock {
@@ -31,62 +40,22 @@ pub struct ReleaseLock {
     pub tag: String,
     pub commit: String,
     pub repo: String,
+    pub arch: Arch,
     pub worker_archive_sha256: String,
     pub osc_archive_sha256: String,
-    pub runner_archive_sha256: String,
     pub worker_binary_sha256: String,
     pub osc_binary_sha256: String,
-    pub runner_cpio_sha256: String,
 }
 
 impl ReleaseLock {
     pub fn validate(&self, arch: Arch, release: &ReleaseSummary) -> Result<()> {
         ensure!(
-            arch == Arch::X86_64,
-            "pool release verification requires x86_64 evidence"
+            self.arch == arch,
+            "expected.release.arch must match evidence architecture {}",
+            arch.as_str()
         );
-        ensure!(
-            !self.version.is_empty() && self.tag == format!("v{}", self.version),
-            "release lock tag {:?} must equal v{}",
-            self.tag,
-            self.version
-        );
-        ensure!(
-            self.commit.len() == 40
-                && self
-                    .commit
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "release lock commit must be a 40-char lowercase SHA, got {:?}",
-            self.commit
-        );
-        ensure!(
-            self.repo
-                .split_once('/')
-                .is_some_and(|(owner, name)| !owner.is_empty()
-                    && !name.is_empty()
-                    && !name.contains('/')),
-            "release lock repo must be owner/name, got {:?}",
-            self.repo
-        );
-        for digest in [
-            &self.worker_archive_sha256,
-            &self.osc_archive_sha256,
-            &self.runner_archive_sha256,
-            &self.worker_binary_sha256,
-            &self.osc_binary_sha256,
-            &self.runner_cpio_sha256,
-        ] {
-            sha256(digest)?;
-        }
-        ensure!(
-            release.version == self.version
-                && release.tag == self.tag
-                && release.commit == self.commit
-                && release.repo == self.repo,
-            "release.json identity does not match expected.release"
-        );
-        let packages = [
+        release.validate(&self.version, &self.tag, &self.commit, &self.repo)?;
+        for (pkg, archive_sha256, path, binary_sha256) in [
             (
                 "obsr-worker",
                 &self.worker_archive_sha256,
@@ -99,40 +68,21 @@ impl ReleaseLock {
                 "bin/osc",
                 &self.osc_binary_sha256,
             ),
-            (
-                "obsr-native-runner",
-                &self.runner_archive_sha256,
-                "native-runner.cpio",
-                &self.runner_cpio_sha256,
-            ),
-        ];
-        ensure!(
-            release.packages.len() == packages.len(),
-            "release.json must contain exactly {} x86_64 packages, got {}",
-            packages.len(),
-            release.packages.len()
-        );
-        let arch_str = arch.as_str();
-        for (pkg, expected_archive, file_rel, expected_file) in packages {
-            let archive_name = format!("{pkg}-{}-{arch_str}.tar.gz", self.version);
+        ] {
+            sha256(archive_sha256)?;
+            sha256(binary_sha256)?;
+            let archive_name = format!("{pkg}-{}-{}.tar.gz", self.version, arch.as_str());
             let record = release
                 .packages
                 .get(&archive_name)
-                .ok_or_else(|| anyhow::anyhow!("release.json missing package {archive_name}"))?;
+                .with_context(|| format!("release.json missing package {archive_name}"))?;
             ensure!(
-                record.name == pkg && record.arch == arch_str,
-                "release.json {archive_name} package name or architecture mismatch"
-            );
-            ensure!(
-                record.archive_sha256 == *expected_archive,
+                record.archive_sha256 == *archive_sha256,
                 "release.json archive digest for {archive_name} differs from expected.release"
             );
-            let file_digest = record.files.get(file_rel).ok_or_else(|| {
-                anyhow::anyhow!("release.json {archive_name} missing file {file_rel}")
-            })?;
             ensure!(
-                file_digest == expected_file,
-                "release.json {archive_name}:{file_rel} digest differs from expected.release"
+                record.files.get(path) == Some(binary_sha256),
+                "release.json {archive_name}:{path} digest differs from expected.release"
             );
         }
         Ok(())
@@ -151,12 +101,7 @@ pub struct InstalledFile {
 }
 
 impl InstalledFile {
-    fn validate(
-        &self,
-        expected_path: &str,
-        expected_sha256: &str,
-        expected_mode: u32,
-    ) -> Result<()> {
+    fn validate(&self, expected_path: &str, expected_sha256: &str) -> Result<()> {
         ensure!(
             self.path == expected_path,
             "expected installed path {expected_path:?}, got {:?}",
@@ -174,9 +119,8 @@ impl InstalledFile {
             self.gid
         );
         ensure!(
-            self.mode & 0o022 == 0 && self.mode == expected_mode,
-            "installed file {expected_path} must have mode {:04o} (not group/world writable), got {:04o}",
-            expected_mode,
+            self.mode == 0o755,
+            "installed file {expected_path} must have mode 0755, got {:04o}",
             self.mode
         );
         ensure!(
@@ -201,27 +145,27 @@ pub struct DefaultBudgets {
 #[serde(deny_unknown_fields)]
 pub struct Install {
     pub worker_binary: InstalledFile,
-    pub runner: InstalledFile,
     pub osc_binary: InstalledFile,
-    pub boot_kernel: InstalledFile,
-    pub boot_initrd: InstalledFile,
     pub worker_pool: String,
     pub native_kvm_keys: Vec<String>,
-    pub policy_value: Option<String>,
-    pub trusted_pool_value: Option<String>,
+    pub obs_build_config_present: bool,
+    pub host_obs_build_present: bool,
+    pub legacy_boot_paths_present: bool,
     pub legacy_signing_paths_present: bool,
     pub forbidden_env_vars_present: Vec<String>,
     pub advertised_default_budgets: DefaultBudgets,
+    pub startup_qemu_launches: u64,
+    pub unsupported_host: UnsupportedHost,
     pub proof: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DiscoveryRejection {
+pub struct UnsupportedHost {
     pub ready: bool,
     pub exit_code: i32,
-    pub fallback_attempted: bool,
-    pub error_excerpt: String,
+    pub native_kvm_advertised: bool,
+    pub qemu_launches: u64,
     pub proof: PathBuf,
 }
 
@@ -238,34 +182,8 @@ pub struct LegacyConfigRejection {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExplicitPairCase {
-    pub fallback_kernel: String,
-    pub fallback_initrd: String,
-    pub selection: Selection,
-    pub proof: PathBuf,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Discovery {
-    pub generic_only: DiscoveryRejection,
-    pub half_pair: DiscoveryRejection,
-    pub symlink: DiscoveryRejection,
-    pub writable_ancestor: DiscoveryRejection,
-    pub legacy_signing_config: LegacyConfigRejection,
-    pub explicit_pair: ExplicitPairCase,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FixedRotation {
-    pub worker: String,
-    pub previous_composition_sha256: String,
-    pub drained_before_restart: bool,
-    pub restarted: bool,
-    pub old_composition_seen_after_restart: bool,
-    pub next_job: Success,
-    pub proof: PathBuf,
+    pub legacy_signing_config: BTreeMap<String, LegacyConfigRejection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,7 +194,9 @@ pub struct Reconnect {
     pub reconnected_lease_id: u64,
     pub negotiated_revision: u32,
     pub previous_lease_reused: bool,
-    pub project_first_restored_after_negotiation: bool,
+    pub stale_finish_accepted: bool,
+    pub stale_publication_count: u64,
+    pub stale_finish_proof: PathBuf,
     pub post_reconnect_job: Success,
     pub proof: PathBuf,
 }
@@ -285,55 +205,30 @@ pub fn validate_install(
     verifier: &mut Validator<'_>,
     install: &Install,
     release: &ReleaseLock,
-    fixed: &Boot,
 ) -> Result<()> {
     verifier.proof(&install.proof)?;
     install
         .worker_binary
-        .validate("/usr/bin/obsr-worker", &release.worker_binary_sha256, 0o755)?;
-    install.runner.validate(
-        "/usr/lib/obsr/native-runner.cpio",
-        &release.runner_cpio_sha256,
-        0o644,
-    )?;
+        .validate("/usr/bin/obsr-worker", &release.worker_binary_sha256)?;
     install
         .osc_binary
-        .validate("/usr/local/bin/osc", &release.osc_binary_sha256, 0o755)?;
-    install
-        .boot_kernel
-        .validate("/boot/kernel.obs.guest", &fixed.kernel_sha256, 0o644)?;
-    install
-        .boot_initrd
-        .validate("/boot/initrd.obs.guest", &fixed.initrd_sha256, 0o644)?;
-    ensure!(
-        fixed.overlay_sha256 == install.runner.sha256,
-        "fixed.boot.overlay_sha256 must match installed /usr/lib/obsr/native-runner.cpio sha256"
-    );
+        .validate("/usr/local/bin/osc", &release.osc_binary_sha256)?;
     ensure!(
         !install.worker_pool.trim().is_empty(),
-        "install.worker_pool must be nonempty"
+        "install.worker_pool must identify the test pool"
     );
-    match install.native_kvm_keys.as_slice() {
-        [key] if key == "policy" => {
-            ensure!(
-                install.policy_value.as_deref() == Some("pinned-only")
-                    && install.trusted_pool_value.is_none(),
-                "minimal pinned-only YAML must set policy=pinned-only and omit trusted_pool"
-            );
-        }
-        [key] if key == "trusted_pool" => {
-            ensure!(
-                install.trusted_pool_value.as_deref() == Some(install.worker_pool.as_str())
-                    && install.policy_value.is_none(),
-                "minimal project-first YAML must set trusted_pool matching worker.pool verbatim and omit policy"
-            );
-        }
-        other => {
-            anyhow::bail!(
-                "minimal native_kvm YAML must have exactly [\"policy\"] or [\"trusted_pool\"], got {other:?}"
-            );
-        }
-    }
+    ensure!(
+        install.native_kvm_keys.is_empty() && !install.obs_build_config_present,
+        "clean install must use build.native_kvm: {{}} with no build.obs_build configuration"
+    );
+    ensure!(
+        !install.host_obs_build_present,
+        "clean install must not have a host obs-build executable"
+    );
+    ensure!(
+        !install.legacy_boot_paths_present,
+        "clean install must not contain native-runner.cpio, kernel.obs.guest or initrd.obs.guest"
+    );
     ensure!(
         !install.legacy_signing_paths_present,
         "clean install must not contain legacy public_key_file, manifest.ed25519, or private key paths"
@@ -356,123 +251,57 @@ pub fn validate_install(
         install.advertised_default_budgets,
         expected_defaults
     );
-    Ok(())
-}
-
-fn validate_rejection(
-    verifier: &mut Validator<'_>,
-    label: &str,
-    case: &DiscoveryRejection,
-) -> Result<()> {
-    verifier.proof(&case.proof)?;
     ensure!(
-        !case.ready && case.exit_code != 0 && !case.fallback_attempted,
-        "discovery.{label}: must fail closed (ready=false, exit_code!=0, fallback_attempted=false)"
+        install.startup_qemu_launches == 0,
+        "clean startup must not launch a VM before receiving a job"
     );
+    let unsupported = &install.unsupported_host;
+    verifier.proof(&unsupported.proof)?;
     ensure!(
-        !case.error_excerpt.trim().is_empty(),
-        "discovery.{label}: error_excerpt must be nonempty"
+        !unsupported.ready
+            && unsupported.exit_code != 0
+            && !unsupported.native_kvm_advertised
+            && unsupported.qemu_launches == 0,
+        "unsupported host must refuse startup without advertising native KVM or launching a VM"
     );
     Ok(())
 }
 
-pub fn validate_discovery(
-    verifier: &mut Validator<'_>,
-    discovery: &Discovery,
-    explicit_boot: &Boot,
-) -> Result<()> {
-    for (label, case) in [
-        ("generic_only", &discovery.generic_only),
-        ("half_pair", &discovery.half_pair),
-        ("symlink", &discovery.symlink),
-        ("writable_ancestor", &discovery.writable_ancestor),
-    ] {
-        validate_rejection(verifier, label, case)?;
+pub fn validate_discovery(verifier: &mut Validator<'_>, discovery: &Discovery) -> Result<()> {
+    let cases = &discovery.legacy_signing_config;
+    ensure!(
+        cases.len() == REMOVED_KEYS.len(),
+        "discovery.legacy_signing_config must cover exactly {REMOVED_KEYS:?}"
+    );
+    for key in REMOVED_KEYS {
+        let case = cases
+            .get(*key)
+            .with_context(|| format!("missing migration rejection for build.native_kvm.{key}"))?;
+        verifier.proof(&case.proof)?;
+        ensure!(
+            !case.ready
+                && case.exit_code != 0
+                && case.migration_error
+                && !case.echoed_secret_value
+                && case
+                    .error_excerpt
+                    .contains(&format!("build.native_kvm.{key} was removed")),
+            "build.native_kvm.{key} must fail closed with a migration error without echoing its value"
+        );
     }
-
-    let legacy = &discovery.legacy_signing_config;
-    verifier.proof(&legacy.proof)?;
-    ensure!(
-        !legacy.ready
-            && legacy.exit_code != 0
-            && legacy.migration_error
-            && !legacy.echoed_secret_value
-            && !legacy.error_excerpt.trim().is_empty(),
-        "discovery.legacy_signing_config: must fail closed with migration error and without echoing values"
-    );
-
-    let explicit = &discovery.explicit_pair;
-    verifier.proof(&explicit.proof)?;
-    ensure!(
-        Path::new(&explicit.fallback_kernel).is_absolute()
-            && Path::new(&explicit.fallback_initrd).is_absolute(),
-        "discovery.explicit_pair: fallback_kernel and fallback_initrd must be absolute paths"
-    );
-    let selection = selected(
-        std::slice::from_ref(&explicit.selection),
-        None,
-        explicit_boot,
-    )?;
-    verifier.selection(selection)?;
-    ensure!(
-        !selection.argv.is_empty() && selection.source == Source::Fixed,
-        "discovery.explicit_pair: explicit fallback pair must launch native KVM as fixed source"
-    );
     Ok(())
-}
-
-pub fn validate_fixed_rotation(
-    verifier: &mut Validator<'_>,
-    rotation: &FixedRotation,
-    worker: &str,
-    fixed: &Boot,
-    rotated: &FixedLock,
-) -> Result<()> {
-    verifier.proof(&rotation.proof)?;
-    sha256(&rotation.previous_composition_sha256)?;
-    ensure!(
-        rotation.worker == worker,
-        "fixed_rotation must execute on the same worker {worker:?}, got {:?}",
-        rotation.worker
-    );
-    ensure!(
-        rotation.previous_composition_sha256 == fixed.composition_sha256,
-        "fixed_rotation.previous_composition_sha256 must match initial fixed boot"
-    );
-    ensure!(
-        rotation.drained_before_restart
-            && rotation.restarted
-            && !rotation.old_composition_seen_after_restart,
-        "fixed_rotation must drain, restart, and never observe the old composition again"
-    );
-    ensure!(
-        rotation.next_job.attempt.worker == worker,
-        "fixed_rotation.next_job must run on the same worker {worker:?}"
-    );
-    ensure!(
-        rotated.boot.composition_sha256 != rotation.previous_composition_sha256,
-        "fixed_rotation must produce a new composition_sha256"
-    );
-    verifier.success(
-        &rotation.next_job,
-        Policy::ProjectFirst,
-        None,
-        None,
-        &rotated.boot,
-        &rotated.guest_release,
-    )
 }
 
 pub fn validate_reconnect(
     verifier: &mut Validator<'_>,
     reconnect: &Reconnect,
     worker: &str,
-    project_b: &ProjectLock,
+    project: &ProjectLock,
 ) -> Result<()> {
     verifier.proof(&reconnect.proof)?;
     ensure!(
         reconnect.worker == worker,
-        "reconnect must test the same project-first worker {worker:?}, got {:?}",
+        "reconnect must test the same worker {worker:?}, got {:?}",
         reconnect.worker
     );
     ensure!(
@@ -482,22 +311,20 @@ pub fn validate_reconnect(
         "reconnect requires distinct positive previous and reconnected lease IDs"
     );
     ensure!(
-        reconnect.negotiated_revision == 3
-            && !reconnect.previous_lease_reused
-            && reconnect.project_first_restored_after_negotiation,
-        "reconnect must renegotiate revision 3 before restoring project-first and never reuse the prior lease"
+        reconnect.negotiated_revision == 3 && !reconnect.previous_lease_reused,
+        "reconnect must renegotiate revision 3 and never reuse the prior lease"
+    );
+    verifier.proof(&reconnect.stale_finish_proof)?;
+    ensure!(
+        reconnect.stale_finish_proof != reconnect.proof
+            && !reconnect.stale_finish_accepted
+            && reconnect.stale_publication_count == 0,
+        "reconnect must separately demonstrate a stale finish is rejected and publishes nothing"
     );
     let next = &reconnect.post_reconnect_job;
     ensure!(
         next.attempt.worker == worker && next.attempt.id.lease_id == reconnect.reconnected_lease_id,
         "reconnect.post_reconnect_job must run on the reconnected lease on {worker:?}"
     );
-    verifier.success(
-        next,
-        Policy::ProjectFirst,
-        Some(&project_b.rpm),
-        Some(&project_b.rpm),
-        &project_b.boot,
-        &project_b.guest_release,
-    )
+    verifier.success(next, project)
 }
