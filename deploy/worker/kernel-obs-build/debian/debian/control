@@ -1,0 +1,16 @@
+Source: kernel-obs-build
+Section: kernel
+Priority: optional
+Maintainer: OBSR Maintainers <kailiu42@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), linux-image-amd64, initramfs-tools-core,
+ kmod, e2fsprogs, file
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/kailiu42/obsr
+
+Package: kernel-obs-build
+Architecture: amd64
+Depends: ${misc:Depends}
+Description: Debian kernel and initramfs for OBSR KVM builds
+ Provides a matching pair of boot images for OBSR's KVM build worker.
+ The worker uses these images directly rather than a bootloader.

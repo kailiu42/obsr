@@ -1,0 +1,5 @@
+kernel-obs-build (1.0) unstable; urgency=medium
+
+  * Package the Debian kernel and matching initramfs for OBSR KVM workers.
+
+ -- OBSR Maintainers <kailiu42@users.noreply.github.com>  Tue, 29 Dec 2026 00:00:00 +0000

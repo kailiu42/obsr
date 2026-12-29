@@ -1,0 +1,2 @@
+# Add to the consumer configuration after adding the bootstrap repository path.
+VMinstall: kernel-obs-build

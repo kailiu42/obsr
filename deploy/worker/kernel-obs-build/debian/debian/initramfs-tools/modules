@@ -1,0 +1,4 @@
+virtio_pci
+virtio_blk
+vmw_vsock_virtio_transport
+ext4

@@ -1,0 +1,43 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    prereqs) exit 0 ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+# The runner mounts these filesystems itself and does not start /init.
+# Leave /obsr to the worker's overlay.
+mkdir -p "$DESTDIR/dev" "$DESTDIR/proc" "$DESTDIR/sys"
+copy_exec /sbin/modprobe
+copy_exec /sbin/mkfs.ext4
+copy_file config /etc/mke2fs.conf
+
+# The native modules list adds dependencies; reject a missing driver or a
+# dependency that was not copied. kmod reports built-ins without a file.
+# mkinitramfs exports the selected release as $version.
+# shellcheck disable=SC2154
+kernel_release=$version
+while read -r module; do
+    dependencies=$(/sbin/modprobe -C /dev/null --set-version "$kernel_release" \
+        --ignore-install --show-depends "$module")
+    if [ -z "$dependencies" ]; then
+        printf 'kernel-obs-build: unavailable driver %s for %s\n' "$module" "$kernel_release" >&2
+        exit 1
+    fi
+    while read -r action path _; do
+        case "$action" in
+            builtin) ;;
+            insmod)
+                if [ ! -s "$DESTDIR$path" ]; then
+                    printf 'kernel-obs-build: missing module %s in initramfs\n' "$path" >&2
+                    exit 1
+                fi
+                ;;
+            *) exit 1 ;;
+        esac
+    done <<EOF
+$dependencies
+EOF
+done < "$CONFDIR/modules"

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+kernel/drivers/virtio/virtio_pci.ko*
+kernel/drivers/block/virtio_blk.ko*
+kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko*
+kernel/fs/ext4/ext4.ko*

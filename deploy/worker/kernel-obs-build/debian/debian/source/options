@@ -1,0 +1,2 @@
+# Keep standalone OBS upload artifacts out of the native source tarball.
+tar-ignore=kernel-obs-build_*
