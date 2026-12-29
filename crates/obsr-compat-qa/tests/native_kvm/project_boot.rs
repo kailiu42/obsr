@@ -1,6 +1,6 @@
 //! Offline replay of operator captures from one authorized RFC-0010 staging run.
 //!
-//! `manifest.json` version 1 has `rows`, `debian_update`, and `missing_initrd`.
+//! `manifest.json` version 2 has `rows`, `debian_update`, and `missing_initrd`.
 //! Every file reference is `{ "path": "relative/file", "sha256": "..." }`.
 //! A target is `{ project, repository, package, arch }`, with `arch: "x86_64"`;
 //! Debian binary architecture is `amd64`. Record actual paths and bytes, not
@@ -13,10 +13,30 @@
 //!   (tracing text or JSON lines), `guest` (osc build.log), `result`, `buildinfo`,
 //!   `buildconfig`, `binaries` (osc captures), `argv` (raw /proc/PID/cmdline),
 //!   `artifact` (a produced native package from binaries.xml), `object` (the
-//!   selected bootstrap package bytes), and `release` (known kernel uname -r).
-//!   Both build logs use the probe line `qa-native-kvm: package=NAME release=REL`.
-//!   Only the Debian row adds `local:{run,argv,log,artifact}`: actual local QEMU
-//!   run ID, raw cmdline, merged osc output, and produced .deb.
+//!   selected bootstrap package bytes), `release` (known kernel uname -r), and
+//!   `trace` (ordered success observation, below). Both build logs use the probe
+//!   line `qa-native-kvm: package=NAME release=REL run=RUN`, with the guest's
+//!   `uname -r` and `obsr.run` from `/proc/cmdline`.
+//!   Only the Debian row adds `local:{run,argv,log,artifact,trace}`: the QEMU
+//!   `obsr.local=build` run, its raw cmdline, merged osc output (including its
+//!   `local_run` banner), produced .deb, and success observation.
+//! - Each success `trace` is a JSON array of `{target,run,sequence,event}`.
+//!   Record in order `{"launch":{"argv_sha256":"..."}}`, `"control_authenticated"`,
+//!   `"log_authenticated"`, `"artifact_authenticated"`, `"started"`,
+//!   `{"guest_log":{"marker":"..."}}`, `{"artifact_verified":{"filename":"...",
+//!   "size":N,"sha256":"..."}}`, and one final success. For workers this is
+//!   `{"worker_succeeded":{"log_sha256":"...","guest_sha256":"...",
+//!   "result_sha256":"...","binaries_sha256":"..."}}`; for osc it is
+//!   `{"local_succeeded":{"log_sha256":"..."}}`. Use positive, increasing
+//!   sequence numbers for the same run and target throughout.
+//!   Observe the host's successful lane authentications, accepted Build phase,
+//!   log marker on the log lane, and verified output on the artifact lane.
+//!   Record worker success only on durable committed settlement of that lease;
+//!   bind the raw worker/guest logs and osc XML captured for that settlement
+//!   before the target changes. The binary listing provides filename and size;
+//!   the artifact-lane digest binds the actual downloaded bytes. Record local
+//!   success on osc's successful exit with the verified artifact. Do not infer
+//!   any of these observations from QEMU arguments or export protocol secrets.
 //! - `debian_update` has the bootstrap `source` target, plus `before` and
 //!   `recompiled` snapshots `{history,buildinfo,kernel_image:{name,artifact},
 //!   captured_at}`. `history` is osc _jobhistory XML; `kernel_image` is the
@@ -28,9 +48,9 @@
 //!   `consumer_before_history` and `consumer_after_history` XML (before and after
 //!   the update) and `consumer_captured_at`. Capture times are Unix seconds.
 //! - `missing_initrd` has `target`, `run`, worker `log`, osc `guest` build.log,
-//!   `result`, `binaries`, `buildinfo`, `buildconfig`, malformed Debian `object`,
-//!   its `listing` (`LC_ALL=C dpkg-deb -c`), and `trace` of bounded independent
-//!   host observation from attempt entry through settlement. Trace is a JSON
+//!   `result`, `binaries`, `buildinfo`, `buildconfig`, the captured Debian `object`,
+//!   and `trace` of bounded host observation from attempt entry through settlement.
+//!   Replay inspects the object's data archive with `dpkg-deb`. Trace is a JSON
 //!   array of `{target,run,sequence,event}` entries: report `begin`, any `launch`
 //!   (QEMU or alternate execution backend), then `settled`, with increasing
 //!   positive sequence numbers. Do not derive this trace from the selection log.
@@ -266,6 +286,7 @@ struct Worker {
     artifact: Capture,
     object: Capture,
     release: String,
+    trace: Capture,
 }
 
 #[derive(Deserialize)]
@@ -275,6 +296,45 @@ struct Local {
     argv: Capture,
     log: Capture,
     artifact: Capture,
+    trace: Capture,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuccessObservation {
+    target: Target,
+    run: String,
+    sequence: u64,
+    event: SuccessEvent,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum SuccessEvent {
+    Launch {
+        argv_sha256: String,
+    },
+    ControlAuthenticated,
+    LogAuthenticated,
+    ArtifactAuthenticated,
+    Started,
+    GuestLog {
+        marker: String,
+    },
+    ArtifactVerified {
+        filename: String,
+        size: u64,
+        sha256: String,
+    },
+    WorkerSucceeded {
+        log_sha256: String,
+        guest_sha256: String,
+        result_sha256: String,
+        binaries_sha256: String,
+    },
+    LocalSucceeded {
+        log_sha256: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -335,7 +395,6 @@ struct Missing {
     buildinfo: Capture,
     buildconfig: Capture,
     object: Capture,
-    listing: Capture,
     trace: Capture,
 }
 
@@ -502,17 +561,23 @@ fn selection(fields: &Fields, format: Format, origin: &str, object: &str) -> Res
     Ok(())
 }
 
-fn probe(log: &str, target: &Target, release: &str) -> Result<()> {
+fn probe<'a>(log: &'a str, target: &Target, release: &str, run: &str) -> Result<(usize, &'a str)> {
     ensure!(token(release), "invalid expected kernel release");
-    let marker = exactly_one(
-        log.lines().filter(|line| line.starts_with(PROBE)),
+    let (index, marker) = exactly_one(
+        log.lines()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with(PROBE)),
         "guest kernel release probe",
     )?;
     ensure!(
-        marker == format!("{PROBE} package={} release={release}", target.package),
+        marker
+            == format!(
+                "{PROBE} package={} release={release} run={run}",
+                target.package
+            ),
         "wrong guest kernel release probe: {marker}"
     );
-    Ok(())
+    Ok((index, marker))
 }
 
 fn qemu(cmdline: &[u8], run: &str, local: bool) -> Result<()> {
@@ -596,11 +661,76 @@ fn qemu(cmdline: &[u8], run: &str, local: bool) -> Result<()> {
         );
     }
     ensure!(ports.len() == 3, "expected three vsock lanes");
+    let mut modes = append
+        .split_ascii_whitespace()
+        .filter(|arg| *arg == "obsr.local" || arg.starts_with("obsr.local="));
+    let mode = modes.next();
     ensure!(
-        parameters("obsr.local").next().is_some() == local,
+        mode == local.then_some("obsr.local=build") && modes.next().is_none(),
         "wrong local/worker QEMU boot mode"
     );
     Ok(())
+}
+
+fn success_trace(
+    trace: &[u8],
+    target: &Target,
+    run: &str,
+    argv: &Capture,
+    marker: &str,
+    product: (&str, u64),
+    artifact: &Capture,
+) -> Result<SuccessEvent> {
+    use SuccessEvent::{
+        ArtifactAuthenticated, ArtifactVerified, ControlAuthenticated, GuestLog, Launch,
+        LogAuthenticated, Started,
+    };
+
+    let mut trace: Vec<SuccessObservation> =
+        serde_json::from_slice(trace).context("parse success trace")?;
+    ensure!(
+        trace
+            .iter()
+            .all(|entry| entry.target == *target && entry.run == run),
+        "success trace is for a different target or run"
+    );
+    ensure!(
+        trace.first().is_some_and(|entry| entry.sequence > 0)
+            && trace
+                .windows(2)
+                .all(|pair| pair[0].sequence < pair[1].sequence),
+        "success trace observations are not in increasing sequence order"
+    );
+    let settlement = trace.pop().context("missing success settlement")?;
+    let [launch, control, log, file, started, guest, output] = trace.as_slice() else {
+        anyhow::bail!(
+            "expected launch, three authenticated lanes, started build, guest log and verified artifact before success"
+        );
+    };
+    ensure!(
+        matches!(&launch.event, Launch { argv_sha256 } if *argv_sha256 == argv.sha256),
+        "observed launch does not match the captured QEMU argv"
+    );
+    ensure!(
+        matches!(control.event, ControlAuthenticated)
+            && matches!(log.event, LogAuthenticated)
+            && matches!(file.event, ArtifactAuthenticated),
+        "expected authenticated control, log and artifact lanes before build start"
+    );
+    ensure!(
+        matches!(started.event, Started),
+        "missing observed build start"
+    );
+    ensure!(
+        matches!(&guest.event, GuestLog { marker: observed } if observed == marker),
+        "authenticated guest log does not match the captured probe"
+    );
+    ensure!(
+        matches!(&output.event, ArtifactVerified { filename, size, sha256 }
+            if (filename.as_str(), *size) == product && *sha256 == artifact.sha256),
+        "verified artifact does not match the captured package"
+    );
+    Ok(settlement.event)
 }
 
 fn element<'a, 'b>(parent: Node<'a, 'b>, name: &str) -> impl Iterator<Item = Node<'a, 'b>> {
@@ -816,6 +946,7 @@ fn worker(root: &Path, receipt: &Worker, target: &Target, format: Format) -> Res
         matching_events(&journal, SELECTED, &receipt.run)?,
         "worker boot selection for attempt",
     )?;
+    log_field(&selected, "run", &receipt.run)?;
     log_target(&selected, target)?;
     selection(&selected, format, &origin, &receipt.object.sha256)?;
     for (name, expected) in [
@@ -834,14 +965,29 @@ fn worker(root: &Path, receipt: &Worker, target: &Target, format: Format) -> Res
         "successful worker attempt also reports failure"
     );
     qemu(&receipt.argv.bytes(root)?, &receipt.run, false)?;
-    probe(&receipt.guest.text(root)?, target, &receipt.release)?;
+    let guest = receipt.guest.text(root)?;
+    let (_, marker) = probe(&guest, target, &receipt.release, &receipt.run)?;
     result(root, &receipt.result, target, "succeeded", false)?;
-    inventory(
-        root,
-        &receipt.binaries,
+    let product = receipt.artifact.binary(root, format)?;
+    inventory(root, &receipt.binaries, target, Some(product))?;
+    let settled = success_trace(
+        &receipt.trace.bytes(root)?,
         target,
-        Some(receipt.artifact.binary(root, format)?),
+        &receipt.run,
+        &receipt.argv,
+        marker,
+        product,
+        &receipt.artifact,
     )?;
+    ensure!(
+        matches!(settled, SuccessEvent::WorkerSucceeded {
+            log_sha256, guest_sha256, result_sha256, binaries_sha256,
+        } if log_sha256 == receipt.log.sha256
+            && guest_sha256 == receipt.guest.sha256
+            && result_sha256 == receipt.result.sha256
+            && binaries_sha256 == receipt.binaries.sha256),
+        "worker succeeded settlement does not bind the captured logs and XML"
+    );
     Ok(selected)
 }
 
@@ -864,8 +1010,35 @@ fn local(root: &Path, receipt: &Local, row: &Row, selected: &Fields) -> Result<(
         );
     }
     qemu(&receipt.argv.bytes(root)?, &receipt.run, true)?;
-    probe(&log, &row.target, &row.worker.release)?;
-    receipt.artifact.binary(root, Format::Debian)?;
+    let (probe_line, marker) = probe(&log, &row.target, &row.worker.release, &receipt.run)?;
+    let (banner_line, banner) = exactly_one(
+        log.lines()
+            .enumerate()
+            .filter_map(|(index, line)| line.strip_prefix("local_run=").map(|s| (index, s))),
+        "osc native build run banner",
+    )?;
+    let mut banner = banner.split_ascii_whitespace();
+    ensure!(
+        banner_line < probe_line
+            && banner.next() == Some(receipt.run.as_str())
+            && banner.next() == Some("engine=native-Kvm"),
+        "osc build banner does not match the local KVM run before the probe"
+    );
+    let product = receipt.artifact.binary(root, Format::Debian)?;
+    let settled = success_trace(
+        &receipt.trace.bytes(root)?,
+        &row.target,
+        &receipt.run,
+        &receipt.argv,
+        marker,
+        product,
+        &receipt.artifact,
+    )?;
+    ensure!(
+        matches!(settled, SuccessEvent::LocalSucceeded { log_sha256 }
+            if log_sha256 == receipt.log.sha256),
+        "local succeeded settlement does not bind the captured osc log"
+    );
     Ok(())
 }
 
@@ -1053,28 +1226,64 @@ fn update(root: &Path, capture: &Update, row: &Row, selected: &Fields) -> Result
     Ok(())
 }
 
-fn archive_listing(listing: &str) -> Result<()> {
-    let entries = listing.lines().filter_map(|line| {
-        let mut columns = line.split_ascii_whitespace();
-        let mode = columns.next()?;
-        let size = columns.nth(1)?.parse::<u64>().ok()?;
-        let path = columns.nth(2)?;
-        Some((mode, size, path.strip_prefix("./").unwrap_or(path)))
-    });
-    let mut kernels = Vec::new();
-    for (mode, size, path) in entries {
-        ensure!(
-            path != ".build.initrd.kvm",
-            "missing-initrd package actually lists an initrd"
-        );
-        if path == ".build.kernel.kvm" {
-            kernels.push((mode, size));
+fn verify_missing_initrd(path: &Path) -> Result<()> {
+    use std::{
+        io,
+        process::{Command, Stdio},
+    };
+
+    // dpkg-deb understands Debian's supported data.tar compressions. Stream
+    // its tar output; do not unpack entries or trust a separate listing.
+    let mut child = Command::new("dpkg-deb")
+        .arg("--fsys-tarfile")
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("start dpkg-deb to inspect the captured Debian object")?;
+    let inspected = (|| -> Result<()> {
+        let mut data = child
+            .stdout
+            .take()
+            .context("missing dpkg-deb stdout")?
+            .take(BINARY_LIMIT + 1);
+        let mut archive = tar::Archive::new(&mut data);
+        let mut kernel = false;
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let name = entry.path_bytes();
+            let name = name.strip_prefix(b"./").unwrap_or(&name);
+            match name.strip_suffix(b"/").unwrap_or(name) {
+                b".build.initrd.kvm" => {
+                    anyhow::bail!("captured Debian object contains a root initrd")
+                }
+                b".build.kernel.kvm" => {
+                    ensure!(
+                        !kernel
+                            && !name.ends_with(b"/")
+                            && entry.header().entry_type().is_file()
+                            && entry.size() > 0,
+                        "captured Debian object needs exactly one regular nonempty root kernel"
+                    );
+                    kernel = true;
+                }
+                _ => {}
+            }
         }
+        ensure!(kernel, "captured Debian object lacks the root kernel");
+        io::copy(&mut data, &mut io::sink())?;
+        ensure!(data.limit() > 0, "oversized Debian data archive");
+        Ok(())
+    })();
+    if inspected.is_err() {
+        let _ = child.kill();
     }
-    let (mode, size) = exactly_one(kernels, "root kernel member in missing-initrd package")?;
+    let status = child.wait();
+    inspected?;
     ensure!(
-        mode.starts_with('-') && size > 0,
-        "missing-initrd package has no regular nonempty kernel"
+        status?.success(),
+        "dpkg-deb could not read captured Debian object"
     );
     Ok(())
 }
@@ -1093,7 +1302,7 @@ fn missing(root: &Path, receipt: &Missing) -> Result<()> {
         config_has_kernel(&receipt.buildconfig.text(root)?),
         "missing-initrd project does not select VMinstall kernel-obs-build"
     );
-    archive_listing(&receipt.listing.text(root)?)?;
+    verify_missing_initrd(&receipt.object.path(root)?)?;
     let log = receipt.log.text(root)?;
     ensure!(
         matching_events(&log, SELECTED, &receipt.run)?.is_empty(),
@@ -1144,7 +1353,7 @@ fn validate(root: &Path) -> Result<()> {
     let manifest: Manifest =
         serde_json::from_slice(&data).context("parse project boot manifest.json")?;
     ensure!(
-        manifest.version == 1,
+        manifest.version == 2,
         "unsupported project boot manifest version"
     );
     let mut formats = HashSet::new();
@@ -1257,12 +1466,99 @@ mod tests {
         [format.magic(), payload.as_bytes()].concat()
     }
 
+    fn debian_boot(entries: &[(&str, tar::EntryType, &[u8])]) -> Result<Vec<u8>> {
+        use std::io::Write as _;
+
+        let mut archive = tar::Builder::new(Vec::new());
+        for &(name, kind, payload) in entries {
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(kind);
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            if kind.is_symlink() {
+                header.set_link_name("other-kernel")?;
+            }
+            archive.append_data(&mut header, name, payload)?;
+        }
+        let data = archive.into_inner()?;
+        let mut control = tar::Builder::new(Vec::new());
+        let package = b"Package: kernel-obs-build\nVersion: 1-1\nArchitecture: amd64\nDescription: QA boot fixture\n";
+        let mut header = tar::Header::new_ustar();
+        header.set_size(package.len() as u64);
+        header.set_mode(0o644);
+        control.append_data(&mut header, "control", &package[..])?;
+        let control = control.into_inner()?;
+        let mut deb = b"!<arch>\n".to_vec();
+        for (name, member) in [
+            ("debian-binary", &b"2.0\n"[..]),
+            ("control.tar", &control),
+            ("data.tar", &data),
+        ] {
+            writeln!(
+                deb,
+                "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`",
+                0,
+                0,
+                0,
+                100644,
+                member.len()
+            )?;
+            deb.extend_from_slice(member);
+            if member.len() % 2 != 0 {
+                deb.push(b'\n');
+            }
+        }
+        Ok(deb)
+    }
+
+    const BOOT_KERNEL: (&str, tar::EntryType, &[u8]) = (
+        ".build.kernel.kvm",
+        tar::EntryType::Regular,
+        b"kernel fixture",
+    );
+    const BOOT_INITRD: (&str, tar::EntryType, &[u8]) = (
+        ".build.initrd.kvm",
+        tar::EntryType::Regular,
+        b"initrd fixture",
+    );
+
     fn binaries(name: &str, size: usize) -> String {
         format!("<binarylist><binary filename='{name}' size='{size}'/></binarylist>")
     }
 
     fn config(root: &Path) -> Value {
         capture(root, "buildconfig", "VMinstall: kernel-obs-build\n")
+    }
+
+    fn success_observations(
+        target: &Value,
+        receipt: &Value,
+        marker: &str,
+        filename: &str,
+        size: usize,
+        settled: Value,
+    ) -> Value {
+        let events = [
+            json!({"launch":{"argv_sha256":receipt["argv"]["sha256"]}}),
+            json!("control_authenticated"),
+            json!("log_authenticated"),
+            json!("artifact_authenticated"),
+            json!("started"),
+            json!({"guest_log":{"marker":marker}}),
+            json!({"artifact_verified":{
+                "filename":filename,"size":size,"sha256":receipt["artifact"]["sha256"]
+            }}),
+            settled,
+        ];
+        Value::Array(
+            events
+                .into_iter()
+                .enumerate()
+                .map(|(index, event)| {
+                    json!({"target":target,"run":receipt["run"],"sequence":index+1,"event":event})
+                })
+                .collect(),
+        )
     }
 
     fn worker_fixture(
@@ -1289,7 +1585,7 @@ mod tests {
         let common = format!(
             "source=project repository=Boot/standard format={recipe} object={hash} kernel={hash} final_initrd={hash} agent={agent} profile={profile} protocol_minor=3 composition={hash}"
         );
-        let probe = format!("{PROBE} package={package} release={release}\n");
+        let marker = format!("{PROBE} package={package} release={release} run={run}");
         let journal = format!(
             "{SELECTED} {common} run=\"{run}\" target_project=\"{project}\" target_repository=\"standard\" target_arch=\"x86_64\" stage=Select isa=\"x86_64\" machine=\"q35\" transport=\"af-vsock-3lane-v1\" initrd={hash} overlay={hash}\n"
         );
@@ -1300,22 +1596,47 @@ mod tests {
             ),
         );
         let put = |path, text: &str| capture(root, &format!("{label}/{path}"), text);
-        let worker = json!({
+        let mut worker = json!({
             "run":run, "release":release, "object":object,
-            "log":put("worker.log",&journal), "guest":put("build.log",&probe),
+            "log":put("worker.log",&journal), "guest":put("build.log",&format!("{marker}\n")),
             "result":put("result.xml",&result_xml(target,"succeeded")),
             "buildinfo":put("buildinfo.xml",&info), "buildconfig":config(root),
             "argv":put("argv",&qemu_capture(&run,false)),
             "artifact":capture(root,&format!("{label}/artifacts/{artifact}"), &artifact_bytes),
             "binaries":put("binaries.xml",&binaries(&artifact,artifact_bytes.len()))
         });
-        let local_log = format!("{SELECTED}: {common}\n{probe}");
-        let local = json!({
-            "run":"local-run",
+        let trace = success_observations(
+            target,
+            &worker,
+            &marker,
+            &artifact,
+            artifact_bytes.len(),
+            json!({"worker_succeeded":{
+                "log_sha256":worker["log"]["sha256"],"guest_sha256":worker["guest"]["sha256"],
+                "result_sha256":worker["result"]["sha256"],"binaries_sha256":worker["binaries"]["sha256"]
+            }}),
+        );
+        worker["trace"] = put("worker.trace.json", &trace.to_string());
+        let local_run = "local-run";
+        let local_marker = format!("{PROBE} package={package} release={release} run={local_run}");
+        let local_log = format!(
+            "{SELECTED}: {common}\nlocal_run={local_run} engine=native-Kvm recipe_check_source=buildinfo\n{local_marker}\n"
+        );
+        let mut local = json!({
+            "run":local_run,
             "log":put("local.log",&local_log),
-            "argv":put("local.argv",&qemu_capture("local-run",true)),
+            "argv":put("local.argv",&qemu_capture(local_run,true)),
             "artifact":capture(root,&format!("{label}/local/{artifact}"), &artifact_bytes)
         });
+        let trace = success_observations(
+            target,
+            &local,
+            &local_marker,
+            &artifact,
+            artifact_bytes.len(),
+            json!({"local_succeeded":{"log_sha256":local["log"]["sha256"]}}),
+        );
+        local["trace"] = put("local.trace.json", &trace.to_string());
         (worker, local)
     }
 
@@ -1402,7 +1723,7 @@ mod tests {
             ),
         );
         json!({
-            "version":1,"rows":rows,
+            "version":2,"rows":rows,
             "debian_update":{
                 "source":source,
                 "before":bootstrap(root,&source,false),
@@ -1425,8 +1746,7 @@ mod tests {
                 "binaries":capture(root,"bad/binaries.xml","<binarylist/>"),
                 "buildinfo":capture(root,"bad/buildinfo.xml",failed_info),
                 "buildconfig":config(root),
-                "object":capture(root,"bad/kernel-obs-build-bad.deb",native(Format::Debian,"missing initrd")),
-                "listing":capture(root,"bad/listing","-rw-r--r-- root/root 128 2026-01-01 00:00 ./.build.kernel.kvm\n"),
+                "object":capture(root,"bad/kernel-obs-build-bad.deb",debian_boot(&[BOOT_KERNEL]).unwrap()),
                 "trace":capture(root,"bad/trace.json",json!([
                     {"target":failure,"run":"6.1.1","sequence":1,"event":"begin"},
                     {"target":failure,"run":"6.1.1","sequence":3,"event":"settled"}
@@ -1444,6 +1764,110 @@ mod tests {
     fn replays_all_four_project_boot_rows_and_debian_update() -> Result<()> {
         let root = tempfile::tempdir()?;
         replay(root.path(), &fixture(root.path()))
+    }
+
+    #[test]
+    fn rejects_success_without_all_lanes_or_ordered_settlement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        let mut manifest = fixture(root);
+        for (row, kind) in [(0, "worker"), (1, "local")] {
+            let reference = manifest["rows"][row][kind]["trace"].clone();
+            let original: Value =
+                serde_json::from_slice(&fs::read(root.join(string(&reference, "path")))?)?;
+            let mut trace = original.clone();
+            trace.as_array_mut().unwrap().remove(3);
+            manifest["rows"][row][kind]["trace"] =
+                capture(root, "missing-lane.json", trace.to_string());
+            let error = replay(root, &manifest).unwrap_err();
+            assert!(format!("{error:#}").contains("three authenticated lanes"));
+
+            let mut trace = original;
+            trace[7]["sequence"] = trace[5]["sequence"].clone();
+            manifest["rows"][row][kind]["trace"] =
+                capture(root, "misordered-success.json", trace.to_string());
+            let error = replay(root, &manifest).unwrap_err();
+            assert!(format!("{error:#}").contains("not in increasing sequence order"));
+            manifest["rows"][row][kind]["trace"] = reference;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_cross_run_success_evidence_and_rehashed_output() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        let mut manifest = fixture(root);
+        let worker = &manifest["rows"][1]["worker"];
+        let previous_trace = worker["trace"].clone();
+        let previous_run = string(worker, "run").to_owned();
+        let update = &mut manifest["debian_update"]["worker"];
+        let original_trace = std::mem::replace(&mut update["trace"], previous_trace);
+        let error = replay(root, &manifest).unwrap_err();
+        assert!(format!("{error:#}").contains("success trace is for a different target or run"));
+
+        let update = &mut manifest["debian_update"]["worker"];
+        update["trace"] = original_trace;
+        let guest = fs::read_to_string(root.join(string(&update["guest"], "path")))?;
+        let other_guest = guest.replace(
+            &format!("run={}", string(update, "run")),
+            &format!("run={previous_run}"),
+        );
+        let original_guest = std::mem::replace(
+            &mut update["guest"],
+            capture(root, "other.log", other_guest),
+        );
+        let error = replay(root, &manifest).unwrap_err();
+        assert!(format!("{error:#}").contains("wrong guest kernel release probe"));
+
+        let update = &mut manifest["debian_update"]["worker"];
+        update["guest"] = original_guest;
+        let reference = &update["binaries"];
+        let mut listing = fs::read(root.join(string(reference, "path")))?;
+        listing.push(b'\n');
+        let original_inventory =
+            std::mem::replace(&mut update["binaries"], capture(root, "other.xml", listing));
+        let error = replay(root, &manifest).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("settlement does not bind the captured logs and XML")
+        );
+
+        let update = &mut manifest["debian_update"]["worker"];
+        update["binaries"] = original_inventory;
+        let path = Path::new(string(&update["artifact"], "path"));
+        let mut product = fs::read(root.join(path))?;
+        *product.last_mut().unwrap() ^= 1;
+        let path = format!("other/{}", path.file_name().unwrap().to_str().unwrap());
+        update["artifact"] = capture(root, &path, product);
+        let error = replay(root, &manifest).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("verified artifact does not match the captured package")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_local_install_only_even_with_rehashed_capture() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        let mut manifest = fixture(root);
+        let cmdline = qemu_capture("local-run", true);
+        let local = &manifest["rows"][1]["local"];
+        let mut trace: Value =
+            serde_json::from_slice(&fs::read(root.join(string(&local["trace"], "path")))?)?;
+        for wrong_mode in ["install", "enter", "build obsr.local=install"] {
+            let local = &mut manifest["rows"][1]["local"];
+            local["argv"] = capture(
+                root,
+                "wrong-local-argv",
+                cmdline.replace("obsr.local=build", &format!("obsr.local={wrong_mode}")),
+            );
+            trace[0]["event"]["launch"]["argv_sha256"] = local["argv"]["sha256"].clone();
+            local["trace"] = capture(root, "wrong-local-trace.json", trace.to_string());
+            let error = replay(root, &manifest).unwrap_err();
+            assert!(format!("{error:#}").contains("wrong local/worker QEMU boot mode"));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1525,6 +1949,37 @@ mod tests {
         )?;
         let error = replay(root.path(), &manifest).unwrap_err();
         assert!(format!("{error:#}").contains("SHA-256 mismatch for 2/build.log"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_complete_replacement_for_missing_initrd_even_with_updated_digest() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        let mut manifest = fixture(root);
+        manifest["missing_initrd"]["object"] = capture(
+            root,
+            "bad/kernel-obs-build-bad.deb",
+            debian_boot(&[BOOT_KERNEL, BOOT_INITRD])?,
+        );
+        let error = replay(root, &manifest).unwrap_err();
+        assert!(format!("{error:#}").contains("captured Debian object contains a root initrd"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_duplicate_empty_or_nonregular_kernel_in_missing_initrd_object() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let object = root.path().join("boot.deb");
+        for entries in [
+            &[BOOT_KERNEL, BOOT_KERNEL][..],
+            &[(BOOT_KERNEL.0, tar::EntryType::Regular, &b""[..])],
+            &[(BOOT_KERNEL.0, tar::EntryType::Symlink, &b""[..])],
+        ] {
+            fs::write(&object, debian_boot(entries)?)?;
+            let error = verify_missing_initrd(&object).unwrap_err();
+            assert!(format!("{error:#}").contains("exactly one regular nonempty root kernel"));
+        }
         Ok(())
     }
 }

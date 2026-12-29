@@ -1189,7 +1189,8 @@ on its separate executor path.
 
 ### Offline contract
 
-On Linux x86_64, with `python3`, `rpm`, `rpmbuild`, `rpm2cpio` and `zstd`:
+On Linux x86_64, with `python3`, `rpm`, `rpmbuild`, `rpm2cpio`, `zstd` and
+`dpkg-deb`:
 
 ```sh
 runner=crates/obsr-compat-qa/e2e/native-kvm.sh
@@ -1205,6 +1206,9 @@ packages, runs Rust osc against a loopback repository, and runs the existing
 worker/local boot selection parity test with frozen worker specs. Neither
 the contract nor protocol command boots a guest. Never publish the synthetic
 fixture packages or substitute them for the staging recipes.
+The RPM contract replaces the cached and served package with another valid
+RPM of the same NEVRA while retaining the first package's buildinfo
+`hdrmd5`. The unsigned fixtures do not create an offline RPM trust lock.
 
 ### Authorized staging: RPM, Debian, Arch and Alpine
 
@@ -1229,9 +1233,16 @@ the OBSR target and API path always say `x86_64`.
 2. Point the consumer's effective `VMinstall: kernel-obs-build` at the
    published binary. Build a real package in each distribution, for example
    the existing format-specific app fixtures, with VM isolation and native
-   worker routing. In the package's build step print
-   `qa-native-kvm: package=NAME release=$(uname -r)` with the command
-   substitution evaluated in the guest, and retain a package artifact.
+   worker routing. In the package's build step emit one probe line from
+   inside the guest. Set `package` to the OBSR source package name:
+
+   ```sh
+   run=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^obsr\.run=//p')
+   test -n "$run"
+   printf 'qa-native-kvm: package=%s release=%s run=%s\n' "$package" "$(uname -r)" "$run"
+   ```
+
+   Retain a package artifact.
    Record source/config revisions and the exact dispatcher job, attempt and
    lease. Capture worker selection, actual QEMU launch (`q35`, KVM, vsock,
    project kernel and initrd; no alternative launch), guest handshake,
@@ -1246,8 +1257,9 @@ the OBSR target and API path always say `x86_64`.
    ```
 
    Capture the selected object, component and composition digests and the
-   guest release. Compare with the worker attempt from step 2 before
-   introducing any repository changes.
+   guest release. Keep the merged osc output and capture the command line
+   of the **build** VM (`obsr.local=build`), not the install VM. Compare with
+   the worker attempt from step 2 before introducing repository changes.
 4. Publish one update to the Debian upstream kernel in the isolated input
    repository. Capture the old and new expanded `linux-image-amd64`
    dependency (the concrete `linux-image-*` binary and its digest), the
@@ -1261,7 +1273,8 @@ the OBSR target and API path always say `x86_64`.
    consumer, publish a deliberately incomplete boot package with no
    `/.build.initrd.kvm`, and collect the `ProjectBoot` input failure,
    diagnostic log and evidence of no QEMU launch or successful result for
-   that attempt.
+   that attempt. Keep the captured `.deb` itself; replay uses `dpkg-deb`
+   to stream and inspect the package's data archive, not a saved listing.
 
 Capture public records directly after each settled attempt, before the
 target changes. The command copies effective config, buildinfo, result,
@@ -1280,12 +1293,26 @@ bash "$runner" project-boot capture "$WORK" debian-published "$debian_bootstrap"
 bash "$runner" project-boot verify "$WORK"
 ```
 
-Use a single private evidence directory per run. Add independent worker,
-dispatcher and local captures and enumerate the receipts in `manifest.json`
-using the [checker schema](../tests/native_kvm/project_boot.rs). Record
-relative filenames and `sha256sum` of each captured file. This is consistency
-checking of captured evidence, not remote attestation. Never include auth
-headers, environment dumps, access tokens, or private worker configuration.
+Use a single private evidence directory per run. The version 2
+[manifest schema](../tests/native_kvm/project_boot.rs) requires an ordered
+observation trace for each successful worker attempt and the local build,
+with the same target and run throughout. Start the authorized observer
+before launch. Observe authenticated returns from all three vsock lanes
+(`control`, `log`, `artifact`), the accepted build phase, the guest probe
+on the log lane, artifact verification, and the durable worker settlement
+or successful local exit. On a staging worker with authorized process
+observation, use successful `host_lane` returns in
+[`kvm/vsock.rs`](../../obsr-builder/src/kvm/vsock.rs) for the three lane
+events, and the decoded phase/log events and artifact `VerifiedAck` in
+[`driver.rs`](../../obsr-builder/src/driver.rs) for build evidence.
+Record the digest of the artifact from the
+verified transfer, then compare it with the captured published or local
+artifact. Capture the worker result, log and inventory immediately while
+they still refer to that attempt. Do not infer handshake or settlement from
+QEMU argv or copy evidence across runs. See the schema for exact fields and
+hash references. Replay checks consistency of these captures, not remote
+attestation. Keep credentials, auth headers, lane secrets, private worker
+configuration and environment dumps out of evidence.
 No offline success counts as staging success. Report each format and the
 Debian local, upgrade and failure cases as **passed**, **failed**, or
 **not run**, with the deployment revision and a redacted evidence reference

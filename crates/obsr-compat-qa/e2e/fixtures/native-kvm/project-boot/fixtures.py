@@ -66,8 +66,12 @@ def gz(data):
     return buffer.getvalue()
 
 
+def variants(fmt):
+    return (*VERSIONS, "same_nevra") if fmt == "rpm" else tuple(VERSIONS)
+
+
 def identity(fmt, variant):
-    version = VERSIONS[variant]
+    version = VERSIONS["primary" if variant == "same_nevra" else variant]
     release = "r1" if fmt == "apk" else "1"
     arch = ARCHES[fmt][variant == "wrong_arch"]
     full = f"{version}-{release}"
@@ -77,9 +81,12 @@ def identity(fmt, variant):
         "arch": f"{NAME}-{full}-{arch}.pkg.tar.zst",
         "apk": f"{NAME}-{full}.apk",
     }
+    # Keep the RPM basename identical while storing two independent builds.
+    filename = filenames[fmt]
+    path = f"{variant}/{filename}" if variant == "same_nevra" else filename
     return dict(
         variant=variant, name=NAME, version=version, release=release, arch=arch,
-        path=filenames[fmt],
+        path=path,
     )
 
 
@@ -180,7 +187,7 @@ def build_rpm(entry, files):
             str(spec),
             env=dict(os.environ, HOME=work, LC_ALL="C", TZ="UTC", SOURCE_DATE_EPOCH=str(EPOCH)),
         )
-        return (top / "RPMS" / entry["arch"] / entry["path"]).read_bytes()
+        return (top / "RPMS" / entry["arch"] / Path(entry["path"]).name).read_bytes()
 
 
 def package(fmt, entry, files):
@@ -245,11 +252,12 @@ def generate(directory):
     packages = {}
     for fmt in ARCHES:
         packages[fmt] = {}
-        for variant in VERSIONS:
+        for variant in variants(fmt):
             entry = identity(fmt, variant)
             files = payloads(fmt, variant)
             blob, hdrmd5 = package(fmt, entry, files)
             path = directory / entry["path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(blob)
             if fmt == "rpm":
                 _, hdrmd5 = rpm_identity(path)
@@ -386,12 +394,14 @@ def verify(directory):
             "unsupported manifest schema")
     require(set(manifest["packages"]) == set(ARCHES), "incorrect format matrix")
     for fmt, entries in manifest["packages"].items():
-        require(set(entries) == set(VERSIONS), f"incorrect {fmt} variant matrix")
+        require(set(entries) == set(variants(fmt)), f"incorrect {fmt} variant matrix")
         for variant, entry in entries.items():
             expected = identity(fmt, variant)
             path = directory / expected["path"]
             try:
                 blob = path.read_bytes()
+                if variant == "same_nevra":
+                    tool("rpm", "--checksig", "--nosignature", str(path))
                 nevra, hdrmd5, files = read_package(fmt, path, blob)
                 require(nevra == tuple(expected[k] for k in ("name", "version", "release", "arch")),
                         f"wrong package identity: {nevra}")
@@ -405,6 +415,9 @@ def verify(directory):
                 tarfile.HeaderError, zlib.error,
             ) as exc:
                 raise ValueError(f"{fmt}/{variant} ({path}): {exc}") from exc
+        if fmt == "rpm":
+            require(entries["same_nevra"]["hdrmd5"] != entries["primary"]["hdrmd5"],
+                    "same-NEVRA RPM must have a different hdrmd5")
 
 
 def main():

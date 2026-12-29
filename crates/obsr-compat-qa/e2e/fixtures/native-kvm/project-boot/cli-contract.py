@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 import platform
 import re
-import struct
 import subprocess
 import tempfile
 import threading
@@ -223,15 +222,6 @@ def changed(data, offset):
     return data[:offset] + bytes([data[offset] ^ 1]) + data[offset + 1:]
 
 
-def changed_rpm_header(data):
-    # RPM lead, signature header (8-byte padded), then main header. Change
-    # main header data, leaving framing and both possible checksum records intact.
-    entries, size = struct.unpack_from(">II", data, 96 + 8)
-    main = 96 + ((16 + 16 * entries + size + 7) & ~7)
-    entries, size = struct.unpack_from(">II", data, main + 8)
-    return changed(data, main + 16 + 16 * entries + size - 1)
-
-
 def exercise(osc, base, kind, packages):
     fmt = FORMATS[kind]
     primary, alternate, missing_kernel, missing_initrd, wrong_arch = (
@@ -252,6 +242,18 @@ def exercise(osc, base, kind, packages):
             except (ValueError, OSError, subprocess.SubprocessError) as error:
                 raise ValueError(f"{kind}/{name}: {error}") from error
 
+    if kind == "rpm":
+        replacement = packages["same_nevra"]
+        require(all(replacement[key] == primary[key] for key in
+                    ("name", "version", "release", "arch", "filename"))
+                and replacement["hdrmd5"] != primary["hdrmd5"],
+                "replacement RPM must keep the same identity and filename but change hdrmd5")
+        with case("same-nevra") as (work, server):
+            # The Rust CLI must accept these exact bytes when buildinfo pins
+            # their own digest; a corrupt RPM cannot satisfy this control.
+            selection(build(work, server, responses(kind, fmt, [(replacement, True)])),
+                      fmt, replacement)
+
     selected = []
     for name, package in (("primary", primary), ("alternate", alternate)):
         with case(name) as (work, server):
@@ -261,22 +263,19 @@ def exercise(osc, base, kind, packages):
             if name != "primary":
                 continue
             if kind == "rpm":
-                # --no-verify bypasses signatures, not checksums. Unsigned RPMs
-                # cannot establish an offline lock. Check the changed raw cache
-                # with online buildinfo retaining its original RPM digest.
+                # Unsigned RPMs cannot establish an offline lock, even when
+                # their online buildinfo pin and internal checksums are valid.
                 reject(build(work, server, [], offline=True), "--offline", "no trusted native lock")
                 (cached,) = work.joinpath("cache").rglob(package["filename"])
                 contents = cached.read_bytes()
                 require(sha256(contents) == package["sha256"], "cache does not hold the original RPM")
-                corrupted = changed_rpm_header(contents)
-                cached.write_bytes(corrupted)
+                cached.write_bytes(replacement["data"])
+                # Keep public buildinfo unchanged. The server requires a
+                # re-fetch, and even the internally valid response must fail
+                # against the original pin before selection or launch.
                 stderr = build(work, server, responses(
-                    kind, fmt, [(package, True)], data=corrupted))
-                # A cache hit would skip the download; the server requires a
-                # fetch, and the same corrupt response must fail the actual verifier.
-                require(re.search(r"RPM header(?: or payload)? checksum mismatch", stderr),
-                        f"expected rejection by the pinned RPM digest check\n{stderr}")
-                reject(stderr, package["name"])
+                    kind, fmt, [(package, True)], data=replacement["data"]))
+                reject(stderr, package["name"], "hdrmd5 mismatch")
                 continue
             offline = selection(build(work, server, [], offline=True), fmt, package)
             require(offline == boot, "offline changed the verified composition")
@@ -319,7 +318,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix="obsr-project-boot-cli-") as tmp:
             for kind in FORMATS:
                 packages = manifest["packages"][kind]
-                for variant in VARIANTS:
+                variants = (*VARIANTS, "same_nevra") if kind == "rpm" else VARIANTS
+                for variant in variants:
                     package = packages[variant]
                     path = args.fixture_dir / package["path"]
                     package["data"] = path.read_bytes()
