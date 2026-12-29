@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use obsr_db::build::{
-    jobs::{WaitingJob, WaitingYoctoJob},
+    jobs::{CheckFormat, FrozenCheck, WaitingJob, WaitingYoctoJob},
     scheduling::WaitDiagnostic,
     workers::WorkerHello,
 };
@@ -9,6 +9,7 @@ use obsr_model::types::{
     Arch, EffectivePolicy, ExecutionClass, ResourceVector, SizingMode, WaitReason,
 };
 use obsr_proto::YOCTO_CAPABILITY;
+use obsr_proto::recipe_check::{RecipeCheckFormat, supports_ordinary, supports_yocto};
 
 use crate::{Gateway, lease};
 
@@ -32,13 +33,31 @@ impl JobLane {
         policy: &EffectivePolicy,
         worker: &WorkerHello,
     ) -> Result<(), WaitReason> {
-        if self != Self::for_worker(worker)
-            || (self == Self::Yocto && !super::supports_yocto(worker))
-        {
+        if !self.supports(worker) {
             return Err(WaitReason::Capabilities);
         }
         admit(policy, worker)
     }
+
+    fn supports(self, worker: &WorkerHello) -> bool {
+        self == Self::for_worker(worker) && (self != Self::Yocto || super::supports_yocto(worker))
+    }
+}
+
+pub(crate) fn supports_check(check: FrozenCheck, worker: &WorkerHello) -> bool {
+    let has_capability = |cap: &str| worker.capabilities.contains(cap);
+    let format = match check {
+        FrozenCheck::Enabled => return true,
+        FrozenCheck::Invalid => return false,
+        FrozenCheck::Disabled(CheckFormat::Yocto) => {
+            return supports_yocto(worker.protocol_revision, true, has_capability);
+        }
+        FrozenCheck::Disabled(CheckFormat::Rpm) => RecipeCheckFormat::Rpm,
+        FrozenCheck::Disabled(CheckFormat::Debian) => RecipeCheckFormat::Debian,
+        FrozenCheck::Disabled(CheckFormat::Arch) => RecipeCheckFormat::Arch,
+        FrozenCheck::Disabled(CheckFormat::Alpine) => RecipeCheckFormat::Alpine,
+    };
+    supports_ordinary(format, Some(false), has_capability)
 }
 
 pub(crate) fn execution_class(worker: &WorkerHello) -> ExecutionClass {
@@ -92,7 +111,7 @@ pub(crate) fn wait_reason(
     g: &Gateway,
 ) -> Option<WaitDiagnostic> {
     classify_wait(
-        JobLane::Package,
+        (JobLane::Package, job.check),
         &job.arch,
         &job.policy,
         false,
@@ -109,7 +128,7 @@ pub(crate) fn yocto_wait_reason(
 ) -> Option<WaitDiagnostic> {
     job.domain.as_ref()?;
     classify_wait(
-        JobLane::Yocto,
+        (JobLane::Yocto, job.check),
         &job.arch,
         &job.policy,
         job.domain_full,
@@ -140,7 +159,7 @@ fn retry_capacity<'a>(
 }
 
 pub(super) fn classify_wait(
-    lane: JobLane,
+    (lane, check): (JobLane, FrozenCheck),
     target: &Arch,
     policy: &EffectivePolicy,
     domain_full: bool,
@@ -160,11 +179,7 @@ pub(super) fn classify_wait(
     {
         arch = true;
         let (i, p, c) = checks(policy, worker);
-        let c = c
-            && match lane {
-                JobLane::Package => JobLane::for_worker(worker) == JobLane::Package,
-                JobLane::Yocto => super::supports_yocto(worker),
-            };
+        let c = c && lane.supports(worker) && supports_check(check, worker);
         if i && p && c {
             if domain_full {
                 return Some(WaitReason::Capacity.into());

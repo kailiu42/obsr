@@ -33,8 +33,7 @@ use obsr_proto::recipe_check::RecipeCheckFormat;
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use obsr_proto::worker::v1::{
     BeginUploadRequest, BinaryInput, ExecutionClass, Ready, ResolveInputsRequest, SourceInput,
-    session_request,
-    session_response,
+    session_request, session_response,
 };
 use obsr_storage_client::v1::MAX_UPLOAD_CHUNK_BYTES;
 use time::OffsetDateTime;
@@ -139,6 +138,7 @@ async fn startup_rpms_require_exact_objects_before_and_after_offer() -> anyhow::
         r#"<buildinfo project="Source:Upstream" repository="standard" package="demo:feature">
             <arch>x86_64</arch>
             <srcmd5>{TREE}</srcmd5>
+            <file>demo.spec</file>
             <check>0</check>
             <path project="Repo:Near" repository="standard"/>
             <path project="Repo:Far" repository="standard"/>

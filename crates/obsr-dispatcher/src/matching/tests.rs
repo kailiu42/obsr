@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 
-use obsr_db::build::{scheduling::WaitDiagnostic, workers::WorkerHardware};
+use obsr_db::build::{
+    jobs::{CheckFormat, FrozenCheck},
+    scheduling::WaitDiagnostic,
+    workers::WorkerHardware,
+};
 use obsr_model::types::{
     EffectivePolicy, ExecutionClass, IsolationPolicy, ResourceVector, WaitReason,
 };
@@ -49,6 +53,52 @@ fn yocto_label_selects_exclusive_lane_but_dispatch_requires_revision_three() {
             typed_supported
         );
         assert_eq!(supports_yocto(&worker), typed_supported);
+    }
+}
+
+#[test]
+fn disabled_checks_explain_why_otherwise_eligible_workers_cannot_claim() {
+    let target = "aarch64".parse().expect("valid target arch");
+    for (lane, format, capability) in [
+        (JobLane::Package, CheckFormat::Rpm, "recipe-check-v1:rpm"),
+        (
+            JobLane::Package,
+            CheckFormat::Debian,
+            "recipe-check-v1:debian",
+        ),
+        (JobLane::Package, CheckFormat::Arch, "recipe-check-v1:arch"),
+        (
+            JobLane::Package,
+            CheckFormat::Alpine,
+            "recipe-check-v1:alpine",
+        ),
+        (JobLane::Yocto, CheckFormat::Yocto, "recipe-check-v1:yocto"),
+    ] {
+        let mut hello = worker();
+        hello.protocol_revision = YOCTO_PROTOCOL_REVISION;
+        hello.execution_class = wire::ExecutionClass::Kvm.into();
+        if lane == JobLane::Yocto {
+            hello.capabilities.push(YOCTO_CAPABILITY.into());
+        }
+        let classify = |check, hello: &Hello| {
+            let worker = profile(hello).expect("valid worker");
+            classify_wait(
+                (lane, check),
+                &target,
+                &EffectivePolicy::default(),
+                false,
+                &BTreeMap::new(),
+                &[worker],
+                |_| true,
+            )
+        };
+        assert_eq!(classify(FrozenCheck::Enabled, &hello), None);
+        assert_eq!(
+            classify(FrozenCheck::Disabled(format), &hello),
+            Some(WaitReason::Capabilities.into())
+        );
+        hello.capabilities.push(capability.into());
+        assert_eq!(classify(FrozenCheck::Disabled(format), &hello), None);
     }
 }
 
@@ -272,7 +322,7 @@ proptest! {
         // Durable exclusions may also belong to workers absent from the online snapshot.
         exclusions.insert("offline".into(), 7);
         let result = classify_wait(
-            lane,
+            (lane, FrozenCheck::Enabled),
             &target,
             &policy,
             yocto && domain_full,
