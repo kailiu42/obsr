@@ -129,9 +129,13 @@ pub(crate) fn is_ui_path(path: &str) -> bool {
 }
 
 pub(crate) fn no_store(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let headers = response.headers_mut();
+    if headers
+        .get(header::CACHE_CONTROL)
+        .is_none_or(|value| value != "private, no-store")
+    {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
 }
 
@@ -185,6 +189,7 @@ pub(crate) fn documented_business() -> OpenApiRouter<AppState> {
         .merge(v1::history::router())
         .merge(v1::logs::router())
         .merge(v1::services::router())
+        .merge(v1::scc_policy::router())
         .merge(v1::scmsync::router())
         .merge(v1::yocto::router())
         .merge(v1::yocto_builds::router())

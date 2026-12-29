@@ -94,6 +94,7 @@ pub(crate) struct AppState {
     pub(crate) diag_metrics: Option<Arc<PrometheusMetrics>>,
     pub(crate) sse: Sse,
     pub(crate) source_service_wakeups: Option<Arc<ServiceWakeups>>,
+    pub(crate) scc_policy_capabilities: SccPolicyCapabilities,
 }
 
 pub(crate) struct DiagnosticsBackend {
@@ -140,6 +141,20 @@ impl Deref for AppState {
 /// Configured HTTP API with shared authentication and request quotas.
 #[derive(Clone)]
 pub struct Api(AppState);
+
+/// SCC policy features confirmed available by the control plane.
+///
+/// No feature is available by default. The service assembly must confirm
+/// support; clients cannot supply these flags.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SccPolicyCapabilities {
+    /// The scheduler can compute observe-only decisions.
+    pub observe: bool,
+    /// The control plane can enforce wave budgets and isolate private candidates.
+    pub bounded: bool,
+    /// The control plane can evaluate versioned RPM interface evidence.
+    pub rpm_interface_v1: bool,
+}
 
 impl fmt::Debug for Api {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -219,6 +234,7 @@ impl Api {
             diag_metrics: None,
             sse: Sse::new(SseOptions::default(), build_shutdown.clone()),
             source_service_wakeups: None,
+            scc_policy_capabilities: SccPolicyCapabilities::default(),
             inner: Arc::new(StateInner {
                 log_slots: Arc::new(Semaphore::new(128)),
                 // 128 MiB of buffered live downloads, in 64 KiB pages.
@@ -409,6 +425,13 @@ impl Api {
     #[must_use]
     pub fn with_sse_options(mut self, options: SseOptions) -> Self {
         self.0.sse = Sse::new(options, self.0.build_shutdown.clone());
+        self
+    }
+
+    /// Supplies the capabilities confirmed by the control plane at assembly.
+    #[must_use]
+    pub fn with_scc_policy_capabilities(mut self, capabilities: SccPolicyCapabilities) -> Self {
+        self.0.scc_policy_capabilities = capabilities;
         self
     }
 
