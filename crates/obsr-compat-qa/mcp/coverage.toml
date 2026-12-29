@@ -34,6 +34,16 @@ entries = [
 ]
 
 [[exclusions]]
+reason = "Project SCC policy is part of the HTTP API, not the v1 MCP tool contract."
+ref = "api:GET /obsr/v1/projects/{project}/scc-policy"
+entries = [
+    "api:GET /obsr/v1/projects/{project}/scc-policy",
+    "api:PUT /obsr/v1/projects/{project}/scc-policy",
+    "openapi:GET /ui-api/v1/projects/{project}/scc-policy",
+    "openapi:PUT /ui-api/v1/projects/{project}/scc-policy",
+]
+
+[[exclusions]]
 reason = "Only the explicitly classified cmd variants may be mapped; no unrestricted command dispatch."
 ref = "api:POST /build/{project}"
 entries = [
