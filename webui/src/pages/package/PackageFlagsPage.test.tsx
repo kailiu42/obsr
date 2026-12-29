@@ -233,6 +233,66 @@ test("writes only package rules with the package ETag and falls back to the proj
   expect(debug()).toHaveValue("enable");
 });
 
+test("can remove a draft override for a target removed by a baseline refresh", async () => {
+  let baseline = flagBaseline;
+  const writes: unknown[] = [];
+  server.use(
+    http.get(`${projectPath}/flag-baseline`, () => HttpResponse.json(baseline)),
+    http.get(flagsPath, () =>
+      HttpResponse.json({ flags: [] }, { headers: { ETag: '"pkg-v1"' } }),
+    ),
+    http.put(flagsPath, async ({ request }) => {
+      const body = await request.json();
+      writes.push(body);
+      return HttpResponse.json(body, { headers: { ETag: '"pkg-v2"' } });
+    }),
+  );
+  const { user } = open();
+  await user.click(await screen.findByRole("button", { name: "Edit flags" }));
+  const removed = "Build for standard / x86_64";
+  const kept = "Publish for standard / aarch64";
+  await user.selectOptions(
+    screen.getByRole("combobox", { name: removed }),
+    "disable",
+  );
+  await user.selectOptions(
+    screen.getByRole("combobox", { name: kept }),
+    "disable",
+  );
+
+  baseline = {
+    version: "baseline-without-x86",
+    targets: baseline.targets.filter(({ arch }) => arch !== "x86_64"),
+  };
+  await queryClient.refetchQueries({
+    queryKey: flagBaselineOptions(project.name).queryKey,
+  });
+  await screen.findByText("Project inheritance version: baseline-without-x86");
+  const retired = screen.getByRole("row", { name: /^standard \/ x86_64/ });
+  expect(within(retired).getByText("Not configured")).toBeVisible();
+  const override = within(retired).getByRole("combobox", { name: removed });
+  expect(override).toHaveValue("disable");
+  await user.selectOptions(override, "inherit");
+  expect(
+    screen.queryByRole("combobox", { name: removed }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: kept })).toHaveValue("disable");
+  await user.click(screen.getByRole("button", { name: "Save flags" }));
+  expect(await screen.findByText("Flags saved")).toBeVisible();
+  expect(writes).toEqual([
+    {
+      flags: [
+        {
+          kind: "publish",
+          repository: "standard",
+          arch: "aarch64",
+          state: "disable",
+        },
+      ],
+    },
+  ]);
+});
+
 test.each(["layer", "bitbake"])(
   "redirects a %s package to its overview without loading flags",
   async (role) => {

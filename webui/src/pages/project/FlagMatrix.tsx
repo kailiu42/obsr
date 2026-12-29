@@ -119,13 +119,19 @@ function FlagTables({
     ? packageFlagCells(settings.flags, packageTargets)
     : flagCells(settings);
   const level = isPackage ? "Package" : "Project";
-  const wide = wideScopes(repositories, settings.targets, savedRules);
+  // A refreshed baseline can remove a target while its override is in the
+  // draft. Keep that scope reachable so the user can undo it before saving.
+  const visibleRules =
+    isPackage && settings.flags !== savedRules
+      ? [...savedRules, ...settings.flags]
+      : savedRules;
+  const wide = wideScopes(repositories, settings.targets, visibleRules);
   const targets = new Map(
     settings.targets.map((target) => [scopeKey(target), target]),
   );
   const exact: Scope[] = [...targets.values()];
   const otherTargets = new Set<string>();
-  for (const rule of savedRules) {
+  for (const rule of visibleRules) {
     if (rule.repository == null || rule.arch == null) continue;
     const key = scopeKey(rule);
     if (targets.has(key) || otherTargets.has(key)) continue;
