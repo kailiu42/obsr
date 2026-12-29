@@ -167,6 +167,27 @@ async fn validates_schema_and_exact_typed_membership() -> Result<()> {
 }
 
 #[tokio::test]
+async fn accepts_v1_result_with_artifact_from_v2_check_policy_task() -> Result<()> {
+    let slot = Slot::new()?;
+    let mut task = task(&["image"]);
+    task.schema_version = 2;
+    task.check_disabled_units.push("image".into());
+    let body = b"deploy payload\n";
+    fs::write(slot.work.join("artifacts/image.wic.zst"), body)?;
+    let report = json!({
+        "schema_version":1,
+        "units":[success("image")],
+        "artifacts":[claim("image","image.wic.zst",body)]
+    });
+
+    let collected = slot.collect(&task, &report, 30).await?;
+    assert_eq!(collected.outcome, JobOutcome::Succeeded);
+    assert_eq!(collected.output.schema_version, 1);
+    assert_eq!(fs::read(&collected.files["image.wic.zst"])?, body);
+    Ok(())
+}
+
+#[tokio::test]
 async fn validates_artifact_claims_before_staging() -> Result<()> {
     let slot = Slot::new()?;
     let task = task(&["demo", "library"]);

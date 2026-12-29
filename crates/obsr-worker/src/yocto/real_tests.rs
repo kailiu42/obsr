@@ -49,6 +49,14 @@ const MEMORY_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 const DISK_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const CACHE_LIMIT: u64 = 64 * 1024 * 1024;
 const SLOT: u32 = 381;
+// The fixture runs deployment, shell and Python tasks only. Keep OE's classes
+// and host tools without parsing (or building) an unrelated toolchain per job.
+const FIXTURE_CONF: &str = concat!(
+    "BBMASK += \"/opt/obsr/oe-core/meta/recipes-\"\n",
+    "ASSUME_PROVIDED += \"quilt-native patch-replacement-native ",
+    "virtual/x86_64-oe-linux-binutils virtual/fakeroot-native ",
+    "opkg-utils-native xz-native rpm-native dwarfsrcfiles-native zstd-native\"\n",
+);
 
 #[tokio::test]
 #[ignore = "requires delegated cgroups, rootless Podman, KVM and both pinned Yocto executor fixtures"]
@@ -135,6 +143,7 @@ async fn podman_and_kvm_cold_warm_isolation_and_cancel_recovery() -> Result<()> 
                     }),
                     machine: "qemux86-64".into(),
                     distro: "nodistro".into(),
+                    local_conf: FIXTURE_CONF.into(),
                     domain_chain: vec![1],
                     ..YoctoExecution::default()
                 }),
