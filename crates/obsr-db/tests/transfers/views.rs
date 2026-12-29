@@ -721,7 +721,7 @@ async fn transfers_and_candidate_promotion_cannot_overwrite_each_others_stable_v
         ];
 
         let mut tx = pool.begin().await.expect("begin winning promotion");
-        ledger::promote(&mut tx, &epoch, &last, guard, candidate, None)
+        ledger::promote(&mut tx, &epoch, &last, guard, candidate, &[], None)
             .await
             .expect("promote candidate before transfer CAS");
         tx.commit().await.expect("commit winning promotion");
@@ -747,7 +747,7 @@ async fn transfers_and_candidate_promotion_cannot_overwrite_each_others_stable_v
         let before = durable_state(pool).await;
         let mut tx = pool.begin().await.expect("begin losing promotion");
         assert!(matches!(
-            ledger::promote(&mut tx, &epoch, &last, guard, candidate_loser, None).await,
+            ledger::promote(&mut tx, &epoch, &last, guard, candidate_loser, &[], None).await,
             Err(SccError::Conflict)
         ));
         let run = ledger::read_run(&mut tx, &last, guard.run.id)

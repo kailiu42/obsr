@@ -1,6 +1,8 @@
+use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryOrigin};
 use obsr_db::build::jobs::{ImportKey, ImportOwnership, PrivateImport, ResultFile};
 use obsr_db::build::scc::lock_targets;
 use sqlx::PgConnection;
+use time::OffsetDateTime;
 use tokio::time::timeout;
 
 use super::*;
@@ -142,6 +144,17 @@ async fn private_imports_are_atomic_and_do_not_publish_after_epoch_rollover() ->
             .await?
     };
     assert_eq!(keys.len(), leases.len());
+    let files = [BinaryFile {
+        filename: manifest[0].name.parse()?,
+        kind: BinaryKind::Other,
+        sha256: manifest[0].sha256.clone(),
+        size: manifest[0].size,
+        mtime: OffsetDateTime::UNIX_EPOCH,
+        origin: BinaryOrigin::Job {
+            id: leases[0].job.id,
+            attempt: leases[0].job.attempt,
+        },
+    }];
     let candidate = fixture.candidate(None, "manifests/private").await?;
     let events_before = event_count(&fixture).await?;
 
@@ -155,6 +168,7 @@ async fn private_imports_are_atomic_and_do_not_publish_after_epoch_rollover() ->
     let result = PrivateImport::Result {
         expected: guard(run, None),
         candidate: Some(candidate),
+        files: &files,
     };
     assert!(matches!(
         PgBuildJobs
@@ -165,6 +179,7 @@ async fn private_imports_are_atomic_and_do_not_publish_after_epoch_rollover() ->
                 PrivateImport::Result {
                     expected: guard(initial, None),
                     candidate: Some(candidate),
+                    files: &files,
                 },
             )
             .await,
@@ -239,6 +254,11 @@ async fn private_imports_are_atomic_and_do_not_publish_after_epoch_rollover() ->
             PrivateImport::Result {
                 expected,
                 candidate: (outcome == BuildOutcome::Succeeded).then_some(candidate),
+                files: if outcome == BuildOutcome::Succeeded {
+                    &files
+                } else {
+                    &[]
+                },
             }
         };
         let CompletionStatus::Accepted(next) = PgBuildJobs
@@ -557,6 +577,7 @@ async fn discovery_does_not_lock_and_a_waiting_claim_rechecks_the_finished_row()
                             PrivateImport::Result {
                                 expected: guard(run, None),
                                 candidate: Some(candidate),
+                                files: &[],
                             },
                         )
                         .await?,

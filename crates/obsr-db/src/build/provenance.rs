@@ -167,3 +167,57 @@ pub(super) async fn record_files(
     }
     Ok(())
 }
+
+/// Freeze the verified files of the selected private receipts, using the actual
+/// installed row identities. The SCC writer lock serializes index replacements.
+pub(super) async fn record_promoted_files(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    jobs: &[i64],
+) -> Result<(), BuildError> {
+    let complete: bool = sqlx::query_scalar(
+        "WITH source AS MATERIALIZED (
+             SELECT job_id, attempt, member, package_id
+             FROM scc_private_receipt
+             WHERE repository_id = $1 AND arch = $2 AND job_id = ANY($3)
+         ), expected AS MATERIALIZED (
+             SELECT s.member, s.job_id, s.attempt, f.filename, f.sha256, f.size
+             FROM source s JOIN scc_private_receipt_file f USING (job_id)
+         ), installed AS MATERIALIZED (
+             SELECT b.id AS binary_id, b.repository_id, b.arch, b.package_name AS producer,
+                    s.package_id, b.job_id, b.job_attempt, b.sha256, b.size, b.filename
+             FROM source s JOIN binaries b ON b.package_name = s.member
+             WHERE b.repository_id = $1 AND b.arch = $2
+             FOR SHARE OF b
+         ), matched AS MATERIALIZED (
+             SELECT b.binary_id, b.repository_id, b.arch, b.producer, b.package_id,
+                    b.job_id, b.job_attempt, b.sha256, b.size
+             FROM installed b JOIN expected e
+               ON (b.producer, b.job_id, b.job_attempt, b.filename, b.sha256, b.size)
+                = (e.member, e.job_id, e.attempt, e.filename, e.sha256, e.size)
+         ), inserted AS (
+             INSERT INTO binary_provenance
+                 (binary_id, repository_id, arch, producer, package_id, job_id, job_attempt, sha256, size)
+             SELECT * FROM matched
+             ON CONFLICT (binary_id) DO NOTHING
+             RETURNING binary_id
+         )
+         SELECT (SELECT count(*) FROM installed) = (SELECT count(*) FROM expected)
+            AND (SELECT count(*) FROM inserted) +
+                (SELECT count(*) FROM matched m JOIN binary_provenance p USING (binary_id)
+                 WHERE (p.repository_id, p.arch, p.producer, p.package_id, p.job_id,
+                        p.job_attempt, p.sha256, p.size)
+                     = (m.repository_id, m.arch, m.producer, m.package_id, m.job_id,
+                        m.job_attempt, m.sha256, m.size))
+                = (SELECT count(*) FROM expected)",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(jobs)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !complete {
+        return Err(BuildError::Conflict);
+    }
+    Ok(())
+}

@@ -1648,7 +1648,7 @@ async fn settle_import(
     let needs_evidence: bool = sqlx::query_scalar(
         "UPDATE build_jobs SET state = 'done', updated_at = clock_timestamp()
            WHERE id = $1 AND attempt = $2 AND kind = 'package' AND state = 'finished'
-             AND NOT EXISTS (SELECT FROM scc_slot s WHERE s.job_id = build_jobs.id)
+             AND scc_generation IS NULL
            RETURNING (result = 'succeeded' AND EXISTS (
                SELECT FROM build_job_producers p WHERE p.job_id = build_jobs.id
            ))",
@@ -1926,9 +1926,7 @@ async fn fail_job(
         "UPDATE build_jobs SET state = 'failed', failure_reason = $4, result = NULL,
              finished_at = coalesce(finished_at, clock_timestamp()), updated_at = clock_timestamp()
          WHERE id = $1 AND attempt = $2 AND state = $3
-             AND (state <> 'finished' OR (kind = 'package' AND NOT EXISTS (
-                 SELECT FROM scc_slot s WHERE s.job_id = build_jobs.id
-             )))
+             AND (state <> 'finished' OR (kind = 'package' AND scc_generation IS NULL))
              AND ($5::text IS NULL OR arch = $5)",
     )
     .bind(id)

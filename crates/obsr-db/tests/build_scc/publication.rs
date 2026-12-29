@@ -235,6 +235,7 @@ async fn wipe_wins_and_rebased_promotion_does_not_restore_deleted_results() -> T
                 target,
                 guard(run, Some(base)),
                 candidate,
+                &[],
                 None,
             )
         )
@@ -261,6 +262,7 @@ async fn wipe_wins_and_rebased_promotion_does_not_restore_deleted_results() -> T
         target,
         guard(rebased, Some(wiped)),
         merged,
+        &[],
         None,
     )
     .await?;
@@ -288,6 +290,7 @@ async fn promotion_wins_and_ordinary_wipe_requires_a_fresh_base() -> TestResult 
         target,
         guard(run, Some(base)),
         candidate,
+        &[],
         None,
     )
     .await?;
@@ -351,6 +354,7 @@ async fn stale_scheduler_cannot_publish_but_writer_only_wipe_can() -> TestResult
             target,
             guard(run, Some(base)),
             candidate,
+            &[],
             None,
         )
         .await,

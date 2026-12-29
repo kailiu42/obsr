@@ -294,7 +294,8 @@ pub async fn pin_stable(
 }
 
 /// Pins a known revision, or returns `None` if it has already been collected.
-/// A committed lease lasts until [`release_pin`] or repository deletion.
+/// A committed reader lease retains the manifest through repository deletion;
+/// a rollback lease retains the view only while the repository exists.
 ///
 /// # Errors
 ///
@@ -331,12 +332,17 @@ pub async fn pin_view(
 ///
 /// Returns an error if the database write fails.
 pub async fn release_pin(connection: &mut PgConnection, id: ViewPinId) -> Result<bool, SccError> {
-    Ok(sqlx::query("DELETE FROM repo_view_pin WHERE id = $1")
-        .bind(id.0)
-        .execute(connection)
-        .await?
-        .rows_affected()
-        != 0)
+    Ok(sqlx::query_scalar(
+        "WITH view_pin AS (
+             DELETE FROM repo_view_pin WHERE id = $1 RETURNING 1
+         ), reader_root AS (
+             DELETE FROM scc_root_pin WHERE view_pin_id = $1 RETURNING 1
+         )
+         SELECT EXISTS (SELECT FROM view_pin) OR EXISTS (SELECT FROM reader_root)",
+    )
+    .bind(id.0)
+    .fetch_one(connection)
+    .await?)
 }
 
 /// Retires an unreferenced view row, returning whether it was removed. The
