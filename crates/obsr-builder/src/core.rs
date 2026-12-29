@@ -23,9 +23,11 @@ pub use manifest::{validate_manifest, validate_output_name};
 pub use session::{SessionError, SessionState, StartDisposition};
 #[cfg(target_os = "linux")]
 pub(crate) use validate::validate_install_start;
+#[cfg(target_os = "linux")]
+pub(crate) use validate::{BASE_FEATURES, PESIGN_RECIPE, PESIGN_REQUEST_SUFFIX};
 pub use validate::{
-    SUPPORTED_FEATURES, TrustedProfile, ValidatedSource, ValidatedSpec, debian_arch,
-    is_arch_binary, recipe_format, validate,
+    PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE, SUPPORTED_FEATURES, TrustedProfile,
+    ValidatedSource, ValidatedSpec, debian_arch, is_arch_binary, recipe_format, validate,
 };
 
 use obsr_proto::builder::CodecError;

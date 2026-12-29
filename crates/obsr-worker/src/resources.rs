@@ -378,9 +378,15 @@ impl Resources {
         &self,
         assign: &AssignJob,
         arch: &str,
+        pesign_admitted: bool,
     ) -> Result<(), RejectReason> {
-        if (self.native_pod.is_some() || (self.native.is_some() && self.rollout.is_none()))
-            && !crate::executor::native::supports(&assign.buildinfo, arch)
+        let native_only = self.native.is_some() && self.rollout.is_none();
+        if (self.native_pod.is_some() || native_only)
+            && !crate::executor::native::supports(
+                &assign.buildinfo,
+                arch,
+                native_only && pesign_admitted,
+            )
         {
             return Err(RejectReason::InvalidGrant);
         }
@@ -971,11 +977,11 @@ mod tests {
             ..AssignJob::default()
         };
         assert_eq!(
-            resources.check_assignment(&assign, "x86_64"),
+            resources.check_assignment(&assign, "x86_64", false),
             Err(RejectReason::InvalidGrant)
         );
         assign.buildinfo = b"<buildinfo><arch>x86_64</arch><file>example.spec</file><config>Type: spec</config></buildinfo>".to_vec();
-        assert_eq!(resources.check_assignment(&assign, "x86_64"), Ok(()));
+        assert_eq!(resources.check_assignment(&assign, "x86_64", false), Ok(()));
         let route = resources.admit(assign, |_, route, _, accept| {
             accept()?;
             Ok(route)
@@ -992,6 +998,27 @@ mod tests {
                 .cpu_millis,
             1500
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_only_routes_pesign_followup_only_after_capability_admission() -> Result<()> {
+        let assign = AssignJob {
+            buildinfo: b"<buildinfo><arch>x86_64</arch><file>example.spec</file><config>Type: spec</config><followupfile>pesign-repackage.spec</followupfile><followupsteps>1</followupsteps></buildinfo>".to_vec(),
+            grant: Some(root_grant(12 * MIB)),
+            ..AssignJob::default()
+        };
+        let resources = native_resources(vector(4000, 16 * MIB, 100 * MIB));
+        assert_eq!(
+            resources.check_assignment(&assign, "x86_64", false),
+            Err(RejectReason::InvalidGrant)
+        );
+        assert_eq!(resources.check_assignment(&assign, "x86_64", true), Ok(()));
+        let route = resources.admit(assign, |_, route, _, accept| {
+            accept()?;
+            Ok(route)
+        })?;
+        assert_eq!(route, Route::Native);
         Ok(())
     }
 

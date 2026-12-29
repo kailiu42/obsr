@@ -60,7 +60,7 @@ mod rpm;
 
 pub use buildtime::prepare_obs_build_services;
 pub use guest::run_guest;
-pub use outputs::verify_artifacts;
+pub use outputs::{verify_artifacts, verify_pesign_artifacts};
 pub use pod::{POD_PREFLIGHT_EXIT_CODE, PodPreflightError, PodRuntime, run_pod, run_pod_preflight};
 pub(crate) use rpm::read_boot_rpm;
 

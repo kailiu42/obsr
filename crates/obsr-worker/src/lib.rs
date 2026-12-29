@@ -39,7 +39,8 @@ use anyhow::{Result, ensure};
 use obsr_builder::core::TrustedProfile;
 use obsr_proto::{
     PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY,
-    YOCTO_PROTOCOL_REVISION, worker::v1::ExecutionClass,
+    YOCTO_PROTOCOL_REVISION,
+    worker::v1::{ExecutionClass, Hello},
 };
 use obsr_storage_client::worker::WorkerDataPlane;
 use obsr_telemetry::{
@@ -53,6 +54,8 @@ pub use rollout::{Command as RolloutCommand, control as control_rollout};
 mod component {
     include!(concat!(env!("OUT_DIR"), "/component.rs"));
 }
+
+const EMBEDDED_AGENT: &[u8] = include_bytes!(env!("OBSR_EMBEDDED_AGENT"));
 
 struct Runtime {
     config: WorkerConfig,
@@ -217,15 +220,7 @@ pub async fn run(path: &Path) -> Result<()> {
             if native_kvm.is_some() {
                 hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
             }
-            if vm == executor::VmType::Kvm
-                && yocto.is_none()
-                && native_kvm.is_none()
-                && probe_obs_build_kvm()
-            {
-                hello
-                    .capabilities
-                    .push(executor::pesign::CAPABILITY.to_owned());
-            }
+            advertise_pesign(&mut hello, &config, EMBEDDED_AGENT);
         }
         session::run(
             Arc::new(Runtime {
@@ -259,8 +254,27 @@ pub async fn run(path: &Path) -> Result<()> {
     }
 }
 
+fn advertise_pesign(hello: &mut Hello, config: &WorkerConfig, embedded_agent: &[u8]) {
+    if config.build.vm_type != executor::VmType::Kvm || config.yocto.is_some() {
+        return;
+    }
+    let capable = if config.native_only() {
+        // The shipped agent implements both stages. The project boot inputs
+        // aren't known yet; whichever guest boots must negotiate the feature
+        // required by the individual run.
+        !embedded_agent.is_empty()
+    } else {
+        // Dynamic rollout does not offer PESIGN; keep the legacy-only check.
+        config.build.native_kvm.is_none() && probe_obs_build_kvm()
+    };
+    if capable {
+        hello
+            .capabilities
+            .push(executor::pesign::CAPABILITY.to_owned());
+    }
+}
+
 fn probe_obs_build_kvm() -> bool {
-    // Only independent obs-build KVM workers offer PESIGN follow-ups.
     let device = OpenOptions::new().read(true).write(true).open("/dev/kvm");
     if !device
         .and_then(|file| file.metadata())
@@ -317,4 +331,35 @@ fn stale_slots(config: &WorkerConfig, cgroups: Option<&cgroup::Cgroups>) -> Resu
         }
     }
     Ok(slots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_only_hello_offers_pesign_only_with_an_embedded_agent() -> Result<()> {
+        let config: WorkerConfig = serde_saphyr::from_str(
+            r#"
+worker: {id: worker, pool: test, hostarch: x86_64}
+gateway: {url: 'https://gateway.example'}
+oidc: {issuer: 'https://idp.example', client_id: test, client_secret_file: /unused}
+storage: {trusted_origins: ['https://storage.example']}
+build: {root_dir: /unused/build, vm_type: kvm, native_kvm: {}}
+cache: {dir: /unused/cache}
+"#,
+        )?;
+        for (agent, expected) in [(&[][..], false), (&b"embedded agent"[..], true)] {
+            let mut hello = Hello::default();
+            advertise_pesign(&mut hello, &config, agent);
+            assert_eq!(
+                hello
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == executor::pesign::CAPABILITY),
+                expected
+            );
+        }
+        Ok(())
+    }
 }

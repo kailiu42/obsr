@@ -143,23 +143,24 @@ pub(crate) async fn prepare(
     capture: Capture,
     grant: Option<&ResourceGrant>,
 ) -> Result<PreparedInputs, InputError> {
-    let budget = if plan.mode.is_followup() {
-        let config = &runtime.config.build;
-        let disk = vm_disk_mib(config.vm.disk, grant)
-            .map_err(|_| InputError::Recipe(RecipeError("missing resource charge")))?;
-        StageBudget::Followup(FollowupDisk {
-            guest_disk: disk
-                .checked_mul(MIB)
-                .ok_or(InputError::Manifest(FOLLOWUP_DISK_OVERFLOW))?,
-            swap: u64::from(config.vm.swap) * MIB,
-            log: config.logsizelimit,
-        })
-    } else {
-        match capture {
-            Capture::Legacy => StageBudget::Unbounded,
-            Capture::Native(bytes) => StageBudget::Native(bytes),
-            Capture::Compare(bytes) => StageBudget::Compare(bytes),
+    let budget = match capture {
+        Capture::Native(bytes) => StageBudget::Native(bytes),
+        _ if plan.mode.is_followup() => {
+            // Native admission reserves its input, output and staging allowance
+            // separately from the guest disk; this is the legacy KVM budget.
+            let config = &runtime.config.build;
+            let disk = vm_disk_mib(config.vm.disk, grant)
+                .map_err(|_| InputError::Recipe(RecipeError("missing resource charge")))?;
+            StageBudget::Followup(FollowupDisk {
+                guest_disk: disk
+                    .checked_mul(MIB)
+                    .ok_or(InputError::Manifest(FOLLOWUP_DISK_OVERFLOW))?,
+                swap: u64::from(config.vm.swap) * MIB,
+                log: config.logsizelimit,
+            })
         }
+        Capture::Legacy => StageBudget::Unbounded,
+        Capture::Compare(bytes) => StageBudget::Compare(bytes),
     };
     let mut prepared = stage_with_budget(
         &runtime.plane,

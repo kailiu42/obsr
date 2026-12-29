@@ -25,7 +25,9 @@ use rustix::fs::{Mode, OFlags, open, openat};
 use order::Package;
 
 use super::{Context, WorkerControl, archive, tool_status};
-use crate::core::{ValidatedSpec, validate_output_name};
+use crate::core::{
+    PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE, ValidatedSpec, validate_output_name,
+};
 
 pub(super) const RPM_TOPDIR: &str = "/obsr-build";
 pub(super) const RPM_SOURCES: &str = "obsr-build/SOURCES";
@@ -91,9 +93,14 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
 pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     let spec = context.spec;
     let wire = spec.spec();
+    let requires = |feature: &str| wire.required_features.iter().any(|name| name == feature);
+    let repackage = requires(PESIGN_REPACKAGE_FEATURE);
+    let baselibs = wire.options.as_ref().and_then(|options| options.baselibs) == Some(true);
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
-    buildtime::run(context).context("prepare RPM buildtime services")?;
+    if !repackage {
+        buildtime::run(context).context("prepare RPM buildtime services")?;
+    }
     let inside_recipe = format!("/{RPM_SOURCES}/{}", spec.recipe());
     let mut components = PathBuf::from(RPM_SOURCES);
     components.push(spec.recipe());
@@ -102,21 +109,32 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
         fs::symlink_metadata(&host_recipe)?.is_file(),
         "RPM recipe is not a regular file"
     );
-    let changelog = changelog(context, &inside_recipe)?;
-    if wire.options.as_ref().and_then(|options| options.baselibs) == Some(true) {
+    let changelog = if repackage {
+        None
+    } else {
+        changelog(context, &inside_recipe)?
+    };
+    if requires(PESIGN_HANDOFF_FEATURE) || repackage || baselibs {
         let top = checked_path(context.root, Path::new(RPM_TOPDIR.trim_start_matches('/')))?;
         use std::io::Write;
+        // BRP's rpm query and the repackage recipe's nested rpmbuild do not
+        // inherit the outer command's --define flags.
         File::create_new(top.join(".rpmmacros"))?
             .write_all(b"%_topdir /obsr-build\n%_disable_source_fetch 1\n")?;
     }
     // Recipe errors here are distinct from inability to spawn the build tool.
-    if let Err(error) = recipe::prepare(wire, &host_recipe, changelog.as_deref()) {
+    if !repackage && let Err(error) = recipe::prepare(wire, &host_recipe, changelog.as_deref()) {
         context.report.outcome = Outcome::RecipeFailure as i32;
         return Err(error.context("prepare RPM recipe"));
     }
     let mut build = chroot(context.root, RPMBUILD, true);
+    let mode = if repackage {
+        recipe::BuildMode::Repackage
+    } else {
+        recipe::BuildMode::Build
+    };
     let suppress_checks =
-        recipe::rpmbuild_argv(&mut build, wire, spec.budget().jobs, &inside_recipe);
+        recipe::rpmbuild_argv(&mut build, wire, spec.budget().jobs, &inside_recipe, mode);
     context.log(if suppress_checks {
         b"recipe_checks=disabled format=rpm action=--nocheck\n"
     } else {
@@ -131,10 +149,10 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
         if status.code() == Some(DYNAMIC_EXIT) {
             context.report.unmet_dynamic_requirements = dynamic_requirements(context, &stderr)?;
         }
-        bail!("rpmbuild -ba failed: {status}");
+        bail!("rpmbuild {} failed: {status}", mode.arg());
     }
 
-    if wire.options.as_ref().and_then(|options| options.baselibs) == Some(true) {
+    if baselibs {
         make_baselibs(context)?;
     }
     context.phase(Phase::Check)?;
@@ -707,6 +725,15 @@ pub(super) fn artifact_role(file: &mut File, main_package: &str) -> Result<FileR
     let metadata = header::read(file)?;
     file.rewind()?;
     output_role(&metadata, main_package)
+}
+
+pub(super) fn pesign_rpm(file: &mut File, name: &str) -> Result<rpm::PackageMetadata> {
+    let metadata = header::read(file).with_context(|| format!("read PESIGN RPM {name}"))?;
+    ensure!(
+        output_name_matches(&metadata, name)?,
+        "PESIGN RPM filename disagrees with header: {name}"
+    );
+    Ok(metadata)
 }
 
 fn output_role(metadata: &rpm::PackageMetadata, main_package: &str) -> Result<FileRole> {

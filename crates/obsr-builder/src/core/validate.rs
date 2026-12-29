@@ -17,7 +17,23 @@ use super::{
 };
 
 /// Required-feature names understood by this builder.
-pub const SUPPORTED_FEATURES: &[&str] = &["input-v1"];
+pub const SUPPORTED_FEATURES: &[&str] = &[
+    INPUT_FEATURE,
+    PESIGN_HANDOFF_FEATURE,
+    PESIGN_REPACKAGE_FEATURE,
+];
+const INPUT_FEATURE: &str = "input-v1";
+
+/// Collect upstream RPM BRP signing requests and their follow-up recipe.
+pub const PESIGN_HANDOFF_FEATURE: &str = "pesign-handoff-v1";
+/// Run an authenticated RPM signing follow-up without creating a new handoff.
+pub const PESIGN_REPACKAGE_FEATURE: &str = "pesign-repackage-v1";
+
+#[cfg(target_os = "linux")]
+pub(crate) const BASE_FEATURES: &[&str] = &[INPUT_FEATURE];
+pub(crate) const PESIGN_RECIPE: &str = "pesign-repackage.spec";
+pub(crate) const PESIGN_REQUEST_SUFFIX: &str = ".cpio.rsasign";
+const PESIGN_SIGNATURE_SUFFIX: &str = ".cpio.rsasign.sig";
 
 const MAX_INPUT_COUNT: usize = 8_192;
 const MAX_IDENTIFIER_BYTES: usize = 255;
@@ -292,6 +308,7 @@ fn validate_start(
         )?;
         (sources, Some(recipe_index))
     };
+    validate_pesign(&spec, profile, inputs, &objects)?;
     verify_source_manifest(inputs)?;
     let bootstrap = validate_install(inputs, profile, format, local, &objects)?;
     Ok(ValidatedSpec {
@@ -301,6 +318,109 @@ fn validate_start(
         recipe_index,
         bootstrap,
     })
+}
+
+fn validate_pesign(
+    spec: &v1::BuildSpec,
+    profile: &TrustedProfile,
+    inputs: &v1::BuildInputs,
+    objects: &HashMap<u64, &v1::Blob>,
+) -> Result<(), ValidationError> {
+    let requires = |feature: &str| spec.required_features.iter().any(|name| name == feature);
+    let handoff = requires(PESIGN_HANDOFF_FEATURE);
+    let repackage = requires(PESIGN_REPACKAGE_FEATURE);
+    if !handoff && !repackage {
+        return Ok(());
+    }
+    if handoff == repackage
+        || profile.isolation != v1::IsolationClass::Kvm
+        || spec.format() != v1::RecipeFormat::Rpm
+        || !matches!(
+            &spec.identity,
+            Some(v1::build_spec::Identity::Server(id)) if id.lane == v1::BuildLane::Primary as i32
+        )
+    {
+        return Err(ValidationError::Unsupported(
+            "pesign requires a primary KVM RPM build",
+        ));
+    }
+    let sources = &required(inputs.sources.as_ref(), "pesign sources")?.entries;
+    if handoff {
+        if source_basename(&spec.recipe)? == PESIGN_RECIPE
+            || !sources.iter().any(|source| {
+                source.name == "_projectcert.crt" && has_project_material_origin(source)
+            })
+        {
+            return Err(ValidationError::Invalid(
+                "pesign handoff recipe or certificate",
+            ));
+        }
+        return Ok(());
+    }
+    if spec.recipe != PESIGN_RECIPE
+        || spec
+            .options
+            .as_ref()
+            .is_some_and(|options| options.baselibs == Some(true))
+    {
+        return Err(ValidationError::Invalid(
+            "pesign repackage recipe or options",
+        ));
+    }
+    let mut requests = HashSet::new();
+    let mut signatures = HashSet::new();
+    let mut binary = false;
+    for source in sources {
+        let name = source_basename(&source.name)?;
+        if name.chars().any(char::is_whitespace)
+            || [
+                ".key", ".p12", ".pfx", ".pkcs8", ".deb", ".ddeb", ".udeb", ".apk",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+            || name.contains(".pkg.tar.")
+        {
+            return Err(ValidationError::Invalid("pesign repackage source name"));
+        }
+        let archive = name.strip_suffix(".sig").unwrap_or(name);
+        if let Some(stem) = archive.strip_suffix(PESIGN_REQUEST_SUFFIX) {
+            if stem.is_empty()
+                || source.name != name
+                || validate_result_name(archive).is_err()
+                || object(objects, source.object_id, "pesign archive")?.size_bytes == 0
+            {
+                return Err(ValidationError::Invalid("pesign repackage archive"));
+            }
+            let set = if name.ends_with(PESIGN_SIGNATURE_SUFFIX) {
+                &mut signatures
+            } else {
+                &mut requests
+            };
+            unique(set, stem, "pesign repackage archive")?;
+        } else if name.ends_with(".rpm") {
+            if source.name != name
+                || validate_result_name(name).is_err()
+                || object(objects, source.object_id, "pesign RPM")?.size_bytes == 0
+            {
+                return Err(ValidationError::Invalid("pesign repackage RPM"));
+            }
+            binary |= !name.ends_with(".src.rpm") && !name.ends_with(".nosrc.rpm");
+        } else if name.ends_with(".rsasign")
+            || name.ends_with(".rsasign.sig")
+            || (name.ends_with(".spec") && source.name != PESIGN_RECIPE)
+            || (name == "_projectcert.crt" && !has_project_material_origin(source))
+        {
+            return Err(ValidationError::Invalid(
+                "unexpected pesign repackage source",
+            ));
+        }
+    }
+    if !binary || requests.is_empty() || requests != signatures {
+        return Err(ValidationError::Invalid(
+            "pesign repackage RPM or archive inventory",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) const fn frame_len_allowed(len: usize) -> bool {

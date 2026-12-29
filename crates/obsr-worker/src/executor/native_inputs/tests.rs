@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, io::Write as _, os::unix::fs::symlink, path
 use anyhow::{Context as _, Result};
 use md5::{Digest as _, Md5};
 use obsr_builder::{
-    core::{TrustedProfile, validate},
+    core::{PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE, TrustedProfile, validate},
     driver::Cancellation,
     kvm::SelectionError,
 };
@@ -16,6 +16,7 @@ use super::{
     PROJECT_PUBLIC_KEY_NAME, PackingStopped, PreparedInputs, RecipeFeatures, build, options,
 };
 use crate::{
+    executor::pesign::{Mode, RECIPE as FOLLOWUP_SPEC},
     inputs::{PreparedSource, SOURCES},
     project_certificate::ProjectCertificate,
     project_public_key::ProjectPublicKey,
@@ -317,7 +318,14 @@ fn pack(
         root,
         &BuildPlan::new(info)?,
         prepared,
-        ("job-42-shadow", identity(), &Cancellation::default()),
+        (
+            "job-42-shadow",
+            v1::ServerIdentity {
+                lane: v1::BuildLane::Primary.into(),
+                ..identity()
+            },
+            &Cancellation::default(),
+        ),
         &profile(),
         limits(root_capacity),
         disk_cap,
@@ -507,6 +515,13 @@ fn packs_exact_project_material_bytes_without_changing_source_identity() -> Resu
     let NativeInputs { start, objects } = pack(root.path(), &info, &prepared, 4096, 4096)?;
     let disk = fs::read(objects.path())?;
     let validated = validate(&start, "job-42-shadow", &profile(), disk.len() as u64)?;
+    assert!(
+        validated
+            .spec()
+            .required_features
+            .iter()
+            .any(|feature| feature == PESIGN_HANDOFF_FEATURE)
+    );
     assert_eq!(validated.sources()[1].name, PROJECT_CERTIFICATE_NAME);
     assert_eq!(validated.sources()[2].name, PROJECT_PUBLIC_KEY_NAME);
     let inputs = validated.spec().inputs.as_ref().context("test inputs")?;
@@ -543,6 +558,86 @@ fn packs_exact_project_material_bytes_without_changing_source_identity() -> Resu
         let offset = usize::try_from(blob.disk_offset)?;
         assert_eq!(&disk[offset..offset + bytes.len()], bytes);
     }
+    Ok(())
+}
+
+#[test]
+fn repackage_packs_private_sources_but_not_the_project_certificate() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut info, mut prepared) = cert_inputs(root.path(), CERT_RECIPE)?;
+    prepared.sources[0].name = FOLLOWUP_SPEC.into();
+    let mut listing = String::new();
+    let mut rpms = std::collections::BTreeSet::new();
+    for name in [
+        "demo-1-1.x86_64.rpm",
+        "demo.cpio.rsasign",
+        "demo.cpio.rsasign.sig",
+        "pesign-repackage.changes",
+    ] {
+        let path = root.path().join(name);
+        fs::write(&path, name)?;
+        if name.ends_with(".rpm") {
+            rpms.insert(name.to_owned());
+        }
+        prepared.sources.push(PreparedSource {
+            name: name.to_owned(),
+            path,
+            md5: hex::encode(Md5::digest(name)),
+            size: name.len() as u64,
+            sha256: hex::encode(Sha256::digest(name)),
+        });
+    }
+    prepared.pesign_rpms = Some(rpms);
+    prepared
+        .sources
+        .sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    for source in &prepared.sources {
+        use std::fmt::Write as _;
+        writeln!(listing, "{}  {}", source.md5, source.name)?;
+    }
+    info.verifymd5 = Some(hex::encode(Md5::digest(listing)).parse()?);
+    info.followupfile = Some(FOLLOWUP_SPEC.parse()?);
+    info.followupsteps = Some(1);
+    let plan = BuildPlan::with_mode(&info, Mode::Followup)?;
+    let mut identity = identity();
+    identity.lane = v1::BuildLane::Primary.into();
+    let NativeInputs { start, objects } = build(
+        root.path(),
+        &plan,
+        &prepared,
+        ("repackage", identity, &Cancellation::default()),
+        &profile(),
+        limits(4096),
+        4096,
+    )?;
+    let validated = validate(
+        &start,
+        "repackage",
+        &profile(),
+        objects.as_file().metadata()?.len(),
+    )?;
+    assert_eq!(validated.recipe(), FOLLOWUP_SPEC);
+    assert!(
+        validated
+            .spec()
+            .required_features
+            .iter()
+            .any(|feature| feature == PESIGN_REPACKAGE_FEATURE)
+    );
+    assert_eq!(
+        validated
+            .spec()
+            .options
+            .as_ref()
+            .and_then(|options| options.baselibs),
+        Some(false),
+    );
+    assert!(
+        validated
+            .sources()
+            .iter()
+            .all(|source| source.name != PROJECT_CERTIFICATE_NAME)
+    );
     Ok(())
 }
 

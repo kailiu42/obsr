@@ -28,6 +28,7 @@ const OBS_BUILD: &str = "/usr/bin/build";
 const MIB: u64 = 1024 * 1024;
 const MEMORY: u64 = 2048;
 const DISK: u64 = 4096;
+const VM_OVERHEAD: u64 = 256;
 // Upstream c99462c BRP output for the options documented in the test.
 const RECIPE_SHA256: &str = "a74156b2264873537d4cf20df705806260f819a61e4e8bc5f214899bfcd9934f";
 const VERIFIER_SHA256: &str = "486ae4160faa2864919971fd27f7beb2bda3e4fecad439a0019e9e6cf06b4caa";
@@ -105,7 +106,17 @@ pub(super) async fn check_pesign_followup() -> Result<()> {
         "the original EFI payload already verifies with the project certificate"
     );
 
-    let mut worker = start_worker(ReplayInputs { sources, binaries }).await?;
+    let mut worker = start_worker(
+        ReplayInputs { sources, binaries },
+        WorkerSettings {
+            build_backend: &format!("  obs_build: {OBS_BUILD}\n"),
+            disk_capacity: DISK + VM_OVERHEAD,
+            memory_capacity: MEMORY + VM_OVERHEAD,
+            cache_mib: 1024,
+            delegated_cgroup: None,
+        },
+    )
+    .await?;
     worker.gateway.project_certificate(pem);
     worker.storage.require_lease(LEASE);
     let mut session = worker.connect().await;
@@ -294,11 +305,16 @@ fn buildinfo(fixture: &Path, revision: &str) -> Result<(BuildInfo, Vec<storage::
     info.followupsteps = Some(1);
     info.verifymd5 = Some(revision.parse()?);
 
+    let binaries = resolved_binaries(&fixture.join("rpms"), &info)?;
+    Ok((info, binaries))
+}
+
+fn resolved_binaries(rpms: &Path, info: &BuildInfo) -> Result<Vec<storage::LockedBinary>> {
     let mut binaries = Vec::with_capacity(info.build_dependencies.len());
     for dep in &info.build_dependencies {
         let filename = dep.binary.as_ref().context("missing bdep binary")?.as_str();
         let name = dep.name.as_deref().context("missing bdep name")?;
-        let path = fixture.join("rpms").join(filename);
+        let path = rpms.join(filename);
         let sha256 = digest_file(&path)?;
         binaries.push(storage::LockedBinary {
             record: BinaryInput {
@@ -345,10 +361,25 @@ fn buildinfo(fixture: &Path, revision: &str) -> Result<(BuildInfo, Vec<storage::
         }),
         "root resolution must use the pinned Leap pesign-obs-integration RPM"
     );
-    Ok((info, binaries))
+    Ok(binaries)
 }
 
-async fn start_worker(replay: ReplayInputs) -> Result<Worker> {
+struct WorkerSettings<'a> {
+    build_backend: &'a str,
+    disk_capacity: u64,
+    memory_capacity: u64,
+    cache_mib: u64,
+    delegated_cgroup: Option<&'a Path>,
+}
+
+async fn start_worker(replay: ReplayInputs, settings: WorkerSettings<'_>) -> Result<Worker> {
+    let WorkerSettings {
+        build_backend,
+        disk_capacity,
+        memory_capacity,
+        cache_mib,
+        delegated_cgroup,
+    } = settings;
     let pki = Pki::new();
     let storage = StoreServer::start(&pki, Some(replay)).await;
     let idp = Idp::start(&pki, 1800).await;
@@ -364,8 +395,6 @@ async fn start_worker(replay: ReplayInputs) -> Result<Worker> {
     fs::write(&cert, pki.client_cert)?;
     write_private(&key, &pki.client_key);
     write_private(&secret, SECRET);
-    let disk_capacity = DISK + 256;
-    let memory_capacity = MEMORY + 256;
     fs::write(
         root.path().join("worker.yaml"),
         format!(
@@ -392,16 +421,15 @@ storage:
   trusted_origins: ["{origin}"]
   ca_file: "{ca}"
 build:
-  obs_build: {OBS_BUILD}
-  root_dir: "{roots}"
+{build_backend}  root_dir: "{roots}"
   vm_type: kvm
   timeout: 20m
   logidlelimit: 5m
   kill_grace: 3s
-  vm: {{memory: {MEMORY}, disk: {DISK}, swap: 128, overhead: 256, filesystem: ext4}}
+  vm: {{memory: {MEMORY}, disk: {DISK}, swap: 128, overhead: {VM_OVERHEAD}, filesystem: ext4}}
 cache:
   dir: "{cache}"
-  size: 1073741824
+  size: {cache_bytes}
 telemetry:
   listen: "127.0.0.1:0"
 "#,
@@ -414,13 +442,21 @@ telemetry:
             secret = secret.display(),
             roots = root.path().join("roots").display(),
             cache = root.path().join("cache").display(),
+            cache_bytes = cache_mib * MIB,
         ),
     )?;
-    let child = Worker::spawn(root.path(), None);
+    let replay_group = if let Some(parent) = delegated_cgroup {
+        let group = parent.join(root.path().file_name().context("unnamed fixture root")?);
+        fs::create_dir(&group).with_context(|| format!("create {}", group.display()))?;
+        Some(group)
+    } else {
+        None
+    };
+    let child = Worker::spawn(root.path(), replay_group.as_deref());
     Ok(Worker {
         child,
         root,
-        replay_group: None,
+        replay_group,
         gateway,
         storage,
         idp,
@@ -443,12 +479,16 @@ fn digest_file(path: &Path) -> Result<[u8; 32]> {
 }
 
 fn unpack_payload(rpm: &Path, out: &Path) -> Result<()> {
+    extract_payload(rpm, out, &[(MODULE, "test.ko"), (EFI, "test.efi")])
+}
+
+fn extract_payload(rpm: &Path, out: &Path, members: &[(&str, &str)]) -> Result<()> {
     fs::create_dir(out)?;
     let archive = out.join("payload.cpio");
     let mut extract = HostCommand::new("rpm2cpio");
     extract.arg(rpm).stdout(File::create(&archive)?);
     checked(&mut extract)?;
-    for (member, name) in [(MODULE, "test.ko"), (EFI, "test.efi")] {
+    for &(member, name) in members {
         let mut cpio = HostCommand::new("cpio");
         cpio.args(["--extract", "--quiet", "--to-stdout", member])
             .stdin(Stdio::from(File::open(&archive)?))

@@ -12,7 +12,10 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use md5::Md5;
 use obsr_builder::{
-    core::{TrustedProfile, debian_arch, recipe_format},
+    core::{
+        PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE, TrustedProfile, debian_arch,
+        recipe_format,
+    },
     driver::Cancellation,
 };
 use obsr_buildrecipe::{prjconf::BuildConfig, recipe::RecipeType};
@@ -98,7 +101,10 @@ pub(crate) fn build(
             })),
         "build requires an unsupported native engine"
     );
-    let options = options(info, &plan.config, arch, format)?;
+    let mut options = options(info, &plan.config, arch, format)?;
+    if plan.mode.is_followup() {
+        options.baselibs = Some(false);
+    }
     for dep in &prepared.dependencies {
         let binary = dep.binary.as_ref().map(|value| value.as_str());
         ensure!(
@@ -109,6 +115,21 @@ pub(crate) fn build(
         );
     }
     let target = target(info)?;
+    let pesign = if plan.mode.is_followup() {
+        Some(PESIGN_REPACKAGE_FEATURE)
+    } else if prepared.recipe.needs_project_certificate {
+        Some(PESIGN_HANDOFF_FEATURE)
+    } else {
+        None
+    };
+    if pesign.is_some() {
+        ensure!(
+            format == v1::RecipeFormat::Rpm
+                && profile.isolation == v1::IsolationClass::Kvm
+                && run.1.lane == v1::BuildLane::Primary as i32,
+            "native runner does not support project certificate or pesign requests for this build"
+        );
+    }
     let expanded_config = info
         .config
         .as_deref()
@@ -119,7 +140,7 @@ pub(crate) fn build(
             "project certificate",
             PROJECT_CERTIFICATE_NAME,
             certificate_name_conflicts as fn(&str) -> bool,
-            prepared.recipe.needs_project_certificate,
+            !plan.mode.is_followup() && prepared.recipe.needs_project_certificate,
             prepared
                 .project_certificate
                 .as_ref()
@@ -283,7 +304,10 @@ pub(crate) fn build(
             isolation: profile.isolation.into(),
         }),
         limits: Some(limits),
-        required_features: vec!["input-v1".to_owned()],
+        required_features: std::iter::once("input-v1")
+            .chain(pesign)
+            .map(str::to_owned)
+            .collect(),
     };
     Ok(NativeInputs {
         start: encode(spec)?,

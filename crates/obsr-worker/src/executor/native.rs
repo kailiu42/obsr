@@ -4,6 +4,7 @@ pub(crate) mod boot;
 
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -27,7 +28,9 @@ use obsr_proto::{
 use tokio::sync::watch;
 
 use super::{
-    BuildClock, BuildDrain, BuildPlan, BuildResult, args, native_inputs, process,
+    BuildClock, BuildDrain, BuildPlan, BuildResult, args, native_inputs,
+    pesign::{Mode, RECIPE as PESIGN_SPEC},
+    process,
     result_metadata::{Metadata, ObsStatistics},
 };
 use crate::{
@@ -65,12 +68,20 @@ pub(crate) fn load(config: &WorkerConfig) -> Result<Option<TrustedProfile>> {
     Ok(Some(profile))
 }
 
-pub(crate) fn supports(buildinfo: &[u8], architecture: &str) -> bool {
+pub(crate) fn supports(buildinfo: &[u8], architecture: &str, allow_pesign: bool) -> bool {
     let Some(info) = std::str::from_utf8(buildinfo)
         .ok()
         .and_then(|bytes| xml::from_str::<BuildInfo>(bytes).ok())
     else {
         return false;
+    };
+    let mode = match (
+        info.followupfile.as_ref().map(|file| file.as_str()),
+        info.followupsteps,
+    ) {
+        (None, None | Some(0)) => Mode::Normal,
+        (Some(PESIGN_SPEC), Some(1)) if allow_pesign => Mode::Followup,
+        _ => return false,
     };
     info.arch
         .as_ref()
@@ -80,8 +91,10 @@ pub(crate) fn supports(buildinfo: &[u8], architecture: &str) -> bool {
             .as_ref()
             .is_none_or(|arch| arch.as_str() == architecture)
         && info.crossarch.is_none()
-        && BuildPlan::new(&info).is_ok_and(|plan| {
+        && BuildPlan::with_mode(&info, mode).is_ok_and(|plan| {
             plan.kind == RecipeType::Spec
+                && plan.dependencies == RecipeType::Spec
+                && matches!(plan.config.binarytype.as_slice(), b"UNDEFINED" | b"rpm")
                 && matches!(
                     args::effective_engine(plan.kind, &plan.config),
                     None | Some(b"build")
@@ -105,6 +118,7 @@ pub(crate) struct Attempt {
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) root: PathBuf,
     pub(crate) info: BuildInfo,
+    pub(crate) mode: Mode,
     pub(crate) inputs: PreparedInputs,
     pub(crate) identity: wire::ServerIdentity,
     pub(crate) grant: Option<ResourceGrant>,
@@ -297,7 +311,7 @@ fn build(
         .native_kvm
         .as_deref()
         .context("missing native KVM profile")?;
-    let plan = BuildPlan::new(&attempt.info)?;
+    let plan = BuildPlan::with_mode(&attempt.info, attempt.mode)?;
     let run_id = format!(
         "{}.{}.{}",
         attempt.identity.job_id, attempt.identity.attempt, attempt.identity.lease_generation
@@ -501,8 +515,12 @@ pub(crate) fn limits(
     ))
 }
 
-async fn collect(attempt: Attempt, run: RunResult) -> Result<BuildResult> {
+async fn collect(mut attempt: Attempt, run: RunResult) -> Result<BuildResult> {
     let report = run.report;
+    ensure!(
+        !attempt.mode.is_followup() || report.unmet_dynamic_requirements.is_empty(),
+        "native pesign followup cannot retry dynamic build requirements"
+    );
     let outcome = match Outcome::try_from(report.outcome)? {
         Outcome::Success => JobOutcome::Succeeded,
         Outcome::RecipeFailure
@@ -515,7 +533,7 @@ async fn collect(attempt: Attempt, run: RunResult) -> Result<BuildResult> {
     };
     let mut result = BuildResult::empty(outcome);
     if outcome == JobOutcome::Succeeded {
-        let plan = BuildPlan::new(&attempt.info)?;
+        let plan = BuildPlan::with_mode(&attempt.info, attempt.mode)?;
         let format = obsr_builder::core::recipe_format(plan.name)
             .context("invalid native build recipe format")?;
         let arch = attempt.runtime.config.worker.hostarch.clone();
@@ -523,8 +541,26 @@ async fn collect(attempt: Attempt, run: RunResult) -> Result<BuildResult> {
             .manifest
             .context("missing verified result manifest")?;
         let dir = run.artifacts.context("missing verified result staging")?;
+        let expected = attempt.inputs.pesign_rpms.take();
+        let followup = attempt.mode.is_followup();
+        let handoff = attempt.inputs.recipe.needs_project_certificate;
         let (dir, manifest) = tokio::task::spawn_blocking(move || {
-            obsr_builder::runtime::verify_artifacts(dir.path(), &manifest, format, &arch)?;
+            if followup || handoff {
+                obsr_builder::runtime::verify_pesign_artifacts(
+                    dir.path(),
+                    &manifest,
+                    &arch,
+                    followup,
+                )?;
+            } else {
+                obsr_builder::runtime::verify_artifacts(dir.path(), &manifest, format, &arch)?;
+            }
+            if followup {
+                verify_followup_rpms(
+                    &manifest,
+                    &expected.context("missing verified pesign input RPM list")?,
+                )?;
+            }
             Ok::<_, anyhow::Error>((dir.keep(), manifest))
         })
         .await??;
@@ -559,6 +595,19 @@ async fn collect(attempt: Attempt, run: RunResult) -> Result<BuildResult> {
         }
     }
     Ok(result)
+}
+
+fn verify_followup_rpms(manifest: &wire::Manifest, expected: &BTreeSet<String>) -> Result<()> {
+    // The builder verifier has already rejected duplicate names and non-RPMs.
+    ensure!(
+        manifest.files.len() == expected.len()
+            && manifest
+                .files
+                .iter()
+                .all(|file| expected.contains(&file.relative_name)),
+        "native pesign output RPM list differs from the verified handoff"
+    );
+    Ok(())
 }
 
 pub(crate) fn metadata<'a>(
@@ -653,14 +702,53 @@ mod tests {
     #[test]
     fn native_rpm_is_limited_to_the_native_architecture() {
         const BUILDINFO: &str = "<buildinfo><arch>x86_64</arch><file>patch.spec</file><config>Type: spec</config></buildinfo>";
-        assert!(supports(BUILDINFO.as_bytes(), "x86_64"));
+        assert!(supports(BUILDINFO.as_bytes(), "x86_64", false));
         for arch in ["aarch64", "s390x", "ppc64le"] {
-            assert!(!supports(BUILDINFO.as_bytes(), arch));
+            assert!(!supports(BUILDINFO.as_bytes(), arch, false));
         }
         let non_rpm = BUILDINFO
             .replace("patch.spec", "patch.dsc")
             .replace("Type: spec", "Type: dsc");
-        assert!(!supports(non_rpm.as_bytes(), "x86_64"));
+        assert!(!supports(non_rpm.as_bytes(), "x86_64", true));
+        let followup = BUILDINFO.replace(
+            "</buildinfo>",
+            "<followupfile>pesign-repackage.spec</followupfile><followupsteps>1</followupsteps></buildinfo>",
+        );
+        assert!(!supports(followup.as_bytes(), "x86_64", false));
+        assert!(supports(followup.as_bytes(), "x86_64", true));
+        for invalid in [
+            followup.replace("pesign-repackage.spec", "other.spec"),
+            followup.replace(">1<", ">2<"),
+            followup.replace("Type: spec", "Type: spec\nBinarytype: deb"),
+        ] {
+            assert!(!supports(invalid.as_bytes(), "x86_64", true));
+        }
+    }
+
+    #[test]
+    fn followup_rejects_missing_and_extra_rpms() -> Result<()> {
+        let expected = BTreeSet::from(["kernel.x86_64.rpm".into(), "kernel.src.rpm".into()]);
+        let manifest = |names: &[&str]| wire::Manifest {
+            files: names
+                .iter()
+                .map(|name| wire::FileEntry {
+                    relative_name: (*name).to_owned(),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        verify_followup_rpms(
+            &manifest(&["kernel.x86_64.rpm", "kernel.src.rpm"]),
+            &expected,
+        )?;
+        for names in [
+            &["kernel.x86_64.rpm"][..],
+            &["kernel.x86_64.rpm", "other.src.rpm"],
+            &["kernel.x86_64.rpm", "kernel.src.rpm", "extra.noarch.rpm"],
+        ] {
+            assert!(verify_followup_rpms(&manifest(names), &expected).is_err());
+        }
+        Ok(())
     }
 
     #[test]
