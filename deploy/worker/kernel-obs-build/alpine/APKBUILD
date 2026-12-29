@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Maintainer: OBSR Maintainers <kailiu42@users.noreply.github.com>
+pkgname=kernel-obs-build
+pkgver=1
+pkgrel=0
+pkgdesc="Kernel and initramfs for OBSR KVM build guests"
+url="https://github.com/kailiu42/obsr"
+arch="x86_64"
+license="GPL-2.0-or-later"
+options="!check !strip"
+makedepends="linux-lts mkinitfs kmod e2fsprogs cpio file"
+source="mkinitfs.conf obsr-kvm.files obsr-kvm.modules"
+builddir="$srcdir"
+
+_require_kernel_file() {
+	local file="$1" owner="$2"
+	if ! [ -f "$file" ] || [ -L "$file" ] || ! [ -s "$file" ] ||
+		[ "$(apk info -W "$file")" != "$file is owned by $owner" ]; then
+		die "Expected a nonempty regular file owned by $owner: $file"
+	fi
+}
+
+_bounded_payload() {
+	local file="$1" limit="$2"
+	if ! [ -f "$file" ] || [ -L "$file" ] || ! [ -s "$file" ] ||
+		[ "$(stat -c %s "$file")" -gt "$limit" ]; then
+		die "Expected a nonempty regular boot file of at most $limit bytes: $file"
+	fi
+}
+
+build() (
+	local image=/boot/vmlinuz-lts release_file=/usr/share/kernel/lts/kernel.release
+	local owner release modules stage dir driver
+	owner=$(apk list --installed linux-lts | awk '{ print $1 }')
+	[ -n "$owner" ] || die "Missing installed linux-lts package"
+	_require_kernel_file "$image" "$owner"
+	_require_kernel_file "$release_file" "$owner"
+	_bounded_payload "$image" 134217728
+
+	release=$(cat "$release_file")
+	case "$release" in
+		[!0-9]*|*[!A-Za-z0-9._+-]*) die "Invalid linux-lts kernel release: $release" ;;
+		*-lts) ;;
+		*) die "Expected a linux-lts kernel release: $release" ;;
+	esac
+	case "$(LC_ALL=C file -b -- "$image")" in
+		*'x86 boot executable'*bzImage*"version $release "*) ;;
+		*) die "Kernel image does not report release $release" ;;
+	esac
+	modules="/lib/modules/$release"
+	_require_kernel_file "$modules/modules.builtin" "$owner"
+	_require_kernel_file "$modules/modules.order" "$owner"
+	# The kmod APK trigger indexes the installed module tree. Do not let
+	# mkinitfs attempt to populate that tree as the build user.
+	[ -s "$modules/modules.dep" ] || die "Missing kmod indexes for $release"
+
+	stage=$(mktemp -d "$builddir/initramfs.XXXXXX")
+	trap 'rm -rf -- "$stage"' EXIT
+	mkinitfs -c "$srcdir/mkinitfs.conf" -P "$srcdir" -C gzip -k -t "$stage" \
+		-o "$builddir/build.initrd.kvm" "$release" ||
+		die "mkinitfs failed for $release"
+	_bounded_payload "$builddir/build.initrd.kvm" 536870912
+
+	# rdinit bypasses /init; these directories and tools must already exist.
+	for dir in dev proc sys; do
+		[ -d "$stage/$dir" ] && [ ! -L "$stage/$dir" ] ||
+			die "Missing initramfs directory: /$dir"
+	done
+	[ -x "$stage/sbin/modprobe" ] &&
+		[ "$stage/sbin/modprobe" -ef "$stage/bin/kmod" ] ||
+		die "Missing kmod modprobe in initramfs"
+	[ -x "$stage/sbin/mkfs.ext4" ] || die "Missing mkfs.ext4 in initramfs"
+	[ -s "$stage/lib/modules/$release/modules.dep.bin" ] &&
+		[ -s "$stage/lib/modules/$release/modules.builtin.bin" ] ||
+		die "Missing initramfs kmod indexes for $release"
+	for driver in virtio_pci virtio_blk vmw_vsock_virtio_transport ext4; do
+		modprobe -C /dev/null -d "$stage" -S "$release" --show-depends "$driver" >/dev/null ||
+			die "Missing initramfs driver: $driver ($release)"
+	done
+	install -m644 "$image" "$builddir/build.kernel.kvm"
+)
+
+package() {
+	install -Dm644 "$builddir/build.kernel.kvm" "$pkgdir/build.kernel.kvm"
+	install -Dm644 "$builddir/build.initrd.kvm" "$pkgdir/build.initrd.kvm"
+	# abuild's APK v2 data tar enumerates root entries with "*". Stage
+	# visible names and add the leading dots while abuild writes the tar.
+	export TAR_OPTIONS='--transform=s/^build[.]kernel[.]kvm$/.&/;s/^build[.]initrd[.]kvm$/.&/'
+}
+
+sha512sums="
+3ef13cd2e2b28006a4f761b1d701901bbece382b0f79df1ac21f483f2f2c7843a5293c06a4e61fa7735125c242048a81345e91a7267718f6fc590373313accfc  mkinitfs.conf
+37bfb4fdc3b3bfa561a03588dbdcf409f10426fd284d2b40855184df31037644ba28653814e69ab407104ca88a3c6ed85fbf6be7211daf0c5dc4c6d8dabf3dad  obsr-kvm.files
+610eaf5f2ed6bc855b4203d8e54c8b6960a103910c89f2a0e523f2e3540267fe06447d714d650c1ba4271ac8e525a7a8312ade14948727b7c1d3024ba3f94e4d  obsr-kvm.modules
+"

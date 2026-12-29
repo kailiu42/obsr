@@ -1,0 +1,5 @@
+Type: arch
+Binarytype: arch
+ExpandFlags: preinstallexpand
+Preinstall: pacman pacman-mirrorlist sed grep perl
+Support: bash bzip2 coreutils file filesystem findutils gawk gettext gzip tar xz binutils debugedit fakeroot make patch which sudo shadow zstd

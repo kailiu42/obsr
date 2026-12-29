@@ -25,6 +25,11 @@ other package formats. See [worker pool routing](../helm/obsr/README.md#build-wo
 If no worker matches the effective policy, jobs stay `scheduled` with a
 `details` message rather than falling back to weaker isolation.
 
+See [building the project kernel package](kernel-obs-build/README.md) for
+the RFC-0010 source recipes. Bootstrap them in container/chroot builds
+before configuring KVM consumers; importing a recipe does not enable
+additional worker formats.
+
 ## Recipe check qualification
 
 Builds leave recipe tests to the tool by default. A job that disables

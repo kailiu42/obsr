@@ -1,0 +1,11 @@
+Type: apk
+Binarytype: apk
+Repotype: apk
+ExpandFlags: preinstallexpand
+ExpandFlags: dosupplements
+Preinstall: apk-tools sed grep perl bash alpine-baselayout
+Runscripts: busybox
+Required: build-base
+Support: abuild abuild-sudo
+Prefer: busybox-binsh isl26 acl-libs icu-data-en lua5.4
+Prefer: linux-firmware-none

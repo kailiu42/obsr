@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+build() {
+  # The image header and the package's module directory must agree.
+  [[ $KERNELVERSION == "$OBSR_KERNEL_RELEASE" ]] ||
+    die "Kernel image release '%s' does not match linux package path '%s'" \
+      "$KERNELVERSION" "$OBSR_KERNEL_RELEASE"
+}

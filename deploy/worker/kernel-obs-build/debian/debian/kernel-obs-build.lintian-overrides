@@ -1,0 +1,3 @@
+# RFC-0010 requires both OBS boot images at the package root.
+file-in-unusual-dir [.build.initrd.kvm]
+file-in-unusual-dir [.build.kernel.kvm]

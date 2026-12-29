@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+/bin/busybox
+/bin/sh
+/bin/kmod
+/sbin/modprobe
+/sbin/mke2fs
+/sbin/mkfs.ext4
+/etc/mke2fs.conf

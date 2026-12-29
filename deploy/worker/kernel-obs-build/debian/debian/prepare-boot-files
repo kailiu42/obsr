@@ -1,0 +1,114 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+
+fail()
+{
+    printf 'kernel-obs-build: %s\n' "$*" >&2
+    exit 1
+}
+
+check_image()
+{
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] ||
+        fail "$1 is not a nonempty regular file"
+    [ "$(stat -c '%s' -- "$1")" -le "$2" ] ||
+        fail "$1 exceeds $2 bytes"
+}
+
+exact_dependency()
+{
+    # Only a single direct, exact dependency can identify the installed image.
+    awk -F, -v prefix="$1" '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ ("(^|[|[:space:]])" prefix "[[:alnum:]]")) {
+                    if ($i !~ ("^[[:space:]]*" prefix "[[:alnum:].+~-]+[[:space:]]+\\(=[[:space:]]+[^()|[:space:]]+\\)[[:space:]]*$"))
+                        exit 1
+                    gsub(/[()=]/, " ", $i)
+                    print $i
+                    count++
+                }
+            }
+        }
+        END { if (count > 1) exit 1 }
+    '
+}
+
+installed_dependency()
+{
+    read -r package package_version <<EOF
+$1
+EOF
+    package=$package:amd64
+    [ "$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$package")" = "installed $package_version" ] ||
+        fail "$package version $package_version must be installed"
+    printf '%s\n' "$package"
+}
+
+out=$1
+[ "$(id -u)" -ne 0 ] || fail "run the package build as an unprivileged user"
+meta=linux-image-amd64:amd64
+[ "$(dpkg-query -W -f='${db:Status-Status}' "$meta")" = installed ] ||
+    fail "$meta must be installed"
+depends=$(dpkg-query -W -f='${Depends}\n' "$meta")
+target=$(printf '%s\n' "$depends" | exact_dependency linux-image-) &&
+    [ -n "$target" ] || fail "$meta must depend on exactly one versioned kernel image: $depends"
+kernel_package=$(installed_dependency "$target")
+
+# Older Debian packages own the image directly; split packages depend on
+# a separate, exact linux-binary package.
+files=$(dpkg-query -L "$kernel_package")
+depends=$(dpkg-query -W -f='${Depends}\n' "$kernel_package")
+target=$(printf '%s\n' "$depends" | exact_dependency linux-binary-) ||
+    fail "$kernel_package declares ambiguous binary kernel dependencies: $depends"
+if [ -n "$target" ]; then
+    binary_package=$(installed_dependency "$target")
+    binary_files=$(dpkg-query -L "$binary_package")
+    files="$files
+$binary_files"
+fi
+
+kernel_image=$(printf '%s\n' "$files" | awk '
+    /^\/boot\/vmlinuz-[[:alnum:].+~-]+$/ ||
+    /^\/(usr\/)?lib\/modules\/[[:alnum:].+~-]+\/vmlinuz$/ { image = $0; count++ }
+    END { if (count != 1) exit 1; print image }
+') || fail "$kernel_package does not provide exactly one package-owned kernel image"
+case "$kernel_image" in
+    /boot/vmlinuz-*) kernel_release=${kernel_image#/boot/vmlinuz-} ;;
+    *) kernel_release=${kernel_image%/vmlinuz}; kernel_release=${kernel_release##*/} ;;
+esac
+
+[ -r "$kernel_image" ] ||
+    fail "$kernel_image is unreadable; grant the build user read access when provisioning the isolated build root"
+check_image "$kernel_image" "$((128 * 1024 * 1024))"
+case "$(file -b -- "$kernel_image")" in
+    *'x86 boot executable'*bzImage*"version $kernel_release "*) ;;
+    *) fail "kernel image does not report release $kernel_release" ;;
+esac
+
+module_dir=/lib/modules/$kernel_release
+# Without a prebuilt modules.dep, mkinitramfs attempts to run depmod against
+# the shared kernel installation instead of only against its own initrd.
+[ -f "$module_dir/modules.dep" ] && [ -s "$module_dir/modules.dep.bin" ] &&
+    [ -f "$module_dir/modules.builtin" ] && [ -s "$module_dir/modules.builtin.bin" ] ||
+    fail "$module_dir is missing installed kernel module metadata or depmod indexes"
+
+kconfig=$module_dir/config-$kernel_release
+[ -r "$kconfig" ] || kconfig=/boot/config-$kernel_release
+for option in DEVTMPFS PROC_FS SYSFS SERIAL_8250_CONSOLE; do
+    grep -qx "CONFIG_$option=y" "$kconfig" ||
+        fail "kernel $kernel_release must have CONFIG_$option=y"
+done
+
+stage=$(mktemp -d "${out%/*}/.boot-files.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+config=$stage/initramfs-tools
+cp -R debian/initramfs-tools "$config"
+mkdir "$config/scripts"
+TMPDIR=$stage mkinitramfs -d "$config" -o "$stage/.build.initrd.kvm" "$kernel_release"
+check_image "$stage/.build.initrd.kvm" "$((512 * 1024 * 1024))"
+
+install -Dm0644 "$kernel_image" "$out/.build.kernel.kvm"
+install -m0644 "$stage/.build.initrd.kvm" "$out/.build.initrd.kvm"

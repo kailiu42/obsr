@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+pkgname=kernel-obs-build
+pkgver=1
+pkgrel=1
+pkgdesc='Project kernel and initramfs for OBSR KVM builds'
+arch=('x86_64')
+url='https://github.com/kailiu42/obsr'
+license=('GPL-2.0-or-later')
+makedepends=('linux' 'mkinitcpio' 'kmod' 'e2fsprogs')
+options=('!strip' '!debug')
+PKGEXT='.pkg.tar.zst'
+source=('mkinitcpio.conf' 'obsr-early')
+sha256sums=('b92a447029377705f207aa2f90368013fa77b9b3573c92ede1f44a6b39cbecb1'
+            '9ebc27917f64e68b3ca2b8b35129fd6706f79a136330bfca73441063db7fd743')
+
+_require_boot_file() {
+  local path=$1 limit=$2 size
+  if [[ ! -f $path || -L $path || ! -r $path || ! -s $path ]]; then
+    printf 'Expected a readable, nonempty regular file: %s\n' "$path" >&2
+    return 1
+  fi
+  size=$(stat -c %s -- "$path") || return
+  if (( size > limit )); then
+    printf '%s exceeds %s bytes\n' "$path" "$limit" >&2
+    return 1
+  fi
+}
+
+package() {
+  local files path modules release
+  local -a images=()
+  files=$(pacman -Qlq -- linux) || return
+  while IFS= read -r path; do
+    if [[ $path =~ ^/usr/lib/modules/[^/]+/vmlinuz$ ]]; then
+      images+=("$path")
+    fi
+  done <<< "$files"
+  if (( ${#images[@]} != 1 )); then
+    printf 'Expected one /usr/lib/modules/<release>/vmlinuz owned by linux; found %s\n' \
+      "${#images[@]}" >&2
+    return 1
+  fi
+
+  path=${images[0]}
+  modules=${path%/vmlinuz}
+  release=${modules##*/}
+  _require_boot_file "$path" "$((128 * 1024 * 1024))" || return
+  if [[ ! -r $modules/modules.builtin ]]; then
+    printf 'Missing or unreadable builtin module inventory: %s/modules.builtin\n' "$modules" >&2
+    return 1
+  fi
+
+  install -Dm644 -- "$path" "$pkgdir/.build.kernel.kvm" || return
+  install -Dm755 -- "$srcdir/obsr-early" "$srcdir/obsr-hooks/install/obsr-early" || return
+  # Let mkinitcpio read the release from the image; the hook checks it against the package path.
+  OBSR_KERNEL_RELEASE="$release" mkinitcpio --nopost \
+    --kernel "$pkgdir/.build.kernel.kvm" \
+    --config "$srcdir/mkinitcpio.conf" \
+    --hookdir "$srcdir/obsr-hooks" --builddir "$srcdir" \
+    --include "$modules/modules.builtin" \
+    --generate "$pkgdir/.build.initrd.kvm" || return
+  _require_boot_file "$pkgdir/.build.initrd.kvm" "$((512 * 1024 * 1024))" || return
+  chmod 644 -- "$pkgdir/.build.initrd.kvm"
+}
