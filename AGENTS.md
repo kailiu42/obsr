@@ -24,9 +24,12 @@ complete ownership and dependency rules; coordinate changes across domains.
 
 ## Hard Rules
 
-- **Build targets: `x86_64` only** (Debian `amd64`). Do not add `arm64`,
-  `aarch64`, or any other architecture branches or verification matrices.
-  Existing CLI and worker host-release artifacts do not extend build target support.
+- **Control plane: `x86_64` only** (Debian `amd64`). This limit applies to
+  control-plane services and deployments, including `obsr-scheduler`,
+  `obsr-srcserver`, `obsr-dispatcher`, `obsr-api`, and `obsr-webui`.
+- **Worker and builder: multiple build target architectures.** `obsr-worker`
+  and `obsr-builder` must support targets such as `x86_64` and `aarch64`.
+  Do not apply the control-plane architecture limit to build targets.
 - **Rust `osc` only.** Maintain `obsr-osc`; do not add online compatibility
   for upstream Python `osc` or write adapters for it.
 - **Yocto follows native BitBake behavior.** Do not add OBSR-specific
