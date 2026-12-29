@@ -83,14 +83,16 @@ jobs:
           rm -- "$bin/helm.tgz"
           chmod 0755 "$bin"/{kind,kubectl,helm}
           printf '%s\n' "$bin" >>"$GITHUB_PATH"
-      - name: Build checkout worker and collector tools
+      - name: Build checkout worker, collector tools and OBSR Rust osc
         if: steps.preflight.outputs.ready == 'true'
-        run: cargo build --locked -p obsr-worker -p obsr-compat-qa
+        run: cargo build --locked -p obsr-worker -p obsr-compat-qa -p obsr-osc
       - name: Deploy real Kind services
         if: steps.preflight.outputs.ready == 'true'
         run: bash crates/obsr-compat-qa/e2e/builder-rollout.sh kind up
       - name: Collect and exercise the live worker rollout
         if: steps.preflight.outputs.ready == 'true'
+        env:
+          OBSR_QA_ROLLOUT_OSC: ${{ github.workspace }}/target/debug/osc
         run: bash crates/obsr-compat-qa/e2e/builder-rollout.sh kind run
       - name: Tear down the owned Kind lab
         if: always() && steps.preflight.outputs.ready == 'true'
