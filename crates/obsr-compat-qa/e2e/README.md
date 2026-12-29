@@ -1185,6 +1185,113 @@ on its separate executor path.
 
 [worker-rollout]: ../../../deploy/worker/README.md#rpmkvm-executor-rollout
 
+## Four-format native project boot (RFC-0010)
+
+### Offline contract
+
+On Linux x86_64, with `python3`, `rpm`, `rpmbuild`, `rpm2cpio` and `zstd`:
+
+```sh
+runner=crates/obsr-compat-qa/e2e/native-kvm.sh
+umask 077
+WORK=$(mktemp -d)
+bash "$runner" project-boot contract "$WORK"
+cargo test --locked -p obsr-compat-qa --test e2e_native_kvm
+bash "$runner" protocol
+```
+
+The contract command generates and independently inventories small native
+packages, runs Rust osc against a loopback repository, and runs the existing
+worker/local boot selection parity test with frozen worker specs. Neither
+the contract nor protocol command boots a guest. Never publish the synthetic
+fixture packages or substitute them for the staging recipes.
+
+### Authorized staging: RPM, Debian, Arch and Alpine
+
+Use isolated `obsr-qa-kvm-*` projects, a native x86_64 worker/pool, and a
+matching Rust osc build from a deployment that includes RFC-0010. Use the
+normal [scoped CLI login](../../../deploy/staging/README.md#verify-cli-sign-in-after-a-clean-deployment)
+and authorized worker/dispatcher observers; the harness
+does not grant credentials, deploy workers or write staging state. Do not
+reuse shared seed projects, accept TCG, or switch a consumer to containers
+after an unsuccessful launch. Only Debian **binary packages** say `amd64`;
+the OBSR target and API path always say `x86_64`.
+
+1. In separate bootstrap and consumer projects per format, follow the
+   [native recipe guide](../../../deploy/worker/kernel-obs-build/README.md)
+   to import sources and use a container/chroot for bootstrap only. Record
+   the repository baseline, expanded build config and the actual kernel
+   dependency, then capture the succeeded bootstrap and its repository
+   publication. Hash the exact published `kernel-obs-build` object and both
+   root members; record kernel release from this recipe's selected image,
+   not from the bootstrap host. Save the signed or otherwise authorized
+   repository metadata separately from the public buildinfo.
+2. Point the consumer's effective `VMinstall: kernel-obs-build` at the
+   published binary. Build a real package in each distribution, for example
+   the existing format-specific app fixtures, with VM isolation and native
+   worker routing. In the package's build step print
+   `qa-native-kvm: package=NAME release=$(uname -r)` with the command
+   substitution evaluated in the guest, and retain a package artifact.
+   Record source/config revisions and the exact dispatcher job, attempt and
+   lease. Capture worker selection, actual QEMU launch (`q35`, KVM, vsock,
+   project kernel and initrd; no alternative launch), guest handshake,
+   guest release, settlement, build log and published artifact SHA-256.
+3. Check out the same Debian source revision with the same repository inputs.
+   Run this from the fresh working copy using an empty, private `root` and
+   keep the output including the project trust prompt; accept only the
+   authorized test repository:
+
+   ```sh
+   "$OBSR_QA_KVM_OSC" build --backend kvm --clean --root "$root" "$repo" x86_64
+   ```
+
+   Capture the selected object, component and composition digests and the
+   guest release. Compare with the worker attempt from step 2 before
+   introducing any repository changes.
+4. Publish one update to the Debian upstream kernel in the isolated input
+   repository. Capture the old and new expanded `linux-image-amd64`
+   dependency (the concrete `linux-image-*` binary and its digest), the
+   source publication, the **automatic** rebuild of unchanged
+   `kernel-obs-build` source, publication of the new boot object, and the
+   subsequent consumer job and guest `uname -r`. Use a dedicated upstream
+   kernel source project and keep the source upload receipt for that
+   upstream package, not for `kernel-obs-build`. Do not run `osc rebuild`
+   for the dependency-triggered transition. A frozen earlier job must
+   remain bound to the old object. For the negative case, isolate another
+   consumer, publish a deliberately incomplete boot package with no
+   `/.build.initrd.kvm`, and collect the `ProjectBoot` input failure,
+   diagnostic log and evidence of no QEMU launch or successful result for
+   that attempt.
+
+Capture public records directly after each settled attempt, before the
+target changes. The command copies effective config, buildinfo, result,
+job history, binary listing, available build log and successful binary
+artifacts into a fresh label directory. It refuses to reuse a label or to
+keep a snapshot when result or history changes during capture:
+
+```sh
+export OBSR_QA_KVM_ISOLATED=1
+export OBSR_QA_KVM_API="$authorized_staging_https"
+export OBSR_QA_KVM_OSC="$verified_osc"
+# From the repository root with a fresh, private WORK.
+bash "$runner" project-boot capture "$WORK" debian-before "$debian_consumer"
+bash "$runner" project-boot capture "$WORK" debian-published "$debian_bootstrap"
+# Save the other attempts and complete manifest.json before verifying.
+bash "$runner" project-boot verify "$WORK"
+```
+
+Use a single private evidence directory per run. Add independent worker,
+dispatcher and local captures and enumerate the receipts in `manifest.json`
+using the [checker schema](../tests/native_kvm/project_boot.rs). Record
+relative filenames and `sha256sum` of each captured file. This is consistency
+checking of captured evidence, not remote attestation. Never include auth
+headers, environment dumps, access tokens, or private worker configuration.
+No offline success counts as staging success. Report each format and the
+Debian local, upgrade and failure cases as **passed**, **failed**, or
+**not run**, with the deployment revision and a redacted evidence reference
+or the specific environment/permission gap. Clean up only the disposable
+projects and pools you provisioned, after retaining the evidence.
+
 ## Native RPM KVM: project boot acceptance (OBSR-704)
 
 Three classes of evidence are required. None substitutes for another:
