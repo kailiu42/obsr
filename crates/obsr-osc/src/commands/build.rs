@@ -72,7 +72,9 @@ pub(crate) struct Args {
     /// Select the native engine (auto and native are equivalent; legacy is retired).
     #[arg(long, value_enum, default_value = "auto")]
     engine: EngineChoice,
-    /// Select the native backend (defaults to rootless Podman, or KVM if required by policy).
+    /// Select the native backend (default: rootless Podman unless policy requires KVM).
+    ///
+    /// KVM boots a guest controlled by the build project, using its kernel-obs-build.
     #[arg(long, value_enum)]
     backend: Option<BackendChoice>,
     /// Clean the build root before initializing it.
@@ -161,6 +163,9 @@ pub(crate) async fn run(_: &Context, _: Args, _: bool) -> Result<()> {
 pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()> {
     let general = context.general();
     ensure_native_options(general, &args)?;
+    if args.backend == Some(BackendChoice::Kvm) {
+        session::reject_retired_kvm_environment()?;
+    }
     let cwd = env::current_dir()?;
     let position = parse_positionals(&args.target)?;
     let candidate = Store::open_unchecked(&cwd)?;
@@ -369,6 +374,10 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         let normalized_arch = native::architecture(recipe.kind(), arch);
         let podman = match backend {
             BackendChoice::Kvm => {
+                session::announce_kvm();
+                if args.backend.is_none() {
+                    session::reject_retired_kvm_environment()?;
+                }
                 session::check_arch(normalized_arch)?;
                 None
             }
@@ -379,6 +388,12 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     } else {
         let cache = NativeCache::open(&client, &base, &snapshot_key, false).await?;
         let (backend, podman, metadata) = cache.offline_runtime(&recipes, args.backend, arch)?;
+        if backend == BackendChoice::Kvm {
+            session::announce_kvm();
+            if args.backend.is_none() {
+                session::reject_retired_kvm_environment()?;
+            }
+        }
         let recipe = select_recipe(recipes, &metadata.config)?;
         let package = package_name(&recipe);
         check_component("package", &package)?;
@@ -420,7 +435,13 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     let verify = !(args.no_verify || general.no_verify);
     let input_key = scoped_root_key(&domain, &cache.scope, verify);
     let snapshot = cache.snapshot(format, &cache_profile);
-    let inputs = native::inputs(native::InputRequest {
+    let offline_kvm = args.offline && backend == BackendChoice::Kvm;
+    let kvm_refresh = || {
+        format!(
+            "refresh the trusted KVM lock online: osc build --backend kvm --clean {repo} {arch}"
+        )
+    };
+    let resolved = native::inputs(native::InputRequest {
         target,
         checkout: &cwd,
         recipe: &recipe,
@@ -441,7 +462,12 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         package: &package,
         flavor,
     })
-    .await?;
+    .await;
+    let (inputs, boot_lock) = if offline_kvm {
+        resolved.with_context(kvm_refresh)?
+    } else {
+        resolved?
+    };
     use obsr_builder::local::LocalRun;
 
     let (mut runtime, run, staging) = match podman {
@@ -454,7 +480,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                 ".osc-kvm-inputs-",
                 root.parent().context("missing build root parent")?,
             )?;
-            run_local(context, move |cancel| {
+            let selected = run_local(context, move |cancel| {
                 let (run, plan) = LocalRun::new_kvm(
                     inputs,
                     session::kvm_budget(),
@@ -463,10 +489,21 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                     EMBEDDED_AGENT,
                 )
                 .context("select the frozen project KVM boot inputs")?;
-                obsr_builder::kvm::check_host()?;
-                Ok((session::Runtime::Kvm(plan), run, Some(staging)))
+                Ok((plan, run, staging))
             })
-            .await?
+            .await;
+            let (plan, run, staging) = if offline_kvm {
+                selected.with_context(kvm_refresh)?
+            } else {
+                selected?
+            };
+            let composition = plan.composition_sha256();
+            boot_lock.verify(composition).with_context(kvm_refresh)?;
+            obsr_builder::kvm::check_host()?;
+            boot_lock
+                .publish(&snapshot, composition, cache.authenticator, &cache.scope)
+                .await?;
+            (session::Runtime::Kvm(plan), run, Some(staging))
         }
     };
     let profile = runtime.profile_id().into_owned();
@@ -636,6 +673,12 @@ async fn enter_native(
             && args.backend.is_none_or(|backend| entry.backend == backend),
         "the registered native root does not match this checkout or target; rebuild or specify --root"
     );
+    if entry.backend == BackendChoice::Kvm {
+        session::announce_kvm();
+        if args.backend.is_none() {
+            session::reject_retired_kvm_environment()?;
+        }
+    }
     let source = if alternate_project {
         "_repository"
     } else {

@@ -51,29 +51,50 @@ over the network; run online after policy or inputs change. `osc chroot`
 reenters the last registered working root, or the one selected with `--root`,
 without downloading inputs. Native Podman requires a preloaded digest-pinned
 image, a verified `obsr-builder-runner`, and a dedicated size-capped filesystem
-with reflinks. KVM requires reflink-capable storage. Install the runner archive
-for the host architecture at `/usr/lib/obsr/native-runner.cpio` and the
-dedicated kernel and initrd from `kernel-obs-build` at `/boot/kernel.obs.guest`
-and `/boot/initrd.obs.guest`. Local KVM always boots a fixed pair; it never uses
-a project's `VMinstall: kernel-obs-build` as boot input or requires UEFI.
+with reflinks.
 
-Use `OBSR_NATIVE_KVM_RUNNER` to specify a different runner and set
-`OBSR_NATIVE_KVM_FALLBACK_KERNEL` and `OBSR_NATIVE_KVM_FALLBACK_INITRD` together
-to specify a different pair. Use absolute paths. Invalid explicit paths do not
-fall back to the defaults. Use only a dedicated guest kernel and its matching
-guest-safe initrd, never the running host's kernel and initrd.
-Files must be readable and host-managed: use root-owned, non-symlink paths
-without group or other write access. The same checks apply when running `osc`
-as a non-root user. Unset the obsolete `OBSR_NATIVE_KVM_BUNDLE` and
-`OBSR_NATIVE_KVM_PUBLIC_KEY`; setting either returns a migration error.
+### Local KVM builds
 
-A different boot profile cannot reuse the old build root or offline snapshot.
-After changing boot components, update the replay evidence for the executable
-and new profile, then run `osc build --backend kvm --clean REPO ARCH` online for
-the same target before using `osc chroot` or `osc build --offline`. `--clean`
-does not bypass boot preflight or remove other profiles' roots. To reclaim that
-space, remove an unused dedicated root directory when no operation is using it,
-or use a new `--root` to keep builds separate.
+The project controls the entire KVM guest, including its kernel and early
+userspace. Run KVM builds and reenter their roots only for projects you trust
+to boot guest code. The kernel and initrd come from the verified project
+`VMinstall` inputs (for example, `VMinstall: kernel-obs-build`). A guest agent
+declared by the project or inherited from its configuration takes precedence;
+`osc` uses its embedded agent only if no agent is declared. A missing or
+invalid required boot input fails the build; KVM failures do not fall back to
+Podman.
+
+The Linux host needs QEMU for the host architecture (`qemu-system-x86_64` or
+`qemu-system-aarch64` under `/usr/bin`), access to `/dev/kvm` and
+`/dev/vhost-vsock`, and reflink-capable storage for the build root. Local KVM
+does not require UEFI, a host kernel or initrd, or a separately installed
+runner archive.
+
+When migrating from fixed guest boot files, unset these obsolete KVM overrides
+before running `osc build` or `osc chroot` with KVM. Even an empty setting is
+rejected. Podman is unaffected.
+
+```sh
+unset OBSR_NATIVE_KVM_RUNNER OBSR_NATIVE_KVM_FALLBACK_KERNEL \
+      OBSR_NATIVE_KVM_FALLBACK_INITRD OBSR_NATIVE_KVM_BUNDLE \
+      OBSR_NATIVE_KVM_PUBLIC_KEY
+```
+
+To replace an older KVM root or offline snapshot, or after changing boot
+components, run `osc build --backend kvm --clean REPO ARCH` online from the
+same package checkout for the same target. Make sure the executable and
+backend profile have the required replay evidence. An old root is not upgraded
+in place; `osc chroot` reenters a compatible registered root using that root's
+own frozen boot inputs, not the current online cache.
+
+Offline KVM replay requires a verified snapshot from an online build that
+recorded the same boot composition. It never downloads missing inputs, uses
+host boot files, or updates the snapshot. If the snapshot lacks a boot identity
+or its boot inputs are missing, damaged, or no longer match, repeat the online
+clean build for that target. `--clean` does not bypass offline verification or
+remove other profiles' roots. To reclaim that space, remove an unused dedicated
+root directory when no operation is using it, or use a new `--root` to keep
+builds separate.
 
 ## Development
 

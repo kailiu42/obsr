@@ -142,8 +142,15 @@ pub(crate) enum Command {
     #[command(visible_alias = "rebuildpac")]
     Rebuild(commands::rebuild::Args),
     /// Build a package locally with a native Linux backend.
+    ///
+    /// Podman is the default when policy permits it. With KVM, the project
+    /// controls the entire guest. Offline KVM builds require the same verified
+    /// boot inputs as an earlier online build.
     Build(commands::build::Args),
     /// Enter a registered native build root.
+    ///
+    /// KVM reentry uses the root's frozen boot inputs. The project controls
+    /// the entire guest.
     Chroot(commands::build::Args),
     /// Print build dependencies and build information as XML.
     Buildinfo(commands::buildinfo::Args),
