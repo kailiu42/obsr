@@ -104,6 +104,8 @@ struct Snapshot {
     identity: [u8; 32],
     config: String,
     policy: IsolationPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<bool>,
     profile_id: String,
     recipe: String,
     sources: Vec<SourcePin>,
@@ -163,7 +165,7 @@ pub(super) fn offline_metadata(path: &Path) -> Result<OfflineMetadata> {
 }
 
 /// Resolve ordered, public build inputs without granting remote execution authority.
-pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
+pub(super) async fn inputs(request: InputRequest<'_>) -> Result<(PublicInputs, Option<bool>)> {
     let target = request.target;
     let kind = request.recipe.kind();
     let arch = architecture(kind, target.arch);
@@ -191,12 +193,13 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
     }
     .object(config_file);
 
-    let (dependencies, runscripts) = if let Some(remote) = request.options.remote {
+    let (dependencies, runscripts, check) = if let Some(remote) = request.options.remote {
         let upload = recipe_upload(kind, target, &recipe_name, &sources)?;
         let info = remote.build_info(target, Some(upload)).await?;
         check_auth_scope(request.authenticator, request.auth_scope).await?;
         let resolved = deps::BuildDependencies::parse(&info)?;
         validate_buildinfo(resolved.info(), kind, arch)?;
+        let check = resolved.info().check;
         ensure!(
             resolved.info().build_dependencies.len() < MAX_INPUTS - sources.len(),
             "too many native input objects"
@@ -234,6 +237,7 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
                     identity,
                     config: config.to_owned(),
                     policy: request.policy,
+                    check,
                     profile_id: request.profile_id.to_owned(),
                     recipe: recipe_name.clone(),
                     sources: sources.iter().map(SourcePin::from).collect(),
@@ -241,7 +245,7 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
                 },
             )?;
         }
-        (dependencies, runscripts)
+        (dependencies, runscripts, check)
     } else {
         let snapshot = load_lock(request.snapshot)?;
         ensure!(
@@ -270,12 +274,12 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
             snapshot.packages.len() < MAX_INPUTS - sources.len(),
             "--offline: too many native input objects in the lock; rerun without --offline"
         );
-        let inputs = open_cached_packages(&objects, snapshot.packages)?;
+        let (dependencies, runscripts) = open_cached_packages(&objects, snapshot.packages)?;
         check_auth_scope(request.authenticator, request.auth_scope).await?;
-        inputs
+        (dependencies, runscripts, snapshot.check)
     };
 
-    Ok(PublicInputs {
+    let inputs = PublicInputs {
         local_id: request.local_id.to_owned(),
         project: target.project.to_owned(),
         repository: target.repository.to_owned(),
@@ -287,7 +291,8 @@ pub(super) async fn inputs(request: InputRequest<'_>) -> Result<PublicInputs> {
         sources,
         dependencies,
         runscripts: Some(runscripts),
-    })
+    };
+    Ok((inputs, check))
 }
 
 async fn check_auth_scope(authenticator: &Authenticator, expected: &str) -> Result<()> {
@@ -883,7 +888,111 @@ fn save_lock(path: &Path, snapshot: &Snapshot) -> Result<()> {
 mod tests {
     use std::os::unix::fs::symlink;
 
+    use obsr_osc_core::{
+        api::ApiClient,
+        config::Config,
+        remote::Remote,
+        testing::{ScriptedServer, ScriptedStep},
+    };
+
     use super::*;
+
+    #[tokio::test]
+    async fn recipe_checks_use_only_current_buildinfo_or_matching_offline_lock() -> Result<()> {
+        const SPEC: &[u8] = b"Name: pkg\n";
+        let arch = super::super::host_arch();
+        let endpoint = format!("/build/P/standard/{arch}/pkg/_buildinfo");
+        let buildinfo = |check: &str| {
+            ScriptedStep::new(
+                "POST",
+                &endpoint,
+                200,
+                format!("<buildinfo>{check}</buildinfo>"),
+            )
+            .with_body(SPEC, false)
+        };
+        let server = ScriptedServer::start([
+            buildinfo("<check>0</check>"),
+            buildinfo("<check>1</check>"),
+            buildinfo(""),
+            buildinfo("<check>2</check>"),
+            ScriptedStep::new("POST", &endpoint, 500, "buildinfo unavailable")
+                .with_body(SPEC, false),
+        ])
+        .await;
+        let work = tempfile::tempdir()?;
+        let checkout = work.path().join("checkout");
+        fs::create_dir(&checkout)?;
+        let spec = checkout.join("pkg.spec");
+        fs::write(&spec, SPEC)?;
+        let recipe = recipe::Recipes::explicit(spec.clone())?
+            .select("pkg", "standard", Some(recipe::Kind::Rpm))?
+            .context("fixture recipe missing")?;
+        let api = server.uri();
+        let config_path = work.path().join("oscrc");
+        fs::write(
+            &config_path,
+            format!("[general]\napiurl={api}\n[{api}]\nallow_http=1\noidc_token_store=file\n"),
+        )?;
+        let host = Config::load_with_env(Some(&config_path), None, &[], None, |_| None)?.active;
+        let client = ApiClient::secondary(host.clone(), work.path().join("tokens"))?;
+        let remote = Remote::new(&client, &host.apiurl)?;
+        let authenticator = client.authenticator().context("missing authenticator")?;
+        let auth_scope = authenticator.build_cache_scope().await?;
+        let cache = work.path().join("cache");
+        let snapshot = cache.join("input.lock");
+        let request = |online: bool| InputRequest {
+            target: LogTarget {
+                project: "P",
+                repository: "standard",
+                arch,
+                package: "pkg",
+            },
+            checkout: &checkout,
+            recipe: &recipe,
+            config: b"Type: spec\n",
+            options: deps::DependencyOptions {
+                remote: online.then_some(&remote),
+                api_url: host.apiurl.as_str(),
+                cache_dir: &cache,
+                build_arch: arch,
+                verify_signatures: true,
+            },
+            snapshot: &snapshot,
+            local_id: "local",
+            policy: IsolationPolicy::Any,
+            profile_id: "podman:fixture",
+            package: "pkg",
+            flavor: None,
+            authenticator,
+            auth_scope: &auth_scope,
+        };
+
+        for expected in [Some(false), Some(true), None] {
+            assert_eq!(inputs(request(true)).await?.1, expected);
+            assert_eq!(inputs(request(false)).await?.1, expected);
+        }
+        // A snapshot with no check field has the original lock format.
+        let original = fs::read(&snapshot)?;
+        let data = &original[LOCK_MAGIC.len() + 32..];
+        let json: serde_json::Value = serde_json::from_slice(data)?;
+        assert!(json.get("check").is_none());
+
+        for expected in ["invalid buildinfo", "500"] {
+            let error = inputs(request(true))
+                .await
+                .expect_err("online errors must not fall back to the existing lock");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(fs::read(&snapshot)?, original);
+        }
+        fs::write(spec, "Name: pkg\nVersion: 2\n")?;
+        let error = inputs(request(false))
+            .await
+            .expect_err("changed source bytes must invalidate the lock");
+        assert!(error.to_string().contains("no longer matches"), "{error:#}");
+        server.verify().expect("offline must not contact the API");
+        Ok(())
+    }
 
     #[test]
     fn offline_preserves_each_profile_independently_of_write_order() -> Result<()> {
@@ -904,6 +1013,7 @@ mod tests {
                         identity: [0; 32],
                         config: format!("Type: spec\n# {profile}"),
                         policy: IsolationPolicy::Any,
+                        check: None,
                         profile_id: profile.into(),
                         recipe: "pkg.spec".into(),
                         sources: Vec::new(),
@@ -988,6 +1098,7 @@ mod tests {
             identity: [0; 32],
             config: "BinaryType: rpm\n".into(),
             policy: IsolationPolicy::Any,
+            check: None,
             profile_id: "test-profile".into(),
             recipe: "pkg.spec".into(),
             sources: Vec::new(),
@@ -1092,6 +1203,7 @@ mod tests {
             identity: identity(&request()),
             config: str::from_utf8(config)?.to_owned(),
             policy: IsolationPolicy::Vm,
+            check: Some(false),
             profile_id: "test-profile".into(),
             recipe: name,
             sources: sources.iter().map(SourcePin::from).collect(),
@@ -1102,7 +1214,9 @@ mod tests {
         assert_eq!(metadata.config.as_slice(), config);
         assert_eq!(metadata.policy, IsolationPolicy::Vm);
         assert_eq!(metadata.profile_id, "test-profile");
-        assert_eq!(inputs(request()).await?.recipe, "pkg.spec");
+        let (input, checks) = inputs(request()).await?;
+        assert_eq!(input.recipe, "pkg.spec");
+        assert_eq!(checks, Some(false));
 
         snapshot.policy = IsolationPolicy::Any;
         save_lock(&lock, &snapshot)?;

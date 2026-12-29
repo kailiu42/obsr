@@ -81,6 +81,12 @@ pub(crate) struct Args {
     /// Use cached build metadata and dependencies without contacting the API.
     #[arg(long)]
     offline: bool,
+    /// Enable recipe checks for this local build only.
+    #[arg(long, conflicts_with = "nocheck")]
+    check: bool,
+    /// Disable recipe checks for this local build only.
+    #[arg(long)]
+    nocheck: bool,
     /// Skip RPM signature verification (does not disable TLS or checksums).
     #[arg(long)]
     no_verify: bool,
@@ -439,7 +445,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         key: key.clone(),
         verify_signatures: verify,
     };
-    let inputs = native::inputs(native::InputRequest {
+    let (inputs, snapshot_checks) = native::inputs(native::InputRequest {
         target,
         checkout: &cwd,
         recipe: &recipe,
@@ -461,7 +467,28 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         flavor,
     })
     .await?;
-    let run = obsr_builder::local::LocalRun::new(inputs, runtime.profile(), runtime.budget())?;
+    let override_checks = if args.check {
+        Some(true)
+    } else if args.nocheck {
+        Some(false)
+    } else {
+        None
+    };
+    let run = obsr_builder::local::LocalRun::new_with_checks(
+        inputs,
+        runtime.profile(),
+        runtime.budget(),
+        snapshot_checks,
+        override_checks,
+    )?;
+    let source = match (override_checks, snapshot_checks) {
+        (Some(_), _) => "override",
+        (None, None) => "default",
+        (None, Some(_)) if args.offline => "offline lock",
+        (None, Some(_)) => "online buildinfo",
+    };
+    let effective_checks = override_checks.or(snapshot_checks).unwrap_or(true);
+    eprintln!("Recipe checks: {effective_checks} ({source})");
     run_local(move |cancel| {
         let _lock = lock;
         roots::build(&root, &mut runtime, run, &key, args.clean, cancel, || {
@@ -575,8 +602,8 @@ async fn enter_native(
     let entry = NativeEntry::open(&path)?
         .context("no registered native root; build this target before entering its root")?;
     ensure!(
-        !args.clean && position.recipe.is_none() && !args.no_verify,
-        "native chroot enters an existing root; omit --clean, --no-verify and BUILD_DESCR"
+        !args.clean && position.recipe.is_none() && !args.no_verify && !args.check && !args.nocheck,
+        "native chroot enters an existing root; omit --clean, --no-verify, --check, --nocheck and BUILD_DESCR"
     );
     let (root, lock) = lock_root(explicit.as_deref().unwrap_or(&entry.root), cwd, true)?;
     let entry = NativeEntry::open(&root.join(NATIVE_ENTRY))?
