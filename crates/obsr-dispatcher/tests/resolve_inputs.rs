@@ -30,7 +30,8 @@ use obsr_model::types::{Attempt, JobId, Producer, Prpa, Rev};
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use obsr_proto::worker::v1::{
-    BeginUploadRequest, Ready, ResolveInputsRequest, SourceInput, session_request, session_response,
+    BeginUploadRequest, BinaryInput, Ready, ResolveInputsRequest, SourceInput, session_request,
+    session_response,
 };
 use obsr_storage_client::v1::MAX_UPLOAD_CHUNK_BYTES;
 use time::OffsetDateTime;
@@ -103,21 +104,48 @@ async fn resolves_exact_apk_inputs_or_rejects_a_stale_pin() -> anyhow::Result<()
 }
 
 #[tokio::test]
-async fn fully_pinned_rpm_rejects_replacements_before_and_after_offer() -> anyhow::Result<()> {
+async fn startup_rpms_require_exact_objects_before_and_after_offer() -> anyhow::Result<()> {
+    const TAR_RPM: &str = "obs-service-tar#1.rpm";
+    const XZ_RPM: &str = "xz-5.4-1.x86_64.rpm";
+    const PRODUCER: &str = "tar-producer:flavor";
+
     let db = TestDb::start().await;
     let jobs = JobFixture::seed(db.db()).await?;
     store_source(db.db(), false).await?;
+    let near = repository(db.db(), "Repo:Near", "https://near.test/cache/near/").await?;
     let far = repository(db.db(), "Repo:Far", "https://far.test/cache/far/").await?;
-    let replace = |sha256| file("pinned", "pinned.rpm", PIN, sha256);
-    index(db.db(), &far, "producer", &[replace(CURRENT_SHA)?], true).await?;
+    let tar = |sha256| file("obs-service-tar", TAR_RPM, PIN, sha256);
+    index(db.db(), &near, PRODUCER, &[tar(PIN_SHA)?], true).await?;
+    // The right bytes in another repository or under the wrong object name
+    // in the pinned repository cannot satisfy the startup dependency.
+    index(
+        db.db(),
+        &far,
+        "wrong-object",
+        &[file("obs-service-tar", "other-tar.rpm", PIN, PIN_SHA)?],
+        false,
+    )
+    .await?;
+    let mut xz = file("xz", XZ_RPM, CURRENT, CURRENT_SHA)?;
+    let BinaryKind::Package(header) = &mut xz.kind else {
+        anyhow::bail!("expected the xz package header");
+    };
+    header.arch = "x86_64".parse()?;
+    index(db.db(), &far, "xz-producer", &[xz], true).await?;
     let buildinfo = format!(
         r#"<buildinfo project="Source:Upstream" repository="standard" package="demo:feature">
             <arch>x86_64</arch>
             <srcmd5>{TREE}</srcmd5>
+            <path project="Repo:Near" repository="standard"/>
             <path project="Repo:Far" repository="standard"/>
-            <bdep name="pinned" project="Repo:Far" repository="standard" repoarch="x86_64"
-                package="header-source" binary="pinned.rpm" hdrmd5="{PIN}"
+            <bdep name="obs-service-tar" preinstall="1" arch="noarch"
+                project="Repo:Far" repository="standard" repoarch="x86_64"
+                package="tar-header-source" binary="{TAR_RPM}" hdrmd5="{PIN}"
                 annotation="obsr-buildtime-rpm-sha256:{PIN_SHA}"/>
+            <bdep name="xz" vminstall="1" arch="x86_64"
+                project="Repo:Far" repository="standard" repoarch="x86_64"
+                package="xz-header-source" binary="{XZ_RPM}" hdrmd5="{CURRENT}"
+                annotation="obsr-buildtime-rpm-sha256:{CURRENT_SHA}"/>
             <bdep name="container:image" annotation="container-metadata"/>
         </buildinfo>"#
     );
@@ -135,27 +163,20 @@ async fn fully_pinned_rpm_rejects_replacements_before_and_after_offer() -> anyho
     )
     .await?;
     let mut client = loopback.client();
+    let missing_worker = ready_worker(&mut client, "missing-rpm-worker").await?;
+    let attempt = released_startup_claim(db.db(), job_id, 0)
+        .await
+        .context("dispatcher did not release the claim with a missing startup RPM")?;
+    drop(missing_worker);
+
+    index(db.db(), &far, PRODUCER, &[tar(CURRENT_SHA)?], true).await?;
     let stale_worker = ready_worker(&mut client, "stale-rpm-worker").await?;
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let mut conn = db.db().pool().acquire().await?;
-            let inputs = PgBuildJobs
-                .dispatch_inputs(&mut conn, job_id)
-                .await?
-                .context("fixture job is missing")?;
-            drop(conn);
-            if inputs.state == BuildJobState::Scheduled && inputs.job.attempt.get() > 0 {
-                assert_eq!(inputs.lease_id, None);
-                return anyhow::Ok(());
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("dispatcher did not release the claim with the stale RPM pin")??;
+    released_startup_claim(db.db(), job_id, attempt)
+        .await
+        .context("dispatcher did not release the claim with a replaced startup RPM")?;
     drop(stale_worker);
 
-    index(db.db(), &far, "producer", &[replace(PIN_SHA)?], true).await?;
+    index(db.db(), &far, PRODUCER, &[tar(PIN_SHA)?], true).await?;
     let mut worker = ready_worker(&mut client, "exact-rpm-worker").await?;
     let Some(session_response::Message::AssignJob(assigned)) =
         timeout(Duration::from_secs(5), worker.recv()).await??
@@ -164,11 +185,20 @@ async fn fully_pinned_rpm_rejects_replacements_before_and_after_offer() -> anyho
     };
     assert_eq!(assigned.job_id, u64::try_from(job_id.get())?);
     let native: BuildInfo = xml::from_str(std::str::from_utf8(&assigned.buildinfo)?)?;
-    let [rpm, container] = native.build_dependencies.as_slice() else {
-        anyhow::bail!("expected the RPM and container dependencies");
-    };
-    assert_eq!(rpm.annotation, None);
-    assert_eq!(container.annotation.as_deref(), Some("container-metadata"));
+    let mut expected_offer: BuildInfo = xml::from_str(&buildinfo)?;
+    // Keep all worker-visible metadata, including the startup flags, target
+    // and package architectures, and the unrelated container annotation.
+    expected_offer.build_dependencies[0].annotation = None;
+    expected_offer.build_dependencies[1].annotation = None;
+    assert_eq!(native, expected_offer);
+    {
+        let mut conn = db.db().pool().acquire().await?;
+        let queued = PgBuildJobs
+            .dispatch_inputs(&mut conn, job_id)
+            .await?
+            .context("fixture job is missing")?;
+        assert_eq!(queued.buildinfo, buildinfo);
+    }
 
     let request = || {
         rpc_request(
@@ -181,23 +211,88 @@ async fn fully_pinned_rpm_rejects_replacements_before_and_after_offer() -> anyho
         )
     };
     let resolved = client.resolve_inputs(request()?).await?.into_inner();
-    assert_eq!(resolved.binaries[0].sha256, PIN_SHA);
+    assert_eq!(
+        resolved.binaries,
+        [
+            BinaryInput {
+                project: "Repo:Far".into(),
+                repository: "standard".into(),
+                arch: "x86_64".into(),
+                package: PRODUCER.into(),
+                name: "obs-service-tar".into(),
+                filename: TAR_RPM.into(),
+                hdrmd5: PIN.into(),
+                sha256: PIN_SHA.into(),
+                size: 5,
+                url: concat!(
+                    "https://far.test/cache/far/v1/worker/repo/Repo:Far/standard/x86_64/",
+                    "tar-producer:flavor/obs-service-tar%231.rpm"
+                )
+                .into(),
+            },
+            BinaryInput {
+                project: "Repo:Far".into(),
+                repository: "standard".into(),
+                arch: "x86_64".into(),
+                package: "xz-producer".into(),
+                name: "xz".into(),
+                filename: XZ_RPM.into(),
+                hdrmd5: CURRENT.into(),
+                sha256: CURRENT_SHA.into(),
+                size: 5,
+                url: concat!(
+                    "https://far.test/cache/far/v1/worker/repo/Repo:Far/standard/x86_64/",
+                    "xz-producer/xz-5.4-1.x86_64.rpm"
+                )
+                .into(),
+            },
+        ]
+    );
 
     // The catalog now points to different bytes at the same filename and
     // with the same hdrmd5. The in-flight attempt must not accept them.
-    index(db.db(), &far, "producer", &[replace(CURRENT_SHA)?], true).await?;
+    index(db.db(), &far, PRODUCER, &[tar(CURRENT_SHA)?], true).await?;
     let error = client
         .resolve_inputs(request()?)
         .await
         .expect_err("replacement does not match the full RPM pin");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert!(error.message().contains("pinned.rpm"));
+    assert!(error.message().contains(TAR_RPM));
     assert!(error.message().contains(PIN_SHA));
     assert!(error.message().contains(CURRENT_SHA));
+
+    index(db.db(), &far, PRODUCER, &[], false).await?;
+    let error = client
+        .resolve_inputs(request()?)
+        .await
+        .expect_err("a different repository or object cannot satisfy the missing pin");
+    assert_eq!(error.code(), tonic::Code::NotFound);
+    assert!(error.message().contains("obs-service-tar"));
+    assert!(error.message().contains(PIN_SHA));
 
     drop((worker, loopback, jobs));
     db.close().await;
     Ok(())
+}
+
+async fn released_startup_claim(db: &Db, job: JobId, after: u32) -> anyhow::Result<u32> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let mut conn = db.pool().acquire().await?;
+            let inputs = PgBuildJobs
+                .dispatch_inputs(&mut conn, job)
+                .await?
+                .context("fixture job is missing")?;
+            drop(conn);
+            let attempt = inputs.job.attempt.get();
+            if inputs.state == BuildJobState::Scheduled && attempt > after {
+                assert_eq!(inputs.lease_id, None);
+                return Ok(attempt);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
 }
 
 async fn ready_worker(

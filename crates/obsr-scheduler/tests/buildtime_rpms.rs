@@ -225,7 +225,7 @@ async fn fixture(
     let scenario = json!({
         "projects": {
             (LEAP): {
-                "config": format!("Type: spec\nPreinstall: {preinstall}\n"),
+                "config": format!("Type: spec\nPreinstall: {preinstall}\nVMinstall: tar\n"),
                 "paths": [BACKPORTS, SLFO, SHADOW],
                 "packages": packages(leap),
                 "binaries": { (ORDINARY): {} }
@@ -307,12 +307,16 @@ async fn assert_assignment(
             pin.name,
         );
         assert_eq!(
+            dep.vminstall,
+            (pin.name == "tar").then_some(true),
+            "{package}: {}",
+            pin.name,
+        );
+        assert_eq!(
             dep.annotation
                 .as_deref()
                 .and_then(|value| value.strip_prefix("obsr-buildtime-rpm-sha256:")),
-            selected
-                .filter(|service| service.includes(pin.membership))
-                .map(|_| pin.sha256.as_str()),
+            Some(pin.sha256.as_str()),
             "{package}: {}",
             pin.name,
         );
@@ -322,17 +326,22 @@ async fn assert_assignment(
                 dep.repository.as_ref().map(|repo| repo.as_str()),
                 dep.repoarch.as_ref().map(|arch| arch.as_str()),
                 dep.binary.as_ref().map(|filename| filename.as_str()),
+                dep.arch.as_ref().map(|arch| arch.as_str()),
+                dep.hdrmd5.as_ref().map(|digest| digest.as_str()),
             ),
             (
                 Some(pin.project),
                 Some(REPO),
                 Some(ARCH),
-                Some(filename.as_str())
+                Some(filename.as_str()),
+                Some(pin.arch),
+                Some(HDR),
             ),
             "{package}: {}",
             pin.name,
         );
     }
+    assert!(actual[ORDINARY].annotation.is_none());
     Ok(())
 }
 

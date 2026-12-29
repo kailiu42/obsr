@@ -29,6 +29,7 @@ use obsr_model::{
     xml::{self, BuildInfo},
 };
 use obsr_scheduler::conflict::{CheckConflict, ConflictCause};
+use obsr_solv::{DistType, Pool};
 use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
 
@@ -762,6 +763,111 @@ projects:
         dep.hdrmd5.as_ref().map(|md5| md5.as_str()),
         Some(CHANGED_HDR)
     );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_rpm_that_solves_but_has_no_indexed_object_is_unresolvable() -> Result<()> {
+    const KERNEL: &str = "kernel-obs-build";
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Inputs:
+    config: "Type: spec"
+  Starter:
+    config: "VMinstall: kernel-obs-build"
+    paths: [Inputs]
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+"#,
+    )
+    .await?;
+    let mut pool = Pool::new();
+    pool.set_disttype(DistType::Rpm);
+    let mut rpm = binary(KERNEL, KERNEL, HDR);
+    rpm.path = Some(format!("{KERNEL}.rpm"));
+    let repo = pool.repo_from_data("Inputs", &[rpm])?;
+    f.override_solv("Inputs", Some(&pool.solv_bytes(repo)?));
+
+    let checked = f.check(STARTER).await?;
+    let app: MultibuildName = APP.parse()?;
+    let status = &checked.state.packstatus.packages[&app];
+    assert_eq!(status.code, PackageCode::Unresolvable);
+    assert_eq!(
+        status.details.as_deref(),
+        Some("pre/vminstall RPMs have no indexed object: kernel-obs-build")
+    );
+    assert_eq!(f.job_count(STARTER).await?, 0);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_rpm_replacement_retries_and_refreshes_even_with_the_same_header() -> Result<()> {
+    const INPUTS: &str = "Inputs";
+    const KERNEL: &str = "kernel-obs-build";
+    const FIRST_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const NEXT_SHA: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Inputs:
+    config: "Type: spec"
+    binaries:
+      kernel-obs-build: {}
+  Starter:
+    config: "VMinstall: kernel-obs-build"
+    paths: [Inputs]
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+"#,
+    )
+    .await?;
+    let selection =
+        |sha: &str| -> Result<_> { Ok((binary(KERNEL, KERNEL, HDR), Some(sha.parse()?))) };
+    f.race_rpm_selection(INPUTS, vec![selection(FIRST_SHA)?]);
+    assert_producer_conflict(&mut f, STARTER).await?;
+    assert_eq!(f.job_count(STARTER).await?, 0);
+
+    let assert_pin = |info: BuildInfo, sha: &str| -> Result<()> {
+        let [dep] = info.build_dependencies.as_slice() else {
+            anyhow::bail!("expected one startup dependency");
+        };
+        assert_eq!(dep.name.as_deref(), Some(KERNEL));
+        assert_eq!(dep.vminstall, Some(true));
+        assert_eq!(dep.hdrmd5.as_ref().map(|md5| md5.as_str()), Some(HDR));
+        assert_eq!(
+            dep.annotation
+                .as_deref()
+                .and_then(|value| value.strip_prefix("obsr-buildtime-rpm-sha256:")),
+            Some(sha)
+        );
+        Ok(())
+    };
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    let old = scheduled_app_id(&f).await?;
+    assert_pin(scheduled_buildinfo(&f, STARTER, APP).await?, FIRST_SHA)?;
+
+    f.update_rpm_selection(INPUTS, [selection(NEXT_SHA)?])
+        .await?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    let queue = PgBuildJobQueue::new(f.db.db());
+    assert!(claim_job(&queue, &f.epoch.arch, old).await?.is_none());
+    let claim = f
+        .claim_assignment(STARTER, APP)
+        .await?
+        .context("claim refreshed job")?;
+    assert_ne!(claim.lease.job.id, old);
+    assert_pin(xml::from_str(&claim.buildinfo)?, NEXT_SHA)?;
     f.close().await;
     Ok(())
 }

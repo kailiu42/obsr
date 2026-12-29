@@ -11,28 +11,36 @@ use common::{ARCH, Fixture, HDR, OLD_SOURCE, REPO, binary};
 use obsr_buildrecipe::prjconf;
 use obsr_db::{
     build::{
-        jobs::{BuildJobRepository, BuildJobSelector, MatchCursor, PgBuildJobQueue, PgBuildJobs},
+        SchedulerEpoch,
+        jobs::{
+            BuildJobRepository, BuildJobSelector, BuildJobState, MatchCursor, PgBuildJobQueue,
+            PgBuildJobs,
+        },
         prpa_state::{PgPrpaState, PrpaStateRepository},
+        scheduling::list_scheduling_targets,
     },
     config::{ConfigurationRepository, PgConfiguration},
+    leader::LeaderElector,
     sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret},
     source::prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository},
 };
 use obsr_model::{
-    types::{JobId, MultibuildName, PackageCode},
+    types::{Arch, JobId, MultibuildName, PackageCode},
     xml::{self, BuildInfo},
 };
 
 const REQUESTED: &str = "Factory:Branch";
+const BASE_OBJECT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const OTHER_OBJECT: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const KERNEL_OBJECT: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+const TOOL_OBJECT: &str = "4444444444444444444444444444444444444444444444444444444444444444";
 
 async fn assigned_build_info(fixture: &Fixture, project: &str) -> Result<BuildInfo> {
-    let lease = fixture.claim(project, "app").await?;
-    let mut conn = fixture.pool().acquire().await?;
-    let inputs = PgBuildJobs
-        .dispatch_inputs(&mut conn, lease.job.id)
+    let assignment = fixture
+        .claim_assignment(project, "app")
         .await?
-        .context("assigned job")?;
-    Ok(xml::from_str(&inputs.buildinfo)?)
+        .with_context(|| format!("claim {project}/app"))?;
+    Ok(xml::from_str(&assignment.buildinfo)?)
 }
 
 #[tokio::test]
@@ -269,6 +277,151 @@ projects:
     Ok(())
 }
 
+#[tokio::test]
+async fn claimed_bootstrap_inputs_follow_effective_config_and_repository_order() -> Result<()> {
+    let mut fixture = Fixture::start_inline(
+        r#"
+projects:
+  Base:
+    config: |
+      Type: spec
+      Preinstall: obsr-guest-agent inherited-tool
+      VMinstall: obsr-guest-agent inherited-kernel
+      %ifarch x86_64
+      VMinstall: kernel-obs-build
+      %endif
+      %ifarch aarch64
+      VMinstall: kernel-arm
+      %endif
+  Shadow: {}
+  Branch:
+    config: |
+      Preinstall: !inherited-tool project-tool
+      VMinstall: !inherited-kernel
+    paths: [Base, Shadow]
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            Release: 1
+"#,
+    )
+    .await?;
+
+    for (arch, kernel) in [(ARCH, "kernel-obs-build"), ("aarch64", "kernel-arm")] {
+        if arch != ARCH {
+            select_scheduler_arch(&mut fixture, arch.parse()?).await?;
+        }
+        let rpm = |name, rpm_arch: &str| {
+            let mut rpm = binary(name, name, HDR);
+            rpm.arch = rpm_arch.into();
+            rpm
+        };
+        fixture
+            .update_rpm_selection(
+                "Base",
+                [
+                    (
+                        rpm("obsr-guest-agent", "noarch"),
+                        Some(BASE_OBJECT.parse()?),
+                    ),
+                    (rpm(kernel, arch), Some(KERNEL_OBJECT.parse()?)),
+                    (rpm("project-tool", arch), Some(TOOL_OBJECT.parse()?)),
+                ],
+            )
+            .await?;
+        // The shadowed RPM has the same filename and header digest, but different bytes.
+        fixture
+            .update_rpm_selection(
+                "Shadow",
+                [(
+                    rpm("obsr-guest-agent", "noarch"),
+                    Some(OTHER_OBJECT.parse()?),
+                )],
+            )
+            .await?;
+
+        let checked = fixture.check("Branch").await?;
+        assert_eq!(checked.created, 1, "{arch}: {:?}", checked.state);
+        let job = assigned_build_info(&fixture, "Branch").await?;
+        assert_eq!(job.arch.as_ref().map(Arch::as_str), Some(arch));
+        assert_eq!(job.build_dependencies.len(), 3, "{arch}");
+        for (name, rpm_arch, flags, object) in [
+            ("obsr-guest-agent", "noarch", [Some(true); 2], BASE_OBJECT),
+            (kernel, arch, [None, Some(true)], KERNEL_OBJECT),
+            ("project-tool", arch, [Some(true), None], TOOL_OBJECT),
+        ] {
+            let dep = job
+                .build_dependencies
+                .iter()
+                .find(|dep| dep.name.as_deref() == Some(name))
+                .with_context(|| format!("missing {name} from {arch} assignment"))?;
+            let filename = format!("{name}-1-2.{rpm_arch}.rpm");
+            assert_eq!(
+                (
+                    dep.project.as_ref().map(|p| p.as_str()),
+                    dep.repository.as_ref().map(|r| r.as_str()),
+                    dep.repoarch.as_ref().map(Arch::as_str),
+                    dep.binary.as_ref().map(|file| file.as_str()),
+                    dep.arch.as_ref().map(Arch::as_str),
+                    dep.hdrmd5.as_ref().map(|md5| md5.as_str()),
+                ),
+                (
+                    Some("Base"),
+                    Some(REPO),
+                    Some(arch),
+                    Some(filename.as_str()),
+                    Some(rpm_arch),
+                    Some(HDR),
+                ),
+                "{arch}: {name}",
+            );
+            assert_eq!([dep.preinstall, dep.vminstall], flags, "{arch}: {name}");
+            assert_eq!(
+                dep.annotation
+                    .as_deref()
+                    .and_then(|pin| pin.strip_prefix("obsr-buildtime-rpm-sha256:")),
+                Some(object),
+                "{arch}: {name}",
+            );
+        }
+    }
+    fixture.close().await;
+    Ok(())
+}
+
+async fn select_scheduler_arch(fixture: &mut Fixture, arch: Arch) -> Result<()> {
+    let mut conn = fixture.pool().acquire().await?;
+    sqlx::query(
+        "INSERT INTO repository_architectures (repository_id, arch, position)
+         SELECT repository_id, $1, 1 FROM repository_architectures WHERE arch = $2",
+    )
+    .bind(arch.as_str())
+    .bind(ARCH)
+    .execute(&mut *conn)
+    .await?;
+    fixture.targets = list_scheduling_targets(&mut conn, &arch)
+        .await?
+        .into_iter()
+        .map(|target| (target.target.repository_id, target))
+        .collect();
+    drop(conn);
+    fixture.leader = LeaderElector::new(fixture.db.db())
+        .acquire(&SchedulerEpoch::election_name(&arch), "scenario-a")
+        .await?
+        .context("acquire scheduler leadership for the second architecture")?;
+    fixture.epoch = SchedulerEpoch {
+        epoch: fixture.leader.epoch(),
+        arch,
+    };
+    fixture.states.clear();
+    // The fixture's solver snapshots are keyed by project, not architecture.
+    fixture.update_solv("Branch", []).await?;
+    Ok(())
+}
+
 const PROVIDER_SCENARIO: &str = r#"
 projects:
   Inputs:
@@ -341,6 +494,24 @@ async fn claim_replacement(fixture: &Fixture, expected: JobId) -> Result<BuildIn
     Ok(info)
 }
 
+async fn commit_config(fixture: &Fixture, project: &str, content: &str) -> Result<()> {
+    let mut tx = fixture.pool().begin().await?;
+    PgProjectConfigs
+        .commit(
+            &mut tx,
+            fixture.target(project).project_id,
+            NewProjectConfig {
+                content,
+                user_login: &"fixture".parse()?,
+                comment: None,
+                request_id: None,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn scheduled_job_refreshes_for_each_config_edit_without_a_source_change() -> Result<()> {
     let mut fixture = Fixture::start_inline(
@@ -391,20 +562,7 @@ projects:
         } else {
             config = config.replace(old, new);
         }
-        let mut tx = fixture.pool().begin().await?;
-        PgProjectConfigs
-            .commit(
-                &mut tx,
-                fixture.target("Inputs").project_id,
-                NewProjectConfig {
-                    content: &config,
-                    user_login: &"fixture".parse()?,
-                    comment: None,
-                    request_id: None,
-                },
-            )
-            .await?;
-        tx.commit().await?;
+        commit_config(&fixture, "Inputs", &config).await?;
         let checked = fixture.check("Branch").await?;
         assert_eq!(checked.created, 1, "{edit}: {:?}", checked.state);
         let replacement = only_scheduled_app(&fixture).await?;
@@ -449,6 +607,91 @@ projects:
     );
     fixture.close().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn invalid_bootstrap_config_withdraws_only_the_unclaimed_job() -> Result<()> {
+    const CONFIG: &str = "Type: spec\nVMinstall: kernel-obs-build\n";
+    let mut fixture = Fixture::start_inline(
+        r#"
+projects:
+  Inputs: {}
+  Branch:
+    paths: [Inputs]
+    packages:
+      app:
+        files:
+          app.spec: "Name: app\nVersion: 1\nRelease: 1\n"
+      running:
+        files:
+          running.spec: "Name: running\nVersion: 1\nRelease: 1\n"
+"#,
+    )
+    .await?;
+    let kernel = || binary("kernel-obs-build", "kernel-obs-build", HDR);
+    fixture
+        .update_rpm_selection("Inputs", [(kernel(), Some(BASE_OBJECT.parse()?))])
+        .await?;
+    commit_config(&fixture, "Inputs", CONFIG).await?;
+    assert_eq!(fixture.check("Branch").await?.created, 2);
+    let claimed = fixture
+        .claim_assignment("Branch", "running")
+        .await?
+        .context("claim running job")?;
+    let old = only_scheduled_app(&fixture).await?;
+
+    // A rebuild of the same RPM can keep its coordinates and header digest.
+    fixture
+        .update_rpm_selection("Inputs", [(kernel(), Some(OTHER_OBJECT.parse()?))])
+        .await?;
+    let invalid = format!("{CONFIG}Preinstall: obsr-guest-agent\n");
+    commit_config(&fixture, "Inputs", &invalid).await?;
+    let checked = fixture.check("Branch").await?;
+    assert_eq!(checked.created, 0);
+    let status = &checked.state.packstatus.packages[&"app".parse::<MultibuildName>()?];
+    assert_eq!(status.code, PackageCode::Unresolvable);
+    assert_eq!(
+        status.details.as_deref(),
+        Some("missing pre/vminstalls: obsr-guest-agent"),
+    );
+    assert_unclaimable(&fixture, old).await?;
+    assert!(fixture.try_claim("Branch", "app").await?.is_none());
+
+    let mut conn = fixture.pool().acquire().await?;
+    let frozen = PgBuildJobs
+        .dispatch_inputs(&mut conn, claimed.lease.job.id)
+        .await?
+        .context("claimed snapshot must remain available")?;
+    drop(conn);
+    assert_eq!(frozen.state, BuildJobState::Building);
+    assert_eq!(frozen.lease_id, Some(claimed.lease.lease_id));
+    assert_eq!(frozen.buildinfo, claimed.buildinfo);
+    let info: BuildInfo = xml::from_str(&frozen.buildinfo)?;
+    assert_eq!(kernel_object(&info)?, Some(BASE_OBJECT));
+
+    commit_config(&fixture, "Inputs", CONFIG).await?;
+    assert_eq!(fixture.check("Branch").await?.created, 1);
+    let replacement = only_scheduled_app(&fixture).await?;
+    assert_ne!(replacement, old);
+    let info = claim_replacement(&fixture, replacement).await?;
+    assert_eq!(kernel_object(&info)?, Some(OTHER_OBJECT));
+    fixture.close().await;
+    Ok(())
+}
+
+fn kernel_object(info: &BuildInfo) -> Result<Option<&str>> {
+    let [kernel] = info.build_dependencies.as_slice() else {
+        anyhow::bail!(
+            "expected only the kernel, got {:?}",
+            info.build_dependencies
+        );
+    };
+    assert_eq!(kernel.name.as_deref(), Some("kernel-obs-build"));
+    assert_eq!(kernel.vminstall, Some(true));
+    Ok(kernel
+        .annotation
+        .as_deref()
+        .and_then(|pin| pin.strip_prefix("obsr-buildtime-rpm-sha256:")))
 }
 
 #[tokio::test]
