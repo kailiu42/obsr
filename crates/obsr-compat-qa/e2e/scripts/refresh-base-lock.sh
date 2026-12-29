@@ -15,7 +15,8 @@ chmod 777 "$tmp"
   zypper --root /target -n ar -f https://download.opensuse.org/distribution/leap/16.0/repo/oss/ oss
   zypper --root /target -n --gpg-auto-import-keys refresh
   zypper --root /target -n install --download-only --no-recommends \
-    rpm-build bash coreutils gzip make sed grep gawk tar xz diffutils findutils patch which perl-base hostname
+    rpm-build bash coreutils gzip make sed grep gawk tar xz diffutils findutils patch which perl-base hostname \
+    kernel-obs-build e2fsprogs libext2fs2 libcom_err2
   {
     printf "# NEVRA\trepository path\tsha256\n"
     for file in /target/var/cache/zypp/packages/oss/*/*.rpm; do

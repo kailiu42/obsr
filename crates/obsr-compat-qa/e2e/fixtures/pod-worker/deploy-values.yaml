@@ -23,22 +23,26 @@ dispatcher:
         pools:
           qa-pod-worker:
             mode: enforce
-            enforce: [memory, disk, jobs]
+            enforce: [disk] # CPU and memory remain at the certified static pin.
         params:
           default_resources:
             cpu_millis: 2000
-            memory_bytes: 402653184 # 384 MiB, first escalation to 576 MiB.
-            disk_bytes: 1073741824 # 1024 MiB, before the executor overhead.
+            memory_bytes: 402653184 # 384 MiB; no higher certified memory grant.
+            disk_bytes: 1073741824 # Cold-start D; first disk retry can use 2 GiB.
           default_jobs: 2
           prior_slope_bytes: 67108864
           memory_padding_bytes: 268435456
           disk_multiplier: 1.0
-          disk_padding_bytes: 0
+          # A learned positive peak plus this padding falls back to the
+          # largest calibrated static D, not an uncertified intermediate size.
+          disk_padding_bytes: 2147483648
 
 podWorker:
   enabled: true
   oidc:
     existingSecret: obsr-pod-worker-oidc
+  scratch:
+    existingSecret: obsr-pod-worker-scratch
   nodeSelector:
     obsr.io.node-restriction.kubernetes.io/qa-control: "true"
   workspace:
@@ -47,19 +51,27 @@ podWorker:
   config:
     worker:
       pool: qa-pod-worker
-      slots: 2
+      slots: 1
       jobs: 2
     oidc:
       client_id: obsr-worker-default
     capacity:
-      cpu_millis: 4000
-      memory: 4096
-      disk: 16384
+      cpu_millis: 2000
+      memory: 384
+      disk: 6144
     kubernetes:
-      namespace: obsr-build-jobs
+      namespace: obsr-scratch-builds
       owner: qa-pod-worker
+      disk_overhead_mib: 512 # E (kubelet ephemeral storage), not D (CSI work).
       node_selector:
         obsr.io.node-restriction.kubernetes.io/build: "true"
+      native:
+        cpu_request_millis: 2000
+        cpu_limit_millis: 2000
+        memory_bytes: 402653184
+        input_bytes: 1073741824
+        output_bytes: 1073741824
+        preflight_bytes: 1073741824
 
 # The fixture attaches the storage routes exclusively to its storage listener.
 srcstore:

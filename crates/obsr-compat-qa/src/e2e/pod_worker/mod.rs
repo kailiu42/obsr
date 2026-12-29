@@ -45,6 +45,7 @@ const CONTROL_NODE_LABEL: &str = "obsr.io.node-restriction.kubernetes.io/qa-cont
 pub(super) struct Config {
     work: PathBuf,
     api: Url,
+    pool: String,
     namespace: String,
     deployment: String,
     disk_overhead: u64,
@@ -81,6 +82,7 @@ impl Config {
         Ok(Self {
             work,
             api: crate::http::credential_url(get("API_URL")?)?,
+            pool: get("POD_WORKER_POOL")?.to_owned(),
             namespace: namespace.to_owned(),
             deployment: deployment.to_owned(),
             disk_overhead: get("DISK_OVERHEAD_MIB")?
@@ -94,6 +96,10 @@ impl Config {
 
     pub(super) fn work(&self) -> &Path {
         &self.work
+    }
+
+    pub(super) fn pool(&self) -> &str {
+        &self.pool
     }
 
     pub(super) fn isolation(&self) -> &str {
@@ -192,6 +198,23 @@ impl Config {
                     )),
             "requires a ready build node separate from the ready trusted node"
         );
+        let scratch = watch::ScratchPin::load(&self.work)?;
+        ensure!(
+            build[0]["metadata"]["name"] == scratch.node_name
+                && build[0]["metadata"]["uid"] == scratch.node_uid
+                && build[0]["status"]["nodeInfo"]["bootID"] == scratch.boot_id
+                && scratch.runtime == format!("obsr-scratch-{}", self.mode)
+                && scratch
+                    .profile_digest
+                    .strip_prefix("sha256:")
+                    .is_some_and(|digest| {
+                        digest.len() == 64
+                            && digest
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    }),
+            "active build node or runtime differs from the certified scratch scope"
+        );
         for pod in pods["items"]
             .as_array()
             .context("missing control plane Pod inventory")?
@@ -263,6 +286,9 @@ impl Config {
                 .context("controller image missing")?
                 .into(),
             mode: self.mode.clone(),
+            node_uid: scratch.node_uid,
+            profile_digest: scratch.profile_digest,
+            runtime: scratch.runtime,
         };
         ensure!(
             scope.image.contains("@sha256:"),

@@ -2,7 +2,7 @@
 # Sourced only after worker-drain.sh verifies cluster ownership.
 
 drain_db() {
-    local name=${1:-} sql pg
+    local name=${1:-} sql pg options='-c default_transaction_read_only=on -c statement_timeout=5000'
     local -a vars=()
     shift
     case $name in
@@ -14,6 +14,19 @@ drain_db() {
         runnable)
             [[ $# == 1 && $1 =~ ^obsr-e2e:[a-z][a-z0-9-]*$ ]] || die 'invalid drain project lookup'
             vars=(-v "project=$1")
+            ;;
+        wire-clean)
+            [[ $# == 0 ]] || die 'unexpected wire cleanup arguments'
+            ;;
+        fixture-policy)
+            [[ $# == 3 && $1 =~ ^obsr-e2e:(qa-drain-|drain-)[a-z0-9-]+$ ]] ||
+                die 'invalid drain policy project'
+            case $2/$3 in
+                vm/qa-drain-protocol|kvm/qa-drain-build|any/qa-drain-build) ;;
+                *) die 'invalid drain fixture policy' ;;
+            esac
+            vars=(-v "project=$1" -v "isolation=$2" -v "pool=$3")
+            options='-c statement_timeout=5000'
             ;;
         generation|availability)
             [[ $# == 1 && $1 =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die 'invalid drain worker lookup'
@@ -49,6 +62,23 @@ drain_db() {
                 WHERE p.name = :'project' AND p.deleted_at IS NULL
                   AND j.state IN ('scheduled', 'dispatched', 'building')
             ));" ;;
+        wire-clean) sql="
+            SELECT to_json(NOT EXISTS (
+                SELECT 1 FROM public.projects p
+                WHERE p.name LIKE 'obsr-e2e:qa-drain-%' AND p.deleted_at IS NULL
+            ) AND NOT EXISTS (
+                SELECT 1 FROM public.build_jobs j
+                JOIN public.repositories r ON r.id = j.repository_id
+                JOIN public.projects p ON p.id = r.project_id
+                WHERE (p.name LIKE 'obsr-e2e:qa-drain-%' OR j.worker_id LIKE 'qa-drain-%')
+                  AND j.state IN ('dispatched', 'building') AND j.lease_id IS NOT NULL
+            ));" ;;
+        fixture-policy) sql="
+            INSERT INTO public.resource_policies (project_id, isolation_policy, worker_pool, updated_by)
+            SELECT p.id, :'isolation', :'pool', u.id
+            FROM public.projects p CROSS JOIN public.users u
+            WHERE p.name = :'project' AND p.deleted_at IS NULL AND u.login = 'admin'
+            RETURNING to_json(worker_pool);" ;;
         generation) sql="
             SELECT COALESCE((SELECT to_json(component_registration) FROM public.workers
                              WHERE worker_id = :'worker'), 'null');" ;;
@@ -60,9 +90,9 @@ drain_db() {
 
     pg=$(<"$OBSR_E2E_WORK/private/postgres-pod")
     [[ $pg =~ ^obsr-pg-[0-9]+$ ]] || die 'invalid owned PostgreSQL pod'
-    # Match arch-snapshot-env.sh: use the primary's Unix socket and peer
-    # authentication, disallow writes, and expose only fixed JSON projections.
+    # Use the primary's Unix socket and peer authentication. Only the owned
+    # fixture policy setup may write; all lifecycle observations are read-only.
     printf '%s\n' "$sql" | kubectl -n obsr-deps exec -i "$pg" -c postgres -- env \
-        PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=5000' \
+        PGOPTIONS="$options" \
         psql -XqAtw -v ON_ERROR_STOP=1 -h /controller/run -U postgres -d obsr "${vars[@]}"
 }

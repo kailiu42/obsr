@@ -3,6 +3,8 @@
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 
+use super::isolation;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Scenario {
     Oom,
@@ -42,7 +44,7 @@ impl Attempt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Limits {
     memory: u64,
-    disk: u64,
+    ephemeral_storage: u64,
 }
 
 impl Limits {
@@ -50,22 +52,13 @@ impl Limits {
         let resources = &named(&pod["spec"]["initContainers"], "build")["resources"]["limits"];
         let memory = resources["memory"].as_str().and_then(quantity);
         let disk = resources["ephemeral-storage"].as_str().and_then(quantity);
-        let work = named(&pod["spec"]["volumes"], "work")["emptyDir"]["sizeLimit"]
-            .as_str()
-            .and_then(quantity);
-        match (memory, disk, work) {
-            (Some(memory), Some(disk), Some(work)) if disk == work => Ok(Self { memory, disk }),
-            _ => bail!(
-                "Pod build memory, ephemeral storage, or work volume limit is missing or inconsistent"
-            ),
+        match (memory, disk) {
+            (Some(memory), Some(ephemeral_storage)) => Ok(Self {
+                memory,
+                ephemeral_storage,
+            }),
+            _ => bail!("Pod build memory or ephemeral storage limit is missing"),
         }
-    }
-
-    fn net_disk(self, overhead: u64) -> Result<u64> {
-        self.disk
-            .checked_sub(overhead)
-            .filter(|disk| *disk > 0)
-            .ok_or_else(|| anyhow::anyhow!("Pod disk limit does not cover the fixed disk overhead"))
     }
 }
 
@@ -74,17 +67,14 @@ enum Terminal {
     Succeeded,
     OtherSuccess,
     Oom,
-    Disk,
     OtherFailure,
 }
 
 impl Terminal {
     fn refine(self, observed: Self) -> Result<Self> {
         match (self, observed) {
-            (Self::OtherSuccess, Self::Succeeded)
-            | (Self::OtherFailure, Self::Oom | Self::Disk) => Ok(observed),
-            (Self::Succeeded, Self::OtherSuccess)
-            | (Self::Oom | Self::Disk, Self::OtherFailure) => Ok(self),
+            (Self::OtherSuccess, Self::Succeeded) | (Self::OtherFailure, Self::Oom) => Ok(observed),
+            (Self::Succeeded, Self::OtherSuccess) | (Self::Oom, Self::OtherFailure) => Ok(self),
             (first, next) if first == next => Ok(first),
             _ => bail!("Pod watch contains contradictory terminal outcomes"),
         }
@@ -94,8 +84,13 @@ impl Terminal {
 #[derive(Debug)]
 struct Pod {
     uid: String,
+    name: String,
     job_uid: String,
     job_name: String,
+    reservation_id: String,
+    disk: Option<u64>,
+    exhausted: bool,
+    reclaimed: bool,
     attempt: Attempt,
     limits: Limits,
     added_at: usize,
@@ -111,7 +106,7 @@ impl Pod {
         self.running_build && !self.build_finished && !self.deleting && self.terminal.is_none()
     }
 
-    fn succeeded(&self) -> bool {
+    fn handed_off(&self) -> bool {
         self.terminal
             .is_some_and(|(result, _)| result == Terminal::Succeeded)
     }
@@ -164,7 +159,9 @@ impl Evidence {
         let attempt = Attempt::parse(job_name)
             .ok_or_else(|| anyhow::anyhow!("Pod watch delivered an invalid build Job name"))?;
         let uid = required(&meta["uid"])?;
+        let name = required(&meta["name"])?;
         let job_uid = required(&owner["uid"])?;
+        let reservation_id = isolation::reservation(object)?;
         let limits = Limits::from_pod(object)?;
         let deleted = event_type == "DELETED";
         let deleting = deleted || !meta["deletionTimestamp"].is_null();
@@ -176,7 +173,11 @@ impl Evidence {
         self.ordinal += 1;
         if let Some(pod) = self.pods.iter_mut().find(|pod| pod.uid == uid) {
             ensure!(
-                pod.job_uid == job_uid && pod.job_name == job_name && pod.limits == limits,
+                pod.job_uid == job_uid
+                    && pod.job_name == job_name
+                    && pod.name == name
+                    && pod.limits == limits
+                    && pod.reservation_id == reservation_id,
                 "Pod watch changed the Job identity or resource limits of an observed Pod"
             );
             if !pod.deleted && event_type != "ADDED" {
@@ -201,10 +202,21 @@ impl Evidence {
             event_type == "ADDED",
             "Pod watch did not observe an original Pod add"
         );
+        ensure!(
+            self.pods
+                .iter()
+                .all(|pod| pod.reservation_id != reservation_id),
+            "two Pods reference the same one-shot scratch reservation"
+        );
         self.pods.push(Pod {
             uid: uid.into(),
+            name: name.into(),
             job_uid: job_uid.into(),
             job_name: job_name.into(),
+            reservation_id: reservation_id.into(),
+            disk: None,
+            exhausted: false,
+            reclaimed: false,
             attempt,
             limits,
             added_at: self.ordinal,
@@ -245,15 +257,65 @@ impl Evidence {
             .map(|pod| (pod.job_name.as_str(), pod.job_uid.as_str()))
     }
 
-    /// Admitted build memory and total ephemeral-storage limits in attempt order.
+    pub(super) fn reservations(&self) -> impl Iterator<Item = Reservation<'_>> + '_ {
+        self.pods
+            .iter()
+            .filter(|pod| !pod.reclaimed)
+            .map(|pod| Reservation {
+                name: &pod.name,
+                pod_uid: &pod.uid,
+                job_uid: &pod.job_uid,
+                id: &pod.reservation_id,
+                probe_seen: pod.exhausted,
+            })
+    }
+
+    pub(super) fn released(&mut self, id: &str, disk: u64) -> Result<()> {
+        let pod = self.by_reservation(id)?;
+        ensure!(
+            pod.disk.is_none_or(|prior| prior == disk),
+            "scratch D grant changed"
+        );
+        pod.disk = Some(disk);
+        Ok(())
+    }
+
+    pub(super) fn exhausted(&mut self, id: &str, disk: u64) -> Result<()> {
+        let pod = self.by_reservation(id)?;
+        ensure!(
+            pod.disk == Some(disk),
+            "D exhaustion probe disagrees with the mounted grant"
+        );
+        pod.exhausted = true;
+        Ok(())
+    }
+
+    pub(super) fn reclaimed(&mut self, id: &str) -> Result<()> {
+        let pod = self.by_reservation(id)?;
+        ensure!(
+            pod.disk.is_some(),
+            "scratch was reclaimed before observing its released mounts"
+        );
+        pod.reclaimed = true;
+        Ok(())
+    }
+
+    fn by_reservation(&mut self, id: &str) -> Result<&mut Pod> {
+        self.pods
+            .iter_mut()
+            .find(|pod| pod.reservation_id == id)
+            .ok_or_else(|| anyhow::anyhow!("unexpected scratch reservation"))
+    }
+
+    /// Admitted build memory and mounted D (not ephemeral storage), in attempt order.
     pub(super) fn attempt_limits(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.pods
             .iter()
-            .map(|pod| (pod.limits.memory, pod.limits.disk))
+            .filter_map(|pod| pod.disk.map(|disk| (pod.limits.memory, disk)))
     }
 
     pub(super) fn all_deleted(&self) -> bool {
-        !self.pods.is_empty() && self.pods.iter().all(|pod| pod.deleted)
+        !self.pods.is_empty() && self.pods.iter().all(|pod| pod.deleted && pod.reclaimed)
     }
 
     pub(super) fn restart_boundary(&mut self) -> Result<()> {
@@ -268,18 +330,28 @@ impl Evidence {
     }
 
     /// Validate the completed scenario and return only aggregate, allowlisted evidence.
-    pub(super) fn validate(&self, scenario: Scenario, disk_overhead_bytes: u64) -> Result<Value> {
+    pub(super) fn validate(&self, scenario: Scenario, ephemeral_bytes: u64) -> Result<Value> {
         ensure!(!self.lost, "Pod watch evidence was lost");
         ensure!(
-            self.pods.iter().all(|pod| pod.attempt.round == 0),
-            "Pod watch observed a node replacement round"
+            self.all_deleted()
+                && self.pods.iter().all(|pod| {
+                    pod.attempt.round == 0 && pod.limits.ephemeral_storage == ephemeral_bytes
+                }),
+            "expected original native Pods, exact ephemeral limits and reclaimed scratch"
         );
-        match scenario {
-            Scenario::Oom | Scenario::Disk => self.validate_retry(scenario, disk_overhead_bytes),
+        let summary: Result<Value> = match scenario {
+            Scenario::Oom => {
+                ensure!(
+                    matches!(self.pods.as_slice(), [pod] if matches!(pod.terminal, Some((Terminal::Oom, _)))),
+                    "fixed memory profile requires a native OOM and no replacement build"
+                );
+                Ok(json!({"pod_count": 1, "native_failure": "OOMKilled", "retry_started": false}))
+            }
+            Scenario::Disk => self.validate_disk_retry(),
             Scenario::Restart => {
                 ensure!(
                     self.restart_started
-                        && matches!(self.pods.as_slice(), [pod] if pod.succeeded()),
+                        && matches!(self.pods.as_slice(), [pod] if pod.handed_off()),
                     "controller restart did not retain one original Job/Pod through native success"
                 );
                 Ok(json!({
@@ -300,7 +372,7 @@ impl Evidence {
             }
             Scenario::Success(count) => {
                 ensure!(
-                    count > 0 && self.pods.len() == count && self.pods.iter().all(Pod::succeeded),
+                    count > 0 && self.pods.len() == count && self.pods.iter().all(Pod::handed_off),
                     "Pod watch did not observe the expected successful builds and transfers"
                 );
                 for (index, pod) in self.pods.iter().enumerate() {
@@ -316,24 +388,30 @@ impl Evidence {
                     "successful_transfers": count,
                 }))
             }
-        }
+        };
+        let mut summary = summary?;
+        summary["scratch_reclaimed"] = json!(true);
+        summary["ephemeral_storage_limit_bytes"] = json!(ephemeral_bytes);
+        summary["scratch_work_grants_bytes"] = json!(
+            self.attempt_limits()
+                .map(|(_, disk)| disk)
+                .collect::<Vec<_>>()
+        );
+        Ok(summary)
     }
 
-    fn validate_retry(&self, scenario: Scenario, disk_overhead: u64) -> Result<Value> {
+    fn validate_disk_retry(&self) -> Result<Value> {
         let [first, retry] = self.pods.as_slice() else {
             bail!("resource retry requires exactly two distinct Pods");
         };
-        let expected = if matches!(scenario, Scenario::Oom) {
-            Terminal::Oom
-        } else {
-            Terminal::Disk
-        };
         ensure!(
-            first
-                .terminal
-                .is_some_and(|(terminal, at)| terminal == expected && at < retry.added_at)
-                && retry.succeeded(),
-            "Pod watch did not observe native resource failure before a successful retry"
+            first.exhausted
+                && !retry.exhausted
+                && first.terminal.is_some_and(
+                    |(terminal, at)| terminal == Terminal::Succeeded && at < retry.added_at
+                )
+                && retry.handed_off(),
+            "did not observe D exhaustion and delivery of its package failure before the retry"
         );
         ensure!(
             first.job_uid != retry.job_uid
@@ -341,39 +419,36 @@ impl Evidence {
                 && first.attempt.number.checked_add(1) == Some(retry.attempt.number),
             "resource retry must create a new Kubernetes Job for the next OBS attempt"
         );
-        let first_disk = first.limits.net_disk(disk_overhead)?;
-        let retry_disk = retry.limits.net_disk(disk_overhead)?;
-        let cause = match expected {
-            Terminal::Oom => {
-                let first_memory = first.limits.memory;
-                ensure!(
-                    first_memory
-                        .checked_add(first_memory.div_ceil(2))
-                        .is_some_and(|floor| retry.limits.memory >= floor),
-                    "retry build memory limit did not reach the 1.5x native OOM floor"
-                );
-                "OOMKilled"
-            }
-            _ => {
-                ensure!(
-                    first_disk
-                        .checked_mul(2)
-                        .is_some_and(|floor| retry_disk >= floor),
-                    "retry build disk limit did not reach the 2x floor net of fixed overhead"
-                );
-                "EvictedWorkloadStorageLimit"
-            }
-        };
+        let first_disk = first
+            .disk
+            .ok_or_else(|| anyhow::anyhow!("first D grant is absent"))?;
+        let retry_disk = retry
+            .disk
+            .ok_or_else(|| anyhow::anyhow!("retry D grant is absent"))?;
+        ensure!(
+            first_disk
+                .checked_mul(2)
+                .is_some_and(|floor| retry_disk >= floor),
+            "retry native D grant did not reach the 2x floor"
+        );
         Ok(json!({
             "pod_count": self.pod_count(),
-            "native_failure": cause,
+            "native_failure": "WorkScratchEnospc",
             "retry_phase": "Succeeded",
             "first_memory_limit_bytes": first.limits.memory,
             "retry_memory_limit_bytes": retry.limits.memory,
-            "first_disk_limit_net_bytes": first_disk,
-            "retry_disk_limit_net_bytes": retry_disk,
+            "first_disk_limit_bytes": first_disk,
+            "retry_disk_limit_bytes": retry_disk,
         }))
     }
+}
+
+pub(super) struct Reservation<'a> {
+    pub(super) name: &'a str,
+    pub(super) pod_uid: &'a str,
+    pub(super) job_uid: &'a str,
+    pub(super) id: &'a str,
+    pub(super) probe_seen: bool,
 }
 
 fn required(field: &Value) -> Result<&str> {
@@ -440,13 +515,6 @@ fn classify(status: &Value, build: &Value) -> Option<Terminal> {
                 Some(Terminal::OtherSuccess)
             }
         }
-        "Failed" if status["reason"] == "Evicted" => {
-            if status["message"].as_str().is_some_and(workload_disk_limit) {
-                Some(Terminal::Disk)
-            } else {
-                Some(Terminal::OtherFailure)
-            }
-        }
         "Failed"
             if matches!(status["reason"].as_str(), None | Some("" | "Error"))
                 && build["reason"] == "OOMKilled" =>
@@ -458,38 +526,29 @@ fn classify(status: &Value, build: &Value) -> Option<Terminal> {
     }
 }
 
-fn workload_disk_limit(message: &str) -> bool {
-    // Match kubelet's per-workload messages, not node pressure or a mention of
-    // ephemeral storage in the node-pressure message's usage summary.
-    let Some(message) = message.trim_end().strip_suffix('.') else {
-        return false;
-    };
-    let limit = message
-        .strip_prefix("Pod ephemeral local storage usage exceeds the total limit of containers ")
-        .or_else(|| {
-            let tail = message
-                .strip_prefix("Usage of EmptyDir volume \"work\" exceeds the limit ")
-                .or_else(|| {
-                    let tail = message.strip_prefix("Container ")?;
-                    let (name, tail) =
-                        tail.split_once(" exceeded its local ephemeral storage limit ")?;
-                    matches!(name, "fetch" | "build" | "transfer").then_some(tail)
-                })?;
-            tail.strip_prefix('"')?.strip_suffix('"')
-        });
-    limit.and_then(quantity).is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Evidence, Scenario};
     use serde_json::{Value, json};
 
     fn pod(uid: &str, job: &str, job_uid: &str, memory: &str, disk: &str) -> Value {
+        let id = if uid == "pod-retry" { "2" } else { "1" }.repeat(32);
+        let volumes: Vec<_> = [("work", "D"), ("input", "I"), ("output", "A")]
+            .into_iter()
+            .map(|(name, role)| {
+                json!({
+                    "name": name, "csi": {
+                        "driver": "scratch.obsr.build", "fsType": "ext4", "readOnly": false,
+                        "volumeAttributes": {"reservationID": id, "role": role}
+                    }
+                })
+            })
+            .collect();
         json!({
             "kind": "Pod",
             "metadata": {
                 "uid": uid,
+                "name": uid,
                 "namespace": "qa-builds",
                 "labels": {"app.kubernetes.io/name": "obsr-build", "obsr.build/owner": "qa-controller"},
                 "ownerReferences": [
@@ -500,7 +559,7 @@ mod tests {
                 "initContainers": [
                     {"name": "build", "resources": {"limits": {"memory": memory, "ephemeral-storage": disk}}}
                 ],
-                "volumes": [{"name": "work", "emptyDir": {"sizeLimit": disk}}]
+                "volumes": volumes
             },
             "status": {
                 "phase": "Pending",
@@ -526,135 +585,116 @@ mod tests {
         })
     }
 
-    fn eviction(message: &str) -> Value {
-        json!({"phase": "Failed", "reason": "Evicted", "message": message})
-    }
-
     fn append(trace: &mut Evidence, kind: &str, pod: &Value) {
         trace
             .append(&json!({"type": kind, "object": pod}))
             .expect("valid Pod watch event");
     }
 
-    fn retry(
-        first_status: Value,
-        retry_job: &str,
-        retry_memory: &str,
-        retry_disk: &str,
-    ) -> Evidence {
-        let mut trace = Evidence::new("qa-builds", "qa-controller");
-        let mut first = pod("pod-first", "obsrb-29-1-0", "job-first", "101", "12Gi");
-        append(&mut trace, "ADDED", &first);
-        first["status"] = first_status;
-        append(&mut trace, "MODIFIED", &first);
-        append(&mut trace, "DELETED", &first);
-        let mut second = pod(
-            "pod-retry",
-            retry_job,
-            "job-retry",
-            retry_memory,
-            retry_disk,
-        );
-        append(&mut trace, "ADDED", &second);
-        second["status"] = success();
-        append(&mut trace, "MODIFIED", &second);
-        trace
+    fn finish(trace: &mut Evidence, pod: &Value, disk: u64, exhausted: bool) {
+        append(trace, "MODIFIED", pod);
+        append(trace, "DELETED", pod);
+        let id = super::isolation::reservation(pod)
+            .expect("reservation")
+            .to_owned();
+        trace.released(&id, disk).expect("mount release");
+        if exhausted {
+            trace.exhausted(&id, disk).expect("native D limit");
+        }
+        trace.reclaimed(&id).expect("scratch reclaim");
     }
+
+    const EPHEMERAL: u64 = 1 << 30;
 
     #[test]
     fn exit_137_and_previous_state_do_not_substitute_for_native_build_oom() {
         let mut historical = build_failure("Error");
         historical["initContainerStatuses"][0]["lastState"]["terminated"]["reason"] =
             json!("OOMKilled");
-        for state in [build_failure("Error"), historical] {
-            let trace = retry(state, "obsrb-29-2-0", "152", "12Gi");
-            assert!(trace.validate(Scenario::Oom, 1 << 32).is_err());
+        for (state, native) in [
+            (build_failure("Error"), false),
+            (historical, false),
+            (build_failure("OOMKilled"), true),
+        ] {
+            let mut trace = Evidence::new("qa-builds", "qa-controller");
+            let mut first = pod("pod-first", "obsrb-29-1-0", "job-first", "101", "1Gi");
+            append(&mut trace, "ADDED", &first);
+            first["status"] = state;
+            finish(&mut trace, &first, EPHEMERAL, false);
+            assert_eq!(trace.validate(Scenario::Oom, EPHEMERAL).is_ok(), native);
         }
-        let trace = retry(build_failure("OOMKilled"), "obsrb-29-2-0", "151", "12Gi");
-        assert!(
-            trace.validate(Scenario::Oom, 1 << 32).is_err(),
-            "round 1.5x up"
-        );
-        let trace = retry(build_failure("OOMKilled"), "obsrb-29-2-0", "152", "12Gi");
-        let report = trace
-            .validate(Scenario::Oom, 1 << 32)
-            .expect("native build OOM and retry");
-        assert_eq!(report["native_failure"], "OOMKilled");
     }
 
     #[test]
-    fn disk_pressure_is_not_workload_eviction_and_floor_excludes_overhead() {
-        const OVERHEAD: u64 = 1 << 32;
-        let trace = retry(
-            eviction(
-                "The node was low on resource: ephemeral-storage. Container build was using 12Gi.",
+    fn disk_retry_requires_native_exhaustion_and_twice_the_measured_work_grant() {
+        for (status, exhausted, retry_job, retry_disk, expected) in [
+            (
+                json!({"phase": "Failed", "reason": "Evicted"}),
+                false,
+                "obsrb-29-2-0",
+                2 * EPHEMERAL,
+                false,
             ),
-            "obsrb-29-2-0",
-            "101",
-            "20Gi",
-        );
-        assert!(trace.validate(Scenario::Disk, OVERHEAD).is_err());
-        let disk_limit = eviction("Usage of EmptyDir volume \"work\" exceeds the limit \"12Gi\". ");
-        let trace = retry(disk_limit.clone(), "obsrb-29-2-0", "101", "19Gi");
-        assert!(trace.validate(Scenario::Disk, OVERHEAD).is_err());
-        let trace = retry(disk_limit, "obsrb-29-2-0", "101", "20Gi");
-        let report = trace
-            .validate(Scenario::Disk, OVERHEAD)
-            .expect("twice net disk");
-        assert_eq!(report["retry_disk_limit_net_bytes"], 16_u64 << 30);
-        assert!(
-            !report.to_string().contains("EmptyDir"),
-            "eviction message must not be reported"
-        );
-    }
-
-    #[test]
-    fn retry_requires_the_next_attempt_not_another_job_or_node_round() {
-        for name in ["obsrb-2a-2-0", "obsrb-29-1-1", "obsrb-29-3-0"] {
-            let trace = retry(build_failure("OOMKilled"), name, "152", "12Gi");
-            assert!(trace.validate(Scenario::Oom, 1 << 32).is_err(), "{name}");
+            (success(), false, "obsrb-29-2-0", 2 * EPHEMERAL, false),
+            (success(), true, "obsrb-29-2-0", 2 * EPHEMERAL - 4096, false),
+            (success(), true, "obsrb-29-3-0", 2 * EPHEMERAL, false),
+            (success(), true, "obsrb-29-2-0", 2 * EPHEMERAL, true),
+        ] {
+            let mut trace = Evidence::new("qa-builds", "qa-controller");
+            let mut first = pod("pod-first", "obsrb-29-1-0", "job-first", "101", "1Gi");
+            append(&mut trace, "ADDED", &first);
+            first["status"] = status;
+            finish(&mut trace, &first, EPHEMERAL, exhausted);
+            let mut retry = pod("pod-retry", retry_job, "job-retry", "101", "1Gi");
+            append(&mut trace, "ADDED", &retry);
+            retry["status"] = success();
+            finish(&mut trace, &retry, retry_disk, false);
+            assert_eq!(trace.validate(Scenario::Disk, EPHEMERAL).is_ok(), expected);
         }
     }
 
     #[test]
     fn retry_before_native_failure_does_not_validate() {
         let mut trace = Evidence::new("qa-builds", "qa-controller");
-        let mut first = pod("pod-first", "obsrb-29-1-0", "job-first", "101", "12Gi");
-        let mut retry = pod("pod-retry", "obsrb-29-2-0", "job-retry", "152", "12Gi");
+        let mut first = pod("pod-first", "obsrb-29-1-0", "job-first", "101", "1Gi");
+        let mut retry = pod("pod-retry", "obsrb-29-2-0", "job-retry", "101", "1Gi");
         append(&mut trace, "ADDED", &first);
         append(&mut trace, "ADDED", &retry);
-        first["status"] = build_failure("OOMKilled");
-        append(&mut trace, "MODIFIED", &first);
+        first["status"] = success();
+        finish(&mut trace, &first, EPHEMERAL, true);
         retry["status"] = success();
-        append(&mut trace, "MODIFIED", &retry);
-        assert!(trace.validate(Scenario::Oom, 1 << 32).is_err());
+        finish(&mut trace, &retry, 2 * EPHEMERAL, false);
+        assert!(trace.validate(Scenario::Disk, EPHEMERAL).is_err());
     }
 
     #[test]
     fn restart_keeps_one_identity_despite_duplicates_but_not_replacement() {
         let mut trace = Evidence::new("qa-builds", "qa-controller");
-        let mut original = pod(
-            "pod-original",
-            "obsrb-29-1-0",
-            "job-original",
-            "1Gi",
-            "12Gi",
-        );
+        let mut original = pod("pod-original", "obsrb-29-1-0", "job-original", "1Gi", "1Gi");
         append(&mut trace, "ADDED", &original);
         append(&mut trace, "ADDED", &original);
         trace.restart_boundary().expect("original build is running");
         original["status"] = success();
         append(&mut trace, "MODIFIED", &original);
         append(&mut trace, "MODIFIED", &original);
+        assert!(
+            trace.validate(Scenario::Restart, EPHEMERAL).is_err(),
+            "missing reclaim"
+        );
+        finish(&mut trace, &original, EPHEMERAL, false);
         assert_eq!(
             trace
-                .validate(Scenario::Restart, 0)
+                .validate(Scenario::Restart, EPHEMERAL)
                 .expect("original success")["pod_count"],
             1
         );
         original["metadata"]["uid"] = json!("replacement");
-        append(&mut trace, "ADDED", &original);
-        assert!(trace.validate(Scenario::Restart, 0).is_err());
+        assert!(
+            trace
+                .append(&json!({"type":"ADDED", "object":original}))
+                .is_err()
+        );
+        assert!(trace.validate(Scenario::Restart, EPHEMERAL).is_err());
     }
 
     #[test]

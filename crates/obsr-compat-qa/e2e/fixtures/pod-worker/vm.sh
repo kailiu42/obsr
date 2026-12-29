@@ -9,7 +9,7 @@ ulimit -c 0
 
 die() { printf 'pod-worker VM: %s\n' "$*" >&2; exit 1; }
 usage() {
-    die 'usage: vm.sh {up|down} WORK | vm.sh ssh WORK {control|build} [COMMAND...] | vm.sh put WORK {control|build} LOCALFILE REMOTEFILE | vm.sh tunnel WORK HOSTPORT CONTROL_PORT'
+    die 'usage: vm.sh up WORK [userns|kata] | vm.sh {down|broker} WORK | vm.sh ssh WORK {control|build} [COMMAND...] | vm.sh put WORK {control|build} LOCALFILE REMOTEFILE | vm.sh tunnel WORK HOSTPORT CONTROL_PORT'
 }
 
 [[ $# -ge 2 ]] || usage
@@ -141,17 +141,24 @@ EOF
 
 launch() {
     local role=$1 memory=$2 mac=$3 lan_server=$4
-    local forward
+    local forward base=base.img
+    local -a storage=()
     forward="hostfwd=tcp:127.0.0.1:$(<"$role.port")-10.0.2.15:22"
     if [[ $role == control ]]; then
         forward+=",hostfwd=tcp:127.0.0.1:$(<api.port)-10.0.2.15:6443"
+    else
+        base=build.img
+        qemu-img create -q -f qcow2 scratch.qcow2 24G
+        storage=(-drive 'file=scratch.qcow2,format=qcow2,if=none,id=scratch'
+            -device 'virtio-blk-pci,drive=scratch,serial=obsr-qa-scratch')
     fi
-    qemu-img create -q -f qcow2 -F qcow2 -b base.img "$role.qcow2" 64G
+    qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$role.qcow2" 64G
     qemu-system-x86_64 -accel kvm -cpu host \
         -machine q35,vmport=off,dump-guest-core=off,mem-merge=off -smp 4 -m "$memory" \
         -uuid "$(<"$role.uuid")" -name "$role" -daemonize -pidfile "$role.pid" \
         -display none -monitor none -serial "file:$role.console" \
         -drive "file=$role.qcow2,format=qcow2,if=virtio" \
+        "${storage[@]}" \
         -drive "file=$role.seed.iso,format=raw,media=cdrom,readonly=on" \
         -netdev "user,id=access,restrict=on,ipv6=off,$forward" \
         -device virtio-net-pci,netdev=access,mac=52:54:00:00:aa:00 \
@@ -175,13 +182,13 @@ prepare_guest() {
     local role=$1 node=$2 ip=$3
     put "$role" "$vm/k3s" /home/ubuntu/k3s
     put "$role" "$vm/$airgap" "/home/ubuntu/$airgap"
-    if [[ $role == build ]]; then
+    if [[ $role == build && $scratch_mode == userns ]]; then
         put build "$profile" /home/ubuntu/obsr-pod-build.apparmor
     fi
-    guest "$role" sudo bash -s -- "$role" "$node" "$ip" "$control_ip" "$storage_ip" "$airgap" <<'GUEST'
+    guest "$role" sudo bash -s -- "$role" "$node" "$ip" "$control_ip" "$storage_ip" "$airgap" "$scratch_mode" <<'GUEST'
 set -Eeuo pipefail
 umask 077
-role=$1 node=$2 ip=$3 control_ip=$4 storage_ip=$5 airgap=$6
+role=$1 node=$2 ip=$3 control_ip=$4 storage_ip=$5 airgap=$6 scratch_mode=$7
 home=/home/ubuntu
 [[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs ]]
 [[ -z $(ip -4 route show default) && -z $(ip -6 route show default) ]]
@@ -191,10 +198,25 @@ modprobe vxlan
 
 # These independent rules load before K3s and do not flush its policy chains.
 if [[ $role == build ]]; then
-    [[ $(cat /sys/module/apparmor/parameters/enabled) == Y ]]
-    install -m 0644 "$home/obsr-pod-build.apparmor" /etc/apparmor.d/obsr-pod-build
-    apparmor_parser --replace /etc/apparmor.d/obsr-pod-build
-    grep -qx 'obsr-pod-build (enforce)' /sys/kernel/security/apparmor/profiles
+    [[ -x /usr/local/libexec/obsr-scratch && -x /usr/sbin/lvm &&
+        -x /usr/sbin/dmsetup && -x /usr/sbin/mke2fs && -x /usr/sbin/dumpe2fs ]]
+    if [[ $scratch_mode == userns ]]; then
+        [[ -x /usr/local/libexec/obsr-scratch-runc &&
+            -x /usr/local/libexec/obsr-scratch-mount-check &&
+            $(/usr/bin/runc --version) == *'v1.3.6-0-g491b69bab9fa'* &&
+            $(cat /sys/module/apparmor/parameters/enabled) == Y ]]
+        install -m 0644 "$home/obsr-pod-build.apparmor" /etc/apparmor.d/obsr-pod-build
+        apparmor_parser --replace /etc/apparmor.d/obsr-pod-build
+        grep -qx 'obsr-pod-build (enforce)' /sys/kernel/security/apparmor/profiles
+    else
+        [[ -c /dev/kvm && -x /opt/obsr-scratch-kata/bin/containerd-shim-kata-v2 ]] ||
+            { printf 'certified patched Kata and nested KVM are required\n' >&2; exit 1; }
+    fi
+    scratch=/dev/disk/by-id/virtio-obsr-qa-scratch
+    [[ -b $scratch && $(lsblk -dn -o TYPE "$scratch") == disk &&
+        -z $(wipefs --no-act --noheadings --output TYPE "$scratch") ]]
+    pvcreate -- "$scratch"
+    vgcreate obsr_scratch "$scratch"
     cat > /etc/obsr-qa-firewall.nft <<EOF
 table inet obsr_qa {
     chain pod_egress {
@@ -206,6 +228,8 @@ table inet obsr_qa {
     chain node_input {
         type filter hook input priority filter; policy accept;
         iifname "cni0" counter drop
+        ip saddr $control_ip ip daddr $ip tcp dport 9443 accept
+        tcp dport 9443 counter drop
     }
     chain pod_forward {
         type filter hook forward priority filter; policy accept;
@@ -256,6 +280,7 @@ node-ip: $ip
 flannel-iface: lan0
 kubelet-arg:
   - pod-max-pids=1024
+  - root-dir=/var/lib/kubelet
 EOF
 mode=agent
 if [[ $role == control ]]; then
@@ -270,7 +295,16 @@ else
     cat >> /etc/rancher/k3s/config.yaml <<EOF
 server: https://$control_ip:6443
 token-file: /etc/rancher/k3s/join-token
+container-runtime-endpoint: unix:///run/containerd/containerd.sock
 EOF
+    # The native startup hook pins containerd's /run/containerd task paths;
+    # K3s's embedded containerd uses /run/k3s/containerd and cannot substitute.
+    [[ -s /etc/containerd/config.toml ]]
+    systemctl enable --now containerd.service
+    /usr/local/bin/k3s ctr --address /run/containerd/containerd.sock version |
+        awk '$1 == "Server:" {server=1} server && $1 == "Version:" && $2 == "v2.3.4" {ok=1} END {exit !ok}'
+    /usr/local/bin/k3s ctr --address /run/containerd/containerd.sock -n k8s.io images import \
+        "/var/lib/rancher/k3s/agent/images/$airgap"
 fi
 cat > /etc/systemd/system/k3s.service <<EOF
 [Unit]
@@ -308,6 +342,8 @@ await_node() {
 }
 
 bring_up() (
+    scratch_mode=$1
+    certified=$(realpath -- "${OBSR_QA_SCRATCH_CERTIFIED:?provide the approved native scratch artifact directory}")
     for tool in qemu-system-x86_64 qemu-img xorriso ssh ssh-keygen scp curl python3; do
         command -v "$tool" >/dev/null || die "missing dependency: $tool"
     done
@@ -320,6 +356,14 @@ bring_up() (
     printf 'Downloading pinned Ubuntu and K3s artifacts\n' >&2
     fetch "$ubuntu_url/$ubuntu_image" "$ubuntu_sha" base.img
     chmod 0400 base.img
+    # A stock Ubuntu guest is not a certified scratch node. The approved
+    # image contains the host kernel/tools/handler for exactly this mode.
+    image_sha=$(<"$certified/build.img.sha256")
+    [[ $image_sha =~ ^[0-9a-f]{64}$ ]] || die 'invalid approved build image digest'
+    printf '%s  %s\n' "$image_sha" "$certified/build.img" | sha256sum --check --status ||
+        die 'approved build image checksum mismatch'
+    cp --reflink=auto -- "$certified/build.img" build.img
+    chmod 0400 build.img
     fetch "$k3s_url/k3s" "$k3s_sha" k3s
     fetch "$k3s_url/$airgap" "$airgap_sha" "$airgap"
 
@@ -380,6 +424,7 @@ CONTROL_IP=$control_ip
 BUILD_IP=$build_ip
 STORAGE_IP=$storage_ip
 K3S_VERSION=$k3s_version
+SCRATCH_MODE=$scratch_mode
 EOF
     mv -- kubeconfig nodes.env "$work/"
     printf 'KUBECONFIG=%q\nNode metadata: %s/nodes.env\n' "$work/kubeconfig" "$work"
@@ -435,7 +480,7 @@ finish_up() {
 
 case $action in
     up|down)
-        [[ $# == 0 ]] || usage
+        [[ $# == 0 || ($action == up && $# == 1 && ($1 == userns || $1 == kata)) ]] || usage
         exec 9<"$work"
         flock -w 30 9 || die 'another VM lifecycle command owns WORK'
         if [[ $action == down ]]; then
@@ -447,12 +492,12 @@ case $action in
             trap finish_up EXIT
             trap 'exit 130' INT
             trap 'exit 143' TERM
-            timeout --kill-after=15s 20m "$BASH" "$here/vm.sh" _provision "$work"
+            timeout --kill-after=15s 20m "$BASH" "$here/vm.sh" _provision "$work" "${1:-userns}"
         fi
         ;;
     _provision)
-        [[ $# == 0 && -e /proc/$$/fd/9 ]] || usage
-        bring_up
+        [[ $# == 1 && -e /proc/$$/fd/9 ]] || usage
+        bring_up "$1"
         ;;
     ssh)
         [[ $# -ge 1 ]] || usage
@@ -461,6 +506,13 @@ case $action in
     put)
         [[ $# == 3 ]] || usage
         put "$@"
+        ;;
+    broker)
+        [[ $# == 0 && ! -e $vm/broker.sock && ! -L $vm/broker.sock ]] || usage
+        ssh_options control
+        cd -- "$vm"
+        exec ssh "${options[@]}" -p "$port" -o ExitOnForwardFailure=yes \
+            -o StreamLocalBindMask=0177 -N -L "broker.sock:$build_ip:9443" ubuntu@127.0.0.1
         ;;
     tunnel)
         [[ $# == 2 ]] || usage

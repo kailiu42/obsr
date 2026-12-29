@@ -35,4 +35,4 @@ spec:
       matchExpressions:
         - key: kubernetes.io/metadata.name
           operator: In
-          values: [obsr, obsr-deps, cnpg-system]
+          values: [obsr, obsr-deps, cnpg-system, obsr-scratch-system]

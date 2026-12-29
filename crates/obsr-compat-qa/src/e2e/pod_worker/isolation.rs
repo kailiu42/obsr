@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Config, OWNER, Run, save};
+use super::{Config, Run, save};
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +17,9 @@ pub(super) struct Scope {
     pub(super) kubernetes: String,
     pub(super) image: String,
     pub(super) mode: String,
+    pub(super) node_uid: String,
+    pub(super) profile_digest: String,
+    pub(super) runtime: String,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -138,21 +141,71 @@ pub(super) fn validate_pod(pod: &Value, mode: &str) -> Result<()> {
         "build Pod does not have the required isolation and sequential phases"
     );
     let build = &init[1];
+    let mounts = |container: &Value, expected: &[(&str, &str, bool)]| {
+        container["volumeMounts"].as_array().is_some_and(|actual| {
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(mount, (name, path, ro))| {
+                        mount["name"] == *name
+                            && mount["mountPath"] == *path
+                            && mount["readOnly"].as_bool().unwrap_or(false) == *ro
+                            && mount["subPath"].is_null()
+                            && mount["subPathExpr"].is_null()
+                            && matches!(mount["mountPropagation"].as_str(), None | Some("None"))
+                            && matches!(
+                                mount["recursiveReadOnly"].as_str(),
+                                None | Some("Disabled")
+                            )
+                    })
+        })
+    };
     ensure!(
-        build["volumeMounts"] == json!([{"name":"work","mountPath":"/work"}])
-            && build["envFrom"].as_array().is_none_or(Vec::is_empty)
-            && build["env"]
-                .as_array()
-                .is_some_and(|env| env.iter().all(|value| {
-                    value["valueFrom"].is_null()
-                        && matches!(
-                            value["name"].as_str(),
-                            Some("LIBMOUNT_FORCE_MOUNT2" | "OBSR_POD_ISOLATION")
-                        )
-                }))
+        mounts(
+            build,
+            &[
+                ("work", "/work", false),
+                ("input", "/input", true),
+                ("output", "/output", false)
+            ]
+        ) && mounts(
+            &init[0],
+            &[
+                ("input", "/input", false),
+                ("job", "/job", true),
+                ("ticket", "/ticket", true)
+            ]
+        ) && mounts(
+            &apps[0],
+            &[
+                ("output", "/output", true),
+                ("job", "/job", true),
+                ("ticket", "/ticket", true)
+            ]
+        ) && build["envFrom"].as_array().is_none_or(Vec::is_empty)
+            && build["env"].as_array().is_some_and(|env| {
+                let mut expected = vec![
+                    ("LIBMOUNT_FORCE_MOUNT2", "always"),
+                    ("OBSR_POD_ENGINE", "native-rpm"),
+                ];
+                if mode == "kata" {
+                    expected.push(("OBSR_POD_ISOLATION", "kata"));
+                }
+                env.len() == expected.len()
+                    && expected.iter().all(|(name, value)| {
+                        env.iter().any(|entry| {
+                            entry["name"] == *name
+                                && entry["value"] == *value
+                                && entry["valueFrom"].is_null()
+                        })
+                    })
+            })
             && init.iter().chain(apps).all(|container| {
                 let security = &container["securityContext"];
-                security["privileged"] == false && security["allowPrivilegeEscalation"] == false
+                security["privileged"].as_bool() != Some(true)
+                    && security["allowPrivilegeEscalation"] == false
+                    && security["readOnlyRootFilesystem"] == true
             }),
         "untrusted build phase must not have credentials or run privileged"
     );
@@ -160,19 +213,19 @@ pub(super) fn validate_pod(pod: &Value, mode: &str) -> Result<()> {
         .as_array()
         .context("build Pod volumes missing")?;
     ensure!(
-        volumes.len() == 3
-            && volumes.iter().all(|volume| match volume["name"].as_str() {
-                Some("work") => volume["emptyDir"].is_object(),
-                Some("job") => volume["configMap"].is_object(),
-                Some("ticket") => volume["secret"].is_object(),
-                _ => false,
-            }),
+        volumes.len() == 5
+            && volumes[3]["name"] == "job"
+            && volumes[3]["configMap"].is_object()
+            && volumes[4]["name"] == "ticket"
+            && volumes[4]["secret"].is_object(),
         "unexpected projected data in the build Pod"
     );
+    reservation(pod)?;
     if mode == "userns" {
         ensure!(
             spec["hostUsers"] == false
-                && spec["runtimeClassName"].is_null()
+                && spec["runtimeClassName"] == "obsr-scratch-userns"
+                && build["securityContext"]["procMount"] == "Unmasked"
                 && build["securityContext"]["appArmorProfile"]
                     == json!({
                         "type": "Localhost", "localhostProfile": "obsr-pod-build"
@@ -181,60 +234,82 @@ pub(super) fn validate_pod(pod: &Value, mode: &str) -> Result<()> {
         );
     } else {
         ensure!(
-            spec["runtimeClassName"]
-                .as_str()
-                .is_some_and(|v| !v.is_empty()),
-            "Kata Pod is missing its RuntimeClass"
+            mode == "kata"
+                && spec["runtimeClassName"] == "obsr-scratch-kata"
+                && spec["hostUsers"].as_bool() != Some(false)
+                && build["securityContext"]["appArmorProfile"].is_null(),
+            "Kata Pod is not using the dedicated native VM RuntimeClass"
         );
     }
     Ok(())
+}
+
+pub(super) fn reservation(pod: &Value) -> Result<&str> {
+    let volumes = &pod["spec"]["volumes"];
+    let id = volumes[0]["csi"]["volumeAttributes"]["reservationID"]
+        .as_str()
+        .filter(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .context("missing native scratch reservation ID")?;
+    for (i, (name, role)) in [("work", "D"), ("input", "I"), ("output", "A")]
+        .into_iter()
+        .enumerate()
+    {
+        let v = &volumes[i];
+        ensure!(
+            v["name"] == name
+                && v.as_object().is_some_and(|fields| fields.len() == 2)
+                && v["csi"]
+                    == json!({
+                        "driver": "scratch.obsr.build",
+                        "fsType": "ext4",
+                        "readOnly": false,
+                        "volumeAttributes": {"reservationID": id, "role": role}
+                    }),
+            "native scratch must use one reservation across separate D, I and A inline CSI volumes"
+        );
+    }
+    Ok(id)
 }
 
 pub(super) fn validate_network(network: &Value) -> Result<()> {
     let items = network["items"]
         .as_array()
         .context("missing sandbox NetworkPolicies")?;
-    ensure!(
-        items.len() == 2,
-        "unexpected number of sandbox NetworkPolicies"
-    );
-    let policy = |name| -> Result<&Value> {
-        Ok(&items
-            .iter()
-            .find(|p| p["metadata"]["name"] == name)
-            .with_context(|| format!("missing sandbox policy {name}"))?["spec"])
+    let [policy] = items.as_slice() else {
+        anyhow::bail!("expected exactly one native sandbox NetworkPolicy");
     };
-    let deny = policy("obsr-build-default-deny")?;
-    let types = deny["policyTypes"]
+    ensure!(
+        policy["metadata"]["name"] == "obsr-scratch-builds",
+        "native sandbox NetworkPolicy is missing"
+    );
+    let spec = &policy["spec"];
+    let types = spec["policyTypes"]
         .as_array()
         .context("missing default deny policy types")?;
     ensure!(
         types.len() == 2
             && types.iter().any(|v| v == "Ingress")
             && types.iter().any(|v| v == "Egress")
-            && deny["podSelector"] == json!({})
-            && ["ingress", "egress"]
-                .iter()
-                .all(|k| deny[k].as_array().is_none_or(Vec::is_empty)),
-        "default isolation policy does not deny both directions"
+            && spec["podSelector"] == json!({})
+            && spec["ingress"].as_array().is_none_or(Vec::is_empty),
+        "native sandbox policy must deny ingress and constrain egress for every Pod"
     );
-    let storage = policy("obsr-build-storage")?;
-    let ip = storage["egress"][0]["to"][0]["ipBlock"]["cidr"]
+    let ip = spec["egress"][0]["to"][0]["ipBlock"]["cidr"]
         .as_str()
         .and_then(|cidr| cidr.strip_suffix("/32"))
         .context("storage policy is not limited to an IPv4 host")?;
     let _: Ipv4Addr = ip.parse()?;
     ensure!(
-        storage
-            == &json!({
-                "podSelector": {"matchLabels": {
-                    "app.kubernetes.io/name": "obsr-build",
-                    "obsr.build/owner": OWNER
-                }},
-                "policyTypes": ["Egress"],
-                "egress": [{"to": [{"ipBlock": {"cidr": format!("{ip}/32")}}],
-                            "ports": [{"protocol": "TCP", "port": 443}]}]
-            }),
+        spec["egress"]
+            == json!([{
+                "to": [{"ipBlock": {"cidr": format!("{ip}/32")}}],
+                "ports": [{"protocol": "TCP", "port": 443}]
+            }]),
         "sandbox egress must be limited to the storage gateway"
     );
     Ok(())
@@ -251,6 +326,9 @@ mod tests {
             kubernetes: "v1.37.0+k3s1".into(),
             image: "test".into(),
             mode: mode.into(),
+            node_uid: "node1".into(),
+            profile_digest: "profile1".into(),
+            runtime: format!("obsr-scratch-{mode}"),
         };
         let checks = if mode == "userns" {
             USERNS_BOUNDARIES

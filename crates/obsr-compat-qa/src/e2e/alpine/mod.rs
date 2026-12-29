@@ -27,7 +27,8 @@ const APP: &str = "obsr-app-";
 pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("auth.token", &[]),
     ("osc.whois", &["auth.token"]),
-    ("alpine.projects", &["osc.whois"]),
+    ("pod.preflight", &["osc.whois"]),
+    ("alpine.projects", &["pod.preflight"]),
     ("alpine.seed", &["alpine.projects"]),
     ("alpine.key", &["alpine.projects"]),
     ("alpine.explicit-repotype", &["alpine.projects"]),

@@ -13,6 +13,7 @@ use serde::{
 
 const PHASES: &[&str] = &[
     "both",
+    "debian",
     "cancel-stream",
     "conditional-race",
     "write-deadline",

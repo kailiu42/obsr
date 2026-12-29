@@ -205,7 +205,10 @@ async fn seed(api: &Api<'_>, project: &str, base: &str) -> Result<()> {
         Method::PUT,
         &policy,
         &policy,
-        Some(("application/json", r#"{"isolation_policy":"any"}"#)),
+        Some((
+            "application/json",
+            r#"{"isolation_policy":"kvm","worker_pool":"qa-kvm"}"#,
+        )),
     )
     .await?;
     Target {

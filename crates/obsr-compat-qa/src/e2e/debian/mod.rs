@@ -24,7 +24,8 @@ const ALIAS: &str = "Type: deb\n";
 pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("auth.token", &[]),
     ("osc.whois", &["auth.token"]),
-    ("debian.projects", &["osc.whois"]),
+    ("pod.preflight", &["osc.whois"]),
+    ("debian.projects", &["pod.preflight"]),
     ("debian.seed", &["debian.projects"]),
     ("debian.dsc", &["debian.seed"]),
     ("debian.build-v1", &["debian.dsc"]),
@@ -153,7 +154,7 @@ impl Run {
             fixtures.join("lock.tsv"),
             fixtures.join("seed-keyring.asc"),
         ];
-        for generation in ["sources", "v2"] {
+        for generation in ["sources", "v2", "legacy"] {
             for package in fs::read_dir(self.private.join(generation))? {
                 for file in fs::read_dir(package?.path())? {
                     inputs.push(file?.path());

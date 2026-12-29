@@ -1,4 +1,5 @@
-//! Podman sizing contracts observed through HTTP, build logs, and downloaded RPMs.
+//! Native KVM sizing contracts observed through resource grants, guest logs,
+//! worker backing disks and downloaded RPMs.
 
 mod b12;
 mod protocol;
@@ -8,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::sleep;
 
@@ -23,6 +24,13 @@ const CONTROL: &str = "obsr-sizing-control";
 const SHADOW_DISK: &str = "obsr-sizing-shadow-disk";
 const ANCHOR_PROJECT: &str = "obsr-e2e:sizing-tail";
 const ANCHOR: &str = "obsr-sizing-tail-base";
+const POOL: &str = "qa-sizing";
+const MIB: u64 = 1 << 20;
+// Configured 1024 MiB filesystem reserve minus the log, output entries and metadata.
+const FILESYSTEM_ALLOWANCE: u64 = (1024 - 16 - 16 - 2) * MIB;
+const WORKER_DISK_OVERHEAD: u64 = (4096 + 2048 + 1024) * MIB;
+const COLD_DISK: u64 = 640 * MIB;
+const WIDE_DISK: u64 = 1280 * MIB;
 pub(super) const PACKAGES: &[&str] = &[OOM, DISK, RACE, COMPILE, CONTROL, SHADOW_DISK];
 
 pub(super) const STEPS: &[(&str, &[&str])] = &[
@@ -54,47 +62,31 @@ pub(super) const LEGACY_STEPS: &[(&str, &[&str])] = &[
     ("sizing.protocol", &["base.ready"]),
 ];
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Charge {
     cpu_millis: u64,
     memory_bytes: u64,
     disk_bytes: u64,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Grant {
     charged: Charge,
     jobs: u32,
     cpu_limit_millis: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Attempt {
     job_id: i64,
     attempt: u32,
     grant: Option<Grant>,
     shadow_grant: Option<Grant>,
-    reasons: Option<Vec<String>>,
-    outcome: Option<String>,
-    failure_class: Option<String>,
-    evidence: Option<String>,
-    oom_kills: Option<u64>,
-    disk_peak: Option<u64>,
 }
 
 impl Attempt {
     fn grant(&self) -> Result<&Grant> {
         self.grant.as_ref().context("attempt has no actual grant")
-    }
-
-    fn has_retry_reason(&self, kind: &str) -> bool {
-        self.reasons.as_ref().is_some_and(|reasons| {
-            reasons.iter().any(|reason| {
-                reason.split_once(": ").is_some_and(|(class, decision)| {
-                    class == kind && decision.starts_with("retry ")
-                })
-            })
-        })
     }
 }
 
@@ -102,19 +94,10 @@ impl Attempt {
 struct History {
     current: Option<Attempt>,
     builds: Vec<Attempt>,
-    profile: Option<Profile>,
-}
-
-#[derive(Deserialize)]
-struct Profile {
-    sample_count: usize,
-    mem_floor: Option<u64>,
-    disk_bound: Option<f64>,
-    race_cap: Option<u32>,
 }
 
 struct Build {
-    attempts: Vec<Attempt>,
+    active: Attempt,
     log: String,
 }
 
@@ -141,19 +124,19 @@ pub(super) async fn step(run: &mut Run, id: &str) -> Result<()> {
                   </project>"#
             );
             put(run, &format!("/source/{PROJECT}/_meta"), meta, true).await?;
-            run.allow_containers(&[PROJECT]).await
+            run.require_kvm_pool(&[PROJECT], POOL).await
         }
         "sizing.b12" => b12::run(run).await,
         "sizing.b12-oracle" => replay_b12(run).await,
         "sizing.shadow" => shadow(run).await,
         "sizing.enforce" | "sizing.protocol-enforce" => control(run, &["mode", "enforce"]).await,
         "sizing.off" => control(run, &["mode", "off"]).await,
-        "sizing.oom" => recovery(run, OOM, "oom", "memory_strong").await,
-        "sizing.disk" => recovery(run, DISK, "disk", "disk_strong").await,
+        "sizing.oom" => guest_oom(run).await,
+        "sizing.disk" => disk(run).await,
         "sizing.race" => {
             let result = async {
                 prepare_race_anchor(run).await?;
-                recovery(run, RACE, "race", "suspected_race").await
+                parallel_race(run).await
             }
             .await;
             let cleanup = run.reset_projects(&[ANCHOR_PROJECT]).await;
@@ -211,8 +194,8 @@ async fn submit(run: &Run, package: &str, probe: &str) -> Result<()> {
     Ok(())
 }
 
-// Exploration is disabled on the queue's longest critical path. Keep a cold,
-// VM-only control queued without competing for the only Podman slot.
+// Exploration is disabled on the queue's longest critical path. Keep a cold
+// control queued in an unstaffed pool without competing for the native slot.
 async fn prepare_race_anchor(run: &mut Run) -> Result<()> {
     run.login_admin().await?;
     run.reset_projects(&[ANCHOR_PROJECT]).await?;
@@ -228,6 +211,8 @@ async fn prepare_race_anchor(run: &mut Run) -> Result<()> {
         true,
     )
     .await?;
+    run.require_kvm_pool(&[ANCHOR_PROJECT], "qa-sizing-tail")
+        .await?;
     let path = format!("/source/{ANCHOR_PROJECT}/{ANCHOR}");
     put(
         run,
@@ -365,40 +350,71 @@ async fn wait(
     let log_path = format!("{build}/_log?nostream=1");
     let result_path =
         format!("/build/{PROJECT}/_result?repository=standard&arch=x86_64&package={package}");
-    let mut signaled = None;
+    let mut observed: Option<Attempt> = None;
+    let mut disk = None;
     loop {
         ensure!(
             Instant::now() < deadline,
             "{package}/{label} did not reach {outcome}"
         );
         run.refresh().await?;
-        let History {
-            current,
-            mut builds,
-            ..
-        } = history(run, browser, package, label).await?;
-        if let Some(active) = current.as_ref().filter(|a| a.job_id > after)
-            && let Ok(log) = run.get(&log_path).await
-            && log.contains("sizing-probe:")
-        {
-            fs::write(
-                run.artifacts.join(format!(
-                    "{package}-{}-{}-live.log",
-                    active.job_id, active.attempt
-                )),
-                run.scrub(&log),
-            )?;
-            if matches!(package, DISK | SHADOW_DISK)
-                && log.contains("sizing-probe: disk ready")
-                && signaled != Some(active.attempt)
+        let History { current, builds } = history(run, browser, package, label).await?;
+        ensure!(
+            !builds
+                .iter()
+                .any(|build| build.job_id > after && build.attempt > 1),
+            "{package}/{label}: unexpected native retry"
+        );
+        if let Some(active) = current.as_ref().filter(|a| a.job_id > after) {
+            ensure!(
+                active.attempt == 1
+                    && observed
+                        .as_ref()
+                        .is_none_or(|prior| prior.job_id == active.job_id),
+                "{package}/{label}: the native attempt changed"
+            );
+            if let Ok(log) = run.get(&log_path).await
+                && log.contains("sizing-probe:")
             {
-                let stage = if active.attempt == 1 && label != "learned" {
-                    "first"
-                } else {
-                    "next"
-                };
-                control(run, &["disk-signal", stage]).await?;
-                signaled = Some(active.attempt);
+                fs::write(
+                    run.artifacts.join(format!(
+                        "{package}-{}-{}-live.log",
+                        active.job_id, active.attempt
+                    )),
+                    run.scrub(&log),
+                )?;
+                if matches!(package, DISK | SHADOW_DISK)
+                    && log.contains("sizing-probe: disk ready")
+                    && disk.is_none()
+                {
+                    let observation = scratch(run, &["observe"]).await?;
+                    let (file, charge) = observation
+                        .trim()
+                        .split_once('\n')
+                        .context("missing occupied disk accounting")?;
+                    let (path, len) = file
+                        .trim()
+                        .rsplit_once(' ')
+                        .context("invalid scratch observation")?;
+                    let grant = active.grant()?.charged.disk_bytes;
+                    ensure!(
+                        len.parse::<u64>()? == grant + FILESYSTEM_ALLOWANCE
+                            && charge.trim().parse::<u64>()? == grant + WORKER_DISK_OVERHEAD,
+                        "native disk length or occupied charge does not match the active grant"
+                    );
+                    fs::write(
+                        run.artifacts.join(format!("{package}-{label}-scratch.txt")),
+                        &observation,
+                    )?;
+                    disk = Some(path.to_owned());
+                }
+            }
+            if observed.is_none() {
+                fs::write(
+                    run.artifacts.join(format!("{package}-{label}-grant.json")),
+                    serde_json::to_vec_pretty(active)?,
+                )?;
+                observed = Some(active.clone());
             }
         }
         let result = run.get(&result_path).await?;
@@ -411,16 +427,8 @@ async fn wait(
             .find(|n| n.has_tag_name("status") && n.attribute("package") == Some(package))
             .and_then(|n| n.attribute("code"))
             .map(str::to_owned);
-        builds.retain(|a| a.job_id > after);
-        builds.sort_unstable_by_key(|a| (a.job_id, a.attempt));
-        if !builds.is_empty()
+        if let Some(active) = observed.as_ref()
             && current.is_none()
-            && !builds.last().is_some_and(|attempt| {
-                attempt
-                    .failure_class
-                    .as_deref()
-                    .is_some_and(|kind| attempt.has_retry_reason(kind))
-            })
             && matches!(
                 package_status.as_deref(),
                 Some("succeeded" | "failed" | "broken" | "unresolvable")
@@ -435,29 +443,40 @@ async fn wait(
                 package_status.as_deref() == Some(outcome),
                 "{package}/{label}: expected {outcome}, got {package_status:?}"
             );
-            let job = builds[0].job_id;
-            ensure!(
-                builds.iter().all(|a| a.job_id == job),
-                "{package}/{label}: unexpected parallel build"
-            );
-            ensure!(
-                builds.iter().zip(1..).all(|(a, n)| a.attempt == n),
-                "{package}/{label}: missing attempt telemetry"
-            );
-            ensure!(
-                builds.last().and_then(|a| a.outcome.as_deref()) == Some(outcome),
-                "{package}/{label}: history outcome disagrees with _result"
-            );
+            verify_limits(active.grant()?, probe(&log)?)?;
+            if matches!(package, DISK | SHADOW_DISK) {
+                let path = disk.context("missing live native scratch observation")?;
+                let occupied = scratch(run, &["released", &path]).await?;
+                ensure!(
+                    occupied.trim() == "0",
+                    "native worker disk charge remained occupied"
+                );
+                fs::write(
+                    run.artifacts
+                        .join(format!("{package}-{label}-scratch-released.txt")),
+                    format!("{path}\n{occupied}"),
+                )?;
+            }
             if outcome == "succeeded" {
                 verify_rpm(run, package, &build).await?;
             }
             return Ok(Build {
-                attempts: builds,
+                active: active.clone(),
                 log,
             });
         }
         sleep(run.poll).await;
     }
+}
+
+async fn scratch(run: &Run, args: &[&str]) -> Result<String> {
+    run.exec(
+        Command::new("bash")
+            .arg(run.root.join("e2e/sizing-protocol.sh"))
+            .arg("scratch")
+            .args(args),
+    )
+    .await
 }
 
 async fn verify_rpm(run: &Run, package: &str, build: &str) -> Result<()> {
@@ -514,25 +533,22 @@ async fn shadow(run: &mut Run) -> Result<()> {
         &browser,
         CONTROL,
         "shadow",
-        off.attempts[0].job_id,
+        off.active.job_id,
         "succeeded",
     )
     .await?;
+    let actual = off.active.grant()?;
     ensure!(
-        off.attempts.len() == 1 && shadow.attempts.len() == 1,
-        "unexpected control retry"
-    );
-    let actual = off.attempts[0].grant()?;
-    ensure!(
-        off.attempts[0].shadow_grant.is_none(),
+        off.active.shadow_grant.is_none(),
         "off returned a recommendation"
     );
     ensure!(
-        shadow.attempts[0].grant()? == actual,
+        shadow.active.grant()? == actual,
         "shadow changed the actual static grant"
     );
     ensure!(
-        shadow.attempts[0]
+        shadow
+            .active
             .shadow_grant
             .as_ref()
             .is_some_and(|g| g != actual),
@@ -545,7 +561,7 @@ async fn shadow(run: &mut Run) -> Result<()> {
     submit(run, SHADOW_DISK, "disk").await?;
     let fault = wait(run, &browser, SHADOW_DISK, "shadow-fault", 0, "failed").await?;
     ensure!(
-        fault.attempts.len() == 1 && fault.log.contains("No space left on device"),
+        fault.log.contains("No space left on device"),
         "shadow did not preserve the genuine ENOSPC failure"
     );
     browser.logout().await
@@ -556,58 +572,13 @@ async fn compile_error(run: &mut Run) -> Result<()> {
     submit(run, COMPILE, "compile").await?;
     let fault = wait(run, &browser, COMPILE, "compile", 0, "failed").await?;
     ensure!(
-        fault.attempts.len() == 1
-            && fault.attempts[0].failure_class.as_deref() == Some("other")
-            && fault.log.contains("SIZING_EXPECTED_COMPILER_ERROR"),
-        "ordinary compiler failure was retried or incorrectly attributed"
+        fault.log.contains("SIZING_EXPECTED_COMPILER_ERROR"),
+        "ordinary compiler failure was not observed in the native guest"
     );
     browser.logout().await
 }
 
-fn verify_retry(build: &Build, kind: &str) -> Result<()> {
-    let [first, retry] = build.attempts.as_slice() else {
-        bail!("expected one retry for {kind}, got {:?}", build.attempts);
-    };
-    ensure!(
-        first.outcome.as_deref() == Some("failed") && first.failure_class.as_deref() == Some(kind),
-        "expected {kind}: {first:?}"
-    );
-    ensure!(
-        first.has_retry_reason(kind),
-        "missing retry reason for {kind}: {first:?}"
-    );
-    let before = first.grant()?;
-    let after = retry.grant()?;
-    let changed = match kind {
-        "memory_strong" => {
-            first.oom_kills.is_some_and(|kills| kills > 0)
-                && after.charged.memory_bytes > before.charged.memory_bytes
-        }
-        "disk_strong" => {
-            first
-                .evidence
-                .as_deref()
-                .is_some_and(|e| e.contains("No space left on device"))
-                && first.disk_peak.is_some_and(|peak| {
-                    u128::from(peak) * 100 >= u128::from(before.charged.disk_bytes) * 90
-                })
-                && after.charged.disk_bytes > before.charged.disk_bytes
-        }
-        "suspected_race" => {
-            first
-                .evidence
-                .as_deref()
-                .is_some_and(|e| e.contains("File exists"))
-                && before.jobs > after.jobs
-                && after.jobs == 1
-        }
-        _ => false,
-    };
-    ensure!(
-        changed,
-        "retry did not use the expected resource adjustment: {first:?}, {retry:?}"
-    );
-    let actual = probe(&build.log)?;
+fn verify_limits(grant: &Grant, actual: &str) -> Result<()> {
     let mut fields = actual.split_ascii_whitespace();
     let jobs: u32 = fields.next().context("missing probed jobs")?.parse()?;
     let memory: u64 = fields
@@ -629,68 +600,114 @@ fn verify_retry(build: &Build, kind: &str) -> Result<()> {
         .parse()?;
     // Linux rounds memory.max down to a page boundary.
     ensure!(
-        jobs == after.jobs
+        jobs == grant.jobs
             && page.is_power_of_two()
-            && memory == after.charged.memory_bytes / page * page
+            && memory == grant.charged.memory_bytes / page * page
             && period != 0
-            && u128::from(quota) * 1_000 == u128::from(after.cpu_limit_millis) * u128::from(period),
-        "retry did not execute with the reported grant: {actual}"
+            && u128::from(quota) * 1_000 == u128::from(grant.cpu_limit_millis) * u128::from(period),
+        "native build did not execute with the reported grant: {actual}"
     );
     Ok(())
 }
 
-async fn profile(run: &Run, browser: &Browser, package: &str, samples: usize) -> Result<Profile> {
-    let deadline = Instant::now() + run.build_timeout;
-    loop {
-        if let Some(profile) = history(run, browser, package, "profile").await?.profile
-            && profile.sample_count >= samples
-        {
-            return Ok(profile);
-        }
+async fn guest_oom(run: &mut Run) -> Result<()> {
+    let browser = Browser::login(run).await?;
+    submit(run, OOM, "oom").await?;
+    let failed = wait(run, &browser, OOM, "guest-oom", 0, "failed").await?;
+    ensure!(
+        failed.active.grant()?.charged.memory_bytes < 448 * MIB
+            && failed
+                .log
+                .lines()
+                .any(|line| line == "sizing-probe: touching 448 MiB")
+            && !failed
+                .log
+                .lines()
+                .any(|line| line == "sizing-probe: touched 448 MiB"),
+        "the constrained guest did not fail while touching more memory than its grant"
+    );
+    scratch(run, &["default", "large-memory"]).await?;
+    let result = async {
+        rebuild(run, OOM).await?;
+        let larger = wait(
+            run,
+            &browser,
+            OOM,
+            "larger-memory",
+            failed.active.job_id,
+            "succeeded",
+        )
+        .await?;
         ensure!(
-            Instant::now() < deadline,
-            "{package}: profile did not fold {samples} samples"
+            larger.active.grant()?.charged.memory_bytes >= 768 * MIB
+                && larger
+                    .log
+                    .lines()
+                    .any(|line| line == "sizing-probe: touched 448 MiB"),
+            "the larger memory grant did not complete the same allocation"
         );
-        sleep(run.poll).await;
+        Ok(())
     }
+    .await;
+    let restore = scratch(run, &["default", "small-memory"]).await;
+    result.and(restore.map(|_| ()))?;
+    browser.logout().await
 }
 
-async fn recovery(run: &mut Run, package: &str, probe: &str, kind: &str) -> Result<()> {
+async fn disk(run: &mut Run) -> Result<()> {
     let browser = Browser::login(run).await?;
-    submit(run, package, probe).await?;
-    let first = wait(run, &browser, package, "cold", 0, "succeeded").await?;
-    verify_retry(&first, kind)?;
-    let mut last = first.attempts[0].job_id;
-    let mut learned = profile(run, &browser, package, 2).await?;
-    if package == RACE {
-        ensure!(learned.race_cap.is_none(), "one pair must not set race_cap");
-        // Recompute the critical path from the folded duration rather than
-        // retaining the cold estimate cached by the scheduler before the build.
-        control(run, &["refresh-scheduler"]).await?;
-        rebuild(run, package).await?;
-        let confirmation = wait(run, &browser, package, "confirm", last, "succeeded").await?;
-        verify_retry(&confirmation, kind)?;
-        last = confirmation.attempts[0].job_id;
-        learned = profile(run, &browser, package, 4).await?;
-    }
-    rebuild(run, package).await?;
-    let next = wait(run, &browser, package, "learned", last, "succeeded").await?;
-    ensure!(next.attempts.len() == 1, "learned job required a retry");
-    let original = first.attempts[0].grant()?;
-    let applied = next.attempts[0].grant()?;
-    let used = match package {
-        OOM => learned.mem_floor.is_some_and(|floor| {
-            floor > original.charged.memory_bytes && applied.charged.memory_bytes >= floor
-        }),
-        DISK => learned.disk_bound.is_some_and(|bound| {
-            bound > original.charged.disk_bytes as f64 && applied.charged.disk_bytes as f64 >= bound
-        }),
-        RACE => learned.race_cap == Some(1) && applied.jobs == 1,
-        _ => false,
-    };
+    submit(run, DISK, "disk").await?;
+    let cold = wait(run, &browser, DISK, "cold", 0, "failed").await?;
     ensure!(
-        used,
-        "{package}: new job did not apply its learned resource bound"
+        cold.active.grant()?.charged.disk_bytes == COLD_DISK
+            && cold.log.contains("No space left on device"),
+        "the small native disk grant did not produce genuine ENOSPC"
     );
+    scratch(run, &["default", "wide"]).await?;
+    let result = async {
+        rebuild(run, DISK).await?;
+        let wide = wait(run, &browser, DISK, "wide", cold.active.job_id, "succeeded").await?;
+        ensure!(
+            wide.active.grant()?.charged.disk_bytes == WIDE_DISK
+                && wide.log.contains("sizing-probe: allocated "),
+            "same RPM did not allocate its payload on the larger native grant"
+        );
+        Ok(())
+    }
+    .await;
+    let restore = scratch(run, &["default", "cold"]).await;
+    result.and(restore.map(|_| ()))?;
+    browser.logout().await
+}
+
+async fn parallel_race(run: &mut Run) -> Result<()> {
+    let browser = Browser::login(run).await?;
+    submit(run, RACE, "race").await?;
+    let failed = wait(run, &browser, RACE, "parallel", 0, "failed").await?;
+    ensure!(
+        failed.active.grant()?.jobs > 1 && failed.log.contains("File exists"),
+        "the native RPM did not exercise concurrent recipe jobs"
+    );
+    scratch(run, &["default", "serial"]).await?;
+    let result = async {
+        rebuild(run, RACE).await?;
+        let serial = wait(
+            run,
+            &browser,
+            RACE,
+            "serial",
+            failed.active.job_id,
+            "succeeded",
+        )
+        .await?;
+        ensure!(
+            serial.active.grant()?.jobs == 1 && !serial.log.contains("File exists"),
+            "the single-job grant did not avoid the same recipe race"
+        );
+        Ok(())
+    }
+    .await;
+    let restore = scratch(run, &["default", "parallel"]).await;
+    result.and(restore.map(|_| ()))?;
     browser.logout().await
 }

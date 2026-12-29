@@ -14,6 +14,11 @@ case ${1:-} in
     run) ;;
     *) printf 'Usage: %s run\n' "$0" >&2; exit 2 ;;
 esac
+[[ ${OBSR_E2E_KVM_BOOT_RPM:-} == /* && -s $OBSR_E2E_KVM_BOOT_RPM &&
+   ${OBSR_E2E_KVM_BOOT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] || {
+    printf '%s\n' 'Native sizing requires OBSR_E2E_KVM_BOOT_RPM and OBSR_E2E_KVM_BOOT_SHA256.' >&2
+    exit 1
+}
 cd -- "$repo"
 export PATH="$work/bin:$PATH"
 export OBSR_E2E_SIZING=1

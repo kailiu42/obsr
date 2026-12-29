@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write as _;
+use std::net::SocketAddr;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -13,11 +14,13 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
+use axum::serve::Listener;
 use roxmltree::Document;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 const SECRET: &str = "mock-client-secret";
 const TOKEN: &str = "mock-access-token";
@@ -29,6 +32,7 @@ const SEED_PROJECT: &str = "quickstart-test:repo";
 const SEED_DOWNLOAD_URL: &str = "https://download.example.test/packages";
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const SPEC: &str = include_str!("../e2e/fixtures/hello/obsr-e2e-hello.spec");
+const POLICY_PATH: &str = "/ui-api/v1/projects/obsr-e2e:hello/resource-policy";
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -36,6 +40,7 @@ enum Mode {
     FailUpload,
     StaleSourceSpec,
     Unresolvable,
+    WrongWorkerPool,
     MissingRpmAfterRedirect,
     SeedArchive,
     SeedFallback,
@@ -44,6 +49,9 @@ enum Mode {
 #[derive(Clone)]
 struct Server {
     origin: String,
+    secure_origin: String,
+    ca: String,
+    bff_port: u16,
     mode: Mode,
     build_polls: Arc<AtomicUsize>,
     smoke_requests: Arc<AtomicUsize>,
@@ -51,10 +59,14 @@ struct Server {
     downloads: Arc<AtomicUsize>,
     corrupt_download: Arc<AtomicBool>,
     seed_requests: Arc<Mutex<Vec<(Method, String)>>>,
+    worker_policy: Arc<Mutex<Option<Value>>>,
 }
 
 async fn respond(State(server): State<Server>, request: Request) -> Response {
     let path = request.uri().path();
+    if path.starts_with("/ui-api/") || path.starts_with("/realms/") {
+        return respond_bff(&server, request).await;
+    }
     let authorization = request.headers().get(header::AUTHORIZATION);
     if matches!(server.mode, Mode::MissingRpmAfterRedirect) && path == MISSING_RPM_PATH {
         assert!(authorization.is_none());
@@ -333,10 +345,146 @@ async fn token(body: String) -> Response {
         .into_response()
 }
 
+async fn respond_bff(server: &Server, request: Request) -> Response {
+    let path = request.uri().path();
+    let cookie = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok());
+    let csrf = request
+        .headers()
+        .get("x-csrf-token")
+        .is_some_and(|value| value == "mock-csrf");
+    let redirect = |location, cookie| {
+        (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, location), (header::SET_COOKIE, cookie)],
+        )
+            .into_response()
+    };
+    let port = server.bff_port;
+    match (request.method(), path, cookie) {
+        (&Method::GET, "/ui-api/v1/auth/login", None) => redirect(
+            format!("https://id.localhost:{port}/realms/obsr/protocol/openid-connect/auth"),
+            "__Host-obsr_login=login".to_owned(),
+        ),
+        (&Method::GET, "/realms/obsr/protocol/openid-connect/auth", None) => (
+            [(header::SET_COOKIE, "keycloak=challenge")],
+            r#"<form id="kc-form-login" action="/realms/obsr/login-actions/authenticate">"#,
+        )
+            .into_response(),
+        (&Method::POST, "/realms/obsr/login-actions/authenticate", Some("keycloak=challenge")) => {
+            let body = axum::body::to_bytes(request.into_body(), 4096).await;
+            assert_eq!(
+                body.expect("mock login form"),
+                &b"username=admin&password=deadbeef"[..]
+            );
+            redirect(
+                format!("https://build.localhost:{port}/ui-api/v1/auth/callback"),
+                "keycloak=accepted".to_owned(),
+            )
+        }
+        (&Method::GET, "/ui-api/v1/auth/callback", Some("__Host-obsr_login=login")) => {
+            redirect("/".to_owned(), "__Host-obsr_session=session".to_owned())
+        }
+        (&Method::GET, "/ui-api/v1/session", Some("__Host-obsr_session=session")) => {
+            axum::Json(json!({"user": {"login": "admin"}, "csrf_token": "mock-csrf"}))
+                .into_response()
+        }
+        (&Method::GET, POLICY_PATH, Some("__Host-obsr_session=session")) => {
+            let policy = server.worker_policy.lock().expect("mock policy");
+            let effective = if matches!(server.mode, Mode::WrongWorkerPool) {
+                json!({"isolation_policy": "kvm", "worker_pool": "wrong-pool"})
+            } else {
+                json!(&*policy)
+            };
+            (
+                [(header::ETAG, "\"mock-policy\"")],
+                axum::Json(json!({"policy": &*policy, "effective": effective})),
+            )
+                .into_response()
+        }
+        (&Method::PUT, POLICY_PATH, Some("__Host-obsr_session=session")) if csrf => {
+            assert_eq!(
+                request.headers().get(header::IF_MATCH).expect("validator"),
+                "\"mock-policy\""
+            );
+            let bytes = axum::body::to_bytes(request.into_body(), 4096)
+                .await
+                .expect("mock policy body");
+            let policy: Value = serde_json::from_slice(&bytes).expect("mock policy JSON");
+            assert_eq!(
+                policy,
+                json!({"isolation_policy": "kvm", "worker_pool": "qa-kvm"})
+            );
+            *server.worker_policy.lock().expect("mock policy") = Some(policy.clone());
+            // Deliberately return the requested policy even in WrongWorkerPool:
+            // only an independent GET can distinguish that failure.
+            axum::Json(json!({"policy": policy, "effective": policy})).into_response()
+        }
+        (&Method::POST, "/ui-api/v1/auth/logout", Some("__Host-obsr_session=session")) if csrf => {
+            StatusCode::OK.into_response()
+        }
+        _ => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+struct Tls {
+    tcp: TcpListener,
+    acceptor: TlsAcceptor,
+}
+
+impl Listener for Tls {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (tcp, addr) = Listener::accept(&mut self.tcp).await;
+            if let Ok(Ok(tls)) = tokio::time::timeout(CLI_TIMEOUT, self.acceptor.accept(tcp)).await
+            {
+                return (tls, addr);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.tcp.local_addr()
+    }
+}
+
 async fn server(mode: Mode) -> Result<Server> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let address = tcp.local_addr()?;
+    let mut ca = rcgen::CertificateParams::default();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate()?;
+    let ca_cert = ca.self_signed(&ca_key)?;
+    let key = rcgen::KeyPair::generate()?;
+    let cert = rcgen::CertificateParams::new(vec![
+        "127.0.0.1".to_owned(),
+        "build.localhost".to_owned(),
+        "id.localhost".to_owned(),
+    ])?
+    .signed_by(&key, &rcgen::Issuer::new(ca, ca_key))?;
+    #[expect(
+        deprecated,
+        reason = "loopback fixture uses the workspace TLS provider"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ServerConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )?;
     let state = Server {
         origin: format!("http://{}", listener.local_addr()?),
+        secure_origin: format!("https://{address}"),
+        ca: ca_cert.pem(),
+        bff_port: address.port(),
         mode,
         build_polls: Arc::new(AtomicUsize::new(0)),
         smoke_requests: Arc::new(AtomicUsize::new(0)),
@@ -344,15 +492,28 @@ async fn server(mode: Mode) -> Result<Server> {
         downloads: Arc::new(AtomicUsize::new(0)),
         corrupt_download: Arc::new(AtomicBool::new(false)),
         seed_requests: Arc::new(Mutex::new(Vec::new())),
+        worker_policy: Arc::new(Mutex::new(None)),
     };
     let app = Router::new()
         .route("/token", post(token))
         .route("/{*path}", any(respond))
         .with_state(state.clone());
+    let plain_app = app.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app)
+        axum::serve(listener, plain_app)
             .await
             .expect("mock server failed")
+    });
+    tokio::spawn(async move {
+        axum::serve(
+            Tls {
+                tcp,
+                acceptor: TlsAcceptor::from(Arc::new(config)),
+            },
+            app,
+        )
+        .await
+        .expect("mock TLS server failed")
     });
     Ok(state)
 }
@@ -390,12 +551,18 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let temp = tempfile::tempdir()?;
-        let root = temp.path().join("root");
+        let root = temp.path().join("crates/obsr-compat-qa");
         let bin = temp.path().join("bin");
         let cache = temp.path().join("cache");
         fs::create_dir_all(&root)?;
         fs::create_dir_all(&bin)?;
         fs::create_dir_all(&cache)?;
+        let credentials = temp.path().join("deploy/kind/.state");
+        fs::create_dir_all(&credentials)?;
+        fs::write(
+            credentials.join("credentials.env"),
+            "OBSR_ADMIN_PASSWORD=deadbeef\n",
+        )?;
         let source = Path::new(env!("CARGO_MANIFEST_DIR"));
         for entry in fs::read_dir(source)? {
             let entry = entry?;
@@ -412,10 +579,6 @@ case "$1" in
   admin-login)
     [ "$#" -eq 2 ] || exit 1
     printf '%s\n' mock-admin-token
-    ;;
-  allow-containers)
-    [ "$#" -eq 3 ] && [ "$3" = 'obsr-e2e:hello' ] || exit 1
-    : > "$MOCK_CONTAINER_POLICY"
     ;;
   *) exit 1 ;;
 esac
@@ -446,7 +609,6 @@ esac
 case " $* " in
   *" whois "*) echo obsr-e2e; echo "${OSC_OIDC_CLIENT_SECRET:-} mock-access-token" >&2; [ "${MOCK_FAIL_WHOIS:-0}" != 1 ] ;;
   *" co "*|*" checkout "*)
-    [ -f "$MOCK_CONTAINER_POLICY" ] || exit 1
     mkdir -p 'obsr-e2e:hello/obsr-e2e-hello'
     ;;
   *" status "*)
@@ -582,10 +744,8 @@ esac
             self.bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let container_policy = self.root.join("container-policy");
-        if container_policy.exists() {
-            fs::remove_file(&container_policy)?;
-        }
+        let ca = self.root.join("mock-ca.pem");
+        fs::write(&ca, &server.ca)?;
         let output = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
             .args(["--root"])
             .arg(&self.root)
@@ -595,7 +755,7 @@ esac
                 "e2e",
                 "run",
                 "--api",
-                &server.origin,
+                &server.secure_origin,
                 "--download-url",
                 &server.origin,
                 "--token-url",
@@ -603,6 +763,8 @@ esac
                 "--secret-file",
             ])
             .arg(&self.secret)
+            .arg("--ca")
+            .arg(ca)
             .arg("--pending")
             .arg(&self.pending)
             .args(["--engine", "docker", "--osc"])
@@ -613,8 +775,8 @@ esac
             .env("PATH", path)
             .env("MOCK_FAIL_WHOIS", if fail_whois { "1" } else { "0" })
             .env("MOCK_BAD_SIGNATURE", self.root.join("bad-signature"))
-            .env("MOCK_API", &server.origin)
-            .env("MOCK_CONTAINER_POLICY", container_policy)
+            .env("MOCK_API", &server.secure_origin)
+            .env("OBSR_E2E_KVM_POOL", "qa-kvm")
             .env("OBSR_E2E_BASE_REPOSITORY", format!("{}/", server.origin))
             .env_remove("OSC_ACCESS_TOKEN")
             .env_remove("OSC_OIDC_CLIENT_SECRET")
@@ -690,7 +852,8 @@ fn pod_worker_rejects_api_outside_the_managed_cluster() -> Result<()> {
     fs::write(
         work.path().join("deploy.env"),
         "API_URL=https://api.qa-pod-worker.localhost:8443\n\
-         BUILD_NAMESPACE=obsr-build-jobs\nPOD_WORKER_DEPLOYMENT=obsr-pod-worker\nDISK_OVERHEAD_MIB=512\n",
+         BUILD_NAMESPACE=obsr-scratch-builds\nPOD_WORKER_DEPLOYMENT=obsr-pod-worker\n\
+         POD_WORKER_POOL=qa-pod-worker\nDISK_OVERHEAD_MIB=512\n",
     )?;
     let url = "https://outside.example.test";
     let output = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
@@ -733,6 +896,10 @@ async fn all_steps_pass_and_artifacts_are_redacted() -> Result<()> {
     assert_eq!(status(&report, "build.readonly"), "pass");
     assert_eq!(status(&report, "build.log"), "pass");
     assert_eq!(status(&report, "compat.smoke-replay"), "pass");
+    assert_eq!(
+        fs::read_to_string(fixture.report.join("hello.project.worker-policy.tsv"))?,
+        "obsr-e2e:hello\tkvm\tqa-kvm\n"
+    );
     assert!(
         server.smoke_requests.load(Ordering::SeqCst) > 0,
         "smoke replay did not request /about"
@@ -743,6 +910,21 @@ async fn all_steps_pass_and_artifacts_are_redacted() -> Result<()> {
     );
     assert_eq!(server.readonly_log_requests.load(Ordering::SeqCst), 1);
     assert_redacted(&fixture.report)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_effective_worker_pool_fails_before_checkout() -> Result<()> {
+    let server = server(Mode::WrongWorkerPool).await?;
+    let fixture = Fixture::new()?;
+    assert_exit(&fixture.run(&server, false)?, 1);
+    let report = fixture.report()?;
+    assert_eq!(status(&report, "hello.project"), "fail");
+    assert_eq!(status(&report, "osc.checkout-commit"), "skipped");
+    let detail = step(&report, "hello.project")["detail"]
+        .as_str()
+        .context("hello.project detail")?;
+    assert!(detail.contains("wrong-pool"), "{detail}");
     Ok(())
 }
 
