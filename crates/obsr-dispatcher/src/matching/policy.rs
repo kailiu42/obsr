@@ -1,17 +1,147 @@
 use std::collections::BTreeMap;
 
+use obsr_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use obsr_db::build::{
     jobs::{CheckFormat, FrozenCheck, WaitingJob, WaitingYoctoJob},
     scheduling::WaitDiagnostic,
     workers::WorkerHello,
 };
 use obsr_model::types::{
-    Arch, EffectivePolicy, ExecutionClass, ResourceVector, SizingMode, WaitReason,
+    Arch, EffectivePolicy, ExecutionClass, IsolationPolicy, ResourceVector, SizingMode, WaitReason,
 };
-use obsr_proto::YOCTO_CAPABILITY;
+use obsr_model::xml::BuildInfo;
 use obsr_proto::recipe_check::{RecipeCheckFormat, supports_ordinary, supports_yocto};
+use obsr_proto::{PROJECT_BOOT_PROTOCOL_REVISION, YOCTO_CAPABILITY};
 
-use crate::{Gateway, lease};
+use crate::{Gateway, capability, inputs, lease};
+
+const NATIVE_KVM_FORMATS: [(RepositoryFormat, &str); 4] = [
+    (RepositoryFormat::Rpm, "native-kvm-rpm-v1"),
+    (RepositoryFormat::Debian, "native-kvm-deb-v1"),
+    (RepositoryFormat::Arch, "native-kvm-arch-v1"),
+    (RepositoryFormat::Apk, "native-kvm-apk-v1"),
+];
+
+fn advertises_native_kvm(worker: &WorkerHello) -> bool {
+    NATIVE_KVM_FORMATS
+        .iter()
+        .any(|(_, cap)| worker.capabilities.contains(*cap))
+}
+
+fn supports_native_kvm(format: RepositoryFormat, target: &Arch, worker: &WorkerHello) -> bool {
+    worker.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION
+        && worker.execution_class == Some(ExecutionClass::Kvm)
+        && worker.host_arch == *target
+        && worker.build_arches.contains(target)
+        && (target.as_str() == "x86_64"
+            || (format == RepositoryFormat::Rpm && target.as_str() == "aarch64"))
+        && NATIVE_KVM_FORMATS
+            .iter()
+            .any(|(f, cap)| *f == format && worker.capabilities.contains(*cap))
+}
+
+/// The pricing view exposes only the recipe, not the frozen repository
+/// config or VM-install inputs. The offer checks those before delivery.
+pub(crate) fn supports_package_candidate(
+    recipe: Option<&str>,
+    target: &Arch,
+    policy: &EffectivePolicy,
+    worker: &WorkerHello,
+) -> bool {
+    if execution_class(worker) != ExecutionClass::Kvm {
+        return true;
+    }
+    let strict = policy.isolation_policy == IsolationPolicy::Kvm || advertises_native_kvm(worker);
+    let Some(recipe) = recipe else {
+        return true;
+    };
+    let format = NATIVE_KVM_FORMATS
+        .iter()
+        .map(|(format, _)| *format)
+        .find(|format| format.recipe() == recipe);
+    match format {
+        Some(format) if strict || format != RepositoryFormat::Rpm => {
+            supports_native_kvm(format, target, worker)
+        }
+        _ => !strict,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteError {
+    Unsupported,
+    UnfrozenBootstrap,
+}
+
+/// Frozen routing evidence shared by offer, resume, and wait diagnostics.
+pub(crate) struct PackageRoute {
+    format: Option<RepositoryFormat>,
+    recipe_matches: bool,
+    declares_bootstrap: bool,
+    pinned_bootstrap: bool,
+}
+
+impl PackageRoute {
+    pub(crate) fn from_info(info: &BuildInfo, target: &Arch) -> Self {
+        let evidence = capability::build_arch(info)
+            .ok()
+            .filter(|arch| *arch == target)
+            .and_then(|arch| inputs::bootstrap_evidence(info, arch).ok());
+        let format = evidence.map(|(format, _, _)| format);
+        let recipe = info
+            .file
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or(info.specfile.as_deref())
+            .and_then(|name| RecipeType::from_recipe_name(name.as_bytes()));
+        let recipe_matches = matches!(
+            (format, recipe),
+            (Some(RepositoryFormat::Rpm), Some(RecipeType::Spec))
+                | (Some(RepositoryFormat::Debian), Some(RecipeType::Dsc))
+                | (Some(RepositoryFormat::Arch), Some(RecipeType::Arch))
+                | (Some(RepositoryFormat::Apk), Some(RecipeType::Apk))
+        );
+        Self {
+            format,
+            recipe_matches,
+            declares_bootstrap: evidence.is_some_and(|(_, declared, _)| declared),
+            pinned_bootstrap: evidence.is_some_and(|(_, _, pinned)| pinned),
+        }
+    }
+
+    pub(crate) fn needs_native_grant(&self) -> bool {
+        self.format != Some(RepositoryFormat::Rpm) || self.declares_bootstrap
+    }
+
+    /// Returns whether this assignment needs native bootstrap input handling.
+    pub(crate) fn native_boot(
+        &self,
+        target: &Arch,
+        requires_kvm: bool,
+        worker: &WorkerHello,
+    ) -> Result<bool, RouteError> {
+        if execution_class(worker) != ExecutionClass::Kvm {
+            return if requires_kvm {
+                Err(RouteError::Unsupported)
+            } else if self.declares_bootstrap && !self.pinned_bootstrap {
+                Err(RouteError::UnfrozenBootstrap)
+            } else {
+                Ok(false)
+            };
+        }
+        let format = self.format.ok_or(RouteError::Unsupported)?;
+        if !self.needs_native_grant() && !requires_kvm && !advertises_native_kvm(worker) {
+            return Ok(false);
+        }
+        if !self.recipe_matches || !supports_native_kvm(format, target, worker) {
+            return Err(RouteError::Unsupported);
+        }
+        if !self.pinned_bootstrap {
+            return Err(RouteError::UnfrozenBootstrap);
+        }
+        Ok(true)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum JobLane {
@@ -107,6 +237,7 @@ pub(crate) fn has_retry_capacity(worker: &WorkerHello, floor: ResourceVector) ->
 
 pub(crate) fn wait_reason(
     job: &WaitingJob,
+    route: Option<&PackageRoute>,
     workers: &[WorkerHello],
     g: &Gateway,
 ) -> Option<WaitDiagnostic> {
@@ -117,7 +248,20 @@ pub(crate) fn wait_reason(
         false,
         &job.active_badhosts,
         workers,
-        retry_capacity(g, &job.policy, job.resource_floor),
+        (
+            |worker: &WorkerHello| {
+                route.is_none_or(|route| {
+                    route
+                        .native_boot(
+                            &job.arch,
+                            job.policy.isolation_policy == IsolationPolicy::Kvm,
+                            worker,
+                        )
+                        .is_ok()
+                })
+            },
+            retry_capacity(g, &job.policy, job.resource_floor),
+        ),
     )
 }
 
@@ -134,7 +278,10 @@ pub(crate) fn yocto_wait_reason(
         job.domain_full,
         &job.active_badhosts,
         workers,
-        retry_capacity(g, &job.policy, job.resource_floor),
+        (
+            |_: &WorkerHello| true,
+            retry_capacity(g, &job.policy, job.resource_floor),
+        ),
     )
 }
 
@@ -165,7 +312,7 @@ pub(super) fn classify_wait(
     domain_full: bool,
     active_badhosts: &BTreeMap<String, i64>,
     workers: &[WorkerHello],
-    fits: impl Fn(&WorkerHello) -> bool,
+    supports_and_fits: (impl Fn(&WorkerHello) -> bool, impl Fn(&WorkerHello) -> bool),
 ) -> Option<WaitDiagnostic> {
     let mut arch = false;
     let mut isolation = false;
@@ -179,12 +326,15 @@ pub(super) fn classify_wait(
     {
         arch = true;
         let (i, p, c) = checks(policy, worker);
-        let c = c && lane.supports(worker) && supports_check(check, worker);
+        let c = c
+            && lane.supports(worker)
+            && supports_check(check, worker)
+            && supports_and_fits.0(worker);
         if i && p && c {
             if domain_full {
                 return Some(WaitReason::Capacity.into());
             }
-            if fits(worker) {
+            if supports_and_fits.1(worker) {
                 let generation = active_badhosts.get(&worker.worker_id)?;
                 excluded.insert(worker.worker_id.clone(), *generation);
             } else {

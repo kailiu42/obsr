@@ -4,7 +4,7 @@ use std::{fmt::Write as _, io, num::NonZeroU32};
 use crate::{
     buildinfo,
     core::{flags, score::dispatch_score},
-    meta::JobMeta,
+    meta::{JobMeta, REBUILD_OBJECT_PREFIX},
     sources::{Prepared, PreparedPackage, recipe_format},
 };
 use anyhow::{Context, Result, anyhow};
@@ -103,7 +103,7 @@ impl QueuedConfig {
             nouseforbuild: info.nouseforbuild,
             paths: &info.paths,
             // The full ordered records include install flags, binary identity
-            // and any RPM SHA-256 pin in the annotation.
+            // and private object digest annotations.
             dependencies: &info.build_dependencies,
             sign,
         };
@@ -217,6 +217,15 @@ impl Writer<'_> {
             // Keep the target project attribute for binaries/results. The
             // project element names the owner of the pinned source tree.
             info.legacy_project = Some(package.origin_project.clone());
+        }
+        for dep in &mut info.build_dependencies {
+            if dep
+                .annotation
+                .as_deref()
+                .is_some_and(|annotation| annotation.starts_with(REBUILD_OBJECT_PREFIX))
+            {
+                dep.annotation = None;
+            }
         }
         let buildinfo = xml::to_string(info)?;
         info.config = None;

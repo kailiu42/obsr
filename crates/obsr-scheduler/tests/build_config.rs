@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, HDR, OLD_SOURCE, REPO, binary};
-use obsr_buildrecipe::prjconf;
+use obsr_buildrecipe::prjconf::{self, RepositoryFormat};
 use obsr_db::{
     build::{
         SchedulerEpoch,
@@ -28,6 +28,7 @@ use obsr_model::{
     types::{Arch, JobId, MultibuildName, PackageCode},
     xml::{self, BuildInfo},
 };
+use obsr_storage_client::buildinfo::proto::{GetBuildInfoRequest, get_build_info_request::Subject};
 
 const REQUESTED: &str = "Factory:Branch";
 const BASE_OBJECT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -419,6 +420,217 @@ async fn select_scheduler_arch(fixture: &mut Fixture, arch: Arch) -> Result<()> 
     fixture.states.clear();
     // The fixture's solver snapshots are keyed by project, not architecture.
     fixture.update_solv("Branch", []).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_rpm_boot_inputs_freeze_the_inherited_native_object() -> Result<()> {
+    for (format, recipe, arch, foreign, filename) in [
+        (
+            RepositoryFormat::Debian,
+            "app.dsc: \"Format: 3.0 (quilt)\\nSource: app\\nVersion: 1-1\\n\"",
+            "amd64",
+            "all",
+            "kernel-obs-build_1-2_amd64.deb",
+        ),
+        (
+            RepositoryFormat::Arch,
+            "PKGBUILD: \"pkgname=app\\npkgver=1\\npkgrel=1\\narch=('any')\\n\"",
+            "x86_64",
+            "any",
+            "kernel-obs-build-1-2-x86_64.pkg.tar.zst",
+        ),
+        (
+            RepositoryFormat::Apk,
+            "APKBUILD: \"pkgname=app\\npkgver=1\\npkgrel=0\\narch=all\\n\"",
+            "x86_64",
+            "noarch",
+            "kernel-obs-build-1-r2.apk",
+        ),
+    ] {
+        let pending_recipe = recipe.replace("app", "pending");
+        let mut fixture = Fixture::start_inline(&format!(
+            r#"
+projects:
+  Boot:
+    config: |
+      Type: {}
+      Repotype: {}
+      VMinstall: kernel-obs-build
+  Shadow: {{}}
+  Boot:Consumer:
+    paths: [Boot, Shadow]
+    packages:
+      app:
+        files:
+          {recipe}
+      pending:
+        files:
+          {pending_recipe}
+"#,
+            format.recipe(),
+            format.repository()
+        ))
+        .await?;
+        if matches!(format, RepositoryFormat::Arch | RepositoryFormat::Apk) {
+            let mut tx = fixture.pool().begin().await?;
+            PgSigningKeys
+                .create_or_replace(
+                    &mut tx,
+                    Some(fixture.target("Boot").project_id),
+                    &NewSigningKey {
+                        fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567",
+                        algorithm: "RSA",
+                        key_size: 4096,
+                        user_id: "Build Service",
+                        public_key: "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfixture\n-----END PGP PUBLIC KEY BLOCK-----",
+                        ssl_certificate: None,
+                        expires_at: None,
+                    },
+                    &WrappedSecret::new("test".into(), vec![1]),
+                )
+                .await?;
+            tx.commit().await?;
+        }
+        let kernel = |arch: &str| {
+            let mut kernel = binary("kernel-obs-build", "bootstrap-source", HDR);
+            kernel.arch = arch.to_owned();
+            if format == RepositoryFormat::Apk {
+                kernel.release = Some("r2".to_owned());
+            }
+            kernel
+        };
+        let project = "Boot:Consumer";
+        let app: MultibuildName = "app".parse()?;
+        fixture
+            .update_selection(
+                "Boot",
+                [(kernel(foreign), Some(BASE_OBJECT.parse()?))],
+                format,
+            )
+            .await?;
+        let checked = fixture.check(project).await?;
+        assert_eq!(
+            checked.state.packstatus.packages[&app].code,
+            PackageCode::Unresolvable,
+            "{format:?}: an architecture-independent binary is not a boot image"
+        );
+        fixture
+            .update_selection(
+                "Boot",
+                [(kernel(arch), Some(KERNEL_OBJECT.parse()?))],
+                format,
+            )
+            .await?;
+        fixture
+            .update_selection(
+                "Shadow",
+                [(kernel(arch), Some(OTHER_OBJECT.parse()?))],
+                format,
+            )
+            .await?;
+        let checked = fixture.check(project).await?;
+        assert_eq!(checked.created, 2, "{format:?}: {:?}", checked.state);
+        let public = fixture
+            .checker
+            .buildinfo(GetBuildInfoRequest {
+                project: project.to_owned(),
+                repository: REPO.to_owned(),
+                arch: ARCH.to_owned(),
+                subject: Some(Subject::Package("app".to_owned())),
+                ..Default::default()
+            })
+            .await?;
+        assert!(public.error.is_none(), "{format:?}: {:?}", public.error);
+        assert!(public.build_dependencies.iter().any(|dep| {
+            dep.name.as_deref() == Some("kernel-obs-build")
+                && dep.vminstall == Some(true)
+                && dep.annotation.is_none()
+        }));
+        let assigned = fixture
+            .claim_assignment(project, "app")
+            .await?
+            .context("claim old boot snapshot")?;
+        let job: BuildInfo = xml::from_str(&assigned.buildinfo)?;
+        let boot = job
+            .build_dependencies
+            .iter()
+            .find(|dep| dep.name.as_deref() == Some("kernel-obs-build"))
+            .context("frozen kernel-obs-build")?;
+        assert_eq!(boot.vminstall, Some(true));
+        assert_eq!(boot.notmeta, Some(true));
+        assert_eq!(boot.project.as_ref().map(|p| p.as_str()), Some("Boot"));
+        assert_eq!(
+            boot.package.as_ref().map(|p| p.as_str()),
+            Some("bootstrap-source")
+        );
+        assert_eq!(boot.arch.as_ref().map(Arch::as_str), Some(arch));
+        assert_eq!(boot.binary.as_ref().map(|f| f.as_str()), Some(filename));
+        assert_eq!(
+            boot.annotation
+                .as_deref()
+                .and_then(|pin| pin.strip_prefix("obsr-bootstrap-sha256:")),
+            Some(KERNEL_OBJECT)
+        );
+        fixture
+            .update_selection("Boot", [(kernel(arch), Some(BASE_OBJECT.parse()?))], format)
+            .await?;
+        assert_eq!(fixture.check(project).await?.created, 1);
+        let new = fixture
+            .claim_assignment(project, "pending")
+            .await?
+            .context("claim new boot snapshot")?;
+        let new: BuildInfo = xml::from_str(&new.buildinfo)?;
+        let pin = format!("obsr-bootstrap-sha256:{BASE_OBJECT}");
+        assert!(new.build_dependencies.iter().any(|dep| {
+            dep.vminstall == Some(true) && dep.annotation.as_deref() == Some(pin.as_str())
+        }));
+        let mut conn = fixture.pool().acquire().await?;
+        let old = PgBuildJobs
+            .dispatch_inputs(&mut conn, assigned.lease.job.id)
+            .await?
+            .context("already claimed job retains its frozen inputs")?;
+        assert_eq!(old.lease_id, Some(assigned.lease.lease_id));
+        assert_eq!(old.buildinfo, assigned.buildinfo);
+        drop(conn);
+        fixture.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_source_cannot_use_its_own_inherited_vminstall() -> Result<()> {
+    let mut fixture = Fixture::start_inline(
+        r#"
+projects:
+  Conf:
+    config: "Type: spec\nVMinstall: kernel-obs-build\n"
+  Bootstrap:
+    paths: [Conf]
+    packages:
+      kernel-obs-build:
+        files:
+          kernel-obs-build.spec: "Name: kernel-obs-build\nVersion: 1\nRelease: 1\n"
+"#,
+    )
+    .await?;
+    fixture
+        .update_solv(
+            "Conf",
+            [binary("kernel-obs-build", "kernel-obs-build", HDR)],
+        )
+        .await?;
+    let checked = fixture.check("Bootstrap").await?;
+    let bootstrap: MultibuildName = "kernel-obs-build".parse()?;
+    let status = &checked.state.packstatus.packages[&bootstrap];
+    assert_eq!(status.code, PackageCode::Unresolvable);
+    assert!(
+        status
+            .details
+            .as_deref()
+            .is_some_and(|details| details.contains("own bootstrap build"))
+    );
+    fixture.close().await;
     Ok(())
 }
 

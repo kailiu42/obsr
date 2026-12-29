@@ -1,13 +1,17 @@
 //! Resource maintenance under the same leadership epoch as lease recovery.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use obsr_db::build::{
     BuildError, ReaperEpoch,
-    jobs::PgBuildJobQueue,
+    diagnostic_queue::{MAX_QUEUE_PAGE, QueueCursor, QueueFilter},
+    jobs::{BuildJobRepository, BuildJobState, PgBuildJobQueue, PgBuildJobs},
     profiles, sizing_pools, telemetry,
     workers::{PgWorkers, WorkerHello, WorkerRepository},
 };
+use obsr_model::types::{Arch, JobId};
+use obsr_model::xml::BuildInfo;
 use obsr_sizing::{MODEL_VERSION, fit_with_params};
 use tokio::time::{self, Interval, MissedTickBehavior};
 
@@ -193,11 +197,7 @@ async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
                 }
                 let result = match lane {
                     matching::JobLane::Package => {
-                        queue
-                            .refresh_wait_reasons(fence, after, WAIT_LIMIT, |job| {
-                                matching::wait_reason(job, &workers, g)
-                            })
-                            .await
+                        package_wait_reasons(g, &queue, fence, after, &workers).await
                     }
                     matching::JobLane::Yocto => {
                         queue
@@ -226,6 +226,68 @@ async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
             }
         }
     }
+}
+
+async fn package_wait_reasons(
+    g: &Gateway,
+    queue: &PgBuildJobQueue,
+    fence: &ReaperEpoch,
+    after: Option<JobId>,
+    workers: &[WorkerHello],
+) -> Result<Option<JobId>, BuildError> {
+    let package_arches: HashSet<&Arch> = workers
+        .iter()
+        .filter(|worker| matching::JobLane::for_worker(worker) == matching::JobLane::Package)
+        .flat_map(|worker| &worker.build_arches)
+        .collect();
+    let mut routes = HashMap::new();
+    if !package_arches.is_empty() {
+        let mut cursor = after.map(|after| QueueCursor { after });
+        let mut remaining = WAIT_LIMIT;
+        // The wait-reason callback cannot do I/O, and its view exposes only
+        // check policy. Read at most one wait page of ordinary jobs' frozen
+        // inputs ahead of that call, in the same job-ID order. PESIGN is
+        // intentionally absent from the ordinary diagnostic queue.
+        while remaining > 0 {
+            let page = queue
+                .diagnostic_queue(
+                    QueueFilter::default(),
+                    cursor,
+                    remaining.min(MAX_QUEUE_PAGE),
+                )
+                .await?;
+            if page.waiting == 0 {
+                break;
+            }
+            let mut conn = g.0.db.pool().acquire().await?;
+            for row in page.jobs {
+                if row.state != BuildJobState::Scheduled {
+                    continue;
+                }
+                remaining -= 1;
+                if !package_arches.contains(row.prpa.arch()) {
+                    continue;
+                }
+                if let Some(inputs) = PgBuildJobs.dispatch_inputs(&mut conn, row.job.id).await?
+                    && inputs.job == row.job
+                    && inputs.state == BuildJobState::Scheduled
+                    && let Ok(info) = BuildInfo::from_job_xml(&inputs.buildinfo)
+                {
+                    routes.insert(
+                        row.job.id,
+                        matching::PackageRoute::from_info(&info, &inputs.target.arch),
+                    );
+                }
+            }
+            let Some(next) = page.next_cursor else { break };
+            cursor = Some(next);
+        }
+    }
+    queue
+        .refresh_wait_reasons(fence, after, WAIT_LIMIT, |job| {
+            matching::wait_reason(job, routes.get(&job.id), workers, g)
+        })
+        .await
 }
 
 async fn wait_workers(g: &Gateway) -> Option<Vec<WorkerHello>> {
