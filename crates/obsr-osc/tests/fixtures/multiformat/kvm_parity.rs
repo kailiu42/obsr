@@ -2,7 +2,7 @@ use std::{env, fs::File, io::Write as _, os::unix::process::CommandExt as _};
 
 use anyhow::{Context as _, Result, ensure};
 use obsr_builder::{
-    core::validate,
+    core::{recipe_format, validate},
     driver::Cancellation,
     kvm::{
         BootPlan, BootSource,
@@ -11,26 +11,17 @@ use obsr_builder::{
     },
 };
 use obsr_osc_core::testing::ScriptedServer;
-use obsr_proto::builder::v1::{
-    Blob, BootstrapList, BootstrapProfile, BuildInputs, BuildLane, BuildLimits, BuildSpec,
-    BuildTarget, Dependency, DependencyFlags, DependencyList, ExecutionProfile, InputOrigin,
-    InputOriginKind, InstallOrderBasis, InstallPlan, Nevra, RecipeFormat, ServerIdentity, Source,
-    SourceList, Start, StaticBudget, build_limits::Budget, build_spec::Identity,
-};
-use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 
 use super::{
     SPEC,
     local_kvm::{
-        Artifact, DEB, DEB_CONFIG, DSC, SELECTED, artifacts, build, selected, stdio_command, steps,
-        workspace,
+        DEB, DEB_CONFIG, DSC, SELECTED, artifacts, build, selected, stdio_command, steps, workspace,
     },
 };
 
 const NAME: &str = "cli_and_worker_boot_composition_match_in_all_four_native_formats";
 const RUN_PARITY: &str = "--run-kvm-parity";
-const ARCH: &str = "x86_64";
 const MIB: u64 = 1024 * 1024;
 const BOOT_GRANT: u64 = 512 * MIB;
 const AGENT: &[u8] = include_bytes!(env!("OBSR_EMBEDDED_AGENT"));
@@ -58,145 +49,53 @@ pub fn run() -> Result<()> {
     }
 }
 
-fn worker_plan(
-    format: RecipeFormat,
-    config: &str,
-    recipe: &str,
-    body: &[u8],
-    packages: &[Artifact<'_>],
-) -> Result<BootPlan> {
+// Infer the wire Start type from the builder's validator, without importing the
+// protocol crate into osc.
+fn with_default<T: Default, R>(run: impl FnOnce(&T) -> R, init: impl FnOnce(&mut T)) -> R {
+    let mut value = T::default();
+    init(&mut value);
+    run(&value)
+}
+
+// The worker-*.hex files contain complete server-identity BuildSpecs, not
+// osc's dependency-only install records. To reproduce them, check out
+// 7c0b295d and emit hex::encode(&spec) after worker_plan's encode_to_vec(),
+// once per format, with `cargo test -p obsr-osc --test local_kvm_parity`.
+// The corresponding object disk is recipe, config, kernel, agent, then zero
+// padding to a 512-byte boundary.
+fn worker_plan(spec: &str, recipe: &str, objects: [&[u8]; 4]) -> Result<BootPlan> {
     const RUN_ID: &str = "parity-worker";
+    let format = recipe_format(recipe).context("worker recipe format")?;
     let profile = trusted_profile_for(format).context("worker KVM profile")?;
+    let disk_len = objects
+        .iter()
+        .map(|bytes| bytes.len() as u64)
+        .sum::<u64>()
+        .next_multiple_of(512);
+    let spec = hex::decode(spec.lines().collect::<String>())?;
+    let validated = with_default(
+        |start| validate(start, RUN_ID, &profile, disk_len),
+        |start| {
+            start.spec_sha256 = Sha256::digest(&spec).to_vec();
+            start.spec = spec;
+        },
+    )?;
     let disk = tempfile::NamedTempFile::new()?;
     let mut writer = disk.as_file();
-    let mut objects = Vec::new();
+    let inputs = validated.spec().inputs.as_ref().context("worker inputs")?;
+    ensure!(inputs.objects.len() == objects.len(), "worker object count");
     let mut offset = 0;
-    let mut push = |bytes: &[u8]| -> Result<u64> {
-        let id = objects.len() as u64 + 1;
+    for (blob, bytes) in inputs.objects.iter().zip(objects) {
+        ensure!(
+            (blob.disk_offset, blob.size_bytes, blob.sha256.as_slice())
+                == (offset, bytes.len() as u64, &Sha256::digest(bytes)[..]),
+            "worker object {} no longer matches its disk fixture",
+            blob.id
+        );
         writer.write_all(bytes)?;
-        objects.push(Blob {
-            id,
-            disk_offset: offset,
-            size_bytes: bytes.len() as u64,
-            sha256: Sha256::digest(bytes).to_vec(),
-        });
-        offset += bytes.len() as u64;
-        Ok(id)
-    };
-    let recipe_id = push(body)?;
-    let config_id = push(config.as_bytes())?;
-    let mut dependencies = Vec::new();
-    let mut vminstall = Vec::new();
-    for package in packages {
-        let object_id = push(&package.bytes)?;
-        vminstall.push(object_id);
-        dependencies.push(Dependency {
-            object_id,
-            nevra: Some(Nevra {
-                name: package.name.into(),
-                version: Some("1".into()),
-                release: Some(package.release.into()),
-                arch: Some(package.arch.into()),
-                ..Default::default()
-            }),
-            binary: Some(package.filename.into()),
-            hdrmd5: package.hdrmd5.map(hex::decode).transpose()?,
-            origin: Some(InputOrigin {
-                kind: InputOriginKind::PublicObs.into(),
-                project: Some("Boot".into()),
-                repository: Some("native".into()),
-                repository_arch: Some(ARCH.into()),
-                ..Default::default()
-            }),
-            flags: Some(DependencyFlags {
-                vminstall: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        offset += blob.size_bytes;
     }
-    // The server spec describes a complete build, not osc's dependency-only
-    // install record. The worker passes the validated spec and read-only disk.
-    let disk_len = offset.next_multiple_of(512);
     writer.set_len(disk_len)?;
-    let spec = BuildSpec {
-        run_id: RUN_ID.into(),
-        identity: Some(Identity::Server(ServerIdentity {
-            job_id: 1,
-            attempt: 1,
-            lease_generation: 1,
-            lane: BuildLane::Primary.into(),
-        })),
-        target: Some(BuildTarget {
-            project: "P".into(),
-            repository: "standard".into(),
-            package: "pkg".into(),
-            ..Default::default()
-        }),
-        build_arch: ARCH.into(),
-        target_arch: ARCH.into(),
-        recipe: recipe.into(),
-        format: format.into(),
-        profile: Some(ExecutionProfile {
-            profile_id: profile.id.clone(),
-            isolation: profile.isolation.into(),
-        }),
-        required_features: vec!["input-v1".into()],
-        inputs: Some(BuildInputs {
-            objects,
-            expanded_config_object_id: Some(config_id),
-            source_origin: Some(InputOrigin {
-                kind: InputOriginKind::InternalObs.into(),
-                project: Some("P".into()),
-                package: Some("pkg".into()),
-                ..Default::default()
-            }),
-            sources: Some(SourceList {
-                entries: vec![Source {
-                    object_id: recipe_id,
-                    name: recipe.into(),
-                    ..Default::default()
-                }],
-            }),
-            dependencies: Some(DependencyList {
-                entries: dependencies,
-            }),
-            install: Some(InstallPlan {
-                order_basis: InstallOrderBasis::PackageMetadata.into(),
-                bootstrap_profile: Some(BootstrapProfile {
-                    profile_id: profile.bootstrap_id.clone(),
-                    sha256: profile.bootstrap_sha256.to_vec(),
-                }),
-                vminstall: Some(BootstrapList {
-                    object_ids: vminstall,
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        limits: Some(BuildLimits {
-            budget: Some(Budget::StaticBudget(StaticBudget {
-                cpu_limit_millis: 2000,
-                memory_bytes: 1024 * MIB,
-                disk_bytes: 1024 * MIB,
-                jobs: 2,
-            })),
-            max_log_bytes: MIB,
-            max_output_bytes: MIB,
-            max_output_files: 16,
-            wall_timeout_ms: 60_000,
-            handshake_timeout_ms: 30_000,
-            heartbeat_timeout_ms: 30_000,
-            log_idle_timeout_ms: 30_000,
-        }),
-        ..Default::default()
-    }
-    .encode_to_vec();
-    let start = Start {
-        spec_sha256: Sha256::digest(&spec).to_vec(),
-        spec,
-    };
-    let validated = validate(&start, RUN_ID, &profile, disk_len)?;
     Ok(BootPlan::select(
         &validated,
         &File::open(disk.path())?,
@@ -210,36 +109,47 @@ fn worker_plan(
 
 #[tokio::main(flavor = "current_thread")]
 async fn match_formats() -> Result<()> {
-    for (fixture, config, recipe, body, format) in [
+    for (fixture, config, recipe, body, spec) in [
         (
             include_str!("kvm-rpm.hex"),
             "Type: spec\n",
             "pkg.spec",
             SPEC,
-            RecipeFormat::Rpm,
+            include_str!("worker-rpm.hex"),
         ),
-        (DEB, DEB_CONFIG, "pkg.dsc", DSC, RecipeFormat::Debian),
+        (
+            DEB,
+            DEB_CONFIG,
+            "pkg.dsc",
+            DSC,
+            include_str!("worker-debian.hex"),
+        ),
         (
             include_str!("kvm-arch.hex"),
             "Type: arch\n",
             "PKGBUILD",
             b"pkgname=pkg\npkgver=1\npkgrel=1\n",
-            RecipeFormat::Arch,
+            include_str!("worker-arch.hex"),
         ),
         (
             include_str!("kvm-apk.hex"),
             "Type: apk\nRepotype: apk\n",
             "APKBUILD",
             b"pkgname=pkg\npkgver=1\npkgrel=1\n",
-            RecipeFormat::Alpine,
+            include_str!("worker-alpine.hex"),
         ),
     ] {
+        let format = recipe_format(recipe).context("fixture recipe format")?;
         let artifacts = artifacts(fixture)?;
         let [kernel, agent, ..] = artifacts.as_slice() else {
             anyhow::bail!("{format:?} fixture must include a kernel and agent");
         };
-        let plan = worker_plan(format, config, recipe, body, &artifacts[..2])
-            .with_context(|| format!("{format:?} worker boot selection"))?;
+        let plan = worker_plan(
+            spec,
+            recipe,
+            [body, config.as_bytes(), &kernel.bytes, &agent.bytes],
+        )
+        .with_context(|| format!("{format:?} worker boot selection"))?;
         let server =
             ScriptedServer::start(steps(config, body, &[(kernel, true), (agent, true)])).await;
         let dir = workspace(&server, recipe, body)?;
@@ -289,7 +199,7 @@ async fn match_formats() -> Result<()> {
         }
         // Unsigned RPMs cannot seed a trusted lock. Nothing here uses an
         // external API: the initial CLI selection reads local loopback fixtures.
-        if format != RecipeFormat::Rpm {
+        if recipe != "pkg.spec" {
             let offline = build(&dir, true).await?;
             assert_eq!(boot, selected(&offline)?, "{format:?}");
         }
