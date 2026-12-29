@@ -1,7 +1,10 @@
 import { Link, useLinkProps, useLocation } from "@tanstack/react-router";
 import { Folders, House, X } from "lucide-react";
 import { useId } from "react";
+import { Pagination } from "../components/Pagination";
 import { Button } from "../components/ui/button";
+import { pageSizes } from "../pagination/pageSizePreference";
+import { useClientPagination } from "../pagination/usePagination";
 import { homeProjectName, places } from "./places";
 import { useProjectShortcuts } from "./projectShortcuts";
 import "../styles/quick-access.css";
@@ -10,6 +13,7 @@ const exactPage = { exact: true, includeSearch: false };
 
 export function QuickAccess() {
   const { identity, favorites, recent, removeFavorite } = useProjectShortcuts();
+  const { items, pagination } = useClientPagination(favorites, identity);
   const login = identity?.startsWith("user:") ? identity.slice(5) : undefined;
   const onProjectList = useLocation({
     select: ({ pathname }) => pathname === places.projects.to,
@@ -47,7 +51,7 @@ export function QuickAccess() {
         <h2 id={favoritesHeading}>Favorites</h2>
         {favorites.length ? (
           <ul>
-            {favorites.map((project) => (
+            {items.map((project) => (
               <li key={project}>
                 <Link
                   to="/project/show/$project"
@@ -70,6 +74,9 @@ export function QuickAccess() {
           </ul>
         ) : (
           <p>Star a project to add it here.</p>
+        )}
+        {favorites.length > pageSizes[0] && (
+          <Pagination {...pagination} label="Favorites" />
         )}
       </section>
       <section aria-labelledby={recentHeading}>

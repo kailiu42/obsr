@@ -1,11 +1,13 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
-import { projectsOptions } from "../api/queries/projects";
+import { projectPageOptions } from "../api/queries/projects";
 import { useSession } from "../auth";
+import { Pagination } from "../components/Pagination";
 import { Button, buttonVariants } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { useProjectShortcuts } from "../layout/projectShortcuts";
+import { useCursorPagination } from "../pagination/usePagination";
 import { PageHeading } from "./PageHeading";
 
 function ProjectMonitorLinks({ names }: { names: readonly string[] }) {
@@ -31,16 +33,15 @@ export function MonitorPage() {
   const { recent } = useProjectShortcuts();
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
-  const projects = useInfiniteQuery(projectsOptions(query, true));
+  const { cursor, pageSize, getPagination } = useCursorPagination(query);
+  const projects = useQuery(projectPageOptions(query, true, pageSize, cursor));
   const normalizedQuery = query.toLowerCase();
   const recentNames = query
     ? recent.filter((name) => name.toLowerCase().includes(normalizedQuery))
     : recent;
   const otherNames: string[] = [];
-  for (const page of projects.data?.pages ?? []) {
-    for (const { name } of page.items) {
-      if (!recentNames.includes(name)) otherNames.push(name);
-    }
+  for (const { name } of projects.data?.items ?? []) {
+    if (!recentNames.includes(name)) otherNames.push(name);
   }
 
   return (
@@ -86,6 +87,13 @@ export function MonitorPage() {
             </Button>
           </form>
         </search>
+        <Pagination
+          {...getPagination(
+            projects.isSuccess ? projects.data.items.length : undefined,
+            projects.data?.next_cursor,
+          )}
+          label="Projects"
+        />
         {recentNames.length > 0 && (
           <div>
             <h3 className="tw:m-0">Recent projects</h3>
@@ -108,42 +116,26 @@ export function MonitorPage() {
         {projects.isError && (
           <div className="core-toolbar">
             <p role="alert" className="core-error">
-              {projects.isFetchNextPageError
-                ? "Could not load more projects."
-                : "Could not load projects."}
+              Could not load projects.
             </p>
-            {!projects.isFetchNextPageError && (
-              <Button
-                type="button"
-                variant="outline"
-                disabled={projects.isFetching}
-                onClick={() => void projects.refetch()}
-              >
-                Try again
-              </Button>
-            )}
+            <Button
+              type="button"
+              variant="outline"
+              disabled={projects.isFetching}
+              onClick={() => void projects.refetch()}
+            >
+              Try again
+            </Button>
           </div>
         )}
         {projects.isSuccess &&
-          !projects.hasNextPage &&
+          !projects.data.next_cursor &&
           !recentNames.length &&
           !otherNames.length && (
             <p role="status" className="core-muted tw:m-0">
               {query ? "No matching projects." : "No projects available."}
             </p>
           )}
-        {projects.hasNextPage && (
-          <div>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={projects.isFetching}
-              onClick={() => void projects.fetchNextPage()}
-            >
-              {projects.isFetchingNextPage ? "Loading…" : "Load more"}
-            </Button>
-          </div>
-        )}
       </section>
     </div>
   );

@@ -1,5 +1,7 @@
 import { useId } from "react";
 import type { Schema } from "../api/client";
+import { useClientPagination } from "../pagination/usePagination";
+import { Pagination } from "./Pagination";
 import { Badge } from "./ui/badge";
 import {
   TableBody,
@@ -68,6 +70,9 @@ export function ArchitectureReadiness({
 }) {
   const headingId = useId();
   const captionId = useId();
+  const { items, pagination } = useClientPagination(
+    architectureReadiness ?? [],
+  );
 
   return (
     <section aria-labelledby={headingId} className="tw:min-w-0">
@@ -111,7 +116,7 @@ export function ArchitectureReadiness({
               </tr>
             </TableHeader>
             <TableBody>
-              {architectureReadiness.map((row) => {
+              {items.map((row) => {
                 const { arch, readiness, scheduler_state, workers } = row;
                 const [label, reason, color] = readinessCopy[readiness];
                 return (
@@ -152,6 +157,9 @@ export function ArchitectureReadiness({
             </TableBody>
           </table>
         </div>
+      )}
+      {items.length > 0 && (
+        <Pagination {...pagination} label="Architecture readiness" />
       )}
     </section>
   );

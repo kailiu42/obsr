@@ -2,6 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import type { Schema } from "../../api/client";
 import { ProblemError } from "../../api/problem";
 import { packageDiffOptions } from "../../api/queries/packages";
+import { Pagination } from "../../components/Pagination";
+import { useClientPagination } from "../../pagination/usePagination";
+
+const noFiles: readonly Schema["PackageDiff"]["files"][number][] = [];
 
 function describeError(error: Error) {
   if (error instanceof ProblemError) {
@@ -50,6 +54,10 @@ export function PackageRevisionDiff({
   const result = useQuery(
     packageDiffOptions(project, packageName, mode, rev, orev),
   );
+  const { items, pagination, page, pageSize } = useClientPagination(
+    result.data?.files ?? noFiles,
+    JSON.stringify([project, packageName, mode, rev, orev]),
+  );
   if (result.isError)
     return (
       <p className="core-error" role="alert">
@@ -84,18 +92,22 @@ export function PackageRevisionDiff({
         <>
           <nav aria-label="Changed files" className="core-panel p-4">
             <ul className="grid gap-1" role="list">
-              {files.map((file, index) => (
-                <li key={index} className="wrap-anywhere">
-                  <a className="body-link" href={`#diff-file-${index + 1}`}>
-                    {fileName(file)}
-                  </a>{" "}
-                  <span className="core-muted">({states[file.state]})</span>
-                </li>
-              ))}
+              {items.map((file, index) => {
+                const number = (page - 1) * pageSize + index + 1;
+                return (
+                  <li key={number} className="wrap-anywhere">
+                    <a className="body-link" href={`#diff-file-${number}`}>
+                      {fileName(file)}
+                    </a>{" "}
+                    <span className="core-muted">({states[file.state]})</span>
+                  </li>
+                );
+              })}
             </ul>
           </nav>
-          {files.map((file, index) => {
-            const id = `diff-file-${index + 1}`;
+          <Pagination {...pagination} label="Changed files" />
+          {items.map((file, index) => {
+            const id = `diff-file-${(page - 1) * pageSize + index + 1}`;
             return (
               <article
                 key={id}

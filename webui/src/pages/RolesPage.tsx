@@ -1,6 +1,6 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { useParams } from "@tanstack/react-router";
-import { useId, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import type { Schema } from "../api/client";
 import { rolesOptions, useReplaceRoles } from "../api/queries/assignments";
 import { packageOptions } from "../api/queries/packages";
@@ -11,6 +11,7 @@ import {
 import { projectOptions } from "../api/queries/projects";
 import { useSession } from "../auth";
 import { AssignmentEditor } from "../components/AssignmentEditor";
+import { Pagination } from "../components/Pagination";
 import { Autocomplete } from "../components/ui/autocomplete";
 import { Button } from "../components/ui/button";
 import {
@@ -22,6 +23,7 @@ import {
   TableRow,
 } from "../components/ui/table";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { useClientPagination } from "../pagination/usePagination";
 
 type Bindings = Schema["RoleBindings"];
 type Role = Schema["EditableRole"];
@@ -139,75 +141,83 @@ function BindingsTable({
   bindings: Bindings;
   update?: UpdateBindings;
 }) {
-  if (!bindings.users.length && !bindings.groups.length)
+  const rows = useMemo(
+    () => [
+      ...bindings.users.map(({ login, role }, index) => ({
+        kind: "user" as const,
+        principal: login,
+        role,
+        index,
+      })),
+      ...bindings.groups.map(({ title, role }, index) => ({
+        kind: "group" as const,
+        principal: title,
+        role,
+        index,
+      })),
+    ],
+    [bindings],
+  );
+  const { items, pagination } = useClientPagination(rows);
+  if (!rows.length)
     return (
       <p className="tw:m-0 tw:rounded-lg tw:border tw:border-border tw:bg-muted tw:p-4 tw:text-sm tw:text-muted-foreground">
         No direct roles are assigned.
       </p>
     );
   return (
-    <div
-      className="tw:max-w-full tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
-      role="region"
-      aria-labelledby={headingId}
-      tabIndex={0}
-    >
-      <table className="tw:w-full tw:border-collapse tw:text-sm">
-        <TableCaption className="tw:sr-only">Direct role bindings</TableCaption>
-        <TableHeader className="tw:bg-muted">
-          <TableRow>
-            <TableHead scope="col" className="tw:px-3">
-              Type
-            </TableHead>
-            <TableHead scope="col" className="tw:px-3">
-              User or group
-            </TableHead>
-            <TableHead scope="col" className="tw:px-3">
-              Role
-            </TableHead>
-            {update && (
+    <>
+      <div
+        className="tw:max-w-full tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
+        role="region"
+        aria-labelledby={headingId}
+        tabIndex={0}
+      >
+        <table className="tw:w-full tw:border-collapse tw:text-sm">
+          <TableCaption className="tw:sr-only">
+            Direct role bindings
+          </TableCaption>
+          <TableHeader className="tw:bg-muted">
+            <TableRow>
               <TableHead scope="col" className="tw:px-3">
-                Action
+                Type
               </TableHead>
-            )}
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {bindings.users.map(({ login, role }, index) => (
-            <BindingRow
-              key={`user:${role}:${login}`}
-              kind="user"
-              principal={login}
-              role={role}
-              remove={
-                update &&
-                (() =>
-                  update((body) => ({
-                    ...body,
-                    users: body.users.toSpliced(index, 1),
-                  })))
-              }
-            />
-          ))}
-          {bindings.groups.map(({ title, role }, index) => (
-            <BindingRow
-              key={`group:${role}:${title}`}
-              kind="group"
-              principal={title}
-              role={role}
-              remove={
-                update &&
-                (() =>
-                  update((body) => ({
-                    ...body,
-                    groups: body.groups.toSpliced(index, 1),
-                  })))
-              }
-            />
-          ))}
-        </TableBody>
-      </table>
-    </div>
+              <TableHead scope="col" className="tw:px-3">
+                User or group
+              </TableHead>
+              <TableHead scope="col" className="tw:px-3">
+                Role
+              </TableHead>
+              {update && (
+                <TableHead scope="col" className="tw:px-3">
+                  Action
+                </TableHead>
+              )}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {items.map(({ kind, principal, role, index }) => (
+              <BindingRow
+                key={`${kind}:${role}:${principal}`}
+                kind={kind}
+                principal={principal}
+                role={role}
+                remove={
+                  update &&
+                  (() =>
+                    update((body) =>
+                      kind === "user"
+                        ? { ...body, users: body.users.toSpliced(index, 1) }
+                        : { ...body, groups: body.groups.toSpliced(index, 1) },
+                    ))
+                }
+              />
+            ))}
+          </TableBody>
+        </table>
+      </div>
+      <Pagination {...pagination} label="Users & Roles" />
+    </>
   );
 }
 

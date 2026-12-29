@@ -1,9 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
 import { api, unwrap } from "../../api/client";
 import { useSession } from "../../auth";
+import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
+import { useCursorPagination } from "../../pagination/usePagination";
 
 const endpoint =
   "/ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions";
@@ -40,16 +41,24 @@ function CompositionList({
   pkg: string;
   sessionKey: string;
 }) {
-  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
-  const cursor = cursors.at(-1);
+  const { cursor, pageSize, getPagination } = useCursorPagination(
+    JSON.stringify([sessionKey, project, pkg]),
+  );
   const { data, isError, refetch } = useQuery({
-    queryKey: ["yocto-compositions", sessionKey, project, pkg, cursor],
+    queryKey: [
+      "yocto-compositions",
+      sessionKey,
+      project,
+      pkg,
+      pageSize,
+      cursor,
+    ],
     async queryFn({ signal }) {
       return unwrap(
         await api.GET(endpoint, {
           params: {
             path: { layer: project, package: pkg },
-            query: { limit: 25, cursor },
+            query: { limit: pageSize, cursor },
           },
           signal,
         }),
@@ -82,7 +91,7 @@ function CompositionList({
           <p role="status">
             {data.total === 0
               ? "No visible composition targets use this recipe."
-              : `${data.total} matches · Page ${cursors.length}`}
+              : `${data.total} matches`}
           </p>
           {data.compositions.length > 0 && (
             <div
@@ -142,24 +151,13 @@ function CompositionList({
           )}
         </>
       )}
-      {(cursors.length > 1 || next) && (
-        <div className="core-toolbar">
-          <Button
-            variant="outline"
-            disabled={cursors.length === 1}
-            onClick={() => setCursors((all) => all.slice(0, -1))}
-          >
-            Previous
-          </Button>
-          <Button
-            variant="outline"
-            disabled={!next}
-            onClick={() => next && setCursors((all) => [...all, next])}
-          >
-            Next
-          </Button>
-        </div>
-      )}
+      <Pagination
+        {...getPagination(
+          isError ? undefined : data?.compositions.length,
+          next,
+        )}
+        label="Composition builds"
+      />
     </section>
   );
 }

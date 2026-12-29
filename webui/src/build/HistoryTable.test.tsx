@@ -1,7 +1,8 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
+import { useState } from "react";
 import { expect, test, vi } from "vitest";
 import { queryClient } from "../api/client";
 import type { HistorySearch } from "../api/queries/history";
@@ -11,16 +12,25 @@ import { HistoryView } from "./HistoryTable";
 const builds = "/ui-api/v1/projects/Factory/packages/hello/build-history";
 const jobs = "/ui-api/v1/projects/Factory/job-history";
 
-function open(search: HistorySearch = {}, packageName?: string) {
+function open(initial: HistorySearch = {}, packageName?: string) {
   const onSearch = vi.fn<(search: HistorySearch) => void>();
-  render(
-    <QueryClientProvider client={queryClient}>
+  function RoutedHistory() {
+    const [search, setSearch] = useState(initial);
+    return (
       <HistoryView
         project="Factory"
         packageName={packageName}
         search={search}
-        onSearch={onSearch}
+        onSearch={(next) => {
+          onSearch(next);
+          setSearch(next);
+        }}
       />
+    );
+  }
+  render(
+    <QueryClientProvider client={queryClient}>
+      <RoutedHistory />
     </QueryClientProvider>,
   );
   return onSearch;
@@ -93,23 +103,31 @@ test("rejects inverted duration ranges, then accepts an inclusive zero", async (
 });
 
 test("can return to the first page or change mode without discarding applied filters", async () => {
+  const requests: URLSearchParams[] = [];
   server.use(
-    http.get(builds, () =>
-      HttpResponse.json({ items: [], next_cursor: "following" }),
-    ),
+    http.get(builds, ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      requests.push(params);
+      return HttpResponse.json({
+        items: [],
+        next_cursor: params.get("cursor") === "current" ? "following" : null,
+      });
+    }),
+    http.get(jobs, () => HttpResponse.json({ items: [], next_cursor: null })),
   );
   const onSearch = open({ cursor: "current", worker: "runner-2" }, "hello");
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "Next page" }));
-  expect(onSearch).toHaveBeenLastCalledWith({
-    cursor: "following",
-    worker: "runner-2",
-  });
+  const next = screen.getByRole("button", { name: "Next" });
+  await waitFor(() => expect(next).toBeEnabled());
+  await user.click(next);
+  await waitFor(() => expect(requests.at(-1)?.get("cursor")).toBe("following"));
   await user.click(screen.getByRole("button", { name: "First page" }));
-  expect(onSearch).toHaveBeenLastCalledWith({
-    cursor: undefined,
-    worker: "runner-2",
-  });
+  await waitFor(() => expect(requests.at(-1)?.get("cursor")).toBeNull());
+  expect(requests.map((request) => request.get("worker"))).toEqual([
+    "runner-2",
+    "runner-2",
+    "runner-2",
+  ]);
   await user.click(screen.getByRole("button", { name: "All jobs" }));
   expect(onSearch).toHaveBeenLastCalledWith({
     mode: "jobs",

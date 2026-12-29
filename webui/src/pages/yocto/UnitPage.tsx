@@ -6,7 +6,9 @@ import { ProblemError } from "../../api/problem";
 import { problemMessage } from "../../api/problemMessage";
 import { yoctoPlansOptions } from "../../api/queries/yoctoPlans";
 import { useSession } from "../../auth";
+import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
+import { useClientPagination } from "../../pagination/usePagination";
 import { UnitGraph, UnitLink } from "./UnitGraph";
 
 const targetRoute = "/projects/$project/yocto-builds/$repository/$arch";
@@ -238,6 +240,20 @@ function InstalledUnit({
     gcTime: 0,
     retry: false,
   });
+  const pageScope = JSON.stringify(scope);
+  const causes = useClientPagination(
+    detail.data?.reason?.direct ?? [],
+    pageScope,
+  );
+  const appends = useClientPagination(detail.data?.appends ?? [], pageScope);
+  const tasks = useClientPagination(
+    detail.data?.sigdiff_tasks ?? [],
+    pageScope,
+  );
+  const reverseDeps = useClientPagination(
+    detail.data?.reverse_dependencies?.units ?? [],
+    pageScope,
+  );
 
   if (moved)
     return <p role="status">The installed plan changed. Refreshing…</p>;
@@ -306,7 +322,7 @@ function InstalledUnit({
         <h4>Direct causes</h4>
         {data.reason?.direct.length ? (
           <ol>
-            {data.reason.direct.map((cause, index) => (
+            {causes.items.map((cause, index) => (
               <li key={index}>
                 {cause.kind === "variable" ? (
                   <>
@@ -328,6 +344,9 @@ function InstalledUnit({
         ) : (
           <p>No direct causes were recorded.</p>
         )}
+        {data.reason?.direct.length ? (
+          <Pagination {...causes.pagination} label="Direct causes" />
+        ) : null}
       </section>
       <section aria-labelledby="yocto-unit-appends">
         <h3 id="yocto-unit-appends">Effective appends</h3>
@@ -348,7 +367,7 @@ function InstalledUnit({
                 </tr>
               </thead>
               <tbody>
-                {data.appends.map(({ path, layer, commit }) => (
+                {appends.items.map(({ path, layer, commit }) => (
                   <tr key={JSON.stringify([layer, commit, path])}>
                     <th scope="row">
                       <code>{path}</code>
@@ -365,12 +384,15 @@ function InstalledUnit({
         ) : (
           <p>No appends apply to this unit.</p>
         )}
+        {data.appends.length > 0 && (
+          <Pagination {...appends.pagination} label="Effective appends" />
+        )}
       </section>
       <section aria-labelledby="yocto-unit-sigdiff">
         <h3 id="yocto-unit-sigdiff">Task signature differences</h3>
         {data.sigdiff_tasks?.length ? (
           <ul className="tw:grid tw:gap-2">
-            {data.sigdiff_tasks.map((task) => (
+            {tasks.items.map((task) => (
               <li key={task}>
                 <TaskDiff task={task} path={path} scope={scope} read={read} />
               </li>
@@ -379,6 +401,12 @@ function InstalledUnit({
         ) : (
           <p>No task signature differences are available.</p>
         )}
+        {data.sigdiff_tasks?.length ? (
+          <Pagination
+            {...tasks.pagination}
+            label="Task signature differences"
+          />
+        ) : null}
       </section>
       <section aria-labelledby="yocto-unit-impact">
         <h3 id="yocto-unit-impact">Reverse dependencies</h3>
@@ -388,16 +416,20 @@ function InstalledUnit({
         {data.reverse_dependencies ? (
           <>
             <p>
-              Showing {data.reverse_dependencies.units.length} of{" "}
+              Loaded {data.reverse_dependencies.units.length} of{" "}
               {data.reverse_dependencies.count}.
             </p>
             <ul>
-              {data.reverse_dependencies.units.map((neighbor) => (
+              {reverseDeps.items.map((neighbor) => (
                 <li key={neighbor}>
                   <UnitLink target={target} unit={neighbor} />
                 </li>
               ))}
             </ul>
+            <Pagination
+              {...reverseDeps.pagination}
+              label="Reverse dependencies"
+            />
           </>
         ) : (
           <p>Reverse dependencies are not available.</p>

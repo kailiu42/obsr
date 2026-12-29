@@ -97,9 +97,10 @@ for (const width of [1280, 390]) {
         }),
       );
       await page.goto(url);
-      if (tableName === "Packages") {
-        await page.getByLabel("Packages per page").selectOption("100");
-      }
+      const pager = page.getByRole("navigation", {
+        name: `${tableName} pagination`,
+      });
+      await pager.getByLabel("Per page").selectOption("100");
       const table = page.getByRole("table", { name: tableName, exact: true });
       await expect(table).toHaveAttribute("aria-rowcount", "101");
       await expect(table.getByRole("columnheader")).toHaveCount(
@@ -616,9 +617,18 @@ test("filters on visible target columns and restores all filters from the URL", 
   page,
 }) => {
   await page.goto(monitor);
+  const pager = page.getByRole("navigation", {
+    name: "Build results pagination",
+  });
+  await pager.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(pager.getByRole("status")).toHaveText("51–100 of 5000");
+  await page.getByLabel("Repository", { exact: true }).selectOption("testing");
+  await expect(pager.getByRole("status")).toHaveText("1–50 of 5000");
+  await page.getByLabel("Repository", { exact: true }).selectOption("");
   await page.getByLabel("Status", { exact: true }).selectOption("building");
   await expect(page).toHaveURL(/[?&]status=building/);
   await expect(page.getByText("1 of 5000 packages")).toBeVisible();
+  await expect(pager.getByRole("status")).toHaveText("1–1 of 1");
   await page.getByLabel("Repository", { exact: true }).selectOption("testing");
   await expect(
     page.getByText("No packages match these filters."),
@@ -652,6 +662,7 @@ test("filters on visible target columns and restores all filters from the URL", 
   await page.getByRole("button", { name: "Clear filters" }).click();
   await expect(page).toHaveURL(monitor);
   await expect(page.getByText("5000 of 5000 packages")).toBeVisible();
+  await expect(pager.getByRole("status")).toHaveText("1–50 of 5000");
 });
 
 test("opens package and target status on a narrow project page without changing the count links", async ({
@@ -831,7 +842,7 @@ test("anchors the newly opened Monitor row while an earlier row collapses", asyn
   const rows = matrix.rows
     .slice(0, 240)
     .map((row: Schema["ResultRow"], index: number) =>
-      index >= 110 && index <= 112
+      index >= 140 && index <= 142
         ? {
             ...row,
             codes: ["unresolvable", "broken"],
@@ -848,10 +859,20 @@ test("anchors the newly opened Monitor row while an earlier row collapses", asyn
     }),
   );
   await page.goto(monitor);
+  const pager = page.getByRole("navigation", {
+    name: "Build results pagination",
+  });
+  await pager.getByLabel("Per page").selectOption("100");
   const table = page.getByRole("table", { name: "Build results" });
   await expect(
     table.getByRole("rowheader", { name: "hello", exact: true }),
   ).toBeVisible();
+  await scrollResultsWindow(table);
+  const firstPage = await expectStableColumns(table);
+  await pager.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(pager.getByRole("status")).toHaveText("101–200 of 240");
+  await scrollResultsWindow(table);
+  await expectStableColumns(table, firstPage);
   await table.evaluate((element) =>
     window.scrollTo(
       0,
@@ -864,12 +885,12 @@ test("anchors the newly opened Monitor row while an earlier row collapses", asyn
     table.getByRole("row").filter({
       has: page.getByRole("rowheader", { name: pkg, exact: true }),
     });
-  const previous = row("pkg-110");
-  const next = row("pkg-111");
+  const previous = row("pkg-140");
+  const next = row("pkg-141");
   const first = previous.getByRole("button", { name: /^unresolvable:/ });
   const sameRow = previous.getByRole("button", { name: /^broken:/ });
   const second = next.getByRole("button", { name: /^broken:/ });
-  const last = row("pkg-112").getByRole("button", { name: /^broken:/ });
+  const last = row("pkg-142").getByRole("button", { name: /^broken:/ });
   const panel = table.getByRole("region", { name: panelName });
   const detailRows = table.locator("tr.build-inline-details-row");
   const settledHeightGap = () =>
@@ -888,7 +909,7 @@ test("anchors the newly opened Monitor row while an earlier row collapses", asyn
   );
   await sameRow.press("Enter");
   await expect(
-    panel.getByText("pkg-110.spec could not be parsed", { exact: true }),
+    panel.getByText("pkg-140.spec could not be parsed", { exact: true }),
   ).toBeVisible();
   await expect(first).toHaveAttribute("aria-expanded", "false");
   await expect(sameRow).toHaveAttribute("aria-expanded", "true");
@@ -939,7 +960,7 @@ test("anchors the newly opened Monitor row while an earlier row collapses", asyn
   await expect(second).toHaveAttribute("aria-expanded", "false");
   await expect(panel.getByRole("heading", { name: panelName })).toBeFocused();
   await expect(
-    panel.getByText("pkg-112.spec could not be parsed", { exact: true }),
+    panel.getByText("pkg-142.spec could not be parsed", { exact: true }),
   ).toBeVisible();
   await expect(detailRows).toHaveCount(1);
   const bounds = await detailRows.evaluate((element) => {
@@ -966,7 +987,7 @@ test("anchors the newly opened Monitor row while an earlier row collapses", asyn
   );
   await expect(last).toHaveAttribute("aria-expanded", "true");
   await expect(
-    panel.getByText("pkg-112.spec could not be parsed", { exact: true }),
+    panel.getByText("pkg-142.spec could not be parsed", { exact: true }),
   ).toBeVisible();
   await expect(
     panel.getByRole("heading", { name: panelName }),
@@ -976,6 +997,8 @@ test("anchors the newly opened Monitor row while an earlier row collapses", asyn
   await expect(page.getByLabel("Package name")).toBeFocused();
   await page.getByLabel("Package name").clear();
   await expect(page.getByText("240 of 240 packages")).toBeVisible();
+  await expect(pager.getByRole("status")).toHaveText("1–100 of 240");
+  await pager.getByRole("button", { name: "Next", exact: true }).click();
   await page.evaluate(
     (position) => window.scrollTo(0, position),
     scrollPosition,

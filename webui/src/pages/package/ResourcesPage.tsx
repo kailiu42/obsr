@@ -9,6 +9,7 @@ import {
   useResetResourceProfile,
 } from "../../api/queries/resources";
 import { sourcePackageName } from "../../build/sourcePackage";
+import { Pagination } from "../../components/Pagination";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -21,6 +22,7 @@ import {
   AlertDialogTrigger,
 } from "../../components/ui/alert-dialog";
 import { Button } from "../../components/ui/button";
+import { useClientPagination } from "../../pagination/usePagination";
 import {
   formatBytes,
   formatCores,
@@ -343,6 +345,11 @@ function BuildHistory({
   historyId: string;
 }) {
   const captionId = useId();
+  const jobs = groupAttempts(builds);
+  const rows = Array.from(jobs.values()).flatMap((attempts) =>
+    Array.from(attempts.values()),
+  );
+  const { items, pagination } = useClientPagination(rows);
   return (
     <section className="tw:grid tw:min-w-0 tw:gap-2">
       <h3 id={historyId} className="tw:m-0">
@@ -379,7 +386,7 @@ function BuildHistory({
                   <th scope="col">Details</th>
                 </tr>
               </thead>
-              {Array.from(groupAttempts(builds), ([job, attempts]) => (
+              {Array.from(groupAttempts(items), ([job, attempts]) => (
                 <tbody
                   key={job}
                   aria-label={`Job ${job}`}
@@ -403,7 +410,7 @@ function BuildHistory({
                         </td>
                         <td>
                           {build.outcome}
-                          {isResourceRetry(attempts, build.attempt) && (
+                          {isResourceRetry(jobs.get(job)!, build.attempt) && (
                             <small className="tw:block tw:font-semibold">
                               Resource retry
                             </small>
@@ -448,6 +455,7 @@ function BuildHistory({
               ))}
             </table>
           </div>
+          <Pagination {...pagination} label="Resource build history" />
         </>
       ) : (
         <p className="core-muted tw:m-0">

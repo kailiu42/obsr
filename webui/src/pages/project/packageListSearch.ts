@@ -1,4 +1,4 @@
-import type { PackagePageSize } from "./packagePageSizePreference";
+import type { PageSize } from "../../pagination/pageSizePreference";
 
 type PackageListSearch = {
   q: string;
@@ -6,7 +6,7 @@ type PackageListSearch = {
 };
 
 export type PackageListRequest = PackageListSearch & {
-  pageSize: PackagePageSize;
+  pageSize: PageSize;
 };
 
 function integer(value: unknown) {
@@ -43,7 +43,7 @@ export function packageListUrl({ q, page }: PackageListSearch) {
 
 export function packageListRequest(
   search: Record<string, unknown>,
-  pageSize: PackagePageSize,
+  pageSize: PageSize,
 ): PackageListRequest {
   const { q, page } = readPackageListSearch(search);
   return {

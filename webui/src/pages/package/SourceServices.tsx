@@ -3,9 +3,11 @@ import { useEffect, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
 import { ProblemError } from "../../api/problem";
 import { useServiceAction } from "../../api/queries/services";
+import { Pagination } from "../../components/Pagination";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
+import { useClientPagination } from "../../pagination/usePagination";
 import { useServiceStream } from "./useServiceStream";
 import "../../build/build-workflow.css";
 
@@ -21,6 +23,7 @@ const serviceStates = {
 >;
 
 type ObservedRun = Pick<Schema["SourceServiceStatus"], "revision" | "runId">;
+const noSteps: readonly Schema["SourceServiceStatus"]["steps"][number][] = [];
 type Feedback =
   { kind: "merged"; revision: number } | { kind: "error"; message: string };
 
@@ -98,6 +101,15 @@ export function SourceServices({
   const beforeMerge =
     mergedRevision !== null && revision != null && revision < mergedRevision;
   const shownRun = waiting || beforeMerge ? undefined : snapshot;
+  const {
+    items: steps,
+    pagination,
+    page,
+    pageSize,
+  } = useClientPagination(
+    shownRun?.steps ?? noSteps,
+    JSON.stringify([project, pkg, login, shownRun?.revision, shownRun?.runId]),
+  );
   const state = shownRun && serviceStates[shownRun.state];
   const canRun = login !== null && snapshot?.canRun === true;
   const canMerge = login !== null && snapshot?.canMerge === true;
@@ -196,9 +208,9 @@ export function SourceServices({
             {shownRun && shownRun.steps.length > 0 && (
               <div className="source-service-steps">
                 <h3>Service Steps</h3>
-                <ol>
-                  {shownRun.steps.map((step, index) => (
-                    <li key={index}>
+                <ol start={(page - 1) * pageSize + 1}>
+                  {steps.map((step, index) => (
+                    <li key={(page - 1) * pageSize + index}>
                       {step.name}{" "}
                       <span className="core-muted">
                         ({step.mode ?? "Default"})
@@ -206,6 +218,7 @@ export function SourceServices({
                     </li>
                   ))}
                 </ol>
+                <Pagination {...pagination} label="Service Steps" />
               </div>
             )}
             {shownRun && (

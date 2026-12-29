@@ -6,8 +6,10 @@ import {
   domainsPath,
   useChangeDomain,
 } from "../../api/queries/sourceAdmin";
+import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
+import { useClientPagination } from "../../pagination/usePagination";
 import {
   ConfirmSourceChange,
   Feedback,
@@ -28,6 +30,7 @@ export function DomainsTab({ login }: { login: string }) {
   const query = useQuery(domainsOptions(login));
   const change = useChangeDomain(login);
   const [removed, setRemoved] = useState(false);
+  const { items, pagination } = useClientPagination(query.data ?? [], login);
 
   return (
     <section className="tw:grid tw:min-w-0 tw:gap-4">
@@ -50,7 +53,7 @@ export function DomainsTab({ login }: { login: string }) {
           <Feedback status={removed ? "Trust domain deleted." : undefined} />
           {query.data.length ? (
             <ul className={rows} role="list">
-              {query.data.map((domain) => (
+              {items.map((domain) => (
                 <li className={row} key={domain.name}>
                   <div className="tw:flex tw:flex-wrap tw:items-start tw:justify-between tw:gap-3">
                     <div className="tw:grid tw:min-w-0 tw:gap-1">
@@ -113,6 +116,9 @@ export function DomainsTab({ login }: { login: string }) {
             </ul>
           ) : (
             <p className={quiet}>No trust domains registered.</p>
+          )}
+          {items.length > 0 && (
+            <Pagination {...pagination} label="Trust domains" />
           )}
         </>
       )}

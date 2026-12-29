@@ -1,15 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
 import { getRouteApi, Link, useLinkProps } from "@tanstack/react-router";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { api, unwrap } from "../api/client";
 import { useSession } from "../auth";
-import { Button, buttonVariants } from "../components/ui/button";
+import { Pagination } from "../components/Pagination";
+import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { places } from "../layout/places";
+import { usePageSize } from "../pagination/pageSizePreference";
 
 const route = getRouteApi(places.search.to);
-const pageSize = 50;
-const maxPage = Math.floor(Number.MAX_SAFE_INTEGER / pageSize) + 1;
 const categories = [
   { kind: "project", label: "Projects" },
   { kind: "package", label: "Packages" },
@@ -41,9 +41,25 @@ function CategoryLink({
 
 export function SearchPage() {
   const { q = "", kind = "project", page: urlPage = 1 } = route.useSearch();
-  const page = urlPage <= maxPage ? urlPage : 1;
+  const pageSize = usePageSize();
+  const [activeSize, setActiveSize] = useState(pageSize);
+  const resetPage = activeSize !== pageSize;
+  if (resetPage && urlPage === 1) setActiveSize(pageSize);
+  const maxPage = Math.floor(Number.MAX_SAFE_INTEGER / pageSize) + 1;
+  const page = !resetPage && urlPage <= maxPage ? urlPage : 1;
   const offset = (page - 1) * pageSize;
   const navigate = route.useNavigate();
+  useEffect(() => {
+    if (resetPage && urlPage !== 1) {
+      void navigate({
+        search: {
+          q: q || undefined,
+          kind: kind === "package" ? kind : undefined,
+        },
+        replace: true,
+      });
+    }
+  }, [kind, navigate, q, resetPage, urlPage]);
   const field = useId();
   const [draft, setDraft] = useState({ q, value: q, invalid: false });
   if (draft.q !== q) setDraft({ q, value: q, invalid: false });
@@ -57,6 +73,7 @@ export function SearchPage() {
       q,
       kind,
       offset,
+      pageSize,
     ],
     enabled: Boolean(q) && !invalid && session.isSuccess,
     // Drop inactive results rather than retaining data from a prior session.
@@ -76,7 +93,13 @@ export function SearchPage() {
   };
   const data = results.data;
   const outOfRange = page > 1 && data?.items.length === 0;
-  let status: string;
+  const pageCount = Math.max(
+    1,
+    Math.min(maxPage, Math.ceil((data?.total ?? 0) / pageSize)),
+  );
+  const goToPage = (next: number) =>
+    void navigate({ search: { ...search, page: next > 1 ? next : undefined } });
+  let status: string | undefined;
   if (!q) status = "Enter part of a project or package name.";
   else if (invalid) status = "Edit the search term to see results.";
   else if (session.isError) status = "Could not check your session.";
@@ -86,8 +109,6 @@ export function SearchPage() {
   else if (data.total === 0)
     status =
       kind === "project" ? "No matching projects." : "No matching packages.";
-  else
-    status = `${offset + 1}–${offset + data.items.length} of ${data.total} ${kind === "project" ? "projects" : "packages"}`;
 
   return (
     <section className="search-page" aria-labelledby="search-heading">
@@ -154,9 +175,24 @@ export function SearchPage() {
           />
         ))}
       </nav>
-      <p className="search-status" role="status">
-        {status}
-      </p>
+      {data && !outOfRange && (
+        <Pagination
+          label="Search results"
+          page={page}
+          pageCount={pageCount}
+          start={data.items.length ? offset + 1 : 0}
+          end={offset + data.items.length}
+          total={data.total}
+          onPageChange={goToPage}
+          onPrevious={page > 1 ? () => goToPage(page - 1) : undefined}
+          onNext={page < pageCount ? () => goToPage(page + 1) : undefined}
+        />
+      )}
+      {status && (
+        <p className="search-status" role="status">
+          {status}
+        </p>
+      )}
       {q && !invalid && (session.isError || results.isError) ? (
         <Button
           type="button"
@@ -172,52 +208,27 @@ export function SearchPage() {
           Back to first page
         </Link>
       ) : data?.items.length ? (
-        <>
-          <ul className="search-results" aria-label="Search results">
-            {data.items.map(({ name, project }) => (
-              <li key={JSON.stringify([project, name])}>
-                {project == null ? (
-                  <Link to="/project/show/$project" params={{ project: name }}>
+        <ul className="search-results" aria-label="Search results">
+          {data.items.map(({ name, project }) => (
+            <li key={JSON.stringify([project, name])}>
+              {project == null ? (
+                <Link to="/project/show/$project" params={{ project: name }}>
+                  {name}
+                </Link>
+              ) : (
+                <>
+                  <Link
+                    to="/package/show/$project/$package"
+                    params={{ project, package: name }}
+                  >
                     {name}
                   </Link>
-                ) : (
-                  <>
-                    <Link
-                      to="/package/show/$project/$package"
-                      params={{ project, package: name }}
-                    >
-                      {name}
-                    </Link>
-                    <span>{project}</span>
-                  </>
-                )}
-              </li>
-            ))}
-          </ul>
-          {(page > 1 || offset + data.items.length < data.total) && (
-            <nav className="search-pagination" aria-label="Search pages">
-              {page > 1 && (
-                <Link
-                  className={buttonVariants({ variant: "outline" })}
-                  to={places.search.to}
-                  search={{ ...search, page: page > 2 ? page - 1 : undefined }}
-                >
-                  Previous
-                </Link>
+                  <span>{project}</span>
+                </>
               )}
-              <span>Page {page}</span>
-              {page < maxPage && offset + data.items.length < data.total && (
-                <Link
-                  className={buttonVariants({ variant: "outline" })}
-                  to={places.search.to}
-                  search={{ ...search, page: page + 1 }}
-                >
-                  Next
-                </Link>
-              )}
-            </nav>
-          )}
-        </>
+            </li>
+          ))}
+        </ul>
       ) : null}
     </section>
   );

@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { Pagination } from "../../components/Pagination";
+import { useClientPagination } from "../../pagination/usePagination";
 import {
   Link,
   useNavigate,
@@ -187,6 +189,10 @@ function ChangeSummary({
   path,
 }: CompareProps & { path?: string }) {
   const summary = useQuery(layerDiffOptions(project, from, to));
+  const page = useClientPagination(
+    summary.data && "changes" in summary.data ? summary.data.changes : [],
+    JSON.stringify([project, from, to]),
+  );
   if (summary.isPending) return <p role="status">Loading changed paths…</p>;
   if (summary.isError) return <DiffError error={summary.error} />;
   if (!("changes" in summary.data))
@@ -207,7 +213,7 @@ function ChangeSummary({
       )}
       <VirtualTable
         label="Changed paths"
-        data={changes}
+        data={page.items}
         minWidth="20rem"
         columns={[
           {
@@ -231,6 +237,7 @@ function ChangeSummary({
           },
         ]}
       />
+      <Pagination {...page.pagination} label="Changed paths" />
     </>
   );
 }

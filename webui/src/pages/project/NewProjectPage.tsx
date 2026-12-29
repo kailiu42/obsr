@@ -10,6 +10,7 @@ import { CreationDialog, CreationMetadataFields } from "../CreationDialog";
 import {
   type RepositoryDraft,
   RepositoriesEditor,
+  repositoryDraftError,
   repositoryInputs,
 } from "./RepositoriesEditor";
 
@@ -36,6 +37,7 @@ function ProjectCreation({ namespace }: { namespace?: string }) {
     select: (location) => location.state.creationProjectListAll,
   });
   const [repositories, setRepositories] = useState<RepositoryDraft[]>([]);
+  const [draftError, setDraftError] = useState<string>();
   const heading = namespace ? "Create Subproject" : "Create Project";
   const prefix = namespace ? `${namespace}:` : "";
   const canCreate =
@@ -88,6 +90,9 @@ function ProjectCreation({ namespace }: { namespace?: string }) {
           onSubmit={(event) => {
             event.preventDefault();
             if (busy) return;
+            const error = repositoryDraftError(repositories);
+            setDraftError(error);
+            if (error) return;
             const fields = new FormData(event.currentTarget);
             create.mutate(
               {
@@ -132,8 +137,12 @@ function ProjectCreation({ namespace }: { namespace?: string }) {
               <p>Optional. Add repositories to configure build targets.</p>
               <RepositoriesEditor
                 repositories={repositories}
-                onChange={setRepositories}
+                onChange={(next) => {
+                  setRepositories(next);
+                  setDraftError(undefined);
+                }}
               />
+              {draftError && <p role="alert">{draftError}</p>}
             </fieldset>
           </fieldset>
         </form>

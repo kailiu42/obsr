@@ -19,9 +19,11 @@ import { ResultsHeading } from "../../build/ResultsHeading";
 import { sourcePackageName } from "../../build/sourcePackage";
 import { buildCodes, buildStatuses } from "../../build/status";
 import { useResultsStream } from "../../build/useResultsStream";
+import { Pagination } from "../../components/Pagination";
 import { VirtualTable } from "../../components/VirtualTable";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
+import { useClientPagination } from "../../pagination/usePagination";
 
 const from = "/project/monitor/$project";
 type Row = Schema["ResultRow"];
@@ -206,6 +208,8 @@ export function ProjectMonitorPage() {
     }
     return [...options];
   }, [rows]);
+  const scope = JSON.stringify([project, repository, arch, pkg, status]);
+  const { items, pagination } = useClientPagination(filtered, scope);
 
   return (
     <section className="core-page core-monitor">
@@ -286,13 +290,14 @@ export function ProjectMonitorPage() {
           </dl>
         </details>
       </div>
+      <Pagination {...pagination} label="Build results" />
       <BuildStatusDetailsScope
         key={project}
         project={project}
         targets={targets}
         rows={rows}
       >
-        <MonitorMatrix data={filtered} columns={columns} visible={visible} />
+        <MonitorMatrix data={items} columns={columns} visible={visible} />
       </BuildStatusDetailsScope>
     </section>
   );

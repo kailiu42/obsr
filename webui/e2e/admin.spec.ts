@@ -471,6 +471,10 @@ test("worker monitor compares architectures and refreshes without exposing maske
   await expect(readinessScroll).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(
+    readiness.getByRole("combobox", { name: "Per page" }),
+  ).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(
     page.getByRole("region", { name: "Jobs by architecture" }),
   ).toBeFocused();
   const scheduler = page.getByRole("table", {

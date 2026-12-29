@@ -15,6 +15,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { queryClient, type Schema } from "../api/client";
 import { useDeleteResource } from "../api/queries/delete";
 import { resultsOptions } from "../api/queries/results";
+import { writePageSize } from "../pagination/pageSizePreference";
 import { createAppRouter } from "../router";
 import { authenticated } from "../test/fixtures";
 import {
@@ -26,9 +27,8 @@ import {
   revisions,
 } from "../test/fixtures/p1";
 import { problemResponse, server } from "../test/server";
-import { writePackagePageSize } from "./project/packagePageSizePreference";
 
-afterEach(() => localStorage.removeItem("obsr:packages-per-page"));
+afterEach(() => writePageSize(50));
 
 function browse(url: string, ...previous: string[]) {
   const history = createMemoryHistory({ initialEntries: [...previous, url] });
@@ -54,6 +54,12 @@ const singleTargetMatrix: Schema["ResultMatrix"] = {
 
 async function packageTable() {
   return within(await screen.findByRole("table", { name: "Packages" }));
+}
+
+function packagePager() {
+  return within(
+    screen.getByRole("navigation", { name: "Packages pagination" }),
+  );
 }
 
 const catalog = Array.from({ length: 76 }, (_, index) => ({
@@ -118,7 +124,7 @@ test("restores the explicit project visibility when navigating the same route's 
 
 test("loads only the bounded page selected by a direct package link", async () => {
   const requests = mockPackageList(() => catalog);
-  writePackagePageSize(25);
+  writePageSize(25);
   const history = browse(`${overview}?page=3&pageSize=100`, "/project");
   const table = await packageTable();
   expect(table.getByRole("link", { name: "pkg-051" })).toBeVisible();
@@ -210,7 +216,7 @@ test.each([
   "uses a bounded first page for invalid or overflowing search %s",
   async (page, size) => {
     const requests = mockPackageList(() => catalog);
-    writePackagePageSize(size);
+    writePageSize(size);
     browse(`${overview}?page=${page}`);
     expect(
       (await packageTable()).getByRole("link", { name: "pkg-001" }),
@@ -226,7 +232,7 @@ test("resets to page one on a size change or title filter, including mixed case"
   await screen.findByRole("heading", { name: project.title });
   expect(screen.getByText(project.description)).toBeVisible();
   await (await packageTable()).findByRole("link", { name: "pkg-051" });
-  await user.selectOptions(screen.getByLabelText("Packages per page"), "25");
+  await user.selectOptions(packagePager().getByLabelText("Per page"), "25");
   await (await packageTable()).findByRole("link", { name: "pkg-001" });
   expect(new URLSearchParams(history.location.search).get("page")).toBeNull();
   expect(new URLSearchParams(history.location.search).has("pageSize")).toBe(
@@ -234,7 +240,9 @@ test("resets to page one on a size change or title filter, including mixed case"
   );
   expect(requests.at(-1)).toEqual({ limit: "25", offset: "0" });
 
-  await user.click(screen.getByRole("button", { name: "Page 2" }));
+  const page = packagePager().getByRole("spinbutton", { name: "Page" });
+  await user.clear(page);
+  await user.type(page, "2{Enter}");
   await (await packageTable()).findByRole("link", { name: "pkg-026" });
   const filter = screen.getByRole("searchbox", { name: "Filter packages" });
   await user.type(filter, "  WoRlD  {Enter}");
@@ -252,12 +260,14 @@ test("resets to page one on a size change or title filter, including mixed case"
 test("reloads the first page after changing size without a URL change", async () => {
   const requests = mockPackageList(() => catalog);
   const history = browse(overview);
-  const size = await screen.findByLabelText("Packages per page");
+  await packageTable();
+  const size = packagePager().getByLabelText("Per page");
   await userEvent.selectOptions(size, "25");
-  await waitFor(() => expect(size).toHaveValue("25"));
-  expect(screen.getByRole("table", { name: "Packages" })).toHaveAttribute(
-    "aria-rowcount",
-    "26",
+  await waitFor(() =>
+    expect(screen.getByRole("table", { name: "Packages" })).toHaveAttribute(
+      "aria-rowcount",
+      "26",
+    ),
   );
   expect(history.location.search).toBe("");
   expect(requests).toEqual([
@@ -274,7 +284,7 @@ test("applies the pending filter at the new page size", async () => {
   });
   await act(async () => {
     fireEvent.change(filter, { target: { value: "world" } });
-    fireEvent.change(screen.getByLabelText("Packages per page"), {
+    fireEvent.change(packagePager().getByLabelText("Per page"), {
       target: { value: "25" },
     });
   });
@@ -286,23 +296,37 @@ test("applies the pending filter at the new page size", async () => {
   ]);
 });
 
-test("can change the page size for this visit when storage writes fail", async () => {
+test("shares the page size across Projects and Packages when storage writes fail", async () => {
   const requests = mockPackageList(() => catalog);
+  const projectLimits: (string | null)[] = [];
+  server.use(
+    http.get("/ui-api/v1/projects", ({ request }) => {
+      projectLimits.push(new URL(request.url).searchParams.get("limit"));
+      return HttpResponse.json({
+        items: [{ name: "Factory", title: "" }],
+        next_cursor: null,
+      });
+    }),
+  );
   const history = browse(overview);
-  const size = await screen.findByLabelText("Packages per page");
+  await packageTable();
   const storage = vi
     .spyOn(Storage.prototype, "setItem")
     .mockImplementation(() => {
       throw new DOMException("Storage is full", "QuotaExceededError");
     });
   try {
-    await userEvent.selectOptions(size, "25");
-    await waitFor(() => expect(size).toHaveValue("25"));
-    expect(screen.getByRole("table", { name: "Packages" })).toHaveAttribute(
-      "aria-rowcount",
-      "26",
+    await userEvent.selectOptions(
+      packagePager().getByLabelText("Per page"),
+      "25",
     );
-    await userEvent.click(screen.getByRole("button", { name: "Page 2" }));
+    await waitFor(() =>
+      expect(screen.getByRole("table", { name: "Packages" })).toHaveAttribute(
+        "aria-rowcount",
+        "26",
+      ),
+    );
+    await userEvent.click(packagePager().getByRole("button", { name: "Next" }));
     await (await packageTable()).findByRole("link", { name: "pkg-026" });
     expect(requests).toEqual([
       { limit: "50", offset: "0" },
@@ -311,15 +335,18 @@ test("can change the page size for this visit when storage writes fail", async (
     ]);
 
     await act(async () => history.push("/project"));
-    await screen.findByRole("searchbox", { name: "Search projects" });
+    const projects = await screen.findByRole("navigation", {
+      name: "Projects pagination",
+    });
+    expect(within(projects).getByLabelText("Per page")).toHaveValue("25");
+    expect(projectLimits).toEqual(["25"]);
     await act(async () => history.back());
-    expect(await screen.findByLabelText("Packages per page")).toHaveValue("50");
-    await (await packageTable()).findByRole("link", { name: "pkg-051" });
+    await (await packageTable()).findByRole("link", { name: "pkg-026" });
+    expect(packagePager().getByLabelText("Per page")).toHaveValue("25");
     expect(requests).toEqual([
       { limit: "50", offset: "0" },
       { limit: "25", offset: "0" },
       { limit: "25", offset: "25" },
-      { limit: "50", offset: "50" },
     ]);
   } finally {
     storage.mockRestore();
@@ -392,10 +419,10 @@ test("replaces a now-empty last page after deletion and refetches the new last p
     http.get("/ui-api/v1/session", () => HttpResponse.json(authenticated)),
     http.delete(`${packageListPath}/pkg-076`, deleteLast),
   );
-  writePackagePageSize(25);
+  writePageSize(25);
   const history = browse(`${overview}?page=4`, "/project");
   await (await packageTable()).findByRole("link", { name: "pkg-076" });
-  expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+  expect(packagePager().getByRole("button", { name: "Next" })).toBeDisabled();
 
   const { result } = renderHook(() => useDeleteResource("Factory", "pkg-076"), {
     wrapper: ({ children }) => (
@@ -441,7 +468,7 @@ test("links package statuses on a later page to their logs and leaves missing re
       } satisfies Schema["ResultMatrix"]),
     ),
   );
-  writePackagePageSize(25);
+  writePageSize(25);
   browse(`${overview}?page=2`);
   const table = await packageTable();
   const badge = await table.findByRole("link", {
@@ -1080,7 +1107,7 @@ test("loads older revisions with the numeric before cursor, preserving newest fi
     "1969-12-31T23:59:59.000Z",
   );
   expect(screen.queryByText("Initial package")).toBeNull();
-  await user.click(screen.getByRole("button", { name: "Load more" }));
+  await user.click(screen.getByRole("button", { name: "Next" }));
   await screen.findByText("Initial package");
   expect(
     screen.getByRole("link", { name: "Compare revision 1" }),
@@ -1089,8 +1116,10 @@ test("loads older revisions with the numeric before cursor, preserving newest fi
     screen
       .getAllByRole("link", { name: /^Revision \d+$/ })
       .map((link) => link.textContent),
-  ).toEqual(["Revision 2", "Revision 1"]);
-  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  ).toEqual(["Revision 1"]);
+  expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Previous" }));
+  expect(await screen.findByRole("link", { name: "Revision 2" })).toBeVisible();
 });
 
 test.each([

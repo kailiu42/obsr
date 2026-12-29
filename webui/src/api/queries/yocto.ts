@@ -1,4 +1,4 @@
-import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
+import { queryOptions } from "@tanstack/react-query";
 import { api, type Schema, unwrap } from "../client";
 
 const rolePath = "/ui-api/v1/projects/{project}/yocto";
@@ -56,23 +56,29 @@ export function writeYoctoConfig(
   return api.PUT(configPath, { params: { path: { project }, header }, body });
 }
 
-export function yoctoRevisionsOptions(project: string) {
-  return infiniteQueryOptions({
-    queryKey: ["yocto", project, "revisions"] as const,
-    initialPageParam: undefined as number | undefined,
-    async queryFn({ pageParam: before, signal }) {
+export function yoctoRevisionsOptions(
+  project: string,
+  limit: number,
+  before?: number,
+) {
+  return queryOptions({
+    queryKey: [...yoctoRevisionsKey(project), limit, before],
+    async queryFn({ signal }) {
       return unwrap(
         await api.GET(revisionsPath, {
           params: {
             path: { project },
-            query: { before, limit: 25 },
+            query: { before, limit },
           },
           signal,
         }),
       );
     },
-    getNextPageParam: (page) => page.next_before,
     staleTime: 30_000,
     retry: false,
   });
+}
+
+export function yoctoRevisionsKey(project: string) {
+  return ["yocto", project, "revisions"] as const;
 }

@@ -75,6 +75,43 @@ function frontendRow() {
 
 const refreshButton = () => screen.getByRole("button", { name: "Refresh" });
 
+test("counts the browser in inventory pages without moving the readiness page", async () => {
+  const workers = Array.from({ length: 50 }, (_, index) => ({
+    ...worker,
+    id: `worker-${index + 1}`,
+  }));
+  const architectures: Schema["ArchitectureReadiness"][] = Array.from(
+    { length: 51 },
+    (_, index) => ({
+      arch: `arch-${index + 1}`,
+      readiness: "ready",
+      scheduler_state: "running",
+      workers: { online: 1, available: 1, building: 0, offline: 0 },
+    }),
+  );
+  server.use(
+    http.get(componentsPath, () => snapshot(workers, [], architectures)),
+  );
+  const user = userEvent.setup();
+  openComponents();
+  const table = within(await screen.findByRole("table", inventory));
+  const pages = within(
+    screen.getByRole("navigation", { name: "Components pagination" }),
+  );
+  expect(await table.findByText("worker-49")).toBeVisible();
+  expect(table.getByText("obsr-webui")).toBeVisible();
+  expect(table.queryByText("worker-50")).toBeNull();
+
+  await user.click(pages.getByRole("button", { name: "Next" }));
+  expect(table.getByText("worker-50")).toBeVisible();
+  expect(table.queryByText("obsr-webui")).toBeNull();
+  const readiness = within(
+    screen.getByRole("table", { name: "Readiness by architecture" }),
+  );
+  expect(readiness.getByRole("rowheader", { name: "arch-50" })).toBeVisible();
+  expect(readiness.queryByRole("rowheader", { name: "arch-51" })).toBeNull();
+});
+
 test("shows readiness from the public snapshot even when component collection is incomplete", async () => {
   const cases = [
     ["x86_64", "running", "ready", "Ready"],

@@ -1,9 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type SubmitEvent, useId, useState } from "react";
+import { type SubmitEvent, useCallback, useId, useState } from "react";
 import { type Schema, sessionOptions } from "../api/client";
 import { ProblemError } from "../api/problem";
 import { type HistorySearch, historyQuery } from "../api/queries/history";
+import { Pagination } from "../components/Pagination";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import {
@@ -14,6 +15,7 @@ import {
   TableHeader,
   TableRow,
 } from "../components/ui/table";
+import { useCursorPagination } from "../pagination/usePagination";
 import { BuildStatusBadge } from "./BuildStatusBadge";
 
 const beijingOffset = 8 * 60 * 60 * 1000;
@@ -41,7 +43,7 @@ type HistoryProps = {
   project: string;
   packageName?: string;
   search: HistorySearch;
-  onSearch: (search: HistorySearch) => void;
+  onSearch: (search: HistorySearch, replace?: boolean) => void;
 };
 
 function dateInput(value?: string) {
@@ -178,8 +180,33 @@ export function HistoryView({
   onSearch,
 }: HistoryProps) {
   const session = useQuery(sessionOptions);
+  const onCursorChange = useCallback(
+    (cursor?: string, replace?: boolean) => {
+      const next = { ...search, cursor };
+      if (replace) onSearch(next, true);
+      else onSearch(next);
+    },
+    [onSearch, search],
+  );
+  const { cursor, pageSize, getPagination } = useCursorPagination(
+    JSON.stringify([
+      project,
+      packageName,
+      session.data?.user?.login,
+      search.mode,
+      ...fields.map(([name]) => search[name]),
+    ]),
+    search.cursor,
+    onCursorChange,
+  );
   const query = useQuery({
-    ...historyQuery(project, packageName, search, session.data?.user?.login),
+    ...historyQuery(
+      project,
+      packageName,
+      { ...search, cursor },
+      pageSize,
+      session.data?.user?.login,
+    ),
     enabled: session.isSuccess,
   });
   const heading =
@@ -192,8 +219,6 @@ export function HistoryView({
     error instanceof ProblemError &&
     (error.status === 401 || error.status === 403);
   const data = !error ? query.data : undefined;
-  const firstPage = () => onSearch({ ...search, cursor: undefined });
-  const nextCursor = data?.next_cursor;
 
   return (
     <div className="core-page tw:grid tw:min-w-0 tw:grid-cols-1 tw:gap-4">
@@ -271,27 +296,10 @@ export function HistoryView({
             : "Loading history…"}
         </p>
       )}
-      {(search.cursor || nextCursor) && (
-        <nav
-          aria-label="History pagination"
-          className="tw:flex tw:flex-wrap tw:gap-2"
-        >
-          {search.cursor && (
-            <Button variant="outline" type="button" onClick={firstPage}>
-              First page
-            </Button>
-          )}
-          {nextCursor && (
-            <Button
-              variant="outline"
-              type="button"
-              onClick={() => onSearch({ ...search, cursor: nextCursor })}
-            >
-              Next page
-            </Button>
-          )}
-        </nav>
-      )}
+      <Pagination
+        {...getPagination(data?.items.length, data?.next_cursor)}
+        label="History"
+      />
     </div>
   );
 }

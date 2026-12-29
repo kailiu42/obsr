@@ -1,8 +1,4 @@
-import {
-  useQuery,
-  useSuspenseInfiniteQuery,
-  useSuspenseQuery,
-} from "@tanstack/react-query";
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import {
   Link,
   useNavigate,
@@ -17,22 +13,38 @@ import {
 import { RevisionList } from "../../components/RevisionList";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
+import { useCursorPagination } from "../../pagination/usePagination";
 import { PackageRevisionDiff } from "./PackageRevisionDiff";
 
 const from = "/package/revisions/$project/$package";
 type Params = { project: string; package: string };
 
 function Revisions({ params }: { params: Params }) {
-  const revisions = useSuspenseInfiniteQuery(
-    revisionsOptions(params.project, params.package),
+  const { cursor, pageSize, getPagination } = useCursorPagination(
+    JSON.stringify([params.project, params.package]),
   );
+  const revisions = useQuery(
+    revisionsOptions(
+      params.project,
+      params.package,
+      pageSize,
+      cursor === undefined ? undefined : Number(cursor),
+    ),
+  );
+  const items = revisions.isError ? [] : (revisions.data?.items ?? []);
+  const next = revisions.isError ? undefined : revisions.data?.next_before;
   return (
     <RevisionList
-      pages={revisions.data.pages}
-      {...revisions}
+      items={items}
+      pagination={getPagination(
+        revisions.isError ? undefined : revisions.data?.items.length,
+        next == null ? undefined : String(next),
+      )}
       digest={({ srcmd5 }) => srcmd5}
       digestLabel="Source MD5"
       empty="This package has no revisions."
+      status={revisions.isPending ? "Loading revisions…" : undefined}
+      retry={revisions.isError ? () => void revisions.refetch() : undefined}
       renderLink={({ rev }) => (
         <>
           <Link

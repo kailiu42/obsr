@@ -6,8 +6,11 @@ import {
   credentialsPath,
   useChangeCredential,
 } from "../../api/queries/sourceAdmin";
+import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
+import { pageSizes } from "../../pagination/pageSizePreference";
+import { useClientPagination } from "../../pagination/usePagination";
 import {
   ConfirmSourceChange,
   Feedback,
@@ -28,6 +31,7 @@ export function CredentialsTab({ login }: { login: string }) {
   const query = useQuery(credentialsOptions(login));
   const change = useChangeCredential(login);
   const [removed, setRemoved] = useState(false);
+  const { items, pagination } = useClientPagination(query.data ?? [], login);
 
   return (
     <section className="tw:grid tw:min-w-0 tw:gap-4">
@@ -58,7 +62,7 @@ export function CredentialsTab({ login }: { login: string }) {
           />
           {query.data.length ? (
             <ul className={rows} role="list">
-              {query.data.map((credential) => (
+              {items.map((credential) => (
                 <li className={row} key={credential.name}>
                   <div className="tw:flex tw:flex-wrap tw:items-start tw:justify-between tw:gap-3">
                     <div className="tw:grid tw:min-w-0 tw:gap-1">
@@ -92,6 +96,9 @@ export function CredentialsTab({ login }: { login: string }) {
             </ul>
           ) : (
             <p className={quiet}>No credential scopes registered.</p>
+          )}
+          {items.length > 0 && (
+            <Pagination {...pagination} label="SCM credentials" />
           )}
         </>
       )}
@@ -181,14 +188,21 @@ function CredentialGrants({
   const grant = useChangeCredential(login);
   const revoke = useChangeCredential(login);
   const [scope, setScope] = useState<"project" | "domain">("project");
+  const projectGrants = useClientPagination(credential.project_grants);
+  const domainGrants = useClientPagination(credential.domain_grants);
   const groups = [
-    ["project", "Project grants", credential.project_grants],
-    ["domain", "Domain grants", credential.domain_grants],
+    [
+      "project",
+      "Project grants",
+      projectGrants,
+      credential.project_grants.length,
+    ],
+    ["domain", "Domain grants", domainGrants, credential.domain_grants.length],
   ] as const;
 
   return (
     <>
-      {groups.map(([kind, label, targets]) => (
+      {groups.map(([kind, label, { items: targets, pagination }, total]) => (
         <div key={kind} className="tw:grid tw:min-w-0 tw:gap-1">
           <h4 className="tw:m-0! tw:text-sm tw:font-semibold">{label}</h4>
           {targets.length ? (
@@ -222,6 +236,12 @@ function CredentialGrants({
             </ul>
           ) : (
             <p className={quiet}>None</p>
+          )}
+          {total > pageSizes[0] && (
+            <Pagination
+              {...pagination}
+              label={`${label} for ${credential.name}`}
+            />
           )}
         </div>
       ))}

@@ -90,6 +90,14 @@ for (const width of [390, 1365]) {
     const files = table.getByRole("rowheader");
     const first = files.first();
     const last = files.last();
+    const pagination = page.getByRole("navigation", {
+      name: "Binaries pagination",
+    });
+    await expect(files).toHaveCount(50);
+    await pagination.getByRole("button", { name: "Next" }).click();
+    await expect(files).toHaveCount(10);
+    await expect(last).toHaveText(binaries.at(-1)!.filename);
+    await pagination.getByLabel("Per page").selectOption("100");
     await expect(files).toHaveCount(binaries.length);
     await page.evaluate(() => document.fonts.ready.then(() => undefined));
     await scrollBrowseTable(table, first, "start");
@@ -324,7 +332,7 @@ for (const [path, heading] of [
   });
 }
 
-test("loads another page of projects and resets the list when visibility changes", async ({
+test("shows one page of projects and resets the cursor on search or visibility changes", async ({
   page,
 }) => {
   await page.route(
@@ -333,26 +341,45 @@ test("loads another page of projects and resets the list when visibility changes
       const params = new URL(route.request().url()).searchParams;
       const all = params.get("all") === "true";
       const next = params.get("cursor") === "Factory";
+      const q = params.get("q");
       return route.fulfill({
         json: {
-          items: [{ name: next ? "home:alice" : "Factory", title: "" }],
-          next_cursor: all && !next ? "Factory" : null,
+          items: [
+            {
+              name: next ? "home:alice" : q ? "Matching" : "Factory",
+              title: "",
+            },
+          ],
+          next_cursor: all && !next && !q ? "Factory" : null,
         } satisfies Schema["ProjectPage"],
       });
     },
   );
   await page.goto("/project");
   const toggle = page.getByRole("checkbox", { name: "Show all projects" });
+  const pager = page.getByRole("navigation", { name: "Projects pagination" });
+  const next = pager.getByRole("button", { name: "Next", exact: true });
+  const previous = pager.getByRole("button", { name: "Previous", exact: true });
   await toggle.check();
-  await page.getByRole("button", { name: "Load more" }).click();
+  await next.click();
   const home = page.getByRole("link", { name: "home:alice", exact: true });
   await expect(home).toHaveAttribute("href", "/project/show/home:alice");
-  await expect(
-    page.getByRole("link", { name: "Factory", exact: true }),
-  ).toBeVisible();
+  const factory = page.getByRole("link", { name: "Factory", exact: true });
+  await expect(factory).toHaveCount(0);
+  await previous.click();
+  await expect(factory).toBeVisible();
+  await next.click();
+  const search = page.getByRole("searchbox", { name: "Search projects" });
+  await search.fill("match");
+  await expect(page.getByRole("link", { name: "Matching" })).toBeVisible();
+  await expect(previous).toBeDisabled();
+  await search.clear();
+  await next.click();
+  await expect(home).toBeVisible();
   await toggle.uncheck();
+  await expect(factory).toBeVisible();
   await expect(home).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+  await expect(next).toBeDisabled();
 });
 
 test("keeps a 1,000-package list bounded across navigation, history and reload", async ({
@@ -382,7 +409,7 @@ test("keeps a 1,000-package list bounded across navigation, history and reload",
 
   const overview = "/project/show/Factory";
   const table = page.getByRole("table", { name: "Packages" });
-  const size = page.getByRole("combobox", { name: "Packages per page" });
+  const size = page.getByRole("combobox", { name: "Per page" });
   await page.goto(overview);
   await size.selectOption("25");
   await expect(table).toHaveAttribute("aria-rowcount", "26");
@@ -400,7 +427,7 @@ test("keeps a 1,000-package list bounded across navigation, history and reload",
   await expect(table).toHaveAttribute("aria-rowcount", "26");
   expect(requests).toEqual([first]);
 
-  await page.getByRole("button", { name: "Next page" }).click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(page).toHaveURL(/[?&]page=4(?:&|$)/);
   await filter.scrollIntoViewIfNeeded();
   await expect(table.getByRole("link", { name: "package-0076" })).toBeVisible();
@@ -436,15 +463,15 @@ test("keeps a 1,000-package list bounded across navigation, history and reload",
   await page.reload();
   await expect(filter).toHaveValue("utilities");
   await filter.scrollIntoViewIfNeeded();
-  await expect(
-    page.getByRole("combobox", { name: "Packages per page" }),
-  ).toHaveValue("25");
+  await expect(page.getByRole("combobox", { name: "Per page" })).toHaveValue(
+    "25",
+  );
   await expect(table.getByRole("link", { name: "package-0002" })).toBeVisible();
   await expect(table).toHaveAttribute("aria-rowcount", "26");
   expect(requests).toEqual([filtered]);
 });
 
-test("remembers packages per page after opening a package, switching project and reloading", async ({
+test("shares the page size between Packages, Projects and Monitor across reloads", async ({
   page,
 }) => {
   const factory = "/project/show/Factory";
@@ -453,18 +480,31 @@ test("remembers packages per page after opening a package, switching project and
     name: `other-${i + 1}`,
     title: "",
   }));
+  const requests: {
+    all: string | null;
+    limit: string | null;
+    cursor: string | null;
+  }[] = [];
   await page.route(
     (url) => url.pathname === "/ui-api/v1/projects",
-    (route) =>
-      route.fulfill({
-        json: {
-          items: [
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const all = params.get("all");
+      const cursor = params.get("cursor");
+      requests.push({ all, limit: params.get("limit"), cursor });
+      const items = cursor
+        ? [{ name: "Second", title: "" }]
+        : [
             { name: "Factory", title: "" },
             { name: "Other", title: "" },
-          ],
-          next_cursor: null,
+          ];
+      return route.fulfill({
+        json: {
+          items,
+          next_cursor: all === "true" && !cursor ? "next+page" : null,
         },
-      }),
+      });
+    },
   );
   await page.route("**/ui-api/v1/projects/Other", (route) =>
     route.fulfill({ json: { ...project, name: "Other", title: "Other" } }),
@@ -477,7 +517,7 @@ test("remembers packages per page after opening a package, switching project and
       ),
     }),
   );
-  const size = page.getByRole("combobox", { name: "Packages per page" });
+  const size = page.getByRole("combobox", { name: "Per page" });
   const table = page.getByRole("table", { name: "Packages" });
   await page.goto(factory);
   await size.selectOption("25");
@@ -496,6 +536,8 @@ test("remembers packages per page after opening a package, switching project and
     .getByRole("navigation", { name: "Site", exact: true })
     .getByRole("link", { name: "Projects", exact: true })
     .click();
+  await expect(size).toHaveValue("25");
+  expect(requests).toContainEqual({ all: "false", limit: "25", cursor: null });
   await page.getByRole("link", { name: "Other", exact: true }).click();
   for (const reload of [false, true]) {
     if (reload) await page.reload();
@@ -506,6 +548,24 @@ test("remembers packages per page after opening a package, switching project and
     ).toBeVisible();
     await expect(table).toHaveAttribute("aria-rowcount", "26");
   }
+  await page
+    .getByRole("navigation", { name: "Site", exact: true })
+    .getByRole("link", { name: "Monitor", exact: true })
+    .click();
+  await expect(page).toHaveURL("/monitor");
+  await expect(size).toHaveValue("25");
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(
+    page.getByRole("link", { name: "Second", exact: true }),
+  ).toHaveAttribute("href", "/project/monitor/Second");
+  await expect(
+    page.getByRole("heading", { name: "Recent projects" }),
+  ).toBeVisible();
+  expect(requests).toContainEqual({
+    all: "true",
+    limit: "25",
+    cursor: "next+page",
+  });
 });
 
 test("remembers project visibility across pages and reloads, with temporary URL overrides", async ({

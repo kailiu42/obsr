@@ -10,7 +10,7 @@ const plansPath = "/ui-api/v1/projects/Factory/yocto/plans";
 const unitsPath = `${plansPath}/standard/x86_64/units`;
 const sessionKey = "session";
 const list = yoctoPlansOptions(target.project, sessionKey);
-const oldPage = yoctoUnitsOptions(target, sessionKey, 1, "old-cursor");
+const oldPage = yoctoUnitsOptions(target, sessionKey, 1, "old-cursor", 50);
 
 function plans(id: number): Schema["YoctoTargetPlan"][] {
   return [

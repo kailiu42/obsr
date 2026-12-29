@@ -62,16 +62,17 @@ export function yoctoUnitsOptions(
   sessionKey: string,
   id: number,
   cursor: string | undefined,
+  limit: number,
 ) {
   const listKey = yoctoPlansOptions(project, sessionKey).queryKey;
   return queryOptions({
-    queryKey: [...listKey, repository, arch, id, "units", cursor],
+    queryKey: [...listKey, repository, arch, id, "units", cursor, limit],
     async queryFn({ client, signal }) {
       const page = unwrap(
         await api.GET(units, {
           params: {
             path: { project, repo: repository, arch },
-            query: { cursor, limit: 50 },
+            query: { cursor, limit },
           },
           signal,
         }),

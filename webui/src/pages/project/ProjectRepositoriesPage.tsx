@@ -1,11 +1,13 @@
 import { useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState } from "react";
+import type { Schema } from "../../api/client";
 import { ProblemError } from "../../api/problem";
 import { problemMessage } from "../../api/problemMessage";
 import { useReplaceRepositories } from "../../api/queries/create";
 import { projectOptions } from "../../api/queries/projects";
 import { useSession } from "../../auth";
+import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
 import {
   TableBody,
@@ -15,10 +17,13 @@ import {
   TableHeader,
   TableRow,
 } from "../../components/ui/table";
+import { pageSizes } from "../../pagination/pageSizePreference";
+import { useClientPagination } from "../../pagination/usePagination";
 import { FlagMatrix } from "./FlagMatrix";
 import {
   type RepositoryDraft,
   RepositoriesEditor,
+  repositoryDraftError,
   repositoryDrafts,
   repositoryInputs,
 } from "./RepositoriesEditor";
@@ -28,9 +33,45 @@ export function ProjectRepositoriesPage() {
   return <ProjectRepositories key={project} project={project} />;
 }
 
+function RepositoryPaths({
+  name,
+  paths,
+}: {
+  name: string;
+  paths: Schema["ProjectRepository"]["paths"];
+}) {
+  const { items, page, pageSize, pagination } = useClientPagination(paths);
+  return paths.length ? (
+    <>
+      <ol
+        className="tw:m-0 tw:list-decimal tw:ps-5"
+        start={(page - 1) * pageSize + 1}
+      >
+        {items.map((path) => (
+          <li key={`${path.project}/${path.repository}`}>
+            <Link
+              className="body-link tw:font-mono"
+              to="/repositories/$project"
+              params={{ project: path.project }}
+            >
+              {path.project}/{path.repository}
+            </Link>
+          </li>
+        ))}
+      </ol>
+      {paths.length > pageSizes[0] && (
+        <Pagination {...pagination} label={`${name} dependency paths`} />
+      )}
+    </>
+  ) : (
+    <span className="tw:text-muted-foreground">None</span>
+  );
+}
+
 function ProjectRepositories({ project }: { project: string }) {
   const source = useSuspenseQuery(projectOptions(project));
   const { repositories, permissions, meta_etag: etag } = source.data;
+  const { items, pagination } = useClientPagination(repositories);
   const session = useSession();
   const save = useReplaceRepositories(project);
   const headingId = useId();
@@ -42,6 +83,7 @@ function ProjectRepositories({ project }: { project: string }) {
     etag: string;
     repositories: RepositoryDraft[];
   } | null>(null);
+  const [draftError, setDraftError] = useState<string>();
   const editableEtag =
     session.data?.user && permissions.edit_meta ? etag : undefined;
   const canEdit = Boolean(editableEtag);
@@ -60,6 +102,7 @@ function ProjectRepositories({ project }: { project: string }) {
   function cancel() {
     save.reset();
     setDraft(null);
+    setDraftError(undefined);
   }
 
   async function reload() {
@@ -150,6 +193,9 @@ function ProjectRepositories({ project }: { project: string }) {
             onSubmit={(event) => {
               event.preventDefault();
               if (!canEdit || busy || conflict) return;
+              const error = repositoryDraftError(draft.repositories);
+              setDraftError(error);
+              if (error) return;
               save.mutate(
                 {
                   etag: draft.etag,
@@ -166,11 +212,13 @@ function ProjectRepositories({ project }: { project: string }) {
               <legend className="tw:sr-only">Repository settings</legend>
               <RepositoriesEditor
                 repositories={draft.repositories}
-                onChange={(repositories) =>
-                  setDraft({ etag: draft.etag, repositories })
-                }
+                onChange={(repositories) => {
+                  setDraft({ etag: draft.etag, repositories });
+                  setDraftError(undefined);
+                }}
               />
             </fieldset>
+            {draftError && <p role="alert">{draftError}</p>}
             <div className="core-toolbar">
               {canEdit && (
                 <Button type="submit" disabled={busy || conflict}>
@@ -212,29 +260,13 @@ function ProjectRepositories({ project }: { project: string }) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {repositories.map(({ name, paths, archs }) => (
+                {items.map(({ name, paths, archs }) => (
                   <TableRow key={name}>
                     <TableHead scope="row" className="tw:px-3 tw:font-mono">
                       {name}
                     </TableHead>
                     <TableCell className="tw:px-3">
-                      {paths.length ? (
-                        <ol className="tw:m-0 tw:list-decimal tw:ps-5">
-                          {paths.map((path) => (
-                            <li key={`${path.project}/${path.repository}`}>
-                              <Link
-                                className="body-link tw:font-mono"
-                                to="/repositories/$project"
-                                params={{ project: path.project }}
-                              >
-                                {path.project}/{path.repository}
-                              </Link>
-                            </li>
-                          ))}
-                        </ol>
-                      ) : (
-                        <span className="tw:text-muted-foreground">None</span>
-                      )}
+                      <RepositoryPaths name={name} paths={paths} />
                     </TableCell>
                     <TableCell className="tw:px-3">
                       {archs.length ? (
@@ -252,6 +284,9 @@ function ProjectRepositories({ project }: { project: string }) {
           <p className="tw:m-0 tw:rounded-lg tw:border tw:border-border tw:bg-muted tw:p-4 tw:text-sm tw:text-muted-foreground">
             No repositories configured.
           </p>
+        )}
+        {!draft && repositories.length > 0 && (
+          <Pagination {...pagination} label="Repositories" />
         )}
       </section>
       <FlagMatrix

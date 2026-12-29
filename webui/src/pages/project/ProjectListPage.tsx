@@ -1,13 +1,15 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { FolderPlus, Search } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
-import { projectsOptions } from "../../api/queries/projects";
+import { projectPageOptions } from "../../api/queries/projects";
 import { useSession } from "../../auth";
+import { Pagination } from "../../components/Pagination";
 import { Button, buttonVariants } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { VirtualTable } from "../../components/VirtualTable";
+import { useCursorPagination } from "../../pagination/usePagination";
 import { useCreationReturnFocus } from "../CreationDialog";
 import { PageHeading } from "../PageHeading";
 import {
@@ -52,14 +54,11 @@ export function ProjectListPage() {
     return () => clearTimeout(timer);
   }, [search, q]);
 
-  const projects = useInfiniteQuery(projectsOptions(q, all));
-  const pages = projects.data?.pages;
-  const rows = useMemo(() => {
-    if (!pages) return [];
-    if (pages.length === 1 && pages[0]) return pages[0].items;
-    return pages.flatMap((page) => page.items);
-  }, [pages]);
-  if (projects.isError && !projects.data) throw projects.error;
+  const { cursor, pageSize, getPagination } = useCursorPagination(
+    JSON.stringify([q, all]),
+  );
+  const projects = useQuery(projectPageOptions(q, all, pageSize, cursor));
+  const rows = projects.data?.items ?? [];
 
   return (
     <div className="core-page core-browse" ref={root}>
@@ -121,18 +120,42 @@ export function ProjectListPage() {
               Show all projects
             </label>
           </form>
-          <p role="status" className="core-muted browse-status">
-            {projects.isPending ? (
-              "Loading projects…"
-            ) : rows.length ? (
-              `${rows.length} ${rows.length === 1 ? "project" : "projects"} loaded`
-            ) : (
-              <span className="browse-empty">
-                {q ? "No matching projects." : "No public projects."}
-              </span>
-            )}
-          </p>
+          {(projects.isPending ||
+            (projects.isSuccess &&
+              !rows.length &&
+              !projects.data.next_cursor)) && (
+            <p role="status" className="core-muted browse-status">
+              {projects.isPending
+                ? "Loading projects…"
+                : q
+                  ? "No matching projects."
+                  : "No public projects."}
+            </p>
+          )}
         </search>
+        {projects.isError && (
+          <div className="core-toolbar browse-panel-head">
+            <p role="alert" className="core-error">
+              Could not load projects.
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void projects.refetch()}
+            >
+              Try again
+            </Button>
+          </div>
+        )}
+        <div className="browse-pagination">
+          <Pagination
+            {...getPagination(
+              projects.isSuccess ? rows.length : undefined,
+              projects.data?.next_cursor,
+            )}
+            label="Projects"
+          />
+        </div>
         {rows.length > 0 && (
           <VirtualTable
             label="Public Projects"
@@ -140,25 +163,6 @@ export function ProjectListPage() {
             columns={columns}
             minWidth="22rem"
           />
-        )}
-        {(projects.isFetchNextPageError || projects.hasNextPage) && (
-          <div className="core-toolbar browse-pager">
-            {projects.isFetchNextPageError && (
-              <p role="alert" className="core-error">
-                Could not load more projects. Try again.
-              </p>
-            )}
-            {projects.hasNextPage && (
-              <Button
-                variant="outline"
-                type="button"
-                disabled={projects.isFetching}
-                onClick={() => void projects.fetchNextPage()}
-              >
-                {projects.isFetchingNextPage ? "Loading…" : "Load more"}
-              </Button>
-            )}
-          </div>
         )}
       </div>
     </div>

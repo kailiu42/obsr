@@ -1,12 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useId, type ReactNode } from "react";
+import { useId, useMemo, type ReactNode } from "react";
 import type { Schema } from "../../api/client";
 import { workerStatusOptions } from "../../api/queries/instance";
 import { sourcePackageName } from "../../build/sourcePackage";
 import { ArchitectureReadiness } from "../../components/ArchitectureReadiness";
 import { SlidingNumber } from "../../components/motion-primitives/sliding-number";
 import { Spotlight } from "../../components/motion-primitives/spotlight";
+import { Pagination, type PaginationProps } from "../../components/Pagination";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
@@ -17,6 +18,7 @@ import {
   TableHead,
   TableHeader,
 } from "../../components/ui/table";
+import { useClientPagination } from "../../pagination/usePagination";
 import { AdminPage, adminProblemMessage } from "./AdminPage";
 
 type Snapshot = Schema["WorkerOverview"];
@@ -161,35 +163,40 @@ function MonitorTable({
   caption,
   columns,
   children,
+  pagination,
 }: {
   caption: string;
   columns: readonly string[];
   children: ReactNode;
+  pagination: Omit<PaginationProps, "label">;
 }) {
   const captionId = useId();
   return (
-    <div
-      className="tw:relative tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:text-card-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
-      role="region"
-      aria-labelledby={captionId}
-      tabIndex={0}
-    >
-      <table className="tw:w-full tw:border-collapse tw:text-sm">
-        <TableCaption className="tw:sr-only" id={captionId}>
-          {caption}
-        </TableCaption>
-        <TableHeader className="tw:bg-muted/50">
-          <tr>
-            {columns.map((column) => (
-              <TableHead className="tw:px-3" scope="col" key={column}>
-                {column}
-              </TableHead>
-            ))}
-          </tr>
-        </TableHeader>
-        <TableBody>{children}</TableBody>
-      </table>
-    </div>
+    <>
+      <div
+        className="tw:relative tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:text-card-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
+        role="region"
+        aria-labelledby={captionId}
+        tabIndex={0}
+      >
+        <table className="tw:w-full tw:border-collapse tw:text-sm">
+          <TableCaption className="tw:sr-only" id={captionId}>
+            {caption}
+          </TableCaption>
+          <TableHeader className="tw:bg-muted/50">
+            <tr>
+              {columns.map((column) => (
+                <TableHead className="tw:px-3" scope="col" key={column}>
+                  {column}
+                </TableHead>
+              ))}
+            </tr>
+          </TableHeader>
+          <TableBody>{children}</TableBody>
+        </table>
+      </div>
+      <Pagination {...pagination} label={caption} />
+    </>
   );
 }
 
@@ -231,51 +238,60 @@ function JobQueues({
   waiting,
   blocked,
 }: Pick<Snapshot, "waiting" | "blocked">) {
-  const arches = new Map<string, { waiting: number; blocked: number }>();
-  for (const { arch, jobs } of waiting)
-    arches.set(arch, { waiting: jobs, blocked: 0 });
-  for (const { arch, jobs } of blocked) {
-    const row = arches.get(arch);
-    if (row) row.blocked = jobs;
-    else arches.set(arch, { waiting: 0, blocked: jobs });
-  }
-  if (!arches.size)
+  const { rows, max } = useMemo(() => {
+    const arches = new Map<string, { waiting: number; blocked: number }>();
+    for (const { arch, jobs } of waiting)
+      arches.set(arch, { waiting: jobs, blocked: 0 });
+    for (const { arch, jobs } of blocked) {
+      const row = arches.get(arch);
+      if (row) row.blocked = jobs;
+      else arches.set(arch, { waiting: 0, blocked: jobs });
+    }
+    let max = 1;
+    for (const counts of arches.values()) {
+      max = Math.max(max, counts.waiting, counts.blocked);
+    }
+    return {
+      rows: [...arches].sort(([a], [b]) => a.localeCompare(b)),
+      max,
+    };
+  }, [waiting, blocked]);
+  const { items, pagination } = useClientPagination(rows);
+  if (!rows.length)
     return <p className={quietText}>No waiting or blocked jobs.</p>;
-
-  let max = 1;
-  for (const counts of arches.values()) {
-    max = Math.max(max, counts.waiting, counts.blocked);
-  }
 
   return (
     <MonitorTable
       caption="Jobs by architecture"
       columns={["Architecture", "Waiting", "Blocked"]}
+      pagination={pagination}
     >
-      {[...arches]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([arch, counts]) => (
-          <tr className={tableRow} key={arch}>
-            <TableHead scope="row" className={`tw:px-3 ${identifier}`}>
-              {arch}
-            </TableHead>
-            <QueueCell count={counts.waiting} max={max} color="tw:bg-chart-2" />
-            <QueueCell count={counts.blocked} max={max} color="tw:bg-chart-5" />
-          </tr>
-        ))}
+      {items.map(([arch, counts]) => (
+        <tr className={tableRow} key={arch}>
+          <TableHead scope="row" className={`tw:px-3 ${identifier}`}>
+            {arch}
+          </TableHead>
+          <QueueCell count={counts.waiting} max={max} color="tw:bg-chart-2" />
+          <QueueCell count={counts.blocked} max={max} color="tw:bg-chart-5" />
+        </tr>
+      ))}
     </MonitorTable>
   );
 }
 
 function Schedulers({ schedulers }: Pick<Snapshot, "schedulers">) {
+  const { items, pagination } = useClientPagination(schedulers);
+  const max = useMemo(() => {
+    let max = 1;
+    for (const { queue } of schedulers) {
+      for (const [name] of schedulerQueues) {
+        max = Math.max(max, queue?.[name] ?? 0);
+      }
+    }
+    return max;
+  }, [schedulers]);
   if (!schedulers.length) {
     return <p className={quietText}>No scheduler status reported.</p>;
-  }
-  let max = 1;
-  for (const { queue } of schedulers) {
-    for (const [name] of schedulerQueues) {
-      max = Math.max(max, queue?.[name] ?? 0);
-    }
   }
 
   return (
@@ -288,8 +304,9 @@ function Schedulers({ schedulers }: Pick<Snapshot, "schedulers">) {
         "Started",
         ...schedulerQueues.map(([, label]) => label),
       ]}
+      pagination={pagination}
     >
-      {schedulers.map(({ arch, partition, state, start_time, queue }) => (
+      {items.map(({ arch, partition, state, start_time, queue }) => (
         <tr className={tableRow} key={`${arch}/${partition ?? ""}`}>
           <TableHead scope="row" className={`tw:px-3 ${identifier}`}>
             {arch}
@@ -320,6 +337,7 @@ function Schedulers({ schedulers }: Pick<Snapshot, "schedulers">) {
 }
 
 function Jobs({ jobs }: { jobs: Snapshot["building_jobs"] }) {
+  const { items, pagination } = useClientPagination(jobs);
   if (!jobs.length) {
     return <p className={quietText}>No jobs are currently building.</p>;
   }
@@ -334,41 +352,46 @@ function Jobs({ jobs }: { jobs: Snapshot["building_jobs"] }) {
         "Target",
         "Repository",
       ]}
+      pagination={pagination}
     >
-      {jobs.map(({ worker_id, host_arch, arch, start_time, target }, index) => (
-        <tr className={tableRow} key={index}>
-          <TableHead scope="row" className={`tw:px-3 ${identifier}`}>
-            {worker_id}
-          </TableHead>
-          <TableCell className={identifier}>{host_arch}</TableCell>
-          <TableCell className={identifier}>{arch}</TableCell>
-          <TableCell>
-            <Timestamp milliseconds={start_time * 1000} />
-          </TableCell>
-          {target ? (
-            <>
-              <TableCell className={identifier}>
-                <Link
-                  className="body-link"
-                  to="/package/show/$project/$package"
-                  params={{
-                    project: target.project,
-                    package: sourcePackageName(target.package),
-                  }}
-                  search={{}}
-                >
-                  {target.project} / {target.package}
-                </Link>
-              </TableCell>
-              <TableCell className={identifier}>{target.repository}</TableCell>
-            </>
-          ) : (
-            <TableCell colSpan={2}>
-              <Badge variant="outline">Restricted</Badge>
+      {items.map(
+        ({ worker_id, host_arch, arch, start_time, target }, index) => (
+          <tr className={tableRow} key={(pagination.start ?? 1) + index}>
+            <TableHead scope="row" className={`tw:px-3 ${identifier}`}>
+              {worker_id}
+            </TableHead>
+            <TableCell className={identifier}>{host_arch}</TableCell>
+            <TableCell className={identifier}>{arch}</TableCell>
+            <TableCell>
+              <Timestamp milliseconds={start_time * 1000} />
             </TableCell>
-          )}
-        </tr>
-      ))}
+            {target ? (
+              <>
+                <TableCell className={identifier}>
+                  <Link
+                    className="body-link"
+                    to="/package/show/$project/$package"
+                    params={{
+                      project: target.project,
+                      package: sourcePackageName(target.package),
+                    }}
+                    search={{}}
+                  >
+                    {target.project} / {target.package}
+                  </Link>
+                </TableCell>
+                <TableCell className={identifier}>
+                  {target.repository}
+                </TableCell>
+              </>
+            ) : (
+              <TableCell colSpan={2}>
+                <Badge variant="outline">Restricted</Badge>
+              </TableCell>
+            )}
+          </tr>
+        ),
+      )}
     </MonitorTable>
   );
 }

@@ -45,11 +45,12 @@ test("restores pagination through history and resets it after query and category
       const params = new URL(route.request().url()).searchParams;
       requests.push(Object.fromEntries(params));
       const offset = Number(params.get("offset"));
+      const limit = Number(params.get("limit"));
       const query = params.get("q");
       const project = params.get("kind") === "package" ? "Factory" : null;
       const total = 51;
       const items = Array.from(
-        { length: Math.min(50, total - offset) },
+        { length: Math.max(0, Math.min(limit, total - offset)) },
         (_, index) => ({ name: `${query}-${offset + index + 1}`, project }),
       );
       return route.fulfill({ json: { items, total } });
@@ -68,13 +69,13 @@ test("restores pagination through history and resets it after query and category
   const packageCategory = categories.getByRole("link", { name: "Packages" });
   await expect(projectCategory).toHaveAttribute("aria-current", "page");
   await expect(packageCategory).not.toHaveAttribute("aria-current", "page");
-  await page.getByRole("link", { name: "Next", exact: true }).click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(second).toBeVisible();
   await page.goBack();
   await expect(first).toBeVisible();
   await page.goForward();
   await expect(second).toBeVisible();
-  const previous = page.getByRole("link", { name: "Previous", exact: true });
+  const previous = page.getByRole("button", { name: "Previous", exact: true });
   await expect(previous).toBeVisible();
 
   await input.fill("  tools  ");
@@ -82,9 +83,9 @@ test("restores pagination through history and resets it after query and category
   const firstTool = page.getByRole("link", { name: "tools-1", exact: true });
   await expect(firstTool).toBeVisible();
   await expect(input).toHaveValue("tools");
-  await expect(previous).toHaveCount(0);
+  await expect(previous).toBeDisabled();
 
-  await page.getByRole("link", { name: "Next", exact: true }).click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(
     page.getByRole("link", { name: "tools-51", exact: true }),
   ).toBeVisible();
@@ -94,9 +95,22 @@ test("restores pagination through history and resets it after query and category
     "/package/show/Factory/tools-1",
   );
   await expect(input).toHaveValue("tools");
-  await expect(previous).toHaveCount(0);
+  await expect(previous).toBeDisabled();
   await expect(packageCategory).toHaveAttribute("aria-current", "page");
   await expect(projectCategory).not.toHaveAttribute("aria-current", "page");
+  const pager = page.getByRole("navigation", {
+    name: "Search results pagination",
+  });
+  await pager.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(pager.getByRole("status")).toHaveText("51–51 of 51");
+  await pager.getByLabel("Per page").selectOption("25");
+  await expect(pager.getByRole("status")).toHaveText("1–25 of 51");
+  await expect(firstTool).toBeVisible();
+  expect(new URL(page.url()).searchParams.has("page")).toBe(false);
+  expect(new URL(page.url()).searchParams.has("pageSize")).toBe(false);
+  expect(requests.filter(({ limit }) => limit === "25")).toEqual([
+    { q: "tools", kind: "package", limit: "25", offset: "0" },
+  ]);
   expect(requests).toEqual(
     expect.arrayContaining([
       { q: "widget", kind: "project", limit: "50", offset: "0" },

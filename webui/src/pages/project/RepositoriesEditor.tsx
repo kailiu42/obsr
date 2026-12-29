@@ -4,10 +4,13 @@ import type { Schema } from "../../api/client";
 import { problemMessage } from "../../api/problemMessage";
 import { architecturesOptions } from "../../api/queries/create";
 import { projectOptions, projectsOptions } from "../../api/queries/projects";
+import { Pagination } from "../../components/Pagination";
 import { Autocomplete } from "../../components/ui/autocomplete";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { useDebouncedValue } from "../../hooks/useDebouncedValue";
+import { pageSizes } from "../../pagination/pageSizePreference";
+import { useClientPagination } from "../../pagination/usePagination";
 
 type PathDraft = Schema["RepositoryPathInput"] & { id: number };
 export type RepositoryDraft = Omit<Schema["RepositoryInput"], "paths"> & {
@@ -46,9 +49,18 @@ type UpdateRepository = (
   update: (draft: RepositoryDraft) => RepositoryDraft,
 ) => void;
 
+type DefaultsState = {
+  nameTouched?: boolean;
+  archsTouched?: boolean;
+  used?: boolean;
+};
+
 export function RepositoriesEditor({ repositories, onChange }: Props) {
   const nextId = useRef(1);
   const latest = useRef(repositories);
+  const defaults = useRef(new Map<number, DefaultsState>());
+  const { items, pagination, page, pageSize, goToPage } =
+    useClientPagination(repositories);
   const catalog = useQuery({
     ...architecturesOptions(),
     enabled: repositories.length > 0,
@@ -107,24 +119,26 @@ export function RepositoriesEditor({ repositories, onChange }: Props) {
           )}
         </>
       )}
-      {repositories.map((repository, index) => (
+      {items.map((repository, index) => (
         <RepositoryFields
           key={repository.id}
-          index={index}
+          index={(page - 1) * pageSize + index}
           draft={repository}
           catalog={catalog.data}
-          duplicateName={
-            repository.id > 0 &&
-            repository.name !== "" &&
-            repositories.some(
-              ({ id, name }) =>
-                id !== repository.id && name === repository.name,
-            )
-          }
+          duplicateName={hasDuplicateName(repositories, repository)}
+          getDefaults={() => {
+            let state = defaults.current.get(repository.id);
+            if (!state) {
+              state = {};
+              defaults.current.set(repository.id, state);
+            }
+            return state;
+          }}
           onChange={(update) => updateRepository(repository.id, update)}
-          onRemove={() =>
-            change(latest.current.filter(({ id }) => id !== repository.id))
-          }
+          onRemove={() => {
+            defaults.current.delete(repository.id);
+            change(latest.current.filter(({ id }) => id !== repository.id));
+          }}
           newPath={() => ({
             id: nextId.current++,
             project: "",
@@ -132,15 +146,20 @@ export function RepositoriesEditor({ repositories, onChange }: Props) {
           })}
         />
       ))}
+      {repositories.length > 0 && (
+        <Pagination {...pagination} label="Repository settings" />
+      )}
       <Button
         type="button"
         variant="outline"
-        onClick={() =>
-          change([
+        onClick={() => {
+          const next = [
             ...latest.current,
             { id: nextId.current++, name: "", paths: [], archs: [] },
-          ])
-        }
+          ];
+          change(next);
+          goToPage(Math.ceil(next.length / pageSize));
+        }}
       >
         Add repository
       </Button>
@@ -149,12 +168,48 @@ export function RepositoriesEditor({ repositories, onChange }: Props) {
 }
 
 const repositoryNamePattern = String.raw`(?!0$)(?![_.])[^:\/]+`;
+const repositoryName = new RegExp(`^(?:${repositoryNamePattern})$`, "v");
+
+function hasDuplicateName(
+  repositories: readonly RepositoryDraft[],
+  draft: RepositoryDraft,
+) {
+  return (
+    draft.id > 0 &&
+    draft.name !== "" &&
+    repositories.some(({ id, name }) => id !== draft.id && name === draft.name)
+  );
+}
+
+// Visible controls retain native validation; also validate every off-page
+// input before sending a replacement or creation request.
+export function repositoryDraftError(
+  repositories: readonly RepositoryDraft[],
+): string | undefined {
+  for (const [index, draft] of repositories.entries()) {
+    const row = `Repository ${index + 1}`;
+    if (draft.id > 0) {
+      if (draft.name.length > 200 || !repositoryName.test(draft.name))
+        return `${row}: enter a valid repository name.`;
+      if (hasDuplicateName(repositories, draft))
+        return `${row}: choose a different repository name.`;
+    }
+    for (const [pathIndex, path] of draft.paths.entries()) {
+      const pathRow = `${row}, path ${pathIndex + 1}`;
+      if (!path.project || path.project.length > 200)
+        return `${pathRow}: enter a project name.`;
+      if (path.repository.length > 200 || !repositoryName.test(path.repository))
+        return `${pathRow}: enter a valid repository name.`;
+    }
+  }
+}
 
 function RepositoryFields({
   index,
   draft,
   catalog,
   duplicateName,
+  getDefaults,
   onChange,
   onRemove,
   newPath,
@@ -163,16 +218,15 @@ function RepositoryFields({
   draft: RepositoryDraft;
   catalog: Schema["Architecture"][] | undefined;
   duplicateName: boolean;
+  getDefaults: () => DefaultsState;
   onChange: UpdateRepository;
   onRemove: () => void;
   newPath: () => PathDraft;
 }) {
   const field = useId();
   const nameInput = useRef<HTMLInputElement>(null);
-  const nameTouched = useRef(false);
-  const archsTouched = useRef(false);
-  const defaultsUsed = useRef(false);
   const { name, archs, paths } = draft;
+  const pathPage = useClientPagination(paths);
   // The API preserves settings outside this form only for unchanged names.
   const existing = draft.id <= 0;
   const unlisted = archs.filter(
@@ -185,7 +239,7 @@ function RepositoryFields({
   }, [nameError]);
 
   function toggleArch(archName: string, checked: boolean) {
-    archsTouched.current = true;
+    getDefaults().archsTouched = true;
     onChange((current) => ({
       ...current,
       archs: checked
@@ -195,14 +249,15 @@ function RepositoryFields({
   }
 
   function applyDefaults(path: PathDraft, target: Schema["ProjectRepository"]) {
-    if (defaultsUsed.current) return;
+    const defaults = getDefaults();
+    if (defaults.used) return;
     onChange((current) => {
       if (!current.paths.includes(path)) return current;
-      defaultsUsed.current = true;
+      defaults.used = true;
       const name =
-        !nameTouched.current && !current.name ? target.name : current.name;
+        !defaults.nameTouched && !current.name ? target.name : current.name;
       const archs =
-        !archsTouched.current &&
+        !defaults.archsTouched &&
         current.archs.length === 0 &&
         target.archs.length
           ? target.archs
@@ -237,7 +292,7 @@ function RepositoryFields({
           aria-invalid={duplicateName || undefined}
           aria-describedby={duplicateName ? `${field}-name-error` : undefined}
           onChange={(event) => {
-            nameTouched.current = true;
+            getDefaults().nameTouched = true;
             const name = event.target.value;
             onChange((current) => ({ ...current, name }));
           }}
@@ -301,10 +356,10 @@ function RepositoryFields({
         <legend className="tw:mb-2 tw:text-sm tw:font-semibold">
           Dependency paths
         </legend>
-        {paths.map((path, i) => (
+        {pathPage.items.map((path, i) => (
           <PathFields
             key={path.id}
-            index={i}
+            index={(pathPage.page - 1) * pathPage.pageSize + i}
             path={path}
             onMatch={existing ? undefined : applyDefaults}
             onChange={(next) =>
@@ -324,11 +379,20 @@ function RepositoryFields({
             }
           />
         ))}
+        {paths.length > pageSizes[0] && (
+          <Pagination
+            {...pathPage.pagination}
+            label={`Repository ${index + 1} dependency paths`}
+          />
+        )}
         <Button
           type="button"
           variant="outline"
           onClick={() => {
             const path = newPath();
+            pathPage.goToPage(
+              Math.ceil((paths.length + 1) / pathPage.pageSize),
+            );
             onChange((current) => ({
               ...current,
               paths: [...current.paths, path],

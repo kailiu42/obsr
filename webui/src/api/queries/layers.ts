@@ -41,10 +41,11 @@ async function fetchSnapshots(
   project: string,
   before: number | undefined,
   signal: AbortSignal,
+  limit: number,
 ) {
   return unwrap(
     await api.GET(snapshotsPath, {
-      params: { path: { project }, query: { before, limit: 100 } },
+      params: { path: { project }, query: { before, limit } },
       signal,
     }),
   );
@@ -55,8 +56,21 @@ export function layerSnapshotsOptions(project: string) {
     queryKey: ["layer", project, "snapshots"],
     initialPageParam: undefined as number | undefined,
     queryFn: ({ pageParam, signal }) =>
-      fetchSnapshots(project, pageParam, signal),
+      fetchSnapshots(project, pageParam, signal, 100),
     getNextPageParam: (page) => page.next_before,
+    staleTime,
+    retry: false,
+  });
+}
+
+export function layerSnapshotsPageOptions(
+  project: string,
+  limit: number,
+  before?: number,
+) {
+  return queryOptions({
+    queryKey: ["layer", project, "snapshots", limit, before],
+    queryFn: ({ signal }) => fetchSnapshots(project, before, signal, limit),
     staleTime,
     retry: false,
   });

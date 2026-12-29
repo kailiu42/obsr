@@ -1,11 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
-import { useId, useState, type ReactNode } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import type { Schema } from "../../api/client";
 import {
   resourcePoolsOptions,
   resourceStatisticsOptions,
 } from "../../api/queries/resources";
 import { useSession } from "../../auth";
+import { Pagination } from "../../components/Pagination";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import {
@@ -16,6 +17,7 @@ import {
   TableHeader,
   TableRow,
 } from "../../components/ui/table";
+import { useClientPagination } from "../../pagination/usePagination";
 import {
   formatBytes,
   formatCores,
@@ -72,16 +74,19 @@ function ResourceSizing({ login }: { login: string }) {
   const statistics = useQuery(resourceStatisticsOptions(login, days));
   const poolSnapshot = pools.data?.snapshot;
   const statsSnapshot = statistics.data?.snapshot;
-  const poolsByName = new Map<string, { live?: Pool; stats?: Statistics }>();
-  for (const live of poolSnapshot?.pools ?? []) {
-    poolsByName.set(live.pool, { live });
-  }
-  for (const stats of statsSnapshot?.pools ?? []) {
-    const pool = poolsByName.get(stats.pool);
-    if (pool) pool.stats = stats;
-    else poolsByName.set(stats.pool, { stats });
-  }
-  const groups = [...poolsByName].sort(([a], [b]) => a.localeCompare(b));
+  const groups = useMemo(() => {
+    const poolsByName = new Map<string, { live?: Pool; stats?: Statistics }>();
+    for (const live of poolSnapshot?.pools ?? []) {
+      poolsByName.set(live.pool, { live });
+    }
+    for (const stats of statsSnapshot?.pools ?? []) {
+      const pool = poolsByName.get(stats.pool);
+      if (pool) pool.stats = stats;
+      else poolsByName.set(stats.pool, { stats });
+    }
+    return [...poolsByName].sort(([a], [b]) => a.localeCompare(b));
+  }, [poolSnapshot, statsSnapshot]);
+  const { items, pagination } = useClientPagination(groups, String(days));
 
   return (
     <div className="tw:grid tw:min-w-0 tw:gap-6">
@@ -133,7 +138,7 @@ function ResourceSizing({ login }: { login: string }) {
         </SnapshotPanel>
       </div>
 
-      {groups.map(([name, { live, stats }], index) => {
+      {items.map(([name, { live, stats }], index) => {
         const heading = `${id}-pool-${index}`;
         return (
           <section
@@ -160,6 +165,7 @@ function ResourceSizing({ login }: { login: string }) {
           </section>
         );
       })}
+      {groups.length > 0 && <Pagination {...pagination} label="Pools" />}
     </div>
   );
 }

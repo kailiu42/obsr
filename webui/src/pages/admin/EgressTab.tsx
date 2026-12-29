@@ -5,8 +5,10 @@ import {
   originsPath,
   useChangeOrigin,
 } from "../../api/queries/sourceAdmin";
+import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
+import { useClientPagination } from "../../pagination/usePagination";
 import {
   ConfirmSourceChange,
   Feedback,
@@ -26,6 +28,7 @@ export function EgressTab({ login }: { login: string }) {
   const remove = useChangeOrigin(login);
   const title = useId();
   const [removed, setRemoved] = useState("");
+  const { items, pagination } = useClientPagination(query.data ?? [], login);
 
   return (
     <section className="tw:grid tw:min-w-0 tw:gap-4">
@@ -104,7 +107,7 @@ export function EgressTab({ login }: { login: string }) {
           <Feedback status={removed} />
           {query.data.length ? (
             <ul className={rows} role="list">
-              {query.data.map(({ host, port, created_by }) => {
+              {items.map(({ host, port, created_by }) => {
                 const origin = `https://${host}:${port}`;
                 return (
                   <li className={row} key={origin}>
@@ -138,6 +141,9 @@ export function EgressTab({ login }: { login: string }) {
             </ul>
           ) : (
             <p className={quiet}>No public HTTPS origins allowlisted.</p>
+          )}
+          {items.length > 0 && (
+            <Pagination {...pagination} label="Outbound origins" />
           )}
         </>
       )}
