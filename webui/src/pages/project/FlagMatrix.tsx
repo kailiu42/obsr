@@ -3,6 +3,7 @@ import { useLocation } from "@tanstack/react-router";
 import { useEffect, useId, useRef } from "react";
 import type { Schema } from "../../api/client";
 import {
+  flagBaselineOptions,
   flagsOptions,
   packageFlagsOptions,
   type ProjectFlags,
@@ -21,7 +22,12 @@ import {
   TableRow,
 } from "../../components/ui/table";
 import { useClientPagination } from "../../pagination/usePagination";
-import { flagCells, type FlagChoice, setFlagRule } from "./flagRules";
+import {
+  flagCells,
+  packageFlagCells,
+  type FlagChoice,
+  setFlagRule,
+} from "./flagRules";
 
 const columns = [
   ["build", "Build"],
@@ -74,22 +80,45 @@ function wideScopes(
 const scopeKey = ({ repository, arch }: Scope) =>
   JSON.stringify([repository ?? null, arch ?? null]);
 
+function sourceLabel(
+  source: Scope & {
+    level: "package" | "project" | "config" | "default" | "unavailable";
+  },
+) {
+  switch (source.level) {
+    case "default":
+      return "Default";
+    case "config":
+      return "Configuration";
+    case "unavailable":
+      return "Unavailable";
+    case "package":
+      return `Package · ${scopeLabel(source)}`;
+    case "project":
+      return `Project · ${scopeLabel(source)}`;
+  }
+}
+
 function FlagTables({
   repositories,
   settings,
   savedRules,
-  fallback,
+  isPackage = false,
+  packageTargets = [],
   update,
 }: {
   repositories: Props["repositories"];
   settings: ProjectFlags;
   savedRules: ProjectFlags["flags"];
-  fallback?: ProjectFlags;
+  isPackage?: boolean;
+  packageTargets?: Schema["ProjectFlagTarget"][];
   update?: (change: (body: ProjectFlags) => ProjectFlags) => void;
 }) {
   const helpId = useId();
-  const cell = flagCells(settings, fallback);
-  const level = fallback ? "Package" : "Project";
+  const cell = isPackage
+    ? packageFlagCells(settings.flags, packageTargets)
+    : flagCells(settings);
+  const level = isPackage ? "Package" : "Project";
   const wide = wideScopes(repositories, settings.targets, savedRules);
   const targets = new Map(
     settings.targets.map((target) => [scopeKey(target), target]),
@@ -150,13 +179,10 @@ function FlagTables({
                     )}
                   </TableHead>
                   {columns.map(([kind, label]) => {
-                    const { direct, inherited, effective, source } = cell(
-                      kind,
-                      repository,
-                      arch,
-                    );
+                    const value = cell(kind, repository, arch);
+                    const { direct, inherited, effective, source } = value;
                     const inheritLabel = configured
-                      ? `Inherit (${labels[inherited].toLowerCase()})`
+                      ? `Inherit (${inherited === null ? "unknown" : labels[inherited].toLowerCase()})`
                       : labels.inherit;
                     const effectiveId = `${helpId}-${byTarget}-${index}-${kind}`;
                     return (
@@ -179,7 +205,7 @@ function FlagTables({
                                   repository,
                                   arch,
                                   choice,
-                                  Boolean(fallback),
+                                  isPackage,
                                 ),
                               );
                             }}
@@ -206,11 +232,19 @@ function FlagTables({
                             id={effectiveId}
                             className="tw:mt-1 tw:block tw:text-xs tw:text-muted-foreground"
                           >
-                            Effective: {labels[effective]} (
-                            {source.level === "default"
-                              ? "Default"
-                              : `${source.level === "package" ? "Package" : "Project"} · ${scopeLabel(source)}`}
-                            )
+                            Effective:{" "}
+                            {effective === null ? "Unknown" : labels[effective]}{" "}
+                            ({sourceLabel(source)})
+                            {direct !== "inherit" &&
+                              "inheritedSource" in value && (
+                                <span className="tw:block">
+                                  Without override:{" "}
+                                  {inherited === null
+                                    ? "Unknown"
+                                    : labels[inherited]}{" "}
+                                  ({sourceLabel(value.inheritedSource)})
+                                </span>
+                              )}
                           </span>
                         )}
                       </TableCell>
@@ -230,7 +264,7 @@ function FlagTables({
       <p className="tw:m-0 tw:max-w-prose tw:text-sm tw:text-muted-foreground">
         Inherit removes the rule at that scope. Target values use the most
         specific matching rule: target, repository, architecture, then All.
-        {fallback
+        {isPackage
           ? " Package rules take precedence over project rules."
           : settings.maintenanceRelease &&
             " Changing the first or last exact Build rule may add rules to keep other targets unchanged."}
@@ -321,17 +355,17 @@ function PackageFlagEditor({
   mayEdit,
   refreshPermissions,
 }: Props & { packageName: string }) {
-  const projectSource = useQuery(flagsOptions(project));
+  const projectSource = useQuery(flagBaselineOptions(project));
   const source = useQuery(packageFlagsOptions(project, packageName));
   const save = useReplacePackageFlags(project, packageName);
-  const fallback = projectSource.data?.body;
+  const fallback = projectSource.isError ? undefined : projectSource.data;
   return (
     <>
       {projectSource.isError && (
         <div className="tw:grid tw:justify-items-start tw:gap-2">
           <p role="alert" className="tw:m-0 tw:text-sm">
             Could not load project flags. Effective package values are
-            unavailable until the project rules are loaded.
+            unavailable until the project inheritance baseline is loaded.
           </p>
           <Button
             type="button"
@@ -343,36 +377,57 @@ function PackageFlagEditor({
           </Button>
         </div>
       )}
+      {fallback && (
+        <p className="tw:m-0 tw:break-all tw:text-xs tw:text-muted-foreground">
+          Project inheritance version: {fallback.version}
+        </p>
+      )}
       <AssignmentEditor
         title="Flags"
         source={source}
         save={save}
-        mayEdit={mayEdit && Boolean(fallback) && !projectSource.isError}
-        refreshPermissions={refreshPermissions}
+        mayEdit={mayEdit && Boolean(fallback)}
+        baselineVersion={fallback?.version}
+        refreshPermissions={async () => {
+          const [permission, baseline] = await Promise.all([
+            refreshPermissions(),
+            projectSource.refetch(),
+          ]);
+          return baseline.isSuccess ? permission : undefined;
+        }}
       >
         {(body, update) =>
-          fallback && !projectSource.isError ? (
+          !projectSource.isPending ? (
             <FlagTables
               repositories={repositories}
               savedRules={source.data?.body.flags ?? body.flags}
-              settings={{ ...fallback, flags: body.flags }}
-              fallback={fallback}
+              settings={{
+                maintenanceRelease: false,
+                targets: fallback?.targets ?? [],
+                flags: body.flags,
+              }}
+              isPackage
+              packageTargets={fallback?.targets}
               update={
                 update &&
                 ((change) =>
                   update((current) => {
-                    const next = change({ ...fallback, flags: current.flags });
+                    const next = change({
+                      maintenanceRelease: false,
+                      targets: fallback?.targets ?? [],
+                      flags: current.flags,
+                    });
                     return next.flags === current.flags
                       ? current
                       : { flags: next.flags };
                   }))
               }
             />
-          ) : projectSource.isPending ? (
+          ) : (
             <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
               Loading project flags…
             </p>
-          ) : null
+          )
         }
       </AssignmentEditor>
     </>

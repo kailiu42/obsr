@@ -23,6 +23,7 @@ type Props<T> = {
   >;
   save: UseMutationResult<AssignmentSnapshot<T>, Error, AssignmentWrite<T>>;
   mayEdit: boolean;
+  baselineVersion?: string;
   refreshPermissions: () => Promise<boolean | undefined>;
   children: (body: T, update?: (change: (body: T) => T) => void) => ReactNode;
 };
@@ -32,11 +33,14 @@ export function AssignmentEditor<T>({
   source,
   save,
   mayEdit,
+  baselineVersion,
   refreshPermissions,
   children,
 }: Props<T>) {
   const session = useSession();
-  const [draft, setDraft] = useState<AssignmentWrite<T> | null>(null);
+  const [draft, setDraft] = useState<
+    (AssignmentWrite<T> & { baselineVersion?: string }) | null
+  >(null);
   const [reloading, setReloading] = useState(false);
   const [reloadFailed, setReloadFailed] = useState(false);
   const panel = useRef<HTMLFieldSetElement>(null);
@@ -212,7 +216,11 @@ export function AssignmentEditor<T>({
             onClick={() => {
               if (!snapshot.etag) return;
               save.reset();
-              setDraft({ body: snapshot.body, etag: snapshot.etag });
+              setDraft({
+                body: snapshot.body,
+                etag: snapshot.etag,
+                baselineVersion,
+              });
             }}
           >
             Edit {label}
@@ -221,6 +229,13 @@ export function AssignmentEditor<T>({
       </div>
       {draft ? (
         <>
+          {baselineVersion !== undefined &&
+            draft.baselineVersion !== baselineVersion && (
+              <p role="status" className="tw:m-0 tw:text-sm">
+                Project flags changed while you were editing. Review the updated
+                inherited values before saving.
+              </p>
+            )}
           <fieldset
             className="tw:m-0 tw:grid tw:min-w-0 tw:gap-4 tw:border-0 tw:p-0 tw:focus-visible:outline-2 tw:focus-visible:outline-offset-4 tw:focus-visible:outline-focus"
             disabled={!mayWrite || busy}
@@ -241,7 +256,10 @@ export function AssignmentEditor<T>({
                 type="button"
                 disabled={!canEdit || busy || needsReload}
                 onClick={() =>
-                  save.mutate(draft, { onSuccess: () => setDraft(null) })
+                  save.mutate(
+                    { body: draft.body, etag: draft.etag },
+                    { onSuccess: () => setDraft(null) },
+                  )
                 }
               >
                 {save.isPending ? "Saving…" : `Save ${label}`}

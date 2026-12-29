@@ -1,6 +1,12 @@
 import { expect, test } from "vitest";
+import type { Schema } from "../../api/client";
 import type { ProjectFlags } from "../../api/queries/assignments";
-import { flagCells, setFlagCell, setFlagRule } from "./flagRules";
+import {
+  flagCells,
+  packageFlagCells,
+  setFlagCell,
+  setFlagRule,
+} from "./flagRules";
 
 const global = { kind: "build", state: "disable" } as const;
 const repo = {
@@ -25,6 +31,99 @@ const settings: ProjectFlags = {
   maintenanceRelease: false,
   targets,
 };
+
+const baseline: Schema["ProjectFlagTarget"] = {
+  repository: "standard",
+  arch: "x86_64",
+  build: {
+    state: "disable",
+    source: "project",
+    repository: "standard",
+    arch: null,
+  },
+  publish: { state: "enable", source: "default", repository: null, arch: null },
+  useforbuild: {
+    state: "enable",
+    source: "default",
+    repository: null,
+    arch: null,
+  },
+  debuginfo: {
+    state: "enable",
+    source: "config",
+    repository: null,
+    arch: null,
+  },
+};
+
+test("package inheritance prefers wider package rules over the server baseline", () => {
+  const cell = packageFlagCells(
+    [global, arch, repo, { ...target, state: "disable" }],
+    [baseline],
+  );
+  expect(cell("build", "standard", "x86_64")).toEqual({
+    direct: "disable",
+    inherited: "enable",
+    effective: "disable",
+    source: { level: "package", repository: "standard", arch: "x86_64" },
+    inheritedSource: { level: "package", repository: "standard", arch: null },
+  });
+  expect(cell("build", "other", "x86_64")).toMatchObject({
+    effective: "disable",
+    source: { level: "package", repository: null, arch: "x86_64" },
+  });
+});
+
+test("package cells expose server baseline state and provenance", () => {
+  const cell = packageFlagCells([target], [baseline]);
+  expect(cell("build", "standard", "x86_64")).toMatchObject({
+    effective: "enable",
+    inherited: "disable",
+    inheritedSource: { level: "project", repository: "standard", arch: null },
+  });
+  expect(cell("debuginfo", "standard", "x86_64")).toMatchObject({
+    effective: "enable",
+    source: { level: "config" },
+  });
+  expect(cell("publish", "standard", "x86_64")).toMatchObject({
+    effective: "enable",
+    source: { level: "default" },
+  });
+});
+
+test("unavailable baselines stay unknown without a package override", () => {
+  const cell = packageFlagCells(
+    [repo],
+    [
+      {
+        ...baseline,
+        debuginfo: {
+          state: null,
+          source: "unavailable",
+          repository: null,
+          arch: null,
+        },
+      },
+    ],
+  );
+  const unavailable = {
+    direct: "inherit",
+    inherited: null,
+    effective: null,
+    source: { level: "unavailable" },
+    inheritedSource: { level: "unavailable" },
+  };
+  expect(cell("debuginfo", "standard", "x86_64")).toEqual(unavailable);
+  expect(cell("publish", "standard", "aarch64")).toEqual(unavailable);
+  expect(cell("publish", null, "x86_64")).toEqual(unavailable);
+  expect(cell("publish", null, null)).toEqual(unavailable);
+  expect(cell("build", "standard", null)).toEqual({
+    ...unavailable,
+    direct: "enable",
+    effective: "enable",
+    source: { level: "package", repository: "standard", arch: null },
+  });
+});
 
 test("changing a target rule keeps the wider rules and evaluation order", () => {
   expect(
@@ -165,16 +264,28 @@ test.each(["build", "publish", "useforbuild", "debuginfo"] as const)(
 );
 
 test("package rules win even over more specific project rules", () => {
-  const project = { ...settings, flags: [target] };
+  const project: Schema["ProjectFlagTarget"] = {
+    ...baseline,
+    build: {
+      state: "enable",
+      source: "project",
+      repository: "standard",
+      arch: "x86_64",
+    },
+  };
   const pkg = { flags: [global] };
-  expect(flagCells(pkg, project)("build", "standard", "x86_64")).toEqual({
+  expect(
+    packageFlagCells(pkg.flags, [project])("build", "standard", "x86_64"),
+  ).toMatchObject({
     direct: "inherit",
     inherited: "disable",
     effective: "disable",
     source: { level: "package", repository: null, arch: null },
   });
   const cleared = setFlagRule(pkg, "build", null, null, "inherit", true);
-  expect(flagCells(cleared, project)("build", "standard", "x86_64")).toEqual({
+  expect(
+    packageFlagCells(cleared.flags, [project])("build", "standard", "x86_64"),
+  ).toMatchObject({
     direct: "inherit",
     inherited: "enable",
     effective: "enable",
@@ -206,31 +317,6 @@ test.each([
   expect(
     setFlagRule(updated, "build", repository, arch, "inherit").flags,
   ).toEqual([other, target]);
-});
-
-test("package inherits maintenance defaults from project build rules only", () => {
-  const project = { ...settings, maintenanceRelease: true, flags: [other] };
-  const pkg = { flags: [target] };
-  const cell = flagCells(pkg, project);
-  expect(cell("build", "standard", "x86_64")).toEqual({
-    direct: "enable",
-    inherited: "disable",
-    effective: "enable",
-    source: { level: "package", repository: "standard", arch: "x86_64" },
-  });
-  expect(cell("build", "standard", "aarch64").effective).toBe("disable");
-  expect(
-    flagCells(pkg, { ...project, flags: [target] })(
-      "build",
-      "standard",
-      "aarch64",
-    ),
-  ).toEqual({
-    direct: "inherit",
-    inherited: "enable",
-    effective: "enable",
-    source: { level: "default" },
-  });
 });
 
 test.each([

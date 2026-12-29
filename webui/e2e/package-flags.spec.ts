@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { authenticated } from "../src/test/fixtures";
-import { meta, pkg, project } from "../src/test/fixtures/p1";
+import { flagBaseline, pkg } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 const projectApi = "/ui-api/v1/projects/Factory";
@@ -9,21 +9,14 @@ const packageApi = `${projectApi}/packages/hello`;
 const packageOverview = "/package/show/Factory/hello";
 const packageFlags = "/package/flags/Factory/hello";
 
-const projectRule = { kind: "build", state: "enable" } as const;
 const packageRule = { kind: "build", state: "disable" } as const;
 
 async function mockPackageFlags(page: Page) {
   let rules: Schema["BuildRules"] = { flags: [] };
   let version = 1;
   const writes: { etag: string | undefined; body: Schema["BuildRules"] }[] = [];
-  await page.route(`${projectApi}/flags`, (route) =>
-    route.fulfill({
-      json: { flags: [projectRule] },
-      headers: { ETag: project.meta_etag },
-    }),
-  );
-  await page.route(`${projectApi}/meta`, (route) =>
-    route.fulfill({ json: meta, headers: { ETag: project.meta_etag } }),
+  await page.route(`${projectApi}/flag-baseline`, (route) =>
+    route.fulfill({ json: flagBaseline }),
   );
   await page.route(`${packageApi}/flags`, (route) => {
     const request = route.request();
@@ -86,6 +79,15 @@ test("uses the package tab to save wide overrides and restores project inheritan
   await expect(buildTarget(page)).toContainText(
     "Effective: Enabled (Project · All)",
   );
+  await expect(
+    page.getByText("Project inheritance version: baseline-v1"),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Effective: Enabled (Configuration)"),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Effective: Unknown (Unavailable)"),
+  ).toBeVisible();
 
   const edit = page.getByRole("button", { name: "Edit flags" });
   const save = page.getByRole("button", { name: "Save flags" });
@@ -149,6 +151,9 @@ test("uses the package tab to save wide overrides and restores project inheritan
   await expect(buildTarget(page)).toContainText(
     "Effective: Enabled (Project · All)",
   );
+  await expect(
+    page.getByText("Effective: Enabled (Configuration)"),
+  ).toBeVisible();
 });
 
 test("shows effective package flags without edit controls for a read-only package", async ({

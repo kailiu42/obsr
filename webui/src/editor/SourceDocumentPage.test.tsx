@@ -163,6 +163,7 @@ test.each([
       keys.document("Factory", undefined, "meta"),
       keys.project("Factory"),
       keys.flags("Factory"),
+      keys.flagBaseline("Factory"),
       keys.roles("Factory"),
       keys.results("Factory"),
     ],
@@ -170,7 +171,10 @@ test.each([
   {
     path: "/projects/Factory/prjconf",
     content: "Prefer: hello",
-    invalidates: [keys.document("Factory", undefined, "prjconf")],
+    invalidates: [
+      keys.document("Factory", undefined, "prjconf"),
+      keys.flagBaseline("Factory"),
+    ],
   },
   {
     path: "/projects/Factory/packages/hello/meta",

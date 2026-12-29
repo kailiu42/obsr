@@ -128,7 +128,13 @@ export function useSaveDocument(
         return;
       }
       const refresh = client.invalidateQueries({ queryKey });
-      if (kind === "prjconf") return refresh;
+      if (kind === "prjconf") {
+        await Promise.all([
+          refresh,
+          client.invalidateQueries({ queryKey: keys.flagBaseline(project) }),
+        ]);
+        return;
+      }
       // The project overview also supplies the repositories tab.
       await Promise.all([
         refresh,

@@ -7,12 +7,19 @@ import { expect, test } from "vitest";
 import { queryClient, sessionPath, type Schema } from "../../api/client";
 import { keys } from "../../api/keys";
 import {
+  flagBaselineOptions,
   flagsOptions,
   packageFlagsOptions,
 } from "../../api/queries/assignments";
 import { createAppRouter } from "../../router";
 import { authenticated } from "../../test/fixtures";
-import { matrix, meta, pkg, project } from "../../test/fixtures/p1";
+import {
+  flagBaseline,
+  matrix,
+  meta,
+  pkg,
+  project,
+} from "../../test/fixtures/p1";
 import { server } from "../../test/server";
 
 const path = "/package/flags/Factory/hello";
@@ -54,6 +61,17 @@ test("writes only package rules with the package ETag and falls back to the proj
   const rolesKey = keys.roles(project.name, pkg.name);
   const metaKey = keys.document(project.name, pkg.name, "meta");
   const resultsKey = keys.results(project.name);
+  const projectSnapshot = {
+    body: {
+      ...releaseRules,
+      maintenanceRelease: true,
+      targets: project.repositories.flatMap(({ name, archs }) =>
+        archs.map((arch) => ({ repository: name, arch })),
+      ),
+    },
+    etag: project.meta_etag,
+  };
+  queryClient.setQueryData(projectKey, projectSnapshot);
   queryClient.setQueryData(siblingKey, sibling);
   queryClient.setQueryData(rolesKey, {
     body: { users: [], groups: [] },
@@ -70,6 +88,7 @@ test("writes only package rules with the package ETag and falls back to the proj
   let reads = 0;
   let permissionReads = 0;
   let projectWrites = 0;
+  let baseline = flagBaseline;
   const explicitRule = {
     kind: "build",
     state: "disable",
@@ -84,9 +103,7 @@ test("writes only package rules with the package ETag and falls back to the proj
         permissions: { ...project.permissions, edit_meta: false },
       }),
     ),
-    http.get(`${projectPath}/flags`, () =>
-      HttpResponse.json(releaseRules, { headers: { ETag: project.meta_etag } }),
-    ),
+    http.get(`${projectPath}/flag-baseline`, () => HttpResponse.json(baseline)),
     http.put(`${projectPath}/flags`, () => {
       projectWrites++;
       return new HttpResponse(null, { status: 500 });
@@ -126,7 +143,14 @@ test("writes only package rules with the package ETag and falls back to the proj
     ),
   ).toHaveAttribute("aria-current", "page");
   await screen.findAllByText("Effective: Enabled (Project · All)");
-  const projectSnapshot = queryClient.getQueryData(projectKey);
+  const x86 = () =>
+    within(screen.getByRole("row", { name: /^standard \/ x86_64/ }));
+  const arm = within(screen.getByRole("row", { name: /^standard \/ aarch64/ }));
+  expect(x86().getByText("Effective: Enabled (Configuration)")).toBeVisible();
+  expect(arm.getByText("Effective: Unknown (Unavailable)")).toBeVisible();
+  expect(
+    screen.getByText("Project inheritance version: baseline-v1"),
+  ).toBeVisible();
 
   const edit = () =>
     screen
@@ -140,9 +164,7 @@ test("writes only package rules with the package ETag and falls back to the proj
   expect(build()).toHaveValue("inherit");
   await user.selectOptions(build(), "disable");
   expect(
-    within(screen.getByRole("row", { name: /^standard \/ x86_64/ })).getByText(
-      "Effective: Disabled (Package · Repository standard)",
-    ),
+    x86().getByText("Effective: Disabled (Package · Repository standard)"),
   ).toBeVisible();
   await save();
   expect(await screen.findByText("Flags saved")).toBeVisible();
@@ -178,31 +200,50 @@ test("writes only package rules with the package ETag and falls back to the proj
   expect(queryClient.getQueryData(siblingKey)).toBe(sibling);
   expect(queryClient.getQueryState(siblingKey)?.isInvalidated).toBe(false);
 
-  queryClient.setQueryData(projectKey, (current) =>
-    current
-      ? {
-          etag: '"project-v2"',
-          body: {
-            ...current.body,
-            flags: [
-              { kind: "build", state: "disable" },
-            ] satisfies Schema["BuildRule"][],
-          },
-        }
-      : undefined,
-  );
-  const target = screen.getByRole("row", { name: /^standard \/ x86_64/ });
+  await edit();
+  const debug = () =>
+    screen.getByRole("combobox", { name: "Debuginfo for standard / x86_64" });
+  await user.selectOptions(debug(), "enable");
+  baseline = {
+    version: "baseline-v2",
+    targets: baseline.targets.map((entry) => ({
+      ...entry,
+      build: { ...entry.build, state: "disable" },
+      debuginfo:
+        entry.arch === "x86_64"
+          ? { ...entry.debuginfo, state: "disable" }
+          : entry.debuginfo,
+    })),
+  };
+  await queryClient.refetchQueries({
+    queryKey: flagBaselineOptions(project.name).queryKey,
+  });
   expect(
-    await within(target).findByText("Effective: Disabled (Project · All)"),
+    await x86().findByText("Effective: Disabled (Project · All)"),
   ).toBeVisible();
+  expect(
+    x86().getByText("Without override: Disabled (Configuration)"),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Project inheritance version: baseline-v2"),
+  ).toBeVisible();
+  expect(
+    screen.getByText(/^Project flags changed while you were editing\./),
+  ).toBeVisible();
+  expect(debug()).toHaveValue("enable");
 });
 
 test.each(["layer", "bitbake"])(
   "redirects a %s package to its overview without loading flags",
   async (role) => {
     let reads = 0;
+    let baselineReads = 0;
     server.use(
       http.get(`${projectPath}/yocto`, () => HttpResponse.json({ role })),
+      http.get(`${projectPath}/flag-baseline`, () => {
+        baselineReads++;
+        return HttpResponse.json(flagBaseline);
+      }),
       http.get(flagsPath, () => {
         reads++;
         return HttpResponse.json(packageRules, {
@@ -221,5 +262,6 @@ test.each(["layer", "bitbake"])(
       within(tabs).queryByRole("link", { name: "Flags" }),
     ).not.toBeInTheDocument();
     expect(reads).toBe(0);
+    expect(baselineReads).toBe(0);
   },
 );
